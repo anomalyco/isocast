@@ -1,0 +1,161 @@
+/// Short Windows D3D11 device-loss coordination for isocastd-core (FFI-free).
+/// Talks to isocastd-win via Host.os_rpc so the five core service signatures
+/// and macOS/Linux hosts stay untouched. Replacement runs on the media worker
+/// thread at the start of run_media (before opening any GPU object), so the
+/// control loop never waits and previews, streams, replay and start all recover
+/// through the same path. Live mid-take GPU recovery is intentionally omitted.
+namespace isocastd_core
+
+// Returns (require_active, threshold) for ISOCAST_TEST_TAKE_GPU:
+//   "remove"     -> (true, 30)   (active take, frame_no >= 30)
+//   "remove:<N>" -> (true, N)    (active take, frame_no >= N)
+//   "idle:<N>"   -> (false, N)   (no active take, slot >= N)
+priv fn parse_gpu_loss_trigger(spec: str) -> Option<(bool, u64)> {
+    if spec == "remove" { return .Some((true, 30u64)) }
+    let (want_active, rest) = if (try spec.strip_prefix("remove:")) is .Ok(r) { (true, r.clone()) }
+        else if (try spec.strip_prefix("idle:")) is .Ok(r) { (false, r.clone()) }
+        else { return .None }
+    if rest.is_empty() { return .None }
+    let n = std.num.parse_u64(rest) ?? return .None
+    if n > 100000u64 { return .None }
+    .Some((want_active, n))
+}
+
+priv fn windows_gpu_loss_reason(cfg: Settings) -> str needs { Host } {
+    if cfg.os != "windows" { return "" }
+    Host.os_rpc("gpu_removed", "")
+}
+
+priv fn check_windows_gpu_loss(cfg: Settings, debug: bool, active: bool, frame_no: u64, slot: u64) -> str needs { Host } {
+    if cfg.os != "windows" { return "" }
+    let inject = debug && !cfg.test_take_gpu.is_empty() &&
+        (match parse_gpu_loss_trigger(cfg.test_take_gpu) {
+            .Some((want_active, at)) => if want_active { active && frame_no >= at } else { !active && slot >= at },
+            .None => false,
+        })
+    Host.os_rpc("gpu_removed", if inject { "inject_take" } else { "" })
+}
+
+priv fn windows_gpu_loss_or_fail(cfg: Settings, err: Fault) -> str needs { Host } fails { Fault } {
+    let reason = windows_gpu_loss_reason(cfg)
+    if !reason.is_empty() { return reason }
+    fail err.clone()
+}
+
+priv fn gpu_lost_notice(message: str) -> Notice {
+    let bytes = [0u8; 256]
+    let len = std.slice.copy_bytes(mut bytes, message)
+    .GpuLost { bytes, len }
+}
+
+priv fn gpu_replaced_notice(message: str) -> Notice {
+    let bytes = [0u8; 256]
+    let len = std.slice.copy_bytes(mut bytes, message)
+    .GpuReplaced { bytes, len }
+}
+
+priv fn replace_windows_gpu_on_start(b: Bridge, cfg: Settings, debug: bool)
+    needs { Host, reactor.Reactor } fails { Fault } {
+    if cfg.os != "windows" { return }
+    let req = isocast.proto.object([
+        ("debug", isocast.proto.value(debug)),
+        ("test_mode", isocast.proto.string(cfg.test_idle_gpu)),
+    ]).encode()
+    let raw = Host.os_rpc("gpu_prepare_idle", req)
+    if raw.is_empty() { return }
+    let doc = std.json.Value.parse(raw) ?? .Null
+    if !doc.is_object() { fail fault("Windows GPU check returned invalid state") }
+    if !isocast.proto.flag(doc, "ok", false) {
+        let msg = isocast.proto.text(doc, "error", "cannot replace the Windows GPU")
+        fail fault(msg)
+    }
+    if isocast.proto.flag(doc, "replaced", false) {
+        let log = isocast.proto.text(doc, "log", "")
+        if !log.is_empty() { notice(b, gpu_replaced_notice(log)) }
+    }
+}
+
+priv fn abort_lost_gpu_encoders(b: Bridge, mut route: Router, mut encs: Vec<Encoder>)
+    needs { Host, codec.VideoEncoder, Surfaces, Codecs, reactor.Reactor } {
+    for enc in mut encs {
+        while enc.pending.pop_front() is .Some(p) {
+            release_encoder_surface(mut enc, p.token)
+        }
+        collect(b, mut route, mut enc, false) ?? ()
+        close_encoder_session(mut enc, true)
+        if enc.rec.file_index.is_some() && enc.rec.last_emitted_slot.is_none() {
+            enc.rec.phase = .Dead
+        }
+    }
+}
+
+priv fn fail_pipeline_streams(mut s: Server, detail: str) {
+    if s.net.routes.is_empty() { return }
+    for i in 0..s.net.routes.len() {
+        if !s.net.routes[i].done && s.net.routes[i].abort && s.net.routes[i].last_error.is_empty() {
+            s.net.routes[i].last_error = detail.clone()
+        }
+    }
+    if s.portrait.is_none() && !(s.net.routes.any { d => !d.done && !d.stop }) {
+        s.demand.portrait = false
+        s.demand.portrait_live = false
+        s.demand.stream_tracks = 0u64
+    }
+}
+
+priv fn handle_gpu_replaced(mut s: Server, bytes: [u8; 256], len: u64) needs { Host } {
+    s.calibration.self_test.cache.clear()
+    let msg = scrub(s, std.text.from_utf8_lossy(bytes[0..len]))
+    if !msg.is_empty() { diag_emit(mut s, "info", "gpu", msg, .Null) }
+}
+
+priv fn handle_gpu_lost(mut s: Server, bytes: [u8; 256], len: u64)
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    let reason = scrub(s, std.text.from_utf8_lossy(bytes[0..len]))
+    let detail = if reason.is_empty() { "D3D11 device removed" } else { reason }
+    s.calibration.self_test.cache.clear()
+    cancel_self_test(mut s, "Not tested: GPU device was removed")
+    diag_emit(mut s, "error", "gpu", detail, .Null)
+    stop_camera(mut s)
+    s.pinned = false
+    s.idle_until = 0
+    note_pipeline_failed(mut s)?
+    fail_pipeline_streams(mut s, detail)
+    s.demand.broadcast = false
+    s.demand.live = false
+    flush_showing(mut s)
+    if s.ctl.session.is_some() {
+        s.recovery.gpu_lost = detail
+        note_rec_failed(mut s, false)
+    } else {
+        if s.engine_warned != detail {
+            s.engine_warned = detail.clone()
+            let out = isocast.control.Outcome { reply: .Immediate("") }
+            isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([
+                ("message", isocast.proto.string(detail))]))
+            queue_events(mut s, out.events)
+        }
+        s.demand.running = false
+    }
+}
+
+test "parse_gpu_loss_trigger accepts remove, remove:N and idle:N and truncates long notices" {
+    assert parse_gpu_loss_trigger("") is .None
+    assert parse_gpu_loss_trigger("disarmed") is .None
+    assert parse_gpu_loss_trigger("remove") == .Some((true, 30u64))
+    assert parse_gpu_loss_trigger("remove:0") == .Some((true, 0u64))
+    assert parse_gpu_loss_trigger("remove:15") == .Some((true, 15u64))
+    assert parse_gpu_loss_trigger("idle:0") == .Some((false, 0u64))
+    assert parse_gpu_loss_trigger("idle:20") == .Some((false, 20u64))
+    assert parse_gpu_loss_trigger("remove:") is .None
+    assert parse_gpu_loss_trigger("idle:") is .None
+    assert parse_gpu_loss_trigger("remove:abc") is .None
+    assert parse_gpu_loss_trigger("remove:100001") is .None
+    assert parse_gpu_loss_trigger("idle:100001") is .None
+    let n = gpu_lost_notice("D3D11 device removed")
+    assert n is .GpuLost { len: 20, .. }
+    let long = ""
+    for _ in 0u32..300 { long.push("x") }
+    assert gpu_lost_notice(long) is .GpuLost { len: 256, .. }
+    assert gpu_replaced_notice("idle GPU replacement: generation 2") is .GpuReplaced { len: 34, .. }
+}

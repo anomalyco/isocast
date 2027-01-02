@@ -1,0 +1,200 @@
+/// Windows D3D11 device-loss reporting, idle replacement, and isolated test
+/// injection. Matches Rust's default (non-live) policy: retire every holder
+/// while idle, prove a fresh event-query fence on the pinned adapter, and
+/// refuse Start with `windows_gpu.idle_replacement_block` if any holder stays.
+namespace isocastd_win
+
+priv const IDLE_REPLACE_TIMEOUT_MS: u32 = 3000
+
+priv fn hex_u32(bits: u64) -> str {
+    let digits = b"0123456789abcdef"
+    let out = [0u8; 8]
+    for i in 0u64..8 {
+        let shift = ((7u64 - i) * 4u64).to_u8()
+        let nib = (bits >> shift) & 0xfu64
+        out[i] = digits[nib]
+    }
+    std.text.from_utf8_slice(out[0..8]) ?? "00000000"
+}
+
+priv fn hresult_bits(hr: i32) -> u64 {
+    if hr < 0 { (0x1_0000_0000i64 + hr.to_i64()).to_u64() } else { hr.to_u64() }
+}
+
+priv fn format_removed_reason(hr: i32) -> str {
+    let bits = hresult_bits(hr)
+    let code = "0x${hex_u32(bits)}"
+    let name = match bits {
+        0x887a0005u64 => "DXGI_ERROR_DEVICE_REMOVED",
+        0x887a0006u64 => "DXGI_ERROR_DEVICE_HUNG",
+        0x887a0007u64 => "DXGI_ERROR_DEVICE_RESET",
+        0x887a0020u64 => "DXGI_ERROR_DRIVER_INTERNAL_ERROR",
+        _ => "",
+    }
+    if name.is_empty() { "D3D11 device removed (HRESULT $code)" }
+    else { "D3D11 device removed ($name, HRESULT $code)" }
+}
+
+priv fn format_owners(st: frame.dxgi.DeviceStatus) -> str {
+    let parts: Vec<str> = []
+    if st.external_pins > 0 {
+        let q = if st.quarantined > 0 { " [quarantined]" } else { "" }
+        parts.push("D3D11 device pin (${st.external_pins})$q")
+    } else if st.quarantined > 0 {
+        parts.push("D3D11 device pin (${st.quarantined}) [quarantined]")
+    }
+    if st.test_hold > 0 {
+        parts.push("test D3D11 holder (${st.test_hold})")
+    }
+    if st.bank_count > 0 {
+        let shown = std.num.min(st.bank_count.to_u64(), 8u64)
+        let names = ""
+        for i in 0u64..shown {
+            if i > 0 { names.push(", ") }
+            names.push("${st.first_banks[i]}")
+        }
+        if st.bank_count.to_u64() > shown { names.push(", ...") }
+        parts.push("surface bank (${st.bank_count}: $names)")
+    }
+    if st.export_count > 0 {
+        parts.push("shared NT handle (${st.export_count})")
+    }
+    if parts.is_empty() { return "unknown D3D11 owner (${st.pins})" }
+    let out = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(", ") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn format_retire_error(rc: i32, st: frame.dxgi.DeviceStatus) -> str {
+    if rc == -2 {
+        let owners = format_owners(st)
+        let remedy = if st.quarantined > 0 { "restart Isocast" } else { "release these owners and retry" }
+        return "GPU generation ${st.generation} did not retire: $owners; $remedy"
+    }
+    if rc == -7 {
+        return "GPU generation ${st.generation} replacement failed: replacement adapter differs from pin; restart Isocast"
+    }
+    if rc == -8 || rc == -9 {
+        return "GPU generation ${st.generation} replacement failed: replacement fence did not complete; retry Start or restart Isocast"
+    }
+    "GPU generation ${st.generation} replacement failed: could not create replacement D3D11 device; retry Start or restart Isocast"
+}
+
+priv fn format_replacement_log(st: frame.dxgi.DeviceStatus) -> str {
+    let lo = (st.luid & 0xffff_ffffu64).to_u32()
+    let hi_u = st.luid >> 32
+    let hi: i64 = if hi_u >= 0x8000_0000u64 { hi_u.to_i64() - 0x1_0000_0000i64 } else { hi_u.to_i64() }
+    "idle GPU replacement: generation ${st.generation}, pinned adapter ($lo, $hi), fresh fence completed"
+}
+
+priv fn gpu_reply_err(msg: str) -> str {
+    isocast.proto.object([
+        ("ok", isocast.proto.value(false)),
+        ("error", isocast.proto.string(msg)),
+    ]).encode()
+}
+
+priv fn gpu_removed_rpc(params: str, take_injected: Atomic<u32>) -> str needs { frame.dxgi.Sys } {
+    if params == "inject_take" && take_injected.swap(1u32, .AcqRel) == 0u32 {
+        let _ = frame.dxgi.test_inject(1u32)
+    }
+    let hr = frame.dxgi.removed_reason()
+    if hr == 0 { return "" }
+    format_removed_reason(hr)
+}
+
+// Runs on the media worker thread at the start of run_media, after any prior
+// media worker has been joined and before any GPU/encoder/capture object opens.
+priv fn gpu_prepare_idle_rpc(
+    params: str, block: Mutex<str>, idle_injected: Atomic<u32>, hevc10_cache: Atomic<u32>,
+) -> str needs { Native, frame.dxgi.Sys, NvencState } {
+    let doc = std.json.Value.parse(params) ?? .Null
+    let debug = isocast.proto.flag(doc, "debug", false)
+    let test_mode = isocast.proto.text(doc, "test_mode", "")
+
+    if !debug {
+        let _ = frame.dxgi.test_inject(0u32)
+    }
+    if debug && (test_mode is "remove" | "leak" | "quarantine") &&
+        idle_injected.load(.Acquire) == 0u32 && frame.dxgi.device_status().luid != 0 {
+        if idle_injected.swap(1u32, .AcqRel) == 0u32 {
+            let op = if test_mode == "leak" { 2u32 } else if test_mode == "quarantine" { 3u32 } else { 1u32 }
+            let _ = frame.dxgi.test_inject(op)
+        }
+    }
+
+    if frame.dxgi.removed_reason() == 0 && !frame.dxgi.is_retiring() {
+        block.with { mut b => b = "" }
+        return r#"{"ok":true,"replaced":false}"#
+    }
+
+    Native.gpu_release_idle()
+    NvencState.invalidate_probe()
+    NvencState.set_error("")
+    NvencState.set_open_meta(0, [])
+    hevc10_cache.store(0u32, .Release)
+    let (rc, st) = frame.dxgi.replace_idle(IDLE_REPLACE_TIMEOUT_MS)
+    if rc != 0 {
+        let msg = format_retire_error(rc, st)
+        block.with { mut b => b = msg.clone() }
+        return gpu_reply_err(msg)
+    }
+    block.with { mut b => b = "" }
+    if st.replaced == 0 { return r#"{"ok":true,"replaced":false}"# }
+    let log = format_replacement_log(st)
+    isocast.proto.object([
+        ("ok", isocast.proto.value(true)),
+        ("replaced", isocast.proto.value(true)),
+        ("generation", isocast.proto.value(st.generation)),
+        ("log", isocast.proto.string(log)),
+    ]).encode()
+}
+
+priv fn attach_idle_block(raw: str, block: Mutex<str>) -> str needs { frame.dxgi.Sys } {
+    if frame.dxgi.removed_reason() == 0 && !frame.dxgi.is_retiring() {
+        block.with { mut b => if !b.is_empty() { b = "" } }
+        return raw.clone()
+    }
+    let msg = block.with { b => b.clone() }
+    if msg.is_empty() {
+        let st = frame.dxgi.device_status()
+        if st.quarantined > 0 { msg = format_retire_error(-2, st) }
+    }
+    if msg.is_empty() { return raw.clone() }
+    let doc = std.json.Value.parse(raw) ?? .Null
+    if !doc.is_object() { return raw.clone() }
+    isocast.proto.merge_patch(doc, isocast.proto.object([
+        ("idle_replacement_block", isocast.proto.string(msg)),
+    ])).encode()
+}
+
+test "gpu_loss formats HRESULTs, owner refusals, quarantine remedy and replacement logs" {
+    assert format_removed_reason(-2005270523) == "D3D11 device removed (DXGI_ERROR_DEVICE_REMOVED, HRESULT 0x887a0005)"
+    assert format_removed_reason(-2005270522) == "D3D11 device removed (DXGI_ERROR_DEVICE_HUNG, HRESULT 0x887a0006)"
+    assert format_removed_reason(-2005270521) == "D3D11 device removed (DXGI_ERROR_DEVICE_RESET, HRESULT 0x887a0007)"
+    assert format_removed_reason(-2147467259) == "D3D11 device removed (HRESULT 0x80004005)"
+
+    let held = frame.dxgi.DeviceStatus {
+        generation: 1, luid: 0x0000_0000_0000_1234u64, removed_hr: -2005270523,
+        retiring: 1, replaced: 0, pins: 2, bank_count: 1, external_pins: 0,
+        export_count: 1, quarantined: 0, test_hold: 1,
+        first_banks: [19800u32, 0, 0, 0, 0, 0, 0, 0],
+    }
+    let msg = format_retire_error(-2, held)
+    assert msg == "GPU generation 1 did not retire: test D3D11 holder (1), surface bank (1: 19800), shared NT handle (1); release these owners and retry"
+
+    let q = frame.dxgi.DeviceStatus {
+        generation: 2, pins: 1, external_pins: 1, quarantined: 1, ..frame.dxgi.DeviceStatus.default()
+    }
+    assert format_retire_error(-2, q) == "GPU generation 2 did not retire: D3D11 device pin (1) [quarantined]; restart Isocast"
+    assert format_retire_error(-7, q).contains("replacement adapter differs from pin")
+    assert format_retire_error(-8, q).contains("replacement fence did not complete")
+
+    let ok = frame.dxgi.DeviceStatus {
+        generation: 2, luid: 0xffff_ffff_0000_002au64, replaced: 1, ..frame.dxgi.DeviceStatus.default()
+    }
+    assert format_replacement_log(ok) == "idle GPU replacement: generation 2, pinned adapter (42, -1), fresh fence completed"
+}

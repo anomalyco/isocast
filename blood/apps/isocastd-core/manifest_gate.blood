@@ -1,0 +1,344 @@
+namespace isocastd_core
+
+// Coordinates in-progress manifest writes on the writer thread with terminal
+// manifest writes on the control thread so a queued or in-flight live write
+// can never overwrite a finalized take manifest.
+//
+// `b.manifest` is never held across disk I/O. The writer publishes `in_flight`
+// before calling `atomic_at` and clears it afterwards (signaling `b.wake` if
+// the take was sealed in the meantime). The control thread seals the take,
+// drops any matching queued update, waits at most `MANIFEST_SEAL_WAIT_MS` for
+// an in-flight write, and if the disk is still stalled defers the final write
+// into `s.pending_manifests` (marked `busy`) until `in_flight` clears.
+//
+// Keys inside `ManifestSlot` match on `(run, take)` where `run` is the strictly
+// monotonic recording sequence (`session.number` / `demand.session`), so
+// re-recording a deleted take into an existing project folder (which reuses the
+// project's `manifest.session` and `take_index`) never hits a prior run's seal.
+
+priv const MANIFEST_SEAL_WAIT_MS: u64 = 100
+priv const MANIFEST_SEALED_LIMIT: u64 = 64
+priv const MANIFEST_DELAY_MAX_MS: u64 = 5000
+
+@derive(Eq)
+priv struct ManifestKey {
+    run: u64 = 0,
+    session: str = "",
+    take: u64 = 0,
+}
+
+priv struct ManifestSlot {
+    pending: Option<ManifestUpdate> = .None,
+    in_flight: Option<ManifestKey> = .None,
+    sealed: Vec<ManifestKey> = [],
+}
+
+priv fn parse_manifest_delay_ms(raw: str) -> u64 {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return 0u64 }
+    let ms = std.num.parse_u64(trimmed) ?? return 0u64
+    std.num.min(ms, MANIFEST_DELAY_MAX_MS)
+}
+
+priv fn manifest_run_eq(k: ManifestKey, run: u64, take: u64) -> bool {
+    k.run == run && k.take == take
+}
+
+priv fn manifest_is_sealed(slot: ManifestSlot, run: u64, take: u64) -> bool {
+    slot.sealed.any { k => manifest_run_eq(k, run, take) }
+}
+
+priv fn manifest_key_sealed(b: Bridge, run: u64, take: u64) -> bool {
+    b.manifest.with { slot => manifest_is_sealed(slot, run, take) }
+}
+
+// `save_final_manifest` and its retry helpers only carry `(session, take)`.
+priv fn manifest_is_busy(pending: PendingManifests, session: str, take: u64) -> bool {
+    pending.busy.any { k => k.take == take && k.session == session }
+}
+
+// Returns true when the caller should send `.Persist` to wake the writer.
+priv fn queue_manifest_update(b: Bridge, item: ManifestUpdate) -> bool {
+    b.manifest.with { mut slot =>
+        if manifest_is_sealed(slot, item.run, item.take) { return false }
+        let empty = slot.pending.is_none()
+        slot.pending = .Some(item.clone())
+        empty
+    }
+}
+
+priv fn cancel_queued_manifest(b: Bridge, run: u64, take: u64) {
+    b.manifest.with { mut slot =>
+        if slot.pending is .Some(cur) && cur.run == run && cur.take == take {
+            slot.pending = .None
+        }
+    }
+}
+
+// Between takes, discard only already-sealed updates so a successor take's
+// update queued between `.End` and `.Begin` survives for `write_take` entry.
+priv fn drop_sealed_manifest_pending(b: Bridge) {
+    b.manifest.with { mut slot =>
+        if slot.pending is .Some(cur) && manifest_is_sealed(slot, cur.run, cur.take) {
+            slot.pending = .None
+        }
+    }
+}
+
+priv fn begin_live_manifest_persist(b: Bridge, run: u64, take: u64, path: str) -> Option<str> {
+    b.manifest.with { mut slot =>
+        let .Some(update) = slot.pending.take() else { return .None }
+        if update.run != run || update.take != take || update.path != path {
+            if !manifest_is_sealed(slot, update.run, update.take) &&
+                (update.run > run || (update.run == run && update.take > take)) {
+                slot.pending = .Some(update)
+            }
+            return .None
+        }
+        if manifest_is_sealed(slot, run, take) { return .None }
+        slot.in_flight = .Some(ManifestKey { run, take })
+        .Some(update.json)
+    }
+}
+
+priv fn begin_live_manifest_sizes(b: Bridge, run: u64, take: u64) -> bool {
+    b.manifest.with { mut slot =>
+        if manifest_is_sealed(slot, run, take) { return false }
+        slot.in_flight = .Some(ManifestKey { run, take })
+        true
+    }
+}
+
+// Clears `in_flight` and wakes the control loop if the take was sealed while
+// the write was running. Returns true if the take is sealed.
+priv fn end_live_manifest(b: Bridge, run: u64, take: u64) -> bool needs { reactor.Reactor } {
+    let was_sealed = b.manifest.with { mut slot =>
+        if slot.in_flight is .Some(cur) && manifest_run_eq(cur, run, take) {
+            slot.in_flight = .None
+        }
+        manifest_is_sealed(slot, run, take)
+    }
+    if was_sealed {
+        reactor.Reactor.signal(b.wake) ?? ()
+    }
+    was_sealed
+}
+
+// Caller must have acquired `in_flight` via `begin_live_manifest_*`.
+// The optional test delay (gated on ISOCAST_SOCKET and debug mode) runs while
+// `in_flight` is set and before `atomic_at` to simulate a slow/stalled disk
+// write already past the point of no return.
+priv fn write_live_manifest(b: Bridge, cfg: Settings, proj_pin: mediaio.DirPin, run: u64, take: u64, json: str)
+    needs { Host, mediaio.Storage, reactor.Reactor } {
+    if cfg.manifest_delay_ms > 0 && (b.desired.with { v => v.debug }) {
+        let delay_ticks = (mediatime.TICKS_PER_SEC / 1000).saturating_mul(cfg.manifest_delay_ms)
+        let _ = Host.sleep_until(Host.now_ticks().saturating_add(delay_ticks))
+    }
+    let ok = if json.len() <= isocast.proto.MAX_MANIFEST_BYTES &&
+        (try mediaio.Storage.open_pinned_dir(proj_pin)) is .Ok(pd) {
+        defer { mediaio.Storage.close_dir(move pd) ?? () }
+        (try atomic_at(pd, "take-$take.session.json", json)).is_ok()
+    } else { false }
+    let was_sealed = end_live_manifest(b, run, take)
+    if !ok && !was_sealed { notice(b, .ManifestFailed(take)) }
+}
+
+// Marks `(run, take)` sealed, drops any queued live update for it, and
+// returns true if the writer currently has an in-flight write for that take.
+priv fn seal_manifest_key(b: Bridge, run: u64, take: u64) -> bool {
+    b.manifest.with { mut slot =>
+        if !manifest_is_sealed(slot, run, take) {
+            if slot.sealed.len() >= MANIFEST_SEALED_LIMIT {
+                let _ = slot.sealed.try_remove(0)
+            }
+            slot.sealed.push(ManifestKey { run, take })
+        }
+        if slot.pending is .Some(cur) && cur.run == run && cur.take == take {
+            slot.pending = .None
+        }
+        slot.in_flight is .Some(cur) && manifest_run_eq(cur, run, take)
+    }
+}
+
+priv fn manifest_in_flight(b: Bridge, run: u64, take: u64) -> bool {
+    b.manifest.with { slot =>
+        slot.in_flight is .Some(cur) && manifest_run_eq(cur, run, take)
+    }
+}
+
+// Bounded wait for an in-flight live write to finish. Returns true once idle,
+// or false if the writer is still busy when `max_ms` expires.
+priv fn wait_manifest_idle(b: Bridge, run: u64, take: u64, max_ms: u64) -> bool needs { Host } {
+    if !manifest_in_flight(b, run, take) { return true }
+    if max_ms == 0 { return false }
+    let step = mediatime.TICKS_PER_SEC / 1000
+    let deadline = Host.now_ticks().saturating_add(step.saturating_mul(max_ms))
+    loop {
+        let now = Host.now_ticks()
+        if now >= deadline { return !manifest_in_flight(b, run, take) }
+        if !Host.sleep_until(std.num.min(deadline, now.saturating_add(step))) {
+            return !manifest_in_flight(b, run, take)
+        }
+        if !manifest_in_flight(b, run, take) { return true }
+    }
+}
+
+priv fn mark_manifest_busy(mut pending: PendingManifests, run: u64, session: str, take: u64) {
+    if !(pending.busy.any { k => manifest_run_eq(k, run, take) }) {
+        pending.busy.push(ManifestKey { run, session: session.clone(), take })
+    }
+}
+
+// Seals the finishing take (and any canceled scheduled split when `!split`)
+// before `finished()` writes its terminal manifest.
+priv fn seal_session_manifests(mut s: Server, b: Bridge, split: bool) needs { Host } {
+    let keys: Vec<ManifestKey> = []
+    if s.ctl.session is .Some(session) {
+        // Match `complete()` in pkg/isocast/control/record.blood: a stray
+        // split completion without a prepared next take does not finish it.
+        if split && session.next.is_none() { return }
+        let run = session.number
+        keys.push(ManifestKey { run, session: session.manifest.session.clone(), take: session.manifest.take_index })
+        if !split && session.next is .Some(next) {
+            keys.push(ManifestKey { run, session: next.manifest.session.clone(), take: next.manifest.take_index })
+        }
+    }
+    if keys.is_empty() { return }
+    // Seal every key before waiting so a canceled next take cannot start a
+    // live write while we wait on the current take.
+    let waiting: Vec<ManifestKey> = []
+    for k in keys {
+        if seal_manifest_key(b, k.run, k.take) {
+            waiting.push(k.clone())
+        }
+    }
+    for k in waiting {
+        if !wait_manifest_idle(b, k.run, k.take, MANIFEST_SEAL_WAIT_MS) {
+            mark_manifest_busy(mut s.pending_manifests, k.run, k.session, k.take)
+        }
+    }
+}
+
+// Refreshes `s.pending_manifests.busy` from the writer's `in_flight` marker
+// and immediately flushes deferred final manifests once their take goes idle.
+priv fn sync_manifest_busy(mut s: Server, b: Bridge) needs { Host, std.sys.Fs, mediaio.Storage } {
+    if s.pending_manifests.busy.is_empty() { return }
+    let before = s.pending_manifests.busy.len()
+    let cur = b.manifest.with { slot => slot.in_flight.clone() }
+    s.pending_manifests.busy.retain { k =>
+        cur is .Some(active) && manifest_run_eq(active, k.run, k.take)
+    }
+    if s.pending_manifests.busy.len() < before {
+        retry_final_manifests(mut s)
+    }
+}
+
+// Called after the writer thread has joined.
+priv fn clear_manifest_busy(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
+    if s.pending_manifests.busy.is_empty() { return }
+    s.pending_manifests.busy.clear()
+    retry_final_manifests(mut s)
+}
+
+test "manifest gate drops queued updates, blocks sealed takes, and keeps split and re-record open" {
+    provide { reactor.Reactor.Sim(reactor.Faults {}), Host.Disabled } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        let cover = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cover)
+        let b = bridge(io.waker(), cover)?
+        defer release_bridge(move b)
+
+        assert parse_manifest_delay_ms("") == 0
+        assert parse_manifest_delay_ms("abc") == 0
+        assert parse_manifest_delay_ms(" 250 ") == 250
+        assert parse_manifest_delay_ms("99999") == MANIFEST_DELAY_MAX_MS
+
+        let p1 = "/takes/r/take-1.session.json"
+        let p2 = "/takes/r/take-2.session.json"
+        assert queue_manifest_update(b, ManifestUpdate { run: 1, session: "s1", take: 1, path: p1.clone(), json: "{\"status\":\"recording\"}" })
+        // Sealing (run=1, take=1) drops its queued update and reports not in-flight.
+        assert !seal_manifest_key(b, 1, 1)
+        assert manifest_key_sealed(b, 1, 1)
+        assert begin_live_manifest_persist(b, 1, 1, p1).is_none()
+        assert !begin_live_manifest_sizes(b, 1, 1)
+        // Re-queueing a sealed (run, take) is refused.
+        assert !queue_manifest_update(b, ManifestUpdate { run: 1, session: "s1", take: 1, path: p1.clone(), json: "{}" })
+        // Take 2 of the same run remains writable (split), and survives a
+        // between-takes drop_sealed_manifest_pending and stale take-1 .Persist.
+        assert queue_manifest_update(b, ManifestUpdate { run: 1, session: "s1", take: 2, path: p2.clone(), json: "{\"take\":2}" })
+        drop_sealed_manifest_pending(b)
+        assert begin_live_manifest_persist(b, 1, 1, p1).is_none()
+        assert begin_live_manifest_persist(b, 1, 2, p2) == .Some("{\"take\":2}")
+        assert !end_live_manifest(b, 1, 2)
+        // Re-recording a deleted take 1 in the same project (same session id
+        // and path, new monotonic run=2) is not blocked by run 1's seal.
+        assert !manifest_key_sealed(b, 2, 1)
+        assert begin_live_manifest_sizes(b, 2, 1)
+        assert !end_live_manifest(b, 2, 1)
+        assert queue_manifest_update(b, ManifestUpdate { run: 2, session: "s1", take: 1, path: p1.clone(), json: "{\"run\":2}" })
+        assert begin_live_manifest_persist(b, 2, 1, p1) == .Some("{\"run\":2}")
+        assert !end_live_manifest(b, 2, 1)
+    }
+}
+
+test "manifest gate defers final and emergency manifests until an in-flight live write finishes" {
+    provide { reactor.Reactor.Sim(reactor.Faults {}), Host.Disabled, std.sys.MemFs, mediaio.Sim } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        let cover = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cover)
+        let b = bridge(io.waker(), cover)?
+        defer release_bridge(move b)
+
+        std.sys.Fs.make_dir_all("/takes/run")?
+        let s = hotkeys_test_server(r##"{"version":1,"name":"Gate","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#000000"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"##)?
+        let path = "/takes/run/take-1.session.json"
+        let live = isocast.proto.Manifest {
+            version: 1, session: "sess-1", take_index: 1, folder: "/takes/run",
+            setup: "Gate", started_at: "2026-01-01T00:00:00.000Z", host_time_ns: 0, status: "recording",
+        }
+        let live_json = isocast.proto.encode_manifest_bounded(live) ?? fail fault("encode live")
+        assert queue_manifest_update(b, ManifestUpdate { run: 7, session: "sess-1", take: 1, path: path.clone(), json: live_json.clone() })
+        // Writer begins the in-flight .Persist (past the point of no return).
+        let taken = begin_live_manifest_persist(b, 7, 1, path)
+        assert taken.is_some()
+
+        // Control seals (run=7, take=1) while writer is stalled; bounded wait returns false (no hang).
+        assert seal_manifest_key(b, 7, 1)
+        assert !wait_manifest_idle(b, 7, 1, MANIFEST_SEAL_WAIT_MS)
+        mark_manifest_busy(mut s.pending_manifests, 7, "sess-1", 1)
+
+        let final_m = live.clone()
+        final_m.status = "failed"
+        // Deferred instead of writing ahead of the in-flight live write.
+        assert !save_final_manifest(mut s, final_m)
+        assert s.pending_manifests.items.len() == 1
+        // Retries stay suppressed while busy and do not double backoff.
+        retry_one_final_manifest(mut s)
+        assert s.pending_manifests.items.len() == 1 && s.pending_manifests.backoff_ms == FINAL_MANIFEST_RETRY_MS
+        retry_final_manifests(mut s)
+        assert s.pending_manifests.items.len() == 1
+        sync_manifest_busy(mut s, b)
+        assert s.pending_manifests.items.len() == 1
+
+        // Emergency stop updates the deferred manifest in place to "interrupted".
+        let report = isocast.proto.object([("takes", isocast.proto.array([isocast.proto.string(path)]))])
+        mark_takes_interrupted(mut s, "sess-1", report, "emergency test")
+        assert s.pending_manifests.items.len() == 1
+
+        // Writer now finishes its stale "recording" atomic write and clears in_flight.
+        atomic(path, live_json)?
+        assert end_live_manifest(b, 7, 1)
+
+        // Control observes idle and flushes the deferred terminal manifest after the stale write.
+        sync_manifest_busy(mut s, b)
+        assert s.pending_manifests.busy.is_empty()
+        assert s.pending_manifests.items.is_empty()
+        let saved = read_bounded_regular(path, MAX_MANIFEST_BYTES) ?? ""
+        let doc = std.json.Value.parse(saved) ?? .Null
+        assert isocast.proto.text(doc, "status", "") == "interrupted"
+        // No subsequent live write can start for the sealed (run, take).
+        assert !begin_live_manifest_sizes(b, 7, 1)
+    }
+}

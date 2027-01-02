@@ -6,15 +6,18 @@ priv const WEB_CSS: str = "body { background-color: rgba(0, 0, 0, 0); margin: 0p
 priv struct PageSpec {
     id: str, width: u32, height: u32, fps: u32, flags: u32, line: str, host: str = "",
     unload: bool, refresh: bool, iso: bool, outside_roots: bool = false, incarnation: u64 = 0, resolved: str = "",
-    owner: str = "", owner_gen: u64 = 0,
+    owner: str = "", owner_gen: u64 = 0, slot: u32 = EXT_NONE,
 }
 priv struct WebPage {
     spec: PageSpec, slot: u32, pixels: Vec<u8>, token: frame.Token,
     hidden: i64 = 0, loaded: bool = true, generation: u64 = 0, epoch: u64 = 0,
-    pts: i64 = 0, opened: i64 = 0, started: bool = false, state: u32 = 0,
+    pts: i64 = 0, opened: i64 = 0, started: bool = false, failed: bool = false, upload_warned: bool = false, state: u32 = 0,
 }
 priv struct External {
     pages: Vec<WebPage> = [], inputs: Vec<IngressPicture> = [],
+    slots: Vec<(str, u32)> = [], skipped_ids: Vec<str> = [],
+    iso_retry_session: u64 = 0, iso_rejected_session: u64 = 0, iso_wait_from: i64 = 0,
+    windows: bool = false,
 }
 
 priv fn browser_page(row: std.json.Value, roots: isocast.library.Roots, cfg: Settings, restricted: bool, plugin: bool)
@@ -316,6 +319,95 @@ priv fn web_slot(setup: isocast.proto.Setup, id: str) -> u32 {
     EXT_NONE
 }
 
+/// Keep surviving browser source IDs (enabled or disabled) on their existing
+/// native slots (0..32) across live edits so adding or removing an earlier
+/// browser never retires or restarts an unchanged sibling or ISO browser.
+priv fn sync_browser_slots(mut slots: Vec<(str, u32)>, setup: isocast.proto.Setup) {
+    slots.retain { pair => setup.sources.any { src => src.kind == "browser" && src.id == pair.0 } }
+    for src in setup.sources {
+        if src.kind != "browser" { continue }
+        if (slots.any { pair => pair.0 == src.id }) { continue }
+        for cand in 0u32..32u32 {
+            if !(slots.any { pair => pair.1 == cand }) {
+                slots.push((src.id.clone(), cand))
+                break
+            }
+        }
+    }
+}
+
+priv fn browser_slot_for(slots: [(str, u32)], setup: isocast.proto.Setup, id: str) -> u32 {
+    if slots.is_empty() { return web_slot(setup, id) }
+    for pair in slots {
+        if pair.0 == id { return pair.1 }
+    }
+    EXT_NONE
+}
+
+priv fn apply_browser_slots(mut m: Mixer, setup: isocast.proto.Setup, slots: [(str, u32)]) {
+    if slots.is_empty() { return }
+    for v in mut m.voices {
+        if v.external < 32 || (setup.sources.any { src => src.kind == "browser" && src.id == v.name }) {
+            let ws = browser_slot_for(slots, setup, v.name)
+            v.external = if ws < 32 { ws } else { EXT_NONE }
+        }
+    }
+}
+
+priv fn browser_slots_of(m: Mixer) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    for v in m.voices {
+        if v.external < 32 { out.push((v.name.clone(), v.external)) }
+    }
+    out
+}
+
+priv fn copy_browser_slots(mut dst: Mixer, src: Mixer) {
+    for v in mut dst.voices {
+        if v.external >= 32 { continue }
+        if (src.voices.find_index { sv => sv.name == v.name && sv.external < 32 }) is .Some(i) {
+            v.external = src.voices[i].external
+        }
+    }
+}
+
+priv fn other_output_active(d: Demand) -> bool {
+    d.live || d.broadcast || d.portrait_live || d.replaying || d.replay_mask != 0u16
+}
+
+priv fn required_iso_browsers(setup: isocast.proto.Setup) -> Vec<str> {
+    let out: Vec<str> = []
+    // Read live setup.raw rather than the worker's startup-only typed
+    // setup.recording.iso (which is not refreshed during replay-only edits).
+    let iso = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "iso")
+    let iso_on = isocast.proto.flag(iso, "enabled", false)
+    let iso_ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "browser" || !isocast.proto.flag(row, "enabled", true) { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if !id.is_empty() && (isocast.proto.flag(row, "iso", false) || (iso_on && iso_ids.contains(id))) {
+            if !out.contains(id) { out.push(id) }
+        }
+    }
+    out
+}
+
+priv fn external_gpu_lost(windows: bool) -> bool needs { Host } {
+    windows && !Host.os_rpc("gpu_removed", "").is_empty()
+}
+
+priv fn reject_iso_browser_start(b: Bridge, mut x: External, d: Demand, msg: str) -> bool
+    needs { Host, reactor.Reactor } fails { Fault } {
+    if !external_gpu_lost(x.windows) && other_output_active(d) {
+        x.iso_rejected_session = d.session
+        // Take-only rejection keeps an already-running stream or replay buffer
+        // alive and reports engine_error rather than blaming storage.
+        notice(b, start_rejected(msg))
+        return false
+    }
+    fail fault(msg)
+}
+
 priv fn close_external(mut x: External) needs { Host, Surfaces } {
     for p in x.pages { retire_page(p) }
     x.pages.clear()
@@ -486,14 +578,16 @@ priv fn shared_browser_data(v: std.json.Value) -> std.json.Value { redact_shared
 // The media worker never resolves a path against an old root snapshot.
 priv struct Publication {
     version: u64 = 0, roots_rev: u64 = 0, json: str = "", pages: Vec<PageSpec> = [],
+    browser_slots: Vec<(str, u32)> = [],
     hidden: Vec<isocast.proto.HiddenApp> = [], vst2_filters: Vec<Vst2Spec> = [],
 }
 
-priv fn publish_setup(b: Bridge, s: Server) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn publish_setup(b: Bridge, mut s: Server) needs { std.sys.Fs, std.sys.Stdio } {
+    sync_browser_slots(mut s.browser_slots, s.ctl.setup)
     let filtered = filter_plugin_media_raw(s, render_setup_raw(s, .LocalPerson { by: "local" }))
     let update = Publication { version: s.demand.version, roots_rev: s.demand.roots_rev,
-        json: filtered.encode(), hidden: all_hidden_apps(s),
-        vst2_filters: enabled_vst2_specs(s) }
+        json: filtered.encode(), browser_slots: s.browser_slots.clone(),
+        hidden: all_hidden_apps(s), vst2_filters: enabled_vst2_specs(s) }
     for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
         if isocast.proto.text(row, "kind", "") != "browser" || !isocast.proto.flag(row, "enabled", true) { continue }
         let page = publish_browser_page(s, row) catch { e => {
@@ -501,6 +595,7 @@ priv fn publish_setup(b: Bridge, s: Server) needs { std.sys.Fs, std.sys.Stdio } 
             continue
         } }
         page.incarnation = mute_source_incarnation(s.mutes, page.id)
+        page.slot = browser_slot_for(s.browser_slots.view_of(), s.ctl.setup, page.id)
         update.pages.push(page)
     }
     b.setup.with { mut current => current = update.clone() }
@@ -508,30 +603,67 @@ priv fn publish_setup(b: Bridge, s: Server) needs { std.sys.Fs, std.sys.Stdio } 
 
 priv fn prepare_external(mut x: External, setup: isocast.proto.Setup, cfg: Settings, pages: Vec<PageSpec>)
     needs { Host, Surfaces } fails { Fault } {
-    let iso = setup.recording.iso
+    let skipped: Vec<(str, str)> = []
+    prepare_external_inner(mut x, setup, cfg, pages, false, mut skipped)?
+}
+
+priv fn prepare_external_live(b: Bridge, mut x: External, setup: isocast.proto.Setup, cfg: Settings, pages: Vec<PageSpec>, soft: bool)
+    needs { Host, Surfaces, reactor.Reactor } fails { Fault } {
+    let skipped: Vec<(str, str)> = []
+    prepare_external_inner(mut x, setup, cfg, pages, soft, mut skipped)?
+    for (id, why) in skipped {
+        input_notice(b, id, 3)
+        warning_notice(b, "$id: $why")
+    }
+}
+
+priv fn prepare_external_inner(mut x: External, setup: isocast.proto.Setup, cfg: Settings, pages: Vec<PageSpec>,
+    soft: bool, mut skipped: Vec<(str, str)>) needs { Host, Surfaces } fails { Fault } {
+    let iso = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "iso")
     let ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
     let keep: Vec<u32> = []
     let bytes = 0u64
+    x.windows = cfg.os == "windows"
+    x.skipped_ids.clear()
     for page in pages {
         let spec = page.clone()
-        let slot = web_slot(setup, spec.id)
+        let slot = if spec.slot < 32 { spec.slot } else { browser_slot_for(x.slots.view_of(), setup, spec.id) }
         spec.iso = spec.iso || (isocast.proto.flag(iso, "enabled", false) && ids.contains(spec.id))
         let len = spec.width.to_u64()*spec.height.to_u64()*4
+        if slot >= 32 || bytes.saturating_add(len) > 268435456 {
+            if soft { skipped.push((spec.id.clone(), "browser: limit of 32 sources or 64 megapixels")); continue }
+            fail fault("browser: limit of 32 sources or 64 megapixels")
+        }
         bytes += len
-        if slot >= 32 || bytes > 268435456 { fail fault("browser: limit of 32 sources or 64 megapixels") }
-        keep.push(slot)
         if (x.pages.find_index { page => page.slot == slot }) is .Some(j) {
             let old = x.pages[j].spec
             if old.id == spec.id && old.width == spec.width && old.height == spec.height && old.fps == spec.fps &&
-                old.flags == spec.flags && old.line == spec.line && old.incarnation == spec.incarnation && old.owner == spec.owner && old.owner_gen == spec.owner_gen { x.pages[j].spec = spec; continue }
+                old.flags == spec.flags && old.line == spec.line && old.incarnation == spec.incarnation && old.owner == spec.owner && old.owner_gen == spec.owner_gen {
+                keep.push(slot)
+                x.pages[j].spec = spec
+                continue
+            }
             retire_page(x.pages[j])
             let _ = x.pages.swap_remove(j) ?? fail fault("browser: missing page slot")
         }
         let bank = (19700u32+slot).to_u16()
         let token = frame.Token.new(bank, 0, 1)
-        Surfaces.alloc_bank(bank, 1, spec.width, spec.height, .Bgra8, frame.ColorInfo.bt709()) ?? fail fault("browser: surface allocation")
-        Surfaces.activate(token) ?? { Surfaces.free_bank(bank) ?? (); fail fault("browser: surface lease") }
+        if (try Surfaces.alloc_bank(bank, 1, spec.width, spec.height, .Bgra8, frame.ColorInfo.bt709())).is_err() {
+            bytes -= len
+            if soft && windows_gpu_loss_reason(cfg).is_empty() { skipped.push((spec.id.clone(), "browser: surface allocation")); continue }
+            fail fault("browser: surface allocation")
+        }
+        if (try Surfaces.activate(token)).is_err() {
+            Surfaces.free_bank(bank) ?? ()
+            bytes -= len
+            if soft && windows_gpu_loss_reason(cfg).is_empty() { skipped.push((spec.id.clone(), "browser: surface lease")); continue }
+            fail fault("browser: surface lease")
+        }
+        keep.push(slot)
         x.pages.push(WebPage { spec, slot, token, pixels: Vec.zeroed_u8(len) })
+    }
+    for (sid, _) in skipped {
+        if !x.skipped_ids.contains(sid) { x.skipped_ids.push(sid.clone()) }
     }
     for p in x.pages { if !keep.contains(p.slot) { retire_page(p) } }
     x.pages.retain { p => keep.contains(p.slot) }
@@ -583,18 +715,49 @@ priv fn web_visible(setup: isocast.proto.Setup, d: Demand, p: WebPage) -> bool {
     false
 }
 
-priv fn poll_external(b: Bridge, mut x: External, setup: isocast.proto.Setup, d: Demand, origin: i64, due: i64, starting: bool)
+priv fn poll_external(b: Bridge, mut x: External, setup: isocast.proto.Setup, d: Demand, origin: i64, due: i64,
+    starting: bool, pending_start: bool)
     -> bool needs { Host, Surfaces, reactor.Reactor } fails { Fault } {
     let ready = true
     let empty: Vec<u8> = []
+    let pending_rec = pending_start
+    if pending_rec && x.iso_retry_session != d.session {
+        x.iso_retry_session = d.session
+        x.iso_wait_from = due
+        // Give any previously failed ISO browser one fresh open attempt for the new take.
+        for p in mut x.pages {
+            if p.spec.iso && p.failed { p.failed = false }
+        }
+    } else if !d.record {
+        x.iso_wait_from = 0
+    }
+    let soft_any = !starting || d.record || other_output_active(d)
+    let is_win = x.windows
     for p in mut x.pages {
+        if p.failed {
+            if p.generation != d.reload[p.slot.to_u64()] {
+                p.failed = false
+                p.upload_warned = false
+            } else { continue }
+        }
         if !p.started {
             p.opened = due
             // Adopt the slot's current reload generation so a newly opened or
             // replaced page is never told to reload from an older refresh.
             p.generation = d.reload[p.slot.to_u64()]
             p.started = Host.browser_open(p.slot, p.spec.width, p.spec.height, p.spec.fps, p.spec.flags, p.spec.line, origin, ticks())
-            if !p.started { fail fault("browser: cannot start reader") }
+            if !p.started {
+                // During pending or active outputs, treat reader-open failures as
+                // per-source failures; required ISO browsers are gated below so
+                // an already-running stream stays alive when a recording is rejected.
+                if soft_any && !external_gpu_lost(is_win) {
+                    p.failed = true
+                    if p.state != 3 { p.state = 3; input_notice(b, p.spec.id, 3) }
+                    warning_notice(b, "${p.spec.id}: browser: cannot start reader")
+                    continue
+                }
+                fail fault("browser: cannot start reader")
+            }
         }
         let op = 0u32
         if web_visible(setup, d, p) {
@@ -619,15 +782,48 @@ priv fn poll_external(b: Bridge, mut x: External, setup: isocast.proto.Setup, d:
         let pts = Host.browser_frame(p.slot, 0, mut p.pixels)
         if p.epoch != d.epoch || pts < 0 { p.pts = 0 }
         if pts > 0 && !d.covered && (d.edge == 0 || pts >= d.edge) {
-            Surfaces.write_plane(p.token, 0, p.pixels, p.spec.width*4) ?? fail fault("browser: BGRA upload")
+            if (try Surfaces.write_plane(p.token, 0, p.pixels, p.spec.width*4)).is_err() {
+                if !soft_any || external_gpu_lost(is_win) { fail fault("browser: BGRA upload") }
+                p.pts = 0
+                if !p.upload_warned {
+                    p.upload_warned = true
+                    warning_notice(b, "${p.spec.id}: browser: BGRA upload failed")
+                }
+                if p.state != 3 { p.state = 3; input_notice(b, p.spec.id, 3) }
+                continue
+            }
+            p.upload_warned = false
             p.pts = pts
             p.epoch = d.epoch
         }
         let state = if !p.loaded || d.covered { 0u32 } else if p.pts > 0 { 1u32 } else if pts < 0 { 3u32 } else { 6u32 }
         if state != p.state { input_notice(b, p.spec.id, state); p.state = state }
-        if starting && p.spec.iso && p.pts == 0 && !d.covered && d.record {
-            if due-p.opened > 1411200000 { fail fault("browser: no initial ISO picture within 10 s; check isocast-browser") }
+    }
+    if pending_rec && !d.covered {
+        if x.iso_rejected_session == d.session {
             ready = false
+        } else {
+            for id in required_iso_browsers(setup) {
+                let .Some(pi) = (x.pages.find_index { p => p.spec.id == id }) else {
+                    // Pages skipped by publish_setup already warned and keep
+                    // recording; only pages skipped by prepare_external_inner reject.
+                    if !x.skipped_ids.contains(id) { continue }
+                    ready = reject_iso_browser_start(b, mut x, d, "browser: ISO source $id could not start; check isocast-browser")?
+                    break
+                }
+                if x.pages[pi].failed {
+                    ready = reject_iso_browser_start(b, mut x, d, "browser: ISO source $id could not start; check isocast-browser")?
+                    break
+                }
+                if x.pages[pi].pts == 0 {
+                    let wait_from = if x.iso_wait_from != 0 { x.iso_wait_from } else { x.pages[pi].opened }
+                    if due - wait_from > 1411200000 {
+                        ready = reject_iso_browser_start(b, mut x, d, "browser: no initial ISO picture within 10 s; check isocast-browser")?
+                        break
+                    }
+                    ready = false
+                }
+            }
         }
     }
     poll_ingress(mut x.inputs, d, origin, due)
@@ -728,16 +924,20 @@ test "hidden shutdown considers nested scenes, staged preview, extra layouts, IS
 }
 
 @derive(Copy)
-priv struct BrowserSpyState { opens: u32 = 0, reloads: u32 = 0 }
+priv struct BrowserSpyState { opens: u32 = 0, reloads: u32 = 0, open_ok: bool = true, frame_pts: i64 = 0, gpu_removed: bool = false }
 
 priv layer BrowserSpy(state: std.sync.Shared<std.sync.Mutex<BrowserSpyState>>): Host needs { Host } {
     fn browser_open(_i: u32, _w: u32, _h: u32, _fps: u32, _flags: u32, _page: [u8], _origin: i64, _now: i64) -> bool {
-        state.with_mutex { mut st => st.opens += 1 }
-        true
+        state.with_mutex { mut st => { st.opens += 1; st.open_ok } }
     }
     fn browser_frame(_i: u32, op: u32, mut _pixels: [u8]) -> i64 {
-        if op == 1 { state.with_mutex { mut st => st.reloads += 1 } }
-        0
+        state.with_mutex { mut st => {
+            if op == 1 { st.reloads += 1 }
+            if op == 0 { st.frame_pts } else { 0i64 }
+        } }
+    }
+    fn os_rpc(method: str, _params: str) -> str {
+        if method == "gpu_removed" && (state.with_mutex { st => st.gpu_removed }) { "D3D11 device removed" } else { "" }
     }
     ..
 }
@@ -757,13 +957,190 @@ test "newly opened browser page adopts slot reload generation without stray relo
         let x = External { pages: [WebPage { spec, slot: 0, pixels: Vec.zeroed_u8(320 * 180 * 4), token: frame.Token.new(19700, 0, 1) }] }
         let d = Demand {}
         d.reload[0] = 2
-        let _ = poll_external(b, mut x, setup, d, 0, 1000, false)?
+        let _ = poll_external(b, mut x, setup, d, 0, 1000, false, false)?
         let st1 = spy.with_mutex { st => st }
         assert st1.opens == 1 && st1.reloads == 0 && x.pages[0].generation == 2
         d.reload[0] = 3
-        let _ = poll_external(b, mut x, setup, d, 0, 2000, false)?
+        let _ = poll_external(b, mut x, setup, d, 0, 2000, false, false)?
         let st2 = spy.with_mutex { st => st }
         assert st2.opens == 1 && st2.reloads == 1 && x.pages[0].generation == 3
+    }
+    // While an output is active (starting == false), a failed browser_open marks
+    // the page failed without aborting the media thread; reload retries it.
+    provide { Host.Disabled, Surfaces.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let spec = PageSpec { id: "page", width: 320, height: 180, fps: 30, flags: 0, line: "page url 68747470733a2f2f6578616d706c652e696e76616c69642f \n", unload: false, refresh: false, iso: false }
+        let x = External { pages: [WebPage { spec, slot: 0, pixels: Vec.zeroed_u8(320 * 180 * 4), token: frame.Token.new(19700, 0, 1) }] }
+        let d = Demand { record: true, session: 1 }
+        assert poll_external(b, mut x, setup, d, 0, 1000, false, false)?
+        assert x.pages[0].failed && !x.pages[0].started && x.pages[0].state == 3
+        // Pending recording with a non-ISO browser failure also stays alive.
+        let x_pend = External { pages: [WebPage { spec: x.pages[0].spec.clone(), slot: 0, pixels: Vec.zeroed_u8(320 * 180 * 4), token: frame.Token.new(19700, 0, 1) }] }
+        assert poll_external(b, mut x_pend, setup, d, 0, 1000, true, true)?
+        assert x_pend.pages[0].failed
+        // Idle startup (no pending/active output) still reports the fault.
+        let x_idle = External { pages: [WebPage { spec: x.pages[0].spec.clone(), slot: 0, pixels: Vec.zeroed_u8(320 * 180 * 4), token: frame.Token.new(19700, 0, 1) }] }
+        assert (try poll_external(b, mut x_idle, setup, Demand {}, 0, 1000, true, false)).is_err()
+        // Required ISO browser: previously failed or skipped page is rejected at recording start;
+        // without a stream it faults, and with a running stream it emits a take-only failure.
+        let iso_setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"browser","id":"page","url":"https://example.invalid/","iso":true}],"scenes":[{"id":"main","items":[{"source":"page"}]}],"recording":{"program":{"enabled":true}}}"#)?
+        let iso_spec = PageSpec { id: "page", width: 320, height: 180, fps: 30, flags: 0, line: "page url 68747470733a2f2f6578616d706c652e696e76616c69642f \n", unload: false, refresh: false, iso: true }
+        let x_iso = External { pages: [WebPage { spec: iso_spec.clone(), slot: 0, pixels: Vec.zeroed_u8(320 * 180 * 4), token: frame.Token.new(19700, 0, 1), failed: true }] }
+        assert (try poll_external(b, mut x_iso, iso_setup, Demand { record: true, session: 2 }, 0, 1000, true, true)).is_err()
+        let x_iso_live = External { pages: [WebPage { spec: iso_spec, slot: 0, pixels: Vec.zeroed_u8(320 * 180 * 4), token: frame.Token.new(19700, 0, 1), failed: true }] }
+        assert !poll_external(b, mut x_iso_live, iso_setup, Demand { record: true, session: 3, live: true }, 0, 1000, true, true)?
+        assert x_iso_live.iso_rejected_session == 3
+        let x_skipped = External { skipped_ids: ["page"] }
+        assert !poll_external(b, mut x_skipped, iso_setup, Demand { record: true, session: 4, broadcast: true }, 0, 1000, true, true)?
+        assert x_skipped.iso_rejected_session == 4
+        assert (try poll_external(b, mut x_skipped, iso_setup, Demand { record: true, session: 5 }, 0, 1000, true, true)).is_err()
+        // A page omitted by publish_setup (not in skipped_ids) still allows recording to start.
+        let x_pub_skipped = External {}
+        assert poll_external(b, mut x_pub_skipped, iso_setup, Demand { record: true, session: 6, broadcast: true }, 0, 1000, true, true)?
+        assert x_pub_skipped.iso_rejected_session == 0
+        assert poll_external(b, mut x_pub_skipped, iso_setup, Demand { record: true, session: 7 }, 0, 1000, true, true)?
+    }
+    // Reload retries a previously failed page and succeeds once Host.browser_open works;
+    // a new recording session also retries a previously failed ISO page.
+    let spy2 = std.sync.Shared.new_mutex(BrowserSpyState {})
+    defer std.sync.Shared.release_mutex(move spy2)
+    provide { Host.Disabled, BrowserSpy(spy2), Surfaces.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let spec = PageSpec { id: "page", width: 320, height: 180, fps: 30, flags: 0, line: "page url 68747470733a2f2f6578616d706c652e696e76616c69642f \n", unload: false, refresh: false, iso: false }
+        let x = External { pages: [WebPage { spec, slot: 0, pixels: Vec.zeroed_u8(320 * 180 * 4), token: frame.Token.new(19700, 0, 1), failed: true, generation: 1 }] }
+        let d = Demand { record: true, session: 1 }
+        d.reload[0] = 1
+        assert poll_external(b, mut x, setup, d, 0, 1000, false, false)?
+        assert x.pages[0].failed && (spy2.with_mutex { st => st.opens }) == 0
+        d.reload[0] = 2
+        assert poll_external(b, mut x, setup, d, 0, 2000, false, false)?
+        assert !x.pages[0].failed && x.pages[0].started && (spy2.with_mutex { st => st.opens }) == 1
+    }
+    // Stable browser slots: removing a preceding (disabled) browser keeps the
+    // surviving ISO browser on slot 1 for pages, audio voices, and retained_slots.
+    let s1 = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"browser","id":"a","url":"https://a.invalid/","enabled":false},{"kind":"browser","id":"b","url":"https://b.invalid/","iso":true}],"scenes":[{"id":"main","items":[]}]}"#)?
+    let s2 = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"browser","id":"b","url":"https://b.invalid/","iso":true}],"scenes":[{"id":"main","items":[]}]}"#)?
+    let s3 = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"browser","id":"b","url":"https://b.invalid/","iso":true},{"kind":"browser","id":"c","url":"https://c.invalid/"}],"scenes":[{"id":"main","items":[]}]}"#)?
+    let bslots: Vec<(str, u32)> = []
+    sync_browser_slots(mut bslots, s1)
+    assert browser_slot_for(bslots.view_of(), s1, "a") == 0 && browser_slot_for(bslots.view_of(), s1, "b") == 1
+    let m1 = mixer(s1, [], 0)?
+    apply_browser_slots(mut m1, s1, bslots.view_of())
+    sync_browser_slots(mut bslots, s2)
+    assert browser_slot_for(bslots.view_of(), s2, "b") == 1
+    let m2 = mixer(s2, [], 0)?
+    apply_browser_slots(mut m2, s2, bslots.view_of())
+    assert m2.voices[0].name == "b" && m2.voices[0].external == 1
+    let ret = retained_slots_with(m1, s2, [], bslots.view_of())
+    assert ret[1] == .Some(0u64)
+    sync_browser_slots(mut bslots, s3)
+    assert browser_slot_for(bslots.view_of(), s3, "b") == 1 && browser_slot_for(bslots.view_of(), s3, "c") == 0
+
+    // R2b-1: coalesced A/B slot swap with identical setup JSON updates voice
+    // slots before identity comparison (dropping stale voice state) and fails
+    // closed in retained_slots_with if a remix fails.
+    let ab = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"browser","id":"a","url":"https://a.invalid/"},{"kind":"browser","id":"b","url":"https://b.invalid/","audio":{"muted":true}}],"scenes":[{"id":"main","items":[]}]}"#)?
+    let slots_ab: Vec<(str, u32)> = [("a", 0u32), ("b", 1u32)]
+    let slots_ba: Vec<(str, u32)> = [("b", 0u32), ("a", 1u32)]
+    assert slots_ab != slots_ba
+    let mab = mixer(ab, [], 0)?
+    apply_browser_slots(mut mab, ab, slots_ab.view_of())
+    mab.voices[0].active = true
+    mab.voices[0].last = 0.5f32
+    mab.voices[1].last = 0.25f32
+    // Unchanged slot mapping carries voice state.
+    let mab_same = mab.clone()
+    remix_with_slots(mut mab_same, ab, [], [], slots_ab.view_of())?
+    assert mab_same.voices[0].external == 0 && mab_same.voices[0].last == 0.5f32
+    // Fail-closed retained mapping before remix succeeds.
+    let ret_swap = retained_slots_with(mab, ab, [], slots_ba.view_of())
+    assert ret_swap[0].is_none() && ret_swap[1].is_none()
+    // Swapped slot mapping moves a->1, b->0 and does NOT carry old slot's state.
+    remix_with_slots(mut mab, ab, [], [], slots_ba.view_of())?
+    assert mab.voices[0].name == "a" && mab.voices[0].external == 1 && !mab.voices[0].active && mab.voices[0].last == 0.0f32
+    assert mab.voices[1].name == "b" && mab.voices[1].external == 0 && mab.voices[1].last == 0.0f32
+
+    // R2b-2: required_iso_browsers reads live setup.raw.recording.iso, never
+    // the worker's stale startup-only typed setup.recording.iso.
+    let stale_on = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"browser","id":"guest","url":"https://g.invalid/"}],"scenes":[{"id":"main","items":[]}],"recording":{"program":{"enabled":true},"iso":{"enabled":false,"sources":[]}}}"#)?
+    stale_on.recording.iso = isocast.proto.parse_json(r#"{"enabled":true,"sources":["guest"]}"#)?
+    assert required_iso_browsers(stale_on).is_empty()
+    let stale_off = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"kind":"browser","id":"guest","url":"https://g.invalid/"}],"scenes":[{"id":"main","items":[]}],"recording":{"program":{"enabled":true},"iso":{"enabled":true,"sources":["guest"]}}}"#)?
+    stale_off.recording.iso = .Null
+    assert required_iso_browsers(stale_off) == ["guest"]
+
+    // R2b-3 + NB1: during finalization (starting == true, d.record == true,
+    // pending_start == false), a failed ISO browser does NOT reject the take;
+    // when pending_start == true alongside a stream, it emits StartRejected (not Failed{disk:true}).
+    provide { Host.Disabled, Surfaces.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let gspec = PageSpec { id: "guest", width: 320, height: 180, fps: 30, flags: 0, line: "guest url 68747470733a2f2f672e696e76616c69642f \n", unload: false, refresh: false, iso: true }
+        let xf = External { pages: [WebPage { spec: gspec, slot: 0, pixels: Vec.zeroed_u8(320 * 180 * 4), token: frame.Token.new(19700, 0, 1), failed: true }] }
+        let df = Demand { record: true, session: 7, live: true }
+        assert poll_external(b, mut xf, stale_off, df, 0, 1000, true, false)?
+        assert xf.iso_retry_session == 0 && xf.iso_rejected_session == 0
+        assert b.notes.try_recv().is_err()
+        // Stale-on (cleared in setup.raw) allows a new pending start even when skipped_ids contains it.
+        let xe = External { skipped_ids: ["guest"] }
+        assert poll_external(b, mut xe, stale_on, Demand { record: true, session: 8, live: true }, 0, 2000, true, true)?
+        // Stale-off (enabled in setup.raw) rejects a new pending start with StartRejected.
+        assert !poll_external(b, mut xf, stale_off, Demand { record: true, session: 9, live: true }, 0, 3000, true, true)?
+        assert xf.iso_rejected_session == 9
+        let saw_rej = false
+        let saw_disk_fail = false
+        while b.notes.try_recv() is .Ok(n) {
+            if n is .StartRejected { .. } { saw_rej = true }
+            if n is .Failed { disk: true, .. } { saw_disk_fail = true }
+        }
+        assert saw_rej && !saw_disk_fail
+    }
+
+    // Windows GPU loss must propagate as a Fault (for windows_gpu_loss_or_fail),
+    // never be swallowed as a per-source browser failure or StartRejected.
+    let gspy = std.sync.Shared.new_mutex(BrowserSpyState { open_ok: false, gpu_removed: true })
+    defer std.sync.Shared.release_mutex(move gspy)
+    provide { Host.Disabled, BrowserSpy(gspy), Surfaces.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let wcfg = Settings { os: "windows", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let spec = PageSpec { id: "page", width: 320, height: 180, fps: 30, flags: 0, line: "page url 68747470733a2f2f6578616d706c652e696e76616c69642f \n", unload: false, refresh: false, iso: false }
+        let xw = External { windows: true }
+        let sk: Vec<(str, str)> = []
+        assert (try prepare_external_inner(mut xw, setup, wcfg, [spec.clone()], true, mut sk)).is_err()
+        assert sk.is_empty()
+        let dl = Demand { record: true, session: 1, live: true }
+        let xo = External { windows: true, pages: [WebPage { spec: spec.clone(), slot: 0, pixels: Vec.zeroed_u8(320 * 180 * 4), token: frame.Token.new(19700, 0, 1) }] }
+        assert (try poll_external(b, mut xo, setup, dl, 0, 1000, false, false)).is_err()
+        assert !xo.pages[0].failed
+        gspy.with_mutex { mut st => { st.open_ok = true; st.frame_pts = 100 } }
+        let xu = External { windows: true, pages: [WebPage { spec, slot: 0, pixels: Vec.zeroed_u8(320 * 180 * 4), token: frame.Token.new(19700, 0, 1), started: true, loaded: true }] }
+        assert (try poll_external(b, mut xu, setup, dl, 0, 2000, false, false)).is_err()
+        assert !xu.pages[0].upload_warned
+        let xs = External { windows: true, skipped_ids: ["guest"] }
+        assert (try poll_external(b, mut xs, stale_off, Demand { record: true, session: 2, live: true }, 0, 3000, true, true)).is_err()
+        assert xs.iso_rejected_session == 0 && b.notes.try_recv().is_err()
     }
 }
 
