@@ -525,7 +525,7 @@ try {
                     'frame\iosurface', 'compositor\metal', 'audiograph\coreaudio',
                     'codec\vt', 'codec\audiotoolbox', 'capture\sck', 'capture\avf',
                     'display\calayer', 'typeset\coretext', 'secrets\keychain',
-                    'frame\dmabuf', 'codec\nvenc', 'codec\vaapi',
+                    'frame\dmabuf', 'codec\nvenc\package.blood', 'codec\nvenc\live.blood', 'codec\nvenc\native', 'codec\vaapi',
                     'compositor\vulkan', 'audiograph\pipewire', 'capture\v4l2',
                     'capture\pipewire', 'display\wayland', 'secrets\secretservice', 'typeset\pango'
                 )) {

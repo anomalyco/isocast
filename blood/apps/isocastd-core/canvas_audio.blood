@@ -107,7 +107,7 @@ priv struct CanvasMixOut {
 priv struct StreamBusState {
     shared_mask: u16 = 0,
     owned_mask: u16 = 0,
-    join_from: [i64; 9] = [0; 9],
+    join_from: [i64; 9] = [std.i64.MIN; 9],
     outs: Vec<CanvasMixOut> = [],
     main_gen: u64 = 1,
     next_gen: u64 = 2,
@@ -830,11 +830,7 @@ priv fn sync_stream_audio_demand(mut s: Server) {
         let kbps = effective_aac_kbps(s.cfg.os, d.spec.audio_bitrate_kbps).to_u16()
         add_stream_audio_need(mut list, mut len, ci.to_u8(), kbps, d.vod, true)
     }
-    if s.demand.replaying {
-        let kbps = effective_aac_kbps(s.cfg.os, s.ctl.setup.stream.audio_bitrate_kbps).to_u16()
-        add_stream_audio_need(mut list, mut len, 0u8, kbps, false, true)
-        active_bits |= 1u16
-    }
+    add_replay_audio_needs(s, mut list, mut len, mut active_bits)
     if s.portrait.is_some() && s.demand.portrait_live {
         if portrait_stream(s.ctl.setup) is .Some(pst) {
             if canvas_index_for(s.ctl.setup, "vertical") is .Some(ci) {
@@ -895,6 +891,7 @@ priv fn fail_stream_audio_routes(mut s: Server, canvas_mask: u16, kbps: u16, arc
         d.reason_code = "encoder_failed"
         d.stop = true
         d.state = "failed"
+        d.last_error = msg.clone()
         if d.up.take() is .Some(u) {
             u.failed = true
             d.up = .Some(u)
@@ -912,6 +909,7 @@ priv fn fail_stream_audio_routes(mut s: Server, canvas_mask: u16, kbps: u16, arc
             }
         }
     }
+    if !archive { fail_replay_audio_buffers(mut s, canvas_mask, kbps) }
     sync_stream_audio_demand(mut s)
 }
 
@@ -985,12 +983,11 @@ priv fn count_encoder_sessions(setup: isocast.proto.Setup, os: str, active_monit
             }
         }
         if c.stream.is_object() {
-            let dests = isocast.proto.items(isocast.proto.get(c.stream, "destinations"))
-            if isocast.proto.flag(c.stream, "enabled", true) || (dests.any { d => isocast.proto.flag(d, "enabled", true) }) {
-                video += 1
-            }
+            if extra_canvas_base_stream_enabled(c) { video += 1 }
+            video += extra_canvas_dest_video_count(c)
         }
     }
+    video += disabled_route_video_count(setup, existing, pending)
     video += active_monitors
     if visual_only(setup) { return (video, 0u64) }
     let audio = 3u64 + (if has_source_iso { isocast.control.iso_inputs(setup).len() } else { 0u64 })
@@ -1031,11 +1028,12 @@ priv fn check_stream_session_budget(s: Server, pending: [Publish], legacy_portra
     let active_monitors = 0u64
     for m in s.demand.monitors { if m.viewers > 0 { active_monitors += 1 } }
     let recording = s.ctl.session.is_some() || s.demand.record
-    let (video, audio) = count_encoder_sessions(s.ctl.setup, s.cfg.os, active_monitors,
+    let (video, audio) = count_encoder_sessions_for(s.ctl.setup, s.cfg.os, active_monitors,
         recording, true, s.demand.replaying, s.net.owned_canvases,
         s.net.rec_owned_canvases, s.net.rec_failed_canvases, !s.demand.paused,
         has_explicit_vertical_scene(s.ctl),
-        s.net.routes.view_of(), pending, legacy_portrait || s.portrait.is_some())
+        s.net.routes.view_of(), pending, legacy_portrait || s.portrait.is_some(),
+        s.buffer, s.extra_buffers.view_of(), "", 0u16)
     if s.cfg.os == "windows" {
         let total = video + audio
         if total > MAX_ENCODER_SESSIONS {
@@ -1453,11 +1451,13 @@ priv fn canvas_send_audio_packet(b: Bridge, mut route: Router, p: frame.PacketDe
     fail fault("recording writer queue full")
 }
 
+priv const NO_JOIN_FENCE: i64 = std.i64.MIN
+
 priv fn filter_join_mask(mask: u16, join_from: [i64; 9], pts: i64) -> u16 {
     let out = mask
     for ci in 0..MAX_CANVASES {
         let bit = canvas_bit(ci)
-        if (out & bit) != 0u16 && join_from[ci] != 0 && pts < join_from[ci] {
+        if (out & bit) != 0u16 && pts < join_from[ci] {
             out &= 0xffffu16 ^ bit
         }
     }
@@ -2178,7 +2178,6 @@ priv fn encode_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
     let target = audio_target(m, bus_d, ports, dest, end, drain, final)
     let end_limit: Option<u64> = if final || drain { .Some(end) } else { .None }
     let any_audible = false
-    let zero_join = [0i64; 9]
     while m.cursor < target {
         let at = m.cursor.to_i64()
         let (wet, main_mixed, has_stinger, stinger) = filter_quantum_once(
@@ -2221,7 +2220,7 @@ priv fn encode_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
             for chunk in chunks {
                 for kbps in rates {
                     submit_stream_slot(b, mut route, mut stream_encs, mut failed, mut extra_aac,
-                        ci, archive, kbps, bit, zero_join, false, chunk.samples, chunk.pts, d.epoch)
+                        ci, archive, kbps, bit, st.join_from, true, chunk.samples, chunk.pts, d.epoch)
                 }
             }
         }
@@ -2253,7 +2252,7 @@ priv fn encode_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
                 let _ = stream_encs.try_remove(i)
                 let mask = if slot.owner == 0 { st.shared_mask } else { canvas_bit(slot.owner.to_u64()) }
                 flush_and_close_stream_slot(b, mut route, mut extra_aac, slot,
-                    true, mask, st.join_from, slot.owner == 0, d.epoch)
+                    true, mask, st.join_from, true, d.epoch)
             } else { i += 1 }
         }
         failed.retain { f => f.archive != archive }
@@ -2267,7 +2266,7 @@ priv fn encode_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
         st.outs.clear()
         st.shared_mask = 0
         st.owned_mask = 0
-        st.join_from = [0; 9]
+        st.join_from = [NO_JOIN_FENCE; 9]
         reset_bus_public_state(mut m, mut st.aud, d.epoch)
     }
     any_audible
@@ -2284,17 +2283,87 @@ priv fn capture_shared_seed(st: StreamBusState, stream_encs: [StreamAacSlot],
     SplitSeed { kbps }
 }
 
+/// First AAC PTS (141.12 MHz ticks) a newly joining canvas may receive from
+/// a stream bus. `cursor` trails `bus_samples` by the mix holdback (300 ms
+/// when Cover is configured), so fencing only on `cursor` would deliver
+/// pre-join audio (even from PTS 0 while `cursor == 0`) and anchor the
+/// joining stream's `audio_origin` earlier than its video timeline zero.
+priv fn stream_join_from_pts(was_shared_empty: bool, cursor: u64, bus_samples: u64) -> i64 {
+    let mdct_fence = if !was_shared_empty && cursor > 0 { cursor.saturating_add(2048) } else { 0u64 }
+    let at = std.num.max(mdct_fence, bus_samples)
+    if at == 0 { NO_JOIN_FENCE } else { at.saturating_mul(2940).to_i64() }
+}
+
+/// Keep live and VOD fences aligned to the same wall-clock instant when a
+/// canvas joins both buses together. RTMP pairs live and VOD AAC packets FIFO,
+/// so if one bus was already running (or added a 2048-sample shared MDCT lead)
+/// while the other started later or fresh, both must share the larger lead and
+/// a fresh bus must fence at 0 (dropping negative-PTS priming packets).
+priv fn align_paired_join_from(mut air_join: [i64; 9], mut vod_join: [i64; 9],
+    added_both: u16, air_samples: u64, vod_samples: u64) {
+    if added_both == 0u16 { return }
+    let air_base = air_samples.saturating_mul(2940).to_i64()
+    let vod_base = vod_samples.saturating_mul(2940).to_i64()
+    for ci in 0..MAX_CANVASES {
+        if (added_both & canvas_bit(ci)) == 0u16 { continue }
+        let af = air_join[ci]
+        let vf = vod_join[ci]
+        if af == NO_JOIN_FENCE && vf == NO_JOIN_FENCE { continue }
+        let air_lead = if af == NO_JOIN_FENCE { 0i64 } else { std.num.max(0i64, af.saturating_sub(air_base)) }
+        let vod_lead = if vf == NO_JOIN_FENCE { 0i64 } else { std.num.max(0i64, vf.saturating_sub(vod_base)) }
+        let lead = std.num.max(air_lead, vod_lead)
+        air_join[ci] = air_base.saturating_add(lead)
+        vod_join[ci] = vod_base.saturating_add(lead)
+    }
+}
+
+test "stream_join_from_pts fences held-back pre-join audio, MDCT overlap, and paired VOD joins" {
+    // First canvas starting the bus is unfenced so negative-PTS priming packets pass.
+    assert stream_join_from_pts(true, 0, 0) == NO_JOIN_FENCE
+    // Second canvas joining 4 frames (6400 samples) later while cursor is still 0 (300 ms Cover hold).
+    assert stream_join_from_pts(false, 0, 6400) == (6400 * 2940)
+    // Late join at 10 s with 300 ms hold (cursor 465600, bus_samples 480000).
+    assert stream_join_from_pts(false, 465600, 480000) == (480000 * 2940)
+    // Small/zero hold still keeps the 2048-sample MDCT overlap fence on a shared mix.
+    assert stream_join_from_pts(false, 10000, 10000) == (12048 * 2940)
+    // Owned (non-shared) late join fences at bus_samples without adding shared MDCT overlap.
+    assert stream_join_from_pts(true, 10000, 10000) == (10000 * 2940)
+
+    // Both buses starting fresh together remain unfenced (keep matching priming packets).
+    let aj = [NO_JOIN_FENCE; 9]
+    let vj = [NO_JOIN_FENCE; 9]
+    align_paired_join_from(mut aj, mut vj, 1u16, 0, 0)
+    assert aj[0] == NO_JOIN_FENCE && vj[0] == NO_JOIN_FENCE
+    assert filter_join_mask(1u16, vj, -1600 * 2940) == 1u16
+
+    // Late VOD canvas (ci=1) with 300 ms hold: air at 10 s, vod fresh at 0 -> vod fences at 0
+    // (drops negative-PTS priming, keeps pts == 0).
+    aj[1] = stream_join_from_pts(false, 465600, 480000)
+    vj[1] = stream_join_from_pts(true, 0, 0)
+    align_paired_join_from(mut aj, mut vj, 2u16, 480000, 0)
+    assert aj[1] == (480000 * 2940) && vj[1] == 0
+    assert filter_join_mask(2u16, vj, -1024 * 2940) == 0u16
+    assert filter_join_mask(2u16, vj, 0) == 2u16
+
+    // Late VOD canvas (ci=2) with zero hold and different bus start times: shared air (+2048)
+    // vs owned-only vod (+0) -> both advance by the same 2048-sample lead; ci=0 stays untouched.
+    aj[2] = stream_join_from_pts(false, 480000, 480000)
+    vj[2] = stream_join_from_pts(true, 240000, 240000)
+    align_paired_join_from(mut aj, mut vj, 4u16, 480000, 240000)
+    assert aj[2] == (482048 * 2940) && vj[2] == (242048 * 2940)
+    assert aj[0] == NO_JOIN_FENCE && vj[0] == NO_JOIN_FENCE
+}
+
 priv fn reconcile_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
     mut st: StreamBusState, mut stream_encs: Vec<StreamAacSlot>, mut failed: Vec<FailedStreamAac>,
     main_kbps: u16, mut aac: Vec<codec.AudioSession>, mut extra_aac: Vec<Option<codec.AudioSession>>,
-    d: Demand, archive: bool, same_epoch: bool, prev_epoch: u64)
+    d: Demand, archive: bool, same_epoch: bool, prev_epoch: u64, bus_samples: u64)
     needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor } fails { Fault } {
     let cur_mask = active_stream_canvas_mask(d, archive)
     let climit = std.num.min(d.canvas_count.to_u64(), MAX_CANVASES)
     let prev_shared = st.shared_mask
     let prev_join = st.join_from
     let diverged = 0u16
-    let zero_join = [0i64; 9]
 
     // 1. Retire stopped canvases and split off any shared canvas that diverged.
     for ci in 0..MAX_CANVASES {
@@ -2309,16 +2378,17 @@ priv fn reconcile_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
                         let slot = stream_encs[i]
                         let _ = stream_encs.try_remove(i)
                         flush_and_close_stream_slot(b, mut route, mut extra_aac, slot,
-                            same_epoch, bit, zero_join, false, prev_epoch)
+                            same_epoch, bit, st.join_from, true, prev_epoch)
                     } else { i += 1 }
                 }
                 failed.retain { f => !(f.archive == archive && f.owner.to_u64() == ci) }
                 st.outs.retain { o => o.canvas_idx.to_u64() != ci }
                 st.owned_mask &= 0xffffu16 ^ bit
+                st.join_from[ci] = NO_JOIN_FENCE
             }
             if (st.shared_mask & bit) != 0u16 {
                 st.shared_mask &= 0xffffu16 ^ bit
-                st.join_from[ci] = 0
+                st.join_from[ci] = NO_JOIN_FENCE
             }
             continue
         }
@@ -2345,7 +2415,6 @@ priv fn reconcile_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
                 seeds.push(capture_shared_seed(st, stream_encs.view_of(), main_kbps, archive, kbps))
             }
             st.shared_mask &= 0xffffu16 ^ bit
-            st.join_from[ci] = 0
             st.owned_mask |= bit
             diverged |= bit
             let frame = new_aligned_framer(m.cursor, 1u64)?
@@ -2365,11 +2434,12 @@ priv fn reconcile_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
         let ca = if ci < climit { d.canvas_audio[ci] } else { CanvasAudio {} }
         if ci == 0 || (ca.assigned && ca.shares_main) {
             st.shared_mask |= bit
-            // Fence out any pre-join partial frame and AAC MDCT overlap/lookahead
-            // when joining an already-running shared mix.
-            st.join_from[ci] = if !was_shared_empty && m.cursor > 0 { ((m.cursor + 2048) * 2940).to_i64() } else { 0i64 }
+            // Fence out held-back pre-join audio plus any partial frame and
+            // AAC MDCT overlap/lookahead when joining an already-running mix.
+            st.join_from[ci] = stream_join_from_pts(was_shared_empty, m.cursor, bus_samples)
         } else {
             st.owned_mask |= bit
+            st.join_from[ci] = stream_join_from_pts(true, m.cursor, bus_samples)
             let frame = new_aligned_framer(m.cursor, 1u64)?
             st.outs.push(CanvasMixOut { canvas_idx: ci.to_u8(), id_lo: ca.id_lo, id_hi: ca.id_hi, frame, epoch: d.epoch })
         }
@@ -2475,6 +2545,8 @@ priv fn flush_and_reconcile_streams(b: Bridge, mut route: Router, setup: isocast
         }
     }
 
+    let before_vod = bank.vod.shared_mask | bank.vod.owned_mask
+    let before_air = bank.air.shared_mask | bank.air.owned_mask
     if stop_vod {
         if same_epoch {
             let _ = encode_stream_bus(b, mut route, mut clean, mut bank.vod, mut bank.stream_encs,
@@ -2493,7 +2565,7 @@ priv fn flush_and_reconcile_streams(b: Bridge, mut route: Router, setup: isocast
             clear_stinger_cues(mut clean); clear_align(mut clean)
             clean.frame.reset(0, clean.generation) ?? fail fault("reset audio clock")
             bank.vod.outs.clear(); bank.vod.shared_mask = 0; bank.vod.owned_mask = 0
-            bank.vod.join_from = [0; 9]; reset_bus_public_state(mut clean, mut bank.vod.aud, current.epoch)
+            bank.vod.join_from = [NO_JOIN_FENCE; 9]; reset_bus_public_state(mut clean, mut bank.vod.aud, current.epoch)
         }
         vod_frames = 0
         route.archive_from = 0
@@ -2501,7 +2573,7 @@ priv fn flush_and_reconcile_streams(b: Bridge, mut route: Router, setup: isocast
     } else if prev_vod != 0u16 || cur_vod != 0u16 {
         reconcile_stream_bus(b, mut route, mut clean, mut bank.vod, mut bank.stream_encs,
             mut bank.failed_stream_encs, bank.main_stream_kbps, mut aac, mut extra_aac,
-            current, true, same_epoch, previous.epoch)?
+            current, true, same_epoch, previous.epoch, samples(vod_frames, fps))?
     }
 
     if stop_live {
@@ -2522,7 +2594,7 @@ priv fn flush_and_reconcile_streams(b: Bridge, mut route: Router, setup: isocast
             clear_stinger_cues(mut air); clear_align(mut air)
             air.frame.reset(0, air.generation) ?? fail fault("reset audio clock")
             bank.air.outs.clear(); bank.air.shared_mask = 0; bank.air.owned_mask = 0
-            bank.air.join_from = [0; 9]; reset_bus_public_state(mut air, mut bank.air.aud, current.epoch)
+            bank.air.join_from = [NO_JOIN_FENCE; 9]; reset_bus_public_state(mut air, mut bank.air.aud, current.epoch)
         }
         broadcast_frames = 0
         route.clean_from = 0
@@ -2530,8 +2602,12 @@ priv fn flush_and_reconcile_streams(b: Bridge, mut route: Router, setup: isocast
     } else if prev_live != 0u16 || cur_live != 0u16 {
         reconcile_stream_bus(b, mut route, mut air, mut bank.air, mut bank.stream_encs,
             mut bank.failed_stream_encs, bank.main_stream_kbps, mut aac, mut extra_aac,
-            current, false, same_epoch, previous.epoch)?
+            current, false, same_epoch, previous.epoch, samples(broadcast_frames, fps))?
     }
+    let added_vod = (bank.vod.shared_mask | bank.vod.owned_mask) & (0xffffu16 ^ before_vod)
+    let added_air = (bank.air.shared_mask | bank.air.owned_mask) & (0xffffu16 ^ before_air)
+    align_paired_join_from(mut bank.air.join_from, mut bank.vod.join_from,
+        added_vod & added_air, samples(broadcast_frames, fps), samples(vod_frames, fps))
 }
 
 priv fn step_stream_buses(b: Bridge, mut route: Router,
@@ -2542,10 +2618,25 @@ priv fn step_stream_buses(b: Bridge, mut route: Router,
     mut clip_anchors: Vec<ClipAnchor>, slot: i64, due: i64, fps: u32, hold: u64) -> bool
     needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor, ipc.Shm } fails { Fault } {
     let any_audible = false
-    if active_stream_canvas_mask(d, true) != 0u16 {
+    let run_vod = active_stream_canvas_mask(d, true) != 0u16
+    let run_air = active_stream_canvas_mask(d, false) != 0u16
+    let before_vod = bank.vod.shared_mask | bank.vod.owned_mask
+    let before_air = bank.air.shared_mask | bank.air.owned_mask
+    if run_vod {
         reconcile_stream_bus(b, mut route, mut clean, mut bank.vod, mut bank.stream_encs,
             mut bank.failed_stream_encs, bank.main_stream_kbps, mut aac, mut extra_aac,
-            d, true, true, d.epoch)?
+            d, true, true, d.epoch, samples(vod_frames, fps))?
+    }
+    if run_air {
+        reconcile_stream_bus(b, mut route, mut air, mut bank.air, mut bank.stream_encs,
+            mut bank.failed_stream_encs, bank.main_stream_kbps, mut aac, mut extra_aac,
+            d, false, true, d.epoch, samples(broadcast_frames, fps))?
+    }
+    let added_vod = (bank.vod.shared_mask | bank.vod.owned_mask) & (0xffffu16 ^ before_vod)
+    let added_air = (bank.air.shared_mask | bank.air.owned_mask) & (0xffffu16 ^ before_air)
+    align_paired_join_from(mut bank.air.join_from, mut bank.vod.join_from,
+        added_vod & added_air, samples(broadcast_frames, fps), samples(vod_frames, fps))
+    if run_vod {
         clean.tone_base = samples(slot.to_u64(), fps).to_i64() - samples(vod_frames, fps).to_i64()
         audio_floor(mut clean, d, due, vod_frames, fps)
         sync_stinger_audio(mut clean, trans, d, due, vod_frames, fps)
@@ -2557,10 +2648,7 @@ priv fn step_stream_buses(b: Bridge, mut route: Router,
             mut aac, mut extra_aac, mut shm, ports, d, true, samples(vod_frames, fps).saturating_sub(hold), false, false)?
         observe_clip_anchors(clean, mut clip_anchors)
     }
-    if active_stream_canvas_mask(d, false) != 0u16 {
-        reconcile_stream_bus(b, mut route, mut air, mut bank.air, mut bank.stream_encs,
-            mut bank.failed_stream_encs, bank.main_stream_kbps, mut aac, mut extra_aac,
-            d, false, true, d.epoch)?
+    if run_air {
         air.tone_base = samples(slot.to_u64(), fps).to_i64() - samples(broadcast_frames, fps).to_i64()
         audio_floor(mut air, d, due, broadcast_frames, fps)
         sync_stinger_audio(mut air, trans, d, due, broadcast_frames, fps)

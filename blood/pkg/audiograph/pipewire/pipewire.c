@@ -33,6 +33,9 @@ static struct { PW_API(DECLARE) } pw;
 #undef DECLARE
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static bool available;
+#if PW_CHECK_VERSION(1, 0, 5)
+static bool has_buf_time;
+#endif
 
 static void load(void) {
     void *lib = dlopen("libpipewire-0.3.so.0", RTLD_LAZY | RTLD_LOCAL);
@@ -40,6 +43,10 @@ static void load(void) {
 #define BIND(name) if (!(pw.name = dlsym(lib, "pw_" #name))) { dlclose(lib); return; }
     PW_API(BIND)
 #undef BIND
+#if PW_CHECK_VERSION(1, 0, 5)
+    bool (*check_ver)(int, int, int) = dlsym(lib, "pw_check_library_version");
+    has_buf_time = check_ver && check_ver(1, 0, 5);
+#endif
     pw.init(NULL, NULL);
     available = true;
 }
@@ -253,22 +260,70 @@ struct Endpoint {
     Block partial;
     uint32_t offset;
     uint64_t rt_flush_gen;
-    int64_t next_pts;
+    bool have_pts;
+    bool have_block_pts;
+    int64_t last_raw_pts;
+    int64_t last_end_pts;
+    int64_t last_block_pts;
 };
 
 static void xrun(Endpoint *e) { atomic_fetch_add_explicit(&e->xruns, 1, memory_order_relaxed); }
 
-static int64_t capture_time(Endpoint *e) {
-    struct pw_time t = {0};
-    if (!pw.stream_get_time_n(e->stream, &t, sizeof(t)) && t.now > 0) {
-        int64_t start = (int64_t)ticks(t.now);
-        if (t.delay > 0 && t.rate.denom && t.rate.num) {
-            double delay = (double)t.delay * t.rate.num * TICKS / t.rate.denom;
-            if (delay < start) start -= (int64_t)delay;
-        }
-        return start;
+static int64_t apply_pw_delay(uint64_t raw_ns, const struct pw_time *t, bool have_time) {
+    uint64_t raw_ticks = ticks(raw_ns);
+    int64_t start = raw_ticks > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)raw_ticks;
+    if (have_time && t->delay > 0 && t->rate.denom && t->rate.num) {
+        double delay = (double)t->delay * t->rate.num * TICKS / t->rate.denom;
+        if (delay > 0.0 && delay < (double)start) start -= (int64_t)delay;
     }
-    return (int64_t)blood_pw_now();
+    if (have_time && t->buffered > 0 && t->buffered < (uint64_t)(start / STEP)) {
+        start -= (int64_t)(t->buffered * STEP);
+    }
+    return start;
+}
+
+static uint32_t input_frames(const Endpoint *e, const struct pw_buffer *pb) {
+    const struct spa_buffer *b = pb ? pb->buffer : NULL;
+    if (!b || !b->datas || (b->n_datas != 1 && b->n_datas != e->channels)) return 0;
+    bool planar = b->n_datas > 1;
+    uint32_t step = sizeof(float) * (planar ? 1 : e->channels);
+    const struct spa_data *d = &b->datas[0];
+    const struct spa_chunk *c = d->chunk;
+    if (!d->data || !c || (c->flags & SPA_CHUNK_FLAG_CORRUPTED) ||
+        c->offset > d->maxsize || c->size > d->maxsize - c->offset || c->stride < 0) return 0;
+    uint32_t stride = c->stride ? (uint32_t)c->stride : step;
+    if (stride < step || c->size % stride) return 0;
+    return c->size / stride;
+}
+
+/* Without per-buffer pw_buffer.time, t.now (or CLOCK_MONOTONIC) belongs to the
+ * latest queued cycle, so space earlier buffers in a callback burst backward
+ * from it rather than projecting them into the future. */
+static void stamp_burst(int64_t cycle_pts, const uint32_t *frames,
+                        const bool *has_own, int64_t *pts, unsigned count) {
+    bool anchored = false;
+    int64_t cursor = cycle_pts;
+    for (unsigned r = count; r > 0; --r) {
+        unsigned i = r - 1;
+        if (has_own[i]) {
+            cursor = pts[i];
+            anchored = true;
+            continue;
+        }
+        if (!frames[i]) {
+            pts[i] = cursor;
+            continue;
+        }
+        if (!anchored) {
+            pts[i] = cycle_pts;
+            cursor = cycle_pts;
+            anchored = true;
+        } else {
+            int64_t span = (int64_t)frames[i] * STEP;
+            cursor = cursor > span ? cursor - span : 0;
+            pts[i] = cursor;
+        }
+    }
 }
 
 typedef struct { uint8_t *data; size_t step; bool silent; } Plane;
@@ -279,11 +334,26 @@ static float sample(Plane p, unsigned i) {
 }
 
 static void transfer(Endpoint *e, Plane left, Plane right, uint32_t n, int64_t pts) {
-    if (e->input && pts < e->next_pts) pts = e->next_pts;
+    int64_t raw_pts = pts;
+    /* Do not clamp distinct graph cycles to nominal n*STEP: that hides fast
+     * device drift and ratchets positive jitter. Only space buffers that share
+     * the exact same raw timestamp (a burst without per-buffer pw_buffer.time). */
+    if (e->input && e->have_pts && raw_pts == e->last_raw_pts) {
+        pts = e->last_end_pts;
+    }
     for (uint32_t i = 0; i < n; ++i) {
         unsigned k = e->offset;
         if (e->input) {
-            if (!k) e->partial.pts = pts + (int64_t)i*STEP;
+            if (!k) {
+                int64_t off = (int64_t)i * STEP;
+                int64_t bp = pts <= INT64_MAX - off ? pts + off : INT64_MAX;
+                if (e->have_block_pts && bp <= e->last_block_pts) {
+                    bp = e->last_block_pts < INT64_MAX ? e->last_block_pts + 1 : INT64_MAX;
+                }
+                e->partial.pts = bp;
+                e->last_block_pts = bp;
+                e->have_block_pts = true;
+            }
             e->partial.pcm[k] = sample(left, i);
             e->partial.pcm[Q+k] = sample(right, i);
             if (k+1 == Q && !push(&e->ring, &e->partial)) xrun(e);
@@ -299,7 +369,12 @@ static void transfer(Endpoint *e, Plane left, Plane right, uint32_t n, int64_t p
         }
         e->offset = (k+1) % Q;
     }
-    if (e->input) e->next_pts = pts + (int64_t)n*STEP;
+    if (e->input) {
+        int64_t span = (int64_t)n * STEP;
+        e->last_raw_pts = raw_pts;
+        e->last_end_pts = pts <= INT64_MAX - span ? pts + span : INT64_MAX;
+        e->have_pts = true;
+    }
     atomic_fetch_add_explicit(&e->frames, n, memory_order_relaxed);
 }
 
@@ -357,19 +432,66 @@ static bool buffers(Endpoint *e, struct pw_buffer *pb, int64_t pts) {
 /* RT entry: no allocation, waits, locks, logging or runtime callbacks. */
 static void process(void *data) {
     Endpoint *e = data;
-    struct pw_buffer *b = pw.stream_dequeue_buffer(e->stream);
-    if (!b) { xrun(e); return; }
+    if (!e->input) {
+        struct pw_buffer *b = pw.stream_dequeue_buffer(e->stream);
+        if (!b) { xrun(e); return; }
+        if (!buffers(e, b, 0)) { e->offset = 0; xrun(e); }
+        if (pw.stream_queue_buffer(e->stream, b) < 0) xrun(e);
+        return;
+    }
+    struct pw_buffer *batch[16];
+    uint32_t frames[16];
+    bool has_own[16];
+    int64_t pts[16];
+    unsigned seen = 0;
+    for (; seen < 16; ++seen) {
+        struct pw_buffer *b = pw.stream_dequeue_buffer(e->stream);
+        if (!b) break;
+        batch[seen] = b;
+    }
+    if (!seen) { xrun(e); return; }
     if (e->filtered_desktop) {
         uint64_t fg = atomic_load_explicit(&e->flush_gen, memory_order_acquire);
         if (fg != e->rt_flush_gen) { e->offset = 0; e->rt_flush_gen = fg; }
+        if (!atomic_load_explicit(&e->dg_safe, memory_order_acquire)) {
+            e->offset = 0;
+            for (unsigned i = 0; i < seen; ++i) {
+                if (pw.stream_queue_buffer(e->stream, batch[i]) < 0) xrun(e);
+            }
+            return;
+        }
     }
-    if (e->filtered_desktop && !atomic_load_explicit(&e->dg_safe, memory_order_acquire)) {
-        e->offset = 0;
-    } else if (!buffers(e, b, e->input ? capture_time(e) : 0)) {
-        e->offset = 0;
-        xrun(e);
+    struct pw_time t = {0};
+    bool have_time = !pw.stream_get_time_n(e->stream, &t, sizeof(t));
+    bool need_cycle = false;
+    for (unsigned i = 0; i < seen; ++i) {
+        frames[i] = input_frames(e, batch[i]);
+        has_own[i] = false;
+        pts[i] = 0;
+#if PW_CHECK_VERSION(1, 0, 5)
+        /* pw_buffer.time is this buffer's own graph-cycle timestamp, even when
+         * several cycles queued before one callback. */
+        if (has_buf_time && batch[i]->time > 0) {
+            pts[i] = apply_pw_delay(batch[i]->time, &t, have_time);
+            has_own[i] = true;
+            continue;
+        }
+#endif
+        need_cycle = true;
     }
-    if (pw.stream_queue_buffer(e->stream, b) < 0) xrun(e);
+    if (need_cycle) {
+        int64_t cycle_pts = (have_time && t.now > 0)
+            ? apply_pw_delay((uint64_t)t.now, &t, true)
+            : (int64_t)blood_pw_now();
+        stamp_burst(cycle_pts, frames, has_own, pts, seen);
+    }
+    for (unsigned i = 0; i < seen; ++i) {
+        if (!buffers(e, batch[i], pts[i])) {
+            e->offset = 0;
+            xrun(e);
+        }
+        if (pw.stream_queue_buffer(e->stream, batch[i]) < 0) xrun(e);
+    }
 }
 
 static void signal_error(Endpoint *e) {
@@ -2056,6 +2178,72 @@ static bool check_buffers(void) {
     if (!buffers(&nc, &qpb, 100) || !pop(&nc.ring, &out)) return false;
     for (int i = 0; i < Q; ++i) {
         if (out.pcm[i] != 0.625f || out.pcm[Q+i] != -0.375f) return false;
+    }
+    /* Fast (+500 ppm) and slow (-500 ppm) clocks must pass through unratcheted. */
+    float mono[Q] = {0};
+    Plane mp = { .data = (uint8_t *)mono, .step = sizeof(float), .silent = true };
+    const int64_t base = 10000000;
+    for (int dir = -1; dir <= 1; dir += 2) {
+        Endpoint ts = { .input = true, .channels = 1 };
+        int64_t step = (int64_t)Q * STEP + dir * 188; /* ~+/-500 ppm */
+        for (int i = 0; i < 16; ++i) {
+            int64_t want = base + i * step;
+            transfer(&ts, mp, mp, Q, want);
+            if (!pop(&ts.ring, &out) || out.pts != want) return false;
+        }
+    }
+    /* Positive jitter followed by negative jitter must not ratchet forward. */
+    {
+        Endpoint ts = { .input = true, .channels = 1 };
+        const int64_t jit[4] = { 0, 70560, -70560, 0 };
+        for (int i = 0; i < 4; ++i) {
+            int64_t want = base + i * (int64_t)Q * STEP + jit[i];
+            transfer(&ts, mp, mp, Q, want);
+            if (!pop(&ts.ring, &out) || out.pts != want) return false;
+        }
+    }
+    /* Same-timestamp burst spaces by Q*STEP, then follows the next distinct cycle. */
+    {
+        Endpoint ts = { .input = true, .channels = 1 };
+        for (int i = 0; i < 3; ++i) transfer(&ts, mp, mp, Q, base);
+        for (int i = 0; i < 3; ++i) {
+            if (!pop(&ts.ring, &out) || out.pts != base + i * (int64_t)Q * STEP) return false;
+        }
+        int64_t next_fast = base + 3 * (int64_t)Q * STEP - 500;
+        transfer(&ts, mp, mp, Q, next_fast);
+        if (!pop(&ts.ring, &out) || out.pts != next_fast) return false;
+        /* Distinct backward stamp stays strictly monotonic without nominal-step ratchet. */
+        transfer(&ts, mp, mp, Q, next_fast - 10000);
+        if (!pop(&ts.ring, &out) || out.pts != next_fast + 1) return false;
+    }
+    /* Burst without pb->time spaces backward from the latest cycle (now), so
+     * the following cycle is never behind last_block_pts. */
+    {
+        const uint32_t fr[3] = { Q, 2 * Q, Q };
+        const bool own[3] = { false, false, false };
+        int64_t bp[3] = { 0, 0, 0 };
+        int64_t now_pts = base + 10 * (int64_t)Q * STEP;
+        stamp_burst(now_pts, fr, own, bp, 3);
+        if (bp[2] != now_pts ||
+            bp[1] != now_pts - 2 * (int64_t)Q * STEP ||
+            bp[0] != now_pts - 3 * (int64_t)Q * STEP) return false;
+        /* Trailing empty/corrupt buffer does not shift the anchor. */
+        const uint32_t fr2[3] = { Q, Q, 0 };
+        int64_t bp2[3] = { 0, 0, 0 };
+        stamp_burst(now_pts, fr2, own, bp2, 3);
+        if (bp2[1] != now_pts || bp2[0] != now_pts - (int64_t)Q * STEP) return false;
+        /* Feed 3 equal Q128 buffers then next fast cycle without clamping. */
+        const uint32_t fr3[3] = { Q, Q, Q };
+        int64_t bp3[3] = { 0, 0, 0 };
+        stamp_burst(now_pts, fr3, own, bp3, 3);
+        Endpoint ts = { .input = true, .channels = 1 };
+        for (int i = 0; i < 3; ++i) transfer(&ts, mp, mp, Q, bp3[i]);
+        for (int i = 0; i < 3; ++i) {
+            if (!pop(&ts.ring, &out) || out.pts != now_pts - (2 - i) * (int64_t)Q * STEP) return false;
+        }
+        int64_t next_cycle = now_pts + (int64_t)Q * STEP - 188;
+        transfer(&ts, mp, mp, Q, next_cycle);
+        if (!pop(&ts.ring, &out) || out.pts != next_cycle) return false;
     }
     return true;
 }

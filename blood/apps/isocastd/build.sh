@@ -6,6 +6,7 @@ out="$(cd "$out" && pwd)"
 cd "$(dirname "$0")"
 : "${BLOOD:=blood}"
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-14.4}"
+./build-codecs.sh
 ../../pkg/compositor/metal/build-shaders.sh "$out/compositor.metallib"
 # Blood's linker allowlist excludes -sectcreate. Embed the same bytes as
 # read-only C data; no shader compiler or resources directory at runtime.

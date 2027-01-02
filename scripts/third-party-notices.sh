@@ -217,16 +217,28 @@ texts ship in the app as Contents/Resources/LICENSE-Sparkle and are at
 https://github.com/sparkle-project/Sparkle/blob/2.10.0/LICENSE.""")
 
 section("VP8 decoder")
-vpx = root / "crates/isocast-vp8/libvpx"
 print("""VP8 video in WebM and Matroska files is decoded with libvpx's VP8 decoder
 (libvpx 1.17.0, https://chromium.googlesource.com/webm/libvpx), whose sources
-are vendored in crates/isocast-vp8/libvpx and built into the engine. libvpx
-is under the BSD 3-clause licence below, with the WebM Project's patent
+are vendored in crates/isocast-vp8/libvpx (Rust) and
+blood/apps/isocastd/native/vendor/libvpx (Blood) and built into the engine.
+libvpx is under the BSD 3-clause licence below, with the WebM Project's patent
 grant after it.
 """)
-print((vpx / "LICENSE").read_text().rstrip())
+print(notice_text("blood/apps/isocastd/native/vendor/libvpx/LICENSE"))
 print()
-print((vpx / "PATENTS").read_text().rstrip())
+print(notice_text("blood/apps/isocastd/native/vendor/libvpx/PATENTS"))
+
+section("Vorbis decoder")
+print("""Vorbis audio in WebM and Matroska files on macOS is decoded with stb_vorbis
+v1.25 (https://github.com/nothings/stb, commit
+033efa1bcb750136ac98e997d53833b758e0089b), vendored in
+blood/apps/isocastd/native/vendor/stb_vorbis.c and run in a sandboxed helper
+child of the Blood engine. stb_vorbis is dual-licensed under the MIT License or
+the Unlicense (public domain); Isocast uses it under the MIT License (both
+upstream licence texts are reproduced below from
+blood/apps/isocastd/native/vendor/LICENSE-stb_vorbis).
+""")
+print(notice_text("blood/apps/isocastd/native/vendor/LICENSE-stb_vorbis"))
 
 section("NVIDIA encoder interface")
 print("""The Windows and Linux encoders use NVIDIA's public NVENC API header, vendored from

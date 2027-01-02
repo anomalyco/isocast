@@ -1,0 +1,293 @@
+namespace isocastd_core
+
+// Closed-loop capture clock follower for live audio ingest.
+//
+// Each capture device counts samples on its own crystal while stamping blocks
+// on the host clock (141.12 MHz ticks, 2940 ticks per 48 kHz output frame).
+// Comparing each incoming block's PTS directly against the converter's emitted
+// timeline (pcm.end plus queued FIFO samples) keeps accumulated offset bounded
+// near zero, while a short low-pass filter ahead of a critically damped PI
+// loop suppresses timestamp jitter before it reaches the ASRC ratio.
+
+priv const AUDIO_CLOCK_TICKS_PER_FRAME: i64 = 2940i64
+priv const AUDIO_CLOCK_OUT_RATE: f64 = 48000.0
+priv const AUDIO_CLOCK_MAX_DRIFT: f64 = 0.001
+// Exact corr bounds so ratio = nom / (1 + corr) hits both nom * 0.999 and nom * 1.001.
+priv const AUDIO_CLOCK_CORR_MIN: f64 = -0.001 / 1.001
+priv const AUDIO_CLOCK_CORR_MAX: f64 = 0.001 / 0.999
+// Matches Rust audio_clock.rs JUMP (SAMPLE_RATE / 500 = 96 frames, 2 ms).
+// mute_gate.blood's mute_asrc_pad_samples reads this directly.
+priv const AUDIO_CLOCK_JUMP_FRAMES: i64 = 96i64
+priv const AUDIO_CLOCK_ACQUIRE_TAU: f64 = 2.0
+priv const AUDIO_CLOCK_FOLLOW_TAU: f64 = 10.0
+priv const AUDIO_CLOCK_ACQUIRE_FILTER: f64 = 0.25
+priv const AUDIO_CLOCK_FOLLOW_FILTER: f64 = 1.0
+priv const AUDIO_CLOCK_RAMP_START_SEC: f64 = 10.0
+priv const AUDIO_CLOCK_RAMP_SPAN_SEC: f64 = 10.0
+priv const AUDIO_CLOCK_MAX_POS: f64 = 5e14
+
+@derive(Copy)
+priv struct AudioClock {
+    active: bool = false,
+    acquired: bool = false,
+    run_frames: u64 = 0,
+    // Low-pass filtered phase error in seconds (positive = host PTS ahead of audio).
+    smooth: f64 = 0.0,
+    // Learned fractional host-vs-device period offset: ratio = nom / (1 + corr).
+    integral: f64 = 0.0,
+}
+
+priv fn audio_clock_nominal(pcm: InputPcm) -> f64 {
+    pcm.rate.to_f64() / (pcm.decimate.to_f64() * AUDIO_CLOCK_OUT_RATE)
+}
+
+priv fn audio_clock_ratio(nom: f64, corr: f64) -> f64 {
+    let c = corr.clamp(AUDIO_CLOCK_CORR_MIN, AUDIO_CLOCK_CORR_MAX)
+    let lo = nom * (1.0 - AUDIO_CLOCK_MAX_DRIFT)
+    let hi = nom * (1.0 + AUDIO_CLOCK_MAX_DRIFT)
+    (nom / (1.0 + c)).clamp(lo, hi)
+}
+
+priv fn audio_clock_start_frame(pts: i64, origin: i64, rate: u32) -> i64 {
+    let rel = pts.saturating_sub(origin)
+    let frame = if rel >= 0 {
+        rel / AUDIO_CLOCK_TICKS_PER_FRAME
+    } else {
+        rel.saturating_sub(AUDIO_CLOCK_TICKS_PER_FRAME - 1) / AUDIO_CLOCK_TICKS_PER_FRAME
+    }
+    frame.saturating_sub(audio_extra_delay_frames(rate))
+}
+
+// Phase error in 48 kHz frames between incoming block PTS and the timeline
+// position of the next unqueued device sample. Positive means PTS is ahead of
+// the emitted audio (device is slower than pcm.ratio assumes).
+priv fn audio_clock_error_frames(pcm: InputPcm, pts: i64, origin: i64) -> Option<f64> {
+    if !pcm.pos.is_finite() || pcm.pos < 0.0 || pcm.pos >= AUDIO_CLOCK_MAX_POS { return .None }
+    if !pcm.ratio.is_finite() || pcm.ratio <= 0.0 { return .None }
+    let extra = audio_extra_delay_frames(pcm.rate)
+    let rel_ticks = pts.checked_sub(origin) ?? return .None
+    let end_frame = pcm.end.checked_add(extra) ?? return .None
+    let end_ticks = end_frame.checked_mul(AUDIO_CLOCK_TICKS_PER_FRAME) ?? return .None
+    let diff_ticks = rel_ticks.checked_sub(end_ticks) ?? return .None
+    let frac = pcm.pos - pcm.pos.to_u64().to_f64()
+    let pending_out = (pcm.count.to_f64() - frac) / pcm.ratio
+    let err = diff_ticks.to_f64() / AUDIO_CLOCK_TICKS_PER_FRAME.to_f64() - pending_out
+    if err.is_finite() { .Some(err) } else { .None }
+}
+
+priv fn audio_clock_reset(mut pcm: InputPcm, pts: i64, origin: i64, nom: f64) {
+    let start = audio_clock_start_frame(pts, origin, pcm.rate)
+    let cap = pcm.capacity.to_i64()
+    if pcm.clock.active && cap > 0 && start > pcm.end && start.saturating_sub(pcm.end) < cap {
+        // Keep already-converted pre-gap frames at their original timeline
+        // indices and zero-fill only [pcm.end, start). Cover and incarnation
+        // changes replace the converter via reset_public (active == false), so
+        // pre-Cover audio is never retained here.
+        let f = std.num.max(0i64, pcm.end)
+        while f < start {
+            let k = f.to_u64() % pcm.capacity
+            pcm.history[k] = 0.0f32
+            pcm.history[k + pcm.capacity] = 0.0f32
+            f += 1
+        }
+        pcm.end = start
+        pcm.first = std.num.max(pcm.first, pcm.end.saturating_sub(cap))
+    } else {
+        pcm.first = start
+        pcm.end = start
+    }
+    pcm.count = 0
+    pcm.pos = 0.0
+    pcm.epoch += 1
+    hb_reset(mut pcm.decimator)
+    // Idle gaps and xruns do not change the device crystal's rate once learned.
+    if !pcm.clock.acquired || !pcm.clock.integral.is_finite() { pcm.clock.integral = 0.0 }
+    pcm.clock.smooth = 0.0
+    pcm.clock.run_frames = 0
+    pcm.clock.active = true
+    pcm.ratio = audio_clock_ratio(nom, pcm.clock.integral)
+}
+
+// Observe the PTS of the next 128-frame device block before pushing it to FIFO.
+// Re-anchors the converter on the initial block or a jump past 2 ms; otherwise
+// updates pcm.ratio smoothly within +/-1000 ppm to pull pcm.end onto PTS.
+priv fn audio_clock_observe(mut pcm: InputPcm, pts: i64, origin: i64) {
+    let nom = audio_clock_nominal(pcm)
+    let limit = AUDIO_CLOCK_JUMP_FRAMES.to_f64()
+    let err_opt: Option<f64> = if pcm.clock.active { audio_clock_error_frames(pcm, pts, origin) } else { .None }
+    let .Some(err_frames) = err_opt else {
+        audio_clock_reset(mut pcm, pts, origin, nom)
+        pcm.clock.run_frames = 128
+        return
+    }
+    if err_frames.abs() > limit {
+        audio_clock_reset(mut pcm, pts, origin, nom)
+        pcm.clock.run_frames = 128
+        return
+    }
+    let rate = pcm.rate.to_f64()
+    let dt = 128.0 / rate
+    let run_sec = pcm.clock.run_frames.to_f64() / rate
+    let blend = ((run_sec - AUDIO_CLOCK_RAMP_START_SEC) / AUDIO_CLOCK_RAMP_SPAN_SEC).clamp(0.0, 1.0)
+    if blend >= 1.0 { pcm.clock.acquired = true }
+    let tau = AUDIO_CLOCK_ACQUIRE_TAU + (AUDIO_CLOCK_FOLLOW_TAU - AUDIO_CLOCK_ACQUIRE_TAU) * blend
+    let tau_f = AUDIO_CLOCK_ACQUIRE_FILTER + (AUDIO_CLOCK_FOLLOW_FILTER - AUDIO_CLOCK_ACQUIRE_FILTER) * blend
+    let alpha = dt / (tau_f + dt)
+    let err_sec = err_frames / AUDIO_CLOCK_OUT_RATE
+    pcm.clock.smooth += (err_sec - pcm.clock.smooth) * alpha
+    let p = 2.0 * pcm.clock.smooth / tau
+    let next_i = pcm.clock.integral + (pcm.clock.smooth * dt) / (tau * tau)
+    let raw = next_i + p
+    if (raw >= AUDIO_CLOCK_CORR_MIN && raw <= AUDIO_CLOCK_CORR_MAX) ||
+       (raw > AUDIO_CLOCK_CORR_MAX && pcm.clock.smooth < 0.0) ||
+       (raw < AUDIO_CLOCK_CORR_MIN && pcm.clock.smooth > 0.0) {
+        pcm.clock.integral = next_i.clamp(AUDIO_CLOCK_CORR_MIN, AUDIO_CLOCK_CORR_MAX)
+    }
+    pcm.ratio = audio_clock_ratio(nom, pcm.clock.integral + p)
+    pcm.clock.run_frames = pcm.clock.run_frames.saturating_add(128)
+}
+
+test "audio clock tracks drifting 44.1, 48 and 96 kHz inputs over an hour without resets" {
+    let origin = 5i64 * 141120000i64
+    for rate in [44100u32, 48000u32, 96000u32, 192000u32] {
+        for ppm in [-500i64, -30i64, 0i64, 100i64, 500i64] {
+            let pcm = converter(rate, 1, 1024)?
+            let actual = rate.to_f64() * (1.0 + ppm.to_f64() * 1e-6)
+            let extra = audio_extra_delay_frames(rate)
+            let pushed = 128u64 / pcm.decimate.to_u64()
+            let blocks = (3600u64 * rate.to_u64()) / 128
+            let start_epoch = 0u64
+            let max_settled_err = 0.0f64
+            let settle = (60u64 * rate.to_u64()) / 128
+            for b in 0..blocks {
+                let k = b * 128
+                let pts = origin + (k.to_f64() * (141120000.0 / actual) + 0.5).to_i64()
+                audio_clock_observe(mut pcm, pts, origin)
+                if b == 0 { start_epoch = pcm.epoch }
+                else { assert pcm.epoch == start_epoch }
+                pcm.count += pushed
+                loop {
+                    let next = pcm.pos + 128.0 * pcm.ratio
+                    let n = next.to_u64() - pcm.pos.to_u64()
+                    if n > pcm.count { break }
+                    pcm.count -= n
+                    pcm.pos = next
+                    pcm.end += 128
+                }
+                if b >= settle && (b & 1023) == 0 {
+                    let frac = pcm.pos - pcm.pos.to_u64().to_f64()
+                    let placed = (pcm.end + extra).to_f64() + (pcm.count.to_f64() - frac) / pcm.ratio
+                    let truth = (k + 128).to_f64() * (48000.0 / actual)
+                    let e = (placed - truth).abs()
+                    if e > max_settled_err { max_settled_err = e }
+                }
+            }
+            assert max_settled_err < 1.0
+            let nom = audio_clock_nominal(pcm)
+            let est_ppm = (pcm.ratio / nom - 1.0) * 1e6
+            assert (est_ppm - ppm.to_f64()).abs() < 1.0
+        }
+    }
+}
+
+test "audio clock absorbs jitter through ingest, keeps learned rate across gaps, and handles edges" {
+    let origin = 10i64 * 141120000i64
+    let pcm = converter(48000, 1, 4096)?
+    let nom = audio_clock_nominal(pcm)
+    let actual = 48000.0 * 1.0005 // +500 ppm
+    let blocks = (6u64 * 48000u64) / 128
+    let start_epoch = 0u64
+    let prev_y = 0.0f32
+    let seen = 0u64
+    for b in 0..blocks {
+        let k = b * 128
+        let jit = if (b & 1) == 0 { 70560i64 } else { -70560i64 } // +/-0.5 ms
+        let pts = origin + (k.to_f64() * (141120000.0 / actual) + 0.5).to_i64() + jit
+        let blk = audiograph.Block.silence()
+        for j in 0u64..128 {
+            let y = (0.5 * std.f64.sin(2.0 * std.f64.PI * 440.0 * (k + j).to_f64() / actual)).to_f32()
+            blk.samples[j] = y
+            blk.samples[128 + j] = y
+        }
+        let before = pcm.end
+        ingest(mut pcm, audiograph.TimedBlock { pts, audio: blk }, origin)?
+        if b == 0 { start_epoch = pcm.epoch }
+        else { assert pcm.epoch == start_epoch }
+        let f = if b == 0 { pcm.first } else { before }
+        while f < pcm.end {
+            if f >= 0 {
+                let y = pcm.history[f.to_u64() % 4096]
+                if seen > 512 { assert (y - prev_y).abs() < 0.06f32 }
+                prev_y = y
+                seen += 1
+            }
+            f += 1
+        }
+    }
+    // Advance the clock state past acquisition (20 s) and verify steady-state jitter rejection.
+    let total = (30u64 * 48000u64) / 128
+    for b in blocks..total {
+        let k = b * 128
+        let jit = if (b & 1) == 0 { 70560i64 } else { -70560i64 }
+        let pts = origin + (k.to_f64() * (141120000.0 / actual) + 0.5).to_i64() + jit
+        audio_clock_observe(mut pcm, pts, origin)
+        assert pcm.epoch == start_epoch
+        pcm.count += 128
+        loop {
+            let next = pcm.pos + 128.0 * pcm.ratio
+            let n = next.to_u64() - pcm.pos.to_u64()
+            if n > pcm.count { break }
+            pcm.count -= n
+            pcm.pos = next
+            pcm.end += 128
+        }
+    }
+    assert pcm.clock.acquired
+    let learned_ppm = (pcm.ratio / nom - 1.0) * 1e6
+    assert (learned_ppm - 500.0).abs() < 25.0
+    // A 10 ms (480-frame) gap resets immediately, preserves pre-gap history,
+    // zero-fills the gap (clearing any stale ring slot), and keeps the learned rate.
+    let pre_end = pcm.end
+    let pre_idx = (pre_end - 1).to_u64() % 4096
+    pcm.history[pre_idx] = 0.75f32
+    pcm.history[pre_idx + 4096] = -0.75f32
+    let stale_idx = (pre_end + 100).to_u64() % 4096
+    pcm.history[stale_idx] = 0.9f32
+    pcm.history[stale_idx + 4096] = 0.9f32
+    let gap_frame = pre_end + 480
+    ingest(mut pcm, audiograph.TimedBlock { pts: origin + gap_frame * 2940, audio: audiograph.Block.silence() }, origin)?
+    assert pcm.epoch == start_epoch + 1
+    assert pcm.end == gap_frame + 128
+    assert pcm.first <= pre_end - 1 && pcm.first == pcm.end - 4096
+    assert pcm.history[pre_idx] == 0.75f32 && pcm.history[pre_idx + 4096] == -0.75f32
+    for g in 0i64..480 {
+        let gk = (pre_end + g).to_u64() % 4096
+        assert pcm.history[gk] == 0.0f32 && pcm.history[gk + 4096] == 0.0f32
+    }
+    assert ((pcm.ratio / nom - 1.0) * 1e6 - 500.0).abs() < 25.0
+    // A 10 ms backward overlap also resets immediately.
+    let back_frame = gap_frame + 128 - 480
+    ingest(mut pcm, audiograph.TimedBlock { pts: origin + back_frame * 2940, audio: audiograph.Block.silence() }, origin)?
+    assert pcm.epoch == start_epoch + 2
+    assert pcm.first == back_frame
+    // A 128-frame (2.67 ms) dropped Q128 block resets immediately.
+    let drop_frame = pcm.end + 128
+    ingest(mut pcm, audiograph.TimedBlock { pts: origin + drop_frame * 2940, audio: audiograph.Block.silence() }, origin)?
+    assert pcm.epoch == start_epoch + 3
+    // A forward gap >= capacity drops old history in O(1) without looping.
+    let big_gap = pcm.end + 4096
+    ingest(mut pcm, audiograph.TimedBlock { pts: origin + big_gap * 2940, audio: audiograph.Block.silence() }, origin)?
+    assert pcm.epoch == start_epoch + 4
+    assert pcm.first == big_gap
+    // Extreme timestamps do not overflow; pre-origin timestamps floor-divide.
+    ingest(mut pcm, audiograph.TimedBlock { pts: std.i64.MIN, audio: audiograph.Block.silence() }, origin)?
+    assert pcm.epoch == start_epoch + 5
+    let neg_pcm = converter(48000, 1, 1024)?
+    ingest(mut neg_pcm, audiograph.TimedBlock { pts: origin - 1000, audio: audiograph.Block.silence() }, origin)?
+    assert neg_pcm.first == -1
+    // Both +/-1000 ppm rails are reachable symmetrically.
+    assert (audio_clock_ratio(1.0, 1.0) - 0.999).abs() < 1e-12
+    assert (audio_clock_ratio(1.0, -1.0) - 1.001).abs() < 1e-12
+    assert (audio_clock_ratio(1.0, AUDIO_CLOCK_CORR_MAX) - 0.999).abs() < 1e-12
+    assert (audio_clock_ratio(1.0, AUDIO_CLOCK_CORR_MIN) - 1.001).abs() < 1e-12
+}
