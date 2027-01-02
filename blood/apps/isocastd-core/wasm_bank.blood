@@ -83,7 +83,11 @@ priv fn update_layout(bus: WasmBus, bank: WasmBank) {
     let routes: Vec<WasmRoute> = []
     let has_active = false
     for spec in bank.specs {
-        let route = WasmRoute { source: spec.source.clone(), order: spec.order, side: !spec.key.is_empty() }
+        // Conflicted specs carry tag 0 so they can never satisfy an eligible
+        // expectation (which always has a non-zero tag) after a conflict clears.
+        let tag = if spec.conflict.is_empty() { wasm_spec_tag(spec) } else { 0u64 }
+        let route = WasmRoute { source: spec.source.clone(), order: spec.order, side: !spec.key.is_empty(), tag }
+        let has_pub = false
         for slot in bank.slots {
             if slot.retiring || slot.spec.source != spec.source || slot.spec.order != spec.order { continue }
             let off = slot.off || !slot.ready
@@ -93,18 +97,29 @@ priv fn update_layout(bus: WasmBus, bank: WasmBank) {
                 route.iso_off = off
                 if !off { has_active = true }
             } else {
+                has_pub = true
                 route.pub_id = slot.id
                 route.pub_delay = slot.delay
                 route.pub_off = off
+                route.pub_pending = !slot.off && !slot.ready
                 if !off { has_active = true }
             }
+        }
+        if !has_pub && spec.conflict.is_empty() {
+            let overflowed = bank.overflow.any { o =>
+                o.runs_in == "mix" && o.spec.source == spec.source && o.spec.order == spec.order
+            }
+            route.pub_overflow = overflowed
+            route.pub_pending = !overflowed
         }
         routes.push(move route)
     }
     bus.layout.with { mut current =>
-        if current.revision != bank.revision || current.has_active != has_active || current.routes != routes {
+        if current.revision != bank.revision || current.has_active != has_active ||
+            current.demand != bank.demand || current.routes != routes {
             current.revision = bank.revision
             current.has_active = has_active
+            current.demand = bank.demand.clone()
             current.routes = routes.clone()
             current.serial += 1
             bus.ready.store(current.serial, .Release)
@@ -196,6 +211,9 @@ priv fn reconcile_bank(bus: WasmBus, work: std.sync.Channel<WorkerTask>, mut ban
             }
         }
     }
+    let active_slots = 0u64
+    for slot in bank.slots { if !slot.retiring { active_slots += 1 } }
+    let waiting = 0u64
     bank.overflow.clear()
     for w in 0..wanted.len() {
         if matched[w] { continue }
@@ -223,6 +241,12 @@ priv fn reconcile_bank(bus: WasmBus, work: std.sync.Channel<WorkerTask>, mut ban
             slot.pending_config.push((spec.clone(), params))
             let _ = dispatch_slot(work, mut slot)
             bank.slots.push(move slot)
+            active_slots += 1
+        } else if active_slots + waiting < WASM_INSTANCES {
+            // Capacity is temporarily held by an in-flight retiring slot;
+            // handle_done reconciles again when it returns. Keep this spec
+            // pending rather than recording a real overflow.
+            waiting += 1
         } else {
             let reason = "16 Wasm instances in use; passing audio through"
             bank.overflow.push(WasmOverflow { spec: spec.clone(), runs_in: runs_in.clone(), reason: reason.clone() })
@@ -325,6 +349,9 @@ priv fn run_supervisor_loop(bus: WasmBus, work: std.sync.Channel<WorkerTask>, mu
         if rt && steps % 128 == 0 && Host.policy_default() {
             let _ = set_wasm_rt(bus.fps.load(.Acquire))
         }
+        if !shutting_down && !(msg is .Shutdown) && bus.revision.load(.Acquire) != bank.revision {
+            apply_plan(bus, work, mut bank, false)
+        }
         match msg {
             .Shutdown => {
                 shutting_down = true
@@ -380,6 +407,7 @@ priv fn wasm_supervisor(bus: WasmBus, cfg: Settings) needs { Host, std.sys.Fs, s
     let bank = WasmBank {}
     // Stay parked with zero pool threads until a setup actually uses a Wasm filter.
     let started = false
+    let seen_rev = 0u64
     while !started {
         let .Ok(msg) = (try bus.inbox.recv()) else { return }
         match msg {
@@ -393,6 +421,14 @@ priv fn wasm_supervisor(bus: WasmBus, cfg: Settings) needs { Host, std.sys.Fs, s
                 bank.demand = move d
             },
             _ => (),
+        }
+        if !started {
+            let rev = bus.revision.load(.Acquire)
+            if rev != seen_rev {
+                seen_rev = rev
+                let empty = bus.plan.with { mut p => p.specs.is_empty() }
+                if !empty { started = true }
+            }
         }
     }
     let work = std.sync.Channel.new<WorkerTask>(32)

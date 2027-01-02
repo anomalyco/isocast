@@ -21,7 +21,7 @@
 /* Flat C ABI. No pointers into a Blood call survive submission. */
 enum { INVALID = -1, DISABLED = -2, SHADER = -3, STALE = -4, FAULT = -5, FORMAT = -6, DEVICE_LOST = -7 };
 enum { ENGINES = 16, DEPTH = 16, PAGE_DRAWS = 256, LAYERS = 2048, OUTPUTS = 32, MAX_AUX_SURFACES = 512, MAX_DELAY_SLOTS = 1280, CACHE_LIMIT = 64 << 20 };
-enum { STILLS = 128, STILL_LIMIT = 512 << 20, POOLED = 32, POOL_LIMIT = 256 << 20 };
+enum { STILLS = 128, STILL_LIMIT = 512 << 20, UPLOADS = 16, UPLOAD_LIMIT = 128 << 20, POOLED = 32, POOL_LIMIT = 256 << 20 };
 enum { BGRA = 0, HALF = 2, NV12 = 3, P010 = 4 };
 enum { BLEND_VARIANTS = 8, PACK_VARIANTS = 3 };
 /* Blood schedules all dependencies and lifetimes. A pass owns exactly
@@ -189,13 +189,28 @@ typedef struct {
     unsigned mode;
 } Pooled;
 
+/* Uploaded GPU copy of an imported, size-sealed memfd input, reused across
+ * separate submissions for the same bound token (e.g. program + ISO renders
+ * on one tick). Replaced as soon as a newer token arrives for the same slot. */
+typedef struct {
+    uint64_t token;
+    const BloodDmaSurface *lease;
+    Buffer planes[2];
+    uint64_t sizes[2];
+    unsigned users;
+    uint64_t last_use;
+    bool stale;
+} Upload;
+
 typedef struct {
     const BloodDmaSurface *lease;
     Export *owned;
     StillKey key;
     Still *cached;
+    Upload *uploaded;
+    uint64_t token;
     Buffer planes[2], staging[2];
-    bool output, software;
+    bool output, software, cache_upload;
 } Surface;
 
 typedef struct {
@@ -252,6 +267,8 @@ typedef struct {
     unsigned next_export;
     Still stills[STILLS];
     uint64_t still_clock;
+    Upload uploads[UPLOADS];
+    uint64_t upload_clock;
     Pooled pool[POOLED];
     uint64_t pool_clock;
     Frame frames[DEPTH];
@@ -663,6 +680,15 @@ static void buffer_drop(Engine *e, Buffer *b) {
  * PRIME instead supplies its own memory-type mask via fd properties. */
 static bool pool_clear(Engine *e) {
     bool freed = false;
+    for (unsigned i = 0; i < UPLOADS; ++i) {
+        Upload *u = &e->uploads[i];
+        if (!u->lease || u->users) continue;
+        buffer_drop(e, &u->planes[0]);
+        buffer_drop(e, &u->planes[1]);
+        blood_dmabuf_release(u->lease);
+        *u = (Upload){0};
+        freed = true;
+    }
     for (unsigned i = 0; i < POOLED; ++i) {
         if (!e->pool[i].buffer.buffer) continue;
         buffer_drop(e, &e->pool[i].buffer);
@@ -750,8 +776,9 @@ static int pool_take(Engine *e, Buffer *b, uint64_t size, unsigned mode) {
     return buffer_make(e, b, size, 0, -1, mode);
 }
 
-/* pack.comp overwrites every active pixel byte and transfer_rows copies only
- * active pixel bytes, so retired output buffers can be reused without zeroing. */
+/* pack.comp and transfer_rows overwrite every active pixel byte and shaders
+ * read only active pixels, so retired software buffers can be reused without
+ * zeroing. */
 static void pool_put(Engine *e, Buffer *b, uint64_t size, unsigned mode) {
     if (!b->buffer) return;
     if (!b->memory || (mode != MEM_GPU && !b->host) || b->size > POOL_LIMIT) {
@@ -906,15 +933,17 @@ static int transfer_rows(Engine *e, Surface *s) {
         BloodDmaPlane p = im->planes[j];
         uint8_t *data = transfer_buffer(s, j)->host;
         uint32_t rows = im->height >> j;
-        if (s->key.width) { row *= rows; rows = 1; }
+        size_t span = row;
+        /* Tightly packed planes have no row padding, so transfer them in one call. */
+        if (s->key.width || p.stride == row) { span = (size_t)row * rows; rows = 1; }
         for (uint32_t y = 0; y < rows; ++y) {
             size_t off = p.offset + (size_t)y * p.stride;
             if (v->mapping) {
-                if (s->output) memcpy((uint8_t *)v->mapping + off, data + off, row);
-                else memcpy(data + off, v->mapping + off, row);
+                if (s->output) memcpy((uint8_t *)v->mapping + off, data + off, span);
+                else memcpy(data + off, v->mapping + off, span);
                 continue;
             }
-            for (size_t end = off + row; off < end;) {
+            for (size_t end = off + span; off < end;) {
                 ssize_t n = s->output ? pwrite(p.fd, data + off, end - off, off) :
                                         pread(p.fd, data + off, end - off, off);
                 if (n < 0 && errno == EINTR) continue;
@@ -964,6 +993,50 @@ static void remember_still(Engine *e, Surface *s) {
     if (fd < 0) return;
     *slot = (Still){ .key = s->key, .buffer = s->planes[0], .fd = fd, .users = 1 };
     s->cached = slot;
+}
+
+static void drop_upload(Engine *e, Upload *u, bool recycle) {
+    if (!u->lease) return;
+    bool discrete = e->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    for (unsigned j = 0; j < 2; ++j) {
+        if (recycle) pool_put(e, &u->planes[j], u->sizes[j], discrete ? MEM_GPU : MEM_HOST);
+        else buffer_drop(e, &u->planes[j]);
+    }
+    blood_dmabuf_release(u->lease);
+    *u = (Upload){0};
+}
+
+static void remember_upload(Engine *e, Surface *s) {
+    VkDeviceSize need = s->planes[0].size + s->planes[1].size;
+    if (!need || need > UPLOAD_LIMIT) return;
+    Upload *slot = NULL;
+    for (;;) {
+        Upload *oldest = NULL;
+        VkDeviceSize bytes = need;
+        for (unsigned i = 0; i < UPLOADS; ++i) {
+            Upload *u = &e->uploads[i];
+            if (!u->lease) { slot = u; continue; }
+            if (!u->users && u->stale) { drop_upload(e, u, true); slot = u; continue; }
+            bytes += u->planes[0].size + u->planes[1].size;
+            if (!u->users && (!oldest || u->last_use < oldest->last_use)) oldest = u;
+        }
+        if (slot && bytes <= UPLOAD_LIMIT) break;
+        if (!oldest) return;
+        drop_upload(e, oldest, true);
+    }
+    const BloodDmaSurface *pin = blood_dmabuf_acquire(s->token);
+    if (pin != s->lease) {
+        if (pin) blood_dmabuf_release(pin);
+        return;
+    }
+    *slot = (Upload){
+        .token = s->token,
+        .lease = pin,
+        .planes = { s->planes[0], s->planes[1] },
+        .sizes = { s->lease->sizes[0], s->lease->sizes[1] },
+        .users = 1,
+    };
+    s->uploaded = slot;
 }
 
 static int acquire(Engine *e, Frame *f, uint64_t token, uint32_t w, uint32_t h, uint32_t format,
@@ -1036,6 +1109,44 @@ static int acquire(Engine *e, Frame *f, uint64_t token, uint32_t w, uint32_t h, 
             return 0;
         }
     }
+    s->token = token;
+    if (output) {
+        for (unsigned i = 0; i < UPLOADS; ++i) {
+            Upload *u = &e->uploads[i];
+            if (u->lease && (u->lease == v || (u->token >> 32) == (token >> 32))) {
+                u->stale = true;
+                if (!u->users) drop_upload(e, u, true);
+            }
+        }
+    } else if (!key.width && !v->mapping) {
+        const int size_seals = F_SEAL_SHRINK | F_SEAL_GROW;
+        bool sealed = seals >= 0 && (seals & size_seals) == size_seals;
+        for (unsigned i = 1; sealed && i < im->count; ++i) {
+            if (same_file(im->planes[0].fd, im->planes[i].fd)) continue;
+            int ps = plane_seals(v, i);
+            sealed = ps >= 0 && (ps & size_seals) == size_seals;
+        }
+        if (sealed) {
+            for (unsigned i = 0; i < UPLOADS; ++i) {
+                Upload *u = &e->uploads[i];
+                if (!u->lease) continue;
+                if (u->lease == v && u->token == token && !u->stale) {
+                    ++u->users;
+                    s->uploaded = u;
+                    s->planes[0] = u->planes[0];
+                    s->planes[1] = u->planes[1];
+                    s->software = true;
+                    *out = s;
+                    return 0;
+                }
+                if ((u->token >> 32) == (token >> 32) && (u->token != token || u->lease != v)) {
+                    u->stale = true;
+                    if (!u->users) drop_upload(e, u, true);
+                }
+            }
+            s->cache_upload = true;
+        }
+    }
     for (unsigned i = 0; i < im->count; ++i) {
         const BloodDmaPlane p = im->planes[i];
         /* Only linear, explicit-pitch buffers have a byte-addressable layout. */
@@ -1050,13 +1161,9 @@ static int acquire(Engine *e, Frame *f, uint64_t token, uint32_t w, uint32_t h, 
         int rc;
         if (memfd) {
             bool discrete = e->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-            if (output) {
-                rc = pool_take(e, &s->planes[i], v->sizes[i], discrete ? MEM_GPU : MEM_READBACK);
-                if (!rc && discrete) rc = pool_take(e, &s->staging[i], v->sizes[i], MEM_READBACK);
-            } else {
-                rc = buffer_make(e, &s->planes[i], v->sizes[i], 0, -1, discrete ? MEM_GPU : MEM_HOST);
-                if (!rc && discrete) rc = buffer_make(e, &s->staging[i], v->sizes[i], 0, -1, MEM_HOST);
-            }
+            unsigned host_mode = output ? MEM_READBACK : MEM_HOST;
+            rc = pool_take(e, &s->planes[i], v->sizes[i], discrete ? MEM_GPU : host_mode);
+            if (!rc && discrete) rc = pool_take(e, &s->staging[i], v->sizes[i], host_mode);
         } else {
             if (p.opaque_size ? !e->stats.opaque : !e->stats.dma) return FORMAT;
             rc = buffer_make(e, &s->planes[i], v->sizes[i], p.opaque_size ?
@@ -1077,13 +1184,26 @@ static int release_surfaces(Engine *e, Frame *f, bool publish) {
         if (s->owned) --s->owned->users;
         else if (s->cached) {
             --s->cached->users;
-            if (s->staging[0].buffer) buffer_drop(e, &s->staging[0]);
-        } else if (publish && copy_ok && s->output && s->software) {
+            if (s->staging[0].buffer) {
+                if (publish) pool_put(e, &s->staging[0], s->lease->sizes[0], MEM_HOST);
+                else buffer_drop(e, &s->staging[0]);
+            }
+        } else if (s->uploaded) {
+            Upload *u = s->uploaded;
+            --u->users;
+            for (unsigned j = 0; j < 2; ++j) {
+                if (!s->staging[j].buffer) continue;
+                if (publish) pool_put(e, &s->staging[j], s->lease->sizes[j], MEM_HOST);
+                else buffer_drop(e, &s->staging[j]);
+            }
+            if (!u->users && (u->stale || !publish)) drop_upload(e, u, publish);
+        } else if (publish && copy_ok && s->software) {
             bool discrete = e->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+            unsigned host_mode = s->output ? MEM_READBACK : MEM_HOST;
             for (unsigned j = 0; j < 2; ++j) {
                 uint64_t sz = s->lease->sizes[j];
-                pool_put(e, &s->planes[j], sz, discrete ? MEM_GPU : MEM_READBACK);
-                pool_put(e, &s->staging[j], sz, MEM_READBACK);
+                pool_put(e, &s->planes[j], sz, discrete ? MEM_GPU : host_mode);
+                pool_put(e, &s->staging[j], sz, host_mode);
             }
         } else for (unsigned j = 0; j < 2; ++j) {
             buffer_drop(e, &s->planes[j]);
@@ -1773,6 +1893,8 @@ int32_t blood_vk_execute(uint32_t id, uint32_t gen, const Header *h, const Layer
         else ++e->stats.external;
         if (s->key.width && !s->cached) remember_still(e, s);
         if (s->cached) s->cached->last_use = ++e->still_clock;
+        if (s->cache_upload && !s->uploaded && s->software && !s->output) remember_upload(e, s);
+        if (s->uploaded) s->uploaded->last_use = ++e->upload_clock;
     }
     e->blank_ready = true;
     *fence = ++e->stats.submitted;
@@ -1821,6 +1943,7 @@ static void destroy(Engine *e) {
         for (unsigned i = 0; i < MAX_DELAY_SLOTS; ++i) drop_canvas(e, &e->delays[i]);
         for (unsigned i = 0; i < OUTPUTS; ++i) drop_export(e, &e->exports[i]);
         for (unsigned i = 0; i < STILLS; ++i) drop_still(e, &e->stills[i]);
+        for (unsigned i = 0; i < UPLOADS; ++i) drop_upload(e, &e->uploads[i], false);
         (void)pool_clear(e);
         buffer_drop(e, &e->dummy);
         vkDestroySampler(e->device, e->sampler, NULL);
