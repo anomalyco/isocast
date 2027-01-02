@@ -90,6 +90,9 @@ priv struct CssElemInfo {
     priv child_index: u64,
     priv has_prev_sib: bool,
     priv prev_sib_idx: u64,
+    /// True when earlier preceding siblings existed in the document but were omitted
+    /// when persisting a bounded sibling chain for a referenced definition.
+    priv prev_sib_truncated: bool = false,
 }
 
 priv struct CssSheet {
@@ -776,7 +779,8 @@ priv struct CssMatchMemo {
 priv fn match_css_chain(
     doc: [u8], event_attrs: [XmlAttr], sheet: CssSheet,
     comp_start: u64, comp_pos: u64,
-    ancestors: [CssElemInfo], siblings: [CssElemInfo],
+    anc_base: [CssElemInfo], anc_local: [CssElemInfo],
+    sib_base: [CssElemInfo], sib_local: [CssElemInfo],
     cur_elem: CssElemInfo, anc_len: u64, is_root: bool, root_in_anc: bool,
     mut memo: CssMatchMemo,
 ) -> bool {
@@ -785,14 +789,16 @@ priv fn match_css_chain(
     let comp = sheet.compounds[comp_start + comp_pos]
     if !match_css_compound(doc, event_attrs, sheet, comp, cur_elem, is_root, mut memo.hit_limit) { return false }
     if comp_pos == 0 { return true }
+    let sib_total = sib_base.len + sib_local.len
     match comp.combinator {
         .None => true
         .Child => {
             if anc_len == 0 { return false }
             let p_idx = anc_len - 1
+            let pe = if p_idx < anc_base.len { anc_base[p_idx] } else { anc_local[p_idx - anc_base.len] }
             match_css_chain(
                 doc, event_attrs, sheet, comp_start, comp_pos - 1,
-                ancestors, siblings, ancestors[p_idx], p_idx, root_in_anc && p_idx == 0, root_in_anc,
+                anc_base, anc_local, sib_base, sib_local, pe, p_idx, root_in_anc && p_idx == 0, root_in_anc,
                 mut memo,
             )
         }
@@ -804,9 +810,10 @@ priv fn match_css_chain(
             let a = anc_len
             while a > floor_a && memo.steps_left > 0 {
                 a -= 1
+                let ae = if a < anc_base.len { anc_base[a] } else { anc_local[a - anc_base.len] }
                 if match_css_chain(
                     doc, event_attrs, sheet, comp_start, comp_pos - 1,
-                    ancestors, siblings, ancestors[a], a, root_in_anc && a == 0, root_in_anc,
+                    anc_base, anc_local, sib_base, sib_local, ae, a, root_in_anc && a == 0, root_in_anc,
                     mut memo,
                 ) {
                     return true
@@ -819,16 +826,25 @@ priv fn match_css_chain(
             false
         }
         .AdjSibling => {
-            if !cur_elem.has_prev_sib || cur_elem.prev_sib_idx >= siblings.len { return false }
-            let prev = siblings[cur_elem.prev_sib_idx]
+            if !cur_elem.has_prev_sib {
+                if cur_elem.prev_sib_truncated { memo.hit_limit = true }
+                return false
+            }
+            if cur_elem.prev_sib_idx >= sib_total { return false }
+            let pi = cur_elem.prev_sib_idx
+            let prev = if pi < sib_base.len { sib_base[pi] } else { sib_local[pi - sib_base.len] }
             match_css_chain(
                 doc, event_attrs, sheet, comp_start, comp_pos - 1,
-                ancestors, siblings, prev, anc_len, false, root_in_anc,
+                anc_base, anc_local, sib_base, sib_local, prev, anc_len, false, root_in_anc,
                 mut memo,
             )
         }
         .GenSibling => {
-            if !cur_elem.has_prev_sib || cur_elem.prev_sib_idx >= siblings.len { return false }
+            if !cur_elem.has_prev_sib {
+                if cur_elem.prev_sib_truncated { memo.hit_limit = true }
+                return false
+            }
+            if cur_elem.prev_sib_idx >= sib_total { return false }
             let start_sib = cur_elem.prev_sib_idx
             let same_anc = memo.sib_fail_anc[comp_pos] == anc_len && memo.sib_fail_hi[comp_pos] > 0
             let floor_sib = if same_anc { memo.sib_fail_hi[comp_pos] } else { 0u64 }
@@ -837,22 +853,23 @@ priv fn match_css_chain(
             let s_idx = start_sib
             let hops: u64 = 0
             let hit_hop_cap = false
-            while has_s && s_idx < siblings.len && memo.steps_left > 0 {
+            while has_s && s_idx < sib_total && memo.steps_left > 0 {
                 if s_idx + 1 <= floor_sib { break }
                 if hops >= MAX_CSS_GEN_SIB_HOPS { hit_hop_cap = true; memo.hit_limit = true; break }
                 hops += 1
-                let prev = siblings[s_idx]
+                let prev = if s_idx < sib_base.len { sib_base[s_idx] } else { sib_local[s_idx - sib_base.len] }
                 if match_css_chain(
                     doc, event_attrs, sheet, comp_start, comp_pos - 1,
-                    ancestors, siblings, prev, anc_len, false, root_in_anc,
+                    anc_base, anc_local, sib_base, sib_local, prev, anc_len, false, root_in_anc,
                     mut memo,
                 ) {
                     return true
                 }
                 has_s = prev.has_prev_sib
                 s_idx = prev.prev_sib_idx
+                if !has_s && prev.prev_sib_truncated { memo.hit_limit = true }
             }
-            if has_s && s_idx < siblings.len && s_idx + 1 > floor_sib && memo.steps_left == 0 {
+            if has_s && s_idx < sib_total && s_idx + 1 > floor_sib && memo.steps_left == 0 {
                 memo.hit_limit = true
             }
             if !hit_hop_cap && !memo.hit_limit && (!same_anc || start_sib + 1 > memo.sib_fail_hi[comp_pos]) {
@@ -866,7 +883,8 @@ priv fn match_css_chain(
 
 priv fn try_match_css_rule(
     doc: [u8], event_attrs: [XmlAttr], sheet: CssSheet, ridx: u64,
-    ancestors: [CssElemInfo], siblings: [CssElemInfo], cur_elem: CssElemInfo,
+    anc_base: [CssElemInfo], anc_local: [CssElemInfo],
+    sib_base: [CssElemInfo], sib_local: [CssElemInfo], cur_elem: CssElemInfo,
     is_root: bool, root_in_anc: bool, mut elem_steps_left: u64, mut hit_limit: bool,
 ) -> bool {
     if elem_steps_left == 0 { hit_limit = true; return false }
@@ -880,7 +898,8 @@ priv fn try_match_css_rule(
     }
     let ok = match_css_chain(
         doc, event_attrs, sheet, rule.comp_start, rule.comp_len - 1,
-        ancestors, siblings, cur_elem, ancestors.len, is_root, root_in_anc, mut memo,
+        anc_base, anc_local, sib_base, sib_local, cur_elem,
+        anc_base.len + anc_local.len, is_root, root_in_anc, mut memo,
     )
     if memo.hit_limit { hit_limit = true }
     let spent = budget - memo.steps_left
@@ -891,7 +910,8 @@ priv fn try_match_css_rule(
 priv fn match_css_bucket_chain(
     doc: [u8], event_attrs: [XmlAttr], sheet: CssSheet, head: u64,
     key_bytes: [u8], key_ci: bool,
-    ancestors: [CssElemInfo], siblings: [CssElemInfo], cur_elem: CssElemInfo,
+    anc_base: [CssElemInfo], anc_local: [CssElemInfo],
+    sib_base: [CssElemInfo], sib_local: [CssElemInfo], cur_elem: CssElemInfo,
     is_root: bool, root_in_anc: bool, mut elem_steps_left: u64, mut hit_limit: bool, mut out: Vec<u64>,
 ) {
     let css = sheet.buf.view_of()
@@ -915,7 +935,7 @@ priv fn match_css_bucket_chain(
             std.bytes.eq(key_bytes, css[ks.start..ks.end])
         }
         if key_ok && try_match_css_rule(
-            doc, event_attrs, sheet, cur, ancestors, siblings, cur_elem,
+            doc, event_attrs, sheet, cur, anc_base, anc_local, sib_base, sib_local, cur_elem,
             is_root, root_in_anc, mut elem_steps_left, mut hit_limit,
         ) {
             out.push(cur)
@@ -936,9 +956,26 @@ priv fn collect_matching_css_rules(
     allow_root: bool, root_in_anc: bool,
     mut out: Vec<u64>,
 ) -> bool {
+    let empty: [CssElemInfo] = []
+    collect_matching_css_rules_split(
+        doc, event_attrs, sheet, empty, ancestors, empty, siblings,
+        cur_elem, allow_root, root_in_anc, mut out,
+    )
+}
+
+/// Like `collect_matching_css_rules`, matching against a shared read-only prefix
+/// (`anc_base`, `sib_base`) followed by a walker-local suffix (`anc_local`, `sib_local`)
+/// so referenced definitions and `<use>` targets avoid copying outer context per use.
+priv fn collect_matching_css_rules_split(
+    doc: [u8], event_attrs: [XmlAttr], sheet: CssSheet,
+    anc_base: [CssElemInfo], anc_local: [CssElemInfo],
+    sib_base: [CssElemInfo], sib_local: [CssElemInfo], cur_elem: CssElemInfo,
+    allow_root: bool, root_in_anc: bool,
+    mut out: Vec<u64>,
+) -> bool {
     out.clear()
     if sheet.rules.is_empty() { return false }
-    let is_root = allow_root && ancestors.len == 0
+    let is_root = allow_root && anc_base.len == 0 && anc_local.len == 0
     let elem_steps_left: u64 = MAX_CSS_MATCH_STEPS_PER_ELEM
     let hit_limit = false
 
@@ -946,7 +983,7 @@ priv fn collect_matching_css_rules(
         for ridx in sheet.any_rules {
             if elem_steps_left == 0 { hit_limit = true; break }
             if try_match_css_rule(
-                doc, event_attrs, sheet, ridx, ancestors, siblings, cur_elem,
+                doc, event_attrs, sheet, ridx, anc_base, anc_local, sib_base, sib_local, cur_elem,
                 is_root, root_in_anc, mut elem_steps_left, mut hit_limit,
             ) {
                 out.push(ridx)
@@ -959,7 +996,7 @@ priv fn collect_matching_css_rules(
         if head != CSS_NO_RULE {
             match_css_bucket_chain(
                 doc, event_attrs, sheet, head, tb, true,
-                ancestors, siblings, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut hit_limit, mut out,
+                anc_base, anc_local, sib_base, sib_local, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut hit_limit, mut out,
             )
         }
     }
@@ -994,7 +1031,7 @@ priv fn collect_matching_css_rules(
             if head != CSS_NO_RULE {
                 match_css_bucket_chain(
                     doc, event_attrs, sheet, head, tb, false,
-                    ancestors, siblings, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut hit_limit, mut out,
+                    anc_base, anc_local, sib_base, sib_local, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut hit_limit, mut out,
                 )
             }
         }
@@ -1009,7 +1046,7 @@ priv fn collect_matching_css_rules(
         if head != CSS_NO_RULE {
             match_css_bucket_chain(
                 doc, event_attrs, sheet, head, ib, false,
-                ancestors, siblings, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut hit_limit, mut out,
+                anc_base, anc_local, sib_base, sib_local, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut hit_limit, mut out,
             )
         }
     }

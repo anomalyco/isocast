@@ -33,6 +33,10 @@ priv const CLIP_EDGE_EPS: f64 = 1e-6
 // Maximum total off-axis drift (in device pixels) across a rectangle's full extent
 // for it to take the axis-aligned clip/viewport shortcut (well below 1/255 px).
 priv const AXIS_ALIGN_TOL_PX: f64 = 1e-4
+priv const DEF_NO_NODE: u64 = std.u64.MAX
+priv const MAX_DEF_ANC_NODES: u64 = 65_536
+priv const MAX_DEF_ANC_FLAT: u64 = 262_144
+priv const MAX_DEF_ANC_DEPTH: u64 = 512
 
 pub struct RenderState {
     pub transform: Transform,
@@ -76,10 +80,26 @@ priv fn default_state() -> RenderState {
     }
 }
 
+/// Shared persistent ancestor/sibling node recorded lazily during `index_definitions`
+/// so referenced `<clipPath>`, `<mask>`, and `<use>` targets keep their real document
+/// ancestry and preceding-sibling chains without cloning per definition.
+priv struct DefAncNode {
+    priv elem: CssElemInfo,
+    priv parent: u64,
+    /// Cached slice `[flat_off..flat_off + flat_len]` in `Context.def_anc_flat` (root-to-self).
+    priv flat_off: u64 = DEF_NO_NODE,
+    priv flat_len: u64 = 0,
+    priv flat_trunc: bool = false,
+}
+
 @derive(Copy)
 priv struct IdEntry {
     priv id: Span,
     priv start: u64,
+    priv parent_anc: u64 = DEF_NO_NODE,
+    priv prev_sib: u64 = DEF_NO_NODE,
+    priv child_index: u64 = 1,
+    priv anc_truncated: bool = false,
 }
 
 priv struct ClipDef {
@@ -90,6 +110,12 @@ priv struct ClipDef {
     priv has_valid_tf: bool,
     priv clip_href: Option<Span>,
     priv clip_href_in_css: bool,
+    priv init_rule: FillRule = .NonZero,
+    priv init_vis: bool = true,
+    priv parent_anc: u64 = DEF_NO_NODE,
+    priv prev_sib: u64 = DEF_NO_NODE,
+    priv child_index: u64 = 1,
+    priv anc_truncated: bool = false,
 }
 
 priv struct MaskDef {
@@ -104,6 +130,13 @@ priv struct MaskDef {
     priv h: FilterDim,
     priv mask_href: Option<Span>,
     priv mask_href_in_css: bool,
+    priv parent_anc: u64 = DEF_NO_NODE,
+    priv prev_sib: u64 = DEF_NO_NODE,
+    priv child_index: u64 = 1,
+    priv anc_truncated: bool = false,
+    priv has_cached_state: bool = false,
+    priv cached_incomplete: bool = false,
+    priv cached_state_idx: u64 = 0,
 }
 
 pub struct Viewport {
@@ -135,6 +168,7 @@ priv struct StateMeta {
     priv stroke_url_in_css: bool = false,
     // Inherited dash state (`dash_idx == 0` means solid / no dasharray).
     priv dash_idx: u64 = 0,
+    priv dash_dropped: bool = false,
     priv dash_offset: f64 = 0.0,
     priv dash_offset_pct: bool = false,
     // Inherited marker refs.
@@ -196,6 +230,8 @@ priv struct DefFrame {
     priv flood_color: StopColor,
     priv flood_opacity: f64,
     priv color_interp: ColorInterp,
+    priv clip_rule: FillRule = .NonZero,
+    priv visible: bool = true,
     priv ref_w: f64,
     priv ref_h: f64,
 }
@@ -247,6 +283,12 @@ pub struct Context {
     priv clip_index: Vec<u64>,
     priv mask_defs: Vec<MaskDef>,
     priv mask_index: Vec<u64>,
+    priv def_anc_nodes: Vec<DefAncNode> = [],
+    priv def_anc_flat: Vec<CssElemInfo> = [],
+    priv def_sibs: Vec<CssElemInfo> = [],
+    priv mask_state_cache: Vec<(RenderState, StateMeta)> = [],
+    priv mask_ctx_visits: u64 = 0,
+    priv mask_ctx_cmds: u64 = 0,
     priv filter_defs: Vec<FilterDef>,
     priv filter_index: Vec<u64>,
     priv filter_hrefs: Vec<Span>,
@@ -587,16 +629,7 @@ priv fn compute_restore_viewbox_size_from_events(
     init_w: f64, init_h: f64, mut ctx: Context,
 ) -> Option<(f64, f64)> {
     if events.is_empty() { return .None }
-    ctx.ids.clear()
-    for i in 0..events.len() {
-        if events[i] is .Open { attr_start, attr_len, .. } {
-            let attrs = event_attrs[attr_start..attr_start + attr_len]
-            if find_attr(doc, attrs, "id") is .Some(id) {
-                if !id.is_empty() { ctx.ids.push(IdEntry { id, start: i }) }
-            }
-        }
-    }
-    build_span_index(doc, ctx.ids.view_of(), mut ctx.id_index) { e => e.id }
+    index_definitions(doc, events, event_attrs, init_w, init_h, mut ctx)
     for idx in 0..events.len() {
         if events[idx] is .Open { name, self_close, attr_start, attr_len } {
             let ln = local_name(doc, name)
@@ -626,9 +659,11 @@ priv fn compute_restore_viewbox_size_from_events(
                     mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
                     mut ctx.dash_patterns, mut ctx.dash_index, mut ctx.dash_tmp, mut ctx.path_commands,
                 )
+                if init_meta.dash_dropped { ctx.coverage_incomplete = true }
+                let root_sibs: Vec<CssElemInfo> = []
                 let bb = compute_ctx_subtree_bbox(
                     doc, events, event_attrs, idx + 1, false, vp,
-                    0, root_anc.view_of(), true, init_meta, mut ctx,
+                    0, 0u64, 0u64, mut root_anc, mut root_sibs, true, 0u64, .None, init_meta, mut ctx,
                 )
                 ctx.ids.clear()
                 ctx.id_index.clear()
@@ -1082,6 +1117,8 @@ priv fn apply_prop_kv(
             } else if parse_stroke_dasharray(vdata, v, mut dash_tmp) {
                 if intern_dash_pattern(dash_tmp.view_of(), mut dash_patterns, mut dash_index) is .Some(di) {
                     meta.dash_idx = di
+                } else {
+                    meta.dash_dropped = true
                 }
             }
         },
@@ -1366,6 +1403,11 @@ priv fn apply_def_prop(
         5 => if prop_key_eq(key_data, key, "color") {
             if parse_computed_color(vdata, v, parent.color) is .Some(c) { frame.color = c }
         },
+        9 => if prop_key_eq(key_data, key, "clip-rule") {
+            if span_eq_ascii_lower(vdata, v, "inherit") { frame.clip_rule = parent.clip_rule }
+            else if span_eq_ascii_lower(vdata, v, "evenodd") { frame.clip_rule = .EvenOdd }
+            else if span_eq_ascii_lower(vdata, v, "nonzero") { frame.clip_rule = .NonZero }
+        },
         10 => if prop_key_eq(key_data, key, "stop-color") {
             if span_eq_ascii_lower(vdata, v, "currentcolor") {
                 frame.stop_color = .CurrentColor
@@ -1374,6 +1416,10 @@ priv fn apply_def_prop(
             } else if parse_color(vdata, v) is .Some(c) {
                 frame.stop_color = .Solid(c)
             }
+        } else if prop_key_eq(key_data, key, "visibility") {
+            if span_eq_ascii_lower(vdata, v, "inherit") { frame.visible = parent.visible }
+            else if span_eq_ascii_lower(vdata, v, "hidden") || span_eq_ascii_lower(vdata, v, "collapse") { frame.visible = false }
+            else if span_eq_ascii_lower(vdata, v, "visible") { frame.visible = true }
         },
         11 => if prop_key_eq(key_data, key, "flood-color") {
             if span_eq_ascii_lower(vdata, v, "currentcolor") {
@@ -1414,7 +1460,7 @@ priv fn apply_def_style_decl(
     mut entity_buf: std.bytes.Bytes,
 ) {
     let klen = key.end - key.start
-    if klen == 5 || klen == 10 || klen == 11 || klen == 12 || klen == 13 || klen == 27 {
+    if klen == 5 || klen == 9 || klen == 10 || klen == 11 || klen == 12 || klen == 13 || klen == 27 {
         let pk = PropKey { span: key, case_mode: .AsciiInsensitive }
         if strip_css_comments_into(src_data, val, mut entity_buf) {
             let bv = entity_buf.view_of()
@@ -1669,6 +1715,135 @@ priv fn parse_mask_def(
     MaskDef { id, start_idx: idx, mask_units, content_units, is_alpha, x, y, w, h, mask_href, mask_href_in_css }
 }
 
+/// Lazily persists up to `MAX_CSS_GEN_SIB_HOPS + 1` preceding siblings from `css_sibs`
+/// directly into the immutable-during-render `def_sibs` table (oldest-to-newest so
+/// `prev_sib_idx < idx` holds). Marks `prev_sib_truncated` on the oldest persisted entry
+/// if earlier siblings were omitted, so traversal reaching it reports an incomplete match.
+priv fn materialize_def_sib_chain(
+    css_sibs: [CssElemInfo], mut sib_node_ids: Vec<u64>, head_idx: u64,
+    mut def_sibs: Vec<CssElemInfo>,
+) -> (u64, bool) {
+    if head_idx >= css_sibs.len || head_idx >= sib_node_ids.len() { return (DEF_NO_NODE, false) }
+    if sib_node_ids[head_idx] != DEF_NO_NODE { return (sib_node_ids[head_idx], false) }
+    let pending: Vec<u64> = []
+    let cur = head_idx
+    let has_c = true
+    let link = DEF_NO_NODE
+    let limit = MAX_CSS_GEN_SIB_HOPS + 1u64
+    while has_c && cur < css_sibs.len && cur < sib_node_ids.len() && pending.len() < limit {
+        if sib_node_ids[cur] != DEF_NO_NODE {
+            link = sib_node_ids[cur]
+            break
+        }
+        pending.push(cur)
+        let e = css_sibs[cur]
+        has_c = e.has_prev_sib
+        cur = e.prev_sib_idx
+    }
+    if has_c && link == DEF_NO_NODE && cur < css_sibs.len && cur < sib_node_ids.len() &&
+       sib_node_ids[cur] != DEF_NO_NODE {
+        link = sib_node_ids[cur]
+    }
+    let stopped_early = has_c && link == DEF_NO_NODE && cur < css_sibs.len
+    let oldest_i = if pending.is_empty() { 0u64 } else { pending.len() - 1u64 }
+    let ti = pending.len()
+    while ti > 0 {
+        ti -= 1
+        if def_sibs.len() >= MAX_DEF_ANC_NODES { return (DEF_NO_NODE, true) }
+        let si = pending[ti]
+        let e = css_sibs[si].clone()
+        e.has_prev_sib = link != DEF_NO_NODE
+        e.prev_sib_idx = if link != DEF_NO_NODE { link } else { 0u64 }
+        if ti == oldest_i && stopped_early { e.prev_sib_truncated = true }
+        let nid = def_sibs.len()
+        def_sibs.push(move e)
+        sib_node_ids[si] = nid
+        link = nid
+    }
+    (link, false)
+}
+
+/// Lazily persists the current open ancestor stack `css_anc` into `nodes`, reusing
+/// already-materialized prefixes via `anc_node_ids`. Sibling indices in persisted
+/// `DefAncNode.elem` point directly into `def_sibs`.
+priv fn materialize_def_anc_chain(
+    css_anc: [CssElemInfo], mut anc_node_ids: Vec<u64>,
+    css_sibs: [CssElemInfo], mut sib_node_ids: Vec<u64>,
+    track_sibs: bool, mut nodes: Vec<DefAncNode>, mut def_sibs: Vec<CssElemInfo>,
+) -> (u64, bool) {
+    let n = css_anc.len
+    if n == 0 { return (DEF_NO_NODE, false) }
+    if n > MAX_DEF_ANC_DEPTH || anc_node_ids.len() < n { return (DEF_NO_NODE, true) }
+    if anc_node_ids[n - 1] != DEF_NO_NODE { return (anc_node_ids[n - 1], false) }
+    let parent = DEF_NO_NODE
+    for k in 0..n {
+        if anc_node_ids[k] != DEF_NO_NODE {
+            parent = anc_node_ids[k]
+            continue
+        }
+        let ps = DEF_NO_NODE
+        if track_sibs && css_anc[k].has_prev_sib {
+            let (sn, st) = materialize_def_sib_chain(css_sibs, mut sib_node_ids, css_anc[k].prev_sib_idx, mut def_sibs)
+            if st { return (parent, true) }
+            ps = sn
+        }
+        if nodes.len() >= MAX_DEF_ANC_NODES { return (parent, true) }
+        let e = css_anc[k].clone()
+        e.has_prev_sib = ps != DEF_NO_NODE
+        e.prev_sib_idx = if ps != DEF_NO_NODE { ps } else { 0u64 }
+        let nid = nodes.len()
+        nodes.push(DefAncNode { elem: move e, parent })
+        anc_node_ids[k] = nid
+        parent = nid
+    }
+    (parent, false)
+}
+
+/// Resolves and caches the flat root-to-parent ancestor slice for `parent_anc` in the
+/// append-only `ctx.def_anc_flat` buffer once per render, returning
+/// `(off, len, root_in_anc, truncated)`. Subsequent calls for the same `parent_anc` are O(1)
+/// with zero copying.
+priv fn ensure_def_anc_flat(parent_anc: u64, mut ctx: Context) -> (u64, u64, bool, bool) {
+    if parent_anc == DEF_NO_NODE || parent_anc >= ctx.def_anc_nodes.len() {
+        return (0u64, 0u64, false, false)
+    }
+    let cached = ctx.def_anc_nodes[parent_anc]
+    if cached.flat_off != DEF_NO_NODE {
+        return (cached.flat_off, cached.flat_len, cached.flat_len > 0 && !cached.flat_trunc, cached.flat_trunc)
+    }
+    let chain: Vec<u64> = []
+    let cur = parent_anc
+    let nlen = ctx.def_anc_nodes.len()
+    while cur != DEF_NO_NODE && cur < nlen && chain.len() < MAX_DEF_ANC_DEPTH {
+        chain.push(cur)
+        cur = ctx.def_anc_nodes[cur].parent
+    }
+    let trunc = cur != DEF_NO_NODE
+    let clen = chain.len()
+    if ctx.def_anc_flat.len() > MAX_DEF_ANC_FLAT || clen > MAX_DEF_ANC_FLAT - ctx.def_anc_flat.len() {
+        ctx.def_anc_nodes[parent_anc].flat_off = 0u64
+        ctx.def_anc_nodes[parent_anc].flat_len = 0u64
+        ctx.def_anc_nodes[parent_anc].flat_trunc = true
+        return (0u64, 0u64, false, true)
+    }
+    let off = ctx.def_anc_flat.len()
+    ctx.def_anc_flat.reserve(clen)
+    let i = clen
+    while i > 0 {
+        i -= 1
+        ctx.def_anc_flat.push(ctx.def_anc_nodes[chain[i]].elem.clone())
+    }
+    ctx.def_anc_nodes[parent_anc].flat_off = off
+    ctx.def_anc_nodes[parent_anc].flat_len = clen
+    ctx.def_anc_nodes[parent_anc].flat_trunc = trunc
+    (off, clen, clen > 0 && !trunc, trunc)
+}
+
+@inline
+priv fn def_sib_opt(track_sibs: bool, prev_sib: u64) -> Option<u64> {
+    if track_sibs && prev_sib != DEF_NO_NODE { .Some(prev_sib) } else { .None }
+}
+
 priv fn index_definitions(
     data: [u8], events: [XmlEvent], event_attrs: [XmlAttr],
     root_ref_w: f64, root_ref_h: f64, mut ctx: Context,
@@ -1676,6 +1851,10 @@ priv fn index_definitions(
     ctx.gradients.clear()
     ctx.clip_defs.clear()
     ctx.mask_defs.clear()
+    ctx.def_anc_nodes.clear()
+    ctx.def_anc_flat.clear()
+    ctx.def_sibs.clear()
+    ctx.mask_state_cache.clear()
     ctx.filter_defs.clear()
     ctx.filter_hrefs.clear()
     ctx.filter_defs_truncated = false
@@ -1697,7 +1876,9 @@ priv fn index_definitions(
     }]
     let track_sibs = has_css && ctx.css.has_sibling_comb
     let css_anc: Vec<CssElemInfo> = []
+    let anc_node_ids: Vec<u64> = []
     let css_sibs: Vec<CssElemInfo> = []
+    let sib_node_ids: Vec<u64> = []
     let sib_marks: Vec<u64> = []
     let child_counts: Vec<u64> = [0u64]
     let last_sib: Vec<Option<u64>> = [.None]
@@ -1786,9 +1967,24 @@ priv fn index_definitions(
                         }
                     }
                 }
+                let elem_cidx = if has_css { child_counts[ci_depth] } else { 1u64 }
+                let elem_prev_s = if track_sibs { last_sib[ci_depth] } else { Option<u64>.None }
                 if find_attr(data, attrs, "id") is .Some(id) {
                     if !id.is_empty() {
-                        ctx.ids.push(IdEntry { id, start: idx })
+                        let (pa, at) = if has_css {
+                            materialize_def_anc_chain(
+                                css_anc.view_of(), mut anc_node_ids,
+                                css_sibs.view_of(), mut sib_node_ids,
+                                track_sibs, mut ctx.def_anc_nodes, mut ctx.def_sibs,
+                            )
+                        } else { (DEF_NO_NODE, false) }
+                        let (ps, st) = if track_sibs && elem_prev_s is .Some(si) {
+                            materialize_def_sib_chain(css_sibs.view_of(), mut sib_node_ids, si, mut ctx.def_sibs)
+                        } else { (DEF_NO_NODE, false) }
+                        ctx.ids.push(IdEntry {
+                            id, start: idx, parent_anc: pa, prev_sib: ps,
+                            child_index: elem_cidx, anc_truncated: at || st,
+                        })
                     }
                 }
                 if span_eq(data, ln, "linearGradient") || span_eq(data, ln, "radialGradient") {
@@ -1817,13 +2013,47 @@ priv fn index_definitions(
                         data, attrs, idx, ctx.css, ctx.css_matched.view_of(),
                         mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
                     )
-                    if !cd.id.is_empty() { ctx.clip_defs.push(cd) }
+                    if !cd.id.is_empty() {
+                        cd.init_rule = elem.clip_rule
+                        cd.init_vis = elem.visible
+                        cd.child_index = elem_cidx
+                        if has_css {
+                            let (pa, at) = materialize_def_anc_chain(
+                                css_anc.view_of(), mut anc_node_ids,
+                                css_sibs.view_of(), mut sib_node_ids,
+                                track_sibs, mut ctx.def_anc_nodes, mut ctx.def_sibs,
+                            )
+                            let (ps, st) = if track_sibs && elem_prev_s is .Some(si) {
+                                materialize_def_sib_chain(css_sibs.view_of(), mut sib_node_ids, si, mut ctx.def_sibs)
+                            } else { (DEF_NO_NODE, false) }
+                            cd.parent_anc = pa
+                            cd.prev_sib = ps
+                            cd.anc_truncated = at || st
+                        }
+                        ctx.clip_defs.push(cd)
+                    }
                 } else if is_mask {
                     let md = parse_mask_def(
                         data, attrs, idx, ctx.css, ctx.css_matched.view_of(),
                         mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
                     )
-                    if !md.id.is_empty() { ctx.mask_defs.push(md) }
+                    if !md.id.is_empty() {
+                        // Record ancestors even without CSS so inherited presentation attributes
+                        // from outer elements are replayed when the mask is rendered.
+                        let (pa, at) = materialize_def_anc_chain(
+                            css_anc.view_of(), mut anc_node_ids,
+                            css_sibs.view_of(), mut sib_node_ids,
+                            track_sibs, mut ctx.def_anc_nodes, mut ctx.def_sibs,
+                        )
+                        let (ps, st) = if track_sibs && elem_prev_s is .Some(si) {
+                            materialize_def_sib_chain(css_sibs.view_of(), mut sib_node_ids, si, mut ctx.def_sibs)
+                        } else { (DEF_NO_NODE, false) }
+                        md.parent_anc = pa
+                        md.prev_sib = ps
+                        md.child_index = elem_cidx
+                        md.anc_truncated = at || st
+                        ctx.mask_defs.push(md)
+                    }
                 } else if span_eq(data, ln, "pattern") {
                     if ctx.pattern_defs.len() < MAX_PATTERN_DEFS {
                         let pd = parse_pattern_def(data, attrs, idx, self_close, events)
@@ -1931,6 +2161,7 @@ priv fn index_definitions(
                     if css_sibs.len() < MAX_CSS_SIBS {
                         let sidx = css_sibs.len()
                         css_sibs.push(css_info.clone())
+                        sib_node_ids.push(DEF_NO_NODE)
                         last_sib[ci_depth] = .Some(sidx)
                     } else {
                         last_sib[ci_depth] = .None
@@ -1940,8 +2171,9 @@ priv fn index_definitions(
                 if !self_close {
                     depth += 1
                     frames.push(elem)
+                    css_anc.push(move css_info)
+                    anc_node_ids.push(DEF_NO_NODE)
                     if has_css {
-                        css_anc.push(move css_info)
                         child_counts.push(0u64)
                         last_sib.push(.None)
                         if track_sibs { sib_marks.push(css_sibs.len()) }
@@ -1952,14 +2184,18 @@ priv fn index_definitions(
                 if depth > 0 {
                     depth -= 1
                     if frames.len() > 1 { frames.truncate(frames.len() - 1) }
-                    if has_css && !css_anc.is_empty() {
+                    if !css_anc.is_empty() {
                         css_anc.truncate(css_anc.len() - 1)
-                        child_counts.truncate(child_counts.len() - 1)
-                        last_sib.truncate(last_sib.len() - 1)
-                        if track_sibs && !sib_marks.is_empty() {
-                            let mark = sib_marks[sib_marks.len() - 1]
-                            sib_marks.truncate(sib_marks.len() - 1)
-                            css_sibs.truncate(mark)
+                        anc_node_ids.truncate(anc_node_ids.len() - 1)
+                        if has_css {
+                            child_counts.truncate(child_counts.len() - 1)
+                            last_sib.truncate(last_sib.len() - 1)
+                            if track_sibs && !sib_marks.is_empty() {
+                                let mark = sib_marks[sib_marks.len() - 1]
+                                sib_marks.truncate(sib_marks.len() - 1)
+                                css_sibs.truncate(mark)
+                                sib_node_ids.truncate(mark)
+                            }
                         }
                     }
                 }
@@ -2789,7 +3025,8 @@ priv fn compute_subtree_bbox(
     start_idx: u64, single_element: bool, vp: Viewport,
     local_tf: Transform, use_depth: u64,
     mut visits: u64, mut bbox_cmds: u64,
-    init_anc: [CssElemInfo], root_in_anc: bool,
+    anc_off: u64, anc_len: u64, mut css_anc: Vec<CssElemInfo>, mut css_sibs: Vec<CssElemInfo>,
+    root_in_anc: bool, init_child_count: u64, init_prev_sib: Option<u64>,
     init_meta: StateMeta, mut ctx: Context, mut acc: BBox,
 ) {
     if use_depth > MAX_USE_DEPTH || visits >= MAX_BBOX_VISITS || bbox_cmds >= MAX_BBOX_PATH_COMMANDS ||
@@ -2798,13 +3035,14 @@ priv fn compute_subtree_bbox(
         return
     }
     let has_css = !ctx.css.rules.is_empty()
+    let track_sibs = has_css && ctx.css.has_sibling_comb
     let has_text = !ctx.fonts.is_empty() && !ctx.text_store.runs.is_empty()
-    let css_anc: Vec<CssElemInfo> = []
-    if has_css {
-        for a in init_anc { css_anc.push(a.clone()) }
-    }
     let init_anc_len = css_anc.len()
-    let empty_sibs: [CssElemInfo] = []
+    let init_sib_len = css_sibs.len()
+    let sib_base_len = ctx.def_sibs.len()
+    let sib_marks: Vec<u64> = []
+    let child_counts: Vec<u64> = [init_child_count]
+    let last_sib: Vec<Option<u64>> = [init_prev_sib]
     let tf_stack: Vec<Transform> = [local_tf]
     let hide_stack: Vec<bool> = [false]
     let meta_stack: Vec<StateMeta> = if has_text { [init_meta.clone()] } else { [] }
@@ -2834,8 +3072,11 @@ priv fn compute_subtree_bbox(
                 if is_non_rendered_container(data, tag) && !(single_element && rel_depth == 0 && span_eq(data, tag, "symbol")) {
                     hidden = true
                 }
-                let css_info = if has_css && (!hidden || !self_close) {
-                    make_css_elem(data, tag, attrs, attr_start, attr_count, 1, false, 0)
+                let css_info = if has_css {
+                    let ci_d = child_counts.len() - 1
+                    child_counts[ci_d] += 1
+                    let prev_s = last_sib[ci_d]
+                    make_css_elem(data, tag, attrs, attr_start, attr_count, child_counts[ci_d], prev_s is .Some, prev_s ?? 0u64)
                 } else {
                     CssElemInfo {
                         tag, id: span_empty(), class_attr: span_empty(),
@@ -2846,8 +3087,10 @@ priv fn compute_subtree_bbox(
                 if !hidden {
                     ctx.css_matched.clear()
                     if has_css {
-                        if collect_matching_css_rules(
-                            data, event_attrs, ctx.css, css_anc.view_of(), empty_sibs,
+                        if collect_matching_css_rules_split(
+                            data, event_attrs, ctx.css,
+                            ctx.def_anc_flat.view_of()[anc_off..anc_off + anc_len], css_anc.view_of(),
+                            ctx.def_sibs.view_of(), css_sibs.view_of(),
                             css_info, false, root_in_anc, mut ctx.css_matched,
                         ) {
                             ctx.coverage_incomplete = true
@@ -2869,6 +3112,7 @@ priv fn compute_subtree_bbox(
                         mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
                         mut ctx.dash_patterns, mut ctx.dash_index, mut ctx.dash_tmp, mut ctx.path_commands,
                     )
+                    if cur_meta.dash_dropped { ctx.coverage_incomplete = true }
                 }
                 if !hidden {
                     if find_attr(data, attrs, "transform") is .Some(tv) {
@@ -2882,12 +3126,21 @@ priv fn compute_subtree_bbox(
                             if find_span_index(data, ctx.ids.view_of(), ctx.id_index.view_of(), tid, { e => e.id }) is .Some(ip) {
                                 let tpos = ctx.ids[ip].start
                                 if tpos != ev_idx {
+                                    let te = ctx.ids[ip]
                                     let utf = if ux != 0.0 || uy != 0.0 { tf_mul(cur_tf, tf_translate(ux, uy)) } else { cur_tf }
-                                    let no_anc: [CssElemInfo] = []
+                                    let (u_off, u_len, u_ria, u_tr) = if has_css {
+                                        ensure_def_anc_flat(te.parent_anc, mut ctx)
+                                    } else { (0u64, 0u64, false, false) }
+                                    if has_css && (te.anc_truncated || u_tr) { ctx.coverage_incomplete = true }
+                                    let u_cc = if has_css && te.child_index > 0 { te.child_index - 1 } else { 0u64 }
+                                    let u_ps = def_sib_opt(track_sibs, te.prev_sib)
+                                    let u_anc: Vec<CssElemInfo> = []
+                                    let u_sibs: Vec<CssElemInfo> = []
                                     compute_subtree_bbox(
                                         data, events, event_attrs, tpos, true, vp,
                                         utf, use_depth + 1, mut visits, mut bbox_cmds,
-                                        no_anc, false, cur_meta, mut ctx, mut acc,
+                                        u_off, u_len, mut u_anc, mut u_sibs, u_ria, u_cc, u_ps,
+                                        cur_meta, mut ctx, mut acc,
                                     )
                                 }
                             }
@@ -2898,7 +3151,7 @@ priv fn compute_subtree_bbox(
                         let layout = layout_text_element(
                             data, events, event_attrs, ev_idx, self_close, attrs,
                             vp.ref_w, vp.ref_h, t_st, cur_meta,
-                            css_anc.view_of(), css_info, root_in_anc,
+                            anc_off, anc_len, mut css_anc, mut css_sibs, css_info, root_in_anc,
                             MAX_TEXT_GLYPHS, true, mut visits, mut ctx,
                         )
                         if layout.aborted || render_budget_spent(ctx) || visits >= MAX_BBOX_VISITS {
@@ -2913,6 +3166,17 @@ priv fn compute_subtree_bbox(
                             }
                             let tb = placed_glyphs_bbox(ctx.fonts, layout.styles.view_of(), layout.placed.view_of())
                             bbox_include_transformed(mut acc, tb, cur_tf)
+                        }
+                        if track_sibs {
+                            let ci_d = child_counts.len() - 1
+                            if css_sibs.len() < MAX_CSS_SIBS {
+                                let sidx = sib_base_len + css_sibs.len()
+                                css_sibs.push(css_info.clone())
+                                last_sib[ci_d] = .Some(sidx)
+                            } else {
+                                last_sib[ci_d] = .None
+                                ctx.coverage_incomplete = true
+                            }
                         }
                         idx = layout.next_idx
                         if single_element && rel_depth == 0 { finished = true; break }
@@ -2932,11 +3196,27 @@ priv fn compute_subtree_bbox(
                         bbox_include_transformed(mut acc, sb, cur_tf)
                     }
                 }
+                if track_sibs {
+                    let ci_d = child_counts.len() - 1
+                    if css_sibs.len() < MAX_CSS_SIBS {
+                        let sidx = sib_base_len + css_sibs.len()
+                        css_sibs.push(css_info.clone())
+                        last_sib[ci_d] = .Some(sidx)
+                    } else {
+                        last_sib[ci_d] = .None
+                        ctx.coverage_incomplete = true
+                    }
+                }
                 if !self_close {
                     tf_stack.push(cur_tf)
                     hide_stack.push(hidden)
                     if has_text { meta_stack.push(move cur_meta) }
-                    if has_css { css_anc.push(move css_info) }
+                    if has_css {
+                        css_anc.push(move css_info)
+                        child_counts.push(0u64)
+                        last_sib.push(.None)
+                        if track_sibs { sib_marks.push(css_sibs.len()) }
+                    }
                     rel_depth += 1
                 } else if single_element && rel_depth == 0 {
                     finished = true
@@ -2949,18 +3229,31 @@ priv fn compute_subtree_bbox(
                 if tf_stack.len() > 1 { tf_stack.truncate(tf_stack.len() - 1) }
                 if hide_stack.len() > 1 { hide_stack.truncate(hide_stack.len() - 1) }
                 if has_text && meta_stack.len() > 1 { meta_stack.truncate(meta_stack.len() - 1) }
-                if has_css && css_anc.len() > init_anc_len { css_anc.truncate(css_anc.len() - 1) }
+                if has_css && css_anc.len() > init_anc_len {
+                    css_anc.truncate(css_anc.len() - 1)
+                    child_counts.truncate(child_counts.len() - 1)
+                    last_sib.truncate(last_sib.len() - 1)
+                    if track_sibs && !sib_marks.is_empty() {
+                        let mark = sib_marks[sib_marks.len() - 1]
+                        sib_marks.truncate(sib_marks.len() - 1)
+                        css_sibs.truncate(mark)
+                    }
+                }
                 if single_element && rel_depth == 0 { finished = true; break }
             }
         }
     }
+    css_anc.truncate(init_anc_len)
+    css_sibs.truncate(init_sib_len)
     if !finished && idx < events.len() { ctx.coverage_incomplete = true }
 }
 
 priv fn compute_ctx_subtree_bbox(
     data: [u8], events: [XmlEvent], event_attrs: [XmlAttr],
     start_idx: u64, single_element: bool, vp: Viewport,
-    use_depth: u64, init_anc: [CssElemInfo], root_in_anc: bool,
+    use_depth: u64,
+    anc_off: u64, anc_len: u64, mut css_anc: Vec<CssElemInfo>, mut css_sibs: Vec<CssElemInfo>,
+    root_in_anc: bool, init_child_count: u64, init_prev_sib: Option<u64>,
     init_meta: StateMeta, mut ctx: Context,
 ) -> BBox {
     let bb = bbox_empty()
@@ -2969,7 +3262,8 @@ priv fn compute_ctx_subtree_bbox(
     compute_subtree_bbox(
         data, events, event_attrs, start_idx, single_element, vp,
         tf_identity(), use_depth, mut vis, mut bcmds,
-        init_anc, root_in_anc, init_meta, mut ctx, mut bb,
+        anc_off, anc_len, mut css_anc, mut css_sibs,
+        root_in_anc, init_child_count, init_prev_sib, init_meta, mut ctx, mut bb,
     )
     bb
 }
@@ -3383,17 +3677,31 @@ priv fn try_fast_clip_rect(
     if is_self_close { return .Some(ClipRect { x0: 0, y0: 0, x1: 0, y1: 0 }) }
     let l_rw = if cd.units is .ObjectBoundingBox { 1.0 } else { ref_w }
     let l_rh = if cd.units is .ObjectBoundingBox { 1.0 } else { ref_h }
+    if cd.anc_truncated {
+        ctx.coverage_incomplete = true
+        return .None
+    }
     let has_css = !ctx.css.rules.is_empty()
     let track_sibs = has_css && ctx.css.has_sibling_comb
-    let empty_elems: [CssElemInfo] = []
     let clip_anc: Vec<CssElemInfo> = []
     let clip_sibs: Vec<CssElemInfo> = []
+    let sib_base_len = ctx.def_sibs.len()
+    let anc_off: u64 = 0u64
+    let anc_len: u64 = 0u64
+    let root_in_anc = false
     let child_idx: u64 = 0
     let last_sib: Option<u64> = .None
     if has_css {
+        let (ao, al, ria, atr) = ensure_def_anc_flat(cd.parent_anc, mut ctx)
+        if atr {
+            ctx.coverage_incomplete = true
+            return .None
+        }
+        anc_off = ao; anc_len = al; root_in_anc = ria
+        let cps = def_sib_opt(track_sibs, cd.prev_sib)
         if events[cd.start_idx] is .Open { name: cn, attr_start: cas, attr_len: cal, .. } {
             let cattrs = event_attrs[cas..cas + cal]
-            clip_anc.push(make_css_elem(doc, local_name(doc, cn), cattrs, cas, cal, 1, false, 0))
+            clip_anc.push(make_css_elem(doc, local_name(doc, cn), cattrs, cas, cal, cd.child_index, cps is .Some, cps ?? 0u64))
         }
     }
     let found_rect: Option<ClipRect> = .None
@@ -3419,7 +3727,7 @@ priv fn try_fast_clip_rect(
                 if is_non_rendered_container(doc, tag) {
                     if track_sibs {
                         let ci = make_css_elem(doc, tag, attrs, attr_start, attr_count, child_idx, last_sib is .Some, last_sib ?? 0u64)
-                        let sidx = clip_sibs.len()
+                        let sidx = sib_base_len + clip_sibs.len()
                         clip_sibs.push(move ci)
                         last_sib = .Some(sidx)
                     }
@@ -3427,25 +3735,30 @@ priv fn try_fast_clip_rect(
                     continue
                 }
                 let tf = base_tf
-                let rule = FillRule.NonZero
-                let vis = true
+                let rule = cd.init_rule
+                let vis = cd.init_vis
                 let dnone = false
                 let c_ref: Option<Span> = .None
                 let c_css = false
                 ctx.css_matched.clear()
                 if has_css {
                     let ci = make_css_elem(doc, tag, attrs, attr_start, attr_count, child_idx, last_sib is .Some, last_sib ?? 0u64)
-                    if collect_matching_css_rules(doc, event_attrs, ctx.css, clip_anc.view_of(), clip_sibs.view_of(), ci, false, false, mut ctx.css_matched) {
+                    if collect_matching_css_rules_split(
+                        doc, event_attrs, ctx.css,
+                        ctx.def_anc_flat.view_of()[anc_off..anc_off + anc_len], clip_anc.view_of(),
+                        ctx.def_sibs.view_of(), clip_sibs.view_of(),
+                        ci, false, root_in_anc, mut ctx.css_matched,
+                    ) {
                         ctx.coverage_incomplete = true
                     }
                     if track_sibs {
-                        let sidx = clip_sibs.len()
+                        let sidx = sib_base_len + clip_sibs.len()
                         clip_sibs.push(move ci)
                         last_sib = .Some(sidx)
                     }
                 }
                 resolve_clip_elem_props(
-                    doc, attrs, .NonZero, true, false,
+                    doc, attrs, cd.init_rule, cd.init_vis, false,
                     mut tf, mut rule, mut vis, mut dnone, mut c_ref, mut c_css,
                     ctx.css, ctx.css_matched.view_of(), mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
                 )
@@ -3482,8 +3795,18 @@ priv fn try_fast_clip_rect(
                     let tc_ref: Option<Span> = .None; let tc_css = false
                     ctx.css_matched.clear()
                     if has_css {
-                        let tci = make_css_elem(doc, local_name(doc, tn), tattrs, tas, tal, 1, false, 0)
-                        if collect_matching_css_rules(doc, event_attrs, ctx.css, empty_elems, empty_elems, tci, false, false, mut ctx.css_matched) {
+                        let te = ctx.ids[ip]
+                        let (t_off, t_len, t_ria, t_atr) = ensure_def_anc_flat(te.parent_anc, mut ctx)
+                        if te.anc_truncated || t_atr { ctx.coverage_incomplete = true }
+                        let t_ps = def_sib_opt(track_sibs, te.prev_sib)
+                        let empty_e: [CssElemInfo] = []
+                        let tci = make_css_elem(doc, local_name(doc, tn), tattrs, tas, tal, te.child_index, t_ps is .Some, t_ps ?? 0u64)
+                        if collect_matching_css_rules_split(
+                            doc, event_attrs, ctx.css,
+                            ctx.def_anc_flat.view_of()[t_off..t_off + t_len], empty_e,
+                            ctx.def_sibs.view_of(), empty_e,
+                            tci, false, t_ria, mut ctx.css_matched,
+                        ) {
                             ctx.coverage_incomplete = true
                         }
                     }
@@ -3584,36 +3907,29 @@ priv fn rasterize_clip_path_mask(
         Viewport { ref_w, ref_h, ..vp }
     }
 
-    // Walk children of `<clipPath>` (inheriting `clip-rule` from `<clipPath>` itself, note 4).
+    // Walk children of `<clipPath>` with its real document ancestry and inherited `clip-rule`/`visibility`.
     if cd.start_idx < events.len() {
         if events[cd.start_idx] is .Open { name, self_close, attr_start, attr_len: attr_count } {
             if !self_close {
+                if cd.anc_truncated { ctx.coverage_incomplete = true }
                 let cattrs = event_attrs[attr_start..attr_start + attr_count]
-                let init_rule = FillRule.NonZero
-                let dummy_tf = tf_identity()
-                let dummy_vis = true
-                let dummy_dnone = false
-                let dummy_ref: Option<Span> = .None
-                let dummy_css = false
                 let clip_anc: Vec<CssElemInfo> = []
-                ctx.css_matched.clear()
+                let c_off: u64 = 0u64
+                let c_len: u64 = 0u64
+                let root_in_anc = false
                 if !ctx.css.rules.is_empty() {
-                    let cinfo = make_css_elem(doc, local_name(doc, name), cattrs, attr_start, attr_count, 1, false, 0)
-                    let empty_e: [CssElemInfo] = []
-                    if collect_matching_css_rules(doc, event_attrs, ctx.css, empty_e, empty_e, cinfo, false, false, mut ctx.css_matched) {
-                        ctx.coverage_incomplete = true
-                    }
+                    let track_sibs = ctx.css.has_sibling_comb
+                    let (ao, al, ria, atr) = ensure_def_anc_flat(cd.parent_anc, mut ctx)
+                    if atr { ctx.coverage_incomplete = true }
+                    c_off = ao; c_len = al; root_in_anc = ria
+                    let cps = def_sib_opt(track_sibs, cd.prev_sib)
+                    let cinfo = make_css_elem(doc, local_name(doc, name), cattrs, attr_start, attr_count, cd.child_index, cps is .Some, cps ?? 0u64)
                     clip_anc.push(move cinfo)
                 }
-                resolve_clip_elem_props(
-                    doc, cattrs, .NonZero, true, false,
-                    mut dummy_tf, mut init_rule, mut dummy_vis, mut dummy_dnone, mut dummy_ref, mut dummy_css,
-                    ctx.css, ctx.css_matched.view_of(), mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
-                )
                 rasterize_clip_children(
                     doc, events, event_attrs, cd.start_idx + 1, false, local_vp,
-                    base_tf, init_rule, bbox, ctm, ref_w, ref_h, clip_rect, use_depth + 1,
-                    clip_anc.view_of(),
+                    base_tf, cd.init_rule, cd.init_vis, bbox, ctm, ref_w, ref_h, clip_rect, use_depth + 1,
+                    c_off, c_len, clip_anc.view_of(), root_in_anc, 0u64, .None,
                     mut mask, mut min_y, mut max_y, mut has_any, mut ctx,
                 )
             }
@@ -3676,10 +3992,11 @@ priv fn mask_union_rows_into(mut dst: MaskBuf, src: MaskBuf, sy0: u64, sy1: u64,
 priv fn rasterize_clip_children(
     doc: [u8], events: [XmlEvent], event_attrs: [XmlAttr],
     start_idx: u64, single_element: bool, vp: Viewport,
-    init_tf: Transform, init_rule: FillRule,
+    init_tf: Transform, init_rule: FillRule, init_vis: bool,
     elem_bbox: BBox, elem_ctm: Transform, ref_w: f64, ref_h: f64,
     clip_rect: ClipRect, use_depth: u64,
-    init_anc: [CssElemInfo],
+    anc_off: u64, anc_len: u64, init_anc: [CssElemInfo], root_in_anc: bool,
+    init_child_count: u64, init_prev_sib: Option<u64>,
     mut mask: MaskBuf, mut min_y: u64, mut max_y: u64, mut has_any: bool, mut ctx: Context,
 ) {
     if use_depth > MAX_USE_DEPTH || render_budget_spent(ctx) {
@@ -3688,6 +4005,7 @@ priv fn rasterize_clip_children(
     }
     let has_css = !ctx.css.rules.is_empty()
     let track_sibs = has_css && ctx.css.has_sibling_comb
+    let sib_base_len = ctx.def_sibs.len()
     let css_anc: Vec<CssElemInfo> = []
     if has_css {
         for a in init_anc { css_anc.push(a.clone()) }
@@ -3695,11 +4013,11 @@ priv fn rasterize_clip_children(
     let init_anc_len = css_anc.len()
     let css_sibs: Vec<CssElemInfo> = []
     let sib_marks: Vec<u64> = []
-    let child_counts: Vec<u64> = [0u64]
-    let last_sib: Vec<Option<u64>> = [.None]
+    let child_counts: Vec<u64> = [init_child_count]
+    let last_sib: Vec<Option<u64>> = [init_prev_sib]
     let tf_stack: Vec<Transform> = [init_tf]
     let rule_stack: Vec<FillRule> = [init_rule]
-    let vis_stack: Vec<bool> = [true]
+    let vis_stack: Vec<bool> = [init_vis]
     let disp_stack: Vec<bool> = [false]
     let rel_depth: u64 = 0
     let finished = false
@@ -3739,9 +4057,11 @@ priv fn rasterize_clip_children(
                 if !dnone {
                     ctx.css_matched.clear()
                     if has_css {
-                        if collect_matching_css_rules(
-                            doc, event_attrs, ctx.css, css_anc.view_of(), css_sibs.view_of(),
-                            css_info, false, false, mut ctx.css_matched,
+                        if collect_matching_css_rules_split(
+                            doc, event_attrs, ctx.css,
+                            ctx.def_anc_flat.view_of()[anc_off..anc_off + anc_len], css_anc.view_of(),
+                            ctx.def_sibs.view_of(), css_sibs.view_of(),
+                            css_info, false, root_in_anc, mut ctx.css_matched,
                         ) {
                             ctx.coverage_incomplete = true
                         }
@@ -3762,7 +4082,14 @@ priv fn rasterize_clip_children(
                                 let tpos = ids[ip].start
                                 if tpos != ev_idx && !ancestor_contains(ctx, tpos) {
                                     let utf = if ux != 0.0 || uy != 0.0 { tf_mul(tf, tf_translate(ux, uy)) } else { tf }
+                                    let te = ctx.ids[ip]
                                     let pushed = push_ancestor_if_id(mut ctx, doc, attrs, ev_idx)
+                                    let (u_off, u_len, u_ria, u_atr) = if has_css {
+                                        ensure_def_anc_flat(te.parent_anc, mut ctx)
+                                    } else { (0u64, 0u64, false, false) }
+                                    if has_css && (te.anc_truncated || u_atr) { ctx.coverage_incomplete = true }
+                                    let u_ps = def_sib_opt(track_sibs, te.prev_sib)
+                                    let u_cc = if has_css && te.child_index > 0 { te.child_index - 1 } else { 0u64 }
                                     let no_anc: [CssElemInfo] = []
                                     let use_cidx = resolve_clip_ref(doc, child_clip_ref, child_clip_in_css, ctx)
                                     if use_cidx is .Some(uci) {
@@ -3772,8 +4099,9 @@ priv fn rasterize_clip_children(
                                             let s_has = false
                                             rasterize_clip_children(
                                                 doc, events, event_attrs, tpos, true, vp,
-                                                utf, rule, elem_bbox, elem_ctm, ref_w, ref_h,
-                                                clip_rect, use_depth + 1, no_anc,
+                                                utf, rule, vis, elem_bbox, elem_ctm, ref_w, ref_h,
+                                                clip_rect, use_depth + 1,
+                                                u_off, u_len, no_anc, u_ria, u_cc, u_ps,
                                                 mut sub_m, mut sy0, mut sy1, mut s_has, mut ctx,
                                             )
                                             if s_has {
@@ -3781,9 +4109,12 @@ priv fn rasterize_clip_children(
                                                 if sy0 < sy1 {
                                                     let use_bb = if effects_need_bbox(doc, .Some(uci), .None, .None, ctx) {
                                                         let u_meta = StateMeta { overflow: .Visible, stroke_width_pct: .None, pushed_layer: false }
+                                                        let u_anc: Vec<CssElemInfo> = []
+                                                        let u_sibs: Vec<CssElemInfo> = []
                                                         compute_ctx_subtree_bbox(
                                                             doc, events, event_attrs, tpos, true, vp,
-                                                            use_depth + 1, no_anc, false, u_meta, mut ctx,
+                                                            use_depth + 1, u_off, u_len, mut u_anc, mut u_sibs,
+                                                            u_ria, u_cc, u_ps, u_meta, mut ctx,
                                                         )
                                                     } else {
                                                         bbox_empty()
@@ -3807,8 +4138,9 @@ priv fn rasterize_clip_children(
                                     } else {
                                         rasterize_clip_children(
                                             doc, events, event_attrs, tpos, true, vp,
-                                            utf, rule, elem_bbox, elem_ctm, ref_w, ref_h,
-                                            clip_rect, use_depth + 1, no_anc,
+                                            utf, rule, vis, elem_bbox, elem_ctm, ref_w, ref_h,
+                                            clip_rect, use_depth + 1,
+                                            u_off, u_len, no_anc, u_ria, u_cc, u_ps,
                                             mut mask, mut min_y, mut max_y, mut has_any, mut ctx,
                                         )
                                     }
@@ -3864,7 +4196,7 @@ priv fn rasterize_clip_children(
                 if track_sibs {
                     let ci_d = child_counts.len() - 1
                     if css_sibs.len() < MAX_CSS_SIBS {
-                        let sidx = css_sibs.len()
+                        let sidx = sib_base_len + css_sibs.len()
                         css_sibs.push(css_info.clone())
                         last_sib[ci_d] = .Some(sidx)
                     } else {
@@ -4090,39 +4422,93 @@ priv fn apply_mask_to_layer(
         .UserSpaceOnUse => ctm
         .ObjectBoundingBox => tf_mul(ctm, Transform { a: bw, b: 0.0, c: 0.0, d: bh, e: bx, f: by })
     }
-    // B5: apply the `<mask>` element's own presentation attributes, matching `<style>` rules,
-    // and inline `style` (e.g. Figma's `<mask fill="white">` for inside/outside strokes).
+    // Resolve the `<mask>`'s real document ancestry (cached once per `parent_anc`) and replay
+    // inherited presentation attributes, `<style>` rules, and inline `style` from the document
+    // root down through `<mask>` once per render, using a dedicated mask-context budget so
+    // ancestor replay cannot truncate an outer image walk without marking coverage incomplete.
+    if md.anc_truncated { ctx.coverage_incomplete = true }
+    let m_has_css = !ctx.css.rules.is_empty()
+    let m_track_sibs = m_has_css && ctx.css.has_sibling_comb
+    let (m_off, m_len, m_root_in_anc, m_atr) = ensure_def_anc_flat(md.parent_anc, mut ctx)
+    if m_atr { ctx.coverage_incomplete = true }
+    let m_ps = def_sib_opt(m_track_sibs, md.prev_sib)
     let m_attrs = event_attrs[m_as..m_as + m_al]
-    let m_base_state = default_state()
-    let m_init_meta = StateMeta {
-        overflow: .Visible,
-        stroke_width_pct: .None,
-        pushed_layer: false,
-    }
-    let m_base_meta = m_init_meta.clone()
-    let mask_anc: Vec<CssElemInfo> = []
-    ctx.css_matched.clear()
-    if !ctx.css.rules.is_empty() {
-        let minfo = make_css_elem(doc, local_name(doc, m_name), m_attrs, m_as, m_al, 1, false, 0)
+    let minfo = make_css_elem(doc, local_name(doc, m_name), m_attrs, m_as, m_al, md.child_index, m_ps is .Some, m_ps ?? 0u64)
+    let mask_self: Vec<CssElemInfo> = [minfo.clone()]
+
+    let (m_base_state, m_base_meta): (RenderState, StateMeta) = if md.has_cached_state && md.cached_state_idx < ctx.mask_state_cache.len() {
+        if md.cached_incomplete { ctx.coverage_incomplete = true }
+        let pair = ctx.mask_state_cache[md.cached_state_idx]
+        (pair.0.clone(), pair.1.clone())
+    } else {
+        let st = default_state()
+        let meta = StateMeta { overflow: .Visible, stroke_width_pct: .None, pushed_layer: false }
+        let m_inc = md.anc_truncated || m_atr
         let empty_e: [CssElemInfo] = []
-        if collect_matching_css_rules(doc, event_attrs, ctx.css, empty_e, empty_e, minfo, false, false, mut ctx.css_matched) {
-            ctx.coverage_incomplete = true
+        let total = m_len + 1u64
+        for ai in 0..total {
+            ctx.mask_ctx_visits += 1
+            if ctx.mask_ctx_visits > MAX_ELEMENT_VISITS { m_inc = true; break }
+            let ae = if ai < m_len { ctx.def_anc_flat[m_off + ai].clone() } else { minfo.clone() }
+            let a_attrs = event_attrs[ae.attr_start..ae.attr_start + ae.attr_len]
+            ctx.css_matched.clear()
+            if m_has_css {
+                let is_r = m_root_in_anc && ai == 0
+                let r_in_a = m_root_in_anc && ai > 0
+                let prefix_len = std.num.min(ai, m_len)
+                if collect_matching_css_rules_split(
+                    doc, event_attrs, ctx.css,
+                    ctx.def_anc_flat.view_of()[m_off..m_off + prefix_len], empty_e,
+                    ctx.def_sibs.view_of(), empty_e, ae,
+                    is_r, r_in_a, mut ctx.css_matched,
+                ) {
+                    m_inc = true
+                }
+                let decl_over = false
+                for ridx in ctx.css_matched {
+                    let r = ctx.css.rules[ridx]
+                    let r_cost: u64 = r.decl_len
+                    for k in 0..r.decl_len {
+                        let d = ctx.css.decls[r.decl_start + k]
+                        r_cost = r_cost.saturating_add(d.name.len()).saturating_add(d.val.len())
+                    }
+                    if r_cost > 0 && !charge_path_commands(mut ctx.mask_ctx_cmds, r_cost) {
+                        decl_over = true
+                        break
+                    }
+                }
+                if decl_over { m_inc = true; break }
+            }
+            let prev_meta = meta.clone()
+            let next_meta = StateMeta { overflow: .Visible, pushed_layer: false, ..prev_meta }
+            apply_element_attrs(
+                doc, a_attrs, prev_meta, mut st, mut next_meta,
+                ctx.css, ctx.css_matched.view_of(),
+                mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
+                mut ctx.dash_patterns, mut ctx.dash_index, mut ctx.dash_tmp, mut ctx.mask_ctx_cmds,
+            )
+            if next_meta.dash_dropped { m_inc = true }
+            if ctx.mask_ctx_cmds > MAX_TOTAL_PATH_COMMANDS { m_inc = true; break }
+            meta = move next_meta
+            // Non-inherited ancestor properties (`display`, `transform`, `opacity`, effect refs)
+            // do not suppress or transform a referenced `<mask>`.
+            st.display_none = false
+            st.in_defs = false
+            st.group_opacity = 1.0
+            st.transform = tf_identity()
+            meta.clip_path = .None; meta.clip_path_in_css = false
+            meta.mask_ref = .None; meta.mask_ref_in_css = false
+            meta.filter_ref = .None; meta.filter_ref_in_css = false
+            meta.pushed_layer = false
         }
-        mask_anc.push(move minfo)
+        if m_inc { ctx.coverage_incomplete = true }
+        let cidx = ctx.mask_state_cache.len()
+        ctx.mask_state_cache.push((st.clone(), meta.clone()))
+        ctx.mask_defs[mask_idx].has_cached_state = true
+        ctx.mask_defs[mask_idx].cached_incomplete = m_inc
+        ctx.mask_defs[mask_idx].cached_state_idx = cidx
+        (st, meta)
     }
-    apply_element_attrs(
-        doc, m_attrs, m_init_meta, mut m_base_state, mut m_base_meta,
-        ctx.css, ctx.css_matched.view_of(),
-        mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
-        mut ctx.dash_patterns, mut ctx.dash_index, mut ctx.dash_tmp, mut ctx.path_commands,
-    )
-    m_base_state.display_none = false
-    m_base_state.in_defs = false
-    m_base_state.group_opacity = 1.0
-    m_base_meta.clip_path = .None; m_base_meta.clip_path_in_css = false
-    m_base_meta.mask_ref = .None; m_base_meta.mask_ref_in_css = false
-    m_base_meta.filter_ref = .None; m_base_meta.filter_ref_in_css = false
-    m_base_meta.pushed_layer = false
 
     let is_rotated = !rect_tf_scissor_exact(tf_mul(ctm, tf_translate(mx, my)), 0.0, 0.0, mw, mh, cw, ch)
     let m_ref_w = if md.content_units is .ObjectBoundingBox { 1.0 } else { ref_w }
@@ -4152,10 +4538,10 @@ priv fn apply_mask_to_layer(
             ref_h: m_ref_h,
             clip: local_clip,
         })
-        render_subtree(
+        render_subtree_with_sibs(
             doc, events, event_attrs, md.start_idx + 1, false, no_use_size,
             vp, m_state, m_base_meta, use_depth + 1,
-            mask_anc.view_of(), false,
+            m_off, m_len, mask_self.view_of(), m_root_in_anc, 0u64, .None,
             mut mask_canvas, mut ctx,
         )
         ctx.vp_stack.truncate(vp_base)
@@ -4440,6 +4826,34 @@ priv fn render_subtree(
     mut canvas: Canvas,
     mut ctx: Context,
 ) {
+    render_subtree_with_sibs(
+        data, events, event_attrs, start_idx, single_element, use_size,
+        vp, base_state, base_meta, use_depth,
+        0u64, 0u64, init_anc, root_in_anc, 0u64, .None,
+        mut canvas, mut ctx,
+    )
+}
+
+priv fn render_subtree_with_sibs(
+    data: [u8],
+    events: [XmlEvent],
+    event_attrs: [XmlAttr],
+    start_idx: u64,
+    single_element: bool,
+    use_size: UseSize,
+    vp: Viewport,
+    base_state: RenderState,
+    base_meta: StateMeta,
+    use_depth: u64,
+    anc_off: u64,
+    anc_len: u64,
+    init_anc: [CssElemInfo],
+    root_in_anc: bool,
+    init_child_count: u64,
+    init_prev_sib: Option<u64>,
+    mut canvas: Canvas,
+    mut ctx: Context,
+) {
     if use_depth > MAX_USE_DEPTH || render_budget_spent(ctx) {
         if !ctx.active_masks.is_empty() { ctx.coverage_incomplete = true }
         return
@@ -4455,6 +4869,7 @@ priv fn render_subtree(
     let rel_depth: u64 = 0
     let has_css = !ctx.css.rules.is_empty()
     let track_sibs = has_css && ctx.css.has_sibling_comb
+    let sib_base_len = ctx.def_sibs.len()
     let css_anc: Vec<CssElemInfo> = []
     if has_css {
         for a in init_anc { css_anc.push(a.clone()) }
@@ -4462,8 +4877,8 @@ priv fn render_subtree(
     let init_anc_len = css_anc.len()
     let css_sibs: Vec<CssElemInfo> = []
     let sib_marks: Vec<u64> = []
-    let child_counts: Vec<u64> = [0u64]
-    let last_sib: Vec<Option<u64>> = [.None]
+    let child_counts: Vec<u64> = [init_child_count]
+    let last_sib: Vec<Option<u64>> = [init_prev_sib]
 
     let finished = false
     while idx < ev_len && !render_budget_spent(ctx) {
@@ -4513,9 +4928,10 @@ priv fn render_subtree(
                         child_counts[ci_d], prev_s is .Some, prev_s ?? 0u64,
                     )
                     if !st.in_defs {
-                        if collect_matching_css_rules(
+                        if collect_matching_css_rules_split(
                             data, event_attrs, ctx.css,
-                            css_anc.view_of(), css_sibs.view_of(), css_info,
+                            ctx.def_anc_flat.view_of()[anc_off..anc_off + anc_len], css_anc.view_of(),
+                            ctx.def_sibs.view_of(), css_sibs.view_of(), css_info,
                             false, root_in_anc, mut ctx.css_matched,
                         ) {
                             ctx.coverage_incomplete = true
@@ -4530,6 +4946,7 @@ priv fn render_subtree(
                     mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
                     mut ctx.dash_patterns, mut ctx.dash_index, mut ctx.dash_tmp, mut ctx.path_commands,
                 )
+                if elem_meta.dash_dropped { ctx.coverage_incomplete = true }
                 if ctx.path_commands > MAX_TOTAL_PATH_COMMANDS {
                     if !ctx.active_masks.is_empty() { ctx.coverage_incomplete = true }
                     break
@@ -4562,16 +4979,27 @@ priv fn render_subtree(
                                         let composed = tf_mul(use_st.transform, tr)
                                         if composed.is_finite() { use_st.transform = composed }
                                     }
-                                    let no_anc: [CssElemInfo] = []
+                                    let te = ctx.ids[id_pos]
+                                    let (u_off, u_len, u_ria, u_atr) = if has_css {
+                                        ensure_def_anc_flat(te.parent_anc, mut ctx)
+                                    } else { (0u64, 0u64, false, false) }
+                                    if has_css && (te.anc_truncated || u_atr) {
+                                        ctx.coverage_incomplete = true
+                                    }
+                                    let u_ps = def_sib_opt(track_sibs, te.prev_sib)
+                                    let u_cc = if has_css && te.child_index > 0 { te.child_index - 1 } else { 0u64 }
                                     let u_clip_idx = clip_idx
                                     let u_clip_rect = cur_frame.clip
                                     let u_pushed_vp = false
                                     let u_skip = false
                                     let u_bb = bbox_empty()
                                     if has_fx && effects_need_bbox(data, clip_idx, mask_idx, filter_idx, ctx) {
+                                        let u_anc: Vec<CssElemInfo> = []
+                                        let u_sibs: Vec<CssElemInfo> = []
                                         u_bb = compute_ctx_subtree_bbox(
                                             data, events, event_attrs, tpos, true, cur_vp,
-                                            use_depth + 1, no_anc, false, elem_meta, mut ctx,
+                                            use_depth + 1, u_off, u_len, mut u_anc, mut u_sibs,
+                                            u_ria, u_cc, u_ps, elem_meta, mut ctx,
                                         )
                                     }
                                     if u_clip_idx is .Some(ci) && filter_idx is .None &&
@@ -4609,10 +5037,12 @@ priv fn render_subtree(
                                             push_opacity_layer(elem_op, mut use_st, mut canvas, mut ctx)
                                         }
                                         let pushed_use = push_ancestor_if_id(mut ctx, data, attrs, ev_idx)
-                                        render_subtree(
+                                        let no_anc: [CssElemInfo] = []
+                                        render_subtree_with_sibs(
                                             data, events, event_attrs, tpos, true, child_use_size,
                                             cur_vp, use_st, elem_meta, use_depth + 1,
-                                            no_anc, false, mut canvas, mut ctx,
+                                            u_off, u_len, no_anc, u_ria, u_cc, u_ps,
+                                            mut canvas, mut ctx,
                                         )
                                         if use_layered && ctx.layers.len() > layer_base {
                                             pop_composite_layer(data, events, event_attrs, cur_vp, mut canvas, mut ctx)
@@ -4636,13 +5066,13 @@ priv fn render_subtree(
                             data, events, event_attrs, ev_idx, self_close, attrs,
                             cur_vp, cur_frame, st, elem_meta,
                             clip_idx, mask_idx, filter_idx,
-                            css_anc.view_of(), css_info, root_in_anc,
+                            anc_off, anc_len, mut css_anc, mut css_sibs, css_info, root_in_anc,
                             use_depth, mut canvas, mut ctx,
                         )
                         if track_sibs {
                             let ci_d = child_counts.len() - 1
                             if css_sibs.len() < MAX_CSS_SIBS {
-                                let sidx = css_sibs.len()
+                                let sidx = sib_base_len + css_sibs.len()
                                 css_sibs.push(css_info.clone())
                                 last_sib[ci_d] = .Some(sidx)
                             } else {
@@ -4763,7 +5193,7 @@ priv fn render_subtree(
                 if track_sibs {
                     let ci_d = child_counts.len() - 1
                     if css_sibs.len() < MAX_CSS_SIBS {
-                        let sidx = css_sibs.len()
+                        let sidx = sib_base_len + css_sibs.len()
                         css_sibs.push(css_info.clone())
                         last_sib[ci_d] = .Some(sidx)
                     } else {
@@ -4819,7 +5249,8 @@ priv fn render_subtree(
                             if has_css { css_anc.push(css_info.clone()) }
                             g_bb = compute_ctx_subtree_bbox(
                                 data, events, event_attrs, idx, false, g_vp,
-                                use_depth, css_anc.view_of(), root_in_anc, elem_meta, mut ctx,
+                                use_depth, anc_off, anc_len, mut css_anc, mut css_sibs,
+                                root_in_anc, 0u64, .None, elem_meta, mut ctx,
                             )
                             if has_css { css_anc.truncate(css_anc.len() - 1) }
                         }
@@ -5003,6 +5434,8 @@ priv fn reset_render_context(mut ctx: Context, canvas_w: u64, canvas_h: u64) {
     ctx.image_probe_bytes = 0
     ctx.image_warning = false
     ctx.coverage_incomplete = false
+    ctx.mask_ctx_visits = 0
+    ctx.mask_ctx_cmds = 0
     ctx.filter_defs_truncated = false
     ctx.pattern_defs_truncated = false
     ctx.marker_defs_truncated = false
@@ -5040,6 +5473,10 @@ priv fn render_svg_events_into(
         ctx.gradients.clear()
         ctx.clip_defs.clear()
         ctx.mask_defs.clear()
+        ctx.def_anc_nodes.clear()
+        ctx.def_anc_flat.clear()
+        ctx.def_sibs.clear()
+        ctx.mask_state_cache.clear()
         ctx.filter_defs.clear()
         ctx.filter_hrefs.clear()
         ctx.pattern_defs.clear()
@@ -5083,6 +5520,7 @@ priv fn render_svg_events_into(
                         mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
                         mut ctx.dash_patterns, mut ctx.dash_index, mut ctx.dash_tmp, mut ctx.path_commands,
                     )
+                    if root_meta.dash_dropped { ctx.coverage_incomplete = true }
                     let root_op = root.group_opacity
                     if !root.display_none && root_op > 1e-6 && ctx.path_commands <= MAX_TOTAL_PATH_COMMANDS {
                         if parse_valid_viewbox(doc, attrs) is .Some(vb) {
@@ -5095,9 +5533,11 @@ priv fn render_svg_events_into(
                         let r_skip = false
                         if ((r_clip is .Some) || (r_mask is .Some) || (r_filt is .Some)) &&
                            effects_need_bbox(doc, r_clip, r_mask, r_filt, ctx) {
+                            let root_sibs: Vec<CssElemInfo> = []
                             r_bb = compute_ctx_subtree_bbox(
                                 doc, events, event_attrs, idx + 1, false, vp,
-                                0, root_anc.view_of(), true, root_meta, mut ctx,
+                                0, 0u64, 0u64, mut root_anc, mut root_sibs,
+                                true, 0u64, .None, root_meta, mut ctx,
                             )
                         }
                         if r_clip is .Some(ci) && r_filt is .None {
@@ -5184,6 +5624,10 @@ pub fn render_svg_into(
         ctx.ids.clear()
         ctx.clip_defs.clear()
         ctx.mask_defs.clear()
+        ctx.def_anc_nodes.clear()
+        ctx.def_anc_flat.clear()
+        ctx.def_sibs.clear()
+        ctx.mask_state_cache.clear()
         ctx.filter_defs.clear()
         ctx.pattern_defs.clear()
         ctx.marker_defs.clear()
@@ -5297,7 +5741,9 @@ pub fn render_bounded_with_fonts(data: [u8], req_w: u64, req_h: u64, max_dim: u6
         .None => default_viewport(out_w, out_h)?
     }
     let canvas = canvas_try_new(vp.width, vp.height)?
+    let sizing_incomplete = ctx.coverage_incomplete
     reset_render_context(mut ctx, vp.width, vp.height)
+    if sizing_incomplete { ctx.coverage_incomplete = true }
     render_svg_events_into(data, doc, events.view_of(), event_attrs.view_of(), true, vp, mut canvas, mut ctx)
     let css_warning = ctx.css.truncated || ctx.css.has_unsupported
     let text_warning = ctx.text_warning || ctx.text_store.truncated
@@ -5653,4 +6099,113 @@ test "SVG coverage_incomplete tracks limits while keeping lenient renders, chain
     assert !ctx_f.coverage_incomplete
     // 1 layer (16 KiB) + 3 filter working buffers (48 KiB) = 64 KiB, not 8 * 48 KiB.
     assert ctx_f.layer_alloc_bytes <= 64u64 * 64u64 * 4u64 * 4u64
+}
+
+test "SVG clipPath and mask resolve with real document ancestry, sibling context, and inherited properties" {
+    // 1. Ancestor and :root selectors match inside <clipPath> (both fast-path and raster-path).
+    let ac = render_bounded(b"<svg width='16' height='8'><style>defs .crop { clip-path: url(#half); }</style><defs><clipPath id='half'><rect width='8' height='8'/></clipPath><clipPath id='c'><rect class='crop' width='16' height='8'/></clipPath></defs><rect width='16' height='8' fill='#fff' clip-path='url(#c)'/></svg>", 0, 0, 8192)?
+    assert !ac.coverage_incomplete
+    assert ac.surface.pixels[(4u64 * 16 + 2) * 4 + 3] == 255u8
+    assert ac.surface.pixels[(4u64 * 16 + 12) * 4 + 3] == 0u8
+
+    let ac_sib = render_bounded(b"<svg width='16' height='8'><style>:root > defs > #prev + clipPath .crop { clip-path: url(#half); }</style><defs><clipPath id='half'><rect width='8' height='8'/></clipPath><g id='prev'/><clipPath id='c'><rect class='crop' width='16' height='8'/></clipPath></defs><rect width='16' height='8' fill='#fff' clip-path='url(#c)'/></svg>", 0, 0, 8192)?
+    assert !ac_sib.coverage_incomplete
+    assert ac_sib.surface.pixels[(4u64 * 16 + 2) * 4 + 3] == 255u8
+    assert ac_sib.surface.pixels[(4u64 * 16 + 12) * 4 + 3] == 0u8
+
+    // 2. clip-rule inherits from <svg> and <defs> (presentation attr and CSS).
+    let ir = render_bounded(b"<svg width='16' height='8' clip-rule='evenodd'><defs><clipPath id='c'><path d='M0 0h16v8H0Z M8 0h8v8H8Z'/></clipPath></defs><rect width='16' height='8' fill='#fff' clip-path='url(#c)'/></svg>", 0, 0, 8192)?
+    assert !ir.coverage_incomplete
+    assert ir.surface.pixels[(4u64 * 16 + 2) * 4 + 3] == 255u8
+    assert ir.surface.pixels[(4u64 * 16 + 12) * 4 + 3] == 0u8
+
+    let ir_css = render_bounded(b"<svg width='16' height='8'><style>defs { clip-rule: evenodd; }</style><defs><clipPath id='c'><path d='M0 0h16v8H0Z M8 0h8v8H8Z'/></clipPath></defs><rect width='16' height='8' fill='#fff' clip-path='url(#c)'/></svg>", 0, 0, 8192)?
+    assert !ir_css.coverage_incomplete
+    assert ir_css.surface.pixels[(4u64 * 16 + 2) * 4 + 3] == 255u8
+    assert ir_css.surface.pixels[(4u64 * 16 + 12) * 4 + 3] == 0u8
+
+    // 3. visibility inherits into <clipPath> and through <use>, with child override.
+    let hu = render_bounded(b"<svg width='16' height='8'><defs><path id='p' d='M8 0h8v8H8Z'/><clipPath id='c'><rect width='8' height='8'/><use href='#p' visibility='hidden'/></clipPath></defs><rect width='16' height='8' fill='#fff' clip-path='url(#c)'/></svg>", 0, 0, 8192)?
+    assert !hu.coverage_incomplete
+    assert hu.surface.pixels[(4u64 * 16 + 2) * 4 + 3] == 255u8
+    assert hu.surface.pixels[(4u64 * 16 + 12) * 4 + 3] == 0u8
+
+    let hu_ov = render_bounded(b"<svg width='16' height='8'><defs><path id='p' d='M8 0h8v8H8Z' visibility='visible'/><clipPath id='c'><rect width='8' height='8'/><use href='#p' visibility='hidden'/></clipPath></defs><rect width='16' height='8' fill='#fff' clip-path='url(#c)'/></svg>", 0, 0, 8192)?
+    assert !hu_ov.coverage_incomplete
+    assert hu_ov.surface.pixels[(4u64 * 16 + 12) * 4 + 3] == 255u8
+
+    let hv_defs = render_bounded(b"<svg width='16' height='8'><defs visibility='hidden'><clipPath id='c'><rect width='16' height='8'/></clipPath></defs><rect width='16' height='8' fill='#fff' clip-path='url(#c)'/></svg>", 0, 0, 8192)?
+    assert !hv_defs.coverage_incomplete
+    assert hv_defs.surface.pixels[(4u64 * 16 + 4) * 4 + 3] == 0u8
+
+    // 4. <use> target inside <clipPath> matches its definition ancestors.
+    let u_anc = render_bounded(b"<svg width='16' height='8'><style>defs .crop { clip-path: url(#half); }</style><defs><clipPath id='half'><rect width='8' height='8'/></clipPath><rect id='p' class='crop' width='16' height='8'/><clipPath id='c'><use href='#p'/></clipPath></defs><rect width='16' height='8' fill='#fff' clip-path='url(#c)'/></svg>", 0, 0, 8192)?
+    assert !u_anc.coverage_incomplete
+    assert u_anc.surface.pixels[(4u64 * 16 + 2) * 4 + 3] == 255u8
+    assert u_anc.surface.pixels[(4u64 * 16 + 12) * 4 + 3] == 0u8
+
+    // 5. <mask> matches ancestor/sibling selectors and inherits presentation attributes (not display:none).
+    let am = render_bounded(b"<svg width='16' height='8'><style>defs .crop { fill: black; }</style><defs><mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='16' height='8'><rect width='16' height='8' fill='white'/><rect class='crop' x='8' width='8' height='8' fill='white'/></mask></defs><rect width='16' height='8' fill='#fff' mask='url(#m)'/></svg>", 0, 0, 8192)?
+    assert !am.coverage_incomplete
+    assert am.surface.pixels[(4u64 * 16 + 2) * 4 + 3] == 255u8
+    assert am.surface.pixels[(4u64 * 16 + 12) * 4 + 3] == 0u8
+
+    let am_inh = render_bounded(b"<svg width='16' height='8' fill='white' color='black'><defs display='none'><mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='16' height='8'><rect width='8' height='8'/><rect x='8' width='8' height='8' fill='currentColor'/></mask></defs><rect width='16' height='8' fill='#fff' mask='url(#m)'/></svg>", 0, 0, 8192)?
+    assert !am_inh.coverage_incomplete
+    assert am_inh.surface.pixels[(4u64 * 16 + 2) * 4 + 3] == 255u8
+    assert am_inh.surface.pixels[(4u64 * 16 + 12) * 4 + 3] == 0u8
+
+    let am_sib = render_bounded(b"<svg width='16' height='8'><style>#prev + mask .crop { fill: black; }</style><defs><g id='prev'/><mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='16' height='8'><rect width='16' height='8' fill='white'/><rect class='crop' x='8' width='8' height='8' fill='white'/></mask></defs><rect width='16' height='8' fill='#fff' mask='url(#m)'/></svg>", 0, 0, 8192)?
+    assert !am_sib.coverage_incomplete
+    assert am_sib.surface.pixels[(4u64 * 16 + 2) * 4 + 3] == 255u8
+    assert am_sib.surface.pixels[(4u64 * 16 + 12) * 4 + 3] == 0u8
+
+    // 6. Bbox walker honours sibling combinators when resolving display:none inside <use>.
+    let bb_sib = render_bounded(b"<svg width='8' height='8'><style>defs #art { display: inline; } #first + #extra { display: none; }</style><defs><g id='art' display='none'><rect id='first' x='0' width='8' height='8' fill='#fff'/><rect id='extra' x='8' width='8' height='8' fill='#fff'/></g><clipPath id='half' clipPathUnits='objectBoundingBox'><rect x='0' width='.5' height='1'/></clipPath></defs><use href='#art' clip-path='url(#half)'/></svg>", 0, 0, 8192)?
+    assert !bb_sib.coverage_incomplete
+    assert bb_sib.surface.pixels[(4u64 * 8 + 1) * 4 + 3] == 255u8
+    assert bb_sib.surface.pixels[(4u64 * 8 + 6) * 4 + 3] == 0u8
+
+    // 7. Text walker receives outer sibling context inside <mask> and propagates selector limits.
+    let ts_hide = render_bounded(b"<svg width='16' height='16'><style>defs text { display: inline; } #prev + mask tspan { display: none; }</style><defs><g id='prev'/><mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='16' height='16'><text display='none' x='0' y='12'><tspan>M</tspan></text></mask></defs><rect width='16' height='16' fill='#fff' mask='url(#m)'/></svg>", 0, 0, 8192)?
+    assert !ts_hide.coverage_incomplete && !ts_hide.text_warning
+    let ts_show = render_bounded(b"<svg width='16' height='16'><style>defs text { display: inline; } #other + mask tspan { display: none; }</style><defs><g id='prev'/><mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='16' height='16'><text display='none' x='0' y='12'><tspan>M</tspan></text></mask></defs><rect width='16' height='16' fill='#fff' mask='url(#m)'/></svg>", 0, 0, 8192)?
+    assert !ts_show.coverage_incomplete && ts_show.text_warning
+    let ts_lim = "<svg width='16' height='16'><style>#s ~ #t { visibility: hidden; }</style><text><tspan id='s'/>"
+    for _ in 0..65u64 { ts_lim.push("<tspan/>") }
+    ts_lim.push("<tspan id='t'>M</tspan></text></svg>")
+    assert render_bounded(ts_lim, 0, 0, 8192)?.coverage_incomplete
+
+    // 8. Truncated persisted sibling chain sets coverage_incomplete when traversal reaches the cutoff.
+    let sc_doc = "<svg width='16' height='8'><style>.seed ~ .a + .b + clipPath > .crop { clip-path: url(#half); }</style><defs><g class='seed'/>"
+    for _ in 0..63u64 { sc_doc.push("<g/>") }
+    sc_doc.push("<g class='a'/><g class='b'/><clipPath id='c'><rect class='crop' width='16' height='8'/></clipPath><clipPath id='half'><rect width='8' height='8'/></clipPath></defs><rect width='16' height='8' fill='#fff' clip-path='url(#c)'/></svg>")
+    assert render_bounded(sc_doc, 0, 0, 8192)?.coverage_incomplete
+
+    // 9. Deep mask inherited state is resolved once per render and does not starve the outer walk.
+    let dm = "<svg width='8' height='8'><defs>"
+    dm.push(std.text.repeat("<g>", 197))
+    dm.push("<mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='8' height='8'><rect width='8' height='8' fill='#fff'/></mask>")
+    dm.push(std.text.repeat("</g>", 197))
+    dm.push("</defs>")
+    for _ in 0..4949u64 { dm.push("<rect width='8' height='8' fill='#fff' mask='url(#m)'/>") }
+    for _ in 0..102u64 { dm.push("<g/>") }
+    dm.push("<rect x='4' width='4' height='8' fill='#000'/></svg>")
+    let dm_out = render_bounded(dm, 0, 0, 8192)?
+    assert !dm_out.coverage_incomplete
+    assert dm_out.surface.pixels[(4u64 * 8 + 1) * 4] == 255u8
+    assert dm_out.surface.pixels[(4u64 * 8 + 6) * 4] == 0u8
+
+    // 10. Intrinsic-size restoration bbox resolves <use> with its definition ancestry.
+    let rs = render_bounded(b"<svg><style>defs #art { display: inline; }</style><defs><g id='art' display='none'><rect x='0' width='8' height='8' fill='#fff'/><rect x='8' width='8' height='8' fill='#000'/></g></defs><rect width='8' height='8' fill='#000'/><use href='#art'/></svg>", 0, 0, 8192)?
+    assert !rs.coverage_incomplete
+    assert rs.surface.width == 16 && rs.surface.height == 8
+    assert rs.surface.pixels[(4u64 * 16 + 2) * 4] == 255u8
+    assert rs.surface.pixels[(4u64 * 16 + 12) * 4] == 0u8
+
+    // 11. Failing to intern a valid stroke-dasharray sets coverage_incomplete.
+    let dd = "<svg width='16' height='8'><style>.d { stroke-dasharray: 1 1; }</style><defs>"
+    for k in 0..(MAX_DASH_PATTERNS - 1) { dd.push("<g stroke-dasharray='${k + 100} 1'/>") }
+    dd.push("<g class='d'><mask id='m' maskUnits='userSpaceOnUse' x='0' y='0' width='16' height='8'><rect width='16' height='8' fill='#fff'/></mask></g></defs><rect width='16' height='8' fill='#000' mask='url(#m)'/><line x1='0' y1='4' x2='16' y2='4' stroke='#fff' stroke-width='8' stroke-dasharray='8 8'/></svg>")
+    assert render_bounded(dd, 0, 0, 8192)?.coverage_incomplete
 }

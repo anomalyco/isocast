@@ -745,8 +745,8 @@ priv fn scrub_with_pair_quota(a: redact.SeedMatcher, b: redact.SeedMatcher, text
     out
 }
 
-// Exact, unbounded scrub used by off-control-loop report collection and
-// non-`logs` callers; control-loop `logs` and log emission pass a bounded quota.
+// Exact, unbounded scrub used only by off-control-loop report collection and
+// verification; all synchronous control-loop scrubs pass a bounded quota.
 priv fn scrub_with_pair(a: redact.SeedMatcher, b: redact.SeedMatcher, text: str) -> str {
     let q = redact.VerifyQuota.unlimited()
     scrub_with_pair_quota(a, b, text, mut q)
@@ -772,18 +772,26 @@ priv fn scrub_with_report_secrets(rs: ReportSecrets, text: str) -> str {
     scrub_with_pair(tmp, redact.SeedMatcher.new(), text)
 }
 
-priv fn scrub_server(s: Server, text: str) -> str {
+// Synchronous control-loop scrub sharing a caller-supplied verification quota.
+// Fails closed to "[redacted]" for the field once the quota is exhausted.
+priv fn scrub_server_quota(s: Server, text: str, mut quota: redact.VerifyQuota) -> str {
+    if quota.exhausted() { return "[redacted]" }
     if s.pins.matcher_valid && s.pins.matcher_gen == s.pins.gen {
         let extra = ReportSecrets {}
         defer wipe_report_secrets(mut extra)
         collect_non_pin_live_secrets(s, mut extra)
         prepare_report_secrets(mut extra)
-        return scrub_with_pair(s.pins.matcher, extra.matcher, text)
+        return scrub_with_pair_quota(s.pins.matcher, extra.matcher, text, mut quota)
     }
     let rs = ReportSecrets {}
     defer wipe_report_secrets(mut rs)
     collect_live_secrets(s, mut rs)
-    scrub_with_report_secrets(rs, text)
+    scrub_with_pair_quota(rs.matcher, redact.SeedMatcher.new(), text, mut quota)
+}
+
+priv fn scrub_server(s: Server, text: str) -> str {
+    let q = redact.VerifyQuota.new()
+    scrub_server_quota(s, text, mut q)
 }
 
 priv struct LogCandidate {
@@ -1290,4 +1298,87 @@ test "pins matcher rebuilds once per generation, wipes on retirement, and keeps 
     push_report_seed(mut rs, "appended-after-8888")
     assert contains_any_report_secret(rs, "saw appended-after-8888")
     assert scrub_with_report_secrets(rs, "initial-prepared-9999 appended-after-8888") == "[redacted] [redacted]"
+}
+
+test "scrub_server bounds verification work on cold and warm matchers and keeps ordinary errors unchanged" {
+    provide { Host.Disabled } {
+        let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[],"scenes":[{"id":"main","items":[]}]}"#)?
+        defer { s.key.wipe(); wipe_pins(mut s.pins) }
+        learn_credential(mut s.pins, "ordinary-secret-4242")
+        for i in 0u64..128 {
+            learn_credential(mut s.pins, "R".repeat(65 + i))
+        }
+        // Ordinary errors and normal secret redaction stay unchanged.
+        assert scrub_server(s, "canvases.main: unknown canvas") == "canvases.main: unknown canvas"
+        assert scrub_server(s, "failed with ordinary-secret-4242") == "failed with [redacted]"
+
+        // Heavy repeated-anchor text exhausts the bounded quota and fails closed
+        // to "[redacted]" on both the cold (unbuilt) and warm matcher branches.
+        let heavy = "canvases.${"R".repeat(20000)}: unknown canvas"
+        assert !s.pins.matcher_valid
+        assert scrub_server(s, heavy) == "[redacted]"
+
+        ensure_pins_matcher(mut s.pins)
+        assert s.pins.matcher_valid
+        assert scrub_server(s, heavy) == "[redacted]"
+        assert scrub_server(s, "canvases.main: unknown canvas") == "canvases.main: unknown canvas"
+
+        // Shared quota masks subsequent fields once exhausted.
+        let q = redact.VerifyQuota.with_limit(500)
+        assert scrub_server_quota(s, "ok message", mut q) == "ok message"
+        assert !q.exhausted()
+        assert scrub_server_quota(s, "head ${"R".repeat(600)} tail", mut q) == "[redacted]"
+        assert q.exhausted()
+        assert scrub_server_quota(s, "later ordinary field", mut q) == "[redacted]"
+
+        // Off-control-loop report scrubbing remains exact and unbounded.
+        let rs = ReportSecrets {}
+        defer wipe_report_secrets(mut rs)
+        collect_live_secrets(s, mut rs)
+        assert scrub_with_report_secrets(rs, heavy) == "canvases.[redacted]: unknown canvas"
+    }
+}
+
+test "emergency report writes valid withheld JSON on quota exhaustion and show warnings share quota" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim } {
+        let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[],"scenes":[{"id":"main","items":[]}]}"#)?
+        defer { s.key.wipe(); wipe_pins(mut s.pins) }
+        s.cfg.emergency = "/state/setup.emergency.json"
+        for i in 0u64..128 {
+            learn_credential(mut s.pins, "R".repeat(65 + i))
+        }
+        ensure_pins_matcher(mut s.pins)
+        let folder = "/rec/${"R".repeat(20000)}"
+        s.recovery.emergency_reason = "disk full"
+        s.recovery.emergency_report = isocast.proto.object([("folder", isocast.proto.string(folder))])
+        write_emergency_file(mut s)
+        let fd = mediaio.Storage.open("/state/setup.emergency.json", .{ mode: .ReadOnly })?
+        defer { mediaio.Storage.close(move fd) ?? () }
+        let sz = mediaio.Storage.size(fd)?
+        let buf = Vec.zeroed_u8(sz)
+        let _ = mediaio.Storage.read_at(fd, 0, mut buf)?
+        let text = std.text.from_utf8_slice(buf)?
+        assert !text.contains("RRRRRRRR")
+        let doc = std.json.Value.parse(text)?
+        assert doc.is_object()
+        assert isocast.proto.text(doc, "reason", "").contains("withheld")
+        assert isocast.proto.flag(isocast.proto.get(doc, "recording"), "withheld", false)
+        assert !isocast.proto.get(doc, "at").is_null()
+
+        // Shared quota across show_push_warning_quota stops re-scanning after exhaustion.
+        let st_spec = isocast.proto.stream(isocast.proto.parse_json(r#"{"service":"custom","server":"rtmp://127.0.0.1:1935/live","enabled":true}"#)?, s.ctl.setup.canvas)
+        let route = Publish { id: "main", canvas: "main", spec: st_spec, key: secrets.Secret.new(b"k"), start: 1000, state: "live", live: true, track: 0, vod: false }
+        defer route.key.wipe()
+        show_route_live(mut s, route, 1000)
+        let q = redact.VerifyQuota.new()
+        let big_warn = "cue-1: ${"R".repeat(20000)} is on air"
+        show_push_warning_quota(mut s, big_warn, 1500, mut q)
+        assert q.exhausted()
+        show_push_warning_quota(mut s, "cue-2: ordinary warning", 2000, mut q)
+        if s.ctl.show is .Some(sh) {
+            assert sh.warnings.len() == 2
+            assert isocast.proto.text(sh.warnings[0], "message", "") == "[redacted]"
+            assert isocast.proto.text(sh.warnings[1], "message", "") == "[redacted]"
+        } else { assert false }
+    }
 }
