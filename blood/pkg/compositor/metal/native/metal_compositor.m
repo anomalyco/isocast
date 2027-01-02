@@ -167,6 +167,7 @@ typedef struct {
     uint64_t completed_watermark;
     atomic_uint_fast64_t last_gpu_ns;
     atomic_uint_fast32_t gpu_errors;
+    atomic_uint_fast32_t lost;
     uint64_t cmd_buffers_submitted;
     uint64_t pso_build_ns;
     uint64_t pso_archive_save_ns;
@@ -587,6 +588,7 @@ int32_t blood_metal_comp_open(uint32_t max_inflight,
         e->tex_cache_evictions = 0;
         atomic_store(&e->last_gpu_ns, 0);
         atomic_store(&e->gpu_errors, 0);
+        atomic_store(&e->lost, 0);
         uint32_t gen = e->gen;
         os_unfair_lock_unlock(&g_table_lock);
 
@@ -970,6 +972,19 @@ static id<MTLRenderCommandEncoder> encode_layers(id<MTLCommandBuffer> cmd, MTLRe
     return enc ? enc : [cmd renderCommandEncoderWithDescriptor:rpd];
 }
 
+static int32_t classify_cmd_error(id<MTLCommandBuffer> cb) {
+    NSError *err = cb ? cb.error : nil;
+    if (err != nil && [err.domain isEqualToString:MTLCommandBufferErrorDomain]) {
+        NSInteger code = err.code;
+        if (code == MTLCommandBufferErrorDeviceRemoved ||
+            code == MTLCommandBufferErrorTimeout ||
+            code == MTLCommandBufferErrorAccessRevoked) {
+            return BLOOD_METAL_ERR_DEVICE_LOST;
+        }
+    }
+    return BLOOD_METAL_ERR_GPU;
+}
+
 int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
                                  const BloodMetalPlanHeader *hdr,
                                  const BloodMetalLayer *layers, size_t layer_count,
@@ -993,6 +1008,10 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
     if (!e->live || e->gen != gen) {
         os_unfair_lock_unlock(&e->lock);
         return BLOOD_METAL_ERR_ENGINE;
+    }
+    if (atomic_load(&e->lost) != 0) {
+        os_unfair_lock_unlock(&e->lock);
+        return BLOOD_METAL_ERR_DEVICE_LOST;
     }
 
     @autoreleasepool {
@@ -1272,7 +1291,9 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
         InflightSlot *slot_ptr = is;
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
             if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
-                atomic_store(&slot_ptr->err, BLOOD_METAL_ERR_GPU);
+                int32_t code = classify_cmd_error(cb);
+                if (code == BLOOD_METAL_ERR_DEVICE_LOST) atomic_store(&eng_ptr->lost, 1);
+                atomic_store(&slot_ptr->err, code);
                 atomic_fetch_add(&eng_ptr->gpu_errors, 1);
             } else {
                 double dur = cb.GPUEndTime - cb.GPUStartTime;
@@ -1333,16 +1354,26 @@ int32_t blood_metal_comp_poll_fence(uint32_t slot, uint32_t gen,
         os_unfair_lock_unlock(&e->lock);
         return BLOOD_METAL_OK;
     }
-    bool done = (atomic_load(&is->done) != 0) ||
+    bool handler_done = (atomic_load(&is->done) != 0);
+    bool done = handler_done ||
                 (is->cmd != nil && is->cmd.status >= MTLCommandBufferStatusCompleted);
     int32_t err = atomic_load(&is->err);
+    if (done && err == 0 && is->cmd != nil &&
+        (is->cmd.status != MTLCommandBufferStatusCompleted || is->cmd.error != nil)) {
+        err = classify_cmd_error(is->cmd);
+        if (err == BLOOD_METAL_ERR_DEVICE_LOST) atomic_store(&e->lost, 1);
+    }
     if (done) {
         if (fence > e->completed_watermark) e->completed_watermark = fence;
-        is->cmd = nil;
+        /* Keep is->cmd until addCompletedHandler finishes so close() waits on
+         * it before allowing this engine slot to be reused. */
+        if (handler_done) is->cmd = nil;
     }
+    bool lost = atomic_load(&e->lost) != 0;
     *out_done = done ? 1u : 0u;
     os_unfair_lock_unlock(&e->lock);
-    return (done && err != 0) ? err : BLOOD_METAL_OK;
+    if (done && err != 0) return err;
+    return lost ? BLOOD_METAL_ERR_DEVICE_LOST : BLOOD_METAL_OK;
 }
 
 int32_t blood_metal_comp_wait_fence(uint32_t slot, uint32_t gen, uint64_t fence) {
@@ -1379,7 +1410,8 @@ int32_t blood_metal_comp_wait_fence(uint32_t slot, uint32_t gen, uint64_t fence)
         InflightSlot *is2 = &e->inflight[fence % MAX_INFLIGHT];
         if (is2->fence == fence) {
             if (cmd && (cmd.status != MTLCommandBufferStatusCompleted || cmd.error != nil)) {
-                rc = BLOOD_METAL_ERR_GPU;
+                rc = classify_cmd_error(cmd);
+                if (rc == BLOOD_METAL_ERR_DEVICE_LOST) atomic_store(&e->lost, 1);
             } else if (cmd) {
                 double dur = cmd.GPUEndTime - cmd.GPUStartTime;
                 uint64_t gns = (dur > 0.0) ? (uint64_t)(dur * 1e9) : 0ull;
@@ -1467,8 +1499,9 @@ int32_t blood_metal_comp_last_stats(uint32_t slot, uint32_t gen, BloodMetalStats
     out->tex_cache_entries = used;
     out->tex_cache_evictions = e->tex_cache_evictions;
     out->gpu_errors = atomic_load(&e->gpu_errors);
+    bool lost = atomic_load(&e->lost) != 0;
     os_unfair_lock_unlock(&e->lock);
 
     read_footprint(&out->phys_footprint_bytes, &out->resident_bytes);
-    return BLOOD_METAL_OK;
+    return lost ? BLOOD_METAL_ERR_DEVICE_LOST : BLOOD_METAL_OK;
 }

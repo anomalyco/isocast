@@ -1,0 +1,450 @@
+namespace isocastd_core
+
+// Compositor recreation after GPU device loss on Linux and macOS (matching
+// Rust's 1 s retry cooldown in record/engine.rs). Windows is handled by its
+// own device-generation lane and keeps its prior behaviour.
+
+priv const GPU_MAX_ATTEMPTS: u64 = 3
+priv const GPU_MAX_PRIOR_PER_TAKE: u64 = 3
+
+priv fn gpu_retry_ticks() -> i64 { mediatime.TICKS_PER_SEC.to_i64() }
+
+priv fn gpu_recovery_enabled(os: str) -> bool {
+    os == "linux" || os == "macos"
+}
+
+priv fn gpu_op_fault(err: compositor.Error, what: str) -> Fault {
+    if err is .DeviceLost {
+        Fault { message: "$what: device lost", device_lost: true }
+    } else {
+        fault(what)
+    }
+}
+
+// Keep the lose: fault-injection hook restricted to isolated daemon runs
+// (ISOCAST_SOCKET set), matching ISOCAST_TEST_ENCODER_FAILURE.
+priv fn filter_gpu_fault_env(raw: str, isolated: bool) -> str {
+    if raw.starts_with("lose:") && !isolated { "" } else { raw.clone() }
+}
+
+priv fn parse_u64_part(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let v = (std.json.Value.parse(text) ?? return .None).as_i64() ?? return .None
+    if v < 0 { return .None }
+    .Some(v.to_u64())
+}
+
+// Syntax: lose:<frame>[:<fail_opens>[:<count>]]
+// Returns (frame_interval, fail_opens, count), or (0, 0, 0) when unset/invalid.
+priv fn parse_gpu_loss_spec(spec: str) -> (u64, u64, u64) {
+    let args = spec.strip_prefix("lose:") ?? return (0, 0, 0)
+    let (f_str, rest) = match try args.split_once(":") {
+        .Ok(p) => (p.before, p.after),
+        .Err(_) => (args, ""),
+    }
+    let frame_at = parse_u64_part(f_str) ?? return (0, 0, 0)
+    if frame_at == 0 || frame_at > 1000000 { return (0, 0, 0) }
+    if rest.is_empty() { return (frame_at, 0, 1) }
+    let (fo_str, c_str) = match try rest.split_once(":") {
+        .Ok(p) => (p.before, p.after),
+        .Err(_) => (rest, ""),
+    }
+    let fail_opens = parse_u64_part(fo_str) ?? return (0, 0, 0)
+    if fail_opens > 64 { return (0, 0, 0) }
+    if c_str.is_empty() { return (frame_at, fail_opens, 1) }
+    let count = parse_u64_part(c_str) ?? return (0, 0, 0)
+    if count == 0 || count > 64 { return (0, 0, 0) }
+    (frame_at, fail_opens, count)
+}
+
+priv struct GpuRecovery {
+    enabled: bool = false,
+    lost: bool = false,
+    warned: bool = false,
+    retry_at: i64 = 0,
+    attempts: u64 = 0,
+    prior_in_take: u64 = 0,
+    force_key_once: bool = false,
+    need_live_sync: bool = false,
+    buffers_base: u64 = 0,
+    last_buffers: u64 = 0,
+    last_error: str = "",
+    inject_interval: u64 = 0,
+    inject_next_frame: u64 = 0,
+    inject_fail_opens: u64 = 0,
+    inject_left: u64 = 0,
+    fail_opens_left: u64 = 0,
+}
+
+priv fn gpu_recovery_new(os: str, spec: str) -> GpuRecovery {
+    let enabled = gpu_recovery_enabled(os)
+    let (interval, fail_opens, count) = if enabled { parse_gpu_loss_spec(spec) } else { (0u64, 0u64, 0u64) }
+    GpuRecovery {
+        enabled,
+        inject_interval: interval,
+        inject_next_frame: interval,
+        inject_fail_opens: fail_opens,
+        inject_left: count,
+    }
+}
+
+priv fn gpu_should_inject(mut gr: GpuRecovery, debug: bool, active: bool, paused: bool, frame_no: u64) -> bool {
+    if !debug || !gr.enabled || gr.lost || gr.inject_left == 0 || !active || paused { return false }
+    if frame_no < gr.inject_next_frame { return false }
+    gr.inject_left -= 1
+    gr.fail_opens_left = gr.inject_fail_opens
+    true
+}
+
+priv fn close_gpu_opt(move slot: Option<compositor.Engine>) needs { compositor.Compositor } {
+    if move slot is .Some(gpu) {
+        compositor.Compositor.close(move gpu)
+    }
+}
+
+priv fn put_gpu(mut slot: Option<compositor.Engine>, move gpu: compositor.Engine) needs { compositor.Compositor } {
+    if std.mem.replace(mut slot, .Some(move gpu)) is .Some(old) {
+        compositor.Compositor.close(move old)
+    }
+}
+
+priv fn drop_gpu(mut slot: Option<compositor.Engine>) needs { compositor.Compositor } {
+    if slot.take() is .Some(old) {
+        compositor.Compositor.close(move old)
+    }
+}
+
+priv fn discard_snapshot_opt(mut tap: SnapTap, mut slot: Option<compositor.Engine>)
+    needs { compositor.Compositor, Surfaces } {
+    if slot.take() is .Some(gpu) {
+        discard_snapshot(mut tap, mut gpu)
+        put_gpu(mut slot, move gpu)
+    } else if tap.pending.take() is .Some(pic) {
+        release_snapshot(pic)
+    }
+}
+
+priv fn release_offscreen_opt(mut off: OffscreenPool, mut slot: Option<compositor.Engine>)
+    needs { compositor.Compositor, Surfaces } {
+    if slot.take() is .Some(gpu) {
+        release_offscreen_pool(mut off, mut gpu)
+        put_gpu(mut slot, move gpu)
+    } else {
+        off.in_flight_fence = 0
+        free_offscreen_banks(mut off)
+        off.scene_cache.clear()
+        off.raw_scene_cache.clear()
+        off.mask_source_cache.clear()
+        off.mask_scene_cache.clear()
+    }
+}
+
+priv fn finish_snapshot_opt(mut tap: SnapTap, b: Bridge, mut slot: Option<compositor.Engine>, epoch: u64)
+    needs { Surfaces, compositor.Compositor, reactor.Reactor } {
+    if slot.take() is .Some(gpu) {
+        finish_snapshot(mut tap, b, mut gpu, epoch)
+        put_gpu(mut slot, move gpu)
+    }
+}
+
+// Returns true when the compositor reported DeviceLost and recovery is enabled.
+priv fn finish_pictures_opt(
+    mut slot: Option<compositor.Engine>, mut encs: Vec<Encoder>, mode: FinishMode,
+    mut wait_us: u64, allow_loss: bool,
+) -> bool needs { Host, compositor.Compositor, Surfaces, codec.VideoEncoder, Codecs } fails { Fault } {
+    let .Some(gpu) = slot.take() else { return false }
+    let res = try finish_pictures(mut gpu, mut encs, mode, mut wait_us)
+    put_gpu(mut slot, move gpu)
+    match res {
+        .Ok(_) => false,
+        .Err(e) => if allow_loss && e.device_lost { true } else { fail e },
+    }
+}
+
+priv fn finish_one_opt(
+    mut slot: Option<compositor.Engine>, mut enc: Encoder, mode: FinishMode,
+    mut wait_us: u64, allow_loss: bool,
+) -> bool needs { Host, compositor.Compositor, Surfaces, codec.VideoEncoder, Codecs } fails { Fault } {
+    let .Some(gpu) = slot.take() else { return false }
+    let res = try finish_one(mut gpu, mut enc, mode, mut wait_us)
+    put_gpu(mut slot, move gpu)
+    match res {
+        .Ok(_) => false,
+        .Err(e) => if allow_loss && e.device_lost { true } else { fail e },
+    }
+}
+
+// Returns (stats, device_lost).
+priv fn gpu_stats_opt(mut slot: Option<compositor.Engine>, allow_loss: bool)
+    -> (Option<GpuStats>, bool) needs { Host, compositor.Compositor, Surfaces } fails { Fault } {
+    let .Some(gpu) = slot.take() else { return (.None, false) }
+    let res = try Surfaces.stats(gpu)
+    put_gpu(mut slot, move gpu)
+    match res {
+        .Ok(s) => (.Some(s), false),
+        .Err(err) => {
+            if allow_loss && (err is .DeviceLost) { (.None, true) }
+            else { fail fault("${Host.label(.Gpu)} counters") }
+        },
+    }
+}
+
+priv fn release_output_targets(mut encs: Vec<Encoder>, outputs: [compositor.OutputSpec], advance_pts: i64)
+    needs { Surfaces } {
+    for out in outputs {
+        for enc in mut encs {
+            if enc.session != out.id.to_u64() { continue }
+            release_encoder_surface(mut enc, out.target_token)
+            if advance_pts != 0 { enc.next_pts += advance_pts }
+            break
+        }
+    }
+}
+
+priv fn release_planned_targets(mut encs: Vec<Encoder>, outputs: [compositor.PlannedOutput], start: u64, advance_pts: i64)
+    needs { Surfaces } {
+    for i in start..outputs.len() {
+        let spec = outputs[i].spec
+        for enc in mut encs {
+            if enc.session != spec.id.to_u64() { continue }
+            release_encoder_surface(mut enc, spec.target_token)
+            if advance_pts != 0 { enc.next_pts += advance_pts }
+            break
+        }
+    }
+}
+
+priv fn gpu_sync_incidents(
+    b: Bridge, mut st: RecoveryState, mut encs: Vec<Encoder>,
+    take: u64, frame_no: u64, main_fps: u32, attempts: u64,
+) needs { reactor.Reactor } {
+    for enc in mut encs {
+        if !enc.rec.managed || enc.rec.rec_incident_id == 0 || enc.rec.rec_incident_take != take { continue }
+        if attempts > enc.rec.rec_incident_attempts {
+            enc.rec.rec_incident_attempts = attempts
+        }
+        let end = live_end_slot(enc, enc_slot_count(enc, frame_no, main_fps))
+        ledger_set_attempts(mut st.rec, enc.rec.rec_incident_id, enc.rec.rec_incident_attempts, end)
+        emit_rec_note(b, st.rec, mut enc, take, end)
+    }
+}
+
+priv fn gpu_loss_give_up(
+    b: Bridge, mut st: RecoveryState, mut encs: Vec<Encoder>,
+    active: bool, take: u64, frame_no: u64, main_fps: u32, why: str,
+) needs { Host, codec.VideoEncoder, Codecs, Surfaces, reactor.Reactor } {
+    for enc in mut encs {
+        if !enc.rec.managed || (enc.rec.phase is .Dead) { continue }
+        let out_frames = enc_slot_count(enc, frame_no, main_fps)
+        finish_encoder_dead(b, mut st.rec, mut enc, active, take, out_frames, why)
+    }
+}
+
+priv fn gpu_loss_enter(
+    b: Bridge, mut gr: GpuRecovery, mut slot: Option<compositor.Engine>,
+    mut route: Router, mut st: RecoveryState, mut encs: Vec<Encoder>,
+    mut off: OffscreenPool, mut tap: SnapTap, mut blend: Dissolve,
+    mut trans: TransitionState, mut extra_trans: ExtraTransitions,
+    mut warmed_variants: u32,
+    active: bool, take: u64, frame_no: u64, main_fps: u32, d: Demand,
+    reason: str,
+) needs { Host, compositor.Compositor, Surfaces, codec.VideoEncoder, Codecs, reactor.Reactor } fails { Fault } {
+    if gr.lost { return }
+    // 1. Close the lost compositor first (Vulkan skips vkDeviceWaitIdle when lost).
+    drop_gpu(mut slot)
+    // 2. Drop all unsubmitted pending pictures without waiting on dead fences.
+    for enc in mut encs {
+        while enc.pending.pop_front() is .Some(p) {
+            release_encoder_surface(mut enc, p.token)
+        }
+    }
+    // 3. Discard offscreen, delay, snapshot, and transition state so no
+    //    pre-loss or pre-Cover frame can survive into the replacement device.
+    off.in_flight_fence = 0
+    free_offscreen_banks(mut off)
+    off.scene_cache.clear()
+    off.raw_scene_cache.clear()
+    off.mask_source_cache.clear()
+    off.mask_scene_cache.clear()
+    off.cover_delay_gen = off.cover_delay_gen.wrapping_add(1)
+    if tap.pending.take() is .Some(pic) {
+        release_snapshot(pic)
+    }
+    blend = Dissolve {}
+    reset_transitions(mut trans, d.scene, d.epoch, d.changed)
+    release_extra_transitions(mut extra_trans)
+    warmed_variants = 0u32
+    // 4. Invalidate device-bound output surfaces (e.g. Linux NVENC opaque FDs).
+    let reopen_encoders = Surfaces.reset_device()
+    st.gpu_lost = true
+    let now = ticks()
+    gr.lost = true
+    gr.attempts = 0
+    gr.retry_at = now.saturating_add(gpu_retry_ticks())
+    gr.last_error = reason.clone()
+    if !gr.warned {
+        gr.warned = true
+        warning_notice(b, "GPU device was lost; recreating the ${Host.label(.Gpu)} compositor")
+    }
+    // 5. Raise the Cover epoch floor, force a keyframe on resume, reopen
+    //    device-bound hardware encoders, and record the gap in the ledger.
+    for enc in mut encs {
+        if d.epoch > enc.rec.current_epoch { enc.rec.current_epoch = d.epoch }
+        if d.epoch > enc.rec.resume_min_epoch { enc.rec.resume_min_epoch = d.epoch }
+        enc.bp.force_next = true
+        enc.force_next = true
+        if !enc.rec.managed { continue }
+        let out_frames = enc_slot_count(enc, frame_no, main_fps)
+        let is_hw = if enc.video is .Some(v) { Codecs.hardware_accelerated(v) ?? !enc.software } else { !enc.software }
+        if reopen_encoders && is_hw {
+            record_encoder_fault_kind(mut enc, .DeviceLost, true, true, false, out_frames, reason)
+            if active && encoder_has_rec_consumer(enc, active) {
+                let first = match enc.rec.last_emitted_slot {
+                    .Some(last) => last.saturating_add(1),
+                    .None => out_frames,
+                }
+                open_rec_incident_kind(b, mut st.rec, mut enc, take, first, .DeviceLost, reason)
+            }
+        } else {
+            if encoder_is_live(enc) {
+                if (try collect_encoder(b, mut route, mut enc, true)) is .Err(e) {
+                    record_encoder_fault_kind(mut enc, .DeviceLost, true, true, false, out_frames, e.message)
+                }
+            }
+            if active && encoder_has_rec_consumer(enc, active) {
+                let first = match enc.rec.last_emitted_slot {
+                    .Some(last) => last.saturating_add(1),
+                    .None => out_frames,
+                }
+                open_rec_incident_kind(b, mut st.rec, mut enc, take, first, .DeviceLost, reason)
+            }
+        }
+    }
+    if active && gr.prior_in_take >= GPU_MAX_PRIOR_PER_TAKE {
+        let why = "${Host.label(.Gpu)} device lost repeatedly; recovery budget exhausted (${gr.prior_in_take} prior recoveries in take)"
+        gpu_loss_give_up(b, mut st, mut encs, active, take, frame_no, main_fps, why)
+        fail fault(why)
+    }
+}
+
+// Pure retry-gate check (also exercised by inline tests).
+priv fn gpu_retry_due(mut gr: GpuRecovery, now: i64) -> bool {
+    if !gr.lost || now < gr.retry_at { return false }
+    gr.retry_at = now.saturating_add(gpu_retry_ticks())
+    gr.attempts = gr.attempts.saturating_add(1)
+    true
+}
+
+// Attempts to recreate the compositor at most once per second. Returns true
+// when a replacement compositor was opened on this tick.
+priv fn gpu_loss_step(
+    b: Bridge, mut gr: GpuRecovery, mut slot: Option<compositor.Engine>,
+    cfg: Settings, mut st: RecoveryState, mut encs: Vec<Encoder>,
+    active: bool, take: u64, frame_no: u64, main_fps: u32, d: Demand, pulse: bool,
+) -> bool needs { Host, compositor.Compositor, Surfaces, codec.VideoEncoder, Codecs, reactor.Reactor } fails { Fault } {
+    if !gr.lost { return false }
+    let now = ticks()
+    if !gpu_retry_due(mut gr, now) {
+        if pulse && active {
+            gpu_sync_incidents(b, mut st, mut encs, take, frame_no, main_fps, gr.attempts)
+        }
+        return false
+    }
+    if active {
+        gpu_sync_incidents(b, mut st, mut encs, take, frame_no, main_fps, gr.attempts)
+    }
+    let opened: Result<compositor.Engine, Fault> = if d.debug && gr.fail_opens_left > 0 {
+        gr.fail_opens_left -= 1
+        .Err(fault("injected GPU reopen failure"))
+    } else {
+        try Surfaces.open_gpu(cfg.cache, cfg.shader)
+    }
+    match move opened {
+        .Ok(next_gpu) => {
+            put_gpu(mut slot, move next_gpu)
+            gr.buffers_base = gr.last_buffers
+            gr.lost = false
+            gr.warned = false
+            gr.attempts = 0
+            gr.last_error = ""
+            if active { gr.prior_in_take = gr.prior_in_take.saturating_add(1) }
+            if gr.inject_left > 0 {
+                gr.inject_next_frame = frame_no.saturating_add(gr.inject_interval)
+            }
+            gr.force_key_once = true
+            st.gpu_lost = false
+            for enc in mut encs {
+                if d.epoch > enc.rec.current_epoch { enc.rec.current_epoch = d.epoch }
+                if d.epoch > enc.rec.resume_min_epoch { enc.rec.resume_min_epoch = d.epoch }
+                enc.bp.force_next = true
+                enc.force_next = true
+                if enc.rec.rec_incident_id != 0 {
+                    enc.rec.rec_needs_resume_pkt = true
+                    enc.rec.rec_resumed_slot = .None
+                }
+            }
+            true
+        },
+        .Err(err) => {
+            gr.last_error = err.message.clone()
+            if gr.attempts >= GPU_MAX_ATTEMPTS {
+                let why = "${Host.label(.Gpu)} device lost; could not recreate compositor after ${gr.attempts} attempts: ${gr.last_error}"
+                gpu_loss_give_up(b, mut st, mut encs, active, take, frame_no, main_fps, why)
+                fail fault(why)
+            }
+            false
+        },
+    }
+}
+
+test "gpu recovery fault classification, OS gating, and spec parsing" {
+    assert gpu_recovery_enabled("linux")
+    assert gpu_recovery_enabled("macos")
+    assert !gpu_recovery_enabled("windows")
+
+    let lost = gpu_op_fault(.DeviceLost, "Vulkan submit")
+    assert lost.device_lost
+    assert !gpu_op_fault(.BackendFault, "Vulkan submit").device_lost
+    assert !gpu_op_fault(.InvalidConfig, "Vulkan submit").device_lost
+    assert !gpu_op_fault(.Disabled, "Vulkan submit").device_lost
+
+    assert filter_gpu_fault_env("lose:10", false) == ""
+    assert filter_gpu_fault_env("lose:10", true) == "lose:10"
+    assert filter_gpu_fault_env("stall:1:2", false) == "stall:1:2"
+
+    assert parse_gpu_loss_spec("") == (0, 0, 0)
+    assert parse_gpu_loss_spec("stall:1:2") == (0, 0, 0)
+    assert parse_gpu_loss_spec("lose:0") == (0, 0, 0)
+    assert parse_gpu_loss_spec("lose:-5") == (0, 0, 0)
+    assert parse_gpu_loss_spec("lose:15") == (15, 0, 1)
+    assert parse_gpu_loss_spec("lose:15:2") == (15, 2, 1)
+    assert parse_gpu_loss_spec("lose:15:0:4") == (15, 0, 4)
+    assert parse_gpu_loss_spec("lose:15:65") == (0, 0, 0)
+    assert parse_gpu_loss_spec("lose:15:0:0") == (0, 0, 0)
+
+    let win = gpu_recovery_new("windows", "lose:1")
+    assert !win.enabled && win.inject_left == 0
+    assert !gpu_should_inject(mut win, true, true, false, 10)
+}
+
+test "gpu recovery retries at most once per second and gates injection" {
+    let sec = gpu_retry_ticks()
+    let gr = gpu_recovery_new("linux", "lose:10:2:1")
+    assert !gpu_should_inject(mut gr, false, true, false, 10)
+    assert !gpu_should_inject(mut gr, true, false, false, 10)
+    assert !gpu_should_inject(mut gr, true, true, true, 10)
+    assert !gpu_should_inject(mut gr, true, true, false, 9)
+    assert gpu_should_inject(mut gr, true, true, false, 10)
+    assert gr.fail_opens_left == 2 && gr.inject_left == 0
+    assert !gpu_should_inject(mut gr, true, true, false, 11)
+
+    gr.lost = true
+    gr.retry_at = 100 + sec
+    assert !gpu_retry_due(mut gr, 100)
+    assert !gpu_retry_due(mut gr, 100 + sec - 1)
+    assert gpu_retry_due(mut gr, 100 + sec)
+    assert gr.attempts == 1
+    assert !gpu_retry_due(mut gr, 100 + sec + sec - 1)
+    assert gpu_retry_due(mut gr, 100 + 2 * sec)
+    assert gr.attempts == 2
+}

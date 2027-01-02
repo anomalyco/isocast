@@ -19,7 +19,7 @@
 #include <unistd.h>
 
 /* Flat C ABI. No pointers into a Blood call survive submission. */
-enum { INVALID = -1, DISABLED = -2, SHADER = -3, STALE = -4, FAULT = -5, FORMAT = -6 };
+enum { INVALID = -1, DISABLED = -2, SHADER = -3, STALE = -4, FAULT = -5, FORMAT = -6, DEVICE_LOST = -7 };
 enum { ENGINES = 16, DEPTH = 16, PAGE_DRAWS = 256, LAYERS = 2048, OUTPUTS = 32, MAX_AUX_SURFACES = 512, MAX_DELAY_SLOTS = 1280, CACHE_LIMIT = 64 << 20 };
 enum { STILLS = 128, STILL_LIMIT = 512 << 20, POOLED = 32, POOL_LIMIT = 256 << 20 };
 enum { BGRA = 0, HALF = 2, NV12 = 3, P010 = 4 };
@@ -237,7 +237,7 @@ typedef struct {
     VkPipelineLayout layouts[2];
     VkShaderModule vert, frag, comp;
     VkPipelineCache cache;
-    bool cache_dirty, soft_spec;
+    bool cache_dirty, soft_spec, lost;
     char cache_path[PATH_MAX];
     VkPipeline blends[BLEND_VARIANTS][7], pack[PACK_VARIANTS];
     VkSampler sampler;
@@ -847,8 +847,9 @@ static int export_surface(Engine *e, uint64_t token, uint32_t w, uint32_t h, uin
         VkMemoryGetFdInfoKHR query = { .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
             .memory = b.memory, .handleType = type };
         int fd;
-        rc = FAULT;
-        if (!e->get_fd(e->device, &query, &fd)) {
+        VkResult fr = e->get_fd(e->device, &query, &fd);
+        rc = fr == VK_ERROR_DEVICE_LOST ? (e->lost = true, DEVICE_LOST) : FAULT;
+        if (!fr) {
             BloodDmaImport im = { .width = w, .height = h, .fourcc = fourcc(format), .count = planes, .sync_fd = -1 };
             for (uint32_t i = 0; i < planes; ++i)
                 im.planes[i] = (BloodDmaPlane){ fd, i * pitch * h, pitch, 0, prime ? 0 : b.size };
@@ -866,6 +867,7 @@ int32_t blood_vk_export(uint32_t id, uint32_t gen, uint64_t token, uint32_t w, u
                         uint32_t format, uint32_t prime) {
     Engine *e = lock_engine(id, gen);
     if (!e) return STALE;
+    if (e->lost) return unlock(id, DEVICE_LOST);
     return unlock(id, export_surface(e, token, w, h, format, prime != 0));
 }
 
@@ -1640,22 +1642,44 @@ done:
     return rc;
 }
 
+static int vk_err(Engine *e, VkResult r) {
+    if (r == VK_ERROR_DEVICE_LOST) { e->lost = true; return DEVICE_LOST; }
+    return FAULT;
+}
+
+/* Slice fence waits instead of passing UINT64_MAX, looping on VK_TIMEOUT
+ * while healthy. Only VK_ERROR_DEVICE_LOST latches device loss so destroy()
+ * never frees resources while a slow command buffer is still executing. */
+static uint64_t fence_timeout_ns(const Engine *e) {
+    return e->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ?
+        UINT64_C(10000000000) : UINT64_C(2000000000);
+}
+
 /* Retire in queue order, including host writeback. Fence 0 represents a
  * plan that did not submit. A slot cannot be reset while it is in flight. */
 static int retire(Engine *e, uint64_t target, bool wait) {
     if (target > e->stats.submitted) return INVALID;
+    if (e->lost) return DEVICE_LOST;
     while (e->stats.completed < target) {
         Frame *f = &e->frames[e->stats.completed % e->depth];
-        VkResult r = wait ? vkWaitForFences(e->device, 1, &f->fence, VK_TRUE, UINT64_MAX) :
-                            vkGetFenceStatus(e->device, f->fence);
-        if (!wait && r == VK_NOT_READY) return 0;
-        if (r) { ++e->stats.errors; return FAULT; }
+        VkResult r;
+        if (wait) {
+            do {
+                r = vkWaitForFences(e->device, 1, &f->fence, VK_TRUE, fence_timeout_ns(e));
+            } while (r == VK_TIMEOUT && !e->lost);
+            if (e->lost) return DEVICE_LOST;
+        } else {
+            r = vkGetFenceStatus(e->device, f->fence);
+            if (r == VK_NOT_READY) return 0;
+        }
+        if (r) { ++e->stats.errors; return vk_err(e, r); }
         if (f->queries) {
             uint64_t ticks[2];
-            if (vkGetQueryPoolResults(e->device, f->queries, 0, 2, sizeof(ticks), ticks,
-                                      sizeof(uint64_t), VK_QUERY_RESULT_64_BIT)) {
+            VkResult qr = vkGetQueryPoolResults(e->device, f->queries, 0, 2, sizeof(ticks), ticks,
+                                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
+            if (qr) {
                 ++e->stats.errors;
-                return FAULT;
+                return vk_err(e, qr);
             }
             uint64_t delta = (ticks[1] - ticks[0]) & (UINT64_MAX >> (64 - e->bits));
             e->stats.gpu_ns = (uint64_t)((double)delta * e->props.limits.timestampPeriod);
@@ -1675,7 +1699,7 @@ static int prepare_filters(Engine *e, const CanvasPool *pool) {
         uint32_t w = pool->width[i], h = pool->height[i];
         if (w == c->width && h == c->height) continue;
         if (w > e->limit || h > e->limit) return FORMAT;
-        if (c->view && retire(e, e->stats.submitted, true)) return FAULT;
+        if (c->view) { int rrc = retire(e, e->stats.submitted, true); if (rrc) return rrc; }
         if (!w || !h) drop_canvas(e, c);
         else if (resize_canvas(e, c, w, h)) return FAULT;
     }
@@ -1692,7 +1716,8 @@ static int prepare_delays(Engine *e, const DelaySpec *delays, size_t delay_count
         if (w == c->width && h == c->height) continue;
         if (w > e->limit || h > e->limit) return FORMAT;
         if (c->canvas && !drained) {
-            if (retire(e, e->stats.submitted, true)) return FAULT;
+            int rrc = retire(e, e->stats.submitted, true);
+            if (rrc) return rrc;
             drained = true;
         }
         e->delay_ready[s - 1] = false;
@@ -1709,6 +1734,7 @@ int32_t blood_vk_execute(uint32_t id, uint32_t gen, const Header *h, const Layer
     if (!pool || (stage_count && !stages) || (delay_count && !delays)) return INVALID;
     Engine *e = lock_engine(id, gen);
     if (!e) return STALE;
+    if (e->lost) return unlock(id, DEVICE_LOST);
     /* Idle passthrough/skip plans can retire the pool and delays without a submission. */
     if (!no && !nl && !stage_count) {
         int prc = prepare_filters(e, pool);
@@ -1728,10 +1754,12 @@ int32_t blood_vk_execute(uint32_t id, uint32_t gen, const Header *h, const Layer
     if (!rc) {
         VkSubmitInfo submit = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
             .commandBufferCount = 1, .pCommandBuffers = &f->cmd };
-        if (vkResetFences(e->device, 1, &f->fence) || vkQueueSubmit(e->queue, 1, &submit, f->fence)) rc = FAULT;
+        VkResult sr = vkResetFences(e->device, 1, &f->fence);
+        if (!sr) sr = vkQueueSubmit(e->queue, 1, &submit, f->fence);
+        if (sr) rc = vk_err(e, sr);
     }
     if (rc) {
-        if (rc == FAULT) ++e->stats.errors;
+        if (rc == FAULT || rc == DEVICE_LOST) ++e->stats.errors;
         release_surfaces(e, f, false);
         return unlock(id, rc);
     }
@@ -1766,12 +1794,12 @@ int32_t blood_vk_stats(uint32_t id, uint32_t gen, Stats *stats) {
     Engine *e = lock_engine(id, gen);
     if (!e) return STALE;
     *stats = e->stats;
-    return unlock(id, 0);
+    return unlock(id, e->lost ? DEVICE_LOST : 0);
 }
 
 static void destroy(Engine *e) {
     if (e->device) {
-        if (retire(e, e->stats.submitted, true)) (void)vkDeviceWaitIdle(e->device);
+        if (!e->lost && retire(e, e->stats.submitted, true) && !e->lost) (void)vkDeviceWaitIdle(e->device);
         vkDestroyCommandPool(e->device, e->commands, NULL);
         for (unsigned i = 0; i < e->depth; ++i) {
             Frame *f = &e->frames[i];
@@ -1793,7 +1821,7 @@ static void destroy(Engine *e) {
         buffer_drop(e, &e->dummy);
         vkDestroySampler(e->device, e->sampler, NULL);
         for (unsigned p = 0; p < PACK_VARIANTS; ++p) vkDestroyPipeline(e->device, e->pack[p], NULL);
-        if (e->cache && e->cache_dirty) cache_save(e, e->cache_path, e->cache);
+        if (e->cache && e->cache_dirty && !e->lost) cache_save(e, e->cache_path, e->cache);
         for (unsigned r = 0; r < BLEND_VARIANTS; ++r)
             for (unsigned i = 0; i < 7; ++i) vkDestroyPipeline(e->device, e->blends[r][i], NULL);
         vkDestroyShaderModule(e->device, e->vert, NULL);
