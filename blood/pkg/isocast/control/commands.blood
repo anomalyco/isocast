@@ -179,6 +179,8 @@ priv fn fixed_sources(setup: isocast.proto.Setup, raw: std.json.Value) -> Vec<st
         mask.push("filters", .Null)
         if kind == "text" { mask.push("text", .Null) }
         if kind == "media" { mask.push("name", .Null) }
+        if kind is "srt" | "whip" | "rtmp" | "rtsp" { mask.push("name", .Null); mask.push("audio_source", .Null) }
+        if kind == "srt" { mask.push("bonding", .Null) }
         rows.push(isocast.proto.merge_patch(row, mask.finish()))
     }
     rows
@@ -211,24 +213,28 @@ priv fn install_with(mut c: Controller, mut out: Outcome, caller: isocast.proto.
         // Layer composition and mix controls can change without replacing
         // the running video devices, writer, clock or encoder configuration.
         let allowed = c.setup.raw.clone()
-        let mask = isocast.proto.object([("sources", .Null), ("scenes", .Null), ("cover", .Null), ("chat", .Null), ("developer", .Null), ("audio", isocast.proto.object([("alerts", .Null), ("monitoring_device", .Null), ("pan_law", .Null), ("limiter_db", .Null)])), ("governor", .Null), ("inhibit_sleep", .Null),
+        let mask = isocast.proto.object([("sources", .Null), ("scenes", .Null), ("cover", .Null), ("chat", .Null), ("developer", .Null), ("audio", isocast.proto.object([("alerts", .Null), ("monitoring_device", .Null), ("pan_law", .Null), ("limiter_db", .Null)])), ("governor", .Null), ("inhibit_sleep", .Null), ("failover_rules", .Null),
             ("recording", isocast.proto.object([("split_bytes", .Null), ("program", isocast.proto.object([("audio", .Null)]))]))])
         let prior = isocast.proto.setup_result(c.setup)
         let next = isocast.proto.setup_result(setup)
         let cmp_prior = if c.session.is_none() { strip_canvas_linking(prior) } else { prior.clone() }
         let cmp_next = if c.session.is_none() { strip_canvas_linking(next) } else { next.clone() }
-        if isocast.proto.merge_patch(cmp_prior, mask) == isocast.proto.merge_patch(cmp_next, mask) {
+        if isocast.proto.json_equal(isocast.proto.merge_patch(cmp_prior, mask), isocast.proto.merge_patch(cmp_next, mask)) {
             let before = fixed_sources(c.setup, prior)
             let after = fixed_sources(setup, next)
-            if before == after && iso_inputs(c.setup) == iso_inputs(setup) { allowed = setup.raw.clone() }
+            if isocast.proto.json_equal(isocast.proto.array(before), isocast.proto.array(after)) && iso_inputs(c.setup) == iso_inputs(setup) {
+                allowed = setup.raw.clone()
+            }
         }
         // A pinned preview can retain its renderer across a destination
         // change. Re-open the network connection only on the next start.
         if c.session.is_none() && !is_streaming(c) {
             let mask = isocast.proto.object([("name", .Null), ("stream", isocast.proto.object([("server", .Null), ("reconnect", .Null), ("destinations", .Null)]))])
-            if isocast.proto.merge_patch(allowed, mask) == isocast.proto.merge_patch(setup.raw, mask) { allowed = setup.raw.clone() }
+            if isocast.proto.json_equal(isocast.proto.merge_patch(allowed, mask), isocast.proto.merge_patch(setup.raw, mask)) {
+                allowed = setup.raw.clone()
+            }
         }
-        if allowed != setup.raw && (c.session.is_some() || is_streaming(c)) { fail wrong("stop outputs before changing setup") }
+        if !isocast.proto.json_equal(allowed, setup.raw) && (c.session.is_some() || is_streaming(c)) { fail wrong("stop outputs before changing setup") }
     }
     if c.revision == std.u64.MAX { fail wrong("revision: exhausted") }
     // Verify the serialized setup can be read back with the strict parser
@@ -808,13 +814,10 @@ test "unsupported setting warnings emit only when new and supported item setting
     let _ = handle_signal(mut c, .RecordingStopped(Report { session: t2, take: 1, files: [] }), 3 * 141120000, 3000)
     let _ = handle_signal(mut c, .EngineStopped, 3 * 141120000, 3000)
 
-    // Patch adding rtmp is refused; applying a full setup containing rtmp succeeds with a warning.
-    let bad_patch = call(mut c, "apply", isocast.proto.parse_json(r#"{"revision":3,"patch":{"sources":[{"id":"in1","kind":"rtmp"}]}}"#)?, 4)
-    assert bad_patch.reply is .Immediate(msg) && msg.contains("-32602") && msg.contains("rtmp")
-    let full_doc = isocast.proto.setup_patch(c.setup.raw, isocast.proto.parse_json(r#"{"sources":[{"id":"in1","kind":"rtmp"}]}"#)?)
-    let ok_full = call(mut c, "apply", isocast.proto.object([("revision", isocast.proto.value(c.revision)), ("setup", full_doc)]), 5)
-    let rf = result(ok_full)?
-    assert isocast.proto.items(isocast.proto.get(rf, "notes")).any { n => (n.as_str() ?? "").contains("rtmp") }
+    // Patch adding an rtmp source succeeds without an unsupported-setting warning.
+    let ok_rtmp = call(mut c, "apply", isocast.proto.parse_json(r#"{"revision":3,"patch":{"sources":[{"id":"in1","kind":"rtmp"}]}}"#)?, 4)
+    let rf = result(ok_rtmp)?
+    assert !isocast.proto.items(isocast.proto.get(rf, "notes")).any { n => (n.as_str() ?? "").contains("rtmp") }
 }
 
 test "live edits block ISO bit_depth changes across all video kinds and allow non-ISO application edits" {
@@ -913,4 +916,15 @@ test "cover.mute defaults to true, requires a local person to disable, and is fi
     assert !c.cover.on && c.cover.mute
     let o_rst = outcome()
     let _ = apply_document(mut c, mut o_rst, mcp, on_mute_doc, false)?
+}
+
+test "live apply accepts reordered JSON object keys while streaming" {
+    let s1 = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"b","kind":"test_pattern"}],"scenes":[{"id":"main","items":[{"source":"b"}]}],"recording":{"folder":"/takes","program":{"enabled":true,"encoder":{"codec":"h264","container":"mp4"}}}}"#)?
+    let c = Controller.new(s1)
+    c.engine_state = .Running
+    c.stream_state = .Live
+    let reordered = isocast.proto.parse_json(r#"{"recording":{"program":{"encoder":{"container":"mp4","codec":"h264"},"enabled":true},"folder":"/takes"},"scenes":[{"items":[{"source":"b"}],"id":"main"}],"sources":[{"kind":"test_pattern","id":"b"}],"canvas":{"fps":30,"height":360,"width":640},"name":"S","version":1}"#)?
+    let out = Outcome { reply: .Immediate("") }
+    let res = try apply_document(mut c, mut out, .LocalPerson { by: "local" }, reordered, false)
+    assert res.is_ok()
 }

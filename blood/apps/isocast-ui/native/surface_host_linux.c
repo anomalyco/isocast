@@ -47,7 +47,6 @@ enum {
     FEED_MAX = 3,
     RING_MAX = 8,
     SLOT_MAX = 64,
-    UI_IMAGE_EXTERNAL = 0x80000000u,
     SHARED_LINE_MAX = 4096,
     INBOX_CAP = 8192,
     OUTBOX_CAP = 4096,
@@ -64,6 +63,8 @@ enum {
     SLOT_FAILED = 2,
     SLOT_ACTIVE = 4,
 };
+
+static const uint32_t UI_IMAGE_EXTERNAL = 0x80000000u;
 
 enum { KIND_NONE = 0, KIND_VIDEO = 1, KIND_METER = 2, KIND_TIMER = 3 };
 enum { PHASE_IDLE = 0, PHASE_REPLY = 1, PHASE_STREAM = 2, PHASE_BACKOFF = 3 };

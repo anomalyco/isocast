@@ -363,13 +363,12 @@ pub fn stage_item_rect(it: std.json.Value, cw: f64, ch: f64) -> Option<Area> {
 }
 
 priv fn stage_parent_size(chain: [std.json.Value], cw: f64, ch: f64) -> (f64, f64) {
-    if chain.len <= 1 { return (cw, ch) }
-    let r = isocast.proto.get(chain[chain.len - 2], "rect")
-    if r.is_object() {
-        let (w, h) = (isocast.proto.get(r, "width").as_f64() ?? cw, isocast.proto.get(r, "height").as_f64() ?? ch)
-        if w > 0.0 && h > 0.0 { return (w, h) }
+    let (pw, ph) = (cw, ch)
+    if chain.len <= 1 { return (pw, ph) }
+    for i in 0..(chain.len - 1) {
+        if stage_group_box(chain[i], pw, ph) is .Some(r) { pw = r.w; ph = r.h }
     }
-    (cw, ch)
+    (pw, ph)
 }
 
 pub fn stage_source_size(m: Model, id: str) -> Option<(f64, f64)> { own_size(m, id) }
@@ -401,56 +400,51 @@ priv fn stage_effective_rect(m: Model, it: std.json.Value, rect: Area) -> Area {
     Area { w: std.num.max((nw - c.left - c.right).round(), 1.0), h: std.num.max((nh - c.top - c.bottom).round(), 1.0), ..rect }
 }
 
-/// Active selected item path, honoring direct `m.source_sel` changes from the Sources dock.
-pub fn stage_sel(m: Model) -> str {
-    if m.source_sel != m.stagex.last_source_sel { return stage_path_for_source(m, m.source_sel) }
-    if !m.stagex.sel.is_empty() { return m.stagex.sel.clone() }
-    if !m.source_sel.is_empty() { return stage_path_for_source(m, m.source_sel) }
+/// Active selected item path (shared with the Sources dock via `m.source_sel`).
+pub fn stage_sel(m: Model) -> str { m.source_sel.clone() }
+
+priv fn stage_find_source_in(items: [std.json.Value], id: str, parent: str, depth: u64) -> str {
+    if depth > PROPS_MAX_DEPTH { return "" }
+    for i in 0..items.len {
+        if isocast.proto.text(items[i], "source", "") == id { return stage_path_in(parent, stage_seg_at(items, i)) }
+    }
+    for i in 0..items.len {
+        let kids = rows_of(items[i], "children")
+        if !kids.is_empty() {
+            let found = stage_find_source_in(kids, id, stage_path_in(parent, stage_seg_at(items, i)), depth + 1)
+            if !found.is_empty() { return found }
+        }
+    }
     ""
 }
 
+/// Finds the first item showing `source == id` (never a non-source item with `id == source_id`).
 priv fn stage_path_for_source(m: Model, id: str) -> str {
     if id.is_empty() { return "" }
     let items = stage_scene_items(m.raw, m.edited(), stage_edit_canvas(m))
-    // Match `source == id` first so an unrelated item with `id == source_id` or a
-    // `#`-prefixed source id never shadows the source's own placement.
-    for i in 0..items.len() {
-        if isocast.proto.text(items[i], "source", "") == id { return stage_seg_at(items, i) }
-    }
-    ""
+    stage_find_source_in(items, id, "", 0)
 }
 
+/// Selects `path` as the single active item in both the Sources dock and the canvas.
 pub fn stage_select(mut m: Model, path: str) {
     m.stagex.sel_scene = m.edited()
-    m.stagex.sel = path.clone()
-    if path.is_empty() {
-        pick_source(mut m, "")
-        m.stagex.last_source_sel = ""
-        return
-    }
-    let it = stage_item_at(m, path)
-    let src = isocast.proto.text(it, "source", "")
-    if !src.is_empty() && m.find_source(src).is_some() {
-        pick_source(mut m, src)
-    } else {
-        pick_source(mut m, "")
-    }
-    m.stagex.last_source_sel = m.source_sel.clone()
+    if path.contains("/") && props_expand_ancestors(mut m, path) { list_sources(mut m) }
+    pick_source(mut m, path)
 }
 
-/// Resolves a source id (from the inspector) to the selected or first item showing that source.
+/// Resolves a source id (from the inspector) to the open, selected, or first item showing that source.
 priv fn stage_resolve_source(m: Model, source_id: str) -> str {
     if source_id.is_empty() { return "" }
+    if !m.propsx.open_source && !m.ed.open.is_empty() {
+        let cur = stage_item_at(m, m.ed.open)
+        if cur.is_object() && isocast.proto.text(cur, "source", "") == source_id { return m.ed.open.clone() }
+    }
     let sel = stage_sel(m)
     if !sel.is_empty() {
         let cur = stage_item_at(m, sel)
         if cur.is_object() && isocast.proto.text(cur, "source", "") == source_id { return sel }
     }
-    let items = stage_scene_items(m.raw, m.edited(), stage_edit_canvas(m))
-    for i in 0..items.len() {
-        if isocast.proto.text(items[i], "source", "") == source_id { return stage_seg_at(items, i) }
-    }
-    ""
+    stage_path_for_source(m, source_id)
 }
 
 // Building and sending edits (always minimal `setup_patch` patches on `m.edits`).
@@ -822,78 +816,16 @@ priv fn stage_rekey(it: std.json.Value, mut taken: Vec<str>) -> std.json.Value {
 }
 
 pub fn stage_item_copy(mut m: Model, path: str) -> bool {
-    let it = stage_item_at(m, path)
-    if !it.is_object() { return false }
-    let label = stage_item_label(m, it)
-    m.stagex.clip = .Some(it)
-    m.note = "Copied $label"
-    true
+    props_copy_items_on(mut m, stage_edit_canvas(m), path)
 }
 
 pub fn stage_item_paste(mut m: Model, mut out: Vec<Cmd>, path: str, duplicate: bool) -> bool {
-    if !m.ready() || !m.raw.is_object() {
-        m.note = if m.engine is .Down { "The engine is offline" } else { "The engine is still starting" }
-        return false
-    }
-    let scene_id = m.edited()
     let cid = stage_edit_canvas(m)
-    let items = stage_scene_items(m.raw, scene_id, cid)
-    let layer = if !path.is_empty() { stage_item_at(m, path) } else { m.stagex.clip.clone() ?? .Null }
-    if !layer.is_object() {
-        if path.is_empty() { m.note = "Copy a source first" }
-        return false
-    }
+    let from: Vec<str> = if path.is_empty() { [] }
+        else if cid == "main" { props_selected_for(m, path) }
+        else { [path.clone()] }
     let parent = if path.is_empty() { "" } else { stage_path_parent(path) }
-    let taken = stage_taken_ids(m.raw, items)
-    let extra = std.json.Value.Null
-    let src_id = isocast.proto.text(layer, "source", "")
-    if !src_id.is_empty() {
-        let src = look_up(m.raw, "sources@$src_id")
-        if !src.is_object() { m.note = "The copied source was removed"; return false }
-        if duplicate {
-            let base_name = isocast.proto.text(src, "name", title_case(src_id))
-            let name = free_label(m, "sources", base_name)
-            let new_id = stage_fresh_id(name, taken)
-            let copy = stage_set_key(stage_set_key(src, "name", js(name), false), "id", js(new_id), false)
-            extra = jo([("sources", ja([copy]))])
-            let mix = isocast.proto.strings(look_up(m.raw, "recording/program/audio"))
-            if mix.contains(src_id) {
-                mix.push(new_id.clone())
-                extra = compose(extra, nest("recording/program/audio", ja([js(x) for x in mix])), "")
-            }
-            layer = stage_set_key(stage_set_key(layer, "source", js(new_id), false), "id", .Null, false)
-        }
-    }
-    layer = stage_pin_legacy_fit(stage_rekey(layer, mut taken), 0)
-    let new_key = stage_item_key(layer)
-    if new_key.is_empty() { return false }
-    let pparts = [p.clone() for p in parent.split("/") if !p.is_empty()]
-    let siblings = if pparts.is_empty() { items.clone() } else {
-        let chain = stage_item_chain(items, parent)
-        if chain.is_empty() { return false }
-        rows_of(chain[chain.len() - 1], "children")
-    }
-    let has_own = cid == "main" || stage_has_arrangement(m.raw, scene_id, cid)
-    let scene = look_up(m.raw, "scenes@$scene_id")
-    let can_append = has_own && stage_all_keyed(siblings) && !(siblings.any { x => stage_item_key(x) == new_key })
-    let edit_opt: Option<std.json.Value> = .None
-    if can_append {
-        if stage_wrap_ancestors(items, pparts, [layer.clone()]) is .Some(wrapped) {
-            let cand = stage_wrap_items(scene_id, cid, scene, ja(wrapped), false)
-            if extra.is_object() { cand = compose(extra, cand, "") }
-            edit_opt = .Some(cand)
-        }
-    }
-    if edit_opt.is_none() {
-        siblings.push(layer.clone())
-        edit_opt = stage_change_list(m.raw, scene_id, cid, pparts, siblings, extra)
-    }
-    let .Some(edit) = edit_opt else { return false }
-    let label = stage_item_label(m, layer)
-    let verb = if !path.is_empty() { "Duplicate" } else if duplicate { "Paste copy of" } else { "Paste" }
-    if !stage_commit(mut m, mut out, move edit, "$verb $label", false, "", true) { return false }
-    stage_select(mut m, stage_path_in(parent, new_key))
-    true
+    props_paste_items_on(mut m, mut out, cid, from, parent, duplicate)
 }
 
 pub fn stage_item_duplicate(mut m: Model, mut out: Vec<Cmd>, path: str) -> bool {
@@ -949,112 +881,57 @@ pub fn stage_item_order(mut m: Model, mut out: Vec<Cmd>, path: str, to: StageOrd
     true
 }
 
-priv fn stage_count_uses(items: [std.json.Value], src_id: str) -> u64 {
-    let n = 0u64
-    for it in items {
-        if isocast.proto.text(it, "source", "") == src_id { n += 1 }
-        let kids = rows_of(it, "children")
-        if !kids.is_empty() { n += stage_count_uses(kids, src_id) }
-    }
-    n
-}
-
-priv fn stage_source_uses(raw: std.json.Value, src_id: str) -> u64 {
-    let n = 0u64
-    let extras = stage_extra_canvases(raw)
-    for sc in rows_of(raw, "scenes") {
-        n += stage_count_uses(rows_of(sc, "items"), src_id)
-        let v = isocast.proto.get(sc, "vertical")
-        if v.is_object() { n += stage_count_uses(rows_of(v, "items"), src_id) }
-        for cid in extras {
-            if cid == "vertical" { continue }
-            let direct = isocast.proto.get(sc, cid)
-            if direct.is_object() && isocast.proto.get(direct, "items").is_array() { n += stage_count_uses(rows_of(direct, "items"), src_id) }
-        }
-        if isocast.proto.get(sc, "canvases") is .Object { values, .. } {
-            for i in 0..values.len() { n += stage_count_uses(rows_of(values.get(i), "items"), src_id) }
-        }
-        for f in rows_of(sc, "filters") {
-            if isocast.proto.text(f, "mask_source", "") == src_id { n += 1 }
-        }
-    }
-    for s in rows_of(raw, "sources") {
-        if isocast.proto.text(s, "id", "") == src_id { continue }
-        for f in rows_of(s, "filters") {
-            if isocast.proto.text(f, "mask_source", "") == src_id { n += 1 }
-        }
-    }
-    n
-}
-
 priv fn stage_last_source(m: Model, it: std.json.Value) -> str {
     if !stage_is_main(m) { return "" }
     let src_id = isocast.proto.text(it, "source", "")
     if src_id.is_empty() { return "" }
     let src = look_up(m.raw, "sources@$src_id")
     if !src.is_object() || sound_only(isocast.proto.text(src, "kind", "")) { return "" }
-    if stage_source_uses(m.raw, src_id) == 1 { src_id } else { "" }
+    if props_source_uses(m.raw, src_id) == 1 { src_id } else { "" }
+}
+
+/// True when every `(path, expected)` snapshot in a `StagePage.Remove` prompt still matches.
+pub fn stage_remove_matches(m: Model, scene: str, canvas: str, paths: [str], expected: [str]) -> bool {
+    if paths.len == 0 || paths.len != expected.len { return false }
+    if m.edited() != scene || stage_edit_canvas(m) != canvas { return false }
+    let items = stage_scene_items(m.raw, scene, canvas)
+    for i in 0..paths.len {
+        let chain = stage_item_chain(items, paths[i])
+        if chain.is_empty() { return false }
+        let want = isocast.proto.parse_json(expected[i]) ?? std.json.Value.Null
+        if !stage_same_json(chain[chain.len() - 1], want) { return false }
+    }
+    true
 }
 
 pub fn stage_item_ask_remove(mut m: Model, path: str) {
-    let items = stage_scene_items(m.raw, m.edited(), stage_edit_canvas(m))
-    let chain = stage_item_chain(items, path)
-    if chain.is_empty() { return }
-    let it = chain[chain.len() - 1].clone()
-    if (chain.any { x => isocast.proto.flag(x, "locked", false) }) {
-        m.note = "Unlock ${stage_item_label(m, it)} to remove it"
-        return
+    let cid = stage_edit_canvas(m)
+    let scene = m.edited()
+    let targets: Vec<str> = if cid == "main" { props_selected_for(m, path) } else { [path.clone()] }
+    let items = stage_scene_items(m.raw, scene, cid)
+    let paths: Vec<str> = []
+    let expected: Vec<str> = []
+    for tp in targets {
+        let chain = stage_item_chain(items, tp)
+        if chain.is_empty() { continue }
+        let it = chain[chain.len() - 1].clone()
+        let label = stage_item_label(m, it)
+        if (chain.any { x => isocast.proto.flag(x, "locked", false) }) {
+            m.note = "Unlock $label to remove it"
+            return
+        }
+        if props_has_locked_descendant(it, 0) {
+            m.note = "Unlock the items inside $label first"
+            return
+        }
+        paths.push(tp.clone())
+        expected.push(it.encode())
     }
-    m.stagex.sheet = .Remove { scene: m.edited(), canvas: stage_edit_canvas(m), path: path.clone(), expected: it.encode() }
+    if paths.is_empty() { return }
+    m.stagex.sheet = .Remove { scene, canvas: cid, paths, expected }
     m.sheet = .StageX
 }
 
-pub fn stage_item_remove(mut m: Model, mut out: Vec<Cmd>, path: str) -> bool {
-    let scene_id = m.edited()
-    let cid = stage_edit_canvas(m)
-    let items = stage_scene_items(m.raw, scene_id, cid)
-    let chain = stage_item_chain(items, path)
-    if chain.is_empty() { return false }
-    let it = chain[chain.len() - 1].clone()
-    let label = stage_item_label(m, it)
-    if (chain.any { x => isocast.proto.flag(x, "locked", false) }) {
-        m.note = "Unlock $label to remove it"
-        return false
-    }
-    let .Some(item_edit) = stage_item_edit(m.raw, scene_id, cid, path, jo([("remove", jn(true))])) else { return false }
-    let drop_id = stage_last_source(m, it)
-    let edit = item_edit
-    if !drop_id.is_empty() {
-        let extra = jo([("sources", ja([jo([("id", js(drop_id)), ("remove", jn(true))])]))])
-        for rp in ["recording/program/audio", "recording/iso/sources", "recording/iso/audio"] {
-            let ids = isocast.proto.strings(look_up(m.raw, rp))
-            if ids.contains(drop_id) { extra = compose(extra, nest(rp, ja([js(x) for x in ids if x != drop_id])), "") }
-        }
-        if look_up(m.raw, "recording/iso/source_audio") is .Object { keys, values } {
-            let sa: Vec<(str, std.json.Value)> = []
-            for i in 0..keys.len() {
-                let k = keys.get(i)
-                if k == drop_id { sa.push((k.clone(), .Null)) }
-                else {
-                    let ids = isocast.proto.strings(values.get(i))
-                    if ids.contains(drop_id) { sa.push((k.clone(), ja([js(x) for x in ids if x != drop_id]))) }
-                }
-            }
-            if !sa.is_empty() {
-                extra = compose(extra, jo([("recording", jo([("iso", jo([("source_audio", jo(sa))]))]))]), "")
-            }
-        }
-        let rules = rows_of(m.raw, "failover_rules")
-        if (rules.any { r => isocast.proto.text(r, "source", "") == drop_id }) {
-            extra = compose(extra, jo([("failover_rules", ja([r.clone() for r in rules if isocast.proto.text(r, "source", "") != drop_id]))]), "")
-        }
-        edit = compose(extra, edit, "")
-    }
-    if !stage_commit(mut m, mut out, move edit, "Remove $label", false, "", true) { return false }
-    if stage_sel(m) == path { stage_select(mut m, "") }
-    if !drop_id.is_empty() && m.ed.open == drop_id { m.ed.open = "" }
-    true
-}
 
 // One-shot transforms (matching `crates/isocast-rune/src/canvas/transforms.rs`).
 
@@ -1617,7 +1494,11 @@ priv fn stage_appearance_rows(m: Model, mut v: ui.View<Msg>, p: Pal, path: str, 
         track(mut v, p, "slider", SIDE_CONTROL - 42.0, now, true)
         let owner = path.clone()
         v.on_drag { e => .Some(Msg.StageX(.Opacity { path: owner.clone(), value: drag_t(e, 6.0), commit: e.kind is .End || e.kind is .Cancel })) }
-        aside(mut v, "value", "${(now * 100.0).round().to_i64()}%", 34.0, body(), p.dim)
+        let pct = (now * 100.0).round()
+        v.describe_label("Opacity")
+        v.describe_range(pct, 0.0, 100.0, false, true)
+        v.describe(0u8, "${pct.to_i64()}%")
+        aside(mut v, "value", "${pct.to_i64()}%", 34.0, body(), p.dim)
     }
     side_row(mut v, p, "blend", "Blending") { mut v =>
         let now = isocast.proto.text(it, "blend", "normal")

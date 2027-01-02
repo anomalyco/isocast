@@ -9,9 +9,13 @@
 #import <Security/AuthSession.h>
 #import <SystemExtensions/SystemExtensions.h>
 #import <VideoToolbox/VideoToolbox.h>
+#import <ColorSync/ColorSync.h>
+#include <mach/mach.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <libproc.h>
+#include <stdio.h>
+#include "../../isocastd-core/native/obs_probe_posix.h"
 
 extern bool iso_relay_start(const char *folder, size_t folder_len, const char *exe, size_t exe_len);
 extern void iso_relay_stop(void);
@@ -19,6 +23,7 @@ extern void iso_relay_write_orig(const char *msg, size_t len);
 extern size_t iso_relay_health_json(char *dst, size_t cap);
 extern void iso_pointer_stop(void);
 extern NSDictionary *iso_pointer_rpc(NSDictionary *args);
+extern size_t blood_vt_health_snapshot(uint64_t *out, size_t max_rows, uint64_t *clock_ns, uint64_t *failures);
 #include <dirent.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -441,12 +446,22 @@ static NSString *embeddedCameraVersion(void) {
 @property BOOL removing;
 @property BOOL restart;
 @property BOOL absent;
+@property BOOL needsApproval;
+@property BOOL waitForApproval;
+@property BOOL timedOut;
 @end
 
 @implementation IsoCameraRequest
 - (void)requestNeedsUserApproval:(OSSystemExtensionRequest *)request {
     (void)request;
     if (self.removing) return;
+    self.needsApproval = YES;
+    if (self.waitForApproval) {
+        fprintf(stderr, "Approve Isocast Virtual Camera in System Settings > General > Login Items & Extensions > Camera Extensions.\n");
+        fputs("needs-approval\n", stdout);
+        fflush(stdout);
+        return;
+    }
     self.error = @"Allow Isocast Virtual Camera in System Settings > General > Login Items & Extensions > Camera Extensions, then start it again.";
     dispatch_semaphore_signal(self.done);
 }
@@ -476,7 +491,7 @@ static NSString *embeddedCameraVersion(void) {
 
 typedef enum { Inspect, Activate, Remove } ExtensionAction;
 
-static IsoCameraRequest *extensionRequest(ExtensionAction action) {
+static IsoCameraRequest *extensionRequestWithWait(ExtensionAction action, BOOL waitForApproval) {
     dispatch_queue_t queue = dispatch_queue_create("dev.isocast.camera.request", DISPATCH_QUEUE_SERIAL);
     OSSystemExtensionRequest *request;
     if (action == Inspect) request = [OSSystemExtensionRequest propertiesRequestForExtension:cameraID queue:queue];
@@ -485,12 +500,99 @@ static IsoCameraRequest *extensionRequest(ExtensionAction action) {
     IsoCameraRequest *observer = [IsoCameraRequest new];
     observer.done = dispatch_semaphore_create(0);
     observer.removing = action == Remove;
+    observer.waitForApproval = action == Activate && waitForApproval;
     request.delegate = observer;
     [[OSSystemExtensionManager sharedManager] submitRequest:request];
-    if (dispatch_semaphore_wait(observer.done, dispatch_time(DISPATCH_TIME_NOW, (action == Remove ? 240 : 15) * NSEC_PER_SEC)))
+    int64_t secs = observer.waitForApproval ? 900 : (action == Remove ? 240 : 15);
+    if (dispatch_semaphore_wait(observer.done, dispatch_time(DISPATCH_TIME_NOW, secs * NSEC_PER_SEC))) {
+        observer.timedOut = YES;
         observer.error = @"macOS did not answer the virtual camera request in time";
+    }
     request.delegate = nil;
     return observer;
+}
+
+static IsoCameraRequest *extensionRequest(ExtensionAction action) {
+    return extensionRequestWithWait(action, NO);
+}
+
+static NSString *sortedJsonLine(NSDictionary *values) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:values options:NSJSONWritingSortedKeys error:NULL];
+    if (!data) return @"";
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+    return [text stringByAppendingString:@"\n"];
+}
+
+static NSDictionary *cameraExtensionCli(NSString *method, NSDictionary *args) {
+    NSString *embedded = embeddedCameraVersion();
+    if ([method isEqual:@"camera_extension_state"]) {
+        if (!embedded) {
+            return @{@"status": @1, @"stdout": sortedJsonLine(@{@"error": @"this engine doesn't carry the camera extension"})};
+        }
+        IsoCameraRequest *query = extensionRequest(Inspect);
+        if (query.error) {
+            return @{@"status": @1, @"stdout": sortedJsonLine(@{@"error": query.error})};
+        }
+        NSMutableArray *builds = [NSMutableArray array];
+        BOOL current = NO, waiting = NO, enabled = NO;
+        for (OSSystemExtensionProperties *p in query.builds) {
+            [builds addObject:@{
+                @"version": p.bundleVersion ?: @"",
+                @"short_version": p.bundleShortVersion ?: @"",
+                @"enabled": @(p.isEnabled),
+                @"awaiting_approval": @(p.isAwaitingUserApproval),
+                @"uninstalling": @(p.isUninstalling),
+            }];
+            if (p.isUninstalling) continue;
+            if (p.isEnabled) {
+                enabled = YES;
+                if ([p.bundleVersion isEqualToString:embedded]) current = YES;
+            }
+            if (p.isAwaitingUserApproval) waiting = YES;
+        }
+        NSString *state = current ? @"current" : enabled ? @"outdated" : waiting ? @"waiting" : @"absent";
+        return @{@"status": @0, @"stdout": sortedJsonLine(@{@"state": state, @"embedded_version": embedded, @"builds": builds})};
+    }
+    if (!embedded) {
+        return @{@"status": @1, @"stderr": @"Install the signed Isocast host app directly in /Applications first; see docs/virtual-camera.md.\n"};
+    }
+    if ([method isEqual:@"camera_extension_install"]) {
+        BOOL wait = [args[@"wait"] isKindOfClass:NSNumber.class] && [args[@"wait"] boolValue];
+        IsoCameraRequest *res = extensionRequestWithWait(Activate, wait);
+        if (res.timedOut) return @{@"status": @2, @"stderr": @"Isocast camera request timed out; check System Settings and retry.\n"};
+        if (res.needsApproval && !wait) return @{@"status": @2, @"stderr": @"Approve Isocast Virtual Camera in System Settings > General > Login Items & Extensions > Camera Extensions.\n"};
+        if (res.error) return @{@"status": @1, @"stderr": [NSString stringWithFormat:@"Isocast camera activation failed: %@\n", res.error]};
+        if (res.restart) return @{@"status": @2, @"stderr": @"Restart macOS to finish activating the Isocast camera; keep its host app until then.\n"};
+        return @{@"status": @0, @"stderr": @"Isocast camera activated.\n"};
+    }
+    if ([method isEqual:@"camera_extension_uninstall"]) {
+        IsoCameraRequest *query = extensionRequest(Inspect);
+        if (query.error) return @{@"status": @1, @"stderr": [NSString stringWithFormat:@"Isocast camera deactivation failed: %@\n", query.error]};
+        BOOL present = NO, current = NO;
+        NSString *other = nil;
+        for (OSSystemExtensionProperties *p in query.builds) {
+            if (p.isUninstalling) continue;
+            if (p.isEnabled || p.isAwaitingUserApproval) present = YES;
+            if (p.isEnabled) {
+                if ([p.bundleVersion isEqualToString:embedded]) current = YES;
+                else other = p.bundleVersion;
+            }
+        }
+        if (!present) return @{@"status": @0, @"stderr": @"Isocast camera is already absent.\n"};
+        if (!current && other) {
+            IsoCameraRequest *update = extensionRequest(Activate);
+            if (update.error || update.restart) {
+                return @{@"status": @1, @"stderr": [NSString stringWithFormat:@"Isocast camera deactivation failed: couldn't replace the active build %@ with this app's\n", other]};
+            }
+        }
+        IsoCameraRequest *res = extensionRequest(Remove);
+        if (res.timedOut) return @{@"status": @2, @"stderr": @"Isocast camera request timed out; check System Settings and retry.\n"};
+        if (res.absent) return @{@"status": @0, @"stderr": @"Isocast camera is already absent from this deactivation request.\n"};
+        if (res.error) return @{@"status": @1, @"stderr": [NSString stringWithFormat:@"Isocast camera deactivation failed: %@\n", res.error]};
+        if (res.restart) return @{@"status": @2, @"stderr": @"Restart macOS to finish deactivating the Isocast camera; keep its host app until then.\n"};
+        return @{@"status": @0, @"stderr": @"Isocast camera deactivated.\n"};
+    }
+    return @{@"status": @1};
 }
 
 // The same sink UID, stream, mode negotiation and sample tags as the
@@ -2366,6 +2468,9 @@ static id awakeActivity = nil;
 uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t len, uint8_t *dst, size_t capacity) {
     @autoreleasepool {
         NSString *method = [[NSString alloc] initWithBytes:name length:n encoding:NSUTF8StringEncoding];
+        if ([method isEqual:@"obs_probe_read"]) {
+            return iso_obs_probe_read(json, len, dst, capacity);
+        }
         if ([method isEqual:@"vst3_list_cancel"]) {
             atomic_store_explicit(&vstScanCancel, true, memory_order_release);
             return 0;
@@ -2375,6 +2480,7 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
                 [NSProcessInfo.processInfo endActivity:awakeActivity];
                 awakeActivity = nil;
             }
+            iso_obs_probe_stop();
             iso_pointer_stop();
             iso_relay_stop();
             stopCamera();
@@ -2502,8 +2608,75 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
             BOOL throttled = (ts == NSProcessInfoThermalStateSerious || ts == NSProcessInfoThermalStateCritical);
             result = @{@"battery": @NO, @"low_power": low ? @YES : @NO, @"throttled": throttled ? @YES : @NO};
         }
+        else if ([method isEqual:@"load_sample"]) {
+            static mach_port_t host_port = MACH_PORT_NULL;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{ host_port = mach_host_self(); });
+            host_cpu_load_info_data_t info;
+            mach_msg_type_number_t count = HOST_CPU_LOAD_INFO_COUNT;
+            id cpu_ticks = [NSNull null];
+            if (host_statistics(host_port, HOST_CPU_LOAD_INFO, (host_info_t)&info, &count) == KERN_SUCCESS &&
+                count == HOST_CPU_LOAD_INFO_COUNT) {
+                cpu_ticks = @[@(info.cpu_ticks[CPU_STATE_USER]), @(info.cpu_ticks[CPU_STATE_SYSTEM]),
+                              @(info.cpu_ticks[CPU_STATE_IDLE]), @(info.cpu_ticks[CPU_STATE_NICE])];
+            }
+            uint64_t rows[32 * 6];
+            uint64_t clock_ns = 0, failures = 0;
+            size_t n = blood_vt_health_snapshot(rows, 32, &clock_ns, &failures);
+            NSMutableArray *encs = [NSMutableArray arrayWithCapacity:n];
+            for (size_t i = 0; i < n; ++i) {
+                const uint64_t *r = rows + i * 6;
+                [encs addObject:@{@"id": @(r[0]), @"frame_ns": @(r[1]), @"pending": @(r[2]),
+                                  @"began": @(r[3]), @"completed": @(r[4]), @"peak_ns": @(r[5])}];
+            }
+            result = @{@"clock_ns": @(clock_ns),
+                       @"thermal_state": @((uint32_t)NSProcessInfo.processInfo.thermalState),
+                       @"failures": @(failures),
+                       @"cpu_ticks": cpu_ticks,
+                       @"encoders": encs};
+        }
+        else if ([method isEqual:@"sleeping_displays"]) {
+            CGDirectDisplayID ids[32];
+            uint32_t count = 0;
+            NSMutableArray *awake = [NSMutableArray array];
+            NSMutableArray *asleep = [NSMutableArray array];
+            if (CGGetOnlineDisplayList(32, ids, &count) == kCGErrorSuccess) {
+                CGDirectDisplayID sleep_ids[32], wake_ids[32];
+                uint32_t sn = 0, wn = 0;
+                for (uint32_t i = 0; i < count && i < 32; ++i) {
+                    if (CGDisplayIsAsleep(ids[i])) sleep_ids[sn++] = ids[i];
+                    else wake_ids[wn++] = ids[i];
+                }
+                for (uint32_t i = 0; i < wn; ++i) {
+                    CGDirectDisplayID did = wake_ids[i];
+                    CFUUIDRef u = CGDisplayCreateUUIDFromDisplayID(did);
+                    NSString *uid = nil;
+                    if (u) { CFStringRef s = CFUUIDCreateString(NULL, u); CFRelease(u); if (s) uid = CFBridgingRelease(s); }
+                    if (!uid.length) uid = [NSString stringWithFormat:@"display-%u", (unsigned)did];
+                    [awake addObject:@{@"id": uid, @"name": [NSString stringWithFormat:@"Display %u", i + 1],
+                                       @"main": CGDisplayIsMain(did) ? @YES : @NO, @"built_in": CGDisplayIsBuiltin(did) ? @YES : @NO}];
+                }
+                for (uint32_t i = 0; i < sn; ++i) {
+                    if (CGDisplayIsMain(sleep_ids[i]) && i > 0) {
+                        CGDirectDisplayID tmp = sleep_ids[0]; sleep_ids[0] = sleep_ids[i]; sleep_ids[i] = tmp;
+                        break;
+                    }
+                }
+                for (uint32_t i = 0; i < sn; ++i) {
+                    CGDirectDisplayID did = sleep_ids[i];
+                    CFUUIDRef u = CGDisplayCreateUUIDFromDisplayID(did);
+                    NSString *uid = nil;
+                    if (u) { CFStringRef s = CFUUIDCreateString(NULL, u); CFRelease(u); if (s) uid = CFBridgingRelease(s); }
+                    if (!uid.length) uid = [NSString stringWithFormat:@"display-%u", (unsigned)did];
+                    [asleep addObject:@{@"id": uid, @"name": [NSString stringWithFormat:@"Display %u", wn + 1 + i],
+                                        @"main": CGDisplayIsMain(did) ? @YES : @NO, @"built_in": CGDisplayIsBuiltin(did) ? @YES : @NO}];
+                }
+            }
+            result = @{@"awake": awake, @"asleep": asleep};
+        }
         else if ([method isEqual:@"pointer_sample"]) result = iso_pointer_rpc(args);
         else if ([method isEqual:@"find_app"]) result = findAppCall(args);
+        else if ([method hasPrefix:@"camera_extension_"]) result = cameraExtensionCli(method, args);
         else if ([method hasPrefix:@"virtual_camera_"]) result = cameraCall(method, args);
         else if ([method hasPrefix:@"vst3_"]) result = vstCall(method, args);
         else result = permissionCall(method, args);

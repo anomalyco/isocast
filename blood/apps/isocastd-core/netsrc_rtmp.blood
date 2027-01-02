@@ -1,0 +1,1132 @@
+namespace isocastd_core
+
+priv const NETSRC_MAX_AU: u64 = 4194304
+priv const NETSRC_OUT_MAX: u64 = 65536
+priv const NETSRC_RTMP_PREAUTH_MAX: u64 = 65536
+priv const NETSRC_RTMP_WINDOW: u32 = 2500000
+priv const NETSRC_RTMP_CHUNK: u32 = 4096
+priv const NETSRC_MAX_PARAM_BYTES: u64 = 4096
+priv const NETSRC_MAX_PARAM_SETS: u64 = 4
+priv const NETSRC_MAX_PARAM_TOTAL: u64 = 16384
+priv const NETSRC_MAX_CONFIG_BYTES: u64 = 32768
+priv const NETSRC_TURN_MAX_UNITS: u64 = 128
+priv const NETSRC_TURN_MAX_BYTES: u64 = 4456448
+priv const NETSRC_TURN_MAX_MSGS: u64 = 512
+
+@derive(Copy)
+priv struct NetSrcBudget {
+    units_left: u64 = NETSRC_TURN_MAX_UNITS,
+    bytes_left: u64 = NETSRC_TURN_MAX_BYTES,
+    msgs_left: u64 = NETSRC_TURN_MAX_MSGS,
+}
+
+priv fn ns_budget_msg(mut b: NetSrcBudget) -> bool {
+    if b.msgs_left == 0 { return false }
+    b.msgs_left -= 1
+    true
+}
+
+priv fn ns_budget_take(mut b: NetSrcBudget, bytes: u64) -> bool {
+    if b.units_left == 0 || bytes > b.bytes_left { return false }
+    b.units_left -= 1
+    b.bytes_left -= bytes
+    true
+}
+
+priv struct NetSrcUnit {
+    codec: u32, // 1 = H.264, 2 = HEVC, 3 = AAC (ADTS), 11 = 48 kHz stereo s16le PCM
+    key: bool = false,
+    audio_label: str = "",
+    pts_90k: i64,
+    data: Vec<u8>,
+}
+
+// Bounded outgoing byte buffer that scrubs consumed and discarded bytes so
+// RTSP Authorization headers and RTMP play names do not linger in memory.
+priv struct NetSrcOutbox {
+    buf: Vec<u8> = [],
+    off: u64 = 0,
+}
+
+priv fn ns_out_empty(o: NetSrcOutbox) -> bool { o.off >= o.buf.len() }
+priv fn ns_out_len(o: NetSrcOutbox) -> u64 { o.buf.len().saturating_sub(o.off) }
+
+priv fn ns_out_peek(o: NetSrcOutbox) -> [u8] from { o } {
+    if o.off >= o.buf.len() { return [] }
+    o.buf[o.off..o.buf.len()]
+}
+
+priv fn ns_out_push(mut o: NetSrcOutbox, data: [u8]) -> bool {
+    if data.is_empty() { return true }
+    let live = o.buf.len().saturating_sub(o.off)
+    if data.len() > NETSRC_OUT_MAX || live > NETSRC_OUT_MAX - data.len() { return false }
+    if o.off > 0 && o.buf.len() + data.len() > NETSRC_OUT_MAX {
+        let next = Vec.with_capacity<u8>(live + data.len())
+        next.push_bytes(o.buf[o.off..o.buf.len()])
+        o.buf.zeroize()
+        o.buf = move next
+        o.off = 0
+    }
+    o.buf.push_bytes(data)
+    true
+}
+
+priv fn ns_out_advance(mut o: NetSrcOutbox, n: u64) {
+    let take = std.num.min(n, o.buf.len().saturating_sub(o.off))
+    if take == 0 { return }
+    std.mem.volatile_zero(mut o.buf[o.off..o.off + take])
+    o.off += take
+    if o.off >= o.buf.len() {
+        o.buf.zeroize()
+        o.off = 0
+    }
+}
+
+priv fn ns_out_wipe(mut o: NetSrcOutbox) {
+    o.buf.zeroize()
+    o.off = 0
+}
+
+priv fn netsrc_rtmp_frame(csid: u32, stream: u32, kind: u8, time: u32, body: [u8], chunk: u32) -> Vec<u8> {
+    if chunk == 0 || body.len() > 0xffffff { return [] }
+    let h = rtmp.Header.new(csid, stream, kind, time, body.len().to_u32())
+    let out = Vec.with_capacity<u8>(body.len() + 18 + 7 * (body.len() / chunk.to_u64()))
+    let _ = rtmp.chunk_header(mut out, 0, h)
+    let pos = 0u64
+    while pos < body.len() {
+        let n = std.num.min(body.len() - pos, chunk.to_u64())
+        out.push_bytes(body[pos..pos + n])
+        pos += n
+        if pos < body.len() { let _ = rtmp.chunk_header(mut out, 3, h) }
+    }
+    out
+}
+
+priv fn netsrc_amf_str(mut dst: Vec<u8>, text: [u8]) {
+    let _ = rtmp.amf_string(mut dst, text)
+}
+
+priv fn netsrc_amf_key(mut dst: Vec<u8>, name: str) {
+    dst.push_u16_be(name.len().to_u16())
+    dst.push_str(name)
+}
+
+priv fn netsrc_amf_text(mut dst: Vec<u8>, name: str, val: str) {
+    netsrc_amf_key(mut dst, name)
+    netsrc_amf_str(mut dst, val)
+}
+
+priv fn netsrc_amf_num(mut dst: Vec<u8>, name: str, val: f64) {
+    netsrc_amf_key(mut dst, name)
+    rtmp.amf_number(mut dst, val)
+}
+
+priv fn netsrc_amf_bool(mut dst: Vec<u8>, name: str, val: bool) {
+    netsrc_amf_key(mut dst, name)
+    dst.push(1)
+    dst.push(if val { 1 } else { 0 })
+}
+
+priv fn netsrc_amf_end(mut dst: Vec<u8>) {
+    dst.push_u24_be(9)
+}
+
+priv fn netsrc_amf_arg(nodes: [rtmp.Value], nth: u64) -> u64 {
+    let seen = 0u64
+    for i in 0..nodes.len() {
+        if nodes[i].parent == 0 {
+            if seen == nth { return i + 1 }
+            seen += 1
+        }
+    }
+    0
+}
+
+priv fn netsrc_amf_prop(nodes: [rtmp.Value], parent: u64, name: str) -> u64 {
+    if parent == 0 { return 0 }
+    for i in 0..nodes.len() {
+        if nodes[i].parent == parent && nodes[i].name == name { return i + 1 }
+    }
+    0
+}
+
+priv fn netsrc_amf_get_str(nodes: [rtmp.Value], id: u64) -> Option<str> {
+    if id == 0 || id > nodes.len() { return .None }
+    let v = nodes[id - 1]
+    if v.tag == 2 || v.tag == 12 { .Some(v.text.clone()) } else { .None }
+}
+
+priv fn netsrc_amf_get_num(nodes: [rtmp.Value], id: u64) -> Option<f64> {
+    if id == 0 || id > nodes.len() { return .None }
+    let v = nodes[id - 1]
+    if v.tag == 0 && v.number.is_finite() { .Some(v.number) } else { .None }
+}
+
+priv fn netsrc_amf_wipe(mut nodes: Vec<rtmp.Value>) {
+    for i in 0..nodes.len() {
+        std.text.zeroize(mut nodes[i].text)
+        std.text.zeroize(mut nodes[i].name)
+    }
+    nodes.clear()
+}
+
+priv fn netsrc_key_matches(given: [u8], expected: [u8]) -> bool {
+    if given.is_empty() || expected.is_empty() { return false }
+    let a = std.crypto.sha256(given)
+    defer std.mem.volatile_zero(mut a)
+    let b = std.crypto.sha256(expected)
+    defer std.mem.volatile_zero(mut b)
+    std.crypto.ct_eq(a, b)
+}
+
+// Split an RTMP pull URL into (connect endpoint with app/tc_url, optional play name).
+// When the URL carries only /app, play_name is empty and comes from the secret store.
+priv fn netsrc_rtmp_split_url(raw: str) -> Option<(rtmp.Endpoint, str)> {
+    let ep = rtmp.parse_url(raw)?
+    let bytes: [u8] = raw
+    let pos = raw.find("://") ?? return .None
+    let start = pos + 3
+    let slash = bytes.find_byte(start, bytes.len(), '/')
+    if slash >= bytes.len() { return .None }
+    let authority = raw[..slash].clone()
+    let path_part = ep.app.clone()
+    let query_part = ""
+    let has_query = false
+    if (try ep.app.split_once("?")) is .Ok(qp) {
+        path_part = qp.before.clone()
+        query_part = qp.after.clone()
+        has_query = true
+    }
+    if (try path_part.split_once("/")) is .Ok(sp) {
+        let app = sp.before.clone()
+        let stream = std.text.trim_bytes(sp.after, |c| c == '/')
+        if app.is_empty() { return .None }
+        let play = if has_query && !stream.is_empty() { "$stream?$query_part" } else { stream }
+        let tc = "$authority/$app"
+        return .Some((rtmp.Endpoint { secure: ep.secure, host: ep.host, port: ep.port, app, tc_url: tc }, play))
+    }
+    .Some((ep, ""))
+}
+
+priv fn netsrc_rtmp_pts_90k(dts_ms: u32, cto_ms: i64) -> i64 {
+    let ms = dts_ms.to_i64() + cto_ms
+    if ms <= 0 { return 0 }
+    (ms * 90) & 0x1_ffff_ffffi64
+}
+
+priv fn netsrc_i24_be(b: [u8], at: u64) -> i64 {
+    let raw = (b[at].to_u32() << 16) | (b[at + 1].to_u32() << 8) | b[at + 2].to_u32()
+    if (raw & 0x800000) != 0 { raw.to_i64() - 0x1000000i64 } else { raw.to_i64() }
+}
+
+// Reject unescaped Annex-B start codes (00 00 01) and forbidden 00 00 00
+// sequences inside length-prefixed or RTP NAL units so a cached parameter
+// set or slice can never split into a smuggled second NAL after conversion.
+priv fn netsrc_has_start_code(nal: [u8]) -> bool {
+    if nal.len() < 3 { return false }
+    let i = 0u64
+    while i + 3 <= nal.len() {
+        if nal[i] == 0 && nal[i + 1] == 0 && nal[i + 2] <= 1 { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn netsrc_valid_nal(nal: [u8], hevc_mode: bool) -> bool {
+    let min_len = if hevc_mode { 3u64 } else { 2u64 }
+    if nal.len() < min_len || (nal[0] & 128) != 0 { return false }
+    if hevc_mode && (nal[1] & 7) == 0 { return false }
+    // Reject header-only NALs even when padded with trailing zero bytes.
+    let end = nal.len()
+    while end > 0 && nal[end - 1] == 0 { end -= 1 }
+    if end < min_len { return false }
+    !netsrc_has_start_code(nal)
+}
+
+priv fn netsrc_valid_param_nal(nal: [u8], hevc_mode: bool, expected_type: u8) -> bool {
+    if nal.len() > NETSRC_MAX_PARAM_BYTES || !netsrc_valid_nal(nal, hevc_mode) { return false }
+    let t = if hevc_mode { (nal[0] >> 1) & 63 } else { nal[0] & 31 }
+    t == expected_type
+}
+
+priv fn netsrc_params_bytes(list: [Vec<u8>]) -> u64 {
+    let total = 0u64
+    for u in list { total = total.saturating_add(4 + u.len()) }
+    total
+}
+
+priv fn netsrc_push_param(mut list: Vec<Vec<u8>>, nal: [u8], hevc_mode: bool, expected_type: u8) -> bool {
+    if !netsrc_valid_param_nal(nal, hevc_mode, expected_type) { return false }
+    if list.len() == 1 && std.bytes.eq(list[0], nal) { return true }
+    // Keep the most recent parameter set (native decoders retain one per kind).
+    list.clear()
+    list.push(nal.to_vec())
+    true
+}
+
+priv fn netsrc_copy_params(src: [Vec<u8>], hevc_mode: bool, expected_type: u8, mut total: u64) -> Option<Vec<Vec<u8>>> {
+    if src.len() > NETSRC_MAX_PARAM_SETS { return .None }
+    let out: Vec<Vec<u8>> = []
+    for n in src {
+        if !netsrc_valid_param_nal(n, hevc_mode, expected_type) { return .None }
+        if n.len() > NETSRC_MAX_PARAM_TOTAL - total { return .None }
+        total += n.len()
+        out.push(n.clone())
+    }
+    .Some(move out)
+}
+
+priv fn netsrc_append_annexb(mut out: Vec<u8>, nal: [u8]) -> bool {
+    if nal.is_empty() || nal.len() > NETSRC_MAX_AU - 4 || out.len() > NETSRC_MAX_AU - 4 - nal.len() {
+        return false
+    }
+    out.push_u32_be(1)
+    out.push_bytes(nal)
+    true
+}
+
+priv struct FlvMedia {
+    video_codec: u32 = 0, // 0 none, 1 H.264, 2 HEVC
+    nal_len_size: u64 = 4,
+    vps: Vec<Vec<u8>> = [],
+    sps: Vec<Vec<u8>> = [],
+    pps: Vec<Vec<u8>> = [],
+    asc: Option<aac.AudioSpecificConfig> = .None,
+    need_key: bool = true,
+    has_audio: bool = false,
+}
+
+priv fn flv_set_avcc(mut m: FlvMedia, data: [u8]) {
+    if data.len() > NETSRC_MAX_CONFIG_BYTES { return }
+    let .Ok(cfg) = try h264.Avcc.parse(data) else { return }
+    let total = 0u64
+    let .Some(sps) = netsrc_copy_params(cfg.sps.view_of(), false, 7, mut total) else { return }
+    let .Some(pps) = netsrc_copy_params(cfg.pps.view_of(), false, 8, mut total) else { return }
+    if sps.is_empty() || pps.is_empty() { return }
+    m.video_codec = 1
+    m.nal_len_size = cfg.length_size
+    m.vps.clear()
+    m.sps = move sps
+    m.pps = move pps
+    m.need_key = true
+}
+
+priv fn flv_set_hvcc(mut m: FlvMedia, data: [u8]) {
+    if data.len() > NETSRC_MAX_CONFIG_BYTES { return }
+    let .Ok(cfg) = try hevc.Hvcc.parse(data) else { return }
+    let total = 0u64
+    let vps: Vec<Vec<u8>> = []
+    let sps: Vec<Vec<u8>> = []
+    let pps: Vec<Vec<u8>> = []
+    for arr in cfg.arrays {
+        if arr.kind == 32 {
+            let .Some(v) = netsrc_copy_params(arr.units.view_of(), true, 32, mut total) else { return }
+            vps = move v
+        } else if arr.kind == 33 {
+            let .Some(v) = netsrc_copy_params(arr.units.view_of(), true, 33, mut total) else { return }
+            sps = move v
+        } else if arr.kind == 34 {
+            let .Some(v) = netsrc_copy_params(arr.units.view_of(), true, 34, mut total) else { return }
+            pps = move v
+        }
+    }
+    if vps.is_empty() || sps.is_empty() || pps.is_empty() { return }
+    m.video_codec = 2
+    m.nal_len_size = cfg.length_size
+    m.vps = move vps
+    m.sps = move sps
+    m.pps = move pps
+    m.need_key = true
+}
+
+priv fn flv_read_nal_len(data: [u8], pos: u64, size: u64) -> Option<u64> {
+    if pos + size > data.len() { return .None }
+    if size == 4 { return .Some(std.bytes.load_u32_be(data, pos).to_u64()) }
+    if size == 2 { return .Some(std.bytes.load_u16_be(data, pos).to_u64()) }
+    if size == 1 { return .Some(data[pos].to_u64()) }
+    .None
+}
+
+priv fn flv_video_au(mut m: FlvMedia, codec: u32, dts_ms: u32, cto_ms: i64, payload: [u8],
+    mut budget: NetSrcBudget, mut over_budget: bool) -> Option<NetSrcUnit> {
+    if m.video_codec != codec { return .None }
+    let lsz = m.nal_len_size
+    if lsz != 1 && lsz != 2 && lsz != 4 { return .None }
+    let hevc_mode = codec == 2
+    let slices: Vec<(u64, u64)> = []
+    let slice_bytes = 0u64
+    let has_slice = false
+    let is_key = false
+    let pos = 0u64
+    let count = 0u64
+    while pos < payload.len() {
+        if count >= 4096 { return .None }
+        count += 1
+        let n = flv_read_nal_len(payload, pos, lsz)?
+        pos += lsz
+        if n == 0 || n > payload.len() - pos { return .None }
+        let nal = payload[pos..pos + n]
+        let start = pos
+        pos += n
+        if (nal[0] & 128) != 0 { return .None }
+        if hevc_mode {
+            if nal.len() < 2 { return .None }
+            let t = (nal[0] >> 1) & 63
+            if t == 35 || t == 38 { continue }
+            if t == 32 { if !netsrc_push_param(mut m.vps, nal, true, 32) { return .None }; continue }
+            if t == 33 { if !netsrc_push_param(mut m.sps, nal, true, 33) { return .None }; continue }
+            if t == 34 { if !netsrc_push_param(mut m.pps, nal, true, 34) { return .None }; continue }
+            if !netsrc_valid_nal(nal, true) { return .None }
+            if t < 32 { has_slice = true }
+            if t >= 16 && t <= 21 { is_key = true }
+            slice_bytes = slice_bytes.saturating_add(4 + n)
+            if slice_bytes > NETSRC_MAX_AU { return .None }
+            slices.push((start, n))
+        } else {
+            let t = nal[0] & 31
+            if t == 9 || t == 12 { continue }
+            if t == 7 { if !netsrc_push_param(mut m.sps, nal, false, 7) { return .None }; continue }
+            if t == 8 { if !netsrc_push_param(mut m.pps, nal, false, 8) { return .None }; continue }
+            if !netsrc_valid_nal(nal, false) { return .None }
+            if t >= 1 && t <= 5 { has_slice = true }
+            if t == 5 { is_key = true }
+            slice_bytes = slice_bytes.saturating_add(4 + n)
+            if slice_bytes > NETSRC_MAX_AU { return .None }
+            slices.push((start, n))
+        }
+    }
+    if !has_slice { return .None }
+    if m.need_key && !is_key { return .None }
+    if is_key && (m.sps.is_empty() || m.pps.is_empty() || (hevc_mode && m.vps.is_empty())) { return .None }
+    let param_bytes = if is_key {
+        (if hevc_mode { netsrc_params_bytes(m.vps.view_of()) } else { 0u64 })
+            .saturating_add(netsrc_params_bytes(m.sps.view_of()))
+            .saturating_add(netsrc_params_bytes(m.pps.view_of()))
+    } else { 0u64 }
+    let need = param_bytes.saturating_add(slice_bytes)
+    if need > NETSRC_MAX_AU { return .None }
+    if !ns_budget_take(mut budget, need) { over_budget = true; return .None }
+    let out = Vec.with_capacity<u8>(need)
+    if is_key {
+        if hevc_mode {
+            for u in m.vps { if !netsrc_append_annexb(mut out, u) { return .None } }
+        }
+        for u in m.sps { if !netsrc_append_annexb(mut out, u) { return .None } }
+        for u in m.pps { if !netsrc_append_annexb(mut out, u) { return .None } }
+    }
+    for span in slices {
+        if !netsrc_append_annexb(mut out, payload[span.0..span.0 + span.1]) { return .None }
+    }
+    m.need_key = false
+    .Some(NetSrcUnit { codec, key: is_key, pts_90k: netsrc_rtmp_pts_90k(dts_ms, cto_ms), data: out })
+}
+
+priv fn flv_on_video(mut m: FlvMedia, dts_ms: u32, body: [u8], drop_media: bool,
+    mut budget: NetSrcBudget, mut over_budget: bool) -> Option<NetSrcUnit> {
+    if body.len() < 2 { return .None }
+    let b0 = body[0]
+    let frame_type = (b0 >> 4) & 7
+    if frame_type == 5 { return .None }
+    if (b0 & 0x80) == 0 {
+        let codec_id = b0 & 15
+        if codec_id != 7 || body.len() < 5 { return .None }
+        let pkt = body[1]
+        if pkt == 0 { flv_set_avcc(mut m, body[5..]); return .None }
+        if pkt == 2 { m.need_key = true; return .None }
+        if pkt != 1 || drop_media { return .None }
+        let cto = netsrc_i24_be(body, 2)
+        return flv_video_au(mut m, 1, dts_ms, cto, body[5..], mut budget, mut over_budget)
+    }
+    // Enhanced RTMP v1/v2 ExVideoTagHeader.
+    if body.len() < 5 { return .None }
+    let pkt = b0 & 15
+    let cc = body[1..5]
+    let codec = if std.bytes.eq(cc, b"avc1") { 1u32 }
+        else if std.bytes.eq(cc, b"hvc1") { 2u32 }
+        else { return .None }
+    if pkt == 0 {
+        if codec == 1 { flv_set_avcc(mut m, body[5..]) } else { flv_set_hvcc(mut m, body[5..]) }
+        return .None
+    }
+    if pkt == 2 { m.need_key = true; return .None }
+    if drop_media { return .None }
+    if pkt == 1 {
+        if body.len() < 8 { return .None }
+        let cto = netsrc_i24_be(body, 5)
+        return flv_video_au(mut m, codec, dts_ms, cto, body[8..], mut budget, mut over_budget)
+    }
+    if pkt == 3 {
+        return flv_video_au(mut m, codec, dts_ms, 0, body[5..], mut budget, mut over_budget)
+    }
+    .None
+}
+
+priv fn flv_on_audio(mut m: FlvMedia, dts_ms: u32, body: [u8], drop_media: bool,
+    mut budget: NetSrcBudget, mut over_budget: bool) -> Option<NetSrcUnit> {
+    if body.len() < 2 { return .None }
+    let fmt = body[0] >> 4
+    let pkt = 0u8
+    let off = 0u64
+    if fmt == 10 {
+        pkt = body[1]
+        off = 2
+    } else if fmt == 9 {
+        // Enhanced RTMP ExAudioTagHeader (single-track or OneTrack id 0).
+        let outer = body[0] & 15
+        if outer == 5 {
+            if body.len() < 7 || (body[1] >> 4) != 0 { return .None }
+            pkt = body[1] & 15
+            if !std.bytes.eq(body[2..6], b"mp4a") || body[6] != 0 { return .None }
+            off = 7
+        } else {
+            if body.len() < 5 || !std.bytes.eq(body[1..5], b"mp4a") { return .None }
+            pkt = outer
+            off = 5
+        }
+    } else {
+        return .None
+    }
+    let payload = body[off..]
+    if pkt == 0 {
+        if payload.len() > NETSRC_MAX_CONFIG_BYTES { return .None }
+        let .Ok(cfg) = try aac.AudioSpecificConfig.parse(payload) else { return .None }
+        m.asc = .Some(cfg)
+        m.has_audio = true
+        return .None
+    }
+    if pkt != 1 || drop_media || payload.is_empty() || payload.len() > 8184 { return .None }
+    let .Some(cfg) = m.asc else { return .None }
+    if !ns_budget_take(mut budget, 7 + payload.len()) { over_budget = true; return .None }
+    let .Ok(adts) = try aac.raw_to_adts(payload, cfg) else { return .None }
+    m.has_audio = true
+    .Some(NetSrcUnit { codec: 3, key: false, audio_label: "aac", pts_90k: netsrc_rtmp_pts_90k(dts_ms, 0), data: adts })
+}
+
+@derive(Copy, Eq)
+priv enum RtmpPhase {
+    ServerC0C1,
+    ServerC2,
+    ServerAwaitConnect,
+    ServerConnected,
+    ServerStreamReady,
+    ServerLive,
+    ClientS0S1,
+    ClientS2,
+    ClientConnecting,
+    ClientCreating,
+    ClientAwaitingPlay,
+    ClientLive,
+    Closing,
+    Closed,
+}
+
+priv struct RtmpConn {
+    phase: RtmpPhase,
+    allow_hevc: bool = false,
+    app: str = "",
+    tc_url: str = "",
+    stream_id: u32 = 0,
+    out_chunk: u32 = 128,
+    peer_window: u32 = NETSRC_RTMP_WINDOW,
+    received: u64 = 0,
+    ack_sent: u64 = 0,
+    preauth_bytes: u64 = 0,
+    handshake: Vec<u8> = [],
+    rx: rtmp.ChunkRx = rtmp.ChunkRx.with_limits(4194304, 6291456),
+    out: NetSrcOutbox = NetSrcOutbox {},
+    media: FlvMedia = FlvMedia {},
+}
+
+priv struct RtmpFeed {
+    units: Vec<NetSrcUnit> = [],
+    media_bytes: u64 = 0,
+    became_live: bool = false,
+    rejected: bool = false,
+    ended: bool = false,
+    err: str = "",
+}
+
+priv fn rtmp_server_new(app: str, allow_hevc: bool) -> RtmpConn {
+    RtmpConn { phase: .ServerC0C1, allow_hevc, app: app.clone() }
+}
+
+priv fn rtmp_client_new(ep: rtmp.Endpoint, allow_hevc: bool, now_ms: u64, random: [u8]) -> Option<RtmpConn> {
+    if random.len() != 1528 { return .None }
+    let c = RtmpConn { phase: .ClientS0S1, allow_hevc, app: ep.app.clone(), tc_url: ep.tc_url.clone() }
+    let hello = Vec.with_capacity<u8>(1537)
+    hello.push(3)
+    hello.push_u32_be((now_ms & 0xffffffff).to_u32())
+    hello.push_u32_be(0)
+    hello.push_bytes(random)
+    if !ns_out_push(mut c.out, hello) { return .None }
+    .Some(move c)
+}
+
+priv fn rtmp_wipe(mut c: RtmpConn) {
+    ns_out_wipe(mut c.out)
+    c.handshake.zeroize()
+    c.phase = .Closed
+}
+
+priv fn rtmp_discard(mut c: RtmpConn) {
+    c.rx.taint_in_flight()
+    c.media.need_key = true
+}
+
+priv fn rtmp_is_server(c: RtmpConn) -> bool {
+    c.phase is .ServerC0C1 | .ServerC2 | .ServerAwaitConnect | .ServerConnected | .ServerStreamReady | .ServerLive
+}
+
+priv fn rtmp_is_live(c: RtmpConn) -> bool {
+    c.phase is .ServerLive | .ClientLive
+}
+
+priv fn rtmp_queue(mut c: RtmpConn, csid: u32, stream: u32, kind: u8, body: [u8], secret: bool) -> bool {
+    let wire = netsrc_rtmp_frame(csid, stream, kind, 0, body, c.out_chunk)
+    let ok = !wire.is_empty() && ns_out_push(mut c.out, wire)
+    if secret { wire.zeroize() }
+    ok
+}
+
+priv fn rtmp_queue_u32(mut c: RtmpConn, kind: u8, val: u32) -> bool {
+    let b = Vec.with_capacity<u8>(4)
+    b.push_u32_be(val)
+    rtmp_queue(mut c, 2, 0, kind, b, false)
+}
+
+priv fn rtmp_queue_user_ctl(mut c: RtmpConn, event: u16, a: u32, b: Option<u32>) -> bool {
+    let buf = Vec.with_capacity<u8>(10)
+    buf.push_u16_be(event)
+    buf.push_u32_be(a)
+    if b is .Some(v) { buf.push_u32_be(v) }
+    rtmp_queue(mut c, 2, 0, 4, buf, false)
+}
+
+priv fn rtmp_queue_status(mut c: RtmpConn, stream: u32, level: str, code: str, desc: str) -> bool {
+    let body = Vec.with_capacity<u8>(160)
+    netsrc_amf_str(mut body, "onStatus")
+    rtmp.amf_number(mut body, 0.0)
+    body.push(5) // null
+    body.push(3) // object
+    netsrc_amf_text(mut body, "level", level)
+    netsrc_amf_text(mut body, "code", code)
+    netsrc_amf_text(mut body, "description", desc)
+    netsrc_amf_end(mut body)
+    rtmp_queue(mut c, 5, stream, 20, body, false)
+}
+
+priv fn rtmp_queue_fourcc(mut body: Vec<u8>, allow_hevc: bool, cap_mask: f64) {
+    netsrc_amf_key(mut body, "fourCcList")
+    body.push(10) // strict array
+    body.push_u32_be(if allow_hevc { 3 } else { 2 })
+    netsrc_amf_str(mut body, "avc1")
+    if allow_hevc { netsrc_amf_str(mut body, "hvc1") }
+    netsrc_amf_str(mut body, "mp4a")
+    netsrc_amf_key(mut body, "videoFourCcInfoMap")
+    body.push(3)
+    netsrc_amf_num(mut body, "avc1", cap_mask)
+    if allow_hevc { netsrc_amf_num(mut body, "hvc1", cap_mask) }
+    netsrc_amf_end(mut body)
+    netsrc_amf_key(mut body, "audioFourCcInfoMap")
+    body.push(3)
+    netsrc_amf_num(mut body, "mp4a", cap_mask)
+    netsrc_amf_end(mut body)
+}
+
+priv fn rtmp_send_client_connect(mut c: RtmpConn) -> bool {
+    if !rtmp_queue_u32(mut c, 1, NETSRC_RTMP_CHUNK) { return false }
+    c.out_chunk = NETSRC_RTMP_CHUNK
+    let body = Vec.with_capacity<u8>(320)
+    netsrc_amf_str(mut body, "connect")
+    rtmp.amf_number(mut body, 1.0)
+    body.push(3)
+    netsrc_amf_text(mut body, "app", c.app)
+    netsrc_amf_text(mut body, "flashVer", "LNX 9,0,124,2")
+    netsrc_amf_text(mut body, "tcUrl", c.tc_url)
+    netsrc_amf_bool(mut body, "fpad", false)
+    netsrc_amf_num(mut body, "capabilities", 15.0)
+    netsrc_amf_num(mut body, "audioCodecs", 4071.0)
+    netsrc_amf_num(mut body, "videoCodecs", 252.0)
+    netsrc_amf_num(mut body, "videoFunction", 1.0)
+    rtmp_queue_fourcc(mut body, c.allow_hevc, 1.0)
+    netsrc_amf_end(mut body)
+    let ok = rtmp_queue(mut c, 3, 0, 20, body, true)
+    body.zeroize()
+    ok
+}
+
+priv fn rtmp_send_client_play(mut c: RtmpConn, play_name: [u8]) -> bool {
+    if play_name.is_empty() || play_name.len() > 4096 { return false }
+    let body = Vec.with_capacity<u8>(play_name.len() + 64)
+    netsrc_amf_str(mut body, "play")
+    rtmp.amf_number(mut body, 0.0)
+    body.push(5) // null
+    if !rtmp.amf_string(mut body, play_name) { body.zeroize(); return false }
+    rtmp.amf_number(mut body, -2.0) // live or recorded
+    let ok = rtmp_queue(mut c, 8, c.stream_id, 20, body, true)
+    body.zeroize()
+    if !ok { return false }
+    rtmp_queue_user_ctl(mut c, 3, c.stream_id, .Some(1000u32))
+}
+
+priv fn rtmp_step_handshake(mut c: RtmpConn, mut r: std.bytes.Reader, now_ms: u64, random: [u8]) -> str {
+    let first = c.phase is .ServerC0C1 | .ClientS0S1
+    if first && c.handshake.is_empty() {
+        if (r.peek_u8() ?? 0) != 3 { return "unsupported RTMP version" }
+    }
+    let goal = if first { 1537u64 } else { 1536u64 }
+    let need = goal - c.handshake.len()
+    let take = std.num.min(need, r.remaining())
+    let .Some(part) = r.take(take) else { return "RTMP handshake error" }
+    c.handshake.push_bytes(part)
+    if c.handshake.len() < goal { return "" }
+    let ts = (now_ms & 0xffffffff).to_u32()
+    match c.phase {
+        .ServerC0C1 => {
+            if random.len() != 1528 { return "RTMP handshake error" }
+            let reply = Vec.with_capacity<u8>(3073)
+            reply.push(3)
+            // S1: simple handshake (zero version field).
+            reply.push_u32_be(ts)
+            reply.push_u32_be(0)
+            reply.push_bytes(random)
+            // S2: echo C1 timestamp and random payload.
+            reply.push_bytes(c.handshake[1..5])
+            reply.push_u32_be(ts)
+            reply.push_bytes(c.handshake[9..1537])
+            c.handshake.zeroize()
+            if !ns_out_push(mut c.out, reply) { return "RTMP send buffer full" }
+            c.phase = .ServerC2
+        },
+        .ServerC2 => {
+            c.handshake.zeroize()
+            c.phase = .ServerAwaitConnect
+        },
+        .ClientS0S1 => {
+            let c2 = Vec.with_capacity<u8>(1536)
+            c2.push_bytes(c.handshake[1..5])
+            c2.push_u32_be(ts)
+            c2.push_bytes(c.handshake[9..1537])
+            c.handshake.zeroize()
+            if !ns_out_push(mut c.out, c2) { return "RTMP send buffer full" }
+            c.phase = .ClientS2
+        },
+        .ClientS2 => {
+            c.handshake.zeroize()
+            if !rtmp_send_client_connect(mut c) { return "RTMP send buffer full" }
+            c.phase = .ClientConnecting
+        },
+        _ => {},
+    }
+    ""
+}
+
+priv fn rtmp_server_cmd(mut c: RtmpConn, mut res: RtmpFeed, raw: [u8], expected_key: [u8], allow_publish: bool) {
+    let .Some(nodes) = rtmp.decode_amf0(raw) else { res.err = "invalid RTMP command"; return }
+    defer netsrc_amf_wipe(mut nodes)
+    let view = nodes.view_of()
+    let .Some(name) = netsrc_amf_get_str(view, netsrc_amf_arg(view, 0)) else { res.err = "invalid RTMP command"; return }
+    let txid = netsrc_amf_get_num(view, netsrc_amf_arg(view, 1)) ?? 0.0
+    if name == "connect" {
+        if c.phase != .ServerAwaitConnect { res.err = "unexpected RTMP connect"; return }
+        let obj = netsrc_amf_arg(view, 2)
+        let got_app = netsrc_amf_get_str(view, netsrc_amf_prop(view, obj, "app")) ?? ""
+        let trimmed = std.text.trim_bytes(got_app, |b| b == '/')
+        if trimmed != c.app {
+            let body = Vec.with_capacity<u8>(160)
+            netsrc_amf_str(mut body, "_error")
+            rtmp.amf_number(mut body, txid)
+            body.push(5)
+            body.push(3)
+            netsrc_amf_text(mut body, "level", "error")
+            netsrc_amf_text(mut body, "code", "NetConnection.Connect.Rejected")
+            netsrc_amf_text(mut body, "description", "Application rejected.")
+            netsrc_amf_end(mut body)
+            let _ = rtmp_queue(mut c, 3, 0, 20, body, false)
+            c.phase = .Closing
+            res.rejected = true
+            return
+        }
+        let bw = Vec.with_capacity<u8>(5)
+        bw.push_u32_be(NETSRC_RTMP_WINDOW)
+        bw.push(2) // dynamic
+        if !rtmp_queue_u32(mut c, 5, NETSRC_RTMP_WINDOW) ||
+            !rtmp_queue(mut c, 2, 0, 6, bw, false) ||
+            !rtmp_queue_u32(mut c, 1, NETSRC_RTMP_CHUNK) {
+            res.err = "RTMP send buffer full"
+            return
+        }
+        c.out_chunk = NETSRC_RTMP_CHUNK
+        let _ = rtmp_queue_user_ctl(mut c, 0, 0, .None)
+        let body = Vec.with_capacity<u8>(384)
+        netsrc_amf_str(mut body, "_result")
+        rtmp.amf_number(mut body, txid)
+        body.push(3)
+        netsrc_amf_text(mut body, "fmsVer", "FMS/3,5,3,824")
+        netsrc_amf_num(mut body, "capabilities", 31.0)
+        netsrc_amf_num(mut body, "mode", 1.0)
+        netsrc_amf_end(mut body)
+        body.push(3)
+        netsrc_amf_text(mut body, "level", "status")
+        netsrc_amf_text(mut body, "code", "NetConnection.Connect.Success")
+        netsrc_amf_text(mut body, "description", "Connection succeeded.")
+        netsrc_amf_num(mut body, "objectEncoding", 0.0)
+        rtmp_queue_fourcc(mut body, c.allow_hevc, 1.0)
+        netsrc_amf_end(mut body)
+        if !rtmp_queue(mut c, 3, 0, 20, body, false) { res.err = "RTMP send buffer full"; return }
+        c.phase = .ServerConnected
+        return
+    }
+    if c.phase == .ServerAwaitConnect { res.err = "RTMP command before connect"; return }
+    if name == "releaseStream" || name == "FCPublish" || name == "getStreamLength" {
+        if txid > 0.0 {
+            let body = Vec.with_capacity<u8>(32)
+            netsrc_amf_str(mut body, "_result")
+            rtmp.amf_number(mut body, txid)
+            body.push(5)
+            body.push(5)
+            if !rtmp_queue(mut c, 3, 0, 20, body, false) { res.err = "RTMP send buffer full" }
+        }
+        return
+    }
+    if name == "checkBandwidth" { return }
+    if name == "createStream" {
+        let body = Vec.with_capacity<u8>(32)
+        netsrc_amf_str(mut body, "_result")
+        rtmp.amf_number(mut body, txid)
+        body.push(5)
+        rtmp.amf_number(mut body, 1.0)
+        if !rtmp_queue(mut c, 3, 0, 20, body, false) { res.err = "RTMP send buffer full"; return }
+        c.stream_id = 1
+        if c.phase == .ServerConnected { c.phase = .ServerStreamReady }
+        return
+    }
+    if name == "publish" {
+        if c.phase != .ServerStreamReady { res.err = "unexpected RTMP publish"; return }
+        let offered = netsrc_amf_get_str(view, netsrc_amf_arg(view, 3)) ?? ""
+        defer std.text.zeroize(mut offered)
+        let ok = allow_publish && netsrc_key_matches(offered, expected_key)
+        if !ok {
+            let _ = rtmp_queue_status(mut c, 1, "error", "NetStream.Publish.BadName", "Publish rejected.")
+            c.phase = .Closing
+            res.rejected = true
+            return
+        }
+        if !rtmp_queue_user_ctl(mut c, 0, 1, .None) ||
+            !rtmp_queue_status(mut c, 1, "status", "NetStream.Publish.Start", "Publishing.") {
+            res.err = "RTMP send buffer full"
+            return
+        }
+        // Never allow a partial message begun before authentication to finish as live media.
+        c.rx.taint_in_flight()
+        c.phase = .ServerLive
+        res.became_live = true
+        return
+    }
+    if name == "FCUnpublish" || name == "deleteStream" || name == "closeStream" {
+        if c.phase == .ServerLive { res.ended = true }
+        c.phase = .Closing
+        return
+    }
+    if name == "play" || name == "play2" {
+        let _ = rtmp_queue_status(mut c, 1, "error", "NetStream.Play.Failed", "Playback is not supported.")
+        c.phase = .Closing
+        res.rejected = true
+    }
+}
+
+priv fn rtmp_client_cmd(mut c: RtmpConn, mut res: RtmpFeed, raw: [u8], play_name: [u8]) {
+    let .Some(nodes) = rtmp.decode_amf0(raw) else { res.err = "invalid RTMP reply"; return }
+    defer netsrc_amf_wipe(mut nodes)
+    let view = nodes.view_of()
+    let .Some(name) = netsrc_amf_get_str(view, netsrc_amf_arg(view, 0)) else { res.err = "invalid RTMP reply"; return }
+    let txid = netsrc_amf_get_num(view, netsrc_amf_arg(view, 1)) ?? 0.0
+    if name == "_error" {
+        res.err = "RTMP server rejected request"
+        return
+    }
+    if name == "_result" {
+        if c.phase == .ClientConnecting && txid == 1.0 {
+            if !rtmp_queue_u32(mut c, 5, NETSRC_RTMP_WINDOW) { res.err = "RTMP send buffer full"; return }
+            let body = Vec.with_capacity<u8>(32)
+            netsrc_amf_str(mut body, "createStream")
+            rtmp.amf_number(mut body, 2.0)
+            body.push(5)
+            if !rtmp_queue(mut c, 3, 0, 20, body, false) { res.err = "RTMP send buffer full"; return }
+            c.phase = .ClientCreating
+        } else if c.phase == .ClientCreating && txid == 2.0 {
+            let sid = netsrc_amf_get_num(view, netsrc_amf_arg(view, 3)) ?? 0.0
+            if !(sid >= 1.0 && sid <= 4294967295.0) || sid.to_u32().to_f64() != sid {
+                res.err = "invalid RTMP stream id"
+                return
+            }
+            c.stream_id = sid.to_u32()
+            if !rtmp_send_client_play(mut c, play_name) { res.err = "RTMP play request failed"; return }
+            c.phase = .ClientAwaitingPlay
+        }
+        return
+    }
+    if name == "onStatus" {
+        let info = netsrc_amf_arg(view, 3)
+        let code = netsrc_amf_get_str(view, netsrc_amf_prop(view, info, "code")) ?? ""
+        let level = netsrc_amf_get_str(view, netsrc_amf_prop(view, info, "level")) ?? ""
+        if code == "NetStream.Play.Start" || code == "NetStream.Play.PublishNotify" {
+            if c.phase == .ClientAwaitingPlay {
+                c.phase = .ClientLive
+                res.became_live = true
+            }
+        } else if code == "NetStream.Play.Reset" {
+            c.media.need_key = true
+        } else if code == "NetStream.Play.StreamNotFound" {
+            res.err = "RTMP stream not found"
+        } else if code == "NetStream.Play.Stop" || code == "NetStream.Play.UnpublishNotify" {
+            res.ended = true
+        } else if code == "NetStream.Play.Failed" || code == "NetStream.Failed" ||
+            code == "NetConnection.Connect.Rejected" || code == "NetConnection.Connect.Closed" ||
+            level == "error" {
+            res.err = "RTMP stream refused"
+        }
+    }
+}
+
+priv fn rtmp_feed(
+    mut c: RtmpConn, data: [u8], now_ms: u64, random: [u8],
+    secret: [u8], allow_publish: bool, covered: bool,
+    mut budget: NetSrcBudget,
+) -> RtmpFeed {
+    let res = RtmpFeed {}
+    if c.phase is .Closing | .Closed { return res }
+    if rtmp_is_server(c) && c.phase != .ServerLive {
+        c.preauth_bytes = c.preauth_bytes.saturating_add(data.len())
+        if c.preauth_bytes > NETSRC_RTMP_PREAUTH_MAX {
+            res.err = "RTMP pre-auth limit exceeded"
+            return res
+        }
+    }
+    let r = std.bytes.Reader.new(data)
+    while !r.is_empty() && (c.phase is .ServerC0C1 | .ServerC2 | .ClientS0S1 | .ClientS2) {
+        let err = rtmp_step_handshake(mut c, mut r, now_ms, random)
+        if !err.is_empty() { res.err = err; return res }
+    }
+    let chunk_bytes = r.remaining()
+    while !r.is_empty() && !(c.phase is .Closing | .Closed) {
+        let msg_opt = match try c.rx.next(mut r) {
+            .Ok(v) => v,
+            .Err(_) => { res.err = "RTMP framing error"; return res },
+        }
+        let .Some(msg) = msg_opt else { break }
+        if !ns_budget_msg(mut budget) {
+            res.units.clear()
+            res.err = "RTMP message rate limit exceeded"
+            return res
+        }
+        let h = msg.header
+        let body = msg.body
+        let tainted = msg.tainted
+        if h.kind == 2 { continue }
+        if h.kind == 4 {
+            if body.len() >= 6 && std.bytes.load_u16_be(body, 0) == 6 {
+                let ping = std.bytes.load_u32_be(body, 2)
+                if !rtmp_queue_user_ctl(mut c, 7, ping, .None) { res.err = "RTMP send buffer full"; return res }
+            }
+            continue
+        }
+        if h.kind == 5 && body.len() == 4 {
+            let w = std.bytes.load_u32_be(body, 0)
+            if w > 0 { c.peer_window = std.num.clamp(w, 65536u32, 16777216u32) }
+            continue
+        }
+        if h.kind == 20 || h.kind == 17 {
+            let start = if h.kind == 17 {
+                if body.is_empty() || body[0] != 0 { res.err = "unsupported AMF3 command"; return res }
+                1u64
+            } else { 0u64 }
+            if rtmp_is_server(c) {
+                rtmp_server_cmd(mut c, mut res, body[start..], secret, allow_publish)
+            } else {
+                rtmp_client_cmd(mut c, mut res, body[start..], secret)
+            }
+            body.zeroize()
+            if !res.err.is_empty() || res.ended || c.phase == .Closing { return res }
+            continue
+        }
+        if h.kind == 8 || h.kind == 9 {
+            let ok_stream = h.stream == c.stream_id || (!rtmp_is_server(c) && h.stream == 0)
+            if c.phase == .ClientAwaitingPlay && ok_stream {
+                c.phase = .ClientLive
+                res.became_live = true
+            }
+            if !rtmp_is_live(c) || !ok_stream { continue }
+            let drop_media = covered || tainted
+            if !drop_media { res.media_bytes = res.media_bytes.saturating_add(body.len()) }
+            let over = false
+            let unit = if h.kind == 9 {
+                flv_on_video(mut c.media, h.time, body, drop_media, mut budget, mut over)
+            } else {
+                flv_on_audio(mut c.media, h.time, body, drop_media, mut budget, mut over)
+            }
+            if over {
+                res.units.clear()
+                res.err = "RTMP media budget exceeded"
+                return res
+            }
+            if unit is .Some(u) { res.units.push(move u) }
+        }
+    }
+    c.received = c.received.saturating_add(chunk_bytes)
+    let half = std.num.max(32768u64, (c.peer_window / 2).to_u64())
+    if !(c.phase is .Closing | .Closed) && c.received.saturating_sub(c.ack_sent) >= half {
+        if !rtmp_queue_u32(mut c, 3, (c.received & 0xffffffff).to_u32()) {
+            res.err = "RTMP send buffer full"
+            return res
+        }
+        c.ack_sent = c.received
+    }
+    res
+}
+
+test "RTMP server handshake, required stream key, FLV AVC/HEVC/AAC demux and Cover taint" {
+    let rnd = [0x42u8; 1528]
+    let bgt = NetSrcBudget {}
+    let srv = rtmp_server_new("live", true)
+    defer rtmp_wipe(mut srv)
+    // C0 + C1
+    let c01 = Vec.with_capacity<u8>(1537)
+    c01.push(3); c01.push_u32_be(10); c01.push_u32_be(0); c01.push_bytes(rnd)
+    let f1 = rtmp_feed(mut srv, c01, 100, rnd, b"goodkey", true, false, mut bgt)
+    assert f1.err.is_empty() && srv.phase == .ServerC2 && ns_out_len(srv.out) == 3073
+    ns_out_wipe(mut srv.out)
+    // C2
+    let c2 = Vec.zeroed_u8(1536)
+    let f2 = rtmp_feed(mut srv, c2, 101, rnd, b"goodkey", true, false, mut bgt)
+    assert f2.err.is_empty() && srv.phase == .ServerAwaitConnect
+    // connect + createStream + publish (wrong key on a clone, right key on srv)
+    let conn = Vec.new<u8>()
+    netsrc_amf_str(mut conn, "connect"); rtmp.amf_number(mut conn, 1.0)
+    conn.push(3); netsrc_amf_text(mut conn, "app", "live"); netsrc_amf_end(mut conn)
+    let cs = Vec.new<u8>()
+    netsrc_amf_str(mut cs, "createStream"); rtmp.amf_number(mut cs, 2.0); cs.push(5)
+    let pub_bad = Vec.new<u8>()
+    netsrc_amf_str(mut pub_bad, "publish"); rtmp.amf_number(mut pub_bad, 0.0); pub_bad.push(5)
+    netsrc_amf_str(mut pub_bad, "wrongkey"); netsrc_amf_str(mut pub_bad, "live")
+    let wire_bad = netsrc_rtmp_frame(3, 0, 20, 0, conn, 128)
+    wire_bad.push_bytes(netsrc_rtmp_frame(3, 0, 20, 0, cs, 128))
+    wire_bad.push_bytes(netsrc_rtmp_frame(8, 1, 20, 0, pub_bad, 128))
+    let bad_srv = srv.clone()
+    defer rtmp_wipe(mut bad_srv)
+    let fb = rtmp_feed(mut bad_srv, wire_bad, 102, rnd, b"goodkey", true, false, mut bgt)
+    assert fb.rejected && !fb.became_live && bad_srv.phase == .Closing
+
+    let pub_ok = Vec.new<u8>()
+    netsrc_amf_str(mut pub_ok, "publish"); rtmp.amf_number(mut pub_ok, 0.0); pub_ok.push(5)
+    netsrc_amf_str(mut pub_ok, "goodkey"); netsrc_amf_str(mut pub_ok, "live")
+    let wire_ok = netsrc_rtmp_frame(3, 0, 20, 0, conn, 128)
+    wire_ok.push_bytes(netsrc_rtmp_frame(3, 0, 20, 0, cs, 128))
+    wire_ok.push_bytes(netsrc_rtmp_frame(8, 1, 20, 0, pub_ok, 128))
+    let fo = rtmp_feed(mut srv, wire_ok, 102, rnd, b"goodkey", true, false, mut bgt)
+    assert fo.err.is_empty() && fo.became_live && srv.phase == .ServerLive
+
+    // Sequence headers (avcC + AAC ASC) + keyframe + AAC frame.
+    let avcc: Vec<u8> = [0x17, 0, 0, 0, 0, 1, 0x42, 0, 0x1f, 0xff, 0xe1, 0, 4, 0x67, 0x42, 0, 0x1f, 1, 0, 4, 0x68, 0xce, 0x06, 0xe2]
+    let asc: Vec<u8> = [0xaf, 0, 0x11, 0x90]
+    let idr: Vec<u8> = [0x17, 1, 0, 0, 10, 0, 0, 0, 3, 0x65, 0x88, 0x84]
+    let aud: Vec<u8> = [0xaf, 1, 0x21, 0x10]
+    let media = netsrc_rtmp_frame(6, 1, 9, 100, avcc, 128)
+    media.push_bytes(netsrc_rtmp_frame(4, 1, 8, 100, asc, 128))
+    media.push_bytes(netsrc_rtmp_frame(6, 1, 9, 100, idr, 128))
+    media.push_bytes(netsrc_rtmp_frame(4, 1, 8, 121, aud, 128))
+    let fm = rtmp_feed(mut srv, media, 110, rnd, b"goodkey", true, false, mut bgt)
+    assert fm.err.is_empty() && fm.units.len() == 2
+    assert fm.units[0].codec == 1 && fm.units[0].key && fm.units[0].pts_90k == 110 * 90
+    assert fm.units[1].codec == 3 && fm.units[1].pts_90k == 121 * 90 && fm.units[1].data.len() == 9
+
+    // Cover edge mid-chunk discards the in-flight message and waits for a fresh IDR.
+    let big_idr = Vec.with_capacity<u8>(200)
+    big_idr.push_bytes([0x17, 1, 0, 0, 0, 0, 0, 0, 180, 0x65])
+    for _ in 0..179 { big_idr.push(0xaa) }
+    let split = netsrc_rtmp_frame(6, 1, 9, 200, big_idr, 128)
+    let half = rtmp_feed(mut srv, split[..140], 120, rnd, b"goodkey", true, true, mut bgt)
+    assert half.units.is_empty()
+    rtmp_discard(mut srv)
+    let tail = rtmp_feed(mut srv, split[140..], 130, rnd, b"goodkey", true, false, mut bgt)
+    assert tail.units.is_empty()
+    let pframe: Vec<u8> = [0x27, 1, 0, 0, 0, 0, 0, 0, 2, 0x41, 0x9a]
+    let fp = rtmp_feed(mut srv, netsrc_rtmp_frame(6, 1, 9, 233, pframe, 128), 140, rnd, b"goodkey", true, false, mut bgt)
+    assert fp.units.is_empty()
+    let fresh = rtmp_feed(mut srv, netsrc_rtmp_frame(6, 1, 9, 266, idr, 128), 150, rnd, b"goodkey", true, false, mut bgt)
+    assert fresh.units.len() == 1 && fresh.units[0].key
+
+    // Pull URL splitting keeps app and stream separate.
+    let assert .Some((ep1, play1)) = netsrc_rtmp_split_url("rtmp://127.0.0.1:1935/live/cam1?token=x")
+    assert ep1.app == "live" && ep1.tc_url == "rtmp://127.0.0.1:1935/live" && play1 == "cam1?token=x"
+    let assert .Some((ep2, play2)) = netsrc_rtmp_split_url("rtmps://example.invalid/live")
+    assert ep2.secure && ep2.app == "live" && play2.is_empty()
+}
+
+test "RTMP rejects start-code smuggling, oversized params, header-only IDR, pre-auth split and expansion flood" {
+    // Blocker 3: PPS carrying embedded 00 00 01 + IDR is rejected; header-only IDR is rejected.
+    let m = FlvMedia {}
+    let bad_avcc: Vec<u8> = [1, 0x42, 0, 0x1f, 0xff, 0xe1, 0, 4, 0x67, 0x42, 0, 0x1f,
+        1, 0, 10, 0x68, 0xce, 0x06, 0xe2, 0, 0, 1, 0x65, 0x88, 0x84]
+    flv_set_avcc(mut m, bad_avcc)
+    assert m.video_codec == 0 && m.pps.is_empty()
+    let huge_pps = Vec.with_capacity<u8>(4200)
+    huge_pps.push(0x68)
+    for _ in 0..4100 { huge_pps.push(0x11) }
+    assert !netsrc_valid_param_nal(huge_pps, false, 8)
+    assert !netsrc_valid_nal([0x65], false)
+    assert !netsrc_valid_nal([0x65, 0, 0], false)
+    assert !netsrc_valid_nal([0x26, 0x01], true)
+    assert !netsrc_valid_nal([0x65, 0x88, 0, 0, 1, 0x65, 0x88], false)
+
+    let ok_avcc: Vec<u8> = [1, 0x42, 0, 0x1f, 0xff, 0xe1, 0, 4, 0x67, 0x42, 0, 0x1f, 1, 0, 4, 0x68, 0xce, 0x06, 0xe2]
+    flv_set_avcc(mut m, ok_avcc)
+    assert m.video_codec == 1
+    let b = NetSrcBudget {}
+    let over = false
+    // 1-byte header-only type-5 NAL cannot trigger a keyframe.
+    assert flv_video_au(mut m, 1, 0, 0, [0, 0, 0, 1, 0x65], mut b, mut over).is_none() && !over
+    // In-band poisoned PPS is rejected and leaves prior PPS untouched.
+    assert flv_video_au(mut m, 1, 0, 0, [0, 0, 0, 7, 0x68, 0x11, 0, 0, 1, 0x65, 0x22, 0, 0, 0, 2, 0x65, 0x88], mut b, mut over).is_none()
+    assert m.pps.len() == 1 && m.pps[0].len() == 4
+
+    // Blocker 1: expansion flood in a single read stops at budget and returns an error with 0 staged units.
+    let rnd = [0x11u8; 1528]
+    let srv = rtmp_server_new("live", false)
+    defer rtmp_wipe(mut srv)
+    srv.phase = .ServerLive
+    srv.stream_id = 1
+    let big_sps = Vec.with_capacity<u8>(4000)
+    big_sps.push(0x67)
+    for _ in 0..3999 { big_sps.push(0x55) }
+    srv.media = FlvMedia { video_codec: 1, nal_len_size: 1, sps: [big_sps], pps: [[0x68u8, 0xce, 0x06, 0xe2]] }
+    let flood = Vec.new<u8>()
+    let tiny_idr: Vec<u8> = [0x17, 1, 0, 0, 0, 2, 0x65, 0x88]
+    for k in 0u32..300 {
+        flood.push_bytes(netsrc_rtmp_frame(6, 1, 9, k, tiny_idr, 128))
+    }
+    let fb = NetSrcBudget {}
+    let fr = rtmp_feed(mut srv, flood, 100, rnd, b"k", false, false, mut fb)
+    assert !fr.err.is_empty() && fr.units.is_empty()
+
+    // Blocker 2: partial video message started BEFORE publish is tainted when publish succeeds.
+    let pre = rtmp_server_new("live", false)
+    defer rtmp_wipe(mut pre)
+    pre.phase = .ServerStreamReady
+    pre.stream_id = 1
+    let idr_big = Vec.with_capacity<u8>(180)
+    idr_big.push_bytes([0x17, 1, 0, 0, 0, 0, 0, 0, 160, 0x65])
+    for _ in 0..159 { idr_big.push(0x33) }
+    let vwire = netsrc_rtmp_frame(6, 1, 9, 10, idr_big, 128)
+    let pb = NetSrcBudget {}
+    assert rtmp_feed(mut pre, vwire[..140], 10, rnd, b"k", true, false, mut pb).err.is_empty()
+    let pub_cmd = Vec.new<u8>()
+    netsrc_amf_str(mut pub_cmd, "publish"); rtmp.amf_number(mut pub_cmd, 0.0); pub_cmd.push(5)
+    netsrc_amf_str(mut pub_cmd, "k"); netsrc_amf_str(mut pub_cmd, "live")
+    let pr = rtmp_feed(mut pre, netsrc_rtmp_frame(8, 1, 20, 0, pub_cmd, 128), 11, rnd, b"k", true, false, mut pb)
+    assert pr.became_live && pr.err.is_empty()
+    let avcc_tag: Vec<u8> = [0x17, 0, 0, 0, 0, 1, 0x42, 0, 0x1f, 0xff, 0xe1, 0, 4, 0x67, 0x42, 0, 0x1f, 1, 0, 4, 0x68, 0xce, 0x06, 0xe2]
+    assert rtmp_feed(mut pre, netsrc_rtmp_frame(7, 1, 9, 12, avcc_tag, 128), 12, rnd, b"k", false, false, mut pb).err.is_empty()
+    let fin = rtmp_feed(mut pre, vwire[140..], 13, rnd, b"k", false, false, mut pb)
+    assert fin.err.is_empty() && fin.units.is_empty()
+}

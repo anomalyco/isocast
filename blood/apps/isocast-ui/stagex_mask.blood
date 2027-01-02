@@ -264,8 +264,10 @@ priv fn stage_item_frame(item: std.json.Value, rect: Area, parent: StageFrame) -
     let scale = isocast.proto.get(t, "scale").as_f64() ?? 1.0
     if !scale.is_finite() || scale <= 0.0 { return .None }
     let tr = isocast.proto.items(isocast.proto.get(t, "translate"))
-    let tx = if tr.len() == 2 { tr[0].as_f64() ?? 0.0 } else { 0.0 }
-    let ty = if tr.len() == 2 { tr[1].as_f64() ?? 0.0 } else { 0.0 }
+    let tx0 = if tr.len() == 2 { tr[0].as_f64() ?? 0.0 } else { 0.0 }
+    let ty0 = if tr.len() == 2 { tr[1].as_f64() ?? 0.0 } else { 0.0 }
+    let tx = if tx0.is_finite() { tx0 } else { 0.0 }
+    let ty = if ty0.is_finite() { ty0 } else { 0.0 }
     let rot = (isocast.proto.get(t, "rotate").as_f64() ?? 0.0) * STAGE_DEG_TO_RAD
     let rot = if rot.is_finite() { rot } else { 0.0 }
     let (cos, sin) = (std.f64.cos(rot), std.f64.sin(rot))
@@ -281,14 +283,94 @@ priv fn stage_item_frame(item: std.json.Value, rect: Area, parent: StageFrame) -
     .Some(StageBox { frame, w: rect.w, h: rect.h })
 }
 
+/// Box of a group for composing its children's frame: `rect`, or a simple
+/// `position: "absolute"` numeric `layout` (such as a group with `overflow: "hidden"`).
+priv fn stage_group_box(it: std.json.Value, pw: f64, ph: f64) -> Option<Area> {
+    if stage_item_rect(it, pw, ph) is .Some(r) { return .Some(r) }
+    let lay = isocast.proto.get(it, "layout")
+    if !lay.is_object() || isocast.proto.text(lay, "position", "") != "absolute" { return .None }
+    let x = isocast.proto.get(lay, "left").as_f64() ?? return .None
+    let y = isocast.proto.get(lay, "top").as_f64() ?? return .None
+    let w = isocast.proto.get(lay, "width").as_f64() ?? return .None
+    let h = isocast.proto.get(lay, "height").as_f64() ?? return .None
+    if !(w > 0.0 && h > 0.0 && x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()) { return .None }
+    .Some(Area { x, y, w, h })
+}
+
+/// Maps a group's own `[0..r.w, 0..r.h]` space (where its children's `rect`s live) to canvas pixels.
+priv fn stage_child_frame(b: StageBox) -> StageFrame {
+    StageFrame { origin: b.frame.point(0.0 - b.w / 2.0, 0.0 - b.h / 2.0), x: b.frame.x, y: b.frame.y }
+}
+
+/// Uniform/axis scale lengths of a `StageFrame`.
+pub fn StageFrame.scales(f: StageFrame) -> (f64, f64) {
+    (std.f64.hypot(f.x.x, f.x.y), std.f64.hypot(f.y.x, f.y.y))
+}
+
+/// True when `f` is the identity frame.
+pub fn StageFrame.is_identity(f: StageFrame) -> bool {
+    f.origin.x == 0.0 && f.origin.y == 0.0 && f.x.x == 1.0 && f.x.y == 0.0 && f.y.x == 0.0 && f.y.y == 1.0
+}
+
+/// Decomposes a centred `StageBox` into a right-handed `Turned` box on the canvas plus
+/// `(flip_x, flip_y)`, matching `isocastd-core/animate.blood:decompose_affine`.
+priv fn stage_decompose_box(b: StageBox) -> Option<(Turned, bool, bool)> {
+    let (a, c) = (b.frame.x.x, b.frame.x.y)
+    let (bx, d) = (b.frame.y.x, b.frame.y.y)
+    let (cx, cy) = (b.frame.origin.x, b.frame.origin.y)
+    if !(a.is_finite() && bx.is_finite() && c.is_finite() && d.is_finite() && cx.is_finite() && cy.is_finite()) { return .None }
+    if !(b.w.is_finite() && b.h.is_finite() && b.w > 0.0 && b.h > 0.0) { return .None }
+    let (sx, sy) = (std.f64.hypot(a, c), std.f64.hypot(bx, d))
+    if !(sx.is_finite() && sy.is_finite() && sx > 1e-9 && sy > 1e-9) { return .None }
+    let det = a * d - bx * c
+    if !det.is_finite() || det.abs() <= 1e-18 { return .None }
+    let flip_x = false
+    let flip_y = false
+    let angle = 0.0f64
+    if det < 0.0 {
+        if a >= 0.0 && d < 0.0 && c.abs() <= 1e-9 * sx && bx.abs() <= 1e-9 * sy {
+            flip_y = true
+        } else {
+            flip_x = true
+            angle = std.f64.atan2(0.0 - c, 0.0 - a)
+        }
+    } else if a < 0.0 && d < 0.0 && c.abs() <= 1e-9 * sx && bx.abs() <= 1e-9 * sy {
+        flip_x = true
+        flip_y = true
+    } else {
+        angle = std.f64.atan2(c, a)
+    }
+    if angle.abs() < 1e-12 { angle = 0.0 }
+    let (dw, dh) = (b.w * sx, b.h * sy)
+    let at = Area { x: cx - dw * 0.5, y: cy - dh * 0.5, w: dw, h: dh }
+    if !(at.w > 0.0 && at.h > 0.0 && at.x.is_finite() && at.y.is_finite() && at.w.is_finite() && at.h.is_finite()) { return .None }
+    .Some((Turned { at, cos: std.f64.cos(angle), sin: std.f64.sin(angle) }, flip_x, flip_y))
+}
+
+priv fn stage_frame_of_path(items: [std.json.Value], parent_path: str, cw: f64, ch: f64) -> Option<StageFrame> {
+    if parent_path.is_empty() { return .Some(StageFrame {}) }
+    let chain = stage_item_chain(items, parent_path)
+    if chain.is_empty() { return .None }
+    let cur = StageFrame {}
+    let (pw, ph) = (cw, ch)
+    for i in 0..chain.len() {
+        let r = stage_group_box(chain[i], pw, ph) ?? return .None
+        let b = stage_item_frame(chain[i], r, cur) ?? return .None
+        cur = stage_child_frame(b)
+        pw = r.w
+        ph = r.h
+    }
+    .Some(cur)
+}
+
 priv fn stage_parent_frame(chain: [std.json.Value], cw: f64, ch: f64) -> Option<StageFrame> {
     let cur = StageFrame {}
     if chain.len <= 1 { return .Some(cur) }
     let (pw, ph) = (cw, ch)
     for i in 0..(chain.len - 1) {
-        let r = stage_item_rect(chain[i], pw, ph) ?? return .None
+        let r = stage_group_box(chain[i], pw, ph) ?? return .None
         let b = stage_item_frame(chain[i], r, cur) ?? return .None
-        cur = StageFrame { origin: b.frame.point(0.0 - r.w / 2.0, 0.0 - r.h / 2.0), x: b.frame.x, y: b.frame.y }
+        cur = stage_child_frame(b)
         pw = r.w
         ph = r.h
     }

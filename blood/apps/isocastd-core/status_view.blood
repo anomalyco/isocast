@@ -49,6 +49,8 @@ priv fn media_error_detail(s: Server, id: str, code: u32) -> str {
             else if files.len() > 1 { "source \"$id\": none of the ${files.len()} playlist files exist (first: $path)" }
             else { "source \"$id\": $path does not exist" }
     }
+    let helper_reason = media_helper_reason(s, id, code)
+    if !helper_reason.is_empty() { return helper_reason }
     if code == MEDIA_OPEN_FAILED {
         let label = if s.cfg.os == "linux" { "isocast-media could not open" } else { "could not open" }
         return if path.is_empty() { "source \"$id\": $label media file" }
@@ -56,13 +58,13 @@ priv fn media_error_detail(s: Server, id: str, code: u32) -> str {
             else { "source \"$id\": $label $path" }
     }
     if code == MEDIA_TIMEOUT { return "isocast-media video decoder timed out" }
-    if code == MEDIA_HELPER_FAILED { return "isocast-media video decoder exited unexpectedly" }
+    if code == MEDIA_HELPER_FAILED { return "isocast-media video decoder exited unexpectedly; $MEDIA_RUNTIME_FIX if the runtime is missing" }
     if code == MEDIA_DECODE_FAILED { return "source \"$id\": media decode failed" }
     input_problem(code)
 }
 
 priv fn source_is_video(kind: str) -> bool {
-    kind is "test_pattern" | "color" | "solid" | "ramp10" | "image" | "slideshow" | "text" | "browser" | "media" | "display" | "window" | "application" | "camera" | "srt" | "whip" | "chat"
+    kind is "test_pattern" | "color" | "solid" | "ramp10" | "image" | "slideshow" | "text" | "browser" | "media" | "display" | "window" | "application" | "camera" | "srt" | "rtmp" | "rtsp" | "whip" | "chat"
 }
 
 priv fn source_is_audio_only(kind: str) -> bool {
@@ -70,7 +72,7 @@ priv fn source_is_audio_only(kind: str) -> bool {
 }
 
 priv fn source_has_audio(kind: str) -> bool {
-    source_is_audio_only(kind) || (kind is "media" | "browser" | "srt" | "whip")
+    source_is_audio_only(kind) || (kind is "media" | "browser" | "srt" | "rtmp" | "rtsp" | "whip")
 }
 
 priv fn push_unique_id(mut ids: Vec<str>, id: str) {
@@ -274,6 +276,7 @@ priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json
         return isocast.proto.object([("source", isocast.proto.string(src.id)), ("state", isocast.proto.string("off")),
             ("detail", isocast.proto.string("turned off"))])
     }
+    if is_netsrc_kind(src.kind) { return netsrc_source_row(s, src.id) }
     if (s.inputs.find_index { r => r.0 == src.id }) is .Some(j) {
         let code = s.inputs[j].1
         let out = std.json.object()
@@ -298,6 +301,7 @@ priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json
                     out.push("height", isocast.proto.value(sh))
                     if src.fps > 0 { out.push("fps", isocast.proto.value(src.fps)) }
                 }
+                if source_received_fps(s, src, raw_row) is .Some(rfps) { out.push("received_fps", isocast.proto.value(rfps)) }
             }
             if source_is_audio_only(src.kind) {
                 out.push("channels", isocast.proto.value(if src.mono { 1u32 } else { isocast.control.iso_source_channels(s.ctl.setup, src.id, s.ctl.snapshot.devices) }))
@@ -314,7 +318,7 @@ priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json
             out.push("error", isocast.proto.string(needs_pick_error(src.id)))
             out.push("code", isocast.proto.string(input_code(code)))
         } else {
-            let err = if is_media_state(code) { media_error_detail(s, src.id, code) } else if code == APP_UNSUPPORTED { app_unsupported_message(s.cfg.os) } else { input_problem(code) }
+            let err = if sleeping_display_error(s, src, raw_row, code) is .Some(se) { se } else if is_media_state(code) { media_error_detail(s, src.id, code) } else if code == APP_UNSUPPORTED { app_unsupported_message(s.cfg.os) } else { input_problem(code) }
             out.push("state", isocast.proto.string("failed"))
             if !err.is_empty() { out.push("error", isocast.proto.string(err)) }
             let ic = input_code(code)
@@ -337,6 +341,7 @@ priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json
     }
     let out = std.json.object()
     out.push("source", isocast.proto.string(src.id))
+    if src.kind is "srt" | "whip" { return ingest_source_row(s, src.id, src.kind) }
     let scripted = !s.cfg.screen_script.is_empty()
     if src.kind == "display" && scripted && s.unplugged {
         out.push("state", isocast.proto.string("failed"))
@@ -356,6 +361,7 @@ priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json
                 out.push("height", isocast.proto.value(sh))
                 if src.fps > 0 { out.push("fps", isocast.proto.value(src.fps)) }
             }
+            if source_received_fps(s, src, raw_row) is .Some(rfps) { out.push("received_fps", isocast.proto.value(rfps)) }
         } else if source_is_audio_only(src.kind) {
             out.push("channels", isocast.proto.value(if src.mono { 1u32 } else { isocast.control.iso_source_channels(s.ctl.setup, src.id, s.ctl.snapshot.devices) }))
         }
@@ -416,19 +422,9 @@ priv fn build_engine_info(s: Server, reported: [std.json.Value]) -> std.json.Val
     // unmeasured scenes / per-extra-canvas counters rather than reporting fake 0s.
     let comp = isocast.proto.object([("wake_lateness_us", wake_pct.clone()), ("draw_wall_us", draw_pct),
         ("gpu_wait_us", gpu_pct)])
-    let clock = isocast.proto.object([("id", isocast.proto.string("program")),
-        ("period_ms", isocast.proto.value(1000.0 / fps_cfg.to_f64())),
-        ("mode", isocast.proto.string(if m.realtime { "critical" } else { "ordinary" })),
-        ("inherited_critical", isocast.proto.value(false)),
-        ("escalations", isocast.proto.value(m.rt_policy_default)),
-        ("wakes", isocast.proto.value(if m.wakes > 0 { m.wakes } else { m.frames })),
-        ("wake_lateness_us", wake_pct),
-        ("wake_max_us", isocast.proto.value(m.max_late_us.to_f64())),
-        ("late_wakes", isocast.proto.value(m.late_wakes))])
-
     let out = std.json.object()
     out.push("canvas", isocast.proto.value_canvas(s.ctl.setup.canvas))
-    out.push("clocks", isocast.proto.array([clock]))
+    out.push("clocks", isocast.proto.array(build_engine_clocks(s, m, fps_cfg, wake_pct, vcam_on)))
     out.push("compositor", comp)
     out.push("fps", isocast.proto.value(measured_fps))
     out.push("missed_frames", isocast.proto.value(m.shed))
@@ -877,27 +873,23 @@ priv fn build_diagnostics_status(s: Server) -> std.json.Value needs { Host } {
 priv fn build_live_levels(s: Server) -> Vec<std.json.Value> {
     let rows: Vec<std.json.Value> = []
     let slots = isocast.proto.audio_slot_indices(s.ctl.setup)
-    let prog_peak = 0.0f32
-    let prog_rms = 0.0f32
-    let any_audio = false
     for j in 0..slots.len() {
         if j >= s.levels.len() { break }
         let src = s.ctl.setup.sources[slots[j]]
         let m = s.levels[j]
         if !m.present { continue }
-        any_audio = true
-        if !src.muted {
-            prog_peak = std.num.max(prog_peak, m.peak)
-            prog_rms = std.num.max(prog_rms, m.rms)
-        }
         rows.push(isocast.proto.object([("source", isocast.proto.string(src.id)),
             ("peak_db", isocast.proto.value(db(m.peak))), ("rms_db", isocast.proto.value(db(m.rms)))]))
     }
-    if any_audio {
-        let out: Vec<std.json.Value> = [isocast.proto.object([("source", isocast.proto.string("program")),
-            ("peak_db", isocast.proto.value(db(prog_peak))), ("rms_db", isocast.proto.value(db(prog_rms)))])]
-        for r in rows { out.push(r.clone()) }
-        return out
+    if s.program_level.present {
+        let p = s.program_level
+        let channels = isocast.proto.array([
+            isocast.proto.object([("peak_db", isocast.proto.value(db(p.peak_l))), ("rms_db", isocast.proto.value(db(p.rms_l)))]),
+            isocast.proto.object([("peak_db", isocast.proto.value(db(p.peak_r))), ("rms_db", isocast.proto.value(db(p.rms_r)))]),
+        ])
+        rows.push(isocast.proto.object([("source", isocast.proto.string("program")),
+            ("peak_db", isocast.proto.value(db(p.peak))), ("rms_db", isocast.proto.value(db(p.rms))),
+            ("channels", channels)]))
     }
     rows
 }
@@ -916,6 +908,7 @@ priv fn enrich_live_status(s: Server, live: std.json.Value) -> std.json.Value {
                     break
                 }
             }
+            updated = apply_live_file_hw(s.parity, src_id, updated)
             files.push(updated)
         }
         out = put_field(out, "files", isocast.proto.array(files))
@@ -987,9 +980,11 @@ priv fn build_status_reply(s: Server, base: std.json.Value) -> std.json.Value ne
     let out = std.json.object()
     let state = isocast.proto.text(base, "state", "idle")
     out.push("state", isocast.proto.string(state))
+    if build_windows_gpu(s, false) is .Some(wg) { out.push("windows_gpu", wg) }
     if isocast.proto.flag(base, "finalizing", false) { out.push("finalizing", isocast.proto.value(true)) }
     out.push("governor", build_governor_status(s))
     out.push("machine_profile", build_machine_profile_compact(s, false))
+    if load_warning_json(s.parity.load) is .Some(lw) { out.push("load_warning", lw) }
     if !s.ctl.scene.is_empty() { out.push("scene", isocast.proto.string(s.ctl.scene)) }
     if !s.ctl.preview.is_empty() { out.push("preview", isocast.proto.string(s.ctl.preview)) }
     let session = isocast.proto.get(base, "session")
@@ -1055,6 +1050,7 @@ priv fn build_status_reply(s: Server, base: std.json.Value) -> std.json.Value ne
     let bps = program_rate_bps(s.ctl.setup)
     if bps > 0.0 { out.push("program_bytes_per_second", isocast.proto.value(bps)) }
     feature_status(s, mut out)
+    netsrc_status_field(s, mut out)
     out.push("daemon", daemon_build_info(s.cfg))
 
     let alerts_val = isocast.proto.get(audio_status(s, isocast.proto.object([])), "audio_alerts")
@@ -1332,9 +1328,12 @@ priv fn build_doctor_reply(mut s: Server, params: std.json.Value, base: std.json
         }
     }
 
+    append_linux_screen_doctor_checks(s, setup, live, mut checks)
+
     // 5. Device checks (only touches classes present in setup)
     let dev_res = device_checks(s, params, isocast.proto.object([("checks", isocast.proto.array([]))]))
     for row in isocast.proto.items(isocast.proto.get(dev_res, "checks")) { checks.push(row.clone()) }
+    for row in sleeping_display_checks(s, setup) { checks.push(row.clone()) }
 
     // 6. Live media source errors (matches `doctor`: live media source: <id>)
     if live && engine_running(s) {
@@ -1439,7 +1438,11 @@ priv fn build_doctor_reply(mut s: Server, params: std.json.Value, base: std.json
         checks.push(build_video_recovery_check("last finished", s.ctl.last_recovery))
     }
 
-    isocast.proto.object([("machine", machine), ("checks", isocast.proto.array(checks))])
+    let doc = std.json.object()
+    doc.push("machine", machine)
+    doc.push("checks", isocast.proto.array(checks))
+    if build_windows_gpu(s, true) is .Some(wg) { doc.push("windows_gpu", wg) }
+    doc.finish()
 }
 
 priv fn build_debug_status_reply(s: Server, base: std.json.Value) -> std.json.Value needs { Host, std.sys.Fs, mediaio.Storage } {
@@ -1759,6 +1762,7 @@ priv fn build_overview_reply(mut s: Server, caller: isocast.proto.Caller) -> std
     if !s.plan.info.is_empty() || s.plan.queue.held_since_ms().is_some() {
         out.push("cues", build_cues_status(s))
     }
+    append_load_warning_problem(s.parity.load, mut problems)
     out.push("problems", isocast.proto.array(problems))
     let reply = out.finish()
     if !(caller is .LocalPerson { .. }) { return shared_browser_data(reply) }

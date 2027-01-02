@@ -24,6 +24,7 @@
 #include <sys/un.h>
 #include <sys/utsname.h>
 #include "../../isocastd-core/native/relay_spawn.h"
+#include "../../isocastd-core/native/obs_probe_posix.h"
 #include <time.h>
 #include <unistd.h>
 #include <dlfcn.h>
@@ -179,6 +180,22 @@ int32_t iso_tz_offset(int64_t unix_sec) {
 }
 
 uint64_t iso_pid(void) { return getpid(); }
+
+bool iso_stdin_closed(void) {
+    struct pollfd pfd = { .fd = 0, .events = POLLIN, .revents = 0 };
+    int r;
+    do r = poll(&pfd, 1, 0); while (r < 0 && errno == EINTR);
+    if (r < 0) return true;
+    if (r == 0) return false;
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
+    if (pfd.revents & POLLIN) {
+        uint8_t byte = 0;
+        ssize_t n;
+        do n = read(0, &byte, 1); while (n < 0 && errno == EINTR);
+        return n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK);
+    }
+    return false;
+}
 
 void iso_random(uint8_t *dst, size_t len) {
     while (len) {
@@ -1104,6 +1121,13 @@ uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
         pthread_mutex_unlock(&g_oh_lock);
         int wrote = snprintf((char *)dst, cap, "{\"ok\":true}");
         return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    if (n > 15 && memcmp(name, "obs_probe_read:", 15) == 0) {
+        return iso_obs_probe_read(name + 15, n - 15, dst, cap);
+    }
+    if (n == 14 && memcmp(name, "obs_probe_stop", 14) == 0) {
+        iso_obs_probe_stop();
+        return 0;
     }
     if (n == 19 && memcmp(name, "native_relay_status", 19) == 0) {
         return (uint64_t)iso_relay_health_json((char *)dst, cap);

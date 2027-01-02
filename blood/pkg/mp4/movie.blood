@@ -18,6 +18,7 @@ pub struct Movie {
     priv saved_budget: Budget
     priv min_epoch: u64
     priv finished: bool
+    priv interval_ms: u64 = 500
 }
 
 /// Exact flat moov length if finalized now, including pending rows.
@@ -31,6 +32,11 @@ pub fn Movie.rollover_status(m: Movie) -> RolloverStatus {
 
 pub fn Movie.fragments(m: Movie) -> u32 { m.seq }
 pub fn Movie.sample_count(m: Movie) -> u64 { m.samples }
+
+/// Set the automatic fragment duration in milliseconds (clamped to 50..=10000).
+pub fn Movie.set_fragment_interval_ms(mut m: Movie, ms: u64) {
+    m.interval_ms = std.num.min(10_000u64, std.num.max(50u64, ms))
+}
 
 priv fn reset_fragment(mut m: Movie) {
     m.queued = 0; m.header = 24; m.payload = 0
@@ -100,7 +106,7 @@ pub fn Movie.push_sample(mut m: Movie, s: SampleMeta, mut ops: Vec<IoOp>)
     let start = s.dts
     if lane.pending.get_view(0) is .Some(first) { start = first.dts } else { header += 68 }
     let span = s.dts + s.duration.to_u64() - start
-    let due = span >= (lane.track.timescale.to_u64() + 1) / 2
+    let due = span >= (lane.track.timescale.to_u64() * m.interval_ms + 999) / 1000
     let payload = m.payload + s.len.to_u64()
     fragment_size(header, payload)?
     let budget = projection(m, s.track_id, next, s.len.to_u64(), add(m.end, header + 8)?)?
@@ -236,4 +242,30 @@ test "truncated, foreign and overflowing input is a typed failure" {
     assert (try m.push_sample(row(2, 0, 1, 1, false), mut ops)).is_err()
     assert (try m.push_sample(row(1, 0, 1, 0, true), mut ops)).is_err()
     assert m.sample_count() == 0
+}
+
+test "set_fragment_interval_ms clamps to 50..=10000 and controls automatic flush" {
+    let ops: Vec<IoOp> = []
+    let fast = begin(.Isw2, .Mp4, 0, av_tracks(.Mp4)?, mut ops)?
+    fast.set_fragment_interval_ms(1) // clamped to 50 ms = 2400 ticks at 48 kHz
+    let _ = fast.push_sample(row(2, 0, 8, 1000, true), mut ops)?
+    assert fast.fragments() == 0
+    let _ = fast.push_sample(row(2, 1000, 8, 1400, true), mut ops)?
+    assert fast.fragments() == 1
+
+    let ops2: Vec<IoOp> = []
+    let slow = begin(.Isw2, .Mp4, 0, av_tracks(.Mp4)?, mut ops2)?
+    slow.set_fragment_interval_ms(1000) // 1000 ms = 48000 ticks at 48 kHz
+    let _ = slow.push_sample(row(2, 0, 8, 24000, true), mut ops2)?
+    assert slow.fragments() == 0
+    let _ = slow.push_sample(row(2, 24000, 8, 24000, true), mut ops2)?
+    assert slow.fragments() == 1
+
+    let ops3: Vec<IoOp> = []
+    let cap = begin(.Isw2, .Mp4, 0, av_tracks(.Mp4)?, mut ops3)?
+    cap.set_fragment_interval_ms(999_999) // clamped to 10000 ms = 480000 ticks at 48 kHz
+    let _ = cap.push_sample(row(2, 0, 8, 479_999, true), mut ops3)?
+    assert cap.fragments() == 0
+    let _ = cap.push_sample(row(2, 479_999, 8, 1, true), mut ops3)?
+    assert cap.fragments() == 1
 }
