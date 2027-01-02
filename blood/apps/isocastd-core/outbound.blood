@@ -10,6 +10,10 @@ priv struct Outbound {
     feeds: Vec<FeedPipe>, events: std.sync.Channel<FeedUpdate>,
     uploads: std.sync.Channel<ReportUpload>, replies: std.sync.Channel<ReportReply>,
     collect_jobs: std.sync.Channel<ReportCollectJob>, collect_done: std.sync.Channel<ReportCollectDone>,
+    emotes: Vec<EmotePipe>, emote_done: std.sync.Channel<EmoteReply>,
+    emote_dns_jobs: std.sync.Channel<EmoteDnsJob>, emote_dns_done: std.sync.Channel<EmoteDnsReply>,
+    emote_dns_active: Atomic<u64>,
+    roots_rev: Atomic<u64> = Atomic.new(0u64),
     loopback_ca: str = "",
 }
 
@@ -18,9 +22,17 @@ priv fn outbound() -> Outbound {
     for _ in 0..16 {
         feeds.push_linear(FeedPipe { live: Atomic.new(0u64), jobs: std.sync.Channel.new<FeedJob>(1) })
     }
+    let emotes = Vec.new_linear<EmotePipe>()
+    for _ in 0..EMOTE_WORKERS {
+        emotes.push_linear(EmotePipe { jobs: std.sync.Channel.new<EmoteJob>(1) })
+    }
     Outbound { feeds, events: std.sync.Channel.new<FeedUpdate>(256),
         uploads: std.sync.Channel.new<ReportUpload>(1), replies: std.sync.Channel.new<ReportReply>(1),
-        collect_jobs: std.sync.Channel.new<ReportCollectJob>(1), collect_done: std.sync.Channel.new<ReportCollectDone>(1) }
+        collect_jobs: std.sync.Channel.new<ReportCollectJob>(1), collect_done: std.sync.Channel.new<ReportCollectDone>(1),
+        emotes, emote_done: std.sync.Channel.new<EmoteReply>(EMOTE_WORKERS),
+        emote_dns_jobs: std.sync.Channel.new<EmoteDnsJob>(1),
+        emote_dns_done: std.sync.Channel.new<EmoteDnsReply>(2),
+        emote_dns_active: Atomic.new(0u64) }
 }
 
 priv fn stop_outbound(bus: Outbound) {
@@ -32,10 +44,16 @@ priv fn stop_outbound(bus: Outbound) {
         pipes[i].jobs.close()
     }
     bus.events.close()
+    let epipes: [EmotePipe] = bus.emotes.view_of()
+    for i in 0..epipes.len { epipes[i].jobs.close() }
+    bus.emote_done.close()
+    bus.emote_dns_active.store(0, .Release)
+    bus.emote_dns_jobs.close()
+    bus.emote_dns_done.close()
 }
 
 priv fn free_outbound(move bus: Outbound) {
-    let Outbound { feeds, events, uploads, replies, collect_jobs, collect_done, .. } = move bus
+    let Outbound { feeds, events, uploads, replies, collect_jobs, collect_done, emotes, emote_done, emote_dns_jobs, emote_dns_done, .. } = move bus
     Vec.drain_with(move feeds) { move f =>
         let FeedPipe { jobs, .. } = move f
         std.sync.Channel.release(move jobs)
@@ -45,6 +63,13 @@ priv fn free_outbound(move bus: Outbound) {
     std.sync.Channel.release(move replies)
     std.sync.Channel.release(move collect_jobs)
     std.sync.Channel.release(move collect_done)
+    Vec.drain_with(move emotes) { move p =>
+        let EmotePipe { jobs } = move p
+        std.sync.Channel.release(move jobs)
+    }
+    std.sync.Channel.release(move emote_done)
+    std.sync.Channel.release(move emote_dns_jobs)
+    std.sync.Channel.release(move emote_dns_done)
 }
 
 priv struct WebTarget {
@@ -316,20 +341,24 @@ priv fn connect_slice(now: u64, due: u64, remaining_addrs: u64) -> u64 {
     now+std.num.min(left, share)
 }
 
-priv fn web_connect(mut io: reactor.Loop, target: WebTarget, bus: Outbound, job: FeedJob, due: u64)
-    -> u64 needs { Host, std.sys.Dns, reactor.Reactor } fails { Fault } {
+priv fn web_resolve(target: WebTarget) -> Vec<str> needs { std.sys.Dns } fails { Fault } {
     let bad = fault("connection failed")
     // Pin localhost rather than relying on DNS for the plaintext exception.
     let resolved: Vec<str> = if target.host == "localhost" { ["127.0.0.1", "::1"] }
         else if (try std.sys.SocketAddr.parse_ip(target.host, target.port)).is_ok() { [target.host.clone()] }
         else { std.sys.Dns.resolve(target.host) ?? fail bad }
-    let addresses = order_addresses(resolved)
+    order_addresses(resolved)
+}
+
+priv fn web_connect_addrs(mut io: reactor.Loop, addresses: [str], port: u16, bus: Outbound, job: FeedJob, due: u64)
+    -> u64 needs { Host, reactor.Reactor } fails { Fault } {
+    let bad = fault("connection failed")
     let events = [reactor.Event.Timeout; 8]
-    for i in 0..addresses.len() {
+    for i in 0..addresses.len {
         let now = micros()
         if web_cancelled(bus, job) || now >= due { fail bad }
-        let attempt_due = connect_slice(now, due, addresses.len()-i)
-        let fd = reactor.Reactor.connect_tcp(mut io, addresses[i], target.port, .{}) ?? continue
+        let attempt_due = connect_slice(now, due, addresses.len-i)
+        let fd = reactor.Reactor.connect_tcp(mut io, addresses[i], port, .{}) ?? continue
         let closed = false
         while !closed && micros() < attempt_due && !web_cancelled(bus, job) {
             let n = reactor.Reactor.poll(mut io, 50, mut events) ?? fail bad
@@ -373,11 +402,21 @@ priv fn web_receive(mut r: WebResponse, mut feed: FeedSession, data: [u8], bus: 
 // on the worker. A POST is never retried, even after a partial write.
 priv fn web_exchange(bus: Outbound, wake: reactor.Waker, target: WebTarget, request: [u8], mut feed: FeedSession)
     -> WebResponse needs { Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Fs } fails { Fault } {
-    let bad = fault("web transport unavailable")
     let serial = feed.job.serial
+    let total_us = if serial == 0 { 300000000u64 } else { 10000000u64 }
+    let connect_us = if serial == 0 { 15000000u64 } else { 5000000u64 }
+    let limit = if serial == 0 { 65536u64 } else { 1048576u64 }
     let start = micros()
-    let deadline = start+(if serial == 0 { 300000000u64 } else { 10000000u64 })
-    let due = start+(if serial == 0 { 15000000u64 } else { 5000000u64 })
+    let addresses = web_resolve(target)?
+    web_exchange_addrs(bus, wake, target, addresses.view_of(), request, mut feed, start, connect_us, total_us, limit)?
+}
+
+priv fn web_exchange_addrs(bus: Outbound, wake: reactor.Waker, target: WebTarget, addresses: [str],
+    request: [u8], mut feed: FeedSession, start: u64, connect_us: u64, total_us: u64, limit: u64)
+    -> WebResponse needs { Host, reactor.Reactor, tlsx.Tls, std.sys.TlsRoots, std.sys.Fs } fails { Fault } {
+    let bad = fault("web transport unavailable")
+    let deadline = start+total_us
+    let due = start+connect_us
     let io = reactor.Reactor.open(reactor.Config { max_conns: 4 }) ?? fail bad
     defer reactor.Reactor.close(move io)
     let connections = Vec.new_linear<tlsx.Conn>()
@@ -386,9 +425,9 @@ priv fn web_exchange(bus: Outbound, wake: reactor.Waker, target: WebTarget, requ
         let conn = web_tls(target, bus.loopback_ca)?
         connections.push_linear(move conn)
     }
-    let fd = web_connect(mut io, target, bus, feed.job, due)?
+    let fd = web_connect_addrs(mut io, addresses, target.port, bus, feed.job, due)?
     defer { reactor.Reactor.close_handle(mut io, fd) ?? () }
-    let r = WebResponse { limit: if serial == 0 { 65536 } else { 1048576 } }
+    let r = WebResponse { limit }
     let ready = !target.secure
     let wire = ipc.Outbox.new(32768) ?? fail bad
     let buf = Vec.zeroed_u8(16384)
@@ -477,4 +516,48 @@ priv fn web_exchange(bus: Outbound, wake: reactor.Waker, target: WebTarget, requ
         reactor.Reactor.set_interest(mut io, fd, if pending { .ReadWrite } else { .Read }) ?? fail bad
     }
     fail bad
+}
+
+test "restricted report collection aborts when shared folder generation changes" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        std.sys.Fs.make_dir_all("/out")?
+        let live = Atomic.new(2u64)
+        let restricted = ReportCollectJob {
+            preview: false, is_person: false, roots_rev: 1,
+            out_dir: "/out", os: "linux", version: "0.0.19",
+            from_preview: true, cached_files: [("ISSUE.md", "# Report\n")],
+        }
+        let stale_done = run_report_collect_with(mut restricted, live)
+        assert stale_done.roots_changed && stale_done.error == REPORT_ROOTS_CHANGED && stale_done.archive.is_empty()
+        assert (try mediaio.Storage.list_dir("/out")).is_err()
+
+        // Local person reports are unaffected by shared folder generation changes.
+        let person = ReportCollectJob {
+            preview: false, is_person: true, roots_rev: 1,
+            out_dir: "/out", os: "linux", version: "0.0.19",
+            from_preview: true, cached_files: [("ISSUE.md", "# Report\n")],
+        }
+        let ok_done = run_report_collect_with(mut person, live)
+        assert !ok_done.roots_changed && ok_done.error.is_empty() && !ok_done.archive.is_empty()
+
+        // finish_report_collect refuses to publish a restricted preview after a generation change.
+        let s = migrated_cover_test_server(
+            r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":20},"sources":[],"scenes":[],"recording":{"folder":"/recs"}}"#,
+            Paths { os: "linux", dir: "/state", setup: "/state/live.json", cover: "/state/cover.json" },
+        )?
+        s.demand.roots_rev = 2
+        s.report_job = ReportCollectState { active: true, client: 0, is_person: false, roots_rev: 1 }
+        finish_report_collect(mut s, ReportCollectDone {
+            preview: true, owner: "mcp:test", issue: "# Report\n", version: "0.0.19", os: "linux",
+            files: [("ISSUE.md", "# Report\n")],
+        })
+        assert s.previews.is_empty() && !s.report_job.active
+
+        s.report_job = ReportCollectState { active: true, client: 0, is_person: true, roots_rev: 1 }
+        finish_report_collect(mut s, ReportCollectDone {
+            preview: true, owner: "local", issue: "# Report\n", version: "0.0.19", os: "linux",
+            files: [("ISSUE.md", "# Report\n")],
+        })
+        assert s.previews.len() == 1 && !s.report_job.active
+    }
 }

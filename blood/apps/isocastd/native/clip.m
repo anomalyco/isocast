@@ -95,7 +95,7 @@ typedef struct {
     AVURLAsset *asset;
     IsoClipFile *file;
     AVAssetReader *reader;
-    AVAssetReaderTrackOutput *output;
+    AVAssetReaderOutput *output;
     id<IsoSampleSource> custom;
     CMSampleBufferRef next;
     dispatch_queue_t q;
@@ -150,6 +150,7 @@ typedef struct {
     info.contentType = type;
     info.contentLength = size;
     info.byteRangeAccessSupported = YES;
+    info.entireLengthAvailableOnDemand = YES;
     AVAssetResourceLoadingDataRequest *data = request.dataRequest;
     if (data) {
         off_t pos = data.currentOffset;
@@ -165,16 +166,23 @@ typedef struct {
                 return YES;
             }
             @autoreleasepool {
-                uint8_t bytes[65536];
-                size_t n = (size_t)MIN(end-pos, (off_t)sizeof(bytes));
-                ssize_t got = pread(fd, bytes, n, pos);
-                if (got < 0 && errno == EINTR) continue;
-                if (got <= 0) {
-                    [request finishLoadingWithError:[NSError errorWithDomain:NSPOSIXErrorDomain
-                        code:got < 0 ? errno : EIO userInfo:nil]];
+                size_t n = (size_t)MIN(end-pos, (off_t)262144);
+                void *buf = malloc(n);
+                if (!buf) {
+                    [request finishLoadingWithError:[NSError errorWithDomain:NSPOSIXErrorDomain code:ENOMEM userInfo:nil]];
                     return YES;
                 }
-                [data respondWithData:[NSData dataWithBytes:bytes length:(NSUInteger)got]];
+                ssize_t got;
+                do {
+                    got = pread(fd, buf, n, pos);
+                } while (got < 0 && errno == EINTR);
+                if (got <= 0) {
+                    int err = got < 0 ? errno : EIO;
+                    free(buf);
+                    [request finishLoadingWithError:[NSError errorWithDomain:NSPOSIXErrorDomain code:err userInfo:nil]];
+                    return YES;
+                }
+                [data respondWithData:[NSData dataWithBytesNoCopy:buf length:(NSUInteger)got freeWhenDone:YES]];
                 pos += got;
             }
         }
@@ -494,6 +502,107 @@ static void clipCancelJob(IsoClipJob * __strong *slot) {
     }
 }
 
+static BOOL clipNumericSeconds(CMTime time, double *out) {
+    if (!CMTIME_IS_NUMERIC(time) || time.timescale <= 0) return NO;
+    double secs = (double)time.value / (double)time.timescale;
+    if (!isfinite(secs)) return NO;
+    *out = secs;
+    return YES;
+}
+
+// Display size and origin-normalised transform for a video track whose
+// preferredTransform is not identity (e.g. rotated portrait phone clips),
+// matching crates/isocast-platform-macos/src/media.rs.
+static BOOL clipDisplayTransform(CGSize size, CGAffineTransform t,
+                                 uint32_t *outW, uint32_t *outH, CGAffineTransform *outT) {
+    double vals[8] = { size.width, size.height, t.a, t.b, t.c, t.d, t.tx, t.ty };
+    for (int i = 0; i < 8; ++i) {
+        if (!isfinite(vals[i])) return NO;
+    }
+    if (size.width <= 0.0 || size.height <= 0.0) return NO;
+    if (fabs(t.a - 1.0) < 1e-6 && fabs(t.b) < 1e-6 &&
+        fabs(t.c) < 1e-6 && fabs(t.d - 1.0) < 1e-6) {
+        return NO;
+    }
+    double det = t.a * t.d - t.b * t.c;
+    if (!isfinite(det) || fabs(det) < 1e-6) return NO;
+    double cx[4] = { 0.0, size.width, 0.0, size.width };
+    double cy[4] = { 0.0, 0.0, size.height, size.height };
+    double minX = INFINITY, maxX = -INFINITY, minY = INFINITY, maxY = -INFINITY;
+    for (int i = 0; i < 4; ++i) {
+        double px = t.a * cx[i] + t.c * cy[i] + t.tx;
+        double py = t.b * cx[i] + t.d * cy[i] + t.ty;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+    }
+    double w = round(maxX - minX);
+    double h = round(maxY - minY);
+    if (!isfinite(w) || !isfinite(h) || w < 1.0 || w > 8192.0 || h < 1.0 || h > 8192.0) {
+        return NO;
+    }
+    t.tx -= minX;
+    t.ty -= minY;
+    *outW = (uint32_t)w;
+    *outH = (uint32_t)h;
+    *outT = t;
+    return YES;
+}
+
+static AVAssetReaderOutput *clipRotatedOutput(AVAsset *asset, AVAssetTrack *track,
+                                              NSDictionary *settings, uint32_t width,
+                                              uint32_t height, CGAffineTransform transform) {
+    @try {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    CMTimeRange trackRange = track.timeRange;
+    CMTime assetDur = asset.duration;
+    float fps = track.nominalFrameRate;
+#pragma clang diagnostic pop
+    double trStart = 0.0, trDur = 0.0, aDur = 0.0;
+    BOOL hasStart = clipNumericSeconds(trackRange.start, &trStart);
+    CMTime start = (hasStart && trStart < 0.0) ? trackRange.start : CMTimeMake(0, 1);
+    double startS = (hasStart && trStart < 0.0) ? trStart : 0.0;
+    if (!clipNumericSeconds(trackRange.duration, &trDur) || trDur < 0.0) trDur = 0.0;
+    if (!clipNumericSeconds(assetDur, &aDur) || aDur < 0.0) aDur = 0.0;
+    double trackEndS = (hasStart ? trStart : 0.0) + trDur;
+    double endS = trackEndS > aDur ? trackEndS : aDur;
+    double spanS = endS - startS;
+    if (spanS < 1.0 / 240.0) spanS = 1.0 / 240.0;
+    if (spanS > 86400.0 * 7.0) spanS = 86400.0 * 7.0;
+    CMTimeRange range = CMTimeRangeMake(start, CMTimeMake((int64_t)ceil(spanS * 1000000000.0), 1000000000));
+    CMTime frameDur = (isfinite(fps) && fps >= 1.0f && fps <= 1000.0f)
+        ? CMTimeMake(1000, (int32_t)llround((double)fps * 1000.0))
+        : CMTimeMake(1, 30);
+
+    AVMutableVideoCompositionLayerInstruction *layer =
+        [AVMutableVideoCompositionLayerInstruction videoCompositionLayerInstructionWithAssetTrack:track];
+    if (!layer) return nil;
+    [layer setTransform:transform atTime:start];
+    AVMutableVideoCompositionInstruction *inst =
+        [AVMutableVideoCompositionInstruction videoCompositionInstruction];
+    if (!inst) return nil;
+    inst.timeRange = range;
+    inst.layerInstructions = @[layer];
+    AVMutableVideoComposition *comp = [AVMutableVideoComposition videoComposition];
+    if (!comp) return nil;
+    comp.renderSize = CGSizeMake((CGFloat)width, (CGFloat)height);
+    comp.frameDuration = frameDur;
+    if (track.trackID != 0) comp.sourceTrackIDForFrameTiming = track.trackID;
+    comp.instructions = @[inst];
+    AVAssetReaderVideoCompositionOutput *out =
+        [AVAssetReaderVideoCompositionOutput assetReaderVideoCompositionOutputWithVideoTracks:@[track]
+                                                                               videoSettings:settings];
+    if (!out) return nil;
+    out.videoComposition = comp;
+    return out;
+    } @catch (NSException *ex) {
+        (void)ex;
+        return nil;
+    }
+}
+
 static BOOL trackStartWithJob(IsoTrack *t, IsoClipJob *job) {
     pthread_mutex_lock(&job->mu);
     BOOL dead = job->cancelled;
@@ -501,7 +610,22 @@ static BOOL trackStartWithJob(IsoTrack *t, IsoClipJob *job) {
     if (dead) return NO;
 
     AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:t->track.asset error:NULL];
-    AVAssetReaderTrackOutput *output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:t->track outputSettings:t->settings];
+    AVAssetReaderOutput *output = nil;
+    if ([t->track.mediaType isEqualToString:AVMediaTypeVideo]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        CGSize nat = t->track.naturalSize;
+        CGAffineTransform pref = t->track.preferredTransform;
+#pragma clang diagnostic pop
+        uint32_t rw = 0, rh = 0;
+        CGAffineTransform norm = CGAffineTransformIdentity;
+        if (clipDisplayTransform(nat, pref, &rw, &rh, &norm)) {
+            output = clipRotatedOutput(t->track.asset, t->track, t->settings, rw, rh, norm);
+        }
+    }
+    if (!output) {
+        output = [AVAssetReaderTrackOutput assetReaderTrackOutputWithTrack:t->track outputSettings:t->settings];
+    }
     output.alwaysCopiesSampleData = NO;
     if (!reader || !output || ![reader canAddOutput:output]) return NO;
     [reader addOutput:output];
@@ -908,11 +1032,23 @@ static void clipRunJob(IsoClipJob *j) {
                         IsoTrack *v = nil;
                         BOOL vok = YES;
                         if (vTrack) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
                             CGSize sz = vTrack.naturalSize;
+                            CGAffineTransform pref = vTrack.preferredTransform;
+#pragma clang diagnostic pop
                             double fw = fabs(sz.width);
                             double fh = fabs(sz.height);
+                            double resW = fw, resH = fh;
+                            uint32_t rw = 0, rh = 0;
+                            CGAffineTransform norm = CGAffineTransformIdentity;
+                            if (clipDisplayTransform(sz, pref, &rw, &rh, &norm) &&
+                                (double)rw * (double)rh > resW * resH) {
+                                resW = (double)rw;
+                                resH = (double)rh;
+                            }
                             if (fw > 0.0 && fh > 0.0 && fw <= 8192.0 && fh <= 8192.0) {
-                                size_t need = (size_t)ceil(fw) * (size_t)ceil(fh) * 4u * 2u;
+                                size_t need = (size_t)ceil(resW) * (size_t)ceil(resH) * 4u * 2u;
                                 if (!clipVideoReserve(need)) {
                                     j->oom = YES;
                                     vok = NO;

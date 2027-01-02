@@ -75,10 +75,18 @@ priv struct ReportCollectJob {
     secrets: ReportSecrets = ReportSecrets {},
     hmac_key: [u8; 32] = [0u8; 32],
     log_target_seq: u64 = 0,
+    roots_rev: u64 = 0,
+}
+
+priv const REPORT_ROOTS_CHANGED: str = "bug_report: shared folders changed; retry"
+
+priv fn report_roots_stale(job: ReportCollectJob, live_roots_rev: Atomic<u64>) -> bool {
+    !job.is_person && live_roots_rev.load(.Acquire) != job.roots_rev
 }
 
 priv struct ReportCollectDone {
     error: str = "",
+    roots_changed: bool = false,
     preview: bool = false,
     submit: bool = false,
     strict: bool = false,
@@ -97,6 +105,8 @@ priv struct ReportCollectState {
     client: u64 = 0,
     id: std.json.Value = .Null,
     submit: bool = false,
+    is_person: bool = false,
+    roots_rev: u64 = 0,
     pending: Option<ReportCollectJob> = .None,
 }
 
@@ -1146,12 +1156,14 @@ priv fn collect_macos_crashes(mut acc: BundleAcc, mut rr: ReportRedactor, home: 
 }
 
 priv fn gather_dir_manifests(
-    dir: mediaio.Dir, mut seen_hashes: std.BTreeSet<str>,
-    mut found: Vec<(str, str)>, mut omitted: Vec<str>, deadline_us: u64,
+    dir: mediaio.Dir, job: ReportCollectJob, live_roots_rev: Atomic<u64>,
+    mut seen_hashes: std.BTreeSet<str>, mut found: Vec<(str, str)>,
+    mut omitted: Vec<str>, deadline_us: u64,
 ) needs { Host, mediaio.Storage } {
+    if report_roots_stale(job, live_roots_rev) { return }
     let names: Vec<str> = []
     for item in mediaio.Storage.list_dir_at(dir) ?? [] {
-        if micros() >= deadline_us { return }
+        if micros() >= deadline_us || report_roots_stale(job, live_roots_rev) { return }
         if (item.kind is .File) && item.name.ends_with(".session.json") && safe_entry_name(item.name) {
             names.push(item.name.clone())
         }
@@ -1159,7 +1171,7 @@ priv fn gather_dir_manifests(
     names.sort()
     let i = names.len()
     while i > 0 && found.len() < REPORT_MAX_MANIFEST_CANDS {
-        if micros() >= deadline_us { return }
+        if micros() >= deadline_us || report_roots_stale(job, live_roots_rev) { return }
         i -= 1
         let leaf = names[i]
         match read_dir_file_bounded(dir, leaf, REPORT_MAX_FILE, false) {
@@ -1180,7 +1192,8 @@ priv fn gather_dir_manifests(
 // Resolve, authorize, and strictly open manifest folders on the worker (never
 // on the control loop). Plugin reports omit manifests entirely. Descendants
 // are read strictly through directory handles (no symlink traversal).
-priv fn collect_manifests(mut acc: BundleAcc, mut rr: ReportRedactor, job: ReportCollectJob, deadline_us: u64)
+priv fn collect_manifests(mut acc: BundleAcc, mut rr: ReportRedactor, job: ReportCollectJob,
+    live_roots_rev: Atomic<u64>, deadline_us: u64)
     needs { Host, std.sys.Fs, mediaio.Storage } {
     if !job.plugin_id.is_empty() || job.manifest_folders.is_empty() { return }
     let win = job.os == "windows"
@@ -1188,6 +1201,7 @@ priv fn collect_manifests(mut acc: BundleAcc, mut rr: ReportRedactor, job: Repor
     let seen_hashes = std.BTreeSet.new<str>()
     let found: Vec<(str, str)> = []
     for cand in job.manifest_folders {
+        if report_roots_stale(job, live_roots_rev) { return }
         if seen_dirs.len() >= REPORT_MAX_MANIFEST_PINS { break }
         if micros() >= deadline_us {
             acc.omitted.push("manifests/: collection time limit reached")
@@ -1202,10 +1216,11 @@ priv fn collect_manifests(mut acc: BundleAcc, mut rr: ReportRedactor, job: Repor
         seen_dirs.push(canon.clone())
         let dir = mediaio.Storage.open_dir_strict(canon) ?? continue
         defer mediaio.Storage.close_dir(move dir) ?? ()
-        gather_dir_manifests(dir, mut seen_hashes, mut found, mut acc.omitted, deadline_us)
+        gather_dir_manifests(dir, job, live_roots_rev, mut seen_hashes, mut found, mut acc.omitted, deadline_us)
+        if report_roots_stale(job, live_roots_rev) { return }
         let subs: Vec<str> = []
         for item in mediaio.Storage.list_dir_at(dir) ?? [] {
-            if micros() >= deadline_us { break }
+            if micros() >= deadline_us || report_roots_stale(job, live_roots_rev) { break }
             if (item.kind is .Dir) && safe_entry_name(item.name) {
                 subs.push(item.name.clone())
             }
@@ -1214,6 +1229,7 @@ priv fn collect_manifests(mut acc: BundleAcc, mut rr: ReportRedactor, job: Repor
         let si = subs.len()
         let opened = 0u64
         while si > 0 && opened < 10 && found.len() < REPORT_MAX_MANIFEST_CANDS {
+            if report_roots_stale(job, live_roots_rev) { return }
             if micros() >= deadline_us {
                 acc.omitted.push("manifests/: collection time limit reached")
                 break
@@ -1222,9 +1238,10 @@ priv fn collect_manifests(mut acc: BundleAcc, mut rr: ReportRedactor, job: Repor
             let sub = mediaio.Storage.open_sub_dir(dir, subs[si]) ?? continue
             defer mediaio.Storage.close_dir(move sub) ?? ()
             opened += 1
-            gather_dir_manifests(sub, mut seen_hashes, mut found, mut acc.omitted, deadline_us)
+            gather_dir_manifests(sub, job, live_roots_rev, mut seen_hashes, mut found, mut acc.omitted, deadline_us)
         }
     }
+    if report_roots_stale(job, live_roots_rev) { return }
     found.sort_by { a, b => b.0.cmp(a.0) }
     let count = std.num.min(10u64, found.len())
     for i in 0..count {
@@ -1341,12 +1358,14 @@ priv fn compact_triage(triage_in: std.json.Value, state: std.json.Value) -> std.
     t
 }
 
-priv fn write_report_zip(job: ReportCollectJob, files: [(str, str)]) -> Result<(str, Vec<u8>), str>
-    needs { Host, std.sys.Fs, mediaio.Storage } {
+priv fn write_report_zip(job: ReportCollectJob, files: [(str, str)], live_roots_rev: Atomic<u64>)
+    -> Result<(str, Vec<u8>), str> needs { Host, std.sys.Fs, mediaio.Storage } {
+    if report_roots_stale(job, live_roots_rev) { return .Err(REPORT_ROOTS_CHANGED) }
     let bytes = report_archive(files)
     if !verify_report_archive(bytes, files) {
         return .Err("bug_report: archive verification failed")
     }
+    if report_roots_stale(job, live_roots_rev) { return .Err(REPORT_ROOTS_CHANGED) }
     let dir = job.out_dir.clone()
     if job.create_dir {
         std.sys.Fs.make_dir_all(dir) ?? return .Err("out: cannot create folder")
@@ -1360,6 +1379,7 @@ priv fn write_report_zip(job: ReportCollectJob, files: [(str, str)]) -> Result<(
     Host.random(mut nonce)
     let name = "isocast-report-${format_launch_stamp(Host.wall())}-${job.pid}-${std.enc.hex_str(nonce)}.zip"
     let path = if job.os == "windows" { "$dir\\$name" } else { "$dir/$name" }
+    if report_roots_stale(job, live_roots_rev) { return .Err(REPORT_ROOTS_CHANGED) }
     let file = mediaio.Storage.open(path, .{ mode: .CreateNew, no_follow_any: true, file_mode: 0o600 })
         ?? return .Err("out: cannot create archive")
     let wrote = try mediaio.Storage.write_at(mut file, 0, bytes)
@@ -1369,6 +1389,7 @@ priv fn write_report_zip(job: ReportCollectJob, files: [(str, str)]) -> Result<(
         std.sys.Fs.remove(path) ?? ()
         return .Err("out: archive write failed")
     }
+    if report_roots_stale(job, live_roots_rev) { return .Err(REPORT_ROOTS_CHANGED) }
     .Ok((path, bytes))
 }
 
@@ -1382,6 +1403,12 @@ priv fn verify_bundle_entries_clean(rs: ReportSecrets, files: [(str, str)]) -> b
 
 priv fn run_report_collect(mut job: ReportCollectJob) -> ReportCollectDone
     needs { Host, std.sys.Fs, mediaio.Storage } {
+    let live = Atomic.new(job.roots_rev)
+    run_report_collect_with(mut job, live)
+}
+
+priv fn run_report_collect_with(mut job: ReportCollectJob, live_roots_rev: Atomic<u64>) -> ReportCollectDone
+    needs { Host, std.sys.Fs, mediaio.Storage } {
     let rr = ReportRedactor {
         rs: std.mem.replace(mut job.secrets, ReportSecrets {}),
         home: job.home.clone(),
@@ -1391,6 +1418,9 @@ priv fn run_report_collect(mut job: ReportCollectJob) -> ReportCollectDone
     }
     std.mem.volatile_zero(mut job.hmac_key)
     defer wipe_report_redactor(mut rr)
+    if report_roots_stale(job, live_roots_rev) {
+        return ReportCollectDone { error: REPORT_ROOTS_CHANGED, roots_changed: true }
+    }
 
     if job.from_preview {
         let files = std.mem.replace(mut job.cached_files, [])
@@ -1402,9 +1432,9 @@ priv fn run_report_collect(mut job: ReportCollectJob) -> ReportCollectDone
             if row.0 == "ISSUE.md" { issue = row.1.clone() }
         }
         if issue.is_empty() { return ReportCollectDone { error: "bug_report: invalid cached preview" } }
-        let (path, zip) = match write_report_zip(job, files.view_of()) {
+        let (path, zip) = match write_report_zip(job, files.view_of(), live_roots_rev) {
             .Ok(pair) => pair,
-            .Err(msg) => return ReportCollectDone { error: msg },
+            .Err(msg) => return ReportCollectDone { roots_changed: msg == REPORT_ROOTS_CHANGED, error: msg },
         }
         return ReportCollectDone {
             preview: false, submit: job.submit, strict: job.strict, owner: job.owner.clone(),
@@ -1574,8 +1604,14 @@ priv fn run_report_collect(mut job: ReportCollectJob) -> ReportCollectDone
         }
     }
 
+    if report_roots_stale(job, live_roots_rev) {
+        return ReportCollectDone { error: REPORT_ROOTS_CHANGED, roots_changed: true }
+    }
     if !is_plugin && !job.manifest_folders.is_empty() && micros() < deadline_us {
-        collect_manifests(mut acc, mut rr, job, deadline_us)
+        collect_manifests(mut acc, mut rr, job, live_roots_rev, deadline_us)
+        if report_roots_stale(job, live_roots_rev) {
+            return ReportCollectDone { error: REPORT_ROOTS_CHANGED, roots_changed: true }
+        }
     }
 
     // If a collected log or manifest taught a new credential during this run,
@@ -1789,15 +1825,18 @@ priv fn run_report_collect(mut job: ReportCollectJob) -> ReportCollectDone
     if !verify_bundle_entries_clean(rr.rs, acc.files.view_of()) {
         return ReportCollectDone { error: "bug_report: redaction failed" }
     }
+    if report_roots_stale(job, live_roots_rev) {
+        return ReportCollectDone { error: REPORT_ROOTS_CHANGED, roots_changed: true }
+    }
     if job.preview {
         return ReportCollectDone {
             preview: true, submit: false, strict: job.strict, owner: job.owner.clone(),
             issue, version, os: os_label, files: acc.files, redaction,
         }
     }
-    let (path, zip) = match write_report_zip(job, acc.files.view_of()) {
+    let (path, zip) = match write_report_zip(job, acc.files.view_of(), live_roots_rev) {
         .Ok(pair) => pair,
-        .Err(msg) => return ReportCollectDone { error: msg },
+        .Err(msg) => return ReportCollectDone { roots_changed: msg == REPORT_ROOTS_CHANGED, error: msg },
     }
     ReportCollectDone {
         preview: false, submit: job.submit, strict: job.strict, owner: job.owner.clone(),
@@ -1820,7 +1859,7 @@ priv fn report_collect_worker(bus: Outbound, logs: LogBus, wake: reactor.Waker)
                 let _ = Host.sleep_until(Host.now_ticks().saturating_add(mediatime.TICKS_PER_SEC / 200))
             }
         }
-        let done = run_report_collect(mut job)
+        let done = run_report_collect_with(mut job, bus.roots_rev)
         let _ = bus.collect_done.try_send(done)
         reactor.Reactor.signal(wake) ?? ()
     }

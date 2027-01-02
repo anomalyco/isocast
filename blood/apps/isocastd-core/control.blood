@@ -24,7 +24,7 @@ priv struct Server {
     previous_abnormal: Vec<std.json.Value> = [], interrupted_streams: Vec<std.json.Value> = [],
     pick: Option<isocast.proto.Request> = .None,
     accounts: Accounts = Accounts {}, auto_srt: bool = false,
-    inputs: Vec<(str, u32)> = [], capture_modes: Vec<(str, u8)> = [], media_errors: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(), source_sizes: std.BTreeMap<str, (u32, u32)> = std.BTreeMap.new<str, (u32, u32)>(), source_sigs: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(), exclusions: Vec<(str, str)> = [],
+    inputs: Vec<(str, u32)> = [], capture_modes: Vec<(str, u8)> = [], media_errors: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(), media_sigs: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(), source_sizes: std.BTreeMap<str, (u32, u32)> = std.BTreeMap.new<str, (u32, u32)>(), source_sigs: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(), exclusions: Vec<(str, str)> = [],
     vst_bypassed: bool = false, vst_since: u64 = 0, alerts: AlertState = AlertState {}, dirty: bool = false, setup_retry: u64 = 0, progress_at: u64 = 0, idle_until: u64 = 0,
     dns: BrowserDns = BrowserDns {},
     page_files: Vec<BrowserFile> = [], page_files_dirty: bool = false, plugin_pages_dirty: bool = false,
@@ -198,6 +198,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 if s.ctl.session.is_none() { cache_validated_volume(mut s) }
                 if !s.key.expose().is_empty() && !s.ctl.keys.contains("main") { s.ctl.keys.push("main") }
                 prune_source_sizes(mut s.source_sizes, mut s.source_sigs, s.ctl.setup)
+                prune_input_states(mut s)
                 prune_hotkey_holds(mut s)
                 refresh_hotkeys(mut s, false)
                 if method != "debug_set" { sync_developer_after_save(mut s) }
@@ -212,11 +213,13 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 // manifest warning for every already-failed source.
                 let first_manifest = manifest.clone()
                 if s.ctl.session.take() is .Some(current) {
-                    for (id, state) in s.inputs {
-                        let reason = input_problem(state)
-                        if state == 6 || reason.is_empty() || state == 9 || is_win_app_exit(s, id, state) { continue }
-                        track_manifest_losses(mut current.manifest, id, state, 0.0)
-                        let _ = isocast.proto.push_manifest_warning(mut current.manifest, "$id: $reason")
+                    if !s.reopen {
+                        for (id, state) in s.inputs {
+                            let reason = input_reason(s, id, state)
+                            if state == 6 || reason.is_empty() || state == 9 || is_win_app_exit(s, id, state) { continue }
+                            track_manifest_losses(mut current.manifest, id, state, 0.0)
+                            let _ = isocast.proto.push_manifest_warning(mut current.manifest, "$id: $reason")
+                        }
                     }
                     for mf in missing_plugin_filters(s.ctl.setup, s.extensions, s.plugin_issues) {
                         let _ = isocast.proto.push_manifest_warning(mut current.manifest, missing_filter_warning(mf))
@@ -270,7 +273,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 if s.ctl.session.take() is .Some(session) {
                     if session.next.take() is .Some(next_plan) {
                         for (id, state) in s.inputs {
-                            let reason = input_problem(state)
+                            let reason = input_reason(s, id, state)
                             if state == 6 || reason.is_empty() || state == 9 { continue }
                             let _ = isocast.proto.push_manifest_warning(mut next_plan.manifest, "$id: $reason")
                         }
@@ -487,7 +490,7 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 18], 
                 }
             }
             for (id, state) in s.inputs {
-                let problem = input_problem(state)
+                let problem = input_reason(s, id, state)
                 if state == 6 || problem.is_empty() || state == 9 { continue }
                 let _ = isocast.proto.push_manifest_warning(mut plan.manifest, "$id: $problem")
             }
@@ -578,7 +581,7 @@ priv fn message(mut s: Server, msg: Notice)
                 s.ctl.session = .Some(current)
             }
         },
-        .ManifestFailed(take) => {
+        .ManifestFailed { take, .. } => {
             if s.ctl.session.take() is .Some(current) {
                 if current.manifest.take_index == take {
                     let _ = isocast.proto.push_manifest_warning(mut current.manifest, "Recording manifest update failed; check free space and folder permissions")
