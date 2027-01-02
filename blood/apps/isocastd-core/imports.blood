@@ -95,7 +95,8 @@ priv fn obs_resolve_path_for(s: Server, caller: isocast.proto.Caller, raw: str, 
         }
         let final_path = std.sys.Fs.resolve(resolved) ?? fail isocast.proto.invalid("$field: OBS file or folder not found")
         if (try isocast.library.validate_local_path(final_path, win)).is_err() ||
-            !isocast.library.is_within(final_path, allowed) {
+            !isocast.library.is_within(final_path, allowed) ||
+            plugin_path_protected(s, ext, final_path) {
             fail isocast.proto.denied(denied_msg)
         }
         if ext.recordings.is_empty() && path_in_recording_roots(s, final_path, hidden_recording_roots(s)) {
@@ -429,7 +430,8 @@ priv fn discover_obs(s: Server, caller: isocast.proto.Caller, p: std.json.Value)
             let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("folder: plugin not enabled")
             let allowed = plugin_file_roots(s, ext)
             let resolved = authorize_input_path(s, path, allowed, "folder", "folder: outside allowed plugin folders")?
-            if ext.recordings.is_empty() && path_in_recording_roots(s, resolved, hidden_recording_roots(s)) {
+            if plugin_path_protected(s, ext, resolved) ||
+                (ext.recordings.is_empty() && path_in_recording_roots(s, resolved, hidden_recording_roots(s))) {
                 fail isocast.proto.denied("folder: outside allowed plugin folders")
             }
             resolved
@@ -760,7 +762,7 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
         let ch = isocast.proto.dimension(p, "height", 0)
         let report = obs_import_opts(s, caller, col, prof, isocast.proto.flag(p, "stream_key", false), true, cw, ch)?
         if report.stream_key.take() is .Some(bytes) { key = move bytes }
-        let doc = isocast.proto.parse_json(report.setup_json)?
+        let doc = isocast.proto.normalize_setup_keys(isocast.proto.parse_json(report.setup_json)?)
         if caller is .LocalPerson { .. } {
             doc = onboard_expand_folder(local_clips(.Null, doc, s.cfg, s.book.roots.get()), s.cfg)
         }
@@ -793,11 +795,14 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
         }
     } else if !whole.is_null() {
         if !collection.is_null() || !profile.is_null() { fail isocast.proto.invalid("setup: omit collection and profile") }
+        whole = isocast.proto.normalize_setup_keys(whole)
         let setup = isocast.proto.from_setup(whole)?
         let problems = isocast.proto.validate(setup)
         if !problems.is_empty() { fail isocast.proto.invalid("setup: ${problems[0].message}") }
         collection = library_part(whole, false)
         profile = library_part(whole, true)
+    } else if collection.is_object() {
+        collection = isocast.proto.normalize_setup_keys(collection)
     }
     if collection.is_null() && profile.is_null() { fail isocast.proto.invalid("provide a setup, collection or profile") }
     if (try profile.get("sources")).is_ok() {
@@ -824,6 +829,7 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
         doc = normalize_import_recording_folder(s, authority, doc)?
         isocast.proto.authorize_data_bindings(authority, .Null, doc)?
         if !scene && !(caller is .LocalPerson { .. }) {
+            check_restricted_profile_fields(doc)?
             let raw_canvas = isocast.proto.get(doc, "canvas")
             if !raw_canvas.is_null() && !raw_canvas.is_object() {
                 fail isocast.proto.invalid("profile.canvas: expected an object")
@@ -926,6 +932,13 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
             prefs_preserve_outgoing(dir, .Profile, prev_prof_id, s.ctl.setup.raw, prev_prof_id, prev_prof_name)?
         }
     }
+    // Persist browser ownership records BEFORE writing any document that depends on them.
+    if !collection_id.is_empty() {
+        let files = s.page_files.clone()
+        let pf_a = remember_browser_files(mut files, collection_id, merged, caller is .LocalPerson { .. }, true, [], [])
+        let pf_b = remember_plugin_browser_files(s, mut files, collection_id, .Null, merged, caller)
+        if pf_a || pf_b { save_browser_files(mut s, files)? }
+    }
     for pair in writes { atomic(pair.0, pair.1) ?? fail wrong_state("library: document write failed") }
     if !key.is_empty() {
         let secret = secrets.Secret.new(key)
@@ -939,10 +952,6 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
     }
     if !collection_id.is_empty() {
         clear_leftover_collection_data(mut s, collection_id)
-        let files = s.page_files.clone()
-        if remember_browser_files(mut files, collection_id, merged, caller is .LocalPerson { .. }, true, [], []) {
-            save_browser_files(mut s, files)?
-        }
         if remember_binding_grants(mut s.binding_grants, collection_id, .Null, merged, caller) {
             save_binding_grants(mut s)
             note_collection_bindings_saved(mut s, collection_id)
@@ -954,8 +963,8 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
     atomic("$dir/library.json", lib.to_json()) ?? fail wrong_state("library: index write failed")
     s.book.lib = lib
     s.book.collection = next_col
-    for note in commit_collection_switch(mut s, caller, prev_col, s.book.collection.clone())? { notes.push(note.clone()) }
     if activate { let _ = apply_switch_doc(mut s, mut out, authority, merged, false, false)? }
+    for note in commit_collection_switch(mut s, caller, prev_col, s.book.collection.clone())? { notes.push(note.clone()) }
     if !collection_id.is_empty() && !profile_id.is_empty() {
         emit_library_changed(s, mut out, "imported", .None, .None)
     } else if !collection_id.is_empty() {

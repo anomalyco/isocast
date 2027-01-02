@@ -27,8 +27,9 @@ priv struct Server {
     inputs: Vec<(str, u32)> = [], capture_modes: Vec<(str, u8)> = [], media_errors: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(), source_sizes: std.BTreeMap<str, (u32, u32)> = std.BTreeMap.new<str, (u32, u32)>(), source_sigs: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(), exclusions: Vec<(str, str)> = [],
     vst_bypassed: bool = false, vst_since: u64 = 0, alerts: AlertState = AlertState {}, dirty: bool = false, setup_retry: u64 = 0, progress_at: u64 = 0, idle_until: u64 = 0,
     dns: BrowserDns = BrowserDns {},
-    page_files: Vec<BrowserFile> = [], page_files_dirty: bool = false,
+    page_files: Vec<BrowserFile> = [], page_files_dirty: bool = false, plugin_pages_dirty: bool = false,
     binding_grants: Vec<BindingGrant> = [], binding_grants_dirty: bool = false, binding_grants_loaded: bool = false,
+    revoked_media: Vec<str> = [], revoked_over_depth: bool = false,
     hotkey_effects: Vec<str> = [], hotkey_effects_dirty: bool = false,
     data_persist: DataPersist = DataPersist {}, proj_persist: ProjPersist = ProjPersist {},
     ingress: Inputs = Inputs {},
@@ -45,7 +46,7 @@ priv struct Server {
     net: Network = Network {},
     ws: WebSocketServer = WebSocketServer {}, ws_bridge: WsBridge = WsBridge {}, remote: RemoteServer = RemoteServer {},
     submission: Submission = Submission {},
-    preview_id: str = "", report_issue: str = "", report_body: str = "", report_version: str = "", report_strict: bool = false, calibration: Calibration = Calibration {},
+    previews: Vec<ReportPreview> = [], report_job: ReportCollectState = ReportCollectState {}, report_worker_active: bool = false, diag: DiagState = DiagState {}, calibration: Calibration = Calibration {},
     projectors: Projectors = Projectors {}, shared: Vec<str> = ["", "", "", ""], next_ring: u64 = 1,
     parameter_sets: Vec<Vec<u8>> = [[], [], [], [], [], []],
     unplugged: bool = false, zoomed_ids: Vec<str> = [], hidden: Vec<std.json.Value> = [], rates: Rates = Rates {}, frames_peer: u64 = 0, frames_id: u64 = 0, offers: Vec<isocast.proto.Request> = [], replay_saves: Vec<isocast.proto.Request> = [],
@@ -53,7 +54,7 @@ priv struct Server {
     levels: [Level; 32] = [Level {}; 32], program_level: Level = Level {}, project_json: str = "", room: Room = Room {},
     reopen: bool = false, engine_retry_at: i64 = 0, engine_retry_step: u32 = 0, engine_warned: str = "", showing: Vec<Showing> = [], scene_tick: i64 = 0, portrait_offset: f64 = 0.0,
     portrait: Option<Uplink> = .None, portrait_header: Vec<u8> = [], portrait_at: u64 = 0,
-    buffer: Option<Buffer> = .None, retry_at: u64 = 0, shots: Vec<Shot> = [], plan: Plan = Plan {}, last_show: str = "", show_saved_ms: u64 = 0, show_dirty: bool = false,
+    buffer: Option<Buffer> = .None, extra_buffers: Vec<Buffer> = [], retry_at: u64 = 0, shots: Vec<Shot> = [], plan: Plan = Plan {}, last_show: str = "", show_saved_ms: u64 = 0, show_dirty: bool = false,
     data: isocast.cues.DataStore = isocast.cues.DataStore.new(),
     held: Vec<str> = [], hotkeys: GlobalHotkeysState = GlobalHotkeysState {}, book: Book, cfg: Settings, ctl: isocast.control.Controller, clients: Vec<Client> = [], demand: Demand = Demand {},
     splitting: Option<(u64, str)> = .None,
@@ -70,6 +71,7 @@ priv struct Server {
 priv fn queue(mut s: Server, client: u64, text: str) {
     if text.is_empty() { return }
     if ws_capture_reply(mut s, client, text) { return }
+    diag_observe_reply(mut s, client, text)
     let .Some(i) = (s.clients.find_index { peer => peer.fd == client }) else { return }
     if s.clients[i].drop { return }
     if s.clients[i].frame_epoch != 0 { s.clients[i].frame_started = true }
@@ -123,6 +125,14 @@ priv fn manifest_error(text: str) -> str {
 priv fn persist_setup(mut s: Server, json: str) needs { Host, std.sys.Fs, mediaio.Storage } {
     if s.page_files_dirty {
         s.page_files_dirty = (try atomic("${s.book.dir}/browser-files.json", std.json.encode(s.page_files))).is_err()
+        if !s.page_files_dirty {
+            s.plugin_pages_dirty = false
+        } else if s.plugin_pages_dirty {
+            // Hold back setup/collection writes only when unsaved plugin
+            // browser owners exist.
+            s.setup_retry = Host.wall() + 500
+            return
+        }
     }
     if s.binding_grants_dirty {
         s.binding_grants_dirty = (try atomic("${s.book.dir}/data-bindings.json", std.json.encode(s.binding_grants))).is_err()
@@ -159,6 +169,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 let _ = Host.os_rpc("sync_vst3", json)
                 sync_zoom_bits(mut s)
                 s.demand.version += 1
+                invalidate_stale_stream_headers(mut s)
                 sync_data_demand_for_setup(mut s)
                 s.engine_retry_at = 0
                 s.engine_retry_step = 0
@@ -223,6 +234,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 note_rec_start(mut s)
                 s.progress_at = Host.wall()
                 s.cover_edges.clear()
+                emit_tune_start_warning(mut s, mut delivery)
                 s.demand.record = true
                 s.demand.paused = false
                 s.demand.session = s.ctl.sequence
@@ -373,6 +385,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
         }
     }
     queue_events(mut s, delivery.events)
+    diag_observe_events(mut s, delivery.events)
     ws_observe_events(mut s, delivery.events)
     fence_inputs(mut s)
     s.demand.revision = s.ctl.revision
@@ -537,6 +550,7 @@ priv struct Showing { peer: u64, epoch: u64, on: bool, when: u64, text: str, cam
 
 priv fn message(mut s: Server, msg: Notice)
     needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    diag_observe_notice(mut s, msg)
     match msg {
         .DiskLow => {
             if s.demand.record {
@@ -845,7 +859,7 @@ priv fn validate_start(mut s: Server, req: isocast.proto.Request, caller: isocas
             if named_extra_canvas_count(preview.setup) > isocast.proto.MAX_EXTRA_CANVASES {
                 fail fault("canvases: at most ${isocast.proto.MAX_EXTRA_CANVASES} canvases besides main")
             }
-            let (vsess, asess) = count_encoder_sessions(preview.setup, s.cfg.os, active_monitors, true, s.demand.broadcast, s.demand.replaying, s.net.owned_canvases, 0u16, 0u16, true, has_explicit_vertical_scene(preview), s.net.routes.view_of(), [], s.portrait.is_some())
+            let (vsess, asess) = count_encoder_sessions_for(preview.setup, s.cfg.os, active_monitors, true, s.demand.broadcast, s.demand.replaying, s.net.owned_canvases, 0u16, 0u16, true, has_explicit_vertical_scene(preview), s.net.routes.view_of(), [], s.portrait.is_some(), s.buffer, s.extra_buffers.view_of(), "", 0u16)
             let sessions = vsess + asess
             if s.cfg.os == "windows" && sessions > MAX_ENCODER_SESSIONS {
                 fail fault("recording: requires $sessions encoder sessions (maximum $MAX_ENCODER_SESSIONS); reduce ISO files, canvas streams, monitors or ISO audio tracks")
@@ -1011,10 +1025,13 @@ priv fn rpc(mut s: Server, mut io: reactor.Loop, id: u64, line: str)
     let .Some(peer) = (s.clients.find_index { c => c.fd == id }) else { return }
     if !s.clients[peer].remote && ring_control(mut s, id, line) { return }
     let req = isocast.proto.parse_request(line) catch { err => {
+        diag_log_parse_error(mut s, id, line.len(), err.code)
         queue(mut s, id, isocast.proto.failure(.Null, isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) }))
         return
     } }
     req.client_id = id
+    diag_begin_rpc(mut s, id, req)
+    defer diag_finish_rpc(mut s)
     let caller = isocast.proto.attributed(.LocalPerson { by: "local" }, req.by)
     if !(caller is .LocalPerson { .. }) { s.clients[peer].restricted = true }
     if s.clients[peer].remote {
@@ -1102,8 +1119,8 @@ priv fn shutdown_busy(s: Server) -> Option<str> {
     if s.demand.camera_out.generation != 0 {
         return .Some("feeding the virtual camera (a call may be using it); stop it first (`isocast vcam stop`, or MCP's virtual_camera_stop)")
     }
-    if s.demand.replaying || s.buffer.is_some() || !s.replay_saves.is_empty() {
-        return .Some("keeping a replay buffer; save it if needed, then stop it (`isocast replay stop`, or call `replay_stop`)")
+    if replay_active(s) || !s.replay_saves.is_empty() {
+        return .Some("keeping a replay buffer; save it if needed, then stop it (${replay_stop_hint(s)})")
     }
     if s.upload.encoding || s.upload.pending.is_some() {
         if s.upload.pending is .Some(call) && call.req.method == "speed_test" {
@@ -1254,9 +1271,10 @@ priv fn dispatch_request(
     if (req.method.starts_with("plugin_") && !feature_method(req.method)) || req.method == "rpc.discover" {
         let result = try dispatch_extension(mut s, mut io, req, caller)
         if !req.notification {
+            let restricted = !(caller is .LocalPerson { .. })
             match result {
-                .Ok(v) => queue(mut s, id, isocast.proto.success(req.id, v)),
-                .Err(e) => queue(mut s, id, isocast.proto.failure(req.id, e)),
+                .Ok(v) => queue(mut s, id, finalize_reply_result(restricted, req.id, v)),
+                .Err(e) => queue(mut s, id, finalize_reply_error(s, restricted, req.id, e)),
             }
         }
         return .Handled { replied: true }
@@ -1280,6 +1298,7 @@ priv fn dispatch_request(
     if req.method == "init_setup" { refresh_inventory_if_stale(mut s) }
     let tick = command_tick(mut s, req.method)
     let imported: Vec<SrtSecret> = []
+    let plan_patch_problems: Vec<isocast.proto.Problem> = []
     defer wipe_srt(mut imported)
     if (req.method == "apply" || req.method == "apply_checked" || req.method == "plan") && srt_options(req.params) {
         if scope != 0 || !(caller is .LocalPerson { .. }) {
@@ -1292,6 +1311,11 @@ priv fn dispatch_request(
         let full = isocast.proto.get(req.params, "setup")
         if patch.is_null() != full.is_null() {
             let doc = if patch.is_null() { full.clone() } else { isocast.proto.setup_patch(s.ctl.setup.raw, patch) }
+            if req.method == "plan" && !patch.is_null() {
+                plan_patch_problems = isocast.proto.check_unique_keys_doc(doc)
+                let cap = isocast.proto.MAX_MISSING_REMOVALS.saturating_sub(plan_patch_problems.len())
+                for mp in isocast.proto.missing_removals_limit(s.ctl.setup.raw, patch, cap) { plan_patch_problems.push(mp.clone()) }
+            }
             let clean = import_srt(doc, mut imported) catch { e => {
                 if hotkey { return .Failed(e) }
                 queue(mut s, id, isocast.proto.failure(req.id, e))
@@ -1318,6 +1342,7 @@ priv fn dispatch_request(
     let before_bindings_raw = s.ctl.setup.raw.clone()
     let before_bindings_col = s.book.collection.clone()
     let before_grants = s.binding_grants.clone()
+    let before_page_files = s.page_files.clone()
     let before_hk_effects = s.hotkey_effects.clone()
     if req.method == "switch_scene" || req.method == "take" {
         if (try prepare_switch_transition(s, caller, mut req)) is .Err(e) {
@@ -1381,7 +1406,7 @@ priv fn dispatch_request(
             return .Handled { replied: true }
         }
         // Cancel an idle calibration and flush any pending history settle before exit.
-        s.calibration.start = 0
+        cancel_calibration(mut s, "Calibration cancelled by shutdown")
         if s.book.settle != 0 { history_timer(mut s, true) }
         out = isocast.control.handle_rpc(mut s.ctl, caller, req, tick, Host.wall())
     } else {
@@ -1463,7 +1488,7 @@ priv fn dispatch_request(
         s.idle_until = 0
         if s.ctl.engine_state is .Stopping { s.ctl.engine_state = .Starting }
     }
-    let book_req = if hotkey && req.method == "replay_save" && s.demand.running && s.buffer.is_some() {
+    let book_req = if hotkey && req.method == "replay_save" && s.demand.running && replay_active_on(s, isocast.proto.text(req.params, "canvas", "main")) {
         let nreq = req.clone()
         nreq.notification = true
         nreq
@@ -1563,6 +1588,16 @@ priv fn dispatch_request(
         if result.is_object() {
             let annotated = annotate_monitor_refusal(s, req.method, req.params,
                 annotate_plugin_filter_reply(s, req.method, req.params, result))
+            if req.method == "plan" && !plan_patch_problems.is_empty() {
+                let probs = isocast.proto.items(isocast.proto.get(annotated, "problems"))
+                for mp in plan_patch_problems {
+                    if probs.len() >= isocast.proto.MAX_MISSING_REMOVALS { break }
+                    if !(probs.any { ex => isocast.proto.text(ex, "path", "") == mp.path && isocast.proto.text(ex, "message", "") == mp.message }) {
+                        probs.push(isocast.proto.object([("path", isocast.proto.string(mp.path)), ("message", isocast.proto.string(mp.message))]))
+                    }
+                }
+                annotated = assigned(annotated, "problems", isocast.proto.array(probs))
+            }
             out.reply = .Immediate(isocast.proto.success(req.id, annotated))
         }
     }
@@ -1581,15 +1616,23 @@ priv fn dispatch_request(
     }
     if (out.effects.any { e => e is .SaveSetupAtomic { .. } }) {
         netsrc_pin_changed_inline(mut s.pins, before_bindings_col, before_bindings_raw, s.book.collection, s.ctl.setup.raw)
-        if remember_browser_files(mut s.page_files, s.book.collection, s.ctl.setup.raw, person, supplied_setup || req.method == "import_obs", source_edits, before_pages) {
+        let full_pages = supplied_setup || req.method == "import_obs"
+        if remember_browser_files(mut s.page_files, s.book.collection, s.ctl.setup.raw, person, full_pages, source_edits, before_pages) {
             s.page_files_dirty = true
         }
         if s.book.collection == before_bindings_col && req.method != "library_import" && req.method != "library_import_obs" && req.method != "library_create" {
+            let pf = s.page_files.clone()
+            if remember_plugin_browser_files(s, mut pf, s.book.collection, before_bindings_raw, s.ctl.setup.raw, caller) {
+                s.page_files = pf
+                s.page_files_dirty = true
+                s.plugin_pages_dirty = true
+            }
             if remember_binding_grants(mut s.binding_grants, s.book.collection, before_bindings_raw, s.ctl.setup.raw, caller) {
                 s.binding_grants_dirty = true
                 note_binding_grants_changed(mut s)
             }
         }
+        sync_revoked_plugin_media(mut s)
         if person && !hotkey && is_direct_hotkey_edit(req.method, supplied_setup) {
             if approve_direct_hotkey_edits(mut s.hotkey_effects, req.method, req_in.params, isocast.proto.get(before_bindings_raw, "hotkeys"), isocast.proto.get(s.ctl.setup.raw, "hotkeys")) {
                 s.hotkey_effects_dirty = true
@@ -1609,11 +1652,17 @@ priv fn dispatch_request(
             save_binding_grants(mut s)
             note_binding_grants_changed(mut s)
         }
+        if s.page_files != before_page_files {
+            s.page_files = before_page_files
+            s.page_files_dirty = (try atomic("${s.book.dir}/browser-files.json", std.json.encode(s.page_files))).is_err()
+            if !s.page_files_dirty { s.plugin_pages_dirty = false }
+        }
+        sync_revoked_plugin_media(mut s)
         if s.hotkey_effects != before_hk_effects {
             s.hotkey_effects = before_hk_effects
             save_hotkey_effects(mut s)
         }
-        if (s.binding_grants_dirty || s.hotkey_effects_dirty) && s.setup_retry == 0 { s.setup_retry = Host.wall() + 500 }
+        if (s.page_files_dirty || s.binding_grants_dirty || s.hotkey_effects_dirty) && s.setup_retry == 0 { s.setup_retry = Host.wall() + 500 }
         let err = isocast.proto.invalid(scrub(s, e.message))
         if hotkey { return .Failed(err) }
         if !req.notification {
@@ -1622,7 +1671,7 @@ priv fn dispatch_request(
         return .Handled { replied: true }
     }
     if !had_starting && s.starting.is_some() && req.method == "start" { s.starting_setup = supplied_setup }
-    if (s.binding_grants_dirty || s.hotkey_effects_dirty) && s.setup_retry == 0 { s.setup_retry = Host.wall() + 500 }
+    if (s.page_files_dirty || s.binding_grants_dirty || s.hotkey_effects_dirty) && s.setup_retry == 0 { s.setup_retry = Host.wall() + 500 }
     sync_key(mut s)
     s.scene_tick = 0
     .Handled { replied: !hotkey || !queued_json.is_empty() }

@@ -4,7 +4,7 @@
 // writes leave the main thread; no worker calls WebKit.
 @interface LocalFiles : NSObject <WKURLSchemeHandler>
 @property(nonatomic, readonly) NSURL *entry;
-- (instancetype)initWithPath:(NSString *)path suffix:(NSURLComponents *)url own:(BOOL)own;
+- (instancetype)initWithPath:(NSString *)path root:(NSString *)rootPath suffix:(NSURLComponents *)url own:(BOOL)own noNetwork:(BOOL)noNetwork;
 @end
 
 uint64_t nowUS(void);

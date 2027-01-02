@@ -76,7 +76,9 @@ priv fn open_outputs(setup: isocast.proto.Setup, rate: mediatime.Rate, require_h
     let id = subscribe(mut route, program, PROGRAM)?
     let first = encoder_at(program, id, sink_bank(PROGRAM), false, software)?
     encs.push_linear(move first)
-    open_live_encoder(b, setup, video_config(setup, true, rate), id, software, mut route, mut encs, mut log)?
+    if (try open_live_encoder(b, setup, video_config(setup, true, rate), id, software, mut route, mut encs, mut log)) is .Err(e) {
+        note_startup_stream_open_failed(b, 0u64, "main", e.message)
+    }
     let iso = setup.recording.iso
     let ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
     let extra: Vec<View> = []
@@ -117,24 +119,7 @@ priv fn open_outputs(setup: isocast.proto.Setup, rate: mediatime.Rate, require_h
         encs.push_linear(move e)
     }
     route.canvas_count = setup.canvases.len()
-    for i in 0..setup.canvases.len() {
-        let c = setup.canvases[i]
-        if !c.stream.is_object() || !isocast.proto.flag(c.stream, "enabled", true) { continue }
-        let st = isocast.proto.stream(c.stream, c)
-        let config = codec.VideoConfig.h264(st.width, st.height, rate)
-        config.control = stream_control(st)
-        config.keyint = st.keyint_sec*setup.canvas.fps
-        config.latency = .UltraLow
-        let sink_id = if c.id == "vertical" { PORTRAIT } else { WARM+2*i }
-        let key = codec.VideoKey { config: config.clone(), source: sink_id, privacy_domain: 1, allow_sharing: true, allow_abr_sharing: false }
-        let sid = route.hub.subscribe(key, sink_id, 1) ?? fail fault("canvas stream subscription")
-        let joined = route.hub.subscribe(key, WARM+2*i+1, 1) ?? fail fault("canvas replay warmup")
-        let e = encoder_at(config, sid, sink_bank(sink_id), true, software)?
-        encs.push_linear(move e)
-        extra.push(View { width: st.width, height: st.height, canvas: c.id.clone(), stream: true })
-        log.push("h264 stream session $sid ${st.width}x${st.height} at ${st.video_bitrate_kbps} kb/s\n")
-        if sid == joined { log.push("the recording's warm encoder shares the program encoder (${st.width}x${st.height} at ${st.video_bitrate_kbps} kb/s)\n") }
-    }
+    open_extra_stream_encoders(b, setup, rate, software, mut route, mut encs, mut extra, mut log)
     dispatch(b, mut route)?
     (extra, hardware)
 }
@@ -649,7 +634,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         // A provider may reuse its backing storage as soon as a lease is
         // returned. Quiesce all readers before polling or replacing a feed.
         let leased = !feeds.is_empty() || !external.pages.is_empty() || !external.inputs.is_empty() || trans.was_active || extra_transitions_active(extra_trans)
-        if !holding || leased { finish_pictures(mut gpu, mut encs, leased)? }
+        warnings.bp_wait_us = BP_TICK_WAIT_US
+        if !holding || leased { finish_pictures(mut gpu, mut encs, if leased { .Quiesce } else { .Pipeline }, mut warnings.bp_wait_us)? }
         if tap.pending.is_some() { finish_snapshot(mut tap, b, mut gpu, frame.state.epoch) }
         let draining = Host.mark()
         let d = frame.state
@@ -803,6 +789,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 setup.sources = next.sources.clone()
                 setup.cover = next.cover.clone()
                 setup.scenes = next.scenes.clone()
+                sync_live_stream_configs(mut setup, next)
                 sync_wasm_demand_index(b.wasm, setup, d.version)
             } else if !d.running && !active && !previous.live {
                 break
@@ -934,9 +921,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         if d.live && !previous.live { notice(b, .StreamOrigin { portrait: false, at: frame_no }) }
         if d.portrait_live && !previous.portrait_live { notice(b, .StreamOrigin { portrait: true, at: frame_no }) }
-        let cut = d.portrait_live != previous.portrait_live || d.replaying != previous.replaying || d.epoch != previous.epoch || d.paused != previous.paused || d.live != previous.live
+        let cut = d.portrait_live != previous.portrait_live || d.replaying != previous.replaying || d.replay_mask != previous.replay_mask || d.stream_tracks != previous.stream_tracks || d.epoch != previous.epoch || d.paused != previous.paused || d.live != previous.live
         if !holding && (split || done || arm || cut || start || !d.running) {
-            finish_pictures(mut gpu, mut encs, true)?
+            finish_pictures(mut gpu, mut encs, .Drain, mut warnings.bp_wait_us)?
         }
         returns(b, mut route)
         dispatch(b, mut route)?
@@ -1106,7 +1093,10 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         // After Stop a pinned preview can still need a privacy or cover-media draw.
         let cover_refresh = d.covered && (d.epoch != previous.epoch || d.version != previous.version)
         let idle = !route.disk && !cover_refresh && iso_wait_since == 0 && (d.paused || (ended && d.epoch == previous.epoch && d.version == previous.version))
-        let idle_skip = d.watching == 0 && !d.portrait && !d.replaying && !d.broadcast && !has_live_bus && !has_vod_bus && (idle || done)
+        let cur_rep = if d.replay_mask != 0u16 { d.replay_mask } else if d.replaying { 1u16 } else { 0u16 }
+        let _ = b.replay_fail_latch.fetch_and(cur_rep, .AcqRel)
+        let _ = b.stream_fail_latch.fetch_and(d.stream_tracks, .AcqRel)
+        let idle_skip = d.watching == 0 && !d.portrait && !d.replaying && d.replay_mask == 0u16 && !d.broadcast && !has_live_bus && !has_vod_bus && (idle || done)
         if idle_skip && !listening {
             if active && d.paused && !done {
                 // Keep media clips advancing on the engine clock while paused so
@@ -1138,6 +1128,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         let duration = next_tick-due
         let outputs: Vec<compositor.OutputSpec> = []
         let extra: Vec<compositor.OutputSpec> = []
+        if outputs_open && live_encoder_sync_needed(d, previous) {
+            ensure_dynamic_live_encoders(b, setup, d, previous, rate, cfg.require_hw, enc_caps, mut gpu, mut route, mut encs, mut views, mut warnings.bp_wait_us)?
+        }
         for i in 0..d.monitors.len() {
             // open_outputs must run before any monitor encoder is subscribed so
             // program keeps session 1 and views stays aligned with encs.
@@ -1160,7 +1153,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                         if encs[k].session == old_sess { e_idx = k; break }
                     }
                     if e_idx < encs.len() {
-                        finish_one(mut gpu, mut encs[e_idx], true)?
+                        finish_one(mut gpu, mut encs[e_idx], .Drain, mut warnings.bp_wait_us)?
                         collect(b, mut route, mut encs[e_idx], encs[e_idx].pool.live() > 0)?
                         let _ = route.hub.unsubscribe(MONITOR+i)
                         dispatch(b, mut route)?
@@ -1316,7 +1309,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             } else {
                 let tag_slot = out_slot ?? frame_no
                 enc.destinations = (if route.disk && (!rec_v || out_slot.is_some()) { 1u32 | ((tag_slot & 0x1fffffff).to_u32() << 3) } else { 0u32 }) |
-                    (if d.live || d.replaying { 2u32 } else { 0u32 }) | (if d.portrait_live { 4u32 } else { 0u32 })
+                    (if d.live || main_replaying(d) { 2u32 } else { 0u32 }) | (if d.portrait_live || extra_replaying(d) { 4u32 } else { 0u32 })
             }
             if enc.iso {
                 let v = views[next_view]
@@ -1346,7 +1339,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                     enc.next_pts += v_delta
                     route.lost += 1
                 }
-                if !stalled && ((v.monitor && draw_monitor) || (v.stream && !v.monitor && d.portrait) ||
+                if !stalled && ((v.monitor && draw_monitor) || (v.stream && !v.monitor && extra_stream_view_wants(setup, d, enc.bank, v)) ||
                     (due_rec && route.disk && !source_failed && !disabled && !thin)) {
                     if rec_v { enc.force_next = false }
                     view_ids.push(next_view)
@@ -1354,7 +1347,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                     extra.push(target(mut enc)?)
                 }
                 next_view += 1
-            } else if !stalled && ((enc.session == 1 && route.program) || d.broadcast || d.replaying) {
+            } else if !stalled && ((enc.session == 1 && route.program) || main_streaming(d) || main_replaying(d)) {
                 if skip_program { enc.next_pts += duration; route.lost += 1 }
                 else { outputs.push(target(mut enc)?) }
             }
@@ -1371,11 +1364,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         external_pictures(external, mut live, d.epoch, duration)
         advance_pictures(mut pic_bank, mut clips, b, setup, d, d.epoch, pts, duration, due)
         apply_chat(mut chat, b.paint, mut clips, !pinned.is_empty(), d.epoch, pts, duration)
-        if d.replaying && !previous.replaying {
-            for enc in encs {
-                if enc.session == route.stream { route.audio_shift = enc.next_pts - (samples(broadcast_frames, fps)*2940).to_i64() }
-            }
-        }
+        sync_replay_audio_shifts(b, setup, d, previous, encs, mut route, broadcast_frames, fps)
         if d.idr != previous.idr && d.live { route.forced = route.stream }
         if zoom_active(screen) {
             let screen_sec = (slot.to_f64()+0.5)/fps.to_f64()
@@ -1531,6 +1520,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             }
         }
         for enc in mut encs {
+            route.lost += take_bp_drops(mut enc)
             if enc.restarted != 0 {
                 if route.disk {
                     notice(b, .Incident { frame: frame_no, iso: false, status: enc.restarted, injected: enc.synthetic })
@@ -1598,14 +1588,16 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         record_arrival(mut tick_arrivals, due.to_u64())
         if slot%6 == 0 { air.audible = false; publish_feed_parity(b, feeds, due.to_u64(), received_fps_at(tick_arrivals, due.to_u64()), full_mode) }
-        if outputs_open && (d.live != previous.live || d.portrait_live != previous.portrait_live || encoders_need_parity(encs)) {
-            publish_encoder_parity(b, mut encs, views, route.program, active, d.live, d.portrait_live, take, cfg.os == "macos")
+        if outputs_open && (d.live != previous.live || d.portrait_live != previous.portrait_live ||
+            d.replay_mask != previous.replay_mask || d.stream_tracks != previous.stream_tracks || encoders_need_parity(encs)) {
+            publish_encoder_parity(b, mut encs, views, route.program, active, d.live || main_replaying(d), d.portrait_live || extra_replaying(d), take, cfg.os == "macos")
         }
         Host.span(5, audio_start)
         if slot%30 == 0 { report(b, timing, route.lost) }
         previous = d
     }
-    finish_pictures(mut gpu, mut encs, true)?
+    warnings.bp_wait_us = BP_TICK_WAIT_US
+    finish_pictures(mut gpu, mut encs, .Drain, mut warnings.bp_wait_us)?
     drain_video(b, mut route, mut encs, true)?
     report(b, timing, route.lost)
 }

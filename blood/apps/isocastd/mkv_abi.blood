@@ -1,0 +1,440 @@
+/// C ABI bridge exposing the bounded pure-Blood `mkv.Demuxer` and codec-header
+/// parsers to `native/webm.m` (macOS only). Handles live in `std.hot` shared
+/// slots so background open workers and per-track decode queues can use them
+/// without unsafe code.
+namespace isocastd
+
+priv shareable extern service MkvFd {
+    fn pread(fd: i32, cancel_id: u32, offset: u64, mut dst: [u8]) -> u64 = "iso_mkv_pread"
+}
+
+priv layer FdDemuxIo(fd: i32, cancel_id: u32): mkv.DemuxIo needs { MkvFd } {
+    fn read_at(offset: u64, mut dst: [u8]) -> u64 {
+        MkvFd.pread(fd, cancel_id, offset, mut dst)
+    }
+}
+
+priv const MKV_VCODEC_NONE: u32 = 0
+priv const MKV_VCODEC_VP9: u32 = 1
+priv const MKV_VCODEC_VP8: u32 = 2
+priv const MKV_VCODEC_AV1: u32 = 3
+priv const MKV_VCODEC_H264: u32 = 4
+priv const MKV_VCODEC_HEVC: u32 = 5
+
+priv const MKV_ACODEC_NONE: u32 = 0
+priv const MKV_ACODEC_OPUS: u32 = 1
+priv const MKV_ACODEC_AAC: u32 = 2
+priv const MKV_ACODEC_VORBIS: u32 = 3
+
+priv const HE_AAC_DECODER_DELAY: u64 = 2112
+priv const SESSION_SAMPLE_RATE: u32 = 48_000
+
+/// Flat 160-byte metadata summary (all 8-byte fields first, zero padding).
+@repr(C)
+pub struct MkvMeta {
+    pub duration_ns: u64 = 0
+    pub video_track: u64 = 0
+    pub video_default_dur_ns: u64 = 0
+    pub audio_track: u64 = 0
+    pub audio_sample_rate: f64 = 0.0
+    pub audio_output_rate: f64 = 0.0
+    pub audio_codec_delay_ns: u64 = 0
+    pub audio_skip_frames: u64 = 0
+    pub audio_offset_ns: i64 = 0
+    pub has_stated_duration: u32 = 0
+    pub is_webm: u32 = 0
+    pub has_video: u32 = 0
+    pub video_codec: u32 = 0
+    pub video_width: u32 = 0
+    pub video_height: u32 = 0
+    pub video_alpha: u32 = 0
+    pub video_encoded: u32 = 0
+    pub video_priv_len: u32 = 0
+    pub video_matrix: i32 = -1
+    pub video_primaries: i32 = -1
+    pub video_transfer: i32 = -1
+    pub video_range: i32 = -1
+    pub video_bits: u32 = 0
+    pub has_audio: u32 = 0
+    pub audio_codec: u32 = 0
+    pub audio_channels: u32 = 0
+    pub audio_in_channels: u32 = 0
+    pub audio_encoded: u32 = 0
+    pub audio_cookie_len: u32 = 0
+    pub audio_valid: u32 = 0
+    pub pad: u32 = 0
+}
+
+/// Flat 48-byte demuxed packet descriptor (file byte ranges).
+@repr(C) @derive(Copy)
+pub struct MkvPacket {
+    pub time_ns: i64 = 0
+    pub data_off: u64 = 0
+    pub data_len: u64 = 0
+    pub alpha_off: u64 = 0
+    pub alpha_len: u64 = 0
+    pub has_alpha: u32 = 0
+    pub keyframe: u32 = 0
+}
+
+/// Flat 36-byte parsed VP9 keyframe header and `vpcC` box payload.
+@repr(C) @derive(Copy)
+pub struct MkvVp9Info {
+    pub matrix: i32 = -1
+    pub primaries: i32 = -1
+    pub transfer: i32 = -1
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub profile: u8 = 0
+    pub bit_depth: u8 = 0
+    pub full_range: u8 = 0
+    pub pad: u8 = 0
+    pub vpcc: [u8; 12] = [0u8; 12]
+}
+
+priv struct MkvBox {
+    demux: mkv.Demuxer
+    video_priv: Vec<u8>
+    audio_cookie: Vec<u8>
+}
+
+priv const MKV_BOX_KEY: std.hot.BoxKey<MkvBox> = std.hot.box_key<MkvBox>()
+
+priv fn opt_code(v: Option<u64>) -> i32 {
+    match v {
+        .Some(c) if c <= 255 => c.to_i32(),
+        _ => -1i32,
+    }
+}
+
+priv fn from_code(v: i32) -> Option<u64> {
+    if v >= 0 && v <= 255 { .Some(v.to_u64()) } else { .None }
+}
+
+priv fn map_video_codec(id: str) -> u32 {
+    match id {
+        "V_VP9" => MKV_VCODEC_VP9,
+        "V_VP8" => MKV_VCODEC_VP8,
+        "V_AV1" => MKV_VCODEC_AV1,
+        "V_MPEG4/ISO/AVC" => MKV_VCODEC_H264,
+        "V_MPEGH/ISO/HEVC" => MKV_VCODEC_HEVC,
+        _ => MKV_VCODEC_NONE,
+    }
+}
+
+priv fn fill_audio_meta(t: mkv.DemuxTrack, mut m: MkvMeta) -> Vec<u8> {
+    m.has_audio = 1
+    m.audio_track = t.number
+    m.audio_channels = t.channels
+    m.audio_in_channels = t.channels
+    m.audio_encoded = if t.encoded { 1u32 } else { 0u32 }
+    m.audio_sample_rate = t.sample_rate
+    m.audio_output_rate = t.output_sample_rate ?? 0.0
+    m.audio_codec_delay_ns = t.codec_delay
+    m.audio_valid = 0
+    if t.encoded || t.channels < 1 || t.channels > 2 { return [] }
+
+    if t.codec == "A_OPUS" {
+        m.audio_codec = MKV_ACODEC_OPUS
+        let (skip, off) = mkv.opus_pre_skip(t.codec_private.view_of(), t.codec_delay)
+        m.audio_skip_frames = skip
+        m.audio_offset_ns = off
+        m.audio_valid = 1
+        return []
+    }
+    if t.codec.starts_with("A_AAC") {
+        m.audio_codec = MKV_ACODEC_AAC
+        if t.codec_private.is_empty() || t.codec_private.len() > mkv.DEMUX_MAX_AAC_CONFIG { return [] }
+        let sr_min = mkv.DEMUX_SAMPLE_RATE_MIN_HZ.to_f64()
+        let sr_max = mkv.DEMUX_SAMPLE_RATE_MAX_HZ.to_f64()
+        if !t.sample_rate.is_finite() || t.sample_rate < sr_min || t.sample_rate > sr_max { return [] }
+        let eff = match t.output_sample_rate {
+            .Some(or_hz) => mkv.aac_implicit_sbr(t.codec_private.view_of(), or_hz) ?? t.codec_private.clone(),
+            .None => t.codec_private.clone(),
+        }
+        let cfg = mkv.aac_parse_config(eff.view_of())
+        if cfg is .Some(ci) {
+            if ci.channels is .Some(ch) && ch >= 1 && ch <= t.channels {
+                m.audio_in_channels = ch
+            }
+        }
+        let priming = mkv.delay_frames(t.codec_delay, SESSION_SAMPLE_RATE)
+        if cfg is .Some(ci) && ci.sbr_rate is .Some(sbr_hz) {
+            if sbr_hz < mkv.DEMUX_AAC_SBR_MIN_HZ || sbr_hz > mkv.DEMUX_AAC_SBR_MAX_HZ { return [] }
+            let extra = (HE_AAC_DECODER_DELAY * SESSION_SAMPLE_RATE.to_u64()) / sbr_hz.to_u64()
+            priming = priming.saturating_add(extra)
+        }
+        let .Some(cookie) = mkv.aac_esds_cookie(eff.view_of()) else { return [] }
+        m.audio_skip_frames = priming
+        m.audio_offset_ns = 0
+        m.audio_cookie_len = cookie.len().to_u32()
+        m.audio_valid = 1
+        return cookie
+    }
+    if t.codec == "A_VORBIS" {
+        m.audio_codec = MKV_ACODEC_VORBIS
+        let .Some(ranges) = mkv.xiph_header_ranges(t.codec_private.view_of()) else { return [] }
+        if ranges[0].1 != 30 || ranges[1].1 < 7 || ranges[2].1 < 7 { return [] }
+        let cp = t.codec_private.view_of()
+        if cp[ranges[0].0..ranges[0].0 + 7] != [1u8, 0x76, 0x6f, 0x72, 0x62, 0x69, 0x73] { return [] }
+        if cp[ranges[1].0..ranges[1].0 + 7] != [3u8, 0x76, 0x6f, 0x72, 0x62, 0x69, 0x73] { return [] }
+        if cp[ranges[2].0..ranges[2].0 + 7] != [5u8, 0x76, 0x6f, 0x72, 0x62, 0x69, 0x73] { return [] }
+        m.audio_skip_frames = mkv.delay_frames(t.codec_delay, SESSION_SAMPLE_RATE)
+        m.audio_offset_ns = 0
+        m.audio_cookie_len = t.codec_private.len().to_u32()
+        m.audio_valid = 1
+        return t.codec_private.clone()
+    }
+    m.audio_codec = MKV_ACODEC_NONE
+    []
+}
+
+@export("iso_mkv_open")
+pub fn mkv_open(fd: i32, cancel_id: u32, file_len: u64, compute_dur: bool, mut meta: MkvMeta) -> u64 {
+    meta = MkvMeta {}
+    if fd < 0 || file_len == 0 { return 0u64 }
+    let opened: Option<MkvBox> = provide { MkvFd, FdDemuxIo(fd, cancel_id) } {
+        let .Ok(d) = (try mkv.Demuxer.open(file_len)) else { return 0u64 }
+        let m = MkvMeta {}
+        m.is_webm = if d.profile == .WebM { 1u32 } else { 0u32 }
+        m.has_stated_duration = if d.duration_ns.is_some() { 1u32 } else { 0u32 }
+        let vpriv: Vec<u8> = []
+        if d.track_index(.Video) is .Some(vi) {
+            let vt = d.tracks[vi]
+            m.has_video = 1
+            m.video_codec = map_video_codec(vt.codec)
+            m.video_track = vt.number
+            m.video_width = vt.width
+            m.video_height = vt.height
+            m.video_alpha = if vt.alpha { 1u32 } else { 0u32 }
+            m.video_encoded = if vt.encoded { 1u32 } else { 0u32 }
+            m.video_default_dur_ns = vt.default_duration ?? 0u64
+            m.video_matrix = opt_code(vt.colour.matrix)
+            m.video_primaries = opt_code(vt.colour.primaries)
+            m.video_transfer = opt_code(vt.colour.transfer)
+            m.video_range = opt_code(vt.colour.range)
+            m.video_bits = match vt.colour.bits { .Some(b) if b <= 64 => b.to_u32(), _ => 0u32 }
+            vpriv = vt.codec_private.clone()
+            m.video_priv_len = vpriv.len().to_u32()
+        }
+        let acookie: Vec<u8> = []
+        if d.track_index(.Audio) is .Some(ai) {
+            acookie = fill_audio_meta(d.tracks[ai], mut m)
+        }
+        if compute_dur {
+            let .Ok(dur) = (try d.compute_duration()) else { return 0u64 }
+            m.duration_ns = dur
+        } else {
+            m.duration_ns = d.duration_ns ?? 0u64
+        }
+        meta = m
+        .Some(MkvBox { demux: move d, video_priv: move vpriv, audio_cookie: move acookie })
+    }
+    let .Some(b) = move opened else { return 0u64 }
+    match std.hot.try_box_new_shared_with_key<MkvBox>(move b, MKV_BOX_KEY) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+}
+
+@export("iso_mkv_close")
+pub fn mkv_close(handle: u64) {
+    if handle == 0u64 { return }
+    match std.hot.try_box_lease<MkvBox>(handle, MKV_BOX_KEY) {
+        .Claimed(pair) => {
+            let (lease, _b) = move pair
+            std.hot.box_retire<MkvBox>(move lease)
+        },
+        .Invalid => (),
+        .Busy => (),
+    }
+}
+
+@export("iso_mkv_copy_blob")
+pub fn mkv_copy_blob(handle: u64, which: u32, mut dst: [u8]) -> u64 {
+    if handle == 0u64 { return 0u64 }
+    match std.hot.try_box_lease<MkvBox>(handle, MKV_BOX_KEY) {
+        .Claimed(pair) => {
+            let (lease, b) = move pair
+            let src = if which == 0 { b.video_priv.view_of() } else { b.audio_cookie.view_of() }
+            let n = std.num.min(src.len(), dst.len())
+            if n > 0 { let _ = std.slice.copy_bytes(mut dst[0..n], src[0..n]) }
+            std.hot.box_restore<MkvBox>(move lease, move b)
+            n
+        },
+        .Invalid => 0u64,
+        .Busy => 0u64,
+    }
+}
+
+@export("iso_mkv_rewind")
+pub fn mkv_rewind(handle: u64) -> bool {
+    if handle == 0u64 { return false }
+    match std.hot.try_box_lease<MkvBox>(handle, MKV_BOX_KEY) {
+        .Claimed(pair) => {
+            let (lease, b) = move pair
+            b.demux.rewind()
+            std.hot.box_restore<MkvBox>(move lease, move b)
+            true
+        },
+        .Invalid => false,
+        .Busy => false,
+    }
+}
+
+/// Returns 1 on packet, 0 on EOF, -1 on error.
+@export("iso_mkv_next_packet")
+pub fn mkv_next_packet(handle: u64, fd: i32, cancel_id: u32, track: u64, mut pkt: MkvPacket) -> i32 {
+    pkt = MkvPacket {}
+    if handle == 0u64 || fd < 0 { return -1 }
+    match std.hot.try_box_lease<MkvBox>(handle, MKV_BOX_KEY) {
+        .Claimed(pair) => {
+            let (lease, b) = move pair
+            let rc = provide { MkvFd, FdDemuxIo(fd, cancel_id) } {
+                match try b.demux.next_packet(track) {
+                    .Ok(.Some(p)) => {
+                        pkt = MkvPacket {
+                            time_ns: p.time_ns,
+                            data_off: p.data_off,
+                            data_len: p.data_len,
+                            alpha_off: p.alpha_off,
+                            alpha_len: p.alpha_len,
+                            has_alpha: if p.has_alpha { 1u32 } else { 0u32 },
+                            keyframe: if p.keyframe { 1u32 } else { 0u32 },
+                        }
+                        1i32
+                    },
+                    .Ok(.None) => 0i32,
+                    .Err(_) => -1i32,
+                }
+            }
+            std.hot.box_restore<MkvBox>(move lease, move b)
+            rc
+        },
+        .Invalid => -1,
+        .Busy => -1,
+    }
+}
+
+priv fn pick_colour(given: Option<u64>, fallback: u64) -> i32 {
+    match given {
+        .Some(v) if v <= 255 => v.to_i32(),
+        _ => if fallback != 2 && fallback <= 255 { fallback.to_i32() } else { -1i32 },
+    }
+}
+
+@export("iso_mkv_vp9_info")
+pub fn mkv_vp9_info(data: [u8], c_matrix: i32, c_primaries: i32, c_transfer: i32, c_range: i32, mut out: MkvVp9Info) -> bool {
+    out = MkvVp9Info {}
+    let .Some(h) = mkv.vp9_header(data) else { return false }
+    let col = mkv.DemuxColour {
+        matrix: from_code(c_matrix),
+        primaries: from_code(c_primaries),
+        transfer: from_code(c_transfer),
+        range: from_code(c_range),
+        bits: .None,
+    }
+    let full = match col.range { .Some(r) => r == 2, .None => h.full_range }
+    let (cp, ct, cm) = mkv.vp9_colour_codes(h)
+    out = MkvVp9Info {
+        matrix: pick_colour(col.matrix, cm),
+        primaries: pick_colour(col.primaries, cp),
+        transfer: pick_colour(col.transfer, ct),
+        width: h.width,
+        height: h.height,
+        profile: h.profile,
+        bit_depth: h.bit_depth,
+        full_range: if full { 1u8 } else { 0u8 },
+        pad: 0u8,
+        vpcc: mkv.vp9_vpcc(h, col, full),
+    }
+    true
+}
+
+/// Returns 1 if any frame in the VP9 packet (including superframes) signals an
+/// explicit size, 0 if all reuse refs, -1 if malformed. `dims` receives [w, h, bit_depth].
+@export("iso_mkv_vp9_dims")
+pub fn mkv_vp9_dims(data: [u8], mut dims: [u32]) -> i32 {
+    if dims.len() < 3 { return -1 }
+    let w = 0u32; let h = 0u32; let bd = 0u8
+    let rc = mkv.vp9_packet_dims(data, mut w, mut h, mut bd)
+    dims[0] = w; dims[1] = h; dims[2] = bd.to_u32()
+    rc
+}
+
+/// Returns 0 for an interframe, 1 for a keyframe (`dims` = [w, h]), -1 if malformed.
+@export("iso_mkv_vp8_dims")
+pub fn mkv_vp8_dims(data: [u8], mut dims: [u32]) -> i32 {
+    if dims.len() < 2 { return -1 }
+    let w = 0u32; let h = 0u32
+    let rc = mkv.vp8_keyframe_dims(data, mut w, mut h)
+    dims[0] = w; dims[1] = h
+    rc
+}
+
+/// Returns 1 if an AV1 sequence header OBU was found (`dims` = [w, h]), 0 if none, -1 if malformed.
+@export("iso_mkv_av1_dims")
+pub fn mkv_av1_dims(data: [u8], mut dims: [u32]) -> i32 {
+    if dims.len() < 2 { return -1 }
+    let w = 0u32; let h = 0u32
+    let rc = mkv.av1_seq_max_dims(data, mut w, mut h)
+    dims[0] = w; dims[1] = h
+    rc
+}
+
+/// Parse one H.264 SPS NAL (type 7, no length or start code).
+/// Writes `[coded_w, coded_h, width, height, bit_depth, chroma_format_idc]`.
+@export("iso_mkv_h264_sps")
+pub fn mkv_h264_sps(nal: [u8], mut out: [u32]) -> bool {
+    if out.len() < 6 { return false }
+    let .Ok(s) = (try h264.Sps.parse_geometry(nal)) else { return false }
+    if s.coded_width == 0 || s.coded_height == 0 || s.width == 0 || s.height == 0 { return false }
+    out[0] = s.coded_width; out[1] = s.coded_height
+    out[2] = s.width; out[3] = s.height
+    out[4] = std.num.max(s.bit_depth_luma, s.bit_depth_chroma)
+    out[5] = s.chroma_format_idc
+    true
+}
+
+/// Parse one HEVC SPS NAL (type 33, including its two-byte header).
+/// Writes `[coded_w, coded_h, width, height, bit_depth, chroma_format_idc]`.
+@export("iso_mkv_hevc_sps")
+pub fn mkv_hevc_sps(nal: [u8], mut out: [u32]) -> bool {
+    if out.len() < 6 { return false }
+    let .Ok(s) = (try hevc.Sps.parse_geometry(nal)) else { return false }
+    if s.coded_width == 0 || s.coded_height == 0 || s.width == 0 || s.height == 0 { return false }
+    out[0] = s.coded_width; out[1] = s.coded_height
+    out[2] = s.width; out[3] = s.height
+    out[4] = std.num.max(s.bit_depth_luma, s.bit_depth_chroma)
+    out[5] = s.chroma_format_idc
+    true
+}
+
+@export("iso_mkv_opus_samples")
+pub fn mkv_opus_samples(data: [u8]) -> u32 {
+    mkv.opus_samples(data) ?? 0u32
+}
+
+@export("iso_mkv_vorbis_headers")
+pub fn mkv_vorbis_headers(data: [u8], mut offs: [u64]) -> bool {
+    if offs.len() < 6 { return false }
+    let .Some(r) = mkv.xiph_header_ranges(data) else { return false }
+    offs[0] = r[0].0; offs[1] = r[0].1
+    offs[2] = r[1].0; offs[3] = r[1].1
+    offs[4] = r[2].0; offs[5] = r[2].1
+    true
+}
+
+test "mkv SPS helpers expose coded size, cropped size, bit depth and chroma" {
+    // HEVC Main 10 SPS: coded 320x192, cropped 320x180, 10-bit 4:2:0.
+    let hevc_nal: Vec<u8> = []
+    let _ = hevc_nal.push_hex_decoded("42010102200000030090000003000003003ca00a080c1f3b6595952930bc05a848804820000003002000000303c1")?
+    let out = [0u32; 6]
+    assert mkv_hevc_sps(hevc_nal.view_of(), mut out)
+    assert out == [320u32, 192u32, 320u32, 180u32, 10u32, 1u32]
+    assert !mkv_hevc_sps([0x42u8, 0x01], mut out)
+    assert !mkv_h264_sps([0x67u8], mut out)
+    // Short output slice is rejected cleanly.
+    let small = [0u32; 4]
+    assert !mkv_hevc_sps(hevc_nal.view_of(), mut small)
+}

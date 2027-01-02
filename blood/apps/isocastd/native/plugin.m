@@ -51,6 +51,24 @@ bool iso_plugin_alive(uint32_t child) {
     return !rc && !info.si_pid;
 }
 
+// Non-reaping exit status for a child that has already exited (before
+// iso_plugin_stop reaps it): 1..256 => exited with (code - 1),
+// negative => killed by signal (-code), 0 => still running or unknown.
+int32_t iso_plugin_exit(uint32_t child) {
+    if (child <= 1) return 0;
+    siginfo_t info = {0};
+    int rc;
+    do rc = waitid(P_PID, child, &info, WEXITED | WNOHANG | WNOWAIT);
+    while (rc && errno == EINTR);
+    if (rc || !info.si_pid) return 0;
+    if (info.si_code == CLD_EXITED) return 1 + (info.si_status & 0xff);
+    if (info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) {
+        int sig = info.si_status;
+        return -(sig > 0 ? sig : 1);
+    }
+    return 0;
+}
+
 static NSString *string(const char *p, size_t n) {
     if (memchr(p, 0, n)) return nil;
     return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding];
@@ -127,6 +145,26 @@ static NSString *canonical(NSString *s) {
     if (![s isKindOfClass:NSString.class] || !s.length) return @"";
     char buf[PATH_MAX];
     if (realpath(s.fileSystemRepresentation, buf)) return [NSString stringWithUTF8String:buf];
+    // For not-yet-created paths, resolve the nearest existing ancestor with
+    // realpath so /tmp and /var keep their /private prefix for Seatbelt.
+    if (s.isAbsolutePath) {
+        NSMutableArray<NSString *> *tail = [NSMutableArray array];
+        NSString *cur = s;
+        for (int step = 0; step < 128 && cur.length > 0; step++) {
+            NSString *leaf = cur.lastPathComponent;
+            NSString *parent = cur.stringByDeletingLastPathComponent;
+            if ([parent isEqual:cur]) break;
+            if (leaf.length && ![leaf isEqual:@"/"]) [tail addObject:leaf];
+            cur = parent;
+            if (realpath(cur.fileSystemRepresentation, buf)) {
+                NSString *out = [NSString stringWithUTF8String:buf];
+                for (NSInteger i = (NSInteger)tail.count - 1; i >= 0; i--) {
+                    out = [out stringByAppendingPathComponent:tail[(NSUInteger)i]];
+                }
+                return out;
+            }
+        }
+    }
     return [s stringByResolvingSymlinksInPath];
 }
 
@@ -243,6 +281,32 @@ static NSString *passwd_home(void) {
     return @"";
 }
 
+uint64_t iso_account_home(uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSString *home = passwd_home();
+        NSData *bytes = [home dataUsingEncoding:NSUTF8StringEncoding];
+        if (!bytes.length || bytes.length > cap) return 0;
+        memcpy(out, bytes.bytes, bytes.length);
+        return bytes.length;
+    }
+}
+
+static bool is_exact_canonical_no_symlink(NSString *raw, bool allow_file) {
+    if (!raw.isAbsolutePath || [raw isEqual:@"/"]) return false;
+    const char *fs = raw.fileSystemRepresentation;
+    if (!fs) return false;
+    int flags = O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK | (allow_file ? 0 : O_DIRECTORY);
+    int fd = open(fs, flags);
+    if (fd < 0) return false;
+    struct stat st;
+    bool ok = (fstat(fd, &st) == 0) && (allow_file ? (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode)) : S_ISDIR(st.st_mode));
+    close(fd);
+    if (!ok) return false;
+    char buf[PATH_MAX];
+    if (!realpath(fs, buf)) return false;
+    return strcmp(fs, buf) == 0;
+}
+
 static bool path_under_any(NSString *path, NSArray<NSString *> *roots) {
     for (NSString *root in roots) {
         if (root.length && path_is_inside(path, root)) return true;
@@ -263,15 +327,29 @@ static void add_metadata_ancestors(NSMutableArray<NSString *> *out, NSString *pa
     }
 }
 
-static NSString *sandbox(NSString *dir, NSString *program, NSArray<NSString *> *roots,
-                         NSString *project, NSString *grant) {
+static void add_home_credentials(NSMutableArray<NSString *> *out, NSString *home) {
+    if (!home.isAbsolutePath || [home isEqual:@"/"]) return;
+    for (NSString *sub in @[@"Library/Keychains", @".ssh", @".gnupg", @".aws", @".netrc", @".config/gh"]) {
+        NSString *c = canonical([home stringByAppendingPathComponent:sub]);
+        if (c.isAbsolutePath && ![c isEqual:@"/"] && ![out containsObject:c]) {
+            [out addObject:c];
+        }
+    }
+}
+
+static NSString *sandbox(NSString *dir, NSString *code, NSString *program, NSArray<NSString *> *roots,
+                         NSString *project, NSString *grant, bool network,
+                         NSArray<NSString *> *files, NSArray<NSString *> *protectedIn) {
     NSString *dataPath = [dir stringByAppendingPathComponent:@"data"];
     NSString *socketPath = [dir stringByAppendingPathComponent:@"socket"];
+    NSString *defaultCode = [dir stringByAppendingPathComponent:@"code"];
+    bool linked_code = code.length > 0 && ![code isEqual:defaultCode] && !path_is_inside(code, dir);
     NSString *data = quote(dataPath);
     NSString *socket = quote(socketPath);
     NSString *qdir = quote(dir);
+    NSString *qcode = quote(code.length ? code : defaultCode);
     NSString *qprog = quote(program);
-    if (!data || !socket || !qdir || !qprog) return nil;
+    if (!data || !socket || !qdir || !qcode || !qprog) return nil;
 
     // Collect denied user/volume roots: both effective HOME and passwd home,
     // plus /Volumes and /Users/Shared, so even file-read-metadata (stat) is
@@ -289,20 +367,37 @@ static NSString *sandbox(NSString *dir, NSString *program, NSArray<NSString *> *
         [deniedRoots addObject:pwHome];
     }
 
+    NSMutableArray<NSString *> *protectedPaths = [NSMutableArray array];
+    for (NSString *pr in protectedIn) {
+        if (!pr.isAbsolutePath || [pr isEqual:@"/"]) return nil;
+        if (![protectedPaths containsObject:pr]) [protectedPaths addObject:pr];
+    }
+    if (rawEnvHome && rawEnvHome[0] == '/') {
+        add_home_credentials(protectedPaths, canonical([NSString stringWithUTF8String:rawEnvHome]));
+    }
+    add_home_credentials(protectedPaths, pwHome);
+
     // Strict read allowlist + deny process-fork for single-process plugins.
-    // Recording-root denials are emitted BEFORE the plugin's own code/data/socket
-    // allows so a recording root containing the plugin folder (e.g. $HOME) keeps
-    // sibling files denied while still letting the plugin run cleanly.
+    // Granted files are read-only and emitted BEFORE protected-path and
+    // recording-root denials (SBPL last-matching-rule-wins), which in turn
+    // precede the plugin's own dir/code/data/socket allows.
     NSMutableString *p = [NSMutableString stringWithFormat:
         @"(version 1)\n(allow default)\n"
          "(deny process-fork)\n"
          "(deny network*)\n"
          "(allow network-bind network-inbound (local ip \"localhost:*\"))\n"
-         "(allow network-outbound (literal %@))\n"
-         "(deny process-exec*)\n(allow process-exec* (literal %@))\n"
+         "(allow network-outbound (literal %@))\n",
+         socket];
+    if (network) {
+        [p appendString:
+            @"(allow network-outbound (remote ip))\n"
+             "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n"];
+    }
+    [p appendFormat:
+        @"(deny process-exec*)\n(allow process-exec* (literal %@))\n"
          "(deny file-read*)\n"
          "(allow file-read-metadata)\n",
-         socket, qprog];
+         qprog];
 
     // Deny all reads (including metadata/stat) under user home, /Volumes and /Users/Shared.
     for (NSString *dr in deniedRoots) {
@@ -321,6 +416,12 @@ static NSString *sandbox(NSString *dir, NSString *program, NSArray<NSString *> *
          " (subpath \"/private/var/db/timezone\") (subpath \"/private/var/db/dyld\"))\n"
          "(deny file-write* file-link)\n",
          qprog];
+    if (network) {
+        [p appendString:
+            @"(allow file-read* (literal \"/private/etc/ssl/cert.pem\")"
+             " (subpath \"/opt/homebrew/etc/ca-certificates\")"
+             " (literal \"/opt/homebrew/etc/openssl@3/cert.pem\"))\n"];
+    }
 
     for (NSString *fw in @[@"/Python.framework/", @"/Python3.framework/"]) {
         NSRange r = [program rangeOfString:fw];
@@ -341,35 +442,85 @@ static NSString *sandbox(NSString *dir, NSString *program, NSArray<NSString *> *
     }
 
     bool granted_recordings = [grant isEqual:@"read"] || [grant isEqual:@"write"];
+
+    // Granted permissions.files are strictly read-only and never bypass
+    // protected engine/credential paths or ungranted recording roots below.
+    NSMutableArray<NSString *> *allowed_files = [NSMutableArray array];
+    for (NSString *f in files) {
+        if (!f.isAbsolutePath || [f isEqual:@"/"]) return nil;
+        if (path_under_any(f, protectedPaths)) continue;
+        if (!granted_recordings && path_under_any(f, roots)) continue;
+        NSString *qf = quote(f);
+        if (!qf) return nil;
+        [p appendFormat:@"(allow file-read* file-read-metadata (subpath %@))\n", qf];
+        [allowed_files addObject:f];
+    }
+
+    // Engine state, sibling plugins and user credential directories stay
+    // unreadable and unwritable even under a broader permissions.files grant.
+    NSMutableArray<NSString *> *nested_protected = [NSMutableArray array];
+    for (NSString *pr in protectedPaths) {
+        NSString *qp = quote(pr);
+        if (!qp) return nil;
+        bool contains_own = path_is_inside(dir, pr) || (linked_code && path_is_inside(code, pr));
+        bool inside_own = !contains_own && (path_is_inside(pr, dir) || (linked_code && path_is_inside(pr, code)));
+        if (inside_own) {
+            if (![nested_protected containsObject:qp]) [nested_protected addObject:qp];
+            continue;
+        }
+        [p appendFormat:@"(deny file-read* file-read-metadata file-write* file-link (subpath %@))\n", qp];
+    }
+
     NSMutableArray<NSString *> *nested_roots = [NSMutableArray array];
     NSMutableArray<NSString *> *granted_root_paths = [NSMutableArray array];
     for (NSString *root in roots) {
         if (!root.isAbsolutePath || [root isEqual:@"/"]) return nil;
         NSString *qr = quote(root);
         if (!qr) return nil;
-        bool contains_plugin = path_is_inside(dir, root);
-        bool strictly_inside_plugin = !contains_plugin && path_is_inside(root, dir);
+        bool contains_plugin = path_is_inside(dir, root) || (linked_code && path_is_inside(code, root));
+        bool strictly_inside_plugin = !contains_plugin && (path_is_inside(root, dir) || (linked_code && path_is_inside(root, code)));
         if (strictly_inside_plugin) {
             [nested_roots addObject:qr];
             continue;
         }
         [p appendFormat:@"(deny file-write* file-link (subpath %@))\n", qr];
-        // Never emit a broad read allow for a recording root containing the plugin folder.
-        bool allow_read = granted_recordings && !contains_plugin;
+        // Never emit a read allow for a recording root containing the plugin
+        // folder or sitting inside a protected engine/credential path (e.g. <book>/keys).
+        bool in_protected = path_under_any(root, protectedPaths);
+        bool allow_read = granted_recordings && !contains_plugin && !in_protected;
         [p appendFormat:@"(%@ file-read* file-read-metadata (subpath %@))\n", allow_read ? @"allow" : @"deny", qr];
-        if (allow_read) [granted_root_paths addObject:root];
+        if (allow_read) {
+            [granted_root_paths addObject:root];
+            for (NSString *pr in protectedPaths) {
+                bool contains_own = path_is_inside(dir, pr) || (linked_code && path_is_inside(code, pr));
+                if (!contains_own && path_is_inside(pr, root)) {
+                    NSString *qp = quote(pr);
+                    if (!qp) return nil;
+                    if (![nested_protected containsObject:qp]) [nested_protected addObject:qp];
+                }
+            }
+        }
     }
 
     // Allow file-read-metadata only on literal ancestor directories needed to
-    // resolve the plugin's own folder, program, socket and granted recordings.
-    NSMutableArray<NSString *> *ancestors = [NSMutableArray array];
-    add_metadata_ancestors(ancestors, dir, deniedRoots);
-    add_metadata_ancestors(ancestors, program, deniedRoots);
-    add_metadata_ancestors(ancestors, socketPath, deniedRoots);
-    for (NSString *gr in granted_root_paths) {
-        add_metadata_ancestors(ancestors, gr, deniedRoots);
+    // resolve the plugin's own folder, linked code, program, socket, granted
+    // files and granted recordings.
+    NSMutableArray<NSString *> *metaDenied = [deniedRoots mutableCopy];
+    for (NSString *pr in protectedPaths) {
+        if (![metaDenied containsObject:pr]) [metaDenied addObject:pr];
     }
-    if (path_under_any(socketPath, deniedRoots) && ![ancestors containsObject:socketPath]) {
+    NSMutableArray<NSString *> *ancestors = [NSMutableArray array];
+    add_metadata_ancestors(ancestors, dir, metaDenied);
+    if (linked_code) add_metadata_ancestors(ancestors, code, metaDenied);
+    add_metadata_ancestors(ancestors, program, metaDenied);
+    add_metadata_ancestors(ancestors, socketPath, metaDenied);
+    for (NSString *af in allowed_files) {
+        add_metadata_ancestors(ancestors, af, metaDenied);
+    }
+    for (NSString *gr in granted_root_paths) {
+        add_metadata_ancestors(ancestors, gr, metaDenied);
+    }
+    if (path_under_any(socketPath, metaDenied) && ![ancestors containsObject:socketPath]) {
         [ancestors addObject:socketPath];
     }
     if (ancestors.count > 0) {
@@ -382,15 +533,22 @@ static NSString *sandbox(NSString *dir, NSString *program, NSArray<NSString *> *
         [p appendString:@")\n"];
     }
 
-    // Plugin's own code/data/socket rules come AFTER enclosing recording-root denies
-    // (SBPL last-matching-rule-wins), while protecting data/ itself from unlink/rename.
+    // Plugin's own code/data/socket rules come AFTER enclosing protected-path
+    // and recording-root denies (SBPL last-matching-rule-wins), while
+    // protecting data/ itself from unlink/rename.
     [p appendFormat:@"(allow file-read* file-read-metadata (subpath %@) (literal %@))\n", qdir, qprog];
+    if (linked_code) {
+        [p appendFormat:@"(allow file-read* file-read-metadata (subpath %@))\n", qcode];
+    }
     [p appendFormat:@"(allow file-write* (subpath %@) (literal \"/dev/null\") (literal \"/dev/dtracehelper\"))\n", data];
     [p appendFormat:@"(deny file-write-unlink (literal %@))\n", data];
 
     for (NSString *qr in nested_roots) {
         [p appendFormat:@"(deny file-write* file-link (subpath %@))\n", qr];
         if (!granted_recordings) [p appendFormat:@"(deny file-read* file-read-metadata (subpath %@))\n", qr];
+    }
+    for (NSString *qp in nested_protected) {
+        [p appendFormat:@"(deny file-read* file-read-metadata file-write* file-link (subpath %@))\n", qp];
     }
 
     // Grant only create on known project directories. Existing files can't
@@ -399,7 +557,14 @@ static NSString *sandbox(NSString *dir, NSString *program, NSArray<NSString *> *
         NSString *qproj = quote(project);
         NSString *parent = project.stringByDeletingLastPathComponent;
         if (!qproj || ![roots containsObject:parent]) return nil;
-        if (!path_is_inside(dir, project) && !path_is_inside(project, dir)) {
+        bool overlaps_code = linked_code && (path_is_inside(code, project) || path_is_inside(project, code));
+        bool overlaps_protected = path_under_any(project, protectedPaths);
+        if (!overlaps_protected) {
+            for (NSString *pr in protectedPaths) {
+                if (path_is_inside(pr, project)) { overlaps_protected = true; break; }
+            }
+        }
+        if (!path_is_inside(dir, project) && !path_is_inside(project, dir) && !overlaps_code && !overlaps_protected) {
             [p appendFormat:@"(allow file-write-create (require-all (subpath %@) (vnode-type REGULAR-FILE DIRECTORY)))\n", qproj];
             [p appendString:@"(deny file-write-create (regex #\"\\.session\\.json$\")"
                             " (regex #\"\\.partial$\") (regex #\"\\.pointer\\.jsonl$\")"
@@ -946,6 +1111,14 @@ uint32_t iso_plugin_launch(const char *json, size_t len) {
         if (![spec isKindOfClass:NSDictionary.class]) return 0;
         NSString *dir = canonical(spec[@"dir"]);
         NSString *code = [dir stringByAppendingPathComponent:@"code"];
+        id raw_code = spec[@"code"];
+        if (raw_code && raw_code != [NSNull null]) {
+            if (![raw_code isKindOfClass:NSString.class]) return 0;
+            NSString *rc = (NSString *)raw_code;
+            // Require the exact bound canonical directory with no symlink components.
+            if (!is_exact_canonical_no_symlink(rc, false)) return 0;
+            code = rc;
+        }
         NSString *data = [dir stringByAppendingPathComponent:@"data"];
         NSArray *cmd = spec[@"command"];
         NSString *program = cmd.firstObject;
@@ -982,8 +1155,38 @@ uint32_t iso_plugin_launch(const char *json, size_t len) {
         NSString *single_root = canonical(spec[@"root"]);
         if (single_root.length && ![roots containsObject:single_root]) [roots addObject:single_root];
 
+        bool network = false;
+        id raw_net = spec[@"network"];
+        if (raw_net && raw_net != [NSNull null]) {
+            if (![raw_net isKindOfClass:NSNumber.class]) return 0;
+            network = [(NSNumber *)raw_net boolValue];
+        }
+        NSMutableArray<NSString *> *files = [NSMutableArray array];
+        id raw_files = spec[@"files"];
+        if (raw_files && raw_files != [NSNull null]) {
+            if (![raw_files isKindOfClass:NSArray.class]) return 0;
+            for (id item in (NSArray *)raw_files) {
+                if (![item isKindOfClass:NSString.class]) return 0;
+                NSString *rf = (NSString *)item;
+                // Only grant bound canonical paths that have not gained a symlink or moved.
+                if (!is_exact_canonical_no_symlink(rf, true)) continue;
+                if (![files containsObject:rf]) [files addObject:rf];
+            }
+        }
+        NSMutableArray<NSString *> *protected_paths = [NSMutableArray array];
+        id raw_prot = spec[@"protected"];
+        if (raw_prot && raw_prot != [NSNull null]) {
+            if (![raw_prot isKindOfClass:NSArray.class]) return 0;
+            for (id item in (NSArray *)raw_prot) {
+                if (![item isKindOfClass:NSString.class]) return 0;
+                NSString *c = canonical((NSString *)item);
+                if (c.length && ![protected_paths containsObject:c]) [protected_paths addObject:c];
+            }
+        }
+
         NSString *grant = [spec[@"recordings"] isKindOfClass:NSString.class] ? spec[@"recordings"] : @"";
-        NSString *policy = sandbox(dir, program, roots, canonical(spec[@"project"]), grant);
+        NSString *policy = sandbox(dir, code, program, roots, canonical(spec[@"project"]), grant,
+                                   network, files, protected_paths);
         if (!policy) return 0;
 
         NSMutableArray *args = [NSMutableArray arrayWithObjects:@"/usr/bin/sandbox-exec", @"-p", policy, @"--", program, nil];

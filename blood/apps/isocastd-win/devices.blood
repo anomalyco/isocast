@@ -69,14 +69,22 @@ priv layer Gpu(issuer: compositor.Engine.Issuer): isocastd_core.Surfaces
 }
 
 priv layer Encoders(identify: bool): isocastd_core.Codecs
-    needs { std.sys.Stdio, codec.VideoEncoder, codec.AudioEncoder, codec.mf.Sys, codec.mf.Scope, codec.openh264.Sys,
-        Returns, Native, capture.mf.Sys, capture.wgc.Sys } {
+    needs { std.sys.Stdio, codec.VideoEncoder, codec.AudioEncoder, codec.nvencwin.Sys, codec.nvencwin.Scope,
+        codec.mf.Sys, codec.mf.Scope, codec.openh264.Sys, Returns, Native, capture.mf.Sys, capture.wgc.Sys } {
     fn open_video(config: codec.VideoConfig, _software: bool, limit: u32) -> codec.VideoSession fails { codec.Error } {
         if limit == 0 { fail .InvalidConfig }
         let session = codec.VideoEncoder.open(config)?
         if identify {
-            let label = if Returns.owns(session) { "OpenH264" } else if codec.mf.using_hardware(session) { "MF hardware" } else { "MF software" }
+            let label = if codec.nvencwin.owns(session) { "NVENC" }
+                else if Returns.owns(session) { "OpenH264" }
+                else if codec.mf.using_hardware(session) { "MF hardware" }
+                else { "MF software" }
             std.sys.Stdio.eprintln("program encoder: $label")
+            if codec.nvencwin.owns(session) {
+                let p = codec.nvencwin.preset_of(session) ?? 0u32
+                let q = match codec.nvencwin.qp_of(session) { .Some(v) => "$v", .None => "bitrate" }
+                std.sys.Stdio.eprintln("nvenc session: ${config.width}x${config.height} P$p qp=$q")
+            }
         }
         move session
     }
@@ -85,25 +93,33 @@ priv layer Encoders(identify: bool): isocastd_core.Codecs
         codec.VideoEncoder.open(config)?
     }
     fn released_surface(s: codec.VideoSession) -> Option<frame.Token> {
-        if Returns.owns(s) { Returns.pop(s) } else { codec.mf.released_surface(s) }
+        if codec.nvencwin.owns(s) { codec.nvencwin.released_surface(s) }
+        else if Returns.owns(s) { Returns.pop(s) }
+        else { codec.mf.released_surface(s) }
     }
-    // The synchronous transforms release on submit. Async MFTs may lag.
-    fn wait_surface(_s: codec.VideoSession, ms: u32) -> bool { Native.delay(ms); true }
+    // NVENC waits on its async completion event; sync MFTs release on submit.
+    fn wait_surface(s: codec.VideoSession, ms: u32) -> bool {
+        if codec.nvencwin.owns(s) { codec.nvencwin.wait_surface(s, ms) }
+        else { Native.delay(ms); true }
+    }
     fn last_status(s: codec.VideoSession) -> i32 {
+        if codec.nvencwin.owns(s) { return codec.nvencwin.last_status(s) }
         if !Returns.owns(s) { return 0 }
         let qp = Returns.take_quality_qp(s)
         if qp > 0 { 0x4f480000 + qp } else { 0 }
     }
     fn hardware_accelerated(s: codec.VideoSession) -> Option<bool> {
+        if codec.nvencwin.owns(s) { return .Some(true) }
         .Some(!Returns.owns(s) && codec.mf.using_hardware(s))
     }
     fn encoder_provider(s: codec.VideoSession) -> str {
-        if Returns.owns(s) { "OpenH264 software encoder" }
+        if codec.nvencwin.owns(s) { "NVENC" }
+        else if Returns.owns(s) { "OpenH264 software encoder" }
         else if codec.mf.using_hardware(s) { "Media Foundation hardware encoder" }
         else { "Media Foundation software encoder" }
     }
     fn set_load_protected(_s: codec.VideoSession, _protected: bool) {}
-    fn needs_restart(_status: i32) -> bool { false }
+    fn needs_restart(status: i32) -> bool { codec.nvencwin.needs_restart(status) }
     fn invalid_session_status() -> i32 { 0 }
     fn release_video_packet(token: frame.Token) { release_video(token) }
     fn open_audio(config: codec.AudioConfig) -> codec.AudioSession fails { codec.Error } {
@@ -122,7 +138,7 @@ priv layer Encoders(identify: bool): isocastd_core.Codecs
 
 priv layer Devices: isocastd_core.Worker
     needs { isocastd_core.Host, std.sys.Fs, std.sys.Stdio, reactor.Reactor, ipc.Shm, Native, typeset.dwrite.Sys, compositor.d3d11.Sys,
-        frame.dxgi.Sys, codec.mf.Sys, codec.openh264.Sys, capture.wgc.Sys, capture.mf.Sys, audiograph.wasapi.Sys } {
+        frame.dxgi.Sys, codec.nvencwin.Sys, NvencState, codec.mf.Sys, codec.openh264.Sys, capture.wgc.Sys, capture.mf.Sys, audiograph.wasapi.Sys } {
     fn media(b: isocastd_core.Bridge, cfg: isocastd_core.Settings, setup: isocast.proto.Setup, version: u64) fails { isocastd_core.Fault } {
         let r = setup.recording
         let pixels = r.width.to_u64()*r.height.to_u64()
@@ -143,7 +159,7 @@ priv layer Devices: isocastd_core.Worker
         let issuer = compositor.Engine.Issuer.next()
         let soft = codec.VideoSession.Issuer.next()
         provide { typeset.dwrite.Live, compositor.d3d11.LiveIssued(issuer), frame.dxgi.Live, Gpu(issuer),
-            codec.mf.Live, codec.openh264.Sessions, Completed(soft), Video(soft), Encoders(cfg.hwtest == "encoder") } {
+            codec.nvencwin.Sessions, codec.mf.Live, codec.openh264.Sessions, Completed(soft), Video(soft), Encoders(cfg.hwtest == "encoder") } {
             provide { capture.mf.Live, capture.CameraPort } {
                 provide { capture.wgc.Live, Desktop, capture.WindowPort } {
                     provide { capture.Multiplex, audiograph.wasapi.Live } {

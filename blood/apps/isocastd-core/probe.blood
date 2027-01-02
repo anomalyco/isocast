@@ -1,119 +1,1125 @@
 namespace isocastd_core
 
-// A short silent diagnostic. The existing media worker binds the platform
-// codec services. No capture, mixer, network publisher or recorder is opened.
+// Silent synthetic encoder, disk and memory benchmarks. The existing media
+// worker binds the platform codec services; no capture, mixer, network
+// publisher or recorder is opened.
+
+priv const PROBE_SLOTS: u64 = 6
+priv const PROBE_BLOCK: u64 = 32
+priv const PROBE_MARGIN: u64 = 64
+priv const PROBE_MAX_SURFACE_BYTES: u64 = 1073741824
+priv const PROBE_MAX_SESSIONS: u64 = 16
+priv const TUNE_WARM_UP_SECONDS: u64 = 1
+priv const TUNE_CONTENT_SECONDS: u64 = 3
+priv const TUNE_WARM_MAX_US: u64 = 1500000
+priv const TUNE_TIMED_MAX_US: u64 = 4000000
+priv const TUNE_ACCEPT_STALL_US: u64 = BP_STALL_US
+priv const CAL_WARM_UP_US: u64 = 250000
+priv const CAL_WARM_MAX_US: u64 = 1500000
+priv const CAL_WINDOW_US: u64 = 600000
+priv const CAL_OPEN_AND_FINISH_US: u64 = 600000
+priv const CAL_SESSION_GAP_US: u64 = 25000
+priv const CAL_SLACK_US: u64 = 500000
+priv const CAL_DIAG_RESERVE_US: u64 = 1000000
+priv const CAL_ACCEPT_STALL_US: u64 = 2000000
+priv const CAL_MIN_FRAMES: u64 = 8
+priv const CAL_MAX_FRAMES: u64 = 2000
+priv const CAL_LIVE_KBPS: u32 = 6000
+priv const CAL_LIVE_KEYINT_SEC: u32 = 2
+priv const CAL_MAX_REASON: u64 = 300
+priv const CAL_SESSION_PROBE_MAX: u32 = 8
+priv const DISK_SPEED_BYTES: u64 = 67108864
+priv const DISK_SPEED_CHUNK: u64 = 4194304
+priv const CAL_FREE_RESERVE: u64 = 2000000000
+priv const MEM_COPY_BYTES: u64 = 67108864
+priv const MEM_COPY_TIME_US: u64 = 250000
+priv const MEM_COPY_MAX_PASSES: u64 = 32
+
 @derive(Copy)
 priv struct Probe {
-    frames: u64 = 0, bytes: u64 = 0, elapsed: u64 = 0, h264: bool = false, hevc: bool = false,
+    frames: u64 = 0, bytes: u64 = 0, elapsed: u64 = 0,
+    realtime_factor: f64 = 0.0, bytes_per_second: f64 = 0.0,
+    h264: bool = false, hevc: bool = false,
     hardware: bool = false, sessions: u32 = 0, pixels: u64 = 0,
+    filled: bool = true,
 }
 
-priv fn probe_packets(mut e: Encoder, mut result: Probe)
-    needs { codec.VideoEncoder, Surfaces, Codecs } fails { Fault } {
-    codec.VideoEncoder.flush(mut e.video) ?? fail fault("tune: encoder flush failed")
-    while Codecs.released_surface(e.video) is .Some(token) {
-        Surfaces.deactivate(token) ?? fail fault("tune: release surface")
-        let _ = e.pool.release(token) ?? fail fault("tune: surface generation")
+priv struct ProbeLoad {
+    width: u32, height: u32, fps: u32,
+    codec: str, bit_depth: u32, quality: u32,
+    rate_mode: str = "quality", bitrate_kbps: u32 = 0, max_kbps: u32 = 0,
+    keyint_sec: u32 = 2,
+}
+
+priv struct CalibrateOut {
+    encoders: Vec<std.json.Value> = [],
+    skipped: Vec<std.json.Value> = [],
+    notes: Vec<str> = [],
+    session_cap: u32 = 0,
+}
+
+priv enum ProbeCmd {
+    Tune { loads: Vec<ProbeLoad>, deadline_us: u64 },
+    Calibrate { os: str, deadline_us: u64 },
+}
+
+priv enum ProbeOut {
+    Tune(Probe),
+    Calibrate(CalibrateOut),
+}
+
+priv fn probe_sleep_us(b: Bridge, us: u64) needs { Host } fails { Fault } {
+    let left = us
+    while left > 0 {
+        if b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+        let step = std.num.min(left, 5000u64)
+        let delta = step * (mediatime.TICKS_PER_SEC / 1000000)
+        let _ = Host.sleep_until(Host.now_ticks() + std.num.max(1u64, delta))
+        left -= step
+    }
+}
+
+priv fn probe_frame_bytes(w: u32, h: u32, fmt: frame.PixelFormat) -> u64 {
+    let px = w.to_u64() * h.to_u64()
+    match fmt {
+        .Nv12 => px + px / 2,
+        .P010 => px * 3,
+        _ => px * 4,
+    }
+}
+
+// Busy, camera-like synthetic texture: 32x32 coloured blocks with fine
+// per-pixel noise, matching Rust's `tune::Texture`. Shifted even windows
+// populate each of the 6 ring slots once before timing begins.
+priv struct SynthTex {
+    width: u32, height: u32, format: frame.PixelFormat,
+    tw: u64,
+    p0: Vec<u8>,
+    p1: Vec<u8>,
+}
+
+priv fn xorshift32(v: u32) -> u32 {
+    let x = v ^ (v << 13)
+    x = x ^ (x >> 17)
+    x ^ (x << 5)
+}
+
+priv fn build_synth_tex(b: Bridge, width: u32, height: u32, fmt: frame.PixelFormat) -> SynthTex fails { Fault } {
+    let tw = width.to_u64() + PROBE_MARGIN
+    let th = height.to_u64() + PROBE_MARGIN
+    let bx = (tw + PROBE_BLOCK - 1) / PROBE_BLOCK
+    let by = (th + PROBE_BLOCK - 1) / PROBE_BLOCK
+    let rng = 0x9e3779b9u32
+    let blocks = Vec.with_capacity<u32>(bx * by)
+    for _ in 0..(bx * by) {
+        rng = xorshift32(rng)
+        blocks.push(rng)
+    }
+    if fmt == .Bgra8 {
+        let p0 = Vec.zeroed_u8(tw * th * 4)
+        for y in 0..th {
+            if (y & 255) == 0 && b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+            let brow = (y / PROBE_BLOCK) * bx
+            let rbase = y * tw * 4
+            for x in 0..tw {
+                let blk = blocks[brow + x / PROBE_BLOCK]
+                rng = xorshift32(rng)
+                let noise = (rng & 7).to_u8()
+                let i = rbase + x * 4
+                p0[i] = ((blk & 255) / 2).to_u8() + noise
+                p0[i + 1] = (((blk >> 8) & 255) / 2).to_u8() + noise
+                p0[i + 2] = (((blk >> 16) & 255) / 2).to_u8() + noise
+                p0[i + 3] = 255u8
+            }
+        }
+        return SynthTex { width, height, format: fmt, tw, p0, p1: [] }
+    }
+    // Precompute BT.709 limited-range Y/U/V per 32x32 block from block/2 RGB.
+    let by_tab = Vec.with_capacity<u8>(bx * by)
+    let bu_tab = Vec.with_capacity<u8>(bx * by)
+    let bv_tab = Vec.with_capacity<u8>(bx * by)
+    for blk in blocks {
+        let bl = ((blk & 255) / 2).to_i32()
+        let gr = (((blk >> 8) & 255) / 2).to_i32()
+        let rd = (((blk >> 16) & 255) / 2).to_i32()
+        let yv = 16 + (47 * rd + 157 * gr + 16 * bl) / 256
+        let uv = 128 + (-26 * rd - 87 * gr + 112 * bl) / 256
+        let vv = 128 + (112 * rd - 102 * gr - 10 * bl) / 256
+        by_tab.push(std.num.clamp(yv, 16i32, 223i32).to_u8())
+        bu_tab.push(std.num.clamp(uv, 16i32, 236i32).to_u8())
+        bv_tab.push(std.num.clamp(vv, 16i32, 236i32).to_u8())
+    }
+    let ch = th / 2
+    let cw = tw / 2
+    if fmt == .P010 {
+        let p0 = Vec.zeroed_u8(tw * th * 2)
+        for y in 0..th {
+            if (y & 255) == 0 && b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+            let brow = (y / PROBE_BLOCK) * bx
+            let rbase = y * tw * 2
+            for x in 0..tw {
+                rng = xorshift32(rng)
+                let hi = by_tab[brow + x / PROBE_BLOCK] + (rng & 7).to_u8()
+                let lo = (((rng >> 3) & 3) << 6).to_u8()
+                let i = rbase + x * 2
+                p0[i] = lo
+                p0[i + 1] = hi
+            }
+        }
+        let p1 = Vec.zeroed_u8(tw * ch * 2)
+        for y in 0..ch {
+            if (y & 255) == 0 && b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+            let brow = ((y * 2) / PROBE_BLOCK) * bx
+            let rbase = y * tw * 2
+            for x in 0..cw {
+                let bi = brow + (x * 2) / PROBE_BLOCK
+                rng = xorshift32(rng)
+                let i = rbase + x * 4
+                p1[i] = 0u8
+                p1[i + 1] = bu_tab[bi] + (rng & 3).to_u8()
+                p1[i + 2] = 0u8
+                p1[i + 3] = bv_tab[bi] + ((rng >> 2) & 3).to_u8()
+            }
+        }
+        return SynthTex { width, height, format: fmt, tw, p0, p1 }
+    }
+    let p0 = Vec.zeroed_u8(tw * th)
+    for y in 0..th {
+        if (y & 255) == 0 && b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+        let brow = (y / PROBE_BLOCK) * bx
+        let rbase = y * tw
+        for x in 0..tw {
+            rng = xorshift32(rng)
+            p0[rbase + x] = by_tab[brow + x / PROBE_BLOCK] + (rng & 7).to_u8()
+        }
+    }
+    let p1 = Vec.zeroed_u8(tw * ch)
+    for y in 0..ch {
+        if (y & 255) == 0 && b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+        let brow = ((y * 2) / PROBE_BLOCK) * bx
+        let rbase = y * tw
+        for x in 0..cw {
+            let bi = brow + (x * 2) / PROBE_BLOCK
+            rng = xorshift32(rng)
+            let i = rbase + x * 2
+            p1[i] = bu_tab[bi] + (rng & 3).to_u8()
+            p1[i + 1] = bv_tab[bi] + ((rng >> 2) & 3).to_u8()
+        }
+    }
+    SynthTex { width, height, format: fmt, tw, p0, p1 }
+}
+
+priv fn get_synth_tex(b: Bridge, mut cache: Vec<SynthTex>, w: u32, h: u32, fmt: frame.PixelFormat) -> u64 fails { Fault } {
+    for i in 0..cache.len() {
+        if cache[i].width == w && cache[i].height == h && cache[i].format == fmt { return i }
+    }
+    // Keep cache bounded to 4 textures (e.g. HD/UHD NV12 + P010/BGRA8).
+    if cache.len() >= 4 { let _ = cache.remove(0) ?? SynthTex { width: 0, height: 0, format: .Nv12, tw: 0, p0: [], p1: [] } }
+    let tex = build_synth_tex(b, w, h, fmt)?
+    cache.push(tex)
+    cache.len() - 1
+}
+
+priv fn copy_window(src: [u8], src_stride: u64, dx_bytes: u64, dy: u64, row_bytes: u64, rows: u64, mut dst: Vec<u8>) {
+    dst.clear()
+    for y in 0..rows {
+        let off = (y + dy) * src_stride + dx_bytes
+        dst.push_bytes(src[off..off + row_bytes])
+    }
+}
+
+priv fn fill_probe_bank(b: Bridge, bank: u16, mut gens: [u32; 6], tex: SynthTex) -> bool
+    needs { Surfaces } fails { Fault } {
+    let w = tex.width.to_u64()
+    let h = tex.height.to_u64()
+    let bpp = match tex.format { .Bgra8 => 4u64, .P010 => 2u64, _ => 1u64 }
+    let row0 = w * bpp
+    let stride0 = tex.tw * bpp
+    let buf = Vec.with_capacity<u8>(row0 * h)
+    for k in 0..PROBE_SLOTS {
+        if b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+        let dx = (k * 10) % PROBE_MARGIN
+        let dy = (k * 6) % PROBE_MARGIN
+        gens[k] += 1
+        let tok = frame.Token.new(bank, k.to_u16(), gens[k])
+        Surfaces.activate(tok) ?? fail fault("benchmark: activate surface")
+        copy_window(tex.p0.view_of(), stride0, dx * bpp, dy, row0, h, mut buf)
+        if k > 0 && (tex.format == .Nv12 || tex.format == .P010) {
+            // Independent per-frame sensor noise prevents inter-frame motion
+            // vectors from cancelling out the shifted texture's residual.
+            let nrng = 0x85ebca6bu32 ^ (k.to_u32().wrapping_mul(0x27d4eb2du32))
+            let step = if tex.format == .P010 { 2u64 } else { 1u64 }
+            let idx = if tex.format == .P010 { 1u64 } else { 0u64 }
+            let blen = buf.len()
+            while idx < blen {
+                nrng = xorshift32(nrng)
+                buf[idx] = buf[idx] ^ (nrng & 7).to_u8()
+                idx += step
+            }
+        }
+        let ok0 = (try Surfaces.write_plane(tok, 0, buf.view_of(), row0.to_u32())).is_ok()
+        let ok1 = if ok0 && !tex.p1.is_empty() {
+            let ch = h / 2
+            let cdx = (dx / 2) * 2 * bpp
+            copy_window(tex.p1.view_of(), stride0, cdx, dy / 2, row0, ch, mut buf)
+            (try Surfaces.write_plane(tok, 1, buf.view_of(), row0.to_u32())).is_ok()
+        } else { ok0 }
+        Surfaces.deactivate(tok) ?? ()
+        if !ok1 { return false }
+    }
+    true
+}
+
+priv linear struct ProbeSession {
+    video: codec.VideoSession,
+    config: codec.VideoConfig,
+    bank: u16,
+    fps: u32,
+    duration: i64,
+    next_pts: i64 = 0,
+    free: std.VecDeque<u16>,
+    gens: [u32; 6] = [0u32; 6],
+    submitted: u64 = 0,
+    completed: u64 = 0,
+    bytes: u64 = 0,
+    base_sub: u64 = 0,
+    base_done: u64 = 0,
+    base_bytes: u64 = 0,
+    timed_start: u64 = 0,
+    timed_end: u64 = 0,
+    last_progress: u64 = 0,
+    hw: Option<bool> = .None,
+    filled: bool = true,
+}
+
+priv fn close_probe_sessions(move list: Vec<ProbeSession>) needs { codec.VideoEncoder, Surfaces } {
+    Vec.drain_with(move list) { move ps =>
+        let ProbeSession { video, bank, .. } = move ps
+        codec.VideoEncoder.close(move video)
+        Surfaces.free_bank(bank) ?? ()
+    }
+}
+
+priv fn open_probe_session(b: Bridge, cfg: codec.VideoConfig, fps: u32, bank: u16,
+    allow_sw: bool, hw_known: Option<bool>, mut tex_cache: Vec<SynthTex>)
+    -> ProbeSession needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    let video = Codecs.open_video(cfg, allow_sw, PROBE_SLOTS.to_u32()) catch {
+        e => fail fault("${Host.label(.Video)} open: $e")
+    }
+    if (try Surfaces.alloc_bank(bank, PROBE_SLOTS.to_u16(), cfg.width, cfg.height, cfg.format, cfg.color)).is_err() {
+        codec.VideoEncoder.close(move video)
+        fail fault("${Host.label(.Surface)} bank")
+    }
+    let gens = [0u32; 6]
+    let filled = if cfg.format is .Nv12 | .P010 | .Bgra8 {
+        let idx = get_synth_tex(b, mut tex_cache, cfg.width, cfg.height, cfg.format) catch {
+            e => { codec.VideoEncoder.close(move video); Surfaces.free_bank(bank) ?? (); fail e }
+        }
+        fill_probe_bank(b, bank, mut gens, tex_cache[idx]) catch {
+            e => { codec.VideoEncoder.close(move video); Surfaces.free_bank(bank) ?? (); fail e }
+        }
+    } else { false }
+    let free = std.VecDeque.new<u16>()
+    for k in 0..PROBE_SLOTS { free.push_back(k.to_u16()) }
+    let duration = std.num.max(1i64, mediatime.TICKS_PER_SEC.to_i64() / std.num.max(1u32, fps).to_i64())
+    let hw: Option<bool> = match Codecs.hardware_accelerated(video) { .Some(v) => .Some(v), .None => hw_known }
+    ProbeSession { video, config: cfg.clone(), bank, fps: std.num.max(1u32, fps), duration, free, gens,
+        last_progress: micros(), hw, filled }
+}
+
+priv fn drain_probe_session(mut ps: ProbeSession, now: u64) -> bool
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    let moved = false
+    while Codecs.released_surface(ps.video) is .Some(tok) {
+        if tok.bank() == ps.bank && tok.slot().to_u64() < PROBE_SLOTS {
+            Surfaces.deactivate(tok) ?? ()
+            ps.free.push_back(tok.slot())
+            moved = true
+        }
     }
     loop {
-        let .Some(packet) = (codec.VideoEncoder.poll(mut e.video) ?? fail fault("tune: poll failed")) else { break }
-        if !(packet.kind is .Config | .Eos) {
-            result.frames += 1
-            result.pixels += e.config.width.to_u64()*e.config.height.to_u64()
+        let got = try codec.VideoEncoder.poll(mut ps.video)
+        match got {
+            .Ok(.Some(pkt)) => {
+                if !(pkt.kind is .Config | .Eos) { ps.completed += 1 }
+                ps.bytes += pkt.len
+                Codecs.release_video_packet(pkt.token)
+                moved = true
+            },
+            .Ok(.None) => break,
+            .Err(.Backpressure) => break,
+            .Err(err) => fail fault("${Host.label(.Video)} poll: $err"),
         }
-        result.bytes += packet.len
-        Codecs.release_video_packet(packet.token)
     }
+    // Reclaim surfaces released while poll() pumped an async encoder (e.g. MF).
+    while Codecs.released_surface(ps.video) is .Some(tok) {
+        if tok.bank() == ps.bank && tok.slot().to_u64() < PROBE_SLOTS {
+            Surfaces.deactivate(tok) ?? ()
+            ps.free.push_back(tok.slot())
+            moved = true
+        }
+    }
+    if moved { ps.last_progress = now }
+    moved
+}
+
+priv fn try_submit_probe(mut ps: ProbeSession, now: u64) -> bool
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    let .Some(slot) = ps.free.pop_front() else { return false }
+    let si = slot.to_u64()
+    if ps.gens[si] == std.u32.MAX { ps.gens[si] = 0 }
+    ps.gens[si] += 1
+    let tok = frame.Token.new(ps.bank, slot, ps.gens[si])
+    if (try Surfaces.activate(tok)).is_err() {
+        ps.free.push_front(slot)
+        fail fault("benchmark: activate ${Host.label(.Surface)}")
+    }
+    let c = ps.config
+    let desc = frame.SurfaceDesc {
+        width: c.width, height: c.height, format: c.format, color: c.color,
+        token: tok, pts: ps.next_pts, duration: ps.duration, epoch: 1,
+        flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+    }
+    let res = try codec.VideoEncoder.submit(mut ps.video, desc, codec.SubmitOptions { force_keyframe: false, track: 0 })
+    match res {
+        .Ok(_) => {
+            ps.submitted += 1
+            ps.next_pts += ps.duration
+            ps.last_progress = now
+            true
+        },
+        .Err(.Backpressure) => {
+            Surfaces.deactivate(tok) ?? ()
+            ps.free.push_front(slot)
+            false
+        },
+        .Err(err) => {
+            Surfaces.deactivate(tok) ?? ()
+            ps.free.push_front(slot)
+            let code = Codecs.last_status(ps.video)
+            if code != 0 && !(code > 0x4f480000 && code <= 0x4f480033) {
+                fail fault("${Host.label(.Video)} submit: ${Host.label(.Status)} $code")
+            }
+            fail fault("${Host.label(.Video)} submit: $err")
+        },
+    }
+}
+
+priv fn flush_probe_session(b: Bridge, mut ps: ProbeSession)
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    let until = micros() + 2000000
+    loop {
+        if b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+        let _ = drain_probe_session(mut ps, micros())?
+        match try codec.VideoEncoder.flush(mut ps.video) {
+            .Ok(_) => {
+                let _ = drain_probe_session(mut ps, micros())?
+                return
+            },
+            .Err(.Backpressure) => {
+                if micros() >= until { return }
+                let _ = Codecs.wait_surface(ps.video, 1)
+            },
+            .Err(err) => fail fault("${Host.label(.Video)} flush: $err"),
+        }
+    }
+}
+
+priv fn config_for_probe_load(load: ProbeLoad) -> codec.VideoConfig fails { Fault } {
+    if load.width < 16 || load.height < 16 || load.fps == 0 {
+        fail fault("tune: invalid stream dimensions ${load.width}x${load.height}@${load.fps}")
+    }
+    let rate = mediatime.Rate.new(load.fps.to_u64(), 1) ?? fail fault("tune: invalid cadence")
+    let c = codec.VideoConfig.h264(load.width, load.height, rate)
+    c.codec = program_codec(load.codec)
+    if c.codec is .ProRes {
+        c.format = if load.bit_depth == 10 { .P010 } else { .Bgra8 }
+        c.control = .Quality { q: 100 }
+        c.profile = 0
+        c.keyint = 1
+        return c
+    }
+    if c.codec is .Hevc | .Av1 {
+        c.profile = 0
+        if load.bit_depth == 10 { c.format = .P010 }
+    }
+    let q = std.num.clamp(load.quality, 1u32, 100u32).to_u8()
+    let fallback = if load.width > 1920 { 35000u32 } else { 6000u32 }
+    let target = if load.bitrate_kbps > 0 { load.bitrate_kbps } else { fallback }
+    let peak = if load.max_kbps >= target { load.max_kbps } else { target }
+    c.control = match load.rate_mode {
+        "cbr" => .Vbr { target_kbps: target, max_kbps: target },
+        "live_cbr" => .Cbr { kbps: target },
+        "vbr" => .Vbr { target_kbps: target, max_kbps: peak },
+        "qvbr" => .Qvbr { quality: q, max_kbps: peak },
+        _ => .Quality { q },
+    }
+    c.keyint = std.num.clamp(load.keyint_sec, 1u32, 300u32).saturating_mul(load.fps)
+    if c.b_frames == 0 { c.latency = .UltraLow }
+    c
+}
+
+priv fn run_tune_probe(b: Bridge, loads: [ProbeLoad], deadline_us: u64, require_hw: bool) -> Probe
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    if loads.is_empty() || loads.len() > PROBE_MAX_SESSIONS {
+        fail fault("tune: expected one to $PROBE_MAX_SESSIONS encodes")
+    }
+    let caps = codec.VideoEncoder.capabilities() ?? fail fault("tune: encoder discovery unavailable")
+    let total_bytes = 0u64
+    let configs: Vec<codec.VideoConfig> = []
+    for load in loads {
+        let cfg = config_for_probe_load(load)?
+        if !caps.video.contains(cfg.codec) && (require_hw || !caps.video.is_empty()) {
+            // ProRes or HEVC on a platform/driver that does not advertise it.
+            if !(cfg.codec is .ProRes) || require_hw {
+                fail fault("${load.codec} is not supported by ${Host.label(.Encoder)}")
+            }
+        }
+        if cfg.format == .P010 && !caps.ten_bit && !(cfg.codec is .ProRes) {
+            fail fault("${load.codec} 10-bit is not supported by ${Host.label(.Encoder)}")
+        }
+        total_bytes += probe_frame_bytes(cfg.width, cfg.height, cfg.format) * PROBE_SLOTS
+        if total_bytes > PROBE_MAX_SURFACE_BYTES {
+            fail fault("tune: diagnostic surface budget exceeded")
+        }
+        configs.push(cfg)
+    }
+    let tex_cache: Vec<SynthTex> = []
+    let sessions = Vec.new_linear<ProbeSession>()
+    defer close_probe_sessions(move sessions)
+    let all_hw = caps.engine != .Software
+    let all_filled = true
+    for i in 0..configs.len() {
+        if b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+        let cfg = configs[i]
+        let sw = (caps.video.is_empty() || (cfg.codec is .ProRes && !caps.video.contains(cfg.codec))) && !require_hw
+        if sw || !caps.video.contains(cfg.codec) { all_hw = false }
+        let ps = open_probe_session(b, cfg, loads[i].fps, sink_bank(i + 1), sw, .None, mut tex_cache)?
+        if ps.hw == .Some(false) { all_hw = false }
+        if !ps.filled { all_filled = false }
+        sessions.push_linear(move ps)
+    }
+    let start_all = micros()
+    for ps in mut sessions { ps.last_progress = start_all }
+    let warm_targets: Vec<u64> = [std.num.max(12u64, l.fps.to_u64() * TUNE_WARM_UP_SECONDS) for l in loads]
+    let content_targets: Vec<u64> = [std.num.max(24u64, l.fps.to_u64() * TUNE_CONTENT_SECONDS) for l in loads]
+    let n = sessions.len()
+    let capped = false
+    loop {
+        if b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+        let now = micros()
+        let progressed = false
+        let all_done = true
+        for i in 0..n {
+            if drain_probe_session(mut sessions[i], now)? { progressed = true }
+            let warm_ready = sessions[i].submitted >= warm_targets[i] ||
+                (now.saturating_sub(start_all) >= TUNE_WARM_MAX_US && sessions[i].completed >= 2)
+            if sessions[i].timed_start == 0 && warm_ready {
+                sessions[i].timed_start = now
+                sessions[i].base_sub = sessions[i].submitted
+                sessions[i].base_done = sessions[i].completed
+                sessions[i].base_bytes = sessions[i].bytes
+            }
+            if sessions[i].timed_end == 0 {
+                let want = if sessions[i].timed_start == 0 { warm_targets[i] + content_targets[i] }
+                    else { sessions[i].base_sub + content_targets[i] }
+                if sessions[i].timed_start != 0 && sessions[i].submitted >= want {
+                    let done_delta = sessions[i].completed.saturating_sub(sessions[i].base_done)
+                    if done_delta >= content_targets[i] / 2 {
+                        sessions[i].timed_end = now
+                    } else { all_done = false }
+                } else { all_done = false }
+            }
+        }
+        if all_done { break }
+        // Bound wall time on very slow setups (e.g. software encoding or heavy overload).
+        let all_timed = true
+        let oldest_timed = now
+        let min_done = std.u64.MAX
+        for i in 0..n {
+            if sessions[i].timed_start == 0 { all_timed = false }
+            else {
+                if sessions[i].timed_start < oldest_timed { oldest_timed = sessions[i].timed_start }
+                let d = sessions[i].completed.saturating_sub(sessions[i].base_done)
+                if d < min_done { min_done = d }
+            }
+        }
+        let hit_cap = all_timed && now.saturating_sub(oldest_timed) >= TUNE_TIMED_MAX_US && min_done >= 4
+        let hit_deadline = deadline_us != 0 && now >= deadline_us && all_timed && min_done >= 2
+        if hit_cap || hit_deadline {
+            capped = true
+            for i in 0..n {
+                if sessions[i].timed_end == 0 { sessions[i].timed_end = now }
+            }
+            break
+        }
+        if deadline_us != 0 && now >= deadline_us {
+            fail fault("tune: benchmark time budget reached")
+        }
+        // Feed streams in ascending content-time order so mixed frame rates stay concurrent.
+        let order: Vec<u64> = [i for i in 0..n]
+        order.sort_by { a, b_idx =>
+            let ta = sessions[a].submitted.to_f64() / sessions[a].fps.to_f64()
+            let tb = sessions[b_idx].submitted.to_f64() / sessions[b_idx].fps.to_f64()
+            if ta < tb { .Less } else if ta > tb { .Greater } else { .Equal }
+        }
+        for idx in order {
+            if b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+            if sessions[idx].timed_end != 0 { continue }
+            let want = if sessions[idx].timed_start == 0 { warm_targets[idx] + content_targets[idx] }
+                else { sessions[idx].base_sub + content_targets[idx] }
+            if sessions[idx].submitted >= want { continue }
+            if try_submit_probe(mut sessions[idx], micros())? { progressed = true }
+        }
+        if !progressed {
+            let check = micros()
+            let wait_i = 0u64
+            let found_wait = false
+            for i in 0..n {
+                if sessions[i].timed_end == 0 {
+                    if !found_wait { wait_i = i; found_wait = true }
+                    if check.saturating_sub(sessions[i].last_progress) >= TUNE_ACCEPT_STALL_US {
+                        fail fault("the encoder accepted no frame for 5 s")
+                    }
+                }
+            }
+            let _ = Codecs.wait_surface(sessions[wait_i].video, 1)
+        }
+    }
+    let min_rtf = std.f64.INFINITY
+    let max_elapsed = 0u64
+    let total_frames = 0u64
+    let total_pixels = 0u64
+    let total_pkt_bytes = 0u64
+    let total_bps = 0.0
+    for i in 0..n {
+        let elapsed_us = std.num.max(1u64, sessions[i].timed_end.saturating_sub(sessions[i].timed_start))
+        let elapsed_s = elapsed_us.to_f64() / 1000000.0
+        let fps_f = sessions[i].fps.to_f64()
+        let sub_delta = sessions[i].submitted.saturating_sub(sessions[i].base_sub)
+        let done_delta = sessions[i].completed.saturating_sub(sessions[i].base_done)
+        let rtf = if capped && sub_delta < content_targets[i] {
+            (done_delta.to_f64() / fps_f) / elapsed_s
+        } else {
+            (sub_delta.to_f64() / fps_f) / elapsed_s
+        }
+        if rtf < min_rtf { min_rtf = rtf }
+        if elapsed_us > max_elapsed { max_elapsed = elapsed_us }
+        if !capped {
+            flush_probe_session(b, mut sessions[i])?
+        } else if Host.label(.Video) == "MF" {
+            flush_probe_session(b, mut sessions[i]) ?? ()
+        }
+        if sessions[i].completed == 0 { fail fault("tune: no encoder samples") }
+        let content_s = sessions[i].completed.to_f64() / fps_f
+        total_bps += sessions[i].bytes.to_f64() / std.num.max(1.0e-6, content_s)
+        total_frames += sessions[i].completed
+        total_pixels += sessions[i].completed * sessions[i].config.width.to_u64() * sessions[i].config.height.to_u64()
+        total_pkt_bytes += sessions[i].bytes
+    }
+    if !min_rtf.is_finite() || min_rtf <= 0.0 { fail fault("tune: no encoder samples") }
+    Probe {
+        frames: total_frames, bytes: total_pkt_bytes, elapsed: max_elapsed,
+        realtime_factor: min_rtf, bytes_per_second: total_bps,
+        h264: caps.video.contains(.H264), hevc: caps.video.contains(.Hevc),
+        hardware: all_hw, sessions: n.to_u32(), pixels: total_pixels, filled: all_filled,
+    }
+}
+
+// --- Calibration cells (mirrors crates/isocast-engine/src/machine_profile.rs) ---
+
+@derive(Copy, std.Eq)
+priv enum CalPriority { Fit, ProresResource, Required, Diagnostic }
+
+priv struct CalCell {
+    live: bool,
+    priority: CalPriority,
+    codec: str,
+    bit_depth: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    sessions: u32,
+}
+
+priv fn cal_cell_label(c: CalCell) -> str {
+    let sess = if c.sessions > 1 { " \u{d7}${c.sessions}" } else { "" }
+    let depth = if is_prores_codec(c.codec) { "" } else { " ${c.bit_depth}-bit" }
+    let path = if c.live { "live" } else { "recording" }
+    let rate = if c.live { "$CAL_LIVE_KBPS kb/s constant bitrate" } else { "constant quality 70" }
+    "$path ${codec_debug_name(c.codec)}$depth ${c.width}\u{d7}${c.height} ${c.fps} fps$sess, $rate"
+}
+
+priv fn cal_cell_planned_us(c: CalCell) -> u64 {
+    CAL_WARM_UP_US + CAL_WINDOW_US + CAL_OPEN_AND_FINISH_US + CAL_SESSION_GAP_US * c.sessions.to_u64()
+}
+
+priv fn cal_cell_family(c: CalCell) -> str {
+    "${if c.live { "live" } else { "rec" }}:${c.codec}:${c.bit_depth}"
+}
+
+priv fn cal_truncate(reason: str) -> str {
+    if reason.len() <= CAL_MAX_REASON { return reason.clone() }
+    let end = CAL_MAX_REASON
+    while end > 0 && (reason.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    let head = std.text.from_utf8_slice(std.bytes.of_str(reason)[0..end]) ?? ""
+    "$head\u{2026}"
+}
+
+priv fn cal_rec(priority: CalPriority, codec: str, bd: u32, w: u32, h: u32, fps: u32, sessions: u32) -> CalCell {
+    CalCell { live: false, priority, codec: codec.clone(), bit_depth: bd, width: w, height: h, fps, sessions }
+}
+
+priv fn cal_cells(os: str) -> Vec<CalCell> {
+    let out: Vec<CalCell> = []
+    if os == "macos" {
+        out.push(cal_rec(.Fit, "hevc", 8, 1920, 1080, 60, 2))
+        out.push(cal_rec(.Fit, "hevc", 8, 1920, 1080, 60, 4))
+        out.push(cal_rec(.Fit, "hevc", 8, 3840, 2160, 30, 4))
+        out.push(cal_rec(.Required, "hevc", 10, 3840, 2160, 60, 1))
+        out.push(CalCell { live: true, priority: .Required, codec: "h264", bit_depth: 8, width: 1920, height: 1080, fps: 60, sessions: 1 })
+        for codec in ["prores422", "prores422_proxy", "prores422_lt", "prores422_hq", "prores4444"] {
+            out.push(cal_rec(.ProresResource, codec, 8, 1920, 1080, 60, 2))
+        }
+        out.push(cal_rec(.ProresResource, "prores422", 8, 3840, 2160, 30, 2))
+        for (codec, bd) in [("h264", 8u32), ("prores422", 8u32), ("prores422_hq", 8u32), ("prores4444", 8u32),
+            ("prores422_lt", 8u32), ("prores422_proxy", 8u32), ("hevc", 10u32)] {
+            out.push(cal_rec(.Diagnostic, codec, bd, 1920, 1080, 60, 1))
+        }
+        for (codec, bd) in [("hevc", 8u32), ("h264", 8u32), ("prores422", 8u32)] {
+            out.push(cal_rec(.Diagnostic, codec, bd, 3840, 2160, 60, 1))
+        }
+        for (codec, bd) in [("hevc", 8u32), ("h264", 8u32), ("prores422", 8u32), ("hevc", 10u32)] {
+            out.push(cal_rec(.Diagnostic, codec, bd, 3840, 2160, 30, 1))
+            out.push(cal_rec(.Diagnostic, codec, bd, 1920, 1080, 30, 1))
+        }
+        out.push(cal_rec(.Diagnostic, "hevc", 8, 1920, 1080, 60, 1))
+        return out
+    }
+    // Windows and Linux: diagnostic H.26x cells (including concurrent sessions
+    // and 4K60) for explicit `machine_calibrate`; never claimed as a VT fit.
+    out.push(cal_rec(.Required, "hevc", 8, 1920, 1080, 60, 2))
+    out.push(cal_rec(.Required, "hevc", 8, 1920, 1080, 60, 4))
+    out.push(cal_rec(.Required, "hevc", 8, 3840, 2160, 30, 4))
+    out.push(cal_rec(.Required, "hevc", 8, 3840, 2160, 60, 1))
+    out.push(cal_rec(.Required, "hevc", 10, 3840, 2160, 60, 1))
+    out.push(CalCell { live: true, priority: .Required, codec: "h264", bit_depth: 8, width: 1920, height: 1080, fps: 60, sessions: 1 })
+    out.push(cal_rec(.Diagnostic, "h264", 8, 1920, 1080, 60, 1))
+    out.push(cal_rec(.Diagnostic, "h264", 8, 1920, 1080, 60, 2))
+    out.push(cal_rec(.Diagnostic, "h264", 8, 1920, 1080, 60, 4))
+    out.push(cal_rec(.Diagnostic, "h264", 8, 3840, 2160, 60, 1))
+    out.push(cal_rec(.Diagnostic, "hevc", 8, 1920, 1080, 60, 1))
+    out
+}
+
+priv fn cal_backend_name(os: str) -> str {
+    match os { "macos" => "videotoolbox", "windows" => "mediafoundation", _ => "linux" }
+}
+
+priv enum CellOutcome {
+    Measured(std.json.Value),
+    Failed { reason: str, not_started: bool },
+}
+
+priv fn run_cal_cell(b: Bridge, cell: CalCell, os: str, caps: codec.Capabilities,
+    require_hw: bool, mut tex_cache: Vec<SynthTex>) -> CellOutcome
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    let load = ProbeLoad {
+        width: cell.width, height: cell.height, fps: cell.fps,
+        codec: cell.codec.clone(), bit_depth: cell.bit_depth, quality: 70,
+        rate_mode: if cell.live { "live_cbr" } else { "quality" },
+        bitrate_kbps: if cell.live { CAL_LIVE_KBPS } else { 0u32 },
+        keyint_sec: if cell.live { CAL_LIVE_KEYINT_SEC } else { 2u32 },
+    }
+    let cfg = config_for_probe_load(load) catch {
+        e => return .Failed { reason: e.message.clone(), not_started: true }
+    }
+    let is_prores = cfg.codec is .ProRes
+    let in_caps = caps.video.contains(cfg.codec)
+    if !in_caps && (!is_prores || os != "macos" || require_hw) && !(caps.video.is_empty() && !require_hw) {
+        return .Failed { reason: "unsupported codec ${cell.codec}", not_started: true }
+    }
+    if cfg.format == .P010 && !caps.ten_bit && !is_prores {
+        return .Failed { reason: "unsupported 10-bit ${cell.codec}", not_started: true }
+    }
+    let bytes = probe_frame_bytes(cfg.width, cfg.height, cfg.format) * PROBE_SLOTS * cell.sessions.to_u64()
+    if bytes > PROBE_MAX_SURFACE_BYTES {
+        return .Failed { reason: "surface budget exceeded", not_started: true }
+    }
+    let sessions = Vec.new_linear<ProbeSession>()
+    defer close_probe_sessions(move sessions)
+    let hw_flag: Option<bool> = .None
+    let hw_mixed = false
+    for i in 0..cell.sessions.to_u64() {
+        if b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+        if i > 0 { probe_sleep_us(b, CAL_SESSION_GAP_US)? }
+        // On macOS, open_video(..., false, ...) sets RequireHardwareAcceleratedVideoEncoder,
+        // so success guarantees hardware. For ProRes without HW, retry with allow_software.
+        let allow_sw = false
+        let known_hw: Option<bool> = if os == "macos" && !cell.live { .Some(true) } else { .None }
+        if os == "macos" && is_prores && !in_caps && !require_hw {
+            allow_sw = true
+            known_hw = .Some(false)
+        } else if caps.video.is_empty() && !require_hw {
+            allow_sw = true
+            known_hw = .Some(false)
+        }
+        let opened = try open_probe_session(b, cfg, cell.fps, sink_bank(i + 1), allow_sw, known_hw, mut tex_cache)
+        match move opened {
+            .Ok(ps) => {
+                if i == 0 { hw_flag = ps.hw } else if hw_flag != ps.hw { hw_mixed = true }
+                sessions.push_linear(move ps)
+            },
+            .Err(e) => {
+                if b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+                if os == "macos" && is_prores && !allow_sw && !require_hw {
+                    // EnableHardwareAcceleratedVideoEncoder may still pick hardware; leave selection unknown.
+                    let retry = try open_probe_session(b, cfg, cell.fps, sink_bank(i + 1), true, .None, mut tex_cache)
+                    if move retry is .Ok(ps) {
+                        if i == 0 { hw_flag = ps.hw } else if hw_flag != ps.hw { hw_mixed = true }
+                        sessions.push_linear(move ps)
+                        continue
+                    }
+                }
+                return .Failed { reason: e.message.clone(), not_started: i == 0 }
+            },
+        }
+    }
+    if hw_mixed { hw_flag = .None }
+    let start_all = micros()
+    for ps in mut sessions { ps.last_progress = start_all }
+    let timed_start = 0u64
+    let timed_end = 0u64
+    let n = sessions.len()
+    loop {
+        if b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+        let now = micros()
+        let progressed = false
+        let all_primed = true
+        let hit_max = false
+        for i in 0..n {
+            let d = drain_probe_session(mut sessions[i], now) catch {
+                e => return .Failed { reason: e.message.clone(), not_started: false }
+            }
+            if d { progressed = true }
+            if sessions[i].completed == 0 { all_primed = false }
+            if sessions[i].submitted >= CAL_MAX_FRAMES { hit_max = true }
+        }
+        if timed_start == 0 {
+            let warm_elapsed = now.saturating_sub(start_all)
+            if (warm_elapsed >= CAL_WARM_UP_US && all_primed) || warm_elapsed >= CAL_WARM_MAX_US {
+                timed_start = now
+                for i in 0..n { sessions[i].base_done = sessions[i].completed }
+            }
+        } else if now.saturating_sub(timed_start) >= CAL_WINDOW_US || hit_max {
+            timed_end = now
+            break
+        }
+        for i in 0..n {
+            if b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+            if sessions[i].submitted >= CAL_MAX_FRAMES { continue }
+            let ok = try_submit_probe(mut sessions[i], micros()) catch {
+                e => return .Failed { reason: e.message.clone(), not_started: false }
+            }
+            if ok { progressed = true }
+        }
+        if !progressed {
+            let check = micros()
+            for i in 0..n {
+                let stall_us = if sessions[i].submitted == 0 { BP_FIRST_WAIT_US } else { CAL_ACCEPT_STALL_US }
+                if check.saturating_sub(sessions[i].last_progress) >= stall_us {
+                    return .Failed { reason: "the encoder accepted no frame for 2 s", not_started: false }
+                }
+            }
+            let _ = Codecs.wait_surface(sessions[0].video, 1)
+        }
+    }
+    let secs = std.num.max(1u64, timed_end.saturating_sub(timed_start)).to_f64() / 1000000.0
+    let total_frames = 0u64
+    let min_sess_frames = std.u64.MAX
+    for i in 0..n {
+        let delta = sessions[i].completed.saturating_sub(sessions[i].base_done)
+        total_frames += delta
+        if delta < min_sess_frames { min_sess_frames = delta }
+    }
+    // Drain async Media Foundation MFTs before closing so an in-flight RTWorkQ
+    // callback does not race MFT teardown (observed 0xc0000005 in nvEncMFTH264x.dll).
+    if os == "windows" {
+        for i in 0..n {
+            if b.halt.load(.Acquire) { break }
+            flush_probe_session(b, mut sessions[i]) ?? ()
+        }
+    }
+    if total_frames == 0 {
+        return .Failed { reason: "no completed frames in timed window", not_started: false }
+    }
+    let strict = cell.priority is .Fit | .ProresResource
+    if strict && secs < FIT_MIN_SECONDS {
+        return .Failed { reason: "a session was timed for only ${fmt_fixed(secs, 2)} s, shorter than the 0.5 s a fit measurement needs", not_started: false }
+    }
+    if strict && min_sess_frames < CAL_MIN_FRAMES {
+        return .Failed { reason: "a session completed only $min_sess_frames frames (needs at least $CAL_MIN_FRAMES)", not_started: false }
+    }
+    if cell.priority == .ProresResource && hw_flag.is_none() {
+        return .Failed { reason: "mixed or unknown ProRes hardware/software selection", not_started: false }
+    }
+    let evidence = match cell.priority {
+        .Fit => "fit",
+        .ProresResource => "prores_resource",
+        _ => "diagnostic",
+    }
+    let row = isocast.proto.object([
+        ("resource", isocast.proto.string(if cell.live { "live_encoder" } else { "recording_writer" })),
+        ("backend", isocast.proto.string(cal_backend_name(os))),
+        ("evidence", isocast.proto.string(evidence)),
+        ("rate_control", isocast.proto.string(if cell.live { "constant_bitrate" } else { "constant_quality" })),
+        ("quality", if cell.live { .Null } else { isocast.proto.value(70u32) }),
+        ("bitrate_kbps", if cell.live { isocast.proto.value(CAL_LIVE_KBPS) } else { .Null }),
+        ("codec", isocast.proto.string(cell.codec)),
+        ("bit_depth", isocast.proto.value(cell.bit_depth)),
+        ("width", isocast.proto.value(cell.width)),
+        ("height", isocast.proto.value(cell.height)),
+        ("fps", isocast.proto.value(cell.fps)),
+        ("sessions", isocast.proto.value(cell.sessions)),
+        ("frames", isocast.proto.value(total_frames)),
+        ("seconds", isocast.proto.value(secs)),
+        ("frames_per_second", isocast.proto.value(total_frames.to_f64() / secs)),
+        ("dropped", .Null),
+        ("hardware_accelerated", if hw_flag is .Some(v) { isocast.proto.value(v) } else { .Null }),
+        ("process_cpu_seconds_per_frame", .Null),
+        ("system_cpu_seconds_per_frame", .Null),
+    ])
+    .Measured(row)
+}
+
+// Open up to CAL_SESSION_PROBE_MAX lightweight hardware H.26x sessions (no
+// surface banks or encoding) to detect a hard concurrent-session cap such as
+// 1, 2, 3 or 5. Returns 0 when no cap is observed up to the probe limit.
+priv fn probe_hw_session_cap(b: Bridge, os: str, caps: codec.Capabilities) -> u32
+    needs { codec.VideoEncoder, Codecs } fails { Fault } {
+    // Windows MF/OpenH264 silently fall back to software when a hardware open
+    // fails, so a hardware session cap cannot be measured reliably there.
+    if os == "windows" || caps.engine == .Software { return 0u32 }
+    // On Linux, H.264 can fall back to OpenH264; only HEVC is strictly hardware.
+    let pick = if caps.video.contains(.Hevc) { "hevc" }
+        else if os == "macos" && caps.video.contains(.H264) { "h264" }
+        else { return 0u32 }
+    let rate = mediatime.Rate.new(30, 1) ?? return 0u32
+    let cfg = codec.VideoConfig.h264(1280, 720, rate)
+    if pick == "hevc" { cfg.codec = .Hevc; cfg.profile = 0 }
+    cfg.control = .Quality { q: 70 }
+    cfg.keyint = 60
+    let opened = Vec.new_linear<codec.VideoSession>()
+    defer { Vec.drain_with(move opened) { move s => codec.VideoEncoder.close(move s) } }
+    for i in 0..CAL_SESSION_PROBE_MAX {
+        if b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+        match try Codecs.open_video(cfg, false, 2) {
+            .Ok(s) => opened.push_linear(move s),
+            .Err(_) => return if i >= 1 { i } else { 0u32 },
+        }
+    }
+    0u32
+}
+
+priv fn run_calibrate_probe(b: Bridge, os: str, deadline_us: u64, require_hw: bool) -> CalibrateOut
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    let caps = codec.VideoEncoder.capabilities() ?? fail fault("calibration: encoder discovery unavailable")
+    let out = CalibrateOut {}
+    let backend = cal_backend_name(os)
+    out.notes.push("encoders ($backend): synthetic camera-like frames; completed-picture counter deltas over a steady interval after a 0.25 s warm-up. Recording cells use constant quality 70; the live cell uses H.264 at $CAL_LIVE_KBPS kb/s constant bitrate. Only fit cells on videotoolbox may back capacity")
+    out.notes.push("graphics: offscreen compositor timing is not measured by this build")
+    let cells = cal_cells(os)
+    let tex_cache: Vec<SynthTex> = []
+    let unusable: Vec<str> = []
+    let max_ok_sessions = 0u32
+    for cell in cells {
+        if b.halt.load(.Acquire) { fail fault("benchmark: cancelled") }
+        let req = cell.priority != .Diagnostic
+        let fam = cal_cell_family(cell)
+        if unusable.contains(fam) {
+            out.skipped.push(isocast.proto.object([
+                ("label", isocast.proto.string(cal_cell_label(cell))),
+                ("required", isocast.proto.value(req)),
+                ("reason", isocast.proto.string("a session of the same path, codec and depth could not start")),
+            ]))
+            continue
+        }
+        let reserve = if req { CAL_SLACK_US } else { CAL_SLACK_US + CAL_DIAG_RESERVE_US }
+        if micros() + cal_cell_planned_us(cell) + reserve > deadline_us {
+            out.skipped.push(isocast.proto.object([
+                ("label", isocast.proto.string(cal_cell_label(cell))),
+                ("required", isocast.proto.value(req)),
+                ("reason", isocast.proto.string("out of time: the 30-second calibration limit")),
+            ]))
+            continue
+        }
+        match run_cal_cell(b, cell, os, caps, require_hw, mut tex_cache)? {
+            .Measured(row) => {
+                if !cell.live && is_h26x_codec(cell.codec) && caps.engine != .Software &&
+                    isocast.proto.get(row, "hardware_accelerated").as_bool() == .Some(true) &&
+                    cell.sessions > max_ok_sessions {
+                    max_ok_sessions = cell.sessions
+                }
+                out.encoders.push(row)
+            },
+            .Failed { reason, not_started } => {
+                if cell.sessions == 1 && not_started { unusable.push(fam) }
+                out.skipped.push(isocast.proto.object([
+                    ("label", isocast.proto.string(cal_cell_label(cell))),
+                    ("required", isocast.proto.value(req)),
+                    ("reason", isocast.proto.string(cal_truncate("failed: $reason"))),
+                ]))
+            },
+        }
+    }
+    // Take the session cap solely from the dedicated open-only probe, never
+    // from a cell failure (which may be VRAM/surface allocation or 4K-only),
+    // and never below a concurrent count that already succeeded.
+    let session_cap = if micros() + CAL_SLACK_US < deadline_us {
+        probe_hw_session_cap(b, os, caps)?
+    } else { 0u32 }
+    if session_cap >= 1 {
+        let clamped = std.num.max(session_cap, max_ok_sessions)
+        out.session_cap = clamped
+        out.notes.push("$SESSION_LIMIT_NOTE_PREFIX$clamped (session ${clamped + 1} failed to open)")
+    }
+    out
 }
 
 priv fn measure_encoders(b: Bridge, setup: isocast.proto.Setup, require_hw: bool)
     needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
-    let caps = codec.VideoEncoder.capabilities() ?? fail fault("tune: encoder discovery unavailable")
-    let rate = mediatime.Rate.new(setup.canvas.fps.to_u64(), 1) ?? fail fault("tune: invalid cadence")
-    let encs = Vec.new_linear<Encoder>()
-    defer close_outputs(move encs)
-    let configs: Vec<codec.VideoConfig> = []
-    if setup.recording.enabled { configs.push(video_config(setup, false, rate)) }
-    if setup.stream.enabled { configs.push(video_config(setup, true, rate)) }
-    let iso = setup.recording.iso
-    if isocast.proto.flag(iso, "enabled", false) {
-        for id in isocast.proto.strings(isocast.proto.get(iso, "sources")) {
-            let .Some(i) = (setup.sources.find_index { src => src.id == id }) else { fail fault("tune: unknown ISO source") }
-            let config = extra_config(setup, View { width: setup.sources[i].width, height: setup.sources[i].height, source: id.clone() }, rate)?
-            configs.push(config)
-        }
+    let cmd = b.probe_cmd.with { mut slot => slot.take() }
+    match cmd {
+        .Some(.Tune { loads, deadline_us }) => {
+            let res = run_tune_probe(b, loads.view_of(), deadline_us, require_hw)?
+            b.probe_out.with { mut slot => slot = .Some(.Tune(res)) }
+            let _ = b.probe.try_send(res)
+        },
+        .Some(.Calibrate { os, deadline_us }) => {
+            let res = run_calibrate_probe(b, os, deadline_us, require_hw)?
+            b.probe_out.with { mut slot => slot = .Some(.Calibrate(res)) }
+        },
+        .None => {
+            // Fallback for direct callers without a ProbeCmd.
+            let (loads, _) = tune_setup_loads(setup, .Null, std.BTreeMap.new<str, (u32, u32)>(), "")
+            let ploads: Vec<ProbeLoad> = [tune_load_to_probe(l) for l in loads]
+            let res = run_tune_probe(b, ploads.view_of(), micros() + 10000000, require_hw)?
+            b.probe_out.with { mut slot => slot = .Some(.Tune(res)) }
+            let _ = b.probe.try_send(res)
+        },
     }
-    for c in setup.canvases {
-        if c.width < 16 || c.height < 16 { continue }
-        let cr = mediatime.Rate.new(std.num.max(1u32, c.fps).to_u64(), 1) ?? rate
-        if c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true) {
-            let cfg = video_config(setup, false, cr)
-            cfg.width = c.width; cfg.height = c.height
-            configs.push(cfg)
-        }
-        if c.stream.is_object() && isocast.proto.flag(c.stream, "enabled", true) {
-            let cfg = video_config(setup, true, cr)
-            cfg.width = c.width; cfg.height = c.height
-            configs.push(cfg)
-        }
-    }
-    if configs.is_empty() || configs.len() > 8 { fail fault("tune: expected one to eight encodes") }
-    let result = Probe { h264: caps.video.contains(.H264), hevc: caps.video.contains(.Hevc), sessions: configs.len().to_u32(), hardware: true }
-    let work = 0u64
-    for i in 0..configs.len() {
-        if b.halt.load(.Acquire) { fail fault("tune: cancelled") }
-        let cfg = configs[i]
-        work += cfg.width.to_u64()*cfg.height.to_u64()
-        if work > 33554432 { fail fault("tune: diagnostic surface budget exceeded") }
-        if !caps.video.contains(cfg.codec) { result.hardware = false }
-        let e = encoder(cfg, i+1, false, caps.video.is_empty() && !require_hw)?
-        encs.push_linear(move e)
-    }
-    let duration = mediatime.TICKS_PER_SEC.to_i64()/setup.canvas.fps.to_i64()
-    let before = micros()
-    for _ in 0..3 {
-        if b.halt.load(.Acquire) { fail fault("tune: cancelled") }
-        for j in 0..4 {
-            for e in mut encs {
-                let spec = target(mut e)?
-                let pts = e.next_pts
-                e.last_pts = pts
-                e.next_pts += duration
-                submit(mut e, spec.target_token, pts, duration, 1, j == 0)?
-            }
-        }
-        for e in mut encs { probe_packets(mut e, mut result)? }
-        if micros()-before > 3000000 { break }
-    }
-    result.elapsed = micros()-before
-    if result.elapsed == 0 || result.frames == 0 || b.probe.try_send(result).is_err() { fail fault("tune: no encoder samples") }
 }
 
-priv fn measure(s: Server, io: reactor.Loop, setup: isocast.proto.Setup) -> Probe
-    needs { Worker } fails { isocast.proto.RpcError } {
-    if s.upload.media_active || output_busy(s) { fail wrong_state("tune: stop active outputs first") }
-    let frames = std.sync.Shared.new_mutex(CoverFrames {})
-    defer std.sync.Shared.release_mutex(move frames)
-    let b = bridge(io.waker(), frames) ?? fail wrong_state("tune: diagnostic channel unavailable")
-    defer release_bridge(move b)
-    let cfg = s.cfg.clone()
-    cfg.probe = true
-    Worker.media(b, cfg, setup, 0) catch { e => fail unavailable(e.message) }
-    let .Ok(result) = b.probe.try_recv() else { fail unavailable("tune: no measurements returned") }
-    result
+priv fn make_probe_file_path(dir: str) -> str needs { Host } {
+    let nonce = random_text()
+    if nonce.is_empty() { return "" }
+    "$dir/.isocast-probe-${Host.pid()}-$nonce"
 }
 
-priv fn measure_disk(dir: str) -> (u64, f64) needs { Host, mediaio.Storage, std.sys.Fs } fails { isocast.proto.RpcError } {
-    let volume = mediaio.Storage.probe_volume(dir) ?? fail isocast.proto.invalid("folder: expected an existing recording directory")
-    if volume.avail_bytes < 16777216 || volume.is_read_only { fail wrong_state("folder: insufficient free space or read-only") }
-    let path = "$dir/.isocast-probe-${random_text()}"
-    let fd = mediaio.Storage.open(path, .{ mode: .CreateNew }) ?? fail wrong_state("folder: cannot create benchmark file")
-    defer { std.sys.Fs.remove(path) ?? () }
-    defer mediaio.Storage.close(move fd) ?? ()
-    let data = Vec.zeroed_u8(262144)
-    Host.random(mut data)
+// Parse `.isocast-probe-<pid>-<48 lowercase hex>`; reject anything else.
+priv fn parse_probe_file_pid(name: str) -> Option<u32> {
+    let rest = name.strip_prefix(".isocast-probe-") ?? return .None
+    let dash = rest.find("-") ?? return .None
+    if dash == 0 || dash > 10 { return .None }
+    let pid = 0u64
+    for i in 0..dash {
+        let ch = rest.byte(i)
+        if ch < '0' || ch > '9' { return .None }
+        pid = pid * 10 + (ch - '0').to_u64()
+    }
+    if pid == 0 || pid > 0x7fffffffu64 { return .None }
+    let hex_start = dash + 1
+    if rest.len() - hex_start != 48 { return .None }
+    for i in hex_start..rest.len() {
+        let ch = rest.byte(i)
+        if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) { return .None }
+    }
+    .Some(pid.to_u32())
+}
+
+// Remove orphaned `.isocast-probe-<pid>-<hex>` regular files whose owner PID is
+// definitely dead. Pins the directory without following symlinks and never
+// touches symlinks or live/unknown owners.
+priv fn sweep_stale_probes(dir: str) needs { Host, mediaio.Storage } {
+    if dir.is_empty() { return }
+    let pinned = mediaio.Storage.open_dir_strict(dir) ?? return
+    defer mediaio.Storage.close_dir(move pinned) ?? ()
+    let entries = mediaio.Storage.list_dir_at(pinned) ?? return
+    let self_pid = Host.pid()
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let .Some(pid) = parse_probe_file_pid(entry.name) else { continue }
+        if pid.to_u64() == self_pid || !Host.pid_dead(pid) { continue }
+        if (try mediaio.Storage.open_at(pinned, entry.name, .{ mode: .ReadWrite, no_follow: true, no_follow_any: true })) is .Ok(fd) {
+            mediaio.Storage.discard_file_at(pinned, move fd, entry.name) ?? ()
+        }
+    }
+}
+
+priv fn measure_disk_speed(dir: str, total_bytes: u64, reserve_bytes: u64, b: Bridge)
+    -> (u64, u64, f64) needs { Host, mediaio.Storage } fails { isocast.proto.RpcError } {
+    sweep_stale_probes(dir)
+    let path = make_probe_file_path(dir)
+    if path.is_empty() { fail wrong_state("folder: cannot create benchmark file") }
+    measure_disk_speed_at(dir, path, total_bytes, reserve_bytes, b)?
+}
+
+priv fn measure_disk_speed_at(dir: str, path: str, total_bytes: u64, reserve_bytes: u64, b: Bridge)
+    -> (u64, u64, f64) needs { Host, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let name = path.strip_prefix("$dir/") ?? fail wrong_state("folder: cannot create benchmark file")
+    if name.is_empty() || !name.starts_with(".isocast-probe-") || name.contains("/") || name.contains("\\") {
+        fail wrong_state("folder: cannot create benchmark file")
+    }
+    let pinned = mediaio.Storage.open_dir_strict(dir) ?? fail isocast.proto.invalid("folder: expected an existing directory without symlinks")
+    defer mediaio.Storage.close_dir(move pinned) ?? ()
+    let volume = mediaio.Storage.probe_volume_at(pinned, dir) ?? fail isocast.proto.invalid("folder: expected an existing recording directory")
+    if volume.is_read_only { fail wrong_state("folder: insufficient free space or read-only") }
+    let needed = reserve_bytes.saturating_add(total_bytes)
+    if volume.avail_bytes < needed {
+        fail speed_failed("not enough free space in $dir for the disk speed test (${human_bytes(volume.avail_bytes.to_f64())} free, needs ${human_bytes(total_bytes.to_f64())} plus ${human_bytes(reserve_bytes.to_f64())} kept free)")
+    }
+    let fd = mediaio.Storage.open_at(pinned, name, .{ mode: .CreateNew, no_follow: true, no_follow_any: true }) ??
+        fail wrong_state("folder: cannot create benchmark file")
+    defer mediaio.Storage.discard_file_at(pinned, move fd, name) ?? ()
+    let chunk = std.num.min(total_bytes, DISK_SPEED_CHUNK)
+    let data = Vec.with_capacity<u8>(chunk)
+    // Fill a small seed with random bytes and repeat so setup stays fast.
+    let seed = [0u8; 4096]
+    Host.random(mut seed)
+    while data.len() < chunk {
+        let take = std.num.min(4096u64, chunk - data.len())
+        data.push_bytes(seed[0..take])
+    }
     let start = micros()
-    for i in 0..16 { mediaio.Storage.write_at(mut fd, i*data.len(), data) ?? fail wrong_state("folder: write failed") }
+    let written = 0u64
+    while written < total_bytes {
+        if b.halt.load(.Acquire) { fail wrong_state("benchmark: cancelled") }
+        let take = std.num.min(chunk, total_bytes - written)
+        mediaio.Storage.write_at(mut fd, written, data[0..take]) ?? fail wrong_state("folder: write failed")
+        written += take
+    }
     mediaio.Storage.sync(mut fd, .Barrier) ?? fail wrong_state("folder: sync failed")
-    (volume.avail_bytes, 4194304.0*1000000.0/std.num.max(1u64, micros()-start).to_f64())
+    let elapsed = std.num.max(1u64, micros().saturating_sub(start)).to_f64()
+    (volume.avail_bytes, volume.device_id, written.to_f64() * 1000000.0 / elapsed)
+}
+
+priv fn measure_memory_copy(memory_gb: f64, b: Bridge) -> Option<f64> needs { Host } {
+    let phys = if memory_gb.is_finite() && memory_gb > 0.0 { (memory_gb * 1073741824.0).to_u64() } else { 0u64 }
+    let size = if phys > 0 { std.num.min(MEM_COPY_BYTES, std.num.max(1048576u64, phys / 32)) } else { 16777216u64 }
+    let src = Vec.filled(size, 0x5au8)
+    let dst = Vec.zeroed_u8(size)
+    // Touch both buffers before timing so page faults are excluded.
+    let _ = std.slice.copy_bytes(mut dst, src.view_of())
+    let start = micros()
+    let copied = 0u64
+    for pass in 0..MEM_COPY_MAX_PASSES {
+        if b.halt.load(.Acquire) { return .None }
+        src[0] = (pass & 255).to_u8()
+        let _ = std.slice.copy_bytes(mut dst, src.view_of())
+        copied += size
+        if micros().saturating_sub(start) >= MEM_COPY_TIME_US { break }
+    }
+    let elapsed = micros().saturating_sub(start)
+    if elapsed == 0 || copied == 0 || dst[0] != src[0] { return .None }
+    .Some(copied.to_f64() * 1000000.0 / elapsed.to_f64())
 }

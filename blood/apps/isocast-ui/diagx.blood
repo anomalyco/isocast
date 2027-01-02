@@ -38,9 +38,11 @@ pub struct DiagState {
     pub osc_tcp_set: bool = false
     /// Last non-zero developer mode auto-off duration (hours).
     pub dev_hours: u64 = 0
-    /// Plugin installation inspection state.
+    /// Plugin installation inspection and in-use removal state.
     pub plugin_pending: std.json.Value = std.json.Value.Null
     pub plugin_error: str = ""
+    pub plugin_removing: str = ""
+    pub plugin_force_id: str = ""
     /// Doctor checks state.
     pub doctor_error: str = ""
     pub expanded: Vec<u64> = []
@@ -94,6 +96,8 @@ pub enum DiagMsg {
     ClearInlineReport,
     PluginInstall,
     PluginCancel,
+    PluginRemove { id: str, force: bool },
+    PluginRemoveCancel,
     RefreshChecks,
     RefreshStatus,
     ToggleCheck(u64),
@@ -322,6 +326,18 @@ priv fn diag_update(mut m: Model, mut out: Vec<Cmd>, move msg: DiagMsg) {
             give(mut m, mut out, "call:plugin_add", jo([("path", isocast.proto.get(pend, "path")), ("grant", isocast.proto.get(pend, "grant"))]))
         }
         .PluginCancel => { m.diagx.plugin_pending = std.json.Value.Null; m.diagx.plugin_error = "" }
+        .PluginRemove { id, force } => {
+            if m.remote_engine || id.is_empty() { return }
+            m.set.ask = ""
+            m.diagx.plugin_error = ""
+            m.diagx.plugin_force_id = ""
+            m.diagx.plugin_removing = id.clone()
+            let params = if force { jo([("id", js(id)), ("force", jn(true))]) } else { jo([("id", js(id))]) }
+            give(mut m, mut out, "call:plugin_remove", params)
+        }
+        .PluginRemoveCancel => {
+            m.diagx.plugin_force_id = ""
+        }
         .RefreshChecks => diag_refresh_checks(mut m, mut out)
         .RefreshStatus => wonder(mut m, mut out, "status", no_params())
         .ToggleCheck(ix) => {
@@ -459,6 +475,23 @@ priv fn diag_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, method: str, v: std
             wonder(mut m, mut out, "plugin_list", no_params())
         }
         return true
+    }
+    if method == "plugin_remove" {
+        let target = m.diagx.plugin_removing.clone()
+        m.diagx.plugin_removing = ""
+        if !err.is_null() {
+            let raw_msg = isocast.proto.text(err, "message", "")
+            if !target.is_empty() && raw_msg.contains("the live setup uses ") {
+                m.diagx.plugin_force_id = target
+                m.diagx.plugin_error = ""
+            } else {
+                m.diagx.plugin_error = diag_err_text(method, err)
+            }
+            return true
+        }
+        m.diagx.plugin_force_id = ""
+        m.diagx.plugin_error = ""
+        return false
     }
     if method == "report_file" {
         if m.diagx.file_req != 0 && id != m.diagx.file_req { return true }
@@ -648,6 +681,8 @@ priv fn diag_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) -> bool {
 priv fn diag_hello(mut m: Model, mut out: Vec<Cmd>) {
     m.diagx.plugin_pending = std.json.Value.Null
     m.diagx.plugin_error = ""
+    m.diagx.plugin_removing = ""
+    m.diagx.plugin_force_id = ""
     m.diagx.obs_checked = false
     m.diagx.obs_error = ""
     m.diagx.obs_report = std.json.Value.Null
@@ -896,6 +931,16 @@ priv fn diag_screens(mut out: Vec<(str, Model)>) {
     learn(mut adv, "debug_status", jo([("enabled", jn(true)), ("auto_off_hours", jn(24u64))]))
     out.push(("diag-advanced", move adv))
 
+    let pl_ins = after([.Settings, .Set(.Page(.Advanced)), .Form(.Typed { to: "find:", text: "plugins" })])
+    learn(mut pl_ins, "plugin_list", isocast.proto.parse_json(r#"{"plugins":[{"id":"gain","name":"Gain","version":"1.2.0","state":"ok"},{"id":"ticker","name":"Score Ticker","version":"0.9.0","state":"disabled","reason":"turned off after manifest permissions changed; review and re-enable"}]}"#) ?? .Null)
+    pl_ins.diagx.plugin_pending = isocast.proto.parse_json(r#"{"id":"weather","name":"Weather Overlay","version":"2.0.0","description":"Shows live forecast cards.","path":"/opt/plugins/weather","has_process":true,"audio_filters":1,"grant":{"methods":["get","apply_checked"],"network":["https://api.weather.example"],"files":["/Users/alex/Overlays/weather"],"recordings":"read"}}"#) ?? .Null
+    out.push(("diag-plugins-install", move pl_ins))
+
+    let pl_rm = after([.Settings, .Set(.Page(.Advanced)), .Form(.Typed { to: "find:", text: "plugins" })])
+    learn(mut pl_rm, "plugin_list", isocast.proto.parse_json(r#"{"plugins":[{"id":"gain","name":"Gain","version":"1.2.0","state":"ok"},{"id":"ticker","name":"Score Ticker","version":"0.9.0","state":"disabled","reason":"turned off (`isocast plugin enable` turns it on)"}]}"#) ?? .Null)
+    pl_rm.diagx.plugin_force_id = "gain"
+    out.push(("diag-plugins-remove-force", move pl_rm))
+
     let obs = after([.Settings, .Set(.Page(.General)), .Form(.Typed { to: "find:", text: "import from obs" })])
     learn(mut obs, "obs_discover", isocast.proto.parse_json(r#"{"found":true,"collections":[{"name":"Stream 2025","file":"/obs/basic/scenes/Stream_2025.json","scenes":9,"sources":31,"current":true,"profile":"/obs/basic/profiles/Main"}],"profiles":[{"name":"Main","path":"/obs/basic/profiles/Main","stream":{"service":"twitch","key_in_file":true}}],"errors":[{"file":"/obs/basic/scenes/Old.json","message":"Unreadable or invalid OBS document"}]}"#) ?? .Null)
     obs.diagx.obs_report = isocast.proto.parse_json(r#"{"unsupported":[{"obs":"Stinger FX","kind":"obs_stinger_transition","reason":"codec not supported"}],"notes":["Matched 2 displays by name"]}"#) ?? .Null
@@ -1130,11 +1175,36 @@ test "p80 round 2 guards: secrets, osc, plugin review, reconnect, library delete
         let pcm = demo()
         let _ = update(mut pcm, .Settings)
         let _ = update(mut pcm, .Set(.Page(.Advanced)))
-        pcm.diagx.plugin_pending = jo([("id", js("p")), ("name", js("Helper")), ("version", js("1.0")), ("path", js("/opt/plugins/helper")), ("grant", jo([("methods", ja([]))])), ("has_process", jn(true)), ("audio_filters", jn(2u64))])
+        pcm.diagx.plugin_pending = jo([("id", js("p")), ("name", js("Helper")), ("version", js("1.0")), ("path", js("/opt/plugins/helper")), ("grant", jo([("methods", ja([js("get")])), ("network", ja([js("https://example.com")])), ("files", ja([js("/tmp/assets")]))])), ("has_process", jn(true)), ("audio_filters", jn(2u64))])
+        let glines = diag_grant_lines(isocast.proto.get(pcm.diagx.plugin_pending, "grant"))
+        assert glines.any { l => l == "Network: https://example.com" }
+        assert glines.any { l => l == "Files: /tmp/assets" }
+        learn(mut pcm, "plugin_list", isocast.proto.parse_json(r#"{"plugins":[{"id":"gain","name":"Gain","version":"1.0","state":"ok"},{"id":"off","name":"Off","version":"1.0","state":"disabled","reason":"turned off"}]}"#) ?? .Null)
         let sh = ui.FakeShell {}
         let pw = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
         settle(mut pw, pcm, mut sh)
         assert findings(pw) == 0
+        // In-use plugin_remove prompts for force confirmation and sends force: true on confirm.
+        pcm.mode = .Live
+        pcm.connected = true
+        pcm.caps = ["plugin_list", "plugin_remove", "plugin_set_enabled"]
+        let _ = update(mut pcm, .DiagX(.PluginRemove { id: "gain", force: false }))
+        assert pcm.diagx.plugin_removing == "gain"
+        let rcmds: Vec<Cmd> = []
+        let in_use_err = jo([("error", jo([("code", jn(-32004i64)), ("message", js("the live setup uses gain: sources[0].audio_filters[0] (gain/gain)"))]))])
+        pcm.pending.clear()
+        assert diag_reply(mut pcm, mut rcmds, 1, "plugin_remove", in_use_err)
+        assert pcm.diagx.plugin_force_id == "gain"
+        assert diag_plain_plugin_reason("turned off (`isocast plugin enable` turns it on)") == "turned off"
+        assert diag_plain_plugin_reason("native VST2 effects must be installed as copies; omit --link") == "native VST2 effects must be installed as copies"
+        assert diag_plain_plugin_reason("linked plugin directory cannot be migrated; reinstall as a private copy with `isocast plugin add FOLDER --allow`") == "linked plugin directory cannot be migrated"
+        assert diag_plain_plugin_reason("asks for more permissions\nGrant them with `isocast plugin add PATH --allow` (MCP add_plugin: pass `grant`)") == "asks for more permissions"
+        assert diag_plain_plugin_reason("turned off after crashing 5 times in 5 minutes") == "turned off after crashing 5 times in 5 minutes"
+        settle(mut pw, pcm, mut sh)
+        assert findings(pw) == 0
+        let fcmds = update(mut pcm, .DiagX(.PluginRemove { id: "gain", force: true }))
+        assert pcm.diagx.plugin_force_id.is_empty()
+        assert fcmds.any { c => c is .Call { method, params, .. } && method == "plugin_remove" && isocast.proto.flag(params, "force", false) }
 
         // Blocker 6: General library delete is guarded by dirty draft.
         let lm = demo()

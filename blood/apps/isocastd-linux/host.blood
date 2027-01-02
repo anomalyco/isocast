@@ -1,5 +1,17 @@
 namespace isocastd_linux
 
+priv fn va_encoder_labels(video: Vec<codec.VideoCodec>, avc_brc: bool, hevc_brc: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    if video.contains(.H264) {
+        out.push(if avc_brc { "VA-API (H.264)" } else { "VA-API (H.264, CQP only)" })
+    }
+    if video.contains(.Hevc) {
+        out.push(if hevc_brc { "VA-API (HEVC)" } else { "VA-API (HEVC, CQP only)" })
+    }
+    if video.contains(.Av1) { out.push("VA-API (AV1)") }
+    out
+}
+
 priv shareable extern service Native {
     fn browser_open(i: u32, w: u32, h: u32, fps: u32, flags: u32, page: [u8], origin: i64, now: i64) -> bool = "iso_browser_open"
     fn browser_frame(i: u32, op: u32, mut pixels: [u8]) -> i64 = "iso_browser_frame"
@@ -31,12 +43,14 @@ priv shareable extern service Native {
     fn tz_offset(unix_sec: i64) -> i32 = "iso_tz_offset"
     fn stdin_closed() -> bool = "iso_stdin_closed"
     fn pid() -> u64 = "iso_pid"
+    fn account_home(mut out: [u8]) -> u64 = "iso_account_home"
     fn random(mut dst: [u8]) = "iso_random"
     fn relay_read(mut dst: [u8]) -> i32 = "iso_relay_read"
     fn relay_start(folder: [u8], exe: [u8]) -> bool = "iso_relay_start"
     fn relay_stop() = "iso_relay_stop"
     fn relay_write_orig(msg: [u8]) = "iso_relay_write_orig"
     fn os_info(method: [u8], mut dst: [u8]) -> u64 = "iso_os_info"
+    fn coredumpctl_run(mode: u32, since: u64, until: u64, pid: u64, uid: u64, exe: [u8], timeout_ms: u32, mut dst: [u8], mut out_uid: u64) -> i64 = "iso_coredumpctl_run"
     fn signals(path: [u8]) -> bool = "iso_signals"
     fn embed(dir: [u8], mut path: [u8]) -> u64 = "embed_shader_path"
     fn cleanup(path: [u8]) = "iso_shader_cleanup"
@@ -82,6 +96,11 @@ priv shareable extern service Native {
     fn svg_spawn(exe: [u8], req_w: u32, req_h: u32, data: [u8]) -> i64 = "iso_svg_spawn"
     fn svg_poll(handle: i64, mut dst: [u8]) -> i64 = "iso_svg_poll"
     fn svg_close(handle: i64) = "iso_svg_close"
+    fn cal_spawn(exe: [u8], data: [u8]) -> i64 = "iso_cal_spawn"
+    fn cal_poll(handle: i64, mut dst: [u8]) -> i64 = "iso_cal_poll"
+    fn cal_close(handle: i64) = "iso_cal_close"
+    fn cal_child_guard() = "iso_cal_child_guard"
+    fn pid_dead(pid: u32) -> bool = "iso_pid_dead"
     fn vcam_rpc(method: [u8], args: [u8], mut out: [u8]) -> u64 = "iso_vcam_rpc"
     fn camera_frame(generation: u64, token: u64, pts: i64) -> bool = "iso_camera_frame"
     fn vcam_unbind(token: u64) -> bool = "iso_vcam_unbind"
@@ -202,14 +221,9 @@ priv layer Live(encoder_pref: str, vaapi_dev: str): isocastd_core.Host needs { N
                     if caps.video.contains(.Av1) { hw.push("NVIDIA NVENC (AV1)") }
                 }
             }
-            provide { codec.vaapi.Live } {
-                if (try codec.VideoEncoder.capabilities()) is .Ok(caps) {
-                    EncCapsCache.record_va(caps)
-                    if caps.video.contains(.H264) { hw.push("VA-API (H.264)") }
-                    if caps.video.contains(.Hevc) { hw.push("VA-API (HEVC)") }
-                    if caps.video.contains(.Av1) { hw.push("VA-API (AV1)") }
-                }
-            }
+            let (va_caps, avc_brc, hevc_brc) = codec.vaapi.probe_with_bitrate()
+            EncCapsCache.record_va(va_caps)
+            for label in va_encoder_labels(va_caps.video, avc_brc, hevc_brc) { hw.push(label.clone()) }
             provide { codec.openh264.Live } {
                 if (try codec.VideoEncoder.capabilities()).is_ok() { EncCapsCache.record_soft(); sw.push("OpenH264 (software)") }
             }
@@ -219,6 +233,33 @@ priv layer Live(encoder_pref: str, vaapi_dev: str): isocastd_core.Host needs { N
                 ("encoders_probed", isocast.proto.value(true)),
             ]))
             return out.encode()
+        }
+        if method == "coredumpctl" {
+            let args = std.json.Value.parse(params) ?? .Null
+            let op = isocast.proto.text(args, "op", "")
+            let mode = match op { "list" => 0u32, "version" => 1u32, "info" => 2u32, _ => return "" }
+            let tms = std.num.min(10000u64, isocast.proto.number(args, "timeout_ms", 1000)).to_u32()
+            let since = isocast.proto.number(args, "since", 0)
+            let until = isocast.proto.number(args, "until", 0)
+            let pid = isocast.proto.number(args, "pid", 0)
+            let uid = isocast.proto.number(args, "uid", 0)
+            let exe = isocast.proto.text(args, "exe", "")
+            let cap = if mode == 1 { 4096u64 } else { (4u64 << 20) + 1 }
+            let buf = Vec.zeroed_u8(cap)
+            let real_uid = 0u64
+            let rc = Native.coredumpctl_run(mode, since, until, pid, uid, exe, tms, mut buf, mut real_uid)
+            if rc == -2 {
+                return isocast.proto.object([("status", isocast.proto.string("timeout")), ("uid", isocast.proto.value(real_uid))]).encode()
+            }
+            if rc < 0 || rc.to_u64() > buf.len() {
+                return isocast.proto.object([("status", isocast.proto.string("failed")), ("uid", isocast.proto.value(real_uid))]).encode()
+            }
+            let text = std.text.from_utf8_lossy(buf[0..rc.to_u64()])
+            return isocast.proto.object([
+                ("status", isocast.proto.string("done")),
+                ("uid", isocast.proto.value(real_uid)),
+                ("output", isocast.proto.string(text)),
+            ]).encode()
         }
         if method == "encoder_check" {
             if check_linux_encoder_static(params) is .Some(reply) { return reply }
@@ -391,6 +432,7 @@ priv layer Live(encoder_pref: str, vaapi_dev: str): isocastd_core.Host needs { N
     fn plugin_copy(_src: [u8], _dest: [u8]) -> bool { false }
     fn plugin_erase(_path: [u8]) { () }
     fn plugin_alive(_child: u32) -> bool { false }
+    fn plugin_exit(_child: u32) -> i32 { 0 }
     fn plugin_launch(_json: [u8]) -> u32 { 0 }
     fn plugin_stop(_pid: u32) { () }
     fn send_report(_endpoint: [u8], _data: [u8]) -> bool { false }
@@ -430,6 +472,11 @@ priv layer Live(encoder_pref: str, vaapi_dev: str): isocastd_core.Host needs { N
     fn svg_spawn(exe: [u8], req_w: u32, req_h: u32, data: [u8]) -> i64 { Native.svg_spawn(exe, req_w, req_h, data) }
     fn svg_poll(handle: i64, mut dst: [u8]) -> i64 { Native.svg_poll(handle, mut dst) }
     fn svg_close(handle: i64) { Native.svg_close(handle) }
+    fn cal_spawn(exe: [u8], data: [u8]) -> i64 { Native.cal_spawn(exe, data) }
+    fn cal_poll(handle: i64, mut dst: [u8]) -> i64 { Native.cal_poll(handle, mut dst) }
+    fn cal_close(handle: i64) { Native.cal_close(handle) }
+    fn cal_child_guard() { Native.cal_child_guard() }
+    fn pid_dead(pid: u32) -> bool { Native.pid_dead(pid) }
     fn policy_default() -> bool { false }
     fn activity(_start: bool) { () }
 }

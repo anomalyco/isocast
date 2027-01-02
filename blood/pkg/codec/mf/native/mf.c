@@ -17,7 +17,11 @@
  * publishes a completion flag; it has no pointer into Blood or a session. */
 enum { BAD = -1, STALE = -2, BUSY = -3, FAULT = -4, DISABLED = -5, EPOCH = -6, OVERFLOW = -7 };
 enum { AAC, AVC, HEVC, AV1, SESSIONS = 32, DEPTH = 128, PACKETS = 2048, PCM = 128 };
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
 enum { MF_BANK = 0x4d46, PCM_BANK = 0x4d50, TICKS = 141120000, MAX_BYTES = 67108864 };
+enum { FIRST_CREDIT_MS = 5000, CREDIT_WAIT_MS = 2, CREDIT_STEP_US = 500 };
 typedef struct {
     uint32_t codec, rate, channels, width, height, num, den, profile, level, keyint;
     uint32_t mode, kbps, peak, quality, speed, low_latency, bit_depth;
@@ -45,8 +49,8 @@ typedef struct {
     IMFDXGIDeviceManager *manager;
     MFT_OUTPUT_STREAM_INFO stream;
     DWORD input, output;
-    bool pinned, hw, force, header, started, drained, fault, draining, streaming;
-    uint32_t credits, samples, track;
+    bool pinned, hw, force, header, started, drained, drain_seen, fault, draining, streaming, need_bitrate;
+    uint32_t credits, have_output, samples, track;
     uint64_t epoch, units;
     int64_t start, next;
     BYTE asc[2];
@@ -181,12 +185,20 @@ static UINT32 enumerate(unsigned codec, bool hw, IMFActivate ***items, bool *pin
             if (SUCCEEDED(api_MFCreateAttributes(&attrs, 1))) {
                 IMFActivate **filtered = NULL;
                 UINT32 fn = 0;
-                if (SUCCEEDED(IMFAttributes_SetBlob(attrs, &adapter_luid_key, raw, sizeof raw)) &&
-                    SUCCEEDED(api_MFTEnum2(category, flags | MFT_ENUM_FLAG_SORTANDFILTER,
-                                           NULL, &filter, attrs, &filtered, &fn))) {
-                    free_list(*items, n);
-                    *items = filtered;
-                    n = fn;
+                if (SUCCEEDED(IMFAttributes_SetBlob(attrs, &adapter_luid_key, raw, sizeof raw))) {
+                    HRESULT hr = api_MFTEnum2(category, flags | MFT_ENUM_FLAG_SORTANDFILTER,
+                                              NULL, &filter, attrs, &filtered, &fn);
+                    if (SUCCEEDED(hr)) {
+                        free_list(*items, n);
+                        *items = filtered;
+                        n = fn;
+                    } else if (hr != E_NOTIMPL) {
+                        /* Never fall back to another adapter's hardware MFT
+                         * (MFTEnum2 returns DXGI_ERROR_NOT_FOUND for an absent LUID). */
+                        free_list(*items, n);
+                        *items = NULL;
+                        n = 0;
+                    }
                 }
                 IMFAttributes_Release(attrs);
             }
@@ -420,14 +432,22 @@ static bool controls(Session *s) {
     Settings c = s->cfg;
     if (FAILED(IMFTransform_QueryInterface(s->mft, &IID_ICodecAPI, (void **)&s->api))) return false;
     if (!set_value(s, &CODECAPI_AVEncCommonRateControlMode, c.mode, false)) return false;
-    if (c.mode == eAVEncCommonRateControlMode_PeakConstrainedVBR &&
-        !set_value(s, &CODECAPI_AVEncCommonMaxBitRate, c.peak * 1000, false)) return false;
+    bool mean_ok = true;
+    if (c.mode != eAVEncCommonRateControlMode_Quality)
+        mean_ok = set_value(s, &CODECAPI_AVEncCommonMeanBitRate, c.kbps * 1000, false);
+    if (c.mode == eAVEncCommonRateControlMode_PeakConstrainedVBR) {
+        if (!set_value(s, &CODECAPI_AVEncCommonMaxBitRate, c.peak * 1000, false)) return false;
+        if (!mean_ok) set_value(s, &CODECAPI_AVEncCommonMeanBitRate, c.kbps * 1000, false);
+    }
     if (c.mode == eAVEncCommonRateControlMode_Quality &&
         !set_value(s, &CODECAPI_AVEncCommonQuality, c.quality, false)) return false;
-    if (c.mode != eAVEncCommonRateControlMode_Quality)
-        set_value(s, &CODECAPI_AVEncCommonMeanBitRate, c.kbps * 1000, false);
     set_value(s, &CODECAPI_AVEncMPVGOPSize, c.keyint, false);
     set_value(s, &CODECAPI_AVEncMPVDefaultBPictureCount, 0, false);
+    if (c.codec == AVC && ICodecAPI_IsSupported(s->api, &CODECAPI_AVEncH264CABACEnable) == S_OK) {
+        bool baseline = c.profile == eAVEncH264VProfile_Base ||
+                        c.profile == eAVEncH264VProfile_ConstrainedBase;
+        set_value(s, &CODECAPI_AVEncH264CABACEnable, baseline ? 0 : 1, true);
+    }
     set_value(s, &CODECAPI_AVEncCommonQualityVsSpeed, c.speed, false);
     if (c.low_latency) {
         set_value(s, &CODECAPI_AVEncCommonLowLatency, 1, true);
@@ -436,7 +456,7 @@ static bool controls(Session *s) {
     return true;
 }
 
-static bool configure_type(Session *s, bool output) {
+static bool configure_type(Session *s, bool output, bool force_bitrate) {
     IMFMediaType *mt = NULL;
     if (FAILED(api_MFCreateMediaType(&mt))) return false;
     Settings c = s->cfg;
@@ -475,7 +495,7 @@ static bool configure_type(Session *s, bool output) {
             uint32_t profile = c.profile;
             if (c.codec == HEVC && !profile)
                 profile = ten ? eAVEncH265VProfile_Main_420_10 : eAVEncH265VProfile_Main_420_8;
-            omit_bitrate = c.codec == HEVC && c.mode == eAVEncCommonRateControlMode_Quality;
+            omit_bitrate = !force_bitrate && c.codec == HEVC && c.mode == eAVEncCommonRateControlMode_Quality;
             if (!omit_bitrate) { ATTR(AVG_BITRATE, c.kbps * 1000); }
             if (profile) { ATTR(MPEG2_PROFILE, profile); }
             if (c.level) { ATTR(MPEG2_LEVEL, c.level); }
@@ -495,6 +515,7 @@ static bool configure_type(Session *s, bool output) {
     if (!ok && output && omit_bitrate &&
         SUCCEEDED(IMFMediaType_SetUINT32(mt, &MF_MT_AVG_BITRATE, c.kbps * 1000))) {
         ok = SUCCEEDED(IMFTransform_SetOutputType(s->mft, s->output, mt, 0));
+        if (ok) s->need_bitrate = true;
     }
 done:
     IMFMediaType_Release(mt);
@@ -551,22 +572,79 @@ static void detach(Session *s) {
     }
     if (s->api) { ICodecAPI_Release(s->api); s->api = NULL; }
     if (s->events) { IMFMediaEventGenerator_Release(s->events); s->events = NULL; }
-    if (s->mft) { IMFTransform_Release(s->mft); s->mft = NULL; }
     if (s->activation) {
         IMFActivate_ShutdownObject(s->activation);
         IMFActivate_Release(s->activation);
         s->activation = NULL;
     }
+    if (s->mft) { IMFTransform_Release(s->mft); s->mft = NULL; }
     if (s->manager) { IMFDXGIDeviceManager_Release(s->manager); s->manager = NULL; }
     if (s->pinned) { blood_dxgi_release(); s->pinned = false; }
+    s->credits = s->have_output = 0;
+    s->drain_seen = s->fault = false;
 }
 
-static bool configure(Session *s, IMFActivate *a, bool hw, bool begin_stream) {
+static int pump(Session *s);
+
+static uint64_t now_us(void) {
+    LARGE_INTEGER freq, counter;
+    if (!QueryPerformanceFrequency(&freq) || !freq.QuadPart || !QueryPerformanceCounter(&counter))
+        return GetTickCount64() * 1000ULL;
+    uint64_t q = (uint64_t)counter.QuadPart, f = (uint64_t)freq.QuadPart;
+    return (q / f) * 1000000ULL + (q % f) * 1000000ULL / f;
+}
+
+static void wait_step(HANDLE *timer, uint32_t us) {
+    if (!*timer) {
+        *timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                        TIMER_MODIFY_STATE | SYNCHRONIZE);
+    }
+    if (*timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)us * 10;
+        if (SetWaitableTimer(*timer, &due, 0, NULL, NULL, FALSE)) {
+            WaitForSingleObject(*timer, (us + 999) / 1000 + 2);
+            return;
+        }
+    }
+    Sleep(1);
+}
+
+/* Pump an async MFT until an input credit arrives or timeout_ms elapses.
+ * Every caller holds guard exclusively; release it across each sleep so
+ * packet readers do not stall (including while blood_mf_open waits on an
+ * unpublished session with id == 0), then re-verify published sessions. */
+static int wait_credit(Session *s, uint64_t id, uint32_t timeout_ms) {
+    if (!s->events) return 0;
+    if (pump(s)) return FAULT;
+    if (s->credits) return 0;
+    if (!timeout_ms) return BUSY;
+    uint64_t deadline = now_us() + (uint64_t)timeout_ms * 1000ULL;
+    HANDLE timer = NULL;
+    int rc = BUSY;
+    while (!s->credits) {
+        uint64_t now = now_us();
+        if (now >= deadline) break;
+        uint64_t left = deadline - now;
+        uint32_t step = left < CREDIT_STEP_US ? (uint32_t)left : CREDIT_STEP_US;
+        ReleaseSRWLockExclusive(&guard);
+        wait_step(&timer, step ? step : 1);
+        AcquireSRWLockExclusive(&guard);
+        if (id && session(id) != s) { rc = STALE; break; }
+        if (pump(s)) { rc = FAULT; break; }
+        if (s->credits) { rc = 0; break; }
+    }
+    if (timer) CloseHandle(timer);
+    return rc;
+}
+
+static int configure(Session *s, IMFActivate *a, bool hw, bool begin_stream,
+                     bool force_bitrate, uint32_t credit_ms, uint64_t id) {
     bool ten = s->cfg.codec == HEVC && s->cfg.bit_depth == 10;
     /* Hardware 10-bit HEVC requires native (non-split) D3D11 P010 surfaces;
      * never silently fall back to a CPU download on a hardware transform. */
-    if (hw && ten && !blood_dxgi_native_format(DXGI_FORMAT_P010)) return false;
-    if (FAILED(IMFActivate_ActivateObject(a, &IID_IMFTransform, (void **)&s->mft))) return false;
+    if (hw && ten && !blood_dxgi_native_format(DXGI_FORMAT_P010)) return FAULT;
+    if (FAILED(IMFActivate_ActivateObject(a, &IID_IMFTransform, (void **)&s->mft))) return FAULT;
     IMFActivate_AddRef(a);
     s->activation = a;
     s->hw = hw;
@@ -577,23 +655,26 @@ static bool configure(Session *s, IMFActivate *a, bool hw, bool begin_stream) {
         IMFAttributes_GetUINT32(attr, &MF_SA_D3D11_AWARE, &aware);
         HRESULT hr = async ? IMFAttributes_SetUINT32(attr, &MF_TRANSFORM_ASYNC_UNLOCK, 1) : S_OK;
         IMFAttributes_Release(attr);
-        if (FAILED(hr)) return false;
+        if (FAILED(hr)) return FAULT;
         if (async && FAILED(IMFTransform_QueryInterface(s->mft, &IID_IMFMediaEventGenerator,
-                                                       (void **)&s->events))) return false;
+                                                       (void **)&s->events))) return FAULT;
         if (hw && aware) bind_device(s);
     }
-    if (hw && ten && (!async || !aware || !s->manager)) return false;
+    /* Require async D3D11 binding on hardware MFTs so a transform belonging to
+     * another adapter (or lacking zero-copy input) falls through cleanly. */
+    if (hw && (!async || !aware || !s->manager)) return FAULT;
     s->input = s->output = 0;
     HRESULT ids = IMFTransform_GetStreamIDs(s->mft, 1, &s->input, 1, &s->output);
-    if (FAILED(ids) && ids != E_NOTIMPL) return false;
-    if (begin_stream && s->cfg.codec && !controls(s)) return false;
-    if (!configure_type(s, true) || !configure_type(s, false)) return false;
-    if (!begin_stream) return true;
-    if (!s->cfg.codec && !read_asc(s)) return false;
-    if (FAILED(IMFTransform_GetOutputStreamInfo(s->mft, s->output, &s->stream))) return false;
-    if (FAILED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0))) return false;
+    if (FAILED(ids) && ids != E_NOTIMPL) return FAULT;
+    if (begin_stream && s->cfg.codec && !controls(s)) return FAULT;
+    if (!configure_type(s, true, force_bitrate) || !configure_type(s, false, false)) return FAULT;
+    if (!begin_stream) return 0;
+    if (!s->cfg.codec && !read_asc(s)) return FAULT;
+    if (FAILED(IMFTransform_GetOutputStreamInfo(s->mft, s->output, &s->stream))) return FAULT;
+    if (FAILED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0))) return FAULT;
     s->streaming = true;
-    return SUCCEEDED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0));
+    if (FAILED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0))) return FAULT;
+    return s->events ? wait_credit(s, id, credit_ms) : 0;
 }
 
 static bool hevc10_candidate(IMFActivate *a, bool hw) {
@@ -603,23 +684,45 @@ static bool hevc10_candidate(IMFActivate *a, bool hw) {
         .profile = eAVEncH265VProfile_Main_420_10, .keyint = 60,
         .mode = eAVEncCommonRateControlMode_CBR, .kbps = 6000, .bit_depth = 10,
     };
-    bool ok = configure(&probe, a, hw, false);
+    bool ok = configure(&probe, a, hw, false, false, 0, 0) == 0;
     detach(&probe);
     return ok;
 }
 
-static int attach(Session *s) {
+/* only_hw: -1 tries hardware then software (open); 0 or 1 stays on the
+ * session's existing tier across drain/Cover restarts. */
+static int attach(Session *s, uint64_t id, int only_hw) {
     int rc = DISABLED;
     bool pinned = false;
-    for (int hw = s->cfg.codec != AAC; hw >= 0; --hw) {
+    int hi = only_hw >= 0 ? only_hw : (s->cfg.codec != AAC ? 1 : 0);
+    int lo = only_hw >= 0 ? only_hw : 0;
+    for (int hw = hi; hw >= lo; --hw) {
         IMFActivate **items;
         UINT32 n = enumerate(s->cfg.codec, hw != 0, &items, &pinned);
         for (UINT32 j = 0; j < n; ++j) {
-            if (configure(s, items[j], hw != 0, true)) {
+            bool prev_br = s->need_bitrate;
+            bool retry_br = !prev_br && s->cfg.codec == HEVC &&
+                            s->cfg.mode == eAVEncCommonRateControlMode_Quality;
+            uint32_t first_ms = retry_br ? FIRST_CREDIT_MS / 2 : FIRST_CREDIT_MS;
+            int crc = configure(s, items[j], hw != 0, true, prev_br, first_ms, id);
+            if (crc == BUSY && retry_br && !s->need_bitrate) {
+                /* Some HEVC MFTs accept Quality output without MF_MT_AVG_BITRATE
+                 * yet never post a first input credit; retry once with it. */
+                detach(s);
+                crc = configure(s, items[j], hw != 0, true, true, FIRST_CREDIT_MS - first_ms, id);
+                if (!crc) s->need_bitrate = true;
+            }
+            if (crc == STALE) {
+                free_list(items, n);
+                if (pinned) blood_dxgi_release();
+                return STALE;
+            }
+            if (!crc) {
                 free_list(items, n);
                 if (pinned) blood_dxgi_release();
                 return 0;
             }
+            s->need_bitrate = prev_br;
             if (s->cfg.bit_depth != 10) rc = BAD;
             detach(s);
         }
@@ -651,24 +754,66 @@ int32_t blood_mf_open(const Settings *cfg, uint64_t *id) {
     }
     AcquireSRWLockExclusive(&guard);
     int rc = BUSY;
+    bool room = false;
     for (unsigned i = 0; i < SESSIONS; ++i) {
-        if (sessions[i] || generations[i] == UINT32_MAX) continue;
-        if (!start()) { rc = DISABLED; break; }
-        Session *s = calloc(1, sizeof *s);
-        if (s) {
-            s->cfg = resolved;
-            rc = attach(s);
-            if (!rc) {
-                sessions[i] = s;
-                *id = ((uint64_t)++generations[i] << 32) | i;
-                break;
+        if (!sessions[i] && generations[i] != UINT32_MAX) { room = true; break; }
+    }
+    if (room) {
+        if (!start()) {
+            rc = DISABLED;
+        } else {
+            Session *s = calloc(1, sizeof *s);
+            if (s) {
+                s->cfg = resolved;
+                rc = attach(s, 0, -1);
+                if (!rc) {
+                    /* attach() may release guard while waiting for the first
+                     * input credit; pick a free slot only after it returns. */
+                    rc = BUSY;
+                    for (unsigned i = 0; i < SESSIONS; ++i) {
+                        if (sessions[i] || generations[i] == UINT32_MAX) continue;
+                        sessions[i] = s;
+                        *id = ((uint64_t)++generations[i] << 32) | i;
+                        rc = 0;
+                        break;
+                    }
+                    if (rc) {
+                        detach(s);
+                        clear_queue(s);
+                        free(s);
+                    }
+                } else {
+                    free(s);
+                }
             }
-            free(s);
         }
-        break;
     }
     ReleaseSRWLockExclusive(&guard);
     return rc;
+}
+
+/* Drain a started, healthy, undrained async MFT while discarding its output
+ * before teardown, so an in-flight RTWorkQ callback (e.g. nvEncMFTH264x.dll)
+ * does not race COMMAND_FLUSH / ShutdownObject. Caller holds guard. */
+static void drain_discard(Session *s) {
+    if (!s->mft || !s->events || !s->streaming || !s->started || s->drained || s->fault) return;
+    clear_queue(s);
+    if (!s->draining) {
+        if (FAILED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, s->input)) ||
+            FAILED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_COMMAND_DRAIN, 0))) {
+            return;
+        }
+        s->draining = true;
+        s->drain_seen = false;
+        s->credits = 0;
+    }
+    ULONGLONG end = GetTickCount64() + 2000;
+    while (!s->drained) {
+        clear_queue(s);
+        if (pump(s) || s->drained || GetTickCount64() > end) break;
+        Sleep(1);
+    }
+    clear_queue(s);
 }
 
 void blood_mf_close(uint64_t id) {
@@ -676,6 +821,7 @@ void blood_mf_close(uint64_t id) {
     Session *s = session(id);
     if (s) {
         sessions[(unsigned)id] = NULL;
+        drain_discard(s);
         detach(s);
         clear_queue(s);
         while (s->tickets) ticket_drop(&s->pending[--s->tickets]->callback);
@@ -690,8 +836,9 @@ static IMFSample *memory_sample(DWORD size, DWORD alignment) {
     IMFSample *sample = NULL;
     IMFMediaBuffer *buffer = NULL;
     if (FAILED(api_MFCreateSample(&sample))) return NULL;
-    HRESULT hr = alignment > 1 ? api_MFCreateAlignedMemoryBuffer(size, alignment - 1, &buffer)
-                               : api_MFCreateMemoryBuffer(size, &buffer);
+    HRESULT hr = (alignment > 1 && (alignment & (alignment - 1)) == 0)
+        ? api_MFCreateAlignedMemoryBuffer(size, alignment - 1, &buffer)
+        : api_MFCreateMemoryBuffer(size, &buffer);
     if (SUCCEEDED(hr)) {
         hr = IMFSample_AddBuffer(sample, buffer);
         IMFMediaBuffer_Release(buffer);
@@ -781,7 +928,10 @@ static int output_one(Session *s) {
             }
             IMFMediaType_Release(mt);
         }
-    } else if (SUCCEEDED(hr) && out.pSample && collect(s, out.pSample)) rc = 1;
+    } else if (SUCCEEDED(hr)) {
+        if (!out.pSample) rc = s->events ? 0 : 1;
+        else if (collect(s, out.pSample)) rc = 1;
+    }
     if (out.pSample && out.pSample != owned) IMFSample_Release(out.pSample);
     if (owned) IMFSample_Release(owned);
     return rc;
@@ -790,27 +940,47 @@ static int output_one(Session *s) {
 static int pump(Session *s) {
     if (s->fault) return FAULT;
     if (s->drained) return 0;
-    for (unsigned i = 0; i < 4 * DEPTH && s->count + 2 <= DEPTH; ++i) {
+    unsigned steps = 0;
+    while (steps < 4 * DEPTH) {
         if (s->events) {
-            IMFMediaEvent *event = NULL;
-            HRESULT hr = IMFMediaEventGenerator_GetEvent(s->events, MF_EVENT_FLAG_NO_WAIT, &event);
-            if (hr == MF_E_NO_EVENTS_AVAILABLE) return 0;
-            if (FAILED(hr)) goto broken;
-            MediaEventType type = MEUnknown;
-            HRESULT status = E_FAIL;
-            IMFMediaEvent_GetType(event, &type);
-            IMFMediaEvent_GetStatus(event, &status);
-            IMFMediaEvent_Release(event);
-            if (FAILED(status) || type == MEError) goto broken;
-            if (type == METransformNeedInput) ++s->credits;
-            if (type == METransformDrainComplete) { s->drained = true; return 0; }
-            if (type != METransformHaveOutput) continue;
-        }
-        int rc = output_one(s);
-        if (rc < 0) goto broken;
-        if (!rc && !s->events) {
-            if (s->draining) s->drained = true;
-            return 0;
+            bool progress = false;
+            while (steps < 4 * DEPTH) {
+                IMFMediaEvent *event = NULL;
+                HRESULT hr = IMFMediaEventGenerator_GetEvent(s->events, MF_EVENT_FLAG_NO_WAIT, &event);
+                if (hr == MF_E_NO_EVENTS_AVAILABLE) break;
+                if (FAILED(hr)) goto broken;
+                ++steps;
+                progress = true;
+                MediaEventType type = MEUnknown;
+                HRESULT status = E_FAIL;
+                IMFMediaEvent_GetType(event, &type);
+                IMFMediaEvent_GetStatus(event, &status);
+                IMFMediaEvent_Release(event);
+                if (FAILED(status) || type == MEError) goto broken;
+                if (type == METransformNeedInput && !s->draining && s->credits < UINT32_MAX) ++s->credits;
+                if (type == METransformHaveOutput) {
+                    if (s->have_output == UINT32_MAX) goto broken;
+                    ++s->have_output;
+                }
+                if (type == METransformDrainComplete) s->drain_seen = true;
+            }
+            while (s->have_output && s->count + 2 <= DEPTH && steps < 4 * DEPTH) {
+                --s->have_output;
+                ++steps;
+                progress = true;
+                if (output_one(s) < 0) goto broken;
+            }
+            if (s->drain_seen && !s->have_output) { s->drained = true; return 0; }
+            if (!progress) break;
+        } else {
+            if (s->count + 2 > DEPTH) break;
+            ++steps;
+            int rc = output_one(s);
+            if (rc < 0) goto broken;
+            if (!rc) {
+                if (s->draining) s->drained = true;
+                return 0;
+            }
         }
     }
     return 0;
@@ -821,26 +991,38 @@ broken:
 
 /* Recreate the encoder at a privacy cut. Flushing alone need not discard
  * references or previously signalled asynchronous output events. */
-static int ready(Session *s, uint64_t epoch) {
-    if (s->started && epoch < s->epoch) return EPOCH;
+static int ready(Session *s, uint64_t id, uint64_t epoch) {
+    if (epoch < s->epoch) return EPOCH;
     if ((s->draining && !s->drained) || s->fault) return FAULT;
     /* Warm-up and split are fences, not the end of the session. A drained
      * MFT cannot take another sample until it has been restarted. Keep
      * queued output unless a privacy cut invalidates the old epoch. */
     if (s->drained || (s->started && epoch > s->epoch)) {
-        if (epoch > s->epoch) clear_queue(s);
+        int tier = s->hw ? 1 : 0;
+        if (epoch > s->epoch) { drain_discard(s); clear_queue(s); s->epoch = epoch; }
         s->draining = s->drained = false;
         detach(s);
-        s->sent = s->received = s->since_key = s->credits = s->samples = 0;
+        s->sent = s->received = s->since_key = s->samples = 0;
         s->units = 0;
         s->started = s->header = false;
-        if (attach(s)) { s->fault = true; return FAULT; }
+        int arc = attach(s, id, tier);
+        if (arc == STALE) return STALE;
+        if (arc) { s->fault = true; return FAULT; }
+    } else if (epoch > s->epoch) {
+        clear_queue(s);
+        s->epoch = epoch;
     }
     if (s->started || s->events) {
         if (pump(s)) return FAULT;
     }
-    if (s->count + 3 > DEPTH || (s->cfg.codec && s->sent - s->received >= DEPTH) ||
-        (s->events && !s->credits)) return BUSY;
+    if (s->count + 3 > DEPTH || (s->cfg.codec && s->sent - s->received >= DEPTH)) return BUSY;
+    if (s->events && !s->credits) {
+        int wrc = wait_credit(s, id, s->started ? CREDIT_WAIT_MS : FIRST_CREDIT_MS);
+        if (wrc == STALE || wrc == FAULT) return wrc;
+        if (wrc == BUSY && !s->started) { s->fault = true; return FAULT; }
+        if (s->count + 3 > DEPTH || (s->cfg.codec && s->sent - s->received >= DEPTH) ||
+            !s->credits) return BUSY;
+    }
     return 0;
 }
 
@@ -889,11 +1071,11 @@ static int16_t quantize(float f) {
     return (int16_t)(f * 32768.0f);
 }
 
-static int submit_audio(Session *s, const float *data, unsigned n, int64_t pts, uint64_t epoch, unsigned track) {
+static int submit_audio(Session *s, uint64_t id, const float *data, unsigned n, int64_t pts, uint64_t epoch, unsigned track) {
     int64_t step = TICKS / s->cfg.rate;
     if (pts < INT64_MIN + step * 1024 || pts > INT64_MAX - step * 2048) return OVERFLOW;
     if (s->started && epoch == s->epoch && (pts != s->next || track != s->track)) return BAD;
-    int rc = ready(s, epoch);
+    int rc = ready(s, id, epoch);
     if (rc) return rc;
     unsigned ch = s->cfg.channels;
     int16_t pcm[4096];
@@ -937,7 +1119,7 @@ int32_t blood_mf_audio(uint64_t id, uint64_t bits, const float *data, size_t len
         rc = BAD;
         if (n && n <= 1024 && ch == s->cfg.channels && (!rate || rate == s->cfg.rate) &&
             (b || len == n * ch)) {
-            rc = submit_audio(s, b ? b->data : data, n, pts, epoch, track);
+            rc = submit_audio(s, id, b ? b->data : data, n, pts, epoch, track);
             if (!rc && b) b->used = false;
         }
     }
@@ -1002,7 +1184,7 @@ static IMFSample *shared_sample(ID3D11Texture2D *texture, Ticket *t) {
     return sample;
 }
 
-static int submit_video(Session *s, uint64_t bits, Stamp m, bool force) {
+static int submit_video(Session *s, uint64_t id, uint64_t bits, Stamp m, bool force) {
     if (s->tickets >= DEPTH) return BUSY;
     BloodDxgiSurface surface = {0};
     if (blood_dxgi_copy_surface(bits, &surface)) return BAD;
@@ -1010,7 +1192,7 @@ static int submit_video(Session *s, uint64_t bits, Stamp m, bool force) {
     DXGI_FORMAT want = s->cfg.bit_depth == 10 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
     if (surface.width != s->cfg.width || surface.height != s->cfg.height ||
         surface.format != want) goto done;
-    rc = ready(s, m.epoch);
+    rc = ready(s, id, m.epoch);
     if (rc) goto done;
     Ticket *t = calloc(1, sizeof *t);
     if (!t) { rc = BUSY; goto done; }
@@ -1024,17 +1206,34 @@ static int submit_video(Session *s, uint64_t bits, Stamp m, bool force) {
         t->done = 1;
     }
     rc = FAULT;
-    bool request = force || s->force || (s->sent && s->since_key >= s->cfg.keyint);
+    bool explicit_key = force || s->force;
+    bool request = explicit_key || (s->sent && s->since_key >= s->cfg.keyint);
     if (sample) {
-        if (!request || set_value(s, &CODECAPI_AVEncVideoForceKeyFrame, 1, false))
+        bool key_ok = true;
+        if (request && !set_value(s, &CODECAPI_AVEncVideoForceKeyFrame, 1, false)) {
+            bool supported = s->api &&
+                ICodecAPI_IsSupported(s->api, &CODECAPI_AVEncVideoForceKeyFrame) == S_OK;
+            key_ok = !supported && (!s->sent || !explicit_key);
+        }
+        if (key_ok) {
             rc = send_sample(s, sample, m);
+            if (rc == BUSY) {
+                unsigned before = s->count;
+                if (pump(s)) rc = FAULT;
+                else if (s->count > before && (!s->events || s->credits))
+                    rc = send_sample(s, sample, m);
+            }
+        }
         IMFSample_Release(sample);
     }
     if (!rc) {
         s->since_key = request ? 1 : s->since_key + 1;
         s->pending[s->tickets++] = t;
         s->force = false;
-    } else ticket_drop(&t->callback);
+    } else {
+        if (rc == BUSY && explicit_key) s->force = true;
+        ticket_drop(&t->callback);
+    }
 done:
     if (surface.texture[1]) ID3D11Texture2D_Release(surface.texture[1]);
     if (surface.texture[0]) ID3D11Texture2D_Release(surface.texture[0]);
@@ -1045,7 +1244,7 @@ int32_t blood_mf_video(uint64_t id, uint64_t bits, int64_t pts, int64_t duration
                        uint64_t epoch, uint32_t track, bool force) {
     AcquireSRWLockExclusive(&guard);
     Session *s = session(id);
-    int rc = s && s->cfg.codec ? submit_video(s, bits, (Stamp){pts, duration, epoch, track}, force) : STALE;
+    int rc = s && s->cfg.codec ? submit_video(s, id, bits, (Stamp){pts, duration, epoch, track}, force) : STALE;
     ReleaseSRWLockExclusive(&guard);
     return rc;
 }
@@ -1069,13 +1268,16 @@ static int drain(Session *s) {
         if (FAILED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, s->input)) ||
             FAILED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_COMMAND_DRAIN, 0))) return FAULT;
         s->draining = true;
+        s->drain_seen = false;
+        s->credits = 0;
     }
     ULONGLONG end = GetTickCount64() + 5000;
     while (!s->drained) {
         if (pump(s)) return FAULT;
+        if (s->drained) break;
         if (s->count + 2 > DEPTH) return BUSY;
         if (GetTickCount64() > end) return FAULT;
-        if (!s->drained) Sleep(1);
+        Sleep(1);
     }
     return 0;
 }

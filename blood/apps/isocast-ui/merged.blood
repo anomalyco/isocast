@@ -1,16 +1,17 @@
-/// What an edit to a source's filters says to the older engine. It merges the list it's sent, by name, into the
-/// one it has, where the newer one takes the list as it is; so what has gone or moved has to be said.
+/// Turns wholesale `filters` and `audio_filters` lists in a UI patch into the keyed
+/// `setup_patch` form (explicit `null`s for dropped fields, `remove: true` + reinsert
+/// when entries are removed or reordered), matching both the Blood and Rust engines.
 namespace isocast_ui
 
-/// `p` as this engine has to hear it, when the show was `was` before it.
-pub fn said_to(m: Model, was: std.json.Value, p: std.json.Value) -> std.json.Value {
-    if m.can("remote_pair_cancel") || !(rows_of(p, "sources").any { s => has_list(s) }) { return p.clone() }
+/// `p` in keyed `setup_patch` form, when the show was `was` before it.
+pub fn said_to(_m: Model, was: std.json.Value, p: std.json.Value) -> std.json.Value {
+    if !(rows_of(p, "sources").any { s => has_list(s) }) { return p.clone() }
     let .Object { keys, values } = p else { return p.clone() }
     let out: Vec<(str, std.json.Value)> = []
     for i in 0..keys.len() {
         let k = keys.get(i)
         if k != "sources" { out.push((k.clone(), values.get(i).clone())); continue }
-        out.push((k.clone(), ja([said_source(look_up(was, "sources@${isocast.proto.text(s, "id", "")}"), s) for s in isocast.proto.items(values.get(i))])))
+        out.push((k.clone(), ja([said_source(look_up(was, "sources@${isocast.proto.text(s, "id", "")}"), s) for s in isocast.proto.items(values.get(i))])) )
     }
     jo(out)
 }
@@ -23,28 +24,9 @@ priv fn said_source(was: std.json.Value, s: std.json.Value) -> std.json.Value {
     for i in 0..keys.len() {
         let k = keys.get(i)
         let v = values.get(i)
-        out.push((k.clone(), if (k is "filters" | "audio_filters") && v.is_array() { said_list(rows_of(was, k), isocast.proto.items(v)) } else { v.clone() }))
+        out.push((k.clone(), if (k is "filters" | "audio_filters") && v.is_array() { isocast.proto.replace_list_patch(rows_of(was, k), isocast.proto.items(v)) } else { v.clone() }))
     }
     jo(out)
-}
-
-/// A list with its own filters in their own order says what each has lost. Any other takes them all out and puts
-/// them in again, which is how that engine is told an order.
-priv fn said_list(old: Vec<std.json.Value>, new: Vec<std.json.Value>) -> std.json.Value {
-    let same = new.len() >= old.len()
-    for i in 0..std.num.min(old.len(), new.len()) { if filter_key(old[i]) != filter_key(new[i]) { same = false } }
-    let out: Vec<std.json.Value> = []
-    if !same {
-        for f in old { let named = isocast.proto.get(f, "id"); out.push(if named.is_null() { jo([("kind", isocast.proto.get(f, "kind")), ("remove", jn(true))]) } else { jo([("id", named), ("remove", jn(true))]) }) }
-        for f in new { out.push(f.clone()) }
-        return ja(out)
-    }
-    for i in 0..new.len() {
-        let row = new[i].clone()
-        if i < old.len() && old[i] is .Object { keys, .. } { for n in 0..keys.len() { let k = keys.get(n); if isocast.proto.get(row, k).is_null() { row = merge_keep(row, jo([(k.clone(), .Null)])) } } }
-        out.push(row)
-    }
-    ja(out)
 }
 
 priv fn sent_list(mut m: Model, to: str, value: std.json.Value) -> str {
@@ -53,17 +35,96 @@ priv fn sent_list(mut m: Model, to: str, value: std.json.Value) -> str {
     look_up(params_of(update(mut m, .Form(.Put { to: to.clone(), value: value.clone() })), "apply"), "patch/sources@camera/filters").encode()
 }
 
-test "an engine that merges filters is told what's gone and what moved, and one that doesn't gets the list" {
+test "both engines are told what filter fields were dropped and what moved or was removed" {
     for blood in [false, true] {
         let m = live_model()
         if blood { m.caps = ["remote_pair_cancel"] }
         for kind in ["scaling", "scroll", "scroll"] { m.pending.clear(); with_effect(mut m, kind) }
         let _ = sent_list(mut m, "vfx:camera/0/size/width", jn(1280i64))
         let shape = sent_list(mut m, "vfx:camera/0/aspect", js("4:3"))
-        assert shape.contains("\"width\":null,\"height\":null") == !blood && shape.contains("\"aspect\":\"4:3\"") && !shape.contains("remove")
+        assert shape.contains("\"width\":null") && shape.contains("\"height\":null") && shape.contains("\"aspect\":\"4:3\"") && !shape.contains("remove")
         let moved = sent_list(mut m, "vfx:camera/2/move", jn(-1i64))
-        assert moved.starts_with("[{\"kind\":\"scaling\",\"remove\":true},{\"kind\":\"scroll\",\"remove\":true},{\"id\":\"scroll-2\",\"remove\":true},{\"kind\":\"scaling\"") == !blood
+        assert moved.starts_with("[{\"kind\":\"scaling\",\"remove\":true},{\"kind\":\"scroll\",\"remove\":true},{\"id\":\"scroll-2\",\"remove\":true},{\"kind\":\"scaling\"")
         let less = sent_list(mut m, "vfx:camera/0/remove", .Null)
-        assert less.contains("{\"kind\":\"scaling\",\"remove\":true}") == !blood && [filter_key(f) for f in effects_of(m, "camera")] == ["scroll-2", "scroll"]
+        assert less.contains("{\"kind\":\"scaling\",\"remove\":true}") && [filter_key(f) for f in effects_of(m, "camera")] == ["scroll-2", "scroll"]
     }
+}
+
+
+test "coalesced filter drags on normalized duplicate-kind filters keep two filters and display_outputs key by canvas_id" {
+    let m = live_model()
+    m.caps = ["remote_pair_cancel"]
+    let raw_dup = stage_set_key(m.raw, "sources", ja([
+        if isocast.proto.text(s, "id", "") == "camera" {
+            stage_set_key(s, "filters", ja([
+                jo([("kind", js("sharpen")), ("sharpness", jn(0.1f64))]),
+                jo([("kind", js("sharpen")), ("sharpness", jn(0.2f64))]),
+            ]), false)
+        } else { s.clone() }
+        for s in rows_of(m.raw, "sources")
+    ]), false)
+    let engine_raw = isocast.proto.normalize_setup_keys(raw_dup)
+    apply_show(mut m, engine_raw)
+    assert [filter_key(f) for f in effects_of(m, "camera")] == ["sharpen", "sharpen-2"]
+    // Put an unrelated edit in flight, then coalesce two slider motions on the second sharpen filter.
+    let c1 = update(mut m, .Mute("mic"))
+    assert call_of(c1, "apply")
+    let _ = update(mut m, .Ed(.Slide { to: "vfx:camera/1/sharpness", at: 0.4, commit: false }))
+    let _ = update(mut m, .Ed(.Slide { to: "vfx:camera/1/sharpness", at: 0.8, commit: true }))
+    assert m.edits.len() == 1
+    let applied = isocast.proto.setup_patch(engine_raw, m.edits[0].patch)
+    let fs = rows_of(look_up(applied, "sources@camera"), "filters")
+    assert fs.len() == 2 && filter_key(fs[0]) == "sharpen" && filter_key(fs[1]) == "sharpen-2"
+    // Two display_outputs sharing the same scene update independently via rows_patch.
+    let d = demo()
+    d.raw = stage_set_key(d.raw, "display_outputs", ja([
+        jo([("canvas_id", js("main")), ("scene", js("live")), ("keep_running_when_hidden", jn(false))]),
+        jo([("canvas_id", js("audience")), ("scene", js("live")), ("keep_running_when_hidden", jn(false))]),
+    ]), false)
+    let dp = jo([("display_outputs", ja([
+        jo([("canvas_id", js("main")), ("scene", js("live")), ("keep_running_when_hidden", jn(true))]),
+        jo([("canvas_id", js("audience")), ("scene", js("live")), ("keep_running_when_hidden", jn(true))]),
+    ]))])
+    let after = rows_of(isocast.proto.setup_patch(d.raw, dp), "display_outputs")
+    assert after.len() == 2 && isocast.proto.text(after[0], "canvas_id", "") == "main" && isocast.proto.text(after[1], "canvas_id", "") == "audience"
+    assert isocast.proto.flag(after[0], "keep_running_when_hidden", false) && isocast.proto.flag(after[1], "keep_running_when_hidden", false)
+}
+
+
+test "appending follow-scene audio or ungrouping with a colliding sibling allocates a fresh id and never overwrites" {
+    // 1. Existing {"id":"mic","source":"camera"} + turning on In [scene] for audio source `mic`.
+    let m = demo()
+    let old = rows_of(look_up(m.raw, "scenes@live"), "items")
+    let with_alias = old.clone()
+    with_alias.push(jo([("id", js("mic")), ("source", js("camera")), ("rect", rect_of(0.0, 0.0, 100.0, 100.0))]))
+    m.raw = isocast.proto.setup_patch(m.raw, props_replace_items_patch(m, "live", old, with_alias))
+    apply_show(mut m, m.raw.clone())
+    let _ = update(mut m, .Form(.Put { to: "propsx:in-scene/mic", value: jn(true) }))
+    let alias_it = props_item_at(m.raw, "live", "mic") ?? .Null
+    assert isocast.proto.text(alias_it, "source", "") == "camera"
+    let mic_rows = [it.clone() for it in rows_of(look_up(m.raw, "scenes@live"), "items") if isocast.proto.text(it, "source", "") == "mic"]
+    assert mic_rows.len() == 1 && isocast.proto.text(mic_rows[0], "id", "") == "mic-2"
+    // Turning it back off removes only mic-2, keeping the camera placement.
+    let _ = update(mut m, .Form(.Put { to: "propsx:in-scene/mic", value: jn(false) }))
+    assert isocast.proto.text(props_item_at(m.raw, "live", "mic") ?? .Null, "source", "") == "camera"
+    assert props_item_at(m.raw, "live", "mic-2").is_none()
+
+    // 2. Ungrouping a group whose child `camera` collides with parent-level sibling `camera`.
+    let g = demo()
+    let go = rows_of(look_up(g.raw, "scenes@live"), "items")
+    let gn = go.clone()
+    gn.push(jo([("id", js("grp")), ("rect", rect_of(10.0, 20.0, 200.0, 200.0)), ("children", ja([
+        jo([("source", js("camera")), ("rect", rect_of(5.0, 5.0, 50.0, 50.0))]),
+    ]))]))
+    g.raw = isocast.proto.setup_patch(g.raw, props_replace_items_patch(g, "live", go, gn))
+    apply_show(mut g, g.raw.clone())
+    let _ = update(mut g, .PropsX(.Item { path: "grp", act: "ungroup" }))
+    assert props_item_at(g.raw, "live", "grp").is_none()
+    assert props_item_at(g.raw, "live", "camera").is_some()
+    let lifted = props_item_at(g.raw, "live", "camera-2") ?? .Null
+    assert isocast.proto.text(lifted, "source", "") == "camera"
+    assert isocast.proto.number(isocast.proto.get(lifted, "rect"), "x", 0) == 15
+
+    // 3. stage_append_item returns {} (no unchecked fallback) when the scene is missing or unbuildable.
+    assert stage_append_item(g.raw, "missing", jo([("source", js("camera"))])).encode() == "{}"
 }
