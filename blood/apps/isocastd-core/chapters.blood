@@ -1,8 +1,328 @@
 namespace isocastd_core
 
-// Apply chapter spacing on a selected media clock. Preserve fractional
-// offsets for editors even though the exported chapter text uses seconds.
-priv fn chapters(s: Server, p: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
+priv fn format_chapter_ts(seconds: f64) -> str {
+    let total = std.num.max(0.0, seconds).round().to_u64()
+    let hours = total / 3600
+    let mins = (total % 3600) / 60
+    let secs = total % 60
+    let mm = if mins < 10 { "0$mins" } else { "$mins" }
+    let ss = if secs < 10 { "0$secs" } else { "$secs" }
+    if hours > 0 { "$hours:$mm:$ss" } else { "$mm:$ss" }
+}
+
+priv fn counted_word(n: u64, singular: str) -> str {
+    if n == 1 { "1 $singular" } else { "$n ${singular}s" }
+}
+
+priv fn format_1dp(v: f64) -> str {
+    let tenths = (std.num.max(0.0, v) * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac"
+}
+
+priv fn sanitize_chapter_label(raw: str, fallback: str) -> str {
+    let out = ""
+    let space = false
+    for ch in raw.chars() {
+        if ch == '\r' || ch == '\n' || ch == '\t' || std.text.is_whitespace(ch) || ch == 0x2028 || ch == 0x2029 {
+            space = !out.is_empty()
+        } else if ch < 32 || (ch >= 127 && ch <= 159) || std.text.is_term_hazard(ch) ||
+            ch == 0x061c || ch == 0x200e || ch == 0x200f ||
+            (ch >= 0x202a && ch <= 0x202e) || (ch >= 0x2066 && ch <= 0x2069) || ch == 0xfeff {
+            continue
+        } else {
+            if space { out.push(" "); space = false }
+            out.push_char(ch)
+        }
+    }
+    if out.is_empty() { fallback.clone() } else { out }
+}
+
+priv const MAX_CLOCK_LEN: u64 = 128
+priv const MAX_CLOCK_ECHO_CHARS: u64 = 32
+
+priv fn short_clock_preview(raw: str) -> str {
+    let out = ""
+    let count = 0u64
+    let scanned = 0u64
+    let truncated = for ch in raw.chars() {
+        if count >= MAX_CLOCK_ECHO_CHARS || scanned >= MAX_CLOCK_LEN { break true }
+        scanned += 1
+        if ch < 32 || (ch >= 127 && ch <= 159) || std.text.is_term_hazard(ch) ||
+            ch == 0x061c || ch == 0x200e || ch == 0x200f ||
+            (ch >= 0x202a && ch <= 0x202e) || (ch >= 0x2066 && ch <= 0x2069) || ch == 0xfeff ||
+            ch == 0x2028 || ch == 0x2029 {
+            continue
+        }
+        out.push_char(ch)
+        count += 1
+    } else { false }
+    if truncated { "$out..." } else { out }
+}
+
+priv struct ChapterCand { time_seconds: f64, label: str, is_marker: bool }
+
+@derive(Copy)
+priv struct ClockSection { start: f64, end: f64, split_gap: Option<f64> = .None }
+
+priv struct ResolvedClock {
+    id: str,
+    kind: str, // "stream", "take", "show"
+    take_num: u64 = 0,
+    start_offset: f64 = 0.0,
+    duration: f64 = 0.0,
+    sections: Vec<ClockSection> = [],
+    short_outages: Vec<(f64, f64)> = [],
+}
+
+priv fn collect_show_clocks(s: Server, current: isocast.control.Show, now_ms: u64) -> (Vec<ResolvedClock>, Vec<ResolvedClock>, f64) needs { Host } {
+    let streams: Vec<ResolvedClock> = []
+    let takes: Vec<ResolvedClock> = []
+    let end_s = current.duration
+    let live = current.ended_at.is_none()
+    if current.started_ms > 0 {
+        let stop_ms = if live { now_ms } else if current.ended_ms >= current.started_ms { current.ended_ms } else { current.started_ms }
+        let wall = (stop_ms.saturating_sub(current.started_ms)).to_f64() / 1000.0
+        if wall > end_s { end_s = wall }
+    }
+    if live && s.ctl.session is .Some(sess) {
+        let at = isocast.control.media_tick(sess, ticks()).to_f64() / mediatime.TICKS_PER_SEC.to_f64()
+        let live_end = current.duration + std.num.max(0.0, at)
+        if live_end > end_s { end_s = live_end }
+    }
+    for clk in current.clocks {
+        let cid = isocast.proto.text(clk, "id", "")
+        if cid.is_empty() { continue }
+        let kind = isocast.proto.text(clk, "kind", "")
+        let start_off = isocast.proto.get(clk, "start_offset_seconds").as_f64() ?? 0.0
+        let dur = isocast.proto.get(clk, "duration_seconds").as_f64() ?? 0.0
+        if kind == "stream" {
+            let secs: Vec<ClockSection> = []
+            for sec in isocast.proto.items(isocast.proto.get(clk, "_sections")) {
+                let st = isocast.proto.get(sec, "start").as_f64() ?? start_off
+                let en = isocast.proto.get(sec, "end").as_f64() ?? end_s
+                let gap = isocast.proto.get(sec, "split_after_outage_seconds").as_f64()
+                secs.push(ClockSection { start: st, end: std.num.max(st, en), split_gap: gap })
+            }
+            if secs.is_empty() {
+                let stop = if dur > 0.0 { start_off + dur } else { end_s }
+                secs.push(ClockSection { start: start_off, end: std.num.max(start_off, stop) })
+            }
+            let shorts: Vec<(f64, f64)> = []
+            for sh in isocast.proto.items(isocast.proto.get(clk, "_short_outages")) {
+                let at_c = isocast.proto.get(sh, "at_clock").as_f64() ?? 0.0
+                let gap = isocast.proto.get(sh, "gap").as_f64() ?? 0.0
+                shorts.push((at_c, gap))
+            }
+            streams.push(ResolvedClock { id: cid, kind: "stream", start_offset: start_off, duration: dur, sections: secs, short_outages: shorts })
+        } else if kind == "take" {
+            let num = 0u64
+            if (try cid.strip_prefix("take-")) is .Ok(rest) { let parsed: Option<u64> = try std.num.parse_u64(rest); num = parsed ?? 0u64 }
+            takes.push(ResolvedClock { id: cid, kind: "take", take_num: num, start_offset: start_off, duration: dur })
+        }
+    }
+    if live && s.ctl.session is .Some(sess) {
+        let tid = "take-${sess.manifest.take_index}"
+        if !(takes.any { t => t.id == tid }) {
+            let at = std.num.max(0.0, isocast.control.media_tick(sess, ticks()).to_f64() / mediatime.TICKS_PER_SEC.to_f64())
+            takes.push(ResolvedClock { id: tid, kind: "take", take_num: sess.manifest.take_index, start_offset: current.duration, duration: at })
+        }
+    }
+    let main_live = s.ctl.stream_state is .Live | .Reconnecting | .Stopping
+    if live && current.stream && !current.managed_streams && main_live && streams.is_empty() {
+        let fps = std.num.max(1u32, s.ctl.setup.canvas.fps).to_f64()
+        let dur = s.ctl.stream_stats.frames_sent.to_f64() / fps
+        let start_off = s.ctl.stream_offset
+        streams.push(ResolvedClock { id: "main", kind: "stream", start_offset: start_off, duration: dur,
+            sections: [ClockSection { start: start_off, end: std.num.max(start_off + dur, end_s) }] })
+    }
+    (streams, takes, end_s)
+}
+
+priv fn resolve_chapter_clock(show_id: str, req: Option<str>, streams: Vec<ResolvedClock>, takes: Vec<ResolvedClock>, end_s: f64)
+    -> ResolvedClock fails { isocast.proto.RpcError } {
+    if req is .Some(name) {
+        if name.is_empty() { fail isocast.proto.invalid("clock: must not be empty") }
+        if name.len() > MAX_CLOCK_LEN {
+            let pre = short_clock_preview(name)
+            fail isocast.proto.invalid("clock: \"$pre\" is too long (max $MAX_CLOCK_LEN bytes)")
+        }
+        for st in streams { if st.id == name { return st.clone() } }
+        for tk in takes { if tk.id == name { return tk.clone() } }
+        let alias = name.strip_prefix("take:") ?? (if all_ascii_digits(name) { name.clone() } else { "" })
+        if !alias.is_empty() {
+            let parsed: Option<u64> = try std.num.parse_u64(alias)
+            if parsed is .Some(num) {
+                let target = "take-$num"
+                for tk in takes { if tk.id == target { return tk.clone() } }
+            }
+        }
+        let valid: Vec<str> = []
+        for st in streams { valid.push(st.id.clone()) }
+        for tk in takes { valid.push(tk.id.clone()) }
+        let list = if valid.is_empty() { "none" } else { std.text.join(valid, ", ") }
+        let pre = short_clock_preview(name)
+        fail isocast.proto.invalid("clock: unknown clock \"$pre\" in show $show_id; valid clocks: $list")
+    }
+    for st in streams { if st.id == "main" { return st.clone() } }
+    if !streams.is_empty() { return streams[0].clone() }
+    if !takes.is_empty() { return takes[0].clone() }
+    ResolvedClock { id: "show", kind: "show", start_offset: 0.0, duration: end_s,
+        sections: [ClockSection { start: 0.0, end: end_s }] }
+}
+
+priv fn event_clock_time(row: std.json.Value, clock: ResolvedClock, sec: ClockSection) -> Option<f64> {
+    if clock.kind == "take" {
+        if isocast.proto.number(row, "take", 0) != clock.take_num { return .None }
+        if isocast.proto.get(row, "take_time_seconds").as_f64() is .Some(t) { return .Some(std.num.max(0.0, t)) }
+        let clk_map = isocast.proto.get(row, "clocks")
+        if isocast.proto.get(clk_map, clock.id).as_f64() is .Some(t) { return .Some(std.num.max(0.0, t)) }
+        return .None
+    }
+    if clock.kind == "stream" {
+        let abs = isocast.proto.get(row, "time_seconds").as_f64() ?? -1.0
+        if clock.sections.len() == 1 {
+            // Single section: prefer exact recorded stream clock offset when available.
+            if clock.id == "main" {
+                if isocast.proto.get(row, "main").as_f64() is .Some(mv) { return .Some(std.num.max(0.0, mv)) }
+            }
+            let clk_map = isocast.proto.get(row, "clocks")
+            if isocast.proto.get(clk_map, clock.id).as_f64() is .Some(cv) { return .Some(std.num.max(0.0, cv)) }
+        }
+        if abs < sec.start || abs >= sec.end { return .None }
+        return .Some(std.num.max(0.0, abs - sec.start))
+    }
+    let abs = isocast.proto.get(row, "time_seconds").as_f64() ?? return .None
+    if abs < 0.0 { return .None }
+    .Some(abs)
+}
+
+priv fn scene_on_air_at_sec(setup: isocast.proto.Setup, raw_scenes: Vec<std.json.Value>, at_s: f64) -> Option<(str, str)> {
+    let cur: Option<(str, str)> = .None
+    for row in raw_scenes {
+        let sid = isocast.proto.text(row, "scene", "")
+        if sid.is_empty() { continue }
+        let t = isocast.proto.get(row, "time_seconds").as_f64() ?? 0.0
+        if t <= at_s + 0.001 || cur.is_none() {
+            let label = isocast.proto.text(row, "label", sid)
+            for sc in setup.scenes { if sc.id == sid && !sc.name.is_empty() { label = sc.name.clone() } }
+            cur = .Some((sid, sanitize_chapter_label(label, sid)))
+        } else { break }
+    }
+    cur
+}
+
+priv fn build_section(setup: isocast.proto.Setup, current: isocast.control.Show, clock: ResolvedClock, sec: ClockSection,
+    sec_dur: f64, include_markers: bool, include_scenes: bool, min_seconds: f64, mut notes: Vec<str>) -> Vec<ChapterCand> {
+    let initial = scene_on_air_at_sec(setup, current.scenes, sec.start)
+    let merged: Vec<str> = []
+    let cands: Vec<ChapterCand> = []
+
+    if include_scenes {
+        let raw: Vec<(f64, str, str)> = []
+        if initial is .Some((id0, lbl0)) { raw.push((0.0, id0.clone(), lbl0.clone())) }
+        for row in current.scenes {
+            let sid = isocast.proto.text(row, "scene", "")
+            if sid.is_empty() { continue }
+            let .Some(t) = event_clock_time(row, clock, sec) else { continue }
+            if t <= 0.001 && !raw.is_empty() && raw[raw.len()-1].1 == sid { continue }
+            if !raw.is_empty() && raw[raw.len()-1].1 == sid { continue }
+            let label = isocast.proto.text(row, "label", sid)
+            for sc in setup.scenes { if sc.id == sid && !sc.name.is_empty() { label = sc.name.clone() } }
+            let clean = sanitize_chapter_label(label, sid)
+            if t <= 0.001 && !raw.is_empty() { raw[0] = (0.0, sid, clean) }
+            else { raw.push((t, sid, clean)) }
+        }
+        let prev_id = ""
+        for i in 0..raw.len() {
+            let (t, id, label) = raw[i]
+            let until = if i + 1 < raw.len() { raw[i+1].0 } else { std.num.max(sec_dur, t) }
+            if until - t < min_seconds {
+                if !merged.contains(label) { merged.push(label.clone()) }
+                continue
+            }
+            if prev_id == id { continue }
+            prev_id = id.clone()
+            cands.push(ChapterCand { time_seconds: if cands.is_empty() { 0.0 } else { t }, label: label.clone(), is_marker: false })
+        }
+    }
+
+    if include_markers {
+        for row in current.markers {
+            let .Some(t) = event_clock_time(row, clock, sec) else { continue }
+            let label = sanitize_chapter_label(isocast.proto.text(row, "label", ""), "")
+            if label.is_empty() { continue }
+            cands.push(ChapterCand { time_seconds: t, label, is_marker: true })
+        }
+    }
+
+    // Stable-style sort: compare time, scenes before simultaneous markers.
+    cands.sort_by { a, b =>
+        if a.time_seconds < b.time_seconds { std.Ordering.Less }
+        else if a.time_seconds > b.time_seconds { std.Ordering.Greater }
+        else if !a.is_marker && b.is_marker { std.Ordering.Less }
+        else if a.is_marker && !b.is_marker { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    }
+
+    let kept: Vec<ChapterCand> = []
+    if cands.is_empty() || cands[0].time_seconds >= 0.5 {
+        let lbl = if initial is .Some((_, name)) { name } else { "Start" }
+        merged = [m.clone() for m in merged if m != lbl]
+        kept.push(ChapterCand { time_seconds: 0.0, label: lbl, is_marker: false })
+    }
+    for raw_entry in cands {
+        let entry = raw_entry.clone()
+        if !kept.is_empty() {
+            let last_i = kept.len() - 1
+            let gap = entry.time_seconds - kept[last_i].time_seconds
+            if gap < min_seconds || entry.time_seconds.round() == kept[last_i].time_seconds.round() {
+                if !entry.is_marker && kept[last_i].is_marker {
+                    let dropped = kept[last_i].label.clone()
+                    kept[last_i] = entry.clone()
+                    if !merged.contains(dropped) { merged.push(dropped) }
+                } else {
+                    if !merged.contains(entry.label) { merged.push(entry.label.clone()) }
+                }
+                continue
+            }
+            if sec_dur - entry.time_seconds < min_seconds {
+                if !merged.contains(entry.label) { merged.push(entry.label.clone()) }
+                continue
+            }
+        } else {
+            entry.time_seconds = 0.0
+        }
+        kept.push(entry)
+    }
+
+    if !merged.is_empty() {
+        merged.sort_by { a, b => a.cmp(b) }
+        notes.push("Merged into nearby chapters: ${std.text.join(merged, ", ")}.")
+    }
+    kept
+}
+
+// Compute YouTube-ready chapters on any stream clock (including other canvases)
+// or recording take clock, matching Rust `show_log::build_chapters`.
+priv fn chapters(mut s: Server, p: std.json.Value) -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
+    // Validate and bound params.clock before touching show state or scanning clocks.
+    let clock_val = isocast.proto.get(p, "clock")
+    let req_clock: Option<str> = if clock_val.is_null() {
+        .None
+    } else {
+        let .Some(raw_clk) = clock_val.as_str() else { fail isocast.proto.invalid("clock: expected a string") }
+        if raw_clk.is_empty() { fail isocast.proto.invalid("clock: must not be empty") }
+        if raw_clk.len() > MAX_CLOCK_LEN {
+            let pre = short_clock_preview(raw_clk)
+            fail isocast.proto.invalid("clock: \"$pre\" is too long (max $MAX_CLOCK_LEN bytes)")
+        }
+        .Some(raw_clk)
+    }
+
+    let now_ms = Host.wall()
+    show_sync_live_routes(mut s, now_ms)
     let id = isocast.proto.text(p, "show", "")
     let show = s.ctl.show.clone()
     if !id.is_empty() && !(show is .Some(row) && row.id == id) {
@@ -10,61 +330,165 @@ priv fn chapters(s: Server, p: std.json.Value) -> std.json.Value fails { isocast
         show = .Some(s.ctl.past[i].clone())
     }
     let .Some(current) = show else { fail isocast.proto.invalid("show: no shows recorded") }
-    let clock = isocast.proto.text(p, "clock", "show")
-    let include = isocast.proto.strings(isocast.proto.get(p, "include"))
-    let cut = clock.starts_with("take-")
-    let stream = clock == "main"
-    if !cut && !stream && clock != "show" && clock != "recording" { fail isocast.proto.invalid("clock: use show, recording, main or take-N") }
-    let timeline = isocast.cues.Show { id: current.id.clone(), start_ms: 0, collection: s.book.collection.clone() }
-    let elapsed = current.duration
-    for c in current.clocks {
-        if isocast.proto.text(c, "id", "") == clock { elapsed = isocast.proto.get(c, "duration_seconds").as_f64() ?? elapsed }
-    }
-    let initial = ""
-    for scenes in [true, false] {
-        let rows = if scenes { current.scenes.view_of() } else { current.markers.view_of() }
-        for row in rows {
-            let label = isocast.proto.text(row, "label", "")
-            let at = if stream { isocast.proto.get(row, "main").as_f64() }
-                else if cut {
-                    if "take-${isocast.proto.number(row, "take", 0)}" != clock { continue }
-                    isocast.proto.get(row, "take_time_seconds").as_f64()
-                } else { isocast.proto.get(row, "time_seconds").as_f64() }
-            if scenes && stream && at.is_none() && timeline.scenes.is_empty() { initial = label.clone() }
-            let .Some(time) = at else { continue }
-            let pos = (time*1000.0+0.5).to_u64()
-            let point = isocast.cues.Point { offset_ms: pos, recording_ms: pos, label }
-            if scenes { timeline.scenes.push(point) } else { timeline.markers.push(point) }
-            elapsed = std.num.max(elapsed, time)
+
+    let include_raw = isocast.proto.get(p, "include")
+    let include_markers = true
+    let include_scenes = true
+    if !include_raw.is_null() {
+        let items = isocast.proto.strings(include_raw)
+        if !include_raw.is_array() || items.is_empty() || items.len() != include_raw.len() {
+            fail isocast.proto.invalid("include: expected non-empty array of markers and/or scenes")
         }
-    }
-    if !initial.is_empty() {
-        let row = isocast.cues.Point { offset_ms: 0, recording_ms: 0, label: initial }
-        timeline.scenes.insert(0, row) ?? fail isocast.proto.invalid("clock: initial scene")
-    }
-    timeline.elapsed_ms = (elapsed*1000.0+0.5).to_u64()
-    let opt = isocast.cues.Options { include_scenes: include.is_empty() || include.contains("scenes"),
-        include_markers: include.is_empty() || include.contains("markers"), min_seconds: isocast.proto.number(p, "min_seconds", 10) }
-    let result = isocast.cues.format_chapters(timeline, opt)
-    let list: Vec<std.json.Value> = []
-    let sources = [timeline.markers.clone(), timeline.scenes.clone()]
-    for chapter in result.entries {
-        let time = chapter.seconds.to_f64()
-        for points in sources {
-            for pt in points {
-                if pt.label == chapter.label && pt.offset_ms/1000 == chapter.seconds { time = pt.offset_ms.to_f64()/1000.0; break }
+        include_markers = false
+        include_scenes = false
+        for item in items {
+            if item == "markers" { include_markers = true }
+            else if item == "scenes" { include_scenes = true }
+            else {
+                let pre = short_clock_preview(item)
+                fail isocast.proto.invalid("include: expected markers or scenes, got \"$pre\"")
             }
         }
-        list.push(isocast.proto.object([("label", isocast.proto.string(chapter.label)), ("time_seconds", isocast.proto.value(time))]))
     }
-    let text = ""
-    if list.len() < 3 { result.notes.push("Publishing requires at least 3 chapters.") }
-    else {
-        for line in result.text.split("\n") {
-            if !text.is_empty() { text.push("\n") }
-            if line.len() > 1 && line.byte(1) == ':' { text.push("0") }
-            text.push(line)
+
+    let min_val = isocast.proto.get(p, "min_seconds")
+    let min_seconds = if min_val.is_null() { 10.0 } else {
+        let .Some(v) = min_val.as_f64() else { fail isocast.proto.invalid("min_seconds: expected a nonnegative number") }
+        if !v.is_finite() || v < 0.0 { fail isocast.proto.invalid("min_seconds: expected a nonnegative number") }
+        v
+    }
+
+    let (streams, takes, end_s) = collect_show_clocks(s, current, now_ms)
+    let clock = resolve_chapter_clock(current.id, req_clock, streams, takes, end_s)?
+
+    let notes: Vec<str> = []
+    if current.interrupted { notes.push("Show ended unexpectedly; chapter list reflects events recorded before interruption.") }
+    else if current.ended_at.is_none() { notes.push("Show is still live; chapter list is up to now.") }
+    if min_seconds < 10.0 {
+        notes.push("min_seconds is ${format_1dp(min_seconds)} s; YouTube ignores chapters shorter than 10 s.")
+    }
+
+    let list: Vec<std.json.Value> = []
+    let text_blocks: Vec<str> = []
+
+    if clock.kind == "stream" {
+        for (at_clock, gap) in clock.short_outages {
+            let g = format_1dp(gap)
+            notes.push("${clock.id} reconnected after a $g s outage at ${format_chapter_ts(at_clock)}. If the service removed the gap, later chapter times may be about $g s late.")
+        }
+        let multi = clock.sections.len() > 1
+        if multi {
+            let gaps: Vec<str> = []
+            for si in 1..clock.sections.len() {
+                if clock.sections[si].split_gap is .Some(g) { gaps.push("${g.round().to_u64()} s") }
+            }
+            if !gaps.is_empty() {
+                notes.push("${clock.id} had an outage longer than 90 s (${std.text.join(gaps, ", ")}); started a new chapter section at 00:00 after each long outage.")
+            }
+            if clock.sections.len() > gaps.len() + 1 {
+                notes.push("${clock.id} stopped and restarted; each new run starts at 00:00.")
+            }
+        }
+        for si in 0..clock.sections.len() {
+            let sec = clock.sections[si]
+            let sec_dur = std.num.max(0.0, sec.end - sec.start)
+            if !multi && clock.duration > sec_dur { sec_dur = clock.duration }
+            let chaps = build_section(s.ctl.setup, current, clock, sec, sec_dur, include_markers, include_scenes, min_seconds, mut notes)
+            let sec_num = si + 1
+            for ch in chaps {
+                let row = std.json.object()
+                row.push("time_seconds", isocast.proto.value(isocast.control.round_ms(ch.time_seconds)))
+                row.push("label", isocast.proto.string(ch.label))
+                if multi { row.push("section", isocast.proto.value(sec_num)) }
+                list.push(row.finish())
+            }
+            if chaps.len() >= 3 {
+                let lines: Vec<str> = ["${format_chapter_ts(c.time_seconds)} ${c.label}" for c in chaps]
+                if multi {
+                    let header = if sec.split_gap is .Some(g) { "Part $sec_num (after ${g.round().to_u64()} s outage):" } else { "Part $sec_num:" }
+                    text_blocks.push("$header\n${std.text.join(lines, "\n")}")
+                } else {
+                    text_blocks.push(std.text.join(lines, "\n"))
+                }
+            } else if multi {
+                notes.push("Part $sec_num has only ${counted_word(chaps.len(), "chapter")} (YouTube requires at least 3 chapters starting at 00:00, each at least 10 s); omitted from chapter text.")
+            } else {
+                notes.push("Only ${counted_word(chaps.len(), "chapter")} found (YouTube requires at least 3 chapters starting at 00:00, each at least 10 s); chapter text omitted so YouTube does not ignore it.")
+            }
+        }
+    } else {
+        let sec = ClockSection { start: clock.start_offset, end: clock.start_offset + clock.duration }
+        let sec_dur = if clock.kind == "take" { clock.duration } else { end_s }
+        let chaps = build_section(s.ctl.setup, current, clock, sec, sec_dur, include_markers, include_scenes, min_seconds, mut notes)
+        for ch in chaps {
+            list.push(isocast.proto.object([
+                ("time_seconds", isocast.proto.value(isocast.control.round_ms(ch.time_seconds))),
+                ("label", isocast.proto.string(ch.label)),
+            ]))
+        }
+        if chaps.len() >= 3 {
+            let lines: Vec<str> = ["${format_chapter_ts(c.time_seconds)} ${c.label}" for c in chaps]
+            text_blocks.push(std.text.join(lines, "\n"))
+        } else {
+            notes.push("Only ${counted_word(chaps.len(), "chapter")} found (YouTube requires at least 3 chapters starting at 00:00, each at least 10 s); chapter text omitted so YouTube does not ignore it.")
         }
     }
-    isocast.proto.object([("clock", isocast.proto.string(clock)), ("chapters", isocast.proto.array(list)), ("text", isocast.proto.string(text)), ("notes", isocast.proto.value(result.notes))])
+
+    isocast.proto.object([
+        ("show", isocast.proto.string(current.id)),
+        ("clock", isocast.proto.string(clock.id)),
+        ("text", isocast.proto.string(std.text.join(text_blocks, "\n\n"))),
+        ("chapters", isocast.proto.array(list)),
+        ("notes", isocast.proto.value(notes)),
+    ])
+}
+
+test "show_chapters resolves vertical:main and multi-dest clocks, splits >90s outages, and lists valid clocks on error" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory } {
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Ch","canvas":{"width":320,"height":180,"fps":30},"sources":[],"scenes":[{"id":"s1","name":"Intro","items":[]},{"id":"s2","name":"Demo","items":[]},{"id":"s3","name":"Wrap","items":[]}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}}}}"#)?
+        let cfg = Settings { home: "/h", obs_folder: "/o", os: "macos", ring_transport: "memfd-unix", ring_service: "r",
+            service: "s", plugins: "/p", file_keys: false, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "/s.sock", setup: "/s.json",
+            cache: "/c", meter: "/m", shader: "", inject: "", hold: "", log: "/logs", require_hw: false }
+        let book = Book { dir: "/b", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s = Server { local: 0, book, cfg, ctl: isocast.control.Controller.new(setup), key: secrets.Secret.new([]) }
+        let show = isocast.control.Show {
+            id: "s-vert", name: "Ch", started_at: "2027-01-01T00:00:00Z", started_ms: 1000,
+            ended_at: .Some("2027-01-01T00:01:00Z"), ended_ms: 61000, duration: 60.0, stream: true,
+            destinations: ["vertical:main"],
+            clocks: [make_stream_clock_json("vertical:main", "vertical", "custom", 0.0, 60.0,
+                isocast.control.StreamStats { frames_sent: 1800, reconnects: 1 }, 1.2, "",
+                [isocast.proto.object([("start", isocast.proto.value(0.0f64)), ("end", isocast.proto.value(60.0f64))])],
+                [isocast.proto.object([("at_clock", isocast.proto.value(15.0f64)), ("gap", isocast.proto.value(1.2f64))])], true)],
+            scenes: [
+                isocast.proto.object([("scene", isocast.proto.string("s1")), ("label", isocast.proto.string("Intro")), ("time_seconds", isocast.proto.value(0.0f64)), ("initial", isocast.proto.value(true))]),
+                isocast.proto.object([("scene", isocast.proto.string("s2")), ("label", isocast.proto.string("Demo")), ("time_seconds", isocast.proto.value(20.0f64)), ("initial", isocast.proto.value(false))]),
+                isocast.proto.object([("scene", isocast.proto.string("s3")), ("label", isocast.proto.string("Wrap")), ("time_seconds", isocast.proto.value(40.0f64)), ("initial", isocast.proto.value(false))]),
+            ],
+        }
+        s.ctl.show = .Some(show)
+        let res = chapters(mut s, isocast.proto.object([]))?
+        assert isocast.proto.text(res, "show", "") == "s-vert"
+        assert isocast.proto.text(res, "clock", "") == "vertical:main"
+        assert isocast.proto.text(res, "text", "") == "00:00 Intro\n00:20 Demo\n00:40 Wrap"
+        assert isocast.proto.strings(isocast.proto.get(res, "notes")).any { n => n.contains("reconnected after a 1.2 s outage") }
+        let explicit = chapters(mut s, isocast.proto.parse_json(r#"{"clock":"vertical:main"}"#)?)?
+        assert isocast.proto.text(explicit, "clock", "") == "vertical:main"
+        let bad = try chapters(mut s, isocast.proto.parse_json(r#"{"clock":"missing"}"#)?)
+        assert bad is .Err(e) && e.message.contains("valid clocks: vertical:main")
+        // Reject empty clock, unowned clocks ("show", "main", "take-1"), and overlong clocks with short prefix echo only.
+        assert (try chapters(mut s, isocast.proto.parse_json(r#"{"clock":""}"#)?)) is .Err(_)
+        assert (try chapters(mut s, isocast.proto.parse_json(r#"{"clock":"show"}"#)?)) is .Err(_)
+        assert (try chapters(mut s, isocast.proto.parse_json(r#"{"clock":"main"}"#)?)) is .Err(_)
+        assert (try chapters(mut s, isocast.proto.parse_json(r#"{"clock":"take-1"}"#)?)) is .Err(_)
+        let long_clk = "prefix-"
+        for _ in 0..40 { long_clk.push("abcdefghij") }
+        long_clk.push("TAIL-MARKER-NEVER-ECHOED")
+        let too_long = try chapters(mut s, isocast.proto.object([("clock", isocast.proto.string(long_clk))]))
+        assert too_long is .Err(e2) && e2.message.contains("prefix-") && e2.message.contains("...") &&
+            !e2.message.contains("TAIL-MARKER-NEVER-ECHOED") && e2.message.len() < 120
+        let long_unknown = "unknown-clock-name-that-is-under-limit-but-over-thirty-two-chars-END"
+        let unk = try chapters(mut s, isocast.proto.object([("clock", isocast.proto.string(long_unknown))]))
+        assert unk is .Err(e3) && e3.message.contains("...") && !e3.message.contains("chars-END")
+    }
 }
