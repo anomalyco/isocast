@@ -1,0 +1,244 @@
+namespace isocastd_core
+
+// Linux text fallback for hosts without Pango/Cairo/Fontconfig on the dlopen
+// path (e.g. NixOS with default nix-ld) or with zero system fonts configured.
+// Reuses the bundled OFL TrueType fonts and the pure-Blood `svg` renderer.
+priv struct TextFallback {
+    enabled: bool = false,
+    checked: bool = false,
+    use_svg: bool = false,
+    bundle: Vec<u8> = [],
+}
+
+priv fn has_real_font(families: Vec<str>) -> bool {
+    for raw in families {
+        let name = std.text.ascii_lower_str(raw.trim())
+        if name.is_empty() { continue }
+        if !(name is "sans" | "serif" | "monospace" | "system-ui" | "sans-serif") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn register_bundle_fonts(bundle: [u8]) -> u32 needs { typeset.Typeset } {
+    if bundle.len() < 4 { return 0u32 }
+    let count = rd_u32_le(bundle, 0).to_u64()
+    if count == 0 || count > MAX_SVG_FONTS { return 0u32 }
+    let off = 4u64
+    let added = 0u32
+    for _ in 0..count {
+        if bundle.len() - off < 4 { break }
+        let flen = rd_u32_le(bundle, off).to_u64()
+        off += 4
+        if flen == 0 || flen > bundle.len() - off { break }
+        if (try typeset.Typeset.register_font(bundle[off..off + flen])).is_ok() {
+            added += 1
+        }
+        off += flen
+    }
+    added
+}
+
+priv fn font_set_from_bundle(bundle: [u8]) -> svg.FontSet {
+    let fonts = svg.font_set_new()
+    if bundle.len() < 4 { return move fonts }
+    let count = rd_u32_le(bundle, 0).to_u64()
+    if count == 0 || count > MAX_SVG_FONTS { return move fonts }
+    let off = 4u64
+    for _ in 0..count {
+        if bundle.len() - off < 4 { break }
+        let flen = rd_u32_le(bundle, off).to_u64()
+        off += 4
+        if flen == 0 || flen > bundle.len() - off { break }
+        let _ = fonts.add_ttf(bundle[off..off + flen])
+        off += flen
+    }
+    move fonts
+}
+
+priv fn prepare_text_fallback(mut fb: TextFallback, b: Bridge, cfg: Settings)
+    needs { Host, typeset.Typeset } {
+    if !fb.enabled || fb.checked { return }
+    fb.checked = true
+    let res = try typeset.Typeset.list_fonts()
+    if res is .Ok(list) && has_real_font(list) { return }
+    let disabled = res is .Err(.Disabled)
+    let empty_fc = (res is .Ok(_)) || (res is .Err(.Backend))
+    if !disabled && !empty_fc { return }
+    let bundle = load_svg_font_bundle(cfg.executable, cfg.fonts_dir, b.halt, b.text_stop)
+    if !disabled && !bundle.is_empty() {
+        if register_bundle_fonts(bundle.view_of()) > 0u32 { return }
+    }
+    fb.bundle = move bundle
+    fb.use_svg = true
+}
+
+priv fn xml_escape_text(s: str) -> str {
+    let out = Vec.with_capacity_u8(s.len())
+    let bytes: [u8] = s
+    for b in bytes {
+        if b == '&' { out.push_bytes(b"&amp;") }
+        else if b == '<' { out.push_bytes(b"&lt;") }
+        else if b == '>' { out.push_bytes(b"&gt;") }
+        else if b == '"' { out.push_bytes(b"&quot;") }
+        else if b == '\'' { out.push_bytes(b"&#39;") }
+        else if b >= 0x20 || b == '\t' { out.push(b) }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+priv fn svg_hex_rgb(rgba: u32) -> str {
+    let hex = b"0123456789abcdef"
+    let out = [0u8; 7]
+    out[0] = '#'
+    let r = ((rgba >> 24) & 255).to_u64()
+    let g = ((rgba >> 16) & 255).to_u64()
+    let b = ((rgba >> 8) & 255).to_u64()
+    out[1] = hex[r >> 4]; out[2] = hex[r & 15]
+    out[3] = hex[g >> 4]; out[4] = hex[g & 15]
+    out[5] = hex[b >> 4]; out[6] = hex[b & 15]
+    std.text.from_utf8_slice(out[0..7]) ?? "#ffffff"
+}
+
+priv fn svg_alpha(rgba: u32) -> str {
+    let a = (rgba & 255).to_u64()
+    if a == 255 { return "1" }
+    if a == 0 { return "0" }
+    let t = (a * 1000 + 127) / 255
+    let d1 = t / 100
+    let d2 = (t / 10) % 10
+    let d3 = t % 10
+    "0.$d1$d2$d3"
+}
+
+priv fn fallback_text_size(spec: TextSpec, lines: Vec<str>, font_sz: u32, line_px: u32,
+    surround_x: u32, surround_y: u32) -> (u32, u32) {
+    let max_d = MAX_PICTURE_DIMENSION.to_u64()
+    let max_chars = 1u64
+    for ln in lines {
+        let c = 0u64
+        let bs: [u8] = ln
+        for b in bs { if (b & 0xc0u8) != 0x80u8 { c += 1 } }
+        if c > max_chars { max_chars = c }
+    }
+    let est_w = match spec.width {
+        .Some(fw) => fw.to_u64(),
+        .None => match spec.wrap_width {
+            .Some(ww) => ww.to_u64().saturating_add(surround_x.to_u64()),
+            .None => max_chars.saturating_mul(font_sz.to_u64()).saturating_mul(65) / 100 + surround_x.to_u64() + 4u64,
+        },
+    }
+    let n_lines = std.num.max(1u64, lines.len())
+    let est_h = match spec.height {
+        .Some(fh) => fh.to_u64(),
+        .None => n_lines.saturating_mul(line_px.to_u64()).saturating_add(surround_y.to_u64()),
+    }
+    (std.num.clamp(est_w, 1u64, max_d).to_u32(), std.num.clamp(est_h, 1u64, max_d).to_u32())
+}
+
+priv fn render_text_fallback(fb: TextFallback, spec: TextSpec, raw_text: str) -> RenderedText {
+    let (text, trunc_total) = sanitize_and_truncate_text(raw_text)
+    let trunc_warn: Option<str> = if trunc_total is .Some(total) {
+        .Some("text was $total characters, over the $MAX_TEXT_CHARS character limit; truncated for drawing")
+    } else { .None }
+    let (font_sz, line_px) = text_font_px(spec)
+    let (surround_x, surround_y, outline_px, sx, sy) = text_surround(spec)
+    let lines = text.split("\n")
+    let (w, h) = fallback_text_size(spec, lines, font_sz, line_px, surround_x, surround_y)
+    let bg = if spec.has_background { spec.background } else { 0u32 }
+    if text.is_empty() {
+        return RenderedText { width: w, height: h, bgra: fill_straight_bgra(w, h, bg), warning: trunc_warn }
+    }
+    let fonts = font_set_from_bundle(fb.bundle.view_of())
+    if fonts.is_empty() {
+        let note = "text rendering unavailable: missing Pango/Cairo/Fontconfig and bundled fonts"
+        return RenderedText {
+            width: w, height: h, bgra: fill_straight_bgra(w, h, bg),
+            warning: combine_text_warnings(trunc_warn, .Some(note)),
+        }
+    }
+    let sx_neg = if sx < 0 { (-sx).to_u32() } else { 0u32 }
+    let sy_neg = if sy < 0 { (-sy).to_u32() } else { 0u32 }
+    let pad_l = spec.padding + outline_px + sx_neg
+    let pad_t = spec.padding + outline_px + sy_neg
+    let pad_r = spec.padding + outline_px + (if sx > 0 { sx.to_u32() } else { 0u32 })
+    let (anchor, tx): (str, i64) = match spec.align {
+        .Left => ("start", pad_l.to_i64()),
+        .Center => ("middle", (w / 2).to_i64()),
+        .Right => ("end", w.to_i64() - pad_r.to_i64()),
+    }
+    let style = if spec.italic { "italic" } else { "normal" }
+    let fill = svg_hex_rgb(spec.color)
+    let fill_op = svg_alpha(spec.color)
+    let stroke_attr = if spec.has_outline && outline_px > 0 && (spec.outline_color & 255) != 0 {
+        " stroke=\"${svg_hex_rgb(spec.outline_color)}\" stroke-opacity=\"${svg_alpha(spec.outline_color)}\" stroke-width=\"$outline_px\""
+    } else { "" }
+    let doc = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$w\" height=\"$h\">"
+    if (bg & 255) != 0 {
+        doc.push("<rect x=\"0\" y=\"0\" width=\"$w\" height=\"$h\" fill=\"${svg_hex_rgb(bg)}\" fill-opacity=\"${svg_alpha(bg)}\"/>")
+    }
+    let ascent = std.num.max(1u32, (font_sz * 8) / 10).to_i64()
+    let has_sh = spec.has_shadow && (spec.shadow_color & 255) != 0
+    let sh_fill = if has_sh { svg_hex_rgb(spec.shadow_color) } else { "" }
+    let sh_op = if has_sh { svg_alpha(spec.shadow_color) } else { "" }
+    let limit = std.num.min(lines.len(), 256u64)
+    for i in 0..limit {
+        let ty = pad_t.to_i64() + i.to_i64() * line_px.to_i64() + ascent
+        if ty > h.to_i64() + line_px.to_i64() { break }
+        let esc = xml_escape_text(lines[i])
+        if esc.is_empty() { continue }
+        if has_sh {
+            doc.push("<text x=\"${tx + sx.to_i64()}\" y=\"${ty + sy.to_i64()}\" text-anchor=\"$anchor\" font-family=\"Mona Sans\" font-size=\"$font_sz\" font-weight=\"${spec.weight}\" font-style=\"$style\" fill=\"$sh_fill\" fill-opacity=\"$sh_op\">$esc</text>")
+        }
+        doc.push("<text x=\"$tx\" y=\"$ty\" text-anchor=\"$anchor\" font-family=\"Mona Sans\" font-size=\"$font_sz\" font-weight=\"${spec.weight}\" font-style=\"$style\" fill=\"$fill\" fill-opacity=\"$fill_op\"$stroke_attr>$esc</text>")
+    }
+    doc.push("</svg>")
+    let rendered = try svg.render_bounded_with_fonts(
+        std.bytes.of_str(doc), w.to_u64(), h.to_u64(), MAX_PICTURE_DIMENSION.to_u64(), move fonts)
+    let .Ok(out) = rendered else {
+        let note = "text rendering unavailable: fallback font renderer failed"
+        return RenderedText {
+            width: w, height: h, bgra: fill_straight_bgra(w, h, bg),
+            warning: combine_text_warnings(trunc_warn, .Some(note)),
+        }
+    }
+    let surf = move out.surface
+    let expect = w.to_u64() * h.to_u64() * 4
+    if surf.width != w.to_u64() || surf.height != h.to_u64() || surf.pixels.len() != expect {
+        return RenderedText { width: w, height: h, bgra: fill_straight_bgra(w, h, bg), warning: trunc_warn }
+    }
+    // Convert straight-alpha RGBA8 from pkg/svg to straight-alpha BGRA8.
+    let px = move surf.pixels
+    let view = px.view_of_mut()
+    let i = 0u64
+    while i + 4 <= expect {
+        let r = view[i]
+        view[i] = view[i + 2]
+        view[i + 2] = r
+        i += 4
+    }
+    let note = "system text libraries unavailable; rendered text with bundled Mona Sans fallback"
+    RenderedText { width: w, height: h, bgra: move px, warning: combine_text_warnings(trunc_warn, .Some(note)) }
+}
+
+test "text fallback helpers filter virtual font aliases, escape XML, and report missing fonts" {
+    assert !has_real_font([])
+    assert !has_real_font(["Sans", "Serif", "Monospace", "System-ui"])
+    assert has_real_font(["Sans", "DejaVu Sans"])
+    assert xml_escape_text("a & <b> \"c\" 'd'\x01") == "a &amp; &lt;b&gt; &quot;c&quot; &#39;d&#39;"
+    let e_acute = std.text.from_utf8_slice([0xc3u8, 0xa9u8]) ?? ""
+    assert xml_escape_text("caf$e_acute & co") == "caf$e_acute &amp; co"
+    assert svg_hex_rgb(0x13448aff) == "#13448a"
+    assert svg_alpha(0xffffffff) == "1"
+    assert svg_alpha(0xffffff00) == "0"
+    assert svg_alpha(0xffffff80) == "0.502"
+    let spec = TextSpec { width: .Some(400u32), height: .Some(100u32), size: 64.0 }
+    let empty_fb = TextFallback { enabled: true, checked: true, use_svg: true }
+    let r = render_text_fallback(empty_fb, spec, "Isocast")
+    assert r.width == 400 && r.height == 100 && r.bgra.len() == 400 * 100 * 4
+    assert r.warning is .Some(w) && w.contains("missing Pango/Cairo/Fontconfig")
+    let auto_spec = TextSpec { size: 40.0 }
+    let (aw, ah) = fallback_text_size(auto_spec, ["Hello", "World!"], 40, 48, 0, 0)
+    assert aw > 100 && ah == 96
+}

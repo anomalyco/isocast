@@ -405,7 +405,7 @@ static void ish_tick(void) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (IshSlot *s in g_slots.allValues) {
-        if (s.layer.hidden) continue;
+        if (s.layer.hidden || s.clippedOut) continue;
         if (s.kind == KIND_METER) { ish_meter_layout(s, t); drew_meter = 1; }
         else if (s.kind == KIND_TIMER) ish_timer_text(s);
     }
@@ -419,7 +419,7 @@ static void ish_tick(void) {
 
 static void ish_update_link(void) {
     BOOL want = NO;
-    for (IshSlot *s in g_slots.allValues) if (!s.layer.hidden && (s.kind == KIND_METER || s.kind == KIND_TIMER)) want = YES;
+    for (IshSlot *s in g_slots.allValues) if (!s.layer.hidden && !s.clippedOut && (s.kind == KIND_METER || s.kind == KIND_TIMER)) want = YES;
     g_link.paused = !want;
 }
 
@@ -447,13 +447,14 @@ static IshSlot *ish_slot(uint32_t slot, uint32_t kind) {
     }
     s.layer.anchorPoint = CGPointZero;
     s.layer.hidden = YES;
-    if (kind == KIND_VIDEO) {
-        // Wrap video slots so an overflowing 100% preview cannot paint into another hole.
+    if (kind == KIND_VIDEO || kind == KIND_METER) {
+        // Wrap video and meter slots so an overflowing preview or partially
+        // scrolled meter in a floating Mixer cannot paint into another hole.
         s.clip = [CALayer layer];
         s.clip.anchorPoint = CGPointZero;
         s.clip.masksToBounds = YES;
         s.clip.hidden = YES;
-        s.clip.zPosition = 0;
+        s.clip.zPosition = (kind == KIND_VIDEO) ? 0 : 1;
         [s.clip addSublayer:s.layer];
         [g_root addSublayer:s.clip];
     } else {
