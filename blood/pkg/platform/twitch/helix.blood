@@ -16,9 +16,47 @@ pub const READ_POLLS: str = "channel:read:polls"
 pub const READ_REDEMPTIONS: str = "channel:read:redemptions"
 
 /// Request only the grants for the chosen operations. Basic account lookup needs no email grant.
+pub const DEVICE_GRANT_TYPE: str = "urn:ietf:params:oauth:grant-type:device_code"
+
 pub fn oauth_config(client_id: str, redirect_uri: str, scopes: [str]) -> platform.OAuthConfig {
     platform.OAuthConfig { authorize_url: AUTHORIZE_URL.clone(), client_id: client_id.clone(),
         redirect_uri: redirect_uri.clone(), scopes: scopes.to_vec() }
+}
+
+/// Form body for POST https://id.twitch.tv/oauth2/device. Twitch names the parameter `scopes`.
+pub fn device_code_form(client_id: str, scopes: [str]) -> str fails { Error } {
+    if !visible(client_id) || client_id.len() > 256 || scopes.len() > 128 { fail .InvalidRequest }
+    for s in scopes { if s.is_empty() || s.len() > 256 || s.contains(" ") { fail .InvalidRequest } }
+    let body = "client_id="
+    std.url.encode_component(mut body, client_id)
+    body.push("&scopes=")
+    std.url.encode_component(mut body, std.text.join(scopes.to_vec(), " "))
+    body
+}
+
+/// Form body for polling POST https://id.twitch.tv/oauth2/token during Device Code Flow.
+/// Public clients omit client_secret. The caller wipes the returned Secret.
+pub fn device_token_form(client_id: str, scopes: [str], device_code: secrets.Secret) -> secrets.Secret fails { Error } {
+    if !visible(device_code.expose()) { fail .InvalidRequest }
+    let body = device_code_form(client_id, scopes)?
+    defer std.text.zeroize(mut body)
+    let code = std.text.from_utf8_slice(device_code.expose()) ?? fail .InvalidRequest
+    defer std.text.zeroize(mut code)
+    body.push("&device_code=")
+    std.url.encode_component(mut body, code)
+    body.push("&grant_type=")
+    std.url.encode_component(mut body, DEVICE_GRANT_TYPE)
+    secrets.Secret.new(body)
+}
+
+/// Restrict live Twitch device activation URLs to official Twitch HTTPS hosts.
+pub fn valid_verification_uri(url: str) -> bool {
+    if url.len() > 4096 || url.contains("@") { return false }
+    let u = std.url.parse_view(url) ?? return false
+    if u.scheme != "https" || !u.userinfo.is_empty() || u.fragment.is_some() { return false }
+    if u.port is .Some(p) && p != 443 { return false }
+    let host = u.host.to_owned().ascii_lower_str()
+    host == "www.twitch.tv" || host == "twitch.tv" || host == "id.twitch.tv"
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -378,6 +416,16 @@ test "Twitch OAuth validation, credentials and rate limits" {
     let err = try parse_stream_key(200, r#"{"data":[{"stream_key":"private-key\r"}]}"#)
     assert err is .Err(e) && !"$e".contains("private-key")
     assert (try get_stream_key(auth, "1&x")) is .Err(.InvalidRequest)
+    let df = device_code_form("cid+1", [MANAGE_BROADCAST.clone(), READ_STREAM_KEY.clone()])?
+    assert df == "client_id=cid%2B1&scopes=channel%3Amanage%3Abroadcast%20channel%3Aread%3Astream_key"
+    let dc = secrets.Secret.new("dev/code")
+    defer dc.wipe()
+    let tf = device_token_form("cid+1", [MANAGE_BROADCAST.clone()], dc)?
+    defer tf.wipe()
+    let want_tf: [u8] = "client_id=cid%2B1&scopes=channel%3Amanage%3Abroadcast&device_code=dev%2Fcode&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
+    assert tf.expose() == want_tf
+    assert valid_verification_uri("https://www.twitch.tv/activate?public=true&device-code=ABCDEFGH")
+    assert !valid_verification_uri("https://evil.example/activate") && !valid_verification_uri("http://www.twitch.tv/activate")
     auth.token.wipe()
 }
 

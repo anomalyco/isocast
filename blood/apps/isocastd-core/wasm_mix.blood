@@ -549,7 +549,7 @@ priv fn wasm_capture_ready_end(m: Mixer, d: Demand, ports: Vec<Endpoint>, target
     for j in 0u64..n {
         if (mask & (1u32 << j.to_u32())) == 0u32 { continue }
         let v = m.voices[j]
-        if !v.live || v.external <= 32 { continue }
+        if !v.live || v.external < EXT_NONE { continue }
         let ctl = voice_control(m, d, j)
         let lead = lead_frames(v.comp_latency)
         let need_base = m.origin + lead
@@ -611,7 +611,7 @@ priv fn wasm_tap_sig(v: Voice, iso: bool) -> u64 {
 priv fn step_pub_voice(b: Bridge, mut pub_feed: Mixer, j: u64, d: Demand, ports: Vec<Endpoint>,
     min_cur: u64, max_next: u64, clamp_mask: u32) -> u64 needs { Host, reactor.Reactor } fails { Fault } {
     if j >= 32 || j >= pub_feed.voices.len() { return 0u64 }
-    let eff_epoch = b.wasm.media.with { mut ms => wasm_eff_epoch(d.epoch, ms.voices[j].priv_gen) }
+    let (eff_epoch, gen_floor) = b.wasm.media.with { mut ms => (wasm_eff_epoch(d.epoch, ms.voices[j].priv_gen), ms.voices[j].pub_min_frame) }
     let sig = wasm_tap_sig(pub_feed.voices[j], false)
     let reprime = pub_feed.voices[j].comp_latency > 0 && pub_feed.voices[j].pub_align.next_abs.is_none()
     let behind = if !pub_feed.voices[j].live && pub_feed.voices[j].clip.is_none() { 128u64 } else { 4096u64 }
@@ -641,7 +641,17 @@ priv fn step_pub_voice(b: Bridge, mut pub_feed: Mixer, j: u64, d: Demand, ports:
         for k in 0u64..n {
             if (deps & (1u32 << k.to_u32())) == 0u32 { continue }
             if k == j {
-                source_voice_block(mut pub_feed, k, d, ports, true, false, false, false, .None)?
+                let ctl_j = voice_control(pub_feed, d, j)
+                if pub_feed.voices[j].live && !capture_at_ok(pub_feed, j, ctl_j.offset, gen_floor) {
+                    pub_feed.voices[j].audible = false
+                    pub_feed.voices[j].processed = true
+                    pub_feed.voices[j].raw = audiograph.Block.silence()
+                    pub_feed.voices[j].pub_align.prime.clear()
+                    pub_feed.voices[j].pub_align.next_abs = .None
+                    pub_feed.voices[j].pub_align.compensated = false
+                } else {
+                    source_voice_block(mut pub_feed, k, d, ports, true, false, false, false, .None)?
+                }
             } else {
                 // Known limitation: inside a feed, keyed filters hear the key
                 // before its Wasm filters without touching the key voice's own
@@ -650,7 +660,7 @@ priv fn step_pub_voice(b: Bridge, mut pub_feed: Mixer, j: u64, d: Demand, ports:
                 let ctl = voice_control(pub_feed, d, k)
                 let past = at >= pub_feed.floor && at - ctl.offset >= pub_feed.floor
                 let pub_ok = ctl.assigned && (ctl.cover_safe || past)
-                if pub_feed.voices[k].live { pub_ok = pub_ok && !d.covered && pub_feed.cursor >= pub_feed.public_from && capture_floor_ok(pub_feed, k, ctl.offset) }
+                if pub_feed.voices[k].live { pub_ok = pub_ok && !d.covered && pub_feed.cursor >= pub_feed.public_from && capture_floor_ok(pub_feed, k, ctl.offset) && capture_at_ok(pub_feed, k, ctl.offset, gen_floor) }
                 let key_blk = if pub_ok && ctl.key && ctl.gain != 0.0 {
                     let start = cursor_start(pub_feed.voices[k], pub_feed.origin, pub_feed.tone_base, pub_feed.cursor)
                     let blk = sample_block(pub_feed.voices[k].live, pub_feed.voices[k].external,
@@ -899,6 +909,7 @@ priv fn wasm_flush_stage(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports
     -> Vec<(u64, u64, i64)> needs { Host, reactor.Reactor } fails { Fault } {
     let wanted: Vec<(u64, u64, i64)> = []
     if !b.wasm.has_specs.load(.Acquire) { return wanted }
+    remap_wasm_voices(b.wasm, pub_feed)
     let _ = wasm_collect(b.wasm)
     let pipe = wasm_pipe_frames(fps)
     if pub_end > 0 && has_active_taps(pub_feed, false) {

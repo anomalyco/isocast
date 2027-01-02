@@ -10,12 +10,13 @@ priv const MAX_SVG_NESTING_DEPTH: u64 = 512
 priv const MAX_SVG_XML_EVENTS: u64 = 2_097_152
 priv const MAX_STYLE_CSS_BYTES: u64 = 262_144
 priv const SVG_REPLY_HEADER_LEN: u64 = 32
+priv const MAX_SVG_FONTS: u64 = 16
+priv const MAX_SVG_FONT_BYTES: u64 = 4 * 1024 * 1024
+priv const MAX_SVG_WIRE_BYTES: u64 = MAX_SVG_BYTES + MAX_SVG_FONT_BYTES + 4096
 
 priv const SVG_WARN_TEXT: u32 = 1u32 << 0
 priv const SVG_WARN_STYLE: u32 = 1u32 << 1
 priv const SVG_WARN_FILTER: u32 = 1u32 << 5
-priv const SVG_WARN_PATTERN: u32 = 1u32 << 6
-priv const SVG_WARN_MARKER: u32 = 1u32 << 7
 priv const SVG_WARN_IMAGE: u32 = 1u32 << 9
 
 priv fn svg_is_ws(b: u8) -> bool {
@@ -97,11 +98,8 @@ priv fn parse_svg_viewbox(raw: str) -> Option<(f64, f64)> {
 }
 
 priv fn is_unsupported_filter_prim(lname: [u8]) -> bool {
-    bytes_eq_ascii_lower(lname, "feturbulence") ||
     bytes_eq_ascii_lower(lname, "fedisplacementmap") ||
     bytes_eq_ascii_lower(lname, "feconvolvematrix") ||
-    bytes_eq_ascii_lower(lname, "femorphology") ||
-    bytes_eq_ascii_lower(lname, "fecomponenttransfer") ||
     bytes_eq_ascii_lower(lname, "fediffuselighting") ||
     bytes_eq_ascii_lower(lname, "fespecularlighting") ||
     bytes_eq_ascii_lower(lname, "feimage") ||
@@ -111,12 +109,10 @@ priv fn is_unsupported_filter_prim(lname: [u8]) -> bool {
 priv fn format_svg_feature_warning(path: str, mask: u32) -> Option<str> {
     if mask == 0 { return .None }
     let items: Vec<str> = []
-    if (mask & SVG_WARN_TEXT) != 0 { items.push("text") }
+    if (mask & SVG_WARN_TEXT) != 0 { items.push("unsupported text") }
     if (mask & SVG_WARN_STYLE) != 0 { items.push("unsupported or oversized CSS styles") }
     if (mask & SVG_WARN_FILTER) != 0 { items.push("unsupported filter primitives") }
-    if (mask & SVG_WARN_PATTERN) != 0 { items.push("patterns") }
-    if (mask & SVG_WARN_MARKER) != 0 { items.push("markers") }
-    if (mask & SVG_WARN_IMAGE) != 0 { items.push("embedded images") }
+    if (mask & SVG_WARN_IMAGE) != 0 { items.push("external or unsupported embedded images") }
     if items.is_empty() { return .None }
     let joined = ""
     for i in 0..items.len() {
@@ -194,15 +190,9 @@ priv fn svg_xml_scan(path: str, doc: [u8], size: Option<(u32, u32)>) -> SvgScanR
                             in_style += 1
                         }
                         // Warn only for features still unsupported by `blood/pkg/svg`.
-                        if bytes_eq_ascii_lower(lname, "text") || bytes_eq_ascii_lower(lname, "tspan") ||
-                            bytes_eq_ascii_lower(lname, "textpath") {
+                        // `<text>` without fonts and external/non-raster `<image>` report via `RenderOutput`.
+                        if bytes_eq_ascii_lower(lname, "textpath") {
                             warn_mask |= SVG_WARN_TEXT
-                        } else if bytes_eq_ascii_lower(lname, "pattern") {
-                            warn_mask |= SVG_WARN_PATTERN
-                        } else if bytes_eq_ascii_lower(lname, "marker") {
-                            warn_mask |= SVG_WARN_MARKER
-                        } else if bytes_eq_ascii_lower(lname, "image") {
-                            warn_mask |= SVG_WARN_IMAGE
                         } else if is_unsupported_filter_prim(lname) {
                             warn_mask |= SVG_WARN_FILTER
                         }
@@ -310,7 +300,7 @@ priv struct RenderedSvg {
     warn_mask: u32,
 }
 
-priv fn render_svg_bytes_core(path: str, bytes: [u8], size: Option<(u32, u32)>) -> RenderedSvg fails { Fault } {
+priv fn render_svg_bytes_core(path: str, bytes: [u8], size: Option<(u32, u32)>, move fonts: svg.FontSet) -> RenderedSvg fails { Fault } {
     if bytes.len() == 0 { fail fault("$path: empty SVG") }
     if bytes.len() > MAX_SVG_BYTES {
         fail fault("$path: file is ${bytes.len()} bytes, over the 16 MiB limit")
@@ -326,7 +316,7 @@ priv fn render_svg_bytes_core(path: str, bytes: [u8], size: Option<(u32, u32)>) 
         .Some((rw, rh)) => (std.num.max(rw, 1u32).to_u64(), std.num.max(rh, 1u32).to_u64()),
         .None => (0u64, 0u64),
     }
-    let out = svg.render_bounded(doc, req_w, req_h, MAX_PICTURE_DIMENSION.to_u64()) catch {
+    let out = svg.render_bounded_with_fonts(doc, req_w, req_h, MAX_PICTURE_DIMENSION.to_u64(), move fonts) catch {
         e => fail fault("$path: ${svg.error_message(e)}")
     }
     let surf = move out.surface
@@ -336,7 +326,10 @@ priv fn render_svg_bytes_core(path: str, bytes: [u8], size: Option<(u32, u32)>) 
     if w == 0 || h == 0 || w > MAX_PICTURE_DIMENSION || h > MAX_PICTURE_DIMENSION || surf.pixels.len() != expect_bytes {
         fail fault("$path: SVG renderer produced invalid dimensions")
     }
-    let warn_mask = if out.css_warning { scan.warn_mask | SVG_WARN_STYLE } else { scan.warn_mask }
+    let warn_mask = scan.warn_mask
+    if out.css_warning { warn_mask |= SVG_WARN_STYLE }
+    if out.text_warning { warn_mask |= SVG_WARN_TEXT }
+    if out.image_warning { warn_mask |= SVG_WARN_IMAGE }
     let orig_w = std.num.min(out.orig_w, std.u32.MAX.to_u64()).to_u32()
     let orig_h = std.num.min(out.orig_h, std.u32.MAX.to_u64()).to_u32()
     RenderedSvg {
@@ -347,7 +340,7 @@ priv fn render_svg_bytes_core(path: str, bytes: [u8], size: Option<(u32, u32)>) 
 
 /// Pure-Blood SVG/SVGZ decode (used inside the sandboxed child and standalone unit API).
 pub fn load_svg_bytes(path: str, bytes: [u8], size: Option<(u32, u32)>) -> LoadedPicture fails { Fault } {
-    let r = render_svg_bytes_core(path, bytes, size)?
+    let r = render_svg_bytes_core(path, bytes, size, svg.font_set_new())?
     let warning = combine_svg_warning(path, r.orig_w, r.orig_h, r.picture.width, r.picture.height, r.warn_mask)
     LoadedPicture { frames: [DecodedFrame { picture: move r.picture, delay_ms: 0 }], warning }
 }
@@ -375,19 +368,76 @@ priv fn read_stdin_exact(want: u64) -> Option<Vec<u8>> needs { std.sys.Stdio } {
     .Some(move out)
 }
 
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+}
+
+priv fn is_isv2_magic(b: [u8]) -> bool {
+    b.len() >= 8 &&
+    b[0] == 'I' && b[1] == 'S' && b[2] == 'V' && b[3] == '2' &&
+    b[4] == 0u8 && b[5] == 0u8 && b[6] == 0u8 && b[7] == 1u8
+}
+
+/// Wraps raw SVG/SVGZ bytes and an optional serialized font bundle (`count:u32` +
+/// `[len:u32, ttf_bytes]*`) in the `ISV2` v1 envelope. The daemon always wraps (even with
+/// zero fonts) so an untrusted `.svg` beginning with `ISV2` can never spoof a font table.
+priv fn encode_isv2_payload(svg_bytes: [u8], font_bundle: [u8]) -> Vec<u8> {
+    let has_fonts = font_bundle.len() >= 4
+    let font_count: u32 = if has_fonts { rd_u32_le(font_bundle, 0) } else { 0u32 }
+    let font_tail: [u8] = if has_fonts && font_count > 0u32 { font_bundle[4..font_bundle.len()] } else { [] }
+    let out = Vec.with_capacity_u8(16 + svg_bytes.len() + font_tail.len())
+    out.push_bytes(b"ISV2\x00\x00\x00\x01")
+    push_u32_le(mut out, svg_bytes.len().to_u32())
+    push_u32_le(mut out, font_count)
+    out.push_bytes(svg_bytes)
+    if !font_tail.is_empty() { out.push_bytes(font_tail) }
+    out
+}
+
+/// Unpacks either an `ISV2` envelope or a legacy v1 raw SVG/SVGZ payload inside `--svg-render`.
+priv fn decode_svg_wire_payload(data: [u8]) -> Option<(u64, u64, svg.FontSet)> {
+    let fonts = svg.font_set_new()
+    if !is_isv2_magic(data) {
+        if data.is_empty() || data.len() > MAX_SVG_BYTES { return .None }
+        return .Some((0u64, data.len(), move fonts))
+    }
+    if data.len() < 16 { return .None }
+    let svg_len = rd_u32_le(data, 8).to_u64()
+    let font_count = rd_u32_le(data, 12).to_u64()
+    if svg_len == 0 || svg_len > MAX_SVG_BYTES || font_count > MAX_SVG_FONTS { return .None }
+    if svg_len > data.len() - 16 { return .None }
+    let off = 16 + svg_len
+    let total_font_bytes: u64 = 0
+    for _ in 0..font_count {
+        if data.len() - off < 4 { return .None }
+        let flen = rd_u32_le(data, off).to_u64()
+        off += 4
+        if flen > data.len() - off || flen > MAX_SVG_FONT_BYTES - total_font_bytes { return .None }
+        total_font_bytes += flen
+        let _ = fonts.add_ttf(data[off..off + flen])
+        off += flen
+    }
+    if off != data.len() { return .None }
+    .Some((16u64, 16u64 + svg_len, move fonts))
+}
+
 /// Hidden `--svg-render` child entry point. Opens zero files (`needs { std.sys.Stdio }`
-/// only): reads `ISVG` header + SVG/SVGZ bytes from stdin, renders, writes 32-byte `ISVP`
-/// header + straight-alpha RGBA8 pixels to stdout.
+/// only): reads `ISVG` header + (`ISV2` envelope or raw SVG/SVGZ) from stdin, renders,
+/// writes 32-byte `ISVP` header + straight-alpha RGBA8 pixels to stdout.
 pub fn svg_render_child() -> u8 needs { std.sys.Stdio } {
     let hdr = read_stdin_exact(16) ?? return 2
     if hdr[0] != 'I' || hdr[1] != 'S' || hdr[2] != 'V' || hdr[3] != 'G' { return 2 }
     let req_w = rd_u32_le(hdr.view_of(), 4)
     let req_h = rd_u32_le(hdr.view_of(), 8)
     let data_len = rd_u32_le(hdr.view_of(), 12).to_u64()
-    if data_len == 0 || data_len > MAX_SVG_BYTES { return 2 }
+    if data_len == 0 || data_len > MAX_SVG_WIRE_BYTES { return 2 }
     let data = read_stdin_exact(data_len) ?? return 2
+    let .Some((s0, s1, fonts)) = decode_svg_wire_payload(data.view_of()) else { return 2 }
     let size: Option<(u32, u32)> = if req_w > 0 && req_h > 0 { .Some((req_w, req_h)) } else { .None }
-    let rendered = render_svg_bytes_core("svg", data.view_of(), size) ?? return 1
+    let rendered = render_svg_bytes_core("svg", data.view_of()[s0..s1], size, move fonts) ?? return 1
     let w = rendered.picture.width
     let h = rendered.picture.height
     let plen = rendered.picture.rgba.len()
@@ -455,16 +505,197 @@ priv fn validate_svg_reply_header(path: str, hdr: [u8]) -> ValidatedSvgHeader fa
 /// sends bytes over pipes to a short-lived `--svg-render` child process with OS memory
 /// and wall-clock limits, kills the child immediately on `halt` or `stop`, and validates
 /// the returned header, dimensions, and exact RGBA byte count.
-priv fn decode_svg_via_child(path: str, size: Option<(u32, u32)>, exe: str, halt: Atomic<bool>, stop: Atomic<bool>) -> LoadedPicture
-    needs { Host } fails { Fault } {
+/// Zero-allocation check for whether a raw SVG/SVGZ file might contain `<text>`/`<tspan>`.
+/// Does NOT parse XML: checks gzip magic (SVGZ) or a case-insensitive ASCII `text`/`tspan` byte match.
+priv fn svg_may_need_fonts(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n >= 2 && bytes[0] == 0x1fu8 && bytes[1] == 0x8bu8 { return true }
+    if n < 4 { return false }
+    let lim = n - 3
+    for i in 0..lim {
+        let c0 = bytes[i] | 0x20u8
+        if c0 != 't' { continue }
+        let c1 = bytes[i + 1] | 0x20u8
+        if c1 == 'e' && (bytes[i + 2] | 0x20u8) == 'x' && (bytes[i + 3] | 0x20u8) == 't' {
+            return true
+        }
+        if c1 == 's' && i + 4 < n && (bytes[i + 2] | 0x20u8) == 'p' &&
+           (bytes[i + 3] | 0x20u8) == 'a' && (bytes[i + 4] | 0x20u8) == 'n' {
+            return true
+        }
+    }
+    false
+}
+
+/// Lexically normalizes an absolute POSIX (`/a/b`) or Windows (`C:\a\b`) path, resolving
+/// `.` and `..` without emitting either (required by `Host.picture_open`'s no-follow opener).
+priv fn split_abs_path(p: str) -> Option<(str, str, Vec<str>)> {
+    let n = p.len()
+    if n == 0 { return .None }
+    let (prefix, sep, start): (str, str, u64) = if p.byte(0) == '/' {
+        ("/", "/", 1u64)
+    } else if n >= 3 && p.byte(1) == ':' && (p.byte(2) == '\\' || p.byte(2) == '/') &&
+              ((p.byte(0) >= 'A' && p.byte(0) <= 'Z') || (p.byte(0) >= 'a' && p.byte(0) <= 'z')) {
+        let drv = p[0..2].clone()
+        ("$drv\\", "\\", 3u64)
+    } else {
+        return .None
+    }
+    let parts: Vec<str> = []
+    let i = start
+    while i < n {
+        while i < n && (p.byte(i) == '/' || (sep == "\\" && p.byte(i) == '\\')) { i += 1 }
+        if i >= n { break }
+        let s = i
+        while i < n && p.byte(i) != '/' && !(sep == "\\" && p.byte(i) == '\\') { i += 1 }
+        let seg = p[s..i]
+        if seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() { parts.truncate(parts.len() - 1) }
+        } else {
+            parts.push(seg.clone())
+        }
+    }
+    .Some((prefix, sep, move parts))
+}
+
+priv fn join_abs_parts(prefix: str, sep: str, parts: [str], count: u64, tail: [str]) -> str {
+    let out = prefix.clone()
+    let first = true
+    for i in 0..count {
+        if !first { out.push(sep) }
+        out.push(parts[i])
+        first = false
+    }
+    for t in tail {
+        if !first { out.push(sep) }
+        out.push(t)
+        first = false
+    }
+    out
+}
+
+/// Candidate bundled-font directories for every OS packaged layout (plus `ISOCAST_FONTS`
+/// and dev-tree ancestors), all lexically normalized with no `.` or `..` components:
+/// - Windows installer/portable & Linux tarball/`install.sh`: `<exe_dir>/fonts`
+/// - Linux `.deb` / `.rpm`: `<exe_dir>/../share/isocast/fonts`
+/// - macOS standalone `.app`: `<exe_dir>/../Resources/fonts`
+/// - macOS packaged `Isocast.app/Contents/Helpers/Isocast Engine.app/Contents/MacOS/Isocast Engine`:
+///   `<exe_dir>/../../../../Resources/fonts` (`Isocast.app/Contents/Resources/fonts`)
+priv fn svg_font_dir_candidates(exe: str, env_fonts: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if !env_fonts.is_empty() {
+        if split_abs_path(env_fonts) is .Some((pre, sep, parts)) {
+            let empty: [str] = []
+            let n = parts.len()
+            out.push(join_abs_parts(pre, sep, parts.view_of(), n, empty))
+        }
+    }
+    if split_abs_path(exe) is .Some((pre, sep, parts)) {
+        if !parts.is_empty() {
+            let dir_n = parts.len() - 1
+            let pv = parts.view_of()
+            out.push(join_abs_parts(pre, sep, pv, dir_n, ["fonts"]))
+            if dir_n >= 1 {
+                out.push(join_abs_parts(pre, sep, pv, dir_n - 1, ["share", "isocast", "fonts"]))
+                out.push(join_abs_parts(pre, sep, pv, dir_n - 1, ["Resources", "fonts"]))
+            }
+            if dir_n >= 4 {
+                out.push(join_abs_parts(pre, sep, pv, dir_n - 4, ["Resources", "fonts"]))
+            }
+            for up in 1..5u64 {
+                if dir_n >= up {
+                    out.push(join_abs_parts(pre, sep, pv, dir_n - up, ["assets", "fonts"]))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn svg_font_join(dir: str, file_name: str) -> str {
+    let sep = if dir.len() >= 3 && dir.byte(1) == ':' && dir.byte(2) == '\\' { "\\" } else { "/" }
+    if dir.ends_with("/") || dir.ends_with("\\") { "$dir$file_name" } else { "$dir$sep$file_name" }
+}
+
+/// Reads the fixed set of bundled OFL TrueType fonts via `Host.picture_open` (no-follow,
+/// regular files only, capped at `MAX_SVG_FONT_BYTES` total) and packs them as
+/// `count:u32_le` + `[len:u32_le, bytes]*`.
+priv fn load_svg_font_bundle(exe: str, fonts_dir: str, halt: Atomic<bool>, stop: Atomic<bool>) -> Vec<u8>
+    needs { Host } {
+    let names = [
+        "MonaSans-Regular.ttf",
+        "MonaSans-Light.ttf",
+        "MonaSans-Medium.ttf",
+        "MonaSans-SemiBold.ttf",
+        "HubotSans-Medium.ttf",
+        "MartianMono-ExtraLight.ttf",
+    ]
+    let cands = svg_font_dir_candidates(exe, fonts_dir)
+    for dir in cands {
+        if halt.load(.Acquire) || stop.load(.Acquire) { return [] }
+        let probe_path = svg_font_join(dir, names[0])
+        let .Ok(first) = (try open_host_bytes(probe_path, MAX_SVG_FONT_BYTES, halt, stop)) else { continue }
+        if first.is_empty() { continue }
+        let out = Vec.with_capacity_u8(1024 * 1024)
+        push_u32_le(mut out, 0u32)
+        let count: u32 = 1u32
+        let total: u64 = first.len()
+        push_u32_le(mut out, first.len().to_u32())
+        out.push_bytes(first.view_of())
+        for ni in 1..names.len() {
+            if halt.load(.Acquire) || stop.load(.Acquire) { break }
+            let rem = MAX_SVG_FONT_BYTES - total
+            if rem == 0 { break }
+            let fp = svg_font_join(dir, names[ni])
+            if (try open_host_bytes(fp, rem, halt, stop)) is .Ok(fb) {
+                if !fb.is_empty() && fb.len() <= rem {
+                    push_u32_le(mut out, fb.len().to_u32())
+                    out.push_bytes(fb.view_of())
+                    total += fb.len()
+                    count += 1u32
+                }
+            }
+        }
+        let hs = out.slice_mut(0, 4)
+        wr_u32_le(mut hs, 0, count)
+        return out
+    }
+    []
+}
+
+priv fn decode_svg_via_child(
+    path: str, size: Option<(u32, u32)>, exe: str, fonts_dir: str,
+    mut font_cache: Option<Vec<u8>>, halt: Atomic<bool>, stop: Atomic<bool>,
+) -> LoadedPicture needs { Host } fails { Fault } {
     if exe.is_empty() { fail fault("$path: SVG helper executable unavailable") }
     let bytes = open_host_bytes(path, MAX_SVG_BYTES, halt, stop)?
+    decode_svg_bytes_via_child(path, bytes.view_of(), size, exe, fonts_dir, mut font_cache, halt, stop)?
+}
+
+priv fn decode_svg_bytes_via_child(
+    path: str, bytes: [u8], size: Option<(u32, u32)>, exe: str, fonts_dir: str,
+    mut font_cache: Option<Vec<u8>>, halt: Atomic<bool>, stop: Atomic<bool>,
+) -> LoadedPicture needs { Host } fails { Fault } {
+    if exe.is_empty() { fail fault("$path: SVG helper executable unavailable") }
     if bytes.is_empty() { fail fault("$path: empty SVG") }
+    if bytes.len() > MAX_SVG_BYTES { fail fault("$path: SVG exceeds limit") }
+    let need_fonts = svg_may_need_fonts(bytes)
+    if need_fonts && font_cache is .None {
+        font_cache = .Some(load_svg_font_bundle(exe, fonts_dir, halt, stop))
+    }
+    let empty_fb: [u8] = []
+    let fb: [u8] = if need_fonts {
+        match font_cache { .Some(b) => b.view_of(), .None => empty_fb }
+    } else {
+        empty_fb
+    }
+    let wire = encode_isv2_payload(bytes, fb)
     let (req_w, req_h) = match size {
         .Some((w, h)) => (w, h),
         .None => (0u32, 0u32),
     }
-    let handle = Host.svg_spawn(exe, req_w, req_h, bytes.view_of())
+    let handle = Host.svg_spawn(exe, req_w, req_h, wire.view_of())
     if handle < 0 { fail fault("$path: could not start SVG helper") }
     defer Host.svg_close(handle)
     let hdr_buf: Vec<u8> = Vec.with_capacity_u8(SVG_REPLY_HEADER_LEN)
@@ -570,10 +801,42 @@ test "SVG P62 features drop warnings, preserve text/unsupported-filter warnings,
     let lm = load_svg_bytes("media.svg", media_svg, .None)?
     assert lm.warning is .Some(mw) && mw.contains("CSS styles")
 
-    // Remaining unsupported features still warn: <text> and unsupported filter primitive <feTurbulence>
-    let warn_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><defs><filter id=\"t\"><feTurbulence baseFrequency=\"0.05\"/></filter></defs><rect width=\"16\" height=\"16\" fill=\"#444\" filter=\"url(#t)\"/><text x=\"2\" y=\"12\">Hi</text></svg>"
+    // P94 features (pattern, marker, feComponentTransfer, feMorphology, feTurbulence) produce ZERO warnings.
+    let p94_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><defs><pattern id=\"p\" width=\"4\" height=\"4\" patternUnits=\"userSpaceOnUse\"><rect width=\"4\" height=\"4\" fill=\"#0f0\"/></pattern><marker id=\"m\" markerWidth=\"2\" markerHeight=\"2\"><rect width=\"2\" height=\"2\"/></marker><filter id=\"t\"><feTurbulence baseFrequency=\"0.05\"/><feMorphology radius=\"1\"/><feComponentTransfer><feFuncR type=\"identity\"/></feComponentTransfer></filter></defs><rect width=\"16\" height=\"16\" fill=\"url(#p)\" filter=\"url(#t)\"/><line x1=\"1\" y1=\"1\" x2=\"8\" y2=\"8\" stroke=\"#f00\" marker-end=\"url(#m)\"/></svg>"
+    let lp94 = load_svg_bytes("p94.svg", p94_svg, .None)?
+    assert lp94.warning.is_none()
+
+    // Remaining unsupported features still warn: <text> without fonts, <textPath>, <feDisplacementMap>, external <image>.
+    let warn_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\"><defs><filter id=\"t\"><feDisplacementMap scale=\"2\"/></filter></defs><rect width=\"16\" height=\"16\" fill=\"#444\" filter=\"url(#t)\"/><text x=\"2\" y=\"12\">Hi</text><image href=\"file:///etc/passwd\" width=\"4\" height=\"4\"/></svg>"
     let lw = load_svg_bytes("txt.svg", warn_svg, .None)?
-    assert lw.warning is .Some(w) && w.contains("text") && w.contains("filter")
+    assert lw.warning is .Some(w) && w.contains("text") && w.contains("filter") && w.contains("images")
+
+    // Packaged font-dir discovery on macOS (nested Engine.app), Linux (deb/rpm + tarball), and Windows: no `.` or `..`.
+    let mac_c = svg_font_dir_candidates("/Applications/Isocast.app/Contents/Helpers/Isocast Engine.app/Contents/MacOS/Isocast Engine", "")
+    assert mac_c.contains("/Applications/Isocast.app/Contents/Resources/fonts")
+    let deb_c = svg_font_dir_candidates("/usr/bin/isocastd", "")
+    assert deb_c.contains("/usr/share/isocast/fonts")
+    let tar_c = svg_font_dir_candidates("/home/u/.local/lib/isocast/isocastd", "")
+    assert tar_c[0] == "/home/u/.local/lib/isocast/fonts"
+    let win_c = svg_font_dir_candidates("C:\\Users\\u\\AppData\\Local\\Programs\\Isocast\\isocastd.exe", "")
+    assert win_c[0] == "C:\\Users\\u\\AppData\\Local\\Programs\\Isocast\\fonts"
+    let env_c = svg_font_dir_candidates("/usr/bin/isocastd", "/opt/a/../fonts")
+    assert env_c[0] == "/opt/fonts"
+    for d in mac_c { assert !d.contains("..") }
+    for d in deb_c { assert !d.contains("..") }
+    for d in win_c { assert !d.contains("..") }
+
+    // ISV2 envelope round-trip & spoof resistance (untrusted SVG starting with ISV2 stays in SVG slice).
+    let spoof = b"ISV2\x00\x00\x00\x01\x04\x00\x00\x00\x01\x00\x00\x00<x/>"
+    let empty_fb: [u8] = []
+    let wrapped = encode_isv2_payload(spoof, empty_fb)
+    let .Some((s0, s1, fs_out)) = decode_svg_wire_payload(wrapped.view_of()) else { assert false; return }
+    assert fs_out.is_empty() && s1 - s0 == spoof.len()
+    assert std.bytes.eq(wrapped.view_of()[s0..s1], spoof)
+    // Trailing byte rejected.
+    let bad_wire = wrapped.clone()
+    bad_wire.push(0u8)
+    assert decode_svg_wire_payload(bad_wire.view_of()) is .None
 
     // Oversized SVG scales cleanly to 8192 limit
     let big_svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20000\" height=\"10000\"><rect width=\"20000\" height=\"10000\" fill=\"#204060\"/></svg>"

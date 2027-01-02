@@ -8,10 +8,13 @@
 #ifdef __linux__
 
 #include <dlfcn.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -258,16 +261,118 @@ static bool oh264_load_cisco(const char *path, bool (*bind)(void *, void *), voi
 
 #endif /* OH264_HAS_CISCO_BUILD */
 
+/* Read DT_SONAME from the *mapped* ELF object containing `symbol`, matching
+ * crates/isocast-openh264/src/loaded_elf.rs. A symlink's name is not evidence
+ * of ABI compatibility, and reopening the path would race package upgrades. */
+static const char OH264_SONAME[] = "libopenh264.so.8";
+
+typedef struct {
+    uintptr_t symbol;
+    bool found;
+    bool matched;
+} Oh264SonameQuery;
+
+static bool oh264_phdr_mapped(const ElfW(Phdr) *phdrs, size_t phnum, uintptr_t base,
+                              uintptr_t addr, size_t size, uint32_t req_flags) {
+    for (size_t i = 0; i < phnum; ++i) {
+        const ElfW(Phdr) *h = &phdrs[i];
+        if (h->p_type != PT_LOAD || (h->p_flags & req_flags) != req_flags) continue;
+        uintptr_t start = base + (uintptr_t)h->p_vaddr;
+        size_t memsz = (size_t)h->p_memsz;
+        if (addr >= start && size <= UINTPTR_MAX - addr &&
+            memsz <= UINTPTR_MAX - start && addr + size <= start + memsz) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int oh264_soname_visit(struct dl_phdr_info *info, size_t size, void *data) {
+    const size_t min_size = offsetof(struct dl_phdr_info, dlpi_phnum) + sizeof(info->dlpi_phnum);
+    if (!info || !data || size < min_size || info->dlpi_phnum == 0 || !info->dlpi_phdr) return 0;
+    Oh264SonameQuery *q = (Oh264SonameQuery *)data;
+    const ElfW(Phdr) *phdrs = info->dlpi_phdr;
+    size_t phnum = (size_t)info->dlpi_phnum;
+    uintptr_t base = (uintptr_t)info->dlpi_addr;
+    /* Only compare the symbol's address: its code segment may be execute-only. */
+    if (!oh264_phdr_mapped(phdrs, phnum, base, q->symbol, 1u, 0u) || !info->dlpi_name) return 0;
+    q->found = true;
+
+    const ElfW(Phdr) *dyn_phdr = NULL;
+    for (size_t i = 0; i < phnum; ++i) {
+        if (phdrs[i].p_type == PT_DYNAMIC) { dyn_phdr = &phdrs[i]; break; }
+    }
+    if (!dyn_phdr) return 1;
+    uintptr_t dyn_addr = base + (uintptr_t)dyn_phdr->p_vaddr;
+    size_t dyn_size = (size_t)dyn_phdr->p_memsz;
+    if (!oh264_phdr_mapped(phdrs, phnum, base, dyn_addr, dyn_size, PF_R) ||
+        (dyn_addr % _Alignof(ElfW(Dyn))) != 0) {
+        return 1;
+    }
+    const ElfW(Dyn) *entries = (const ElfW(Dyn) *)dyn_addr;
+    size_t count = dyn_size / sizeof(ElfW(Dyn));
+    bool has_strtab = false, has_strsz = false, has_soname = false;
+    uintptr_t raw_strtab = 0;
+    size_t strsz = 0, soname_off = 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (entries[i].d_tag == DT_NULL) break;
+        if (entries[i].d_tag == DT_STRTAB && !has_strtab) {
+            raw_strtab = (uintptr_t)entries[i].d_un.d_ptr;
+            has_strtab = true;
+        } else if (entries[i].d_tag == DT_STRSZ && !has_strsz) {
+            strsz = (size_t)entries[i].d_un.d_val;
+            has_strsz = true;
+        } else if (entries[i].d_tag == DT_SONAME && !has_soname) {
+            soname_off = (size_t)entries[i].d_un.d_val;
+            has_soname = true;
+        }
+    }
+    if (!has_strtab || !has_strsz || !has_soname) return 1;
+    /* glibc can relocate DT_STRTAB in place; musl leaves it base-relative. */
+    uintptr_t strtab = oh264_phdr_mapped(phdrs, phnum, base, raw_strtab, strsz, PF_R)
+                           ? raw_strtab
+                           : (base + raw_strtab);
+    if (!oh264_phdr_mapped(phdrs, phnum, base, strtab, strsz, PF_R) || soname_off >= strsz) {
+        return 1;
+    }
+    const char *s = (const char *)(strtab + soname_off);
+    const char *nul = memchr(s, '\0', strsz - soname_off);
+    const size_t want = sizeof OH264_SONAME - 1u;
+    if (nul && (size_t)(nul - s) == want && memcmp(s, OH264_SONAME, want) == 0) {
+        q->matched = true;
+    }
+    return 1;
+}
+
+static bool oh264_has_expected_soname(const void *symbol) {
+    if (!symbol) return false;
+    Oh264SonameQuery q = { .symbol = (uintptr_t)symbol, .found = false, .matched = false };
+    dl_iterate_phdr(oh264_soname_visit, &q);
+    return q.found && q.matched;
+}
+
+/* Check the mapped DT_SONAME of a user- or distro-supplied library before
+ * calling any codec function. Takes ownership of `lib` on failure. */
+static bool oh264_bind_supplied(bool (*bind)(void *, void *), void *ctx, void *lib) {
+    if (!lib) return false;
+    void *sym = dlsym(lib, "WelsGetCodecVersionEx");
+    if (!oh264_has_expected_soname(sym)) {
+        dlclose(lib);
+        return false;
+    }
+    return bind(ctx, lib);
+}
+
 /* `bind` takes ownership of `lib` and must dlclose it on failure. */
 static bool oh264_load_default_linux(bool (*bind)(void *, void *), void *ctx) {
     const char *override = getenv("BLOOD_OPENH264_PATH");
     if (override && *override) {
-        return bind(ctx, dlopen(override, RTLD_NOW | RTLD_LOCAL));
+        return oh264_bind_supplied(bind, ctx, dlopen(override, RTLD_NOW | RTLD_LOCAL));
     }
     const char *iso = getenv("ISOCAST_OPENH264");
     if (iso && *iso) {
         if (iso[0] != '/') return false;
-        return bind(ctx, dlopen(iso, RTLD_NOW | RTLD_LOCAL));
+        return oh264_bind_supplied(bind, ctx, dlopen(iso, RTLD_NOW | RTLD_LOCAL));
     }
 #if OH264_HAS_CISCO_BUILD
     const char *home = getenv("HOME");
@@ -292,11 +397,7 @@ static bool oh264_load_default_linux(bool (*bind)(void *, void *), void *ctx) {
         free(path);
     }
 #endif
-    static const char *const names[] = {"libopenh264.so.8", "libopenh264.so.7", "libopenh264.so"};
-    for (size_t i = 0; i < sizeof names / sizeof names[0]; ++i) {
-        if (bind(ctx, dlopen(names[i], RTLD_NOW | RTLD_LOCAL))) return true;
-    }
-    return false;
+    return oh264_bind_supplied(bind, ctx, dlopen(OH264_SONAME, RTLD_NOW | RTLD_LOCAL));
 }
 
 #endif /* __linux__ */

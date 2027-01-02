@@ -8,6 +8,7 @@ layout(binding = 4) uniform sampler2D maskBase;
 layout(location = 0) out vec4 color;
 layout(std430, binding = 0) readonly buffer Pixels { uint8_t pixels[]; };
 layout(std430, binding = 1) readonly buffer Chroma { uint8_t chroma[]; };
+layout(constant_id = 0) const uint ENABLE_RESAMPLE = 1u;
 
 uint word(uint i) {
     return uint(pixels[i]) | (uint(pixels[i + 1]) << 8);
@@ -322,11 +323,21 @@ vec4 key_pixel(vec4 c, uint mode, vec4 key_color, vec4 key_range, vec4 key_adjus
     return clamp(vec4(adjust_color(rgb, key_adjust), c.a * keep * limits.w), 0.0, 1.0);
 }
 
+vec2 clamp_inside_crop(vec2 st, vec4 bounds, vec2 dims) {
+    vec2 a = bounds.xy;
+    vec2 b = bounds.xy + bounds.zw;
+    vec2 lo = min(a, b);
+    vec2 hi = max(a, b);
+    vec2 half_texel = 0.5 / max(dims, vec2(1.0));
+    vec2 mid = 0.5 * (lo + hi);
+    return clamp(st, min(lo + half_texel, mid), max(hi - half_texel, mid));
+}
+
 vec4 read_picture(vec2 st, float screen_x) {
     vec4 col;
     if (l.kind == 0) col = l.solid;
-    else if (l.kind == 1 || l.kind == 6) col = samplePlane(st, false);
-    else if (l.kind == 2 || l.kind == 3) col = vec4(decodeYuv(st), 1);
+    else if (l.kind == 1 || l.kind == 6) col = samplePlane(clamp_inside_crop(st, l.crop, vec2(float(l.width), float(l.height))), false);
+    else if (l.kind == 2 || l.kind == 3) col = vec4(decodeYuv(clamp_inside_crop(st, l.crop, vec2(float(l.width), float(l.height)))), 1);
     else if (l.kind == 4) col = vec4(vec3(clamp((screen_x - .5) / max(l.canvas.x - 1, 1.0), 0.0, 1.0)), 1);
     else col = vec4(pattern(st), 1);
     return col;
@@ -730,14 +741,89 @@ vec4 sample_canvas(vec2 st, vec2 dims, vec4 bounds) {
     return vec4(c.rgb / max(c.a, 1e-6), c.a);
 }
 
+vec3 decodeYuvPoint(vec2 st) {
+    ivec2 ysz = ivec2(l.width, l.height);
+    ivec2 csz = max(ysz / 2, ivec2(1));
+    vec2 uv_c = clamp(st, 0.0, 1.0);
+    vec3 code = vec3(
+        fetchPixel(ivec2(floor(uv_c * vec2(ysz))), ysz, false).r,
+        fetchPixel(ivec2(floor(uv_c * vec2(csz))), csz, true).rg
+    );
+    float factor = l.kind == 3 ? 4.0 : 1.0;
+    vec3 v = l.fullRange != 0 ? (code - factor * vec3(0, 128, 128)) / (l.kind == 3 ? 1023.0 : 255.0)
+                              : (code / factor - vec3(16, 128, 128)) / vec3(219, 224, 224);
+    vec4 m = l.matrix == 2 ? vec4(1.4020, -.34413629, -.71413629, 1.7720)
+           : l.matrix == 3 ? vec4(1.4746, -.16455313, -.57135313, 1.8814)
+                           : vec4(1.5748, -.18732427, -.46812427, 1.8556);
+    return clamp(v.x + vec3(m.x * v.z, dot(m.yz, v.yz), m.w * v.y), 0.0, 1.0);
+}
+
+vec4 tap_layer_premul(vec2 t, vec2 size, vec2 tap_lo, vec2 tap_hi, bool is_canvas, bool src_premul, bool yuv_point) {
+    vec2 tc = clamp(t, tap_lo, tap_hi);
+    if (is_canvas) return canvas_load(tc, size);
+    if (l.kind == 1 || l.kind == 6) {
+        vec4 c = fetchPixel(ivec2(tc), ivec2(l.width, l.height), false);
+        return src_premul ? c : vec4(c.rgb * c.a, c.a);
+    }
+    vec2 uvt = (tc + 0.5) / size;
+    return vec4(yuv_point ? decodeYuvPoint(uvt) : decodeYuv(uvt), 1.0);
+}
+
+// Resample a filtered canvas or direct texture surface (rcode: 1 point, 2 bicubic,
+// 3 lanczos, 4 area with reach > 0.5), returning premultiplied RGBA.
+// Uses a single nested loop and one tap_layer_premul call site so software
+// Vulkan drivers (lavapipe) do not inline fetchPixel/decodeYuv multiple times.
+vec4 resample_layer(vec2 at, vec2 reach, vec2 size, vec2 tap_lo, vec2 tap_hi, uint rcode, bool is_canvas, bool src_premul) {
+    bool is_point = rcode == 1u;
+    bool is_area = rcode == 4u;
+    bool yuv_point = is_point && !is_canvas && (l.kind == 2 || l.kind == 3);
+    int taps = rcode == 3u ? 3 : 2;
+    float method = rcode == 3u ? 3.0 : 2.0;
+    vec2 lo = at - reach, hi = at + reach;
+    vec2 texels = at - 0.5;
+    vec2 base = floor(texels);
+    vec2 f = texels - base;
+    vec2 first = is_point ? floor(at) : (is_area ? floor(lo) : base + float(1 - taps));
+    vec2 total = max(ceil(hi) - first, vec2(1.0));
+    ivec2 count = is_point ? ivec2(1)
+                : (is_area ? clamp(ivec2(min(total, vec2(64.0))), ivec2(1), ivec2(64)) : ivec2(2 * taps));
+    bool wide_x = is_area && total.x > 64.0;
+    bool wide_y = is_area && total.y > 64.0;
+    vec2 stride = max(hi - lo, vec2(1e-6)) / vec2(count);
+    vec4 sum = vec4(0.0);
+    float weight = 0.0;
+    for (int j = 0; j < count.y; ++j) {
+        float y = wide_y ? floor(lo.y + (float(j) + 0.5) * stride.y) : (first.y + float(j));
+        float wy = is_point ? 1.0
+                 : (is_area ? (wide_y ? stride.y : (min(y + 1.0, hi.y) - max(y, lo.y)))
+                            : kernel_weight(float(j + 1 - taps) - f.y, method));
+        for (int i = 0; i < count.x; ++i) {
+            float x = wide_x ? floor(lo.x + (float(i) + 0.5) * stride.x) : (first.x + float(i));
+            float wx = is_point ? 1.0
+                     : (is_area ? (wide_x ? stride.x : (min(x + 1.0, hi.x) - max(x, lo.x)))
+                                : kernel_weight(float(i + 1 - taps) - f.x, method));
+            float w = wx * wy;
+            sum += tap_layer_premul(vec2(x, y), size, tap_lo, tap_hi, is_canvas, src_premul, yuv_point) * w;
+            weight += w;
+        }
+    }
+    vec4 c = sum / max(weight, 1e-6);
+    if (is_point || is_area) return c;
+    float alpha = clamp(c.a, 0.0, 1.0);
+    return vec4(clamp(c.rgb, 0.0, alpha), alpha);
+}
+
 void main() {
     uint flags = l.flags;
-    if ((flags & 4096u) != 0u) {
+    // Filter-stage passes always bind the ENABLE_RESAMPLE == 0 pipeline, so
+    // resample pipelines drop filter_stage completely at specialization time.
+    if (ENABLE_RESAMPLE == 0u && (flags & 4096u) != 0u) {
         color = filter_stage(effects[l.fxIndex].stage, gl_FragCoord.xy);
         return;
     }
     vec2 local_uv = uv;
     vec2 dims = l.dst.zw;
+    vec2 raw_pic_uv = local_uv;
     vec2 picture_uv = local_uv;
     float inset = 1.0;
     if ((flags & 128u) != 0u) {
@@ -748,14 +834,49 @@ void main() {
         if ((1.0 - edges.z) * dims.x <= 0.001) edges.z = 1e9;
         if ((1.0 - edges.w) * dims.y <= 0.001) edges.w = 1e9;
         inset = window_coverage(local_uv, edges);
-        picture_uv = clamp((local_uv - rect.xy) / max(rect.zw, 1e-8), 0.0, 1.0);
+        raw_pic_uv = (local_uv - rect.xy) / max(rect.zw, 1e-8);
+        picture_uv = clamp(raw_pic_uv, 0.0, 1.0);
+    }
+    uint rcode = ENABLE_RESAMPLE != 0u ? ((flags >> 14u) & 7u) : 0u;
+    vec2 dst_uv = vec2(0.0);
+    if (ENABLE_RESAMPLE != 0u && rcode == 4u) {
+        dst_uv = fwidth(l.crop.xy + raw_pic_uv * l.crop.zw);
     }
     vec2 st = l.crop.xy + picture_uv * l.crop.zw;
-    vec4 col;
-    if ((flags & 1024u) != 0u) col = sample_canvas(st, effects[l.fxIndex].stage.head.yz, l.crop);
-    else col = read_picture(st, gl_FragCoord.x);
-
     bool premul_in = (flags & 9216u) == 8192u;
+    vec4 col;
+    bool is_canvas = (flags & 1024u) != 0u;
+    bool do_resample = false;
+    vec2 rsize = vec2(0.0), r_at = vec2(0.0), r_reach = vec2(0.0), r_lo = vec2(0.0), r_hi = vec2(0.0);
+    if (ENABLE_RESAMPLE != 0u && rcode != 0u && (is_canvas || l.kind == 1 || l.kind == 2 || l.kind == 3 || l.kind == 6)) {
+        rsize = is_canvas ? effects[l.fxIndex].stage.head.yz : vec2(float(l.width), float(l.height));
+        if (rsize.x >= 1.0 && rsize.y >= 1.0) {
+            vec2 a = l.crop.xy * rsize;
+            vec2 b = (l.crop.xy + l.crop.zw) * rsize;
+            r_lo = clamp(floor(min(a, b) + 0.0001), vec2(0.0), rsize - 1.0);
+            r_hi = clamp(max(r_lo, ceil(max(a, b) - 0.0001) - 1.0), vec2(0.0), rsize - 1.0);
+            r_at = clamp(st * rsize, r_lo + 0.5, r_hi + 0.5);
+            r_reach = clamp(0.5 * dst_uv * rsize, vec2(0.0), rsize);
+            if (rcode == 4u && r_reach.x <= 0.5 && r_reach.y <= 0.5) {
+                // Reuse the existing bilinear path below (no duplicate samplePlane/decodeYuv).
+                st = r_at / rsize;
+            } else {
+                do_resample = true;
+            }
+        } else {
+            do_resample = true;
+        }
+    }
+    if (ENABLE_RESAMPLE != 0u && do_resample) {
+        col = (inset > 0.0 && rsize.x >= 1.0 && rsize.y >= 1.0)
+            ? resample_layer(r_at, r_reach, rsize, r_lo, r_hi, rcode, is_canvas, premul_in)
+            : vec4(0.0);
+        premul_in = true;
+    } else if (is_canvas) {
+        col = sample_canvas(st, effects[l.fxIndex].stage.head.yz, l.crop);
+    } else {
+        col = read_picture(st, gl_FragCoord.x);
+    }
     // Uniform for the draw. Ordinary layers need only the decoded sample
     // and the pipeline's premultiplied blend equation.
     if ((flags & 3839u) == 0u && l.radius <= 0.0) {

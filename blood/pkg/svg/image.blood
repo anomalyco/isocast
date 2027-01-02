@@ -1,0 +1,454 @@
+/// Bounded embedded `data:` raster `<image>` decoder and renderer (`caps: []`, zero `unsafe`).
+/// Accepts only `data:image/{png,jpeg,jpg,gif}` (base64 or percent-encoded) and blocks
+/// every external URL, file path, and non-raster URI without performing any I/O.
+namespace svg
+
+priv const MAX_EMBEDDED_IMAGES: u64 = 128
+priv const MAX_IMAGE_DATA_BYTES: u64 = 12 * 1024 * 1024
+priv const MAX_IMAGE_DIM: u32 = 4096
+priv const MAX_IMAGE_PIXELS: u64 = 16_777_216
+priv const MAX_IMAGE_CHUNKS: u64 = 4096
+priv const MAX_TOTAL_IMAGE_BYTES: u64 = 128 * 1024 * 1024
+priv const MAX_IMAGE_JPEG_SCANS: u64 = 64
+priv const MAX_IMAGE_BBOX_PROBES: u64 = 128
+priv const MAX_IMAGE_PROBE_BYTES: u64 = 16 * 1024 * 1024
+priv const IMAGE_SCRATCH_SLACK: u64 = 1024 * 1024
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn is_allowed_raster_mime(data: [u8], mime: Span) -> bool {
+    span_eq_ascii_lower(data, mime, "image/png") ||
+    span_eq_ascii_lower(data, mime, "image/jpeg") ||
+    span_eq_ascii_lower(data, mime, "image/jpg") ||
+    span_eq_ascii_lower(data, mime, "image/gif")
+}
+
+/// Parses a `data:image/{png,jpeg,jpg,gif}[;...][;base64],<payload>` URI into raw bytes.
+/// Returns `.None` for any external URL, file path, `data:image/svg+xml`, or malformed/oversized URI.
+priv fn decode_raster_data_uri(data: [u8], raw: Span) -> Option<Vec<u8>> {
+    let s = trim_span(data, raw)
+    if s.len() < 6u64 || !span_starts_with_lower(data, s, "data:") { return .None }
+    let comma = std.bytes.find_byte(data, s.start + 5u64, s.end, ',')
+    if comma >= s.end { return .None }
+    let meta = Span { start: s.start + 5u64, end: comma }
+    let semi = std.bytes.find_byte(data, meta.start, meta.end, ';')
+    let mime_end = if semi < meta.end { semi } else { meta.end }
+    let mime = trim_span(data, Span { start: meta.start, end: mime_end })
+    if !is_allowed_raster_mime(data, mime) { return .None }
+
+    let is_b64 = false
+    let p = mime_end
+    while p < meta.end {
+        if data[p] == ';' { p += 1u64 }
+        let ps = p
+        while p < meta.end && data[p] != ';' { p += 1u64 }
+        let param = trim_span(data, Span { start: ps, end: p })
+        if span_eq_ascii_lower(data, param, "base64") { is_b64 = true }
+    }
+
+    let pay_start = comma + 1u64
+    let pay_end = s.end
+    if pay_start >= pay_end { return .None }
+    if is_b64 {
+        // Strip ASCII whitespace (SVG exports commonly wrap base64 lines at 76 chars).
+        let raw_len = pay_end - pay_start
+        // Upper bound: 4 base64 chars -> 3 bytes; reject absurdly huge payloads before allocating.
+        let max_b64 = (MAX_IMAGE_DATA_BYTES / 3u64) * 4u64 + 4u64
+        let clean: Vec<u8> = Vec.with_capacity<u8>(std.num.min(raw_len, max_b64))
+        for i in pay_start..pay_end {
+            let c = data[i]
+            if is_xml_ws(c) { continue }
+            if clean.len() >= max_b64 { return .None }
+            clean.push(c)
+        }
+        if clean.is_empty() { return .None }
+        // Pad unpadded base64 if length mod 4 is 2 or 3.
+        let rem = clean.len() & 3u64
+        if rem == 1u64 { return .None }
+        if rem == 2u64 { clean.push('='); clean.push('=') }
+        else if rem == 3u64 { clean.push('=') }
+        let dec = std.enc.base64_decode_vec(clean.view_of(), .Standard) ?? return .None
+        if dec.is_empty() || dec.len() > MAX_IMAGE_DATA_BYTES { return .None }
+        .Some(move dec)
+    } else {
+        let out: Vec<u8> = Vec.with_capacity<u8>(std.num.min(pay_end - pay_start, MAX_IMAGE_DATA_BYTES))
+        let i = pay_start
+        while i < pay_end {
+            if out.len() >= MAX_IMAGE_DATA_BYTES { return .None }
+            let c = data[i]
+            if c == '%' && i + 2u64 < pay_end {
+                if hex_nibble(data[i + 1u64]) is .Some(hi) {
+                    if hex_nibble(data[i + 2u64]) is .Some(lo) {
+                        out.push((hi << 4) | lo)
+                        i += 3u64
+                        continue
+                    }
+                }
+            }
+            out.push(c)
+            i += 1u64
+        }
+        if out.is_empty() { return .None }
+        .Some(move out)
+    }
+}
+
+/// Rejects progressive JPEGs with more than `MAX_IMAGE_JPEG_SCANS` SOS scans before decoding.
+priv fn jpeg_scans_within_limit(bytes: [u8]) -> bool {
+    if bytes.len < 4u64 || bytes[0] != 0xffu8 || bytes[1] != 0xd8u8 { return true }
+    let i: u64 = 2
+    let scans: u64 = 0
+    while i + 1u64 < bytes.len {
+        while i < bytes.len && bytes[i] != 0xffu8 { i += 1u64 }
+        while i < bytes.len && bytes[i] == 0xffu8 { i += 1u64 }
+        if i >= bytes.len { break }
+        let marker = bytes[i]
+        i += 1u64
+        if marker == 0xd9u8 { break }
+        if marker == 0x00u8 || (marker >= 0xd0u8 && marker <= 0xd8u8) || marker == 0x01u8 { continue }
+        if i + 2u64 > bytes.len { break }
+        let seg_len = std.bytes.load_u16_be(bytes, i).to_u64()
+        if seg_len < 2u64 || seg_len > bytes.len - i { break }
+        i += seg_len
+        if marker == 0xdau8 {
+            scans += 1u64
+            if scans > MAX_IMAGE_JPEG_SCANS { return false }
+            while i + 1u64 < bytes.len {
+                if bytes[i] != 0xffu8 { i += 1u64; continue }
+                let nb = bytes[i + 1u64]
+                if nb == 0x00u8 || (nb >= 0xd0u8 && nb <= 0xd7u8) { i += 2u64; continue }
+                if nb == 0xffu8 { i += 1u64; continue }
+                break
+            }
+        }
+    }
+    true
+}
+
+priv fn premul_rgba_in_place(mut px: Vec<u8>) {
+    let s = px.slice_mut(0, px.len())
+    let i: u64 = 0
+    while i + 4u64 <= s.len {
+        let a = s[i + 3u64].to_u32()
+        if a == 0u32 {
+            s[i] = 0u8; s[i + 1u64] = 0u8; s[i + 2u64] = 0u8
+        } else if a < 255u32 {
+            s[i] = div255(s[i].to_u32() * a).to_u8()
+            s[i + 1u64] = div255(s[i + 1u64].to_u32() * a).to_u8()
+            s[i + 2u64] = div255(s[i + 2u64].to_u32() * a).to_u8()
+        }
+        i += 4u64
+    }
+}
+
+/// Conservative upper bound on peak live bytes during `image.decode` (decoded RGBA8 output
+/// plus codec-specific scratch buffers and `raw` input bytes).
+priv fn image_decode_peak_bytes(fmt: image.Format, iw: u64, ih: u64, raw_len: u64) -> u64 {
+    let dec = iw.saturating_mul(ih).saturating_mul(4u64)
+    match fmt {
+        // RGBA16 inflated scanlines (up to 8 B/px + Adam7 filter bytes) + RGBA8 output + IDAT spill + raw.
+        .Png => dec.saturating_mul(3u64)
+            .saturating_add(ih.saturating_mul(8u64))
+            .saturating_add(raw_len.saturating_mul(2u64))
+            .saturating_add(IMAGE_SCRATCH_SLACK),
+        // Progressive 4-component JPEG (16x16 MCU): i16 coeffs (8 B/px) + u8 planes (4 B/px) + RGBA8 (4 B/px).
+        .Jpeg => {
+            let mw = ((iw.saturating_add(15u64)) >> 4).saturating_mul(16u64)
+            let mh = ((ih.saturating_add(15u64)) >> 4).saturating_mul(16u64)
+            mw.saturating_mul(mh).saturating_mul(16u64)
+                .saturating_add(raw_len)
+                .saturating_add(IMAGE_SCRATCH_SLACK)
+        }
+        // GIF indexed frame + canvas + RGBA8 output.
+        _ => dec.saturating_mul(3u64)
+            .saturating_add(raw_len)
+            .saturating_add(IMAGE_SCRATCH_SLACK),
+    }
+}
+
+/// Resolves `<image>` `(width, height)` from optional explicit attributes and intrinsic `(dw, dh)`.
+priv fn resolve_image_dims(w_opt: Option<f64>, h_opt: Option<f64>, dw: u64, dh: u64) -> Option<(f64, f64)> {
+    if dw == 0u64 || dh == 0u64 { return .None }
+    let (w, h): (f64, f64) = match (w_opt, h_opt) {
+        (.Some(wv), .Some(hv)) => (wv, hv),
+        (.Some(wv), .None) => (wv, wv * (dh.to_f64() / dw.to_f64())),
+        (.None, .Some(hv)) => (hv * (dw.to_f64() / dh.to_f64()), hv),
+        (.None, .None) => (dw.to_f64(), dh.to_f64()),
+    }
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 { return .None }
+    .Some((w, h))
+}
+
+/// Computes an `<image>` element's user-space bounding box for `compute_subtree_bbox`,
+/// probing the embedded `data:` header (without decoding pixels) when `width` or `height`
+/// is omitted, bounded by `MAX_IMAGE_BBOX_PROBES`, `MAX_IMAGE_PROBE_BYTES`, and `bbox_cmds`.
+priv fn compute_image_bbox(
+    doc: [u8], attrs: [XmlAttr], ref_w: f64, ref_h: f64,
+    mut bbox_cmds: u64, mut ctx: Context,
+) -> Option<BBox> {
+    let x = attr_len(doc, attrs, "x", ref_w, 0.0)
+    let y = attr_len(doc, attrs, "y", ref_h, 0.0)
+    if !x.is_finite() || !y.is_finite() { return .None }
+    let w_opt = opt_attr_len(doc, attrs, "width", ref_w)
+    let h_opt = opt_attr_len(doc, attrs, "height", ref_h)
+    if w_opt is .Some(wv) { if wv <= 0.0 { return .None } }
+    if h_opt is .Some(hv) { if hv <= 0.0 { return .None } }
+    if w_opt is .Some(wv) && h_opt is .Some(hv) {
+        return .Some(BBox { valid: true, min_x: x, min_y: y, max_x: x + wv, max_y: y + hv })
+    }
+    let .Some(href_sp) = find_href_attr(doc, attrs) else { return .None }
+    let hlen = href_sp.len()
+    if ctx.image_bbox_probes >= MAX_IMAGE_BBOX_PROBES ||
+       ctx.image_probe_bytes > MAX_IMAGE_PROBE_BYTES ||
+       hlen > MAX_IMAGE_PROBE_BYTES - ctx.image_probe_bytes {
+        return .None
+    }
+    ctx.image_bbox_probes += 1u64
+    ctx.image_probe_bytes += hlen
+    if !charge_bbox_commands(mut ctx.path_commands, mut bbox_cmds, std.num.max(1u64, attr_bytes_cost(hlen))) {
+        return .None
+    }
+    let .Some(raw) = decode_raster_data_uri(doc, href_sp) else { return .None }
+    let caps = image.Caps { max_pixels: MAX_IMAGE_PIXELS, max_chunks: MAX_IMAGE_CHUNKS }
+    let .Ok(hdr) = (try image.inspect(raw.view_of(), caps)) else { return .None }
+    let fmt_ok = match hdr.format {
+        .Png | .Jpeg | .Gif => true,
+        _ => false,
+    }
+    if !fmt_ok || hdr.w == 0u32 || hdr.h == 0u32 || hdr.w > MAX_IMAGE_DIM || hdr.h > MAX_IMAGE_DIM {
+        return .None
+    }
+    let .Some((w, h)) = resolve_image_dims(w_opt, h_opt, hdr.w.to_u64(), hdr.h.to_u64()) else { return .None }
+    .Some(BBox { valid: true, min_x: x, min_y: y, max_x: x + w, max_y: y + h })
+}
+
+priv fn decode_image_drop_raw(move raw: Vec<u8>, caps: image.Caps) -> Option<image.Image> {
+    (try image.decode(raw.view_of(), caps)).ok()
+}
+
+/// Blits `px` (whose byte length is already charged to `ctx.layer_bytes` by the caller)
+/// and drops `px` before returning `(layered, layer_base)` so the caller can release
+/// `ctx.layer_bytes` before running `pop_composite_layer`.
+priv fn blit_decoded_image(
+    doc: [u8], events: [XmlEvent], event_attrs: [XmlAttr], attrs: [XmlAttr],
+    cur_frame: ViewportFrame, st: RenderState, elem_meta: StateMeta,
+    clip_idx: Option<u64>, mask_idx: Option<u64>, filter_idx: Option<u64>,
+    x: f64, y: f64, w: f64, h: f64, dw: u64, dh: u64, move px: Vec<u8>,
+    use_depth: u64, mut canvas: Canvas, mut ctx: Context,
+) -> (bool, u64) {
+    let par = find_attr(doc, attrs, "preserveAspectRatio")
+    let fit_tf = compute_viewbox_tf(doc, par, 0.0, 0.0, dw.to_f64(), dh.to_f64(), w, h)
+    let img_to_user = tf_mul(tf_translate(x, y), fit_tf)
+    let img_to_dev = tf_mul(st.transform, img_to_user)
+    let .Some(dev_to_img) = img_to_dev.invert() else { return (false, 0u64) }
+    if !dev_to_img.is_finite() { return (false, 0u64) }
+
+    let ix0 = x + fit_tf.e
+    let iy0 = y + fit_tf.f
+    let ix1 = ix0 + dw.to_f64() * fit_tf.a
+    let iy1 = iy0 + dh.to_f64() * fit_tf.d
+    let (rx0, ry0, rx1, ry1) = if elem_meta.overflow is .Visible {
+        (ix0, iy0, ix1, iy1)
+    } else {
+        (std.f64.max(x, ix0), std.f64.max(y, iy0), std.f64.min(x + w, ix1), std.f64.min(y + h, iy1))
+    }
+    let has_draw_rect = rx1 > rx0 && ry1 > ry0
+    if !has_draw_rect && filter_idx is .None { return (false, 0u64) }
+
+    let elem_op = st.group_opacity
+    let s_bb = BBox { valid: true, min_x: x, min_y: y, max_x: x + w, max_y: y + h }
+    let s_clip_idx = clip_idx
+    let s_frame = cur_frame
+    if s_clip_idx is .Some(ci) && filter_idx is .None {
+        if try_fast_clip_rect(
+            doc, events, event_attrs, ci, s_bb, st.transform,
+            cur_frame.ref_w, cur_frame.ref_h, cur_frame.clip,
+            canvas.width, canvas.height, 0, mut ctx,
+        ) is .Some(fr) {
+            s_clip_idx = .None
+            s_frame = ViewportFrame { clip: fr, ..cur_frame }
+            if fr.x0 >= fr.x1 || fr.y0 >= fr.y1 { return (false, 0u64) }
+        }
+    }
+
+    // Charge clipped destination-pixel sampling work and constrain the rasterizer to that exact rect.
+    // Keep empty-source separate from over-budget: an off-screen image with a filter (e.g. feFlood)
+    // still runs its effect layer over transparent input.
+    let paint_opt: Option<(ClipRect, u64)> = if has_draw_rect {
+        let draw_bb = BBox { valid: true, min_x: rx0, min_y: ry0, max_x: rx1, max_y: ry1 }
+        clipped_bbox_paint_rect(draw_bb, st.transform, s_frame.clip, canvas.width, canvas.height)
+    } else {
+        .None
+    }
+    if paint_opt is .Some((_, paint_bytes)) {
+        if !charge_layer_work(paint_bytes.saturating_mul(4u64), mut ctx) {
+            ctx.image_warning = true
+            return (false, 0u64)
+        }
+    } else if filter_idx is .None {
+        return (false, 0u64)
+    }
+
+    let s_has_fx = (s_clip_idx is .Some) || (mask_idx is .Some) || (filter_idx is .Some)
+    let layer_base = ctx.layers.len()
+    let layered = if s_has_fx {
+        push_effect_layer(LayerEffect {
+            opacity: elem_op, clip_idx: s_clip_idx, mask_idx, filter_idx,
+            bbox: s_bb, ctm: st.transform,
+            ref_w: cur_frame.ref_w, ref_h: cur_frame.ref_h,
+            clip_rect: s_frame.clip, use_depth,
+        }, mut canvas, mut ctx)
+    } else {
+        false
+    }
+    if paint_opt is .Some((paint_clip, _)) {
+        let draw_op = if layered { 1.0 } else { elem_op }
+        let bilinear = !elem_meta.image_nearest
+        build_rect_path(mut ctx.path, rx0, ry0, rx1 - rx0, ry1 - ry0, 0.0, 0.0)
+        let track = ctx.layers.len() > 0 || !ctx.active_masks.is_empty() ||
+                    !ctx.active_patterns.is_empty() || !ctx.active_markers.is_empty()
+        if track { ctx.raster_sc.min_y = canvas.height; ctx.raster_sc.max_y = 0u64 }
+        raster_fill_pixmap_clipped(
+            mut canvas, ctx.path, st.transform, .NonZero,
+            px.view_of(), dw, dh, dev_to_img, draw_op,
+            false, bilinear, paint_clip, mut ctx.raster_sc,
+        )
+        ctx.stats.fills += 1u64
+        if track && ctx.raster_sc.min_y < ctx.raster_sc.max_y {
+            if ctx.raster_sc.min_y < ctx.dirty_min { ctx.dirty_min = ctx.raster_sc.min_y }
+            if ctx.raster_sc.max_y > ctx.dirty_max { ctx.dirty_max = ctx.raster_sc.max_y }
+        }
+    }
+    (layered, layer_base)
+}
+
+priv fn render_image_element(
+    doc: [u8], events: [XmlEvent], event_attrs: [XmlAttr], attrs: [XmlAttr],
+    vp: Viewport, cur_frame: ViewportFrame,
+    st: RenderState, elem_meta: StateMeta,
+    clip_idx: Option<u64>, mask_idx: Option<u64>, filter_idx: Option<u64>,
+    use_depth: u64, mut canvas: Canvas, mut ctx: Context,
+) {
+    if !st.visible { return }
+    let .Some(href_sp) = find_href_attr(doc, attrs) else { return }
+    // B2: charge every attempt (including failed URI decodes) before scanning/decoding the URI.
+    if ctx.image_count >= MAX_EMBEDDED_IMAGES || ctx.layer_work_bytes >= MAX_RENDER_LAYER_WORK_BYTES {
+        ctx.image_warning = true
+        return
+    }
+    ctx.image_count += 1u64
+    if !charge_layer_work(std.num.max(href_sp.len(), 256u64), mut ctx) {
+        ctx.image_warning = true
+        return
+    }
+
+    let x = attr_len(doc, attrs, "x", cur_frame.ref_w, 0.0)
+    let y = attr_len(doc, attrs, "y", cur_frame.ref_h, 0.0)
+    let w_opt = opt_attr_len(doc, attrs, "width", cur_frame.ref_w)
+    let h_opt = opt_attr_len(doc, attrs, "height", cur_frame.ref_h)
+    if w_opt is .Some(wv) { if wv <= 0.0 { return } }
+    if h_opt is .Some(hv) { if hv <= 0.0 { return } }
+    if !x.is_finite() || !y.is_finite() { return }
+
+    let .Some(raw) = decode_raster_data_uri(doc, href_sp) else {
+        ctx.image_warning = true
+        return
+    }
+
+    // Probe header and reserve conservative codec-specific peak (output + decoder scratch + raw)
+    // before decoding. Cumulative charges are applied upfront and retained on decode failure (B2).
+    let caps = image.Caps { max_pixels: MAX_IMAGE_PIXELS, max_chunks: MAX_IMAGE_CHUNKS }
+    let .Ok(hdr) = (try image.inspect(raw.view_of(), caps)) else {
+        ctx.image_warning = true
+        return
+    }
+    let fmt_ok = match hdr.format {
+        .Png | .Jpeg | .Gif => true,
+        _ => false,
+    }
+    if !fmt_ok || hdr.w == 0u32 || hdr.h == 0u32 || hdr.w > MAX_IMAGE_DIM || hdr.h > MAX_IMAGE_DIM {
+        ctx.image_warning = true
+        return
+    }
+    let iw = hdr.w.to_u64()
+    let ih = hdr.h.to_u64()
+    let .Some((w, h)) = resolve_image_dims(w_opt, h_opt, iw, ih) else { return }
+    let dec_bytes = iw.saturating_mul(ih).saturating_mul(4u64)
+    let peak_bytes = image_decode_peak_bytes(hdr.format, iw, ih, raw.len())
+    let work_charge = std.num.max(peak_bytes, MIN_LAYER_WORK_BYTES)
+    let live_limit = fx_live_limit(ctx)
+    if ctx.layer_bytes > live_limit || peak_bytes > live_limit - ctx.layer_bytes ||
+       ctx.layer_alloc_bytes > MAX_RENDER_LAYER_ALLOC_BYTES ||
+       peak_bytes > MAX_RENDER_LAYER_ALLOC_BYTES - ctx.layer_alloc_bytes ||
+       ctx.image_bytes_decoded > MAX_TOTAL_IMAGE_BYTES ||
+       dec_bytes > MAX_TOTAL_IMAGE_BYTES - ctx.image_bytes_decoded ||
+       ctx.layer_work_bytes > MAX_RENDER_LAYER_WORK_BYTES ||
+       work_charge > MAX_RENDER_LAYER_WORK_BYTES - ctx.layer_work_bytes {
+        ctx.image_warning = true
+        return
+    }
+    if hdr.format is .Jpeg && !jpeg_scans_within_limit(raw.view_of()) {
+        ctx.image_warning = true
+        return
+    }
+    ctx.image_bytes_decoded += dec_bytes
+    ctx.layer_alloc_bytes += peak_bytes
+    ctx.layer_work_bytes += work_charge
+    evict_pools_for(peak_bytes, live_limit, mut ctx)
+
+    let .Some(decoded) = decode_image_drop_raw(move raw, caps) else {
+        ctx.image_warning = true
+        return
+    }
+    if decoded.w == 0u32 || decoded.h == 0u32 ||
+       decoded.pixels.len() != decoded.w.to_u64() * decoded.h.to_u64() * 4u64 {
+        ctx.image_warning = true
+        return
+    }
+    let dw = decoded.w.to_u64()
+    let dh = decoded.h.to_u64()
+    let px = move decoded.pixels
+    let live_px_bytes = px.len()
+    premul_rgba_in_place(mut px)
+
+    // B2: keep decoded RGBA charged to `ctx.layer_bytes` while alive (including during `push_effect_layer`),
+    // then release immediately after `blit_decoded_image` drops `px` and before `pop_composite_layer`.
+    ctx.layer_bytes = ctx.layer_bytes.saturating_add(live_px_bytes)
+    let (layered, layer_base) = blit_decoded_image(
+        doc, events, event_attrs, attrs, cur_frame, st, elem_meta,
+        clip_idx, mask_idx, filter_idx, x, y, w, h, dw, dh, move px,
+        use_depth, mut canvas, mut ctx,
+    )
+    ctx.layer_bytes = if live_px_bytes <= ctx.layer_bytes { ctx.layer_bytes - live_px_bytes } else { 0u64 }
+    if layered && ctx.layers.len() > layer_base {
+        pop_composite_layer(doc, events, event_attrs, vp, mut canvas, mut ctx)
+    }
+}
+
+test "SVG embedded data: PNG renders and external image hrefs are blocked" {
+    let src = image.Image { w: 2u32, h: 2u32, pixels: [
+        255u8, 0, 0, 255,   0, 255, 0, 255,
+        0, 0, 255, 255,     255, 255, 0, 255,
+    ] }
+    let png = image.png_encode(src)?
+    let b64 = std.enc.base64_str(png.view_of(), .Standard)
+    let doc = "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><image width='4' height='4' image-rendering='pixelated' href='data:image/png;base64,${b64}'/></svg>"
+    let out = render_bounded(doc, 0, 0, 8192)?
+    assert !out.image_warning
+    assert out.surface.pixels[0] == 255u8 && out.surface.pixels[1] == 0u8
+    assert out.surface.pixels[3 * 4 + 1] == 255u8 && out.surface.pixels[3 * 4] == 0u8
+    assert out.surface.pixels[(3 * 4) * 4 + 2] == 255u8
+
+    // External file/http and data:image/svg+xml are blocked and emit image_warning.
+    let ext = render_bounded(
+        b"<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><image width='4' height='4' href='file:///etc/passwd'/><image width='4' height='4' href='http://127.0.0.1:9/a.png'/><image width='4' height='4' href='../a.png'/></svg>",
+        0, 0, 8192,
+    )?
+    assert ext.image_warning
+    assert ext.surface.pixels[3] == 0u8
+}

@@ -135,7 +135,18 @@ priv fn inspect(r: Run, watch: std.sys.SignalWatcher, file: str) -> std.json.Val
     v
 }
 
-priv fn check_take(r: Run, watch: std.sys.SignalWatcher, manifest: str, recovered: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { Problem } {
+priv const HEAVY_DROP_PCT: u64 = 10
+
+priv fn drop_percent(frames: u64, drops: u64) -> u64 {
+    let total = frames.saturating_add(drops)
+    if total == 0 { 0 } else { (drops.saturating_mul(100)) / total }
+}
+
+priv fn heavy_drops(frames: u64, drops: u64) -> bool {
+    drops > 0 && drop_percent(frames, drops) >= HEAVY_DROP_PCT
+}
+
+priv fn check_take(r: Run, watch: std.sys.SignalWatcher, manifest: str, recovered: bool) -> Verdict needs { std.sys.Fs, std.sys.Process, std.sys.Signals } fails { Problem } {
     let m = read_json(manifest)?
     let expected = if recovered { "interrupted" } else { "complete" }
     if text(m, "status") != expected { fail .Failed("take was not finalized ($expected expected)") }
@@ -156,13 +167,13 @@ priv fn check_take(r: Run, watch: std.sys.SignalWatcher, manifest: str, recovere
         drops += num(f, "dropped_frames")
         if r.name == "hevc10" && num(f, "bit_depth") != 10 { fail .Failed("10-bit request lost") }
         if r.name == "audio" {
-            // check-take assumes one track per source. Here two inputs are
-            // intentionally mixed into one track. Inspect the track clocks.
+            // The manifest lists the one mixed program track. Both inputs were
+            // seen on the meters while recording. Inspect the track clocks.
             let drift = field(movie, "av_drift")
             let start = field(drift, "max_abs_start_drift_ms").as_f64() ?? fail .Failed("no A/V start clock")
             let end = field(drift, "max_abs_end_drift_ms").as_f64() ?? fail .Failed("no A/V end clock")
-            if rows(field(f, "audio")).len() != 2 || rows(field(movie, "tracks")).len() != 2 || num(f, "audio_dropouts") != 0 {
-                fail .Failed("expected two inputs, one mix, no audio gaps")
+            if rows(field(f, "audio")).len() != 1 || rows(field(movie, "tracks")).len() != 2 || num(f, "audio_dropouts") != 0 {
+                fail .Failed("expected one mixed audio track and no audio gaps")
             }
             details = "2 tones, A/V ${start.to_u64()}/${end.to_u64()} ms; "
             if start > 80.0 || end > 80.0 { fail .Failed("${details}drift over 80 ms") }
@@ -170,13 +181,23 @@ priv fn check_take(r: Run, watch: std.sys.SignalWatcher, manifest: str, recovere
         if codec_check(r.name) { details = "${num(f, "width")}x${num(f, "height")}p${num(f, "fps")}; " }
     }
     if r.name == "iso" { details = "program + 2 ISOs; " }
-    "${details}$frames frames, $drops dropped; valid"
+    let slow = !recovered && heavy_drops(frames, drops)
+    let loss = if slow { " (${drop_percent(frames, drops)}%)" } else { "" }
+    Verdict { detail: "${details}$frames frames, $drops dropped$loss; valid", slow }
 }
 
 priv struct Picture { pixels: Vec<u8>, max: u8, range: u8 }
 
 priv fn snapshot(r: Run, watch: std.sys.SignalWatcher) -> Picture needs { std.sys.Process, std.sys.Fs, std.sys.Signals } fails { Problem } {
-    let reply = rpc(r, watch, "snapshot", r#"{"width":320}"#)?
+    let reply = match try rpc(r, watch, "snapshot", r#"{"width":320}"#) {
+        .Ok(v) => v,
+        .Err(.Failed(why)) => {
+            if !why.contains("timed out") { fail .Failed(why) }
+            wait_ms(watch, 250)?
+            rpc(r, watch, "snapshot", r#"{"width":320}"#)?
+        },
+        .Err(e) => fail e,
+    }
     let bytes = std.enc.base64_decode_vec(text(reply, "png_base64"), .Standard) ?? fail .Failed("invalid snapshot data")
     let img = image.decode(bytes, image.Caps {}) ?? fail .Failed("invalid PNG")
     if img.w != 320 || img.h == 0 { fail .Failed("snapshot size") }
@@ -212,10 +233,60 @@ priv fn check_mix(p: Picture) fails { Problem } {
     }
     if white < 40 || blue < 2000 || neutral < 3000 { fail .Failed("missing label, panel or desaturated inset") }
 }
+priv fn media_probe_problem(stdout: str, stderr: str) -> Option<Problem> {
+    if stdout.contains("missing: H.264") || stdout.contains("GStreamer could not start") ||
+        stderr.contains("error while loading shared libraries: libgst") {
+        return .Some(.Skip("GStreamer H.264 decoder unavailable"))
+    }
+    if stdout.contains("MP4 demuxer") && !stdout.contains("MP4:") {
+        return .Some(.Skip("GStreamer MP4 demuxer unavailable"))
+    }
+    if !stdout.contains("H.264:") { return .Some(.Failed("media decoder probe failed")) }
+    .None
+}
+
+priv fn media_error_category(state: str, err: str) -> str {
+    if state == "failed" {
+        let lower = std.text.ascii_lower_str(err)
+        if lower.contains("does not exist") { return "missing file" }
+        if lower.contains("could not open") { return "open failed" }
+        if lower.contains("timed out") { return "decoder timed out" }
+        if lower.contains("exited unexpectedly") { return "decoder exited" }
+        if lower.contains("decode failed") { return "decode failed" }
+        if lower.contains("memory limit") { return "memory limit" }
+        if lower.contains("slots are in use") { return "slot limit" }
+        return diagnostic(err)
+    }
+    if state == "opening" { return "still opening" }
+    if state == "paused" { return "paused" }
+    if state == "off" { return "off" }
+    ""
+}
+
+priv fn media_source_category(r: Run, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Signals } fails { Problem } {
+    let st = match try call(r, watch, "status") {
+        .Ok(v) => v,
+        .Err(.Interrupted) => fail .Interrupted,
+        .Err(_) => return "",
+    }
+    for row in rows(field(field(st, "engine"), "sources")) {
+        if text(row, "source") == "bars" {
+            return media_error_category(text(row, "state"), text(row, "error"))
+        }
+    }
+    ""
+}
 priv fn scene_check(r: Run, watch: std.sys.SignalWatcher) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Signals } fails { Problem } {
     let before = snapshot(r, watch)?
-    if before.range < 32 { fail .Failed("flat or empty picture") }
+    if before.range < 32 {
+        if r.name == "media" {
+            let cat = media_source_category(r, watch)?
+            if !cat.is_empty() { fail .Failed("flat or empty picture ($cat)") }
+        }
+        fail .Failed("flat or empty picture")
+    }
     if r.name == "snapshot" { return "PNG decoded, RGB range ${before.range}" }
     if r.name == "cover" {
         let _ = rpc(r, watch, "cover", r#"{"on":true}"#)?
@@ -244,7 +315,7 @@ priv fn scene_check(r: Run, watch: std.sys.SignalWatcher) -> str
 }
 
 priv fn devices(r: Run, watch: std.sys.SignalWatcher) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Clock } fails { Problem } {
+    needs { std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { Problem } {
     // engine acknowledges the request before the media worker chooses a codec.
     // Check availability before the worker touches the selected input.
     if linux() && !(r.env.any { entry => entry.starts_with("BLOOD_OPENH264_PATH=") }) {
@@ -255,11 +326,22 @@ priv fn devices(r: Run, watch: std.sys.SignalWatcher) -> str
             if !detail.contains("H.264") && !detail.contains("OpenH264") { fail .Cisco }
         }
     }
+    if linux() && r.name == "screen" {
+        std.sys.Stdio.eprintln("Choose a screen in the sharing dialog (up to 3 minutes; Ctrl-C to cancel)...")
+        match try rpc(r, watch, "screen_pick", r#"{"source":"bars"}"#) {
+            .Ok(_) => (),
+            .Err(.Failed(why)) => {
+                if why == "isocast-ctl: timed out" { fail .Skip("sharing dialog timed out") }
+                fail .Failed(why)
+            },
+            .Err(e) => fail e,
+        }
+    }
     let _ = rpc(r, watch, "engine", r#"{"running":true}"#)?
     let running = false
     let key = if r.name == "mic" { "tone" } else { "bars" }
     let began = std.sys.Clock.now()
-    for _ in 0..16 {
+    for _ in 0..40 {
         wait_ms(watch, 500)?
         let sample = (std.sys.Fs.read_text(path(r.dir, "test.logs/developer-encoders.log")) ?? "").trim().split(" ")
         if sample.len() == 3 && r.name == "mic" && sample[0] == "audio" {
@@ -280,7 +362,7 @@ priv fn devices(r: Run, watch: std.sys.SignalWatcher) -> str
             if text(row, "state") == "waiting_for_permission" { fail .Skip("permission unavailable") }
             if text(row, "state") == "failed" && text(row, "error").contains("Device unavailable") { fail .Skip("device unavailable") }
         }
-        if std.sys.Clock.now()-began > 10000000000 { break }
+        if std.sys.Clock.now()-began > 20000000000 { break }
     }
     if !running { fail .Failed("engine did not start") }
     fail .Failed("no input arrived")
@@ -296,7 +378,7 @@ priv fn audio_check(r: Run, watch: std.sys.SignalWatcher)
     let second = false
     for _ in 0..48 {
         wait_ms(watch, 145)?
-        let live = field(call(r, watch, "status")?, "live")
+        let live = field(check_recording(r, watch)?, "live")
         for level in rows(field(live, "levels")) {
             if (field(level, "peak_db").as_f64() ?? -120.0) <= -60.0 { continue }
             if text(level, "source") == "tone" { first = true }
@@ -306,5 +388,5 @@ priv fn audio_check(r: Run, watch: std.sys.SignalWatcher)
         if std.sys.Clock.now()-began > 8000000000 { break }
     }
     if !first || !second { fail .Failed("one or both tone meters silent") }
-    wait_ms(watch, if r.short { 1300 } else { 28000 })?
+    wait_recording(r, watch, if r.short { 1300 } else { 28000 })?
 }

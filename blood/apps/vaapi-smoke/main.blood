@@ -23,6 +23,75 @@ priv struct Report {
 @derive(std.Show, Copy)
 priv enum Failure { Options, Open, Bank, Submit, Drain, Packet, Mux, File, Verify }
 
+priv struct Note { stage: str = "open", rc: str = "", err: str = "", frame: u32 = 0 }
+priv struct Snap { status: Option<i32> = .None, diag: Option<codec.vaapi.Diagnostics> = .None }
+
+priv fn hex_u32(v: u32) -> str {
+    if v == 0 { return "0x0" }
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let n = v
+    let out = ""
+    while n != 0 {
+        let d = digits[(n & 15).to_u64()]
+        out = "$d$out"
+        n = n >> 4
+    }
+    "0x$out"
+}
+
+priv fn join_plus(mut out: str, label: str) {
+    out = if out.is_empty() { label.clone() } else { "$out+$label" }
+}
+
+priv fn format_coded(d: codec.vaapi.Diagnostics) -> str {
+    if !d.has_coded { return "none" }
+    let nals = ""
+    for t in d.nal_types {
+        nals = if nals.is_empty() { "$t" } else { "$nals,$t" }
+    }
+    if d.nals_truncated { nals = if nals.is_empty() { "..." } else { "$nals,..." } }
+    let off = if d.bit_offset != 0 { " bit_offset=${d.bit_offset}" } else { "" }
+    let bad = if d.bad_segment { " bad_seg=1" } else { "" }
+    "${d.segments} seg ${d.coded_bytes}B status=${hex_u32(d.segment_status)}$off$bad nals=[$nals]"
+}
+
+priv fn format_detail(note: Note, snap: Snap) -> str {
+    let parts = ""
+    if snap.status is .Some(code) { parts = "va_status=$code" }
+    let step = note.stage.clone()
+    let frame = note.frame
+    let has_va_step = false
+    if snap.diag is .Some(d) && d.step != "none" {
+        step = d.step.clone()
+        frame = d.frame
+        has_va_step = true
+    }
+    parts = if parts.is_empty() { "step=$step" } else { "$parts, step=$step" }
+    let zero_status = match snap.status { .None => true, .Some(c) => c == 0 }
+    if !note.err.is_empty() && (zero_status || !has_va_step) { parts = "$parts, err=${note.err}" }
+    if snap.status.is_some() { parts = "$parts, frame=$frame" }
+    if !note.rc.is_empty() { parts = "$parts, rc=${note.rc}" }
+    if snap.diag is .Some(d) {
+        parts = "$parts, entry=${d.entry}, packed=${hex_u32(d.packed)}, coded=${d.coded_width}x${d.coded_height}"
+        if d.ctu != 0 {
+            let caps = ""
+            if d.has_block_sizes { join_plus(mut caps, "sizes") }
+            if d.has_features { join_plus(mut caps, "features") }
+            if caps.is_empty() { caps = "none" }
+            let tools = ""
+            if d.amp { join_plus(mut tools, "amp") }
+            if d.sao { join_plus(mut tools, "sao") }
+            if d.cu_qp_delta { join_plus(mut tools, "cuqp") }
+            if d.smoothing { join_plus(mut tools, "smooth") }
+            if d.low_delay_b { join_plus(mut tools, "ldb") }
+            if tools.is_empty() { tools = "none" }
+            parts = "$parts, ctu=${d.ctu}, caps=$caps, tools=$tools"
+        }
+        parts = "$parts, first_coded=${format_coded(d)}"
+    }
+    " ($parts)"
+}
+
 priv fn options(args: [str], move dir: str) -> Options fails { Failure } {
     let o = Options { out: dir }
     let i = 0u64
@@ -79,7 +148,7 @@ priv fn pattern(mut y: Vec<u8>, stride: u32, step: u32, index: u32) {
     }
 }
 
-priv fn open(mut c: codec.VideoConfig) -> codec.VideoSession needs { codec.VideoEncoder } fails { Failure } {
+priv fn open(mut c: codec.VideoConfig, mut note: Note) -> codec.VideoSession needs { codec.VideoEncoder } fails { Failure } {
     let kbps = if c.format == .P010 { 20000u32 } else { 8000u32 }
     let peak = if c.format == .P010 { 30000u32 } else { 16000u32 }
     for profile in [100u32, 77, 66] {
@@ -88,16 +157,17 @@ priv fn open(mut c: codec.VideoConfig) -> codec.VideoSession needs { codec.Video
         for mode in [codec.RateControl.Cbr { kbps }, codec.RateControl.Cqp { qp_i: 22, qp_p: 24, qp_b: 26 },
                      codec.RateControl.Vbr { target_kbps: kbps, max_kbps: peak }] {
             c.control = mode
+            note.rc = match mode { .Cbr { .. } => "cbr", .Cqp { .. } => "cqp", _ => "vbr" }
             match try codec.VideoEncoder.open(c) {
-                .Ok(s) => return move s,
-                .Err(_) => {},
+                .Ok(s) => { note.err = ""; return move s },
+                .Err(e) => { note.err = "$e" },
             }
         }
     }
     fail .Open
 }
 
-priv fn run(o: Options, pass: u32, mut profile: str, mut status: Option<i32>) -> ResultRow
+priv fn run(o: Options, pass: u32, mut profile: str, mut note: Note, mut snap: Snap) -> ResultRow
     needs { std.sys.Fs, mediaio.Storage, codec.VideoEncoder, codec.vaapi.Sys, codec.vaapi.Scope,
             frame.dmabuf.Registry } fails { Failure } {
     let ten = pass == 2
@@ -108,14 +178,20 @@ priv fn run(o: Options, pass: u32, mut profile: str, mut status: Option<i32>) ->
     if pass != 0 { c.codec = .Hevc }
     if ten { c.format = .P010 }
     let bank = 5300u16
+    note.stage = "alloc_bank"
     frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(bank, 6, w, h, c.format, c.color)) ?? fail .Bank
     defer { frame.dmabuf.Registry.free_bank(bank) ?? () }
-    let session = open(mut c)?
+    note.stage = "open"
+    let session = open(mut c, mut note)?
     defer codec.VideoEncoder.close(move session)
-    errdefer { status = .Some(codec.vaapi.last_status(session)) }
+    errdefer {
+        snap.status = .Some(codec.vaapi.last_status(session))
+        snap.diag = codec.vaapi.last_diagnostics(session)
+    }
     if pass == 0 {
         profile = match c.profile { 100 => "H.264 High", 77 => "H.264 Main", _ => "H.264 Constrained Baseline" }
     }
+    note.stage = "open_file"
     std.sys.Fs.make_dir_all(o.out) ?? fail .File
     let path = std.path.join(o.out, "vaapi-$pass-${std.perf.now_ns()}.mp4")
     let file = mediaio.Storage.open(path, .{ mode: .CreateNew }) ?? fail .File
@@ -135,6 +211,9 @@ priv fn run(o: Options, pass: u32, mut profile: str, mut status: Option<i32>) ->
     let total = 0u64
     let start = std.perf.now_ns()
     for i in 0u32..frames {
+        note.frame = i
+        note.err = ""
+        note.stage = "write_surface"
         let token = frame.Token.new(bank, (i % 6).to_u16(), i + 1)
         frame.dmabuf.Registry.activate(token) ?? fail .Bank
         pattern(mut y, stride, if ten { 2 } else { 1 }, i)
@@ -143,23 +222,37 @@ priv fn run(o: Options, pass: u32, mut profile: str, mut status: Option<i32>) ->
         let surface = frame.SurfaceDesc { width: w, height: h, format: c.format, color: c.color,
             token, pts: i.to_i64() * 2352000, duration: 2352000, epoch: 1,
             flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+        note.stage = "submit"
         codec.VideoEncoder.submit(mut session, surface,
-            codec.SubmitOptions { force_keyframe: i == 60, track: 1 }) ?? fail .Submit
-        if i + 1 == frames { codec.VideoEncoder.flush(mut session) ?? fail .Drain }
-        while (codec.VideoEncoder.poll(mut session) ?? fail .Drain) is .Some(p) {
+            codec.SubmitOptions { force_keyframe: i == 60, track: 1 }) catch {
+            e => { note.err = "$e"; fail .Submit },
+        }
+        if i + 1 == frames {
+            note.stage = "flush"
+            codec.VideoEncoder.flush(mut session) catch { e => { note.err = "$e"; fail .Drain } }
+        }
+        loop {
+            note.stage = "poll"
+            let next = codec.VideoEncoder.poll(mut session) catch { e => { note.err = "$e"; fail .Drain } }
+            let .Some(p) = next else { break }
             defer codec.VideoEncoder.release_packet(p.token)
+            note.stage = "read_packet"
             let data = Vec.filled(p.len, 0u8)
             if p.len == 0 || codec.vaapi.read_packet(p.token, mut data) != p.len { fail .Packet }
             if p.kind == .Config {
+                note.stage = "mux_config"
                 if !movies.is_empty() { fail .Mux }
                 let entry = mp4.video_entry(if pass == 0 { .H264 } else { .Hevc },
                     w.to_u16(), h.to_u16(), data, mp4.Options.default()) ?? fail .Mux
                 let track = mp4.Track { video: true, timescale: 60, entry, skip: 0, fragment_shift: 0 }
                 movies.push(mp4.begin(.Isw2, .Mp4, 0, [move track], mut ops) ?? fail .Mux)
             } else {
+                note.stage = "check_packet"
                 if movies.is_empty() || p.dts != count.to_i64() * 2352000 || p.pts != p.dts { fail .Packet }
+                note.stage = "verify_keyframe"
                 if (count == 0 || count == 60) && p.kind != .Key { fail .Verify }
                 if p.kind == .Key { keys += 1 }
+                note.stage = "mux_sample"
                 let sample = mp4.SampleMeta { track_id: 1, payload_id: pending.len(), len: p.len.to_u32(),
                     dts: count.to_u64(), duration: 1, sync: p.kind == .Key, cto: 0, epoch: 1 }
                 pending.push(move data)
@@ -167,17 +260,21 @@ priv fn run(o: Options, pass: u32, mut profile: str, mut status: Option<i32>) ->
                 total += p.len
                 count += 1
             }
-            if !ops.is_empty() { apply(mut file, mut ops, mut pending)? }
+            if !ops.is_empty() { note.stage = "write_file"; apply(mut file, mut ops, mut pending)? }
         }
+        note.stage = "release_surface"
         while codec.vaapi.released_surface(session) is .Some(t) {
             frame.dmabuf.Registry.deactivate(t) ?? fail .Bank
             released += 1
         }
     }
+    note.stage = "drain_count"
     if count != frames || released != frames || movies.is_empty() { fail .Drain }
+    note.stage = "finalize"
     movies[0].finalize(mut ops) ?? fail .Mux
     apply(mut file, mut ops, mut pending)?
     let ns = std.num.max(1u64, std.perf.now_ns() - start)
+    note.stage = "verify_header"
     let header = [0u8; 36]
     if (mediaio.Storage.read_at(file, 0, mut header) ?? fail .File) != 36 ||
         header[4..12] != b"ftypmp42" || header[32..36] != b"isw2" { fail .Verify }
@@ -220,12 +317,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
                 if (pass == 0 && !caps.video.contains(.H264)) || (pass == 1 && !caps.video.contains(.Hevc)) ||
                     (pass == 2 && (!o.uhd || !caps.ten_bit)) { continue }
                 let profile = if pass == 0 { "H.264" } else if pass == 1 { "HEVC Main" } else { "HEVC Main10" }
-                let status: Option<i32> = .None
-                match try run(o, pass, mut profile, mut status) {
+                let note = Note {}
+                let snap = Snap {}
+                match try run(o, pass, mut profile, mut note, mut snap) {
                     .Ok(row) => report.results.push(move row),
                     .Err(e) => {
-                        let detail = if status is .Some(code) { " (va_status=$code)" } else { "" }
-                        report.errors.push("$profile: $e$detail")
+                        report.errors.push("$profile: $e${format_detail(note, snap)}")
                     },
                 }
             }
@@ -263,4 +360,19 @@ test "bounded counts and moving NV12 and P010 luma" {
     let ten = Vec.filled(768, 0u8)
     pattern(mut ten, 384, 2, 0)
     assert ten[0] == 0 && ten[1] == 16 && ten[193] == 47 && ten[385] == 16
+    assert hex_u32(0) == "0x0" && hex_u32(0x0100001a) == "0x100001a"
+    let d = codec.vaapi.Diagnostics {
+        step: "enqueue", frame: 0, entry: "EncSlice", packed: 7, ctu: 32,
+        coded_width: 1920, coded_height: 1088,
+        has_block_sizes: false, has_features: false, low_delay_b: false,
+        amp: true, sao: false, cu_qp_delta: true, smoothing: false,
+        has_coded: true, bad_segment: false, segments: 1,
+        segment_status: 0x0100001a, bit_offset: 0, coded_bytes: 14,
+        nal_types: [19u8], nals_truncated: false,
+    }
+    let msg = format_detail(Note { stage: "submit", rc: "cbr", err: "Error.Fault", frame: 4 },
+        Snap { status: .Some(24), diag: .Some(move d) })
+    assert msg == " (va_status=24, step=enqueue, frame=0, rc=cbr, entry=EncSlice, packed=0x7, coded=1920x1088, ctu=32, caps=none, tools=amp+cuqp, first_coded=1 seg 14B status=0x100001a nals=[19])"
+    let open_msg = format_detail(Note { stage: "open", rc: "vbr", err: "Error.Disabled", frame: 0 }, Snap {})
+    assert open_msg == " (step=open, err=Error.Disabled, rc=vbr)"
 }

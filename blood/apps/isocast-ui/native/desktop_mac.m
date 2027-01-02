@@ -41,6 +41,8 @@ enum {
     LOOK_VERTICAL = 4096u,
     LOOK_READY = 8192u,
     LOOK_PALETTE = 16384u,
+    LOOK_CHAT = 32768u,
+    LOOK_REMOTE = 65536u,
 };
 
 static int g_out = -1;
@@ -418,18 +420,20 @@ static void updates_start(void) {
     else if ([what isEqual:@"menu dock-mixer"]) on = (g_look & LOOK_MIXER) != 0;
     else if ([what isEqual:@"menu dock-transitions"]) on = (g_look & LOOK_TRANSITIONS) != 0;
     else if ([what isEqual:@"menu dock-controls"]) on = (g_look & LOOK_CONTROLS) != 0;
+    else if ([what isEqual:@"menu dock-chat"]) on = (g_look & LOOK_CHAT) != 0;
     else if ([what isEqual:@"menu dock-vertical"]) on = (g_look & LOOK_VERTICAL) != 0;
     else if ([what hasPrefix:@"layout "]) on = [what substringFromIndex:7].integerValue == (NSInteger)g_layout;
     item.state = on ? NSControlStateValueOn : NSControlStateValueOff;
     if ([what isEqual:@"menu palette"] && (g_look & LOOK_PALETTE)) return YES;
     if (g_look & LOOK_MODAL) return NO;
+    if ((g_look & LOOK_REMOTE) && ([what isEqual:@"menu accounts"] || [what isEqual:@"menu projectors"] || [what isEqual:@"menu optimize"] || [what isEqual:@"menu permissions"])) return NO;
     if ([what isEqual:@"menu source-props"]) return (g_look & LOOK_SELECTED) != 0;
     if ([what isEqual:@"menu remove-source"]) return (g_look & LOOK_SELECTED) != 0 && (g_look & LOOK_READY) != 0;
     if ([what isEqual:@"menu add-scene"] || [what isEqual:@"menu add-source"] || [what isEqual:@"menu add-cue"]) return (g_look & LOOK_READY) != 0;
     if ((g_look & LOOK_LOCKED) &&
         ([what isEqual:@"menu edit"] || [what isEqual:@"menu dock-scenes"] ||
          [what isEqual:@"menu dock-sources"] || [what isEqual:@"menu dock-mixer"] ||
-         [what isEqual:@"menu dock-controls"] || [what isEqual:@"menu dock-vertical"])) return NO;
+         [what isEqual:@"menu dock-controls"] || [what isEqual:@"menu dock-chat"] || [what isEqual:@"menu dock-vertical"])) return NO;
     return YES;
 }
 @end
@@ -529,6 +533,7 @@ static NSMenu *menu_docks(void) {
     menu_say(menu, @"Audio Mixer", @"menu dock-mixer", @"", 0);
     menu_say(menu, @"Scene Transitions", @"menu dock-transitions", @"", 0);
     menu_say(menu, @"Controls", @"menu dock-controls", @"", 0);
+    menu_say(menu, @"Chat", @"menu dock-chat", @"", 0);
     [menu addItem:NSMenuItem.separatorItem];
     menu_say(menu, @"Extra Canvas", @"menu dock-vertical", @"", 0);
     return menu;
@@ -538,6 +543,8 @@ static NSMenu *menu_tools(void) {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Tools"];
     menu_say(menu, @"Auto-Configuration Wizard\u2026", @"menu optimize", @"", 0);
     menu_say(menu, @"Add Cue\u2026", @"menu add-cue", @"", 0);
+    menu_say(menu, @"Accounts\u2026", @"menu accounts", @"", 0);
+    menu_say(menu, @"Chat\u2026", @"menu chat", @"", 0);
     menu_say(menu, @"Permissions\u2026", @"menu permissions", @"", 0);
     menu_say(menu, @"Hotkeys\u2026", @"menu hotkeys", @"", 0);
     menu_say(menu, @"Diagnostics\u2026", @"menu diagnostics", @"", 0);

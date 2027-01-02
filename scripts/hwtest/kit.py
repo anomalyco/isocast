@@ -92,6 +92,15 @@ def pack(opts):
             aac(stage)
             shutil.copyfile(ROOT / "packaging/linux/CISCO_H264_LICENSE.txt", stage / "CISCO_H264_LICENSE.txt")
             shutil.copyfile(HERE / "cisco.sh", stage / "cisco.sh")
+            # isocastd-blood invokes sibling isocast-ui --x11-pick for its X11
+            # fallback when no ScreenCast portal is available.
+            picker = stage / "isocast-ui"
+            picker.write_bytes(
+                b'#!/bin/sh\n'
+                b'if [ "$#" -ne 1 ] || [ "$1" != --x11-pick ]; then exit 2; fi\n'
+                b'exec "${0%/*}/hwprobe" --x11-pick\n'
+            )
+            picker.chmod(0o755)
         for name in names:
             shutil.copy(binary / (name + SUFFIX), stage)
         for name in ["LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES"]:

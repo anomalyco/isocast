@@ -12,6 +12,7 @@ priv const MAX_FILES: u64 = 18
 priv struct Router {
     canvas_count: u64 = 0, hub: codec.hub.Hub, audio: Set<frame.Token>, wire_audio: u64 = 0, disk: bool = false, live: bool = false,
     clean_from: i64 = 0, archive_from: i64 = 0, stream: u64 = 0, audio_shift: i64 = 0, program: bool = true, iso: bool = false, lost: u64 = 0, forced: u64 = 0,
+    main_rec_mask: u16 = 1, main_rec_emitted: u64 = 0, main_rec_has_last: bool = false, main_rec_last_pts: i64 = 0,
 }
 
 priv fn recycle(mut route: Router, token: frame.Token, network: bool)
@@ -42,8 +43,14 @@ priv fn send_packet(b: Bridge, mut route: Router, sink: u64, p: frame.PacketDesc
     if dest >= WARM { let _ = route.hub.ack(sink, p.token); return }
     if !audio && sink == PROGRAM && !route.program { recycle(mut route, p.token, false); return }
     let base = if route.program { STREAM } else { EXTRA }
-    let item = Sample { track, slot: if audio { gen } else { (p.track >> 3).to_u64() }, token: p.token, len: p.len, pts: if audio && sink == STREAM { p.pts+route.audio_shift } else { p.pts }, epoch: p.epoch, key: p.kind is .Key,
-        config: p.kind is .Config, audio, archive: sink == ARCHIVE, monitor: dest >= MONITOR, portrait: dest == PORTRAIT, output: if dest >= MONITOR { dest-MONITOR } else { dest.saturating_sub(base) } }
+    let audio_canvas_mask = if !audio { 1u16 } else if sink == PROGRAM { route.main_rec_mask } else if sink >= ISO_AUDIO { 0u16 } else { 1u16 }
+    let item = Sample { track: track.to_u32(), slot: if audio { gen } else { (p.track >> 3).to_u64() }, token: p.token, len: p.len, pts: if audio && sink == STREAM { p.pts+route.audio_shift } else { p.pts }, epoch: p.epoch, key: p.kind is .Key,
+        config: p.kind is .Config, audio, archive: sink == ARCHIVE, monitor: dest >= MONITOR, portrait: dest == PORTRAIT, output: if dest >= MONITOR { dest-MONITOR } else { dest.saturating_sub(base) }, audio_canvas_mask }
+    if audio && sink == PROGRAM && !item.config && route.disk {
+        route.main_rec_emitted += 1
+        route.main_rec_has_last = true
+        route.main_rec_last_pts = p.pts
+    }
     if audio { let _ = route.audio.insert(p.token) }
     if dest == STREAM || dest == ARCHIVE || dest == PORTRAIT || dest >= MONITOR {
         if sink >= MONITOR || item.config || (if audio { route.live } else if sink == PORTRAIT { (p.track & 4) != 0 } else { (p.track & 2) != 0 }) {
@@ -312,11 +319,33 @@ priv fn submit(mut e: Encoder, token: frame.Token, pts: i64, duration: i64, epoc
         fail fault("${Host.label(.Video)} submit: ${Host.label(.Status)} $code")
     }
     e.retried = true
-    let next = Codecs.reopen_video(e.video, e.config, e.software, SURFACES.to_u32()) ?? fail fault("${Host.label(.Video)} restart")
+    let next = Codecs.reopen_video(e.video, e.config, e.software, SURFACES.to_u32()) catch {
+        err => fail fault("${Host.label(.Video)} restart: $err (initial ${Host.label(.Status)} $code)"),
+    }
     codec.VideoEncoder.close(std.mem.replace(mut e.video, move next))
-    codec.VideoEncoder.submit(mut e.video, desc, codec.SubmitOptions { force_keyframe: true, track: e.destinations }) ?? fail fault("${Host.label(.Video)} retry")
+    let again = try codec.VideoEncoder.submit(mut e.video, desc, codec.SubmitOptions { force_keyframe: true, track: e.destinations })
+    if again is .Err(err) {
+        let retry_code = Codecs.last_status(e.video)
+        if retry_code > 0x4f480000 && retry_code <= 0x4f480033 { retry_code = 0 }
+        fail fault(retry_fault(Host.label(.Video), Host.label(.Status), code, retry_code, err))
+    }
     e.restarted = code
     e.synthetic = synthetic
+}
+
+priv fn retry_fault(video: str, status: str, initial: i32, retry: i32, err: codec.Error) -> str {
+    if retry != 0 && retry != initial { return "$video retry: $status $retry (initial $status $initial)" }
+    if retry != 0 { return "$video retry: $status $retry" }
+    "$video retry: $err (initial $status $initial)"
+}
+
+test "encoder retry fault keeps underlying driver status" {
+    assert retry_fault("Linux video encoder", "driver status", 24, 24, .Fault) ==
+        "Linux video encoder retry: driver status 24"
+    assert retry_fault("Linux video encoder", "driver status", 24, 18, .Fault) ==
+        "Linux video encoder retry: driver status 18 (initial driver status 24)"
+    assert retry_fault("Linux video encoder", "driver status", 24, 0, .Fault) ==
+        "Linux video encoder retry: Error.Fault (initial driver status 24)"
 }
 
 test "stream rate_control selects CBR or VBR without padding recordings or streamless replay" {

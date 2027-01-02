@@ -587,9 +587,32 @@ static bool extension(X509 *x,int nid,const char *value) {
 }
 // Public helpers request only self-signed leaves. The internal issuer path
 // also constructs short-lived chains for offline verification tests.
-int blood_tlsx_generate(bool ed,bool ca,int lifetime,const uint8_t *issuer,size_t in,
-                        const uint8_t *secret,size_t sn,uint8_t *cert,size_t cap,
-                        uint8_t *key,size_t kn,unsigned *written) {
+static bool valid_san_list(const uint8_t *p,size_t n) {
+    if (!p || !n || n>512) return false;
+    size_t i=0;
+    while (i<n) {
+        size_t start=i;
+        while (i<n && p[i]!=',') i++;
+        size_t len=i-start;
+        const uint8_t *tok=p+start;
+        if (len==13 && !memcmp(tok,"DNS:localhost",13)) {
+            /* allowed */
+        } else if (len>3 && len<=48 && !memcmp(tok,"IP:",3)) {
+            for (size_t j=3;j<len;j++) {
+                uint8_t c=tok[j];
+                bool ok=(c>='0' && c<='9') || (c>='a' && c<='f') || (c>='A' && c<='F') || c=='.' || c==':';
+                if (!ok) return false;
+            }
+        } else {
+            return false;
+        }
+        if (i<n) { i++; if (i==n) return false; }
+    }
+    return true;
+}
+static int generate_cert(bool ed,bool ca,bool server_eku,const char *san,int lifetime,
+                         const uint8_t *issuer,size_t in,const uint8_t *secret,size_t sn,
+                         uint8_t *cert,size_t cap,uint8_t *key,size_t kn,unsigned *written) {
     ERR_clear_error();
     int rc=TX_INTERNAL;
     X509 *x=X509_new(), *parent=certificate(issuer,in);
@@ -607,7 +630,8 @@ int blood_tlsx_generate(bool ed,bool ca,int lifetime,const uint8_t *issuer,size_
         || !X509_set_issuer_name(x,X509_get_subject_name(parent?parent:x))
         || !extension(x,NID_basic_constraints,ca?"critical,CA:TRUE":"critical,CA:FALSE")
         || !extension(x,NID_key_usage,ca?"critical,keyCertSign":"critical,digitalSignature")
-        || (!ca && !extension(x,NID_subject_alt_name,"DNS:localhost,IP:127.0.0.1,IP:::1"))) goto end;
+        || (server_eku && !extension(x,NID_ext_key_usage,"serverAuth"))
+        || (!ca && !extension(x,NID_subject_alt_name,san))) goto end;
     EVP_PKEY *signing=signer?signer:k;
     if (X509_sign(x,signing,EVP_PKEY_id(signing)==EVP_PKEY_ED25519?NULL:EVP_sha256())<=0) goto end;
     int len=i2d_X509(x,NULL);
@@ -621,4 +645,23 @@ end:
     EVP_PKEY_free(k); EVP_PKEY_free(signer);
     X509_free(x); X509_free(parent);
     return result(rc);
+}
+int blood_tlsx_generate(bool ed,bool ca,int lifetime,const uint8_t *issuer,size_t in,
+                        const uint8_t *secret,size_t sn,uint8_t *cert,size_t cap,
+                        uint8_t *key,size_t kn,unsigned *written) {
+    return generate_cert(ed,ca,false,"DNS:localhost,IP:127.0.0.1,IP:::1",lifetime,issuer,in,secret,sn,cert,cap,key,kn,written);
+}
+int blood_tlsx_generate_san(int lifetime,const uint8_t *san,size_t san_len,
+                            uint8_t *cert,size_t cap,uint8_t *key,size_t kn,unsigned *written) {
+    if (lifetime<=0 || lifetime>86400*30) return TX_CONFIG;
+    char buf[513];
+    if (!san_len) {
+        const char *def="DNS:localhost,IP:127.0.0.1,IP:::1";
+        memcpy(buf,def,strlen(def)+1);
+    } else {
+        if (!valid_san_list(san,san_len)) return TX_CONFIG;
+        memcpy(buf,san,san_len);
+        buf[san_len]=0;
+    }
+    return generate_cert(false,false,true,buf,lifetime,NULL,0,NULL,0,cert,cap,key,kn,written);
 }

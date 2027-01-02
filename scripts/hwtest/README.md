@@ -43,8 +43,9 @@ Only `--devices` enables the requested live inputs. No installed settings are ne
 
 The first line counts passes over attempted checks. Skips are separate.
 Software encoding is labeled. CPU is a sample of daemon use across all
-cores. Dropped frames are evidence to compare between machines; the test
-does not impose a universal performance threshold. Movie inspection checks
+cores. Dropped frames are evidence to compare between machines; a valid take
+that drops 10% or more of its frames is marked `SLOW` instead of `PASS`,
+without counting as a failure. Movie inspection checks
 the container and sample tables. A/V drift compares track clocks. Device
 checks report received frame size and approximate capture rate, or the
 active input channel count and sample rate.

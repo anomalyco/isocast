@@ -76,7 +76,50 @@ priv fn clean(raw: str, seeds: [str], cap: u64) -> str {
     if result.is_empty() { "no message" } else { result }
 }
 
-priv fn log_lines(r: Run, filename: str, kind: str, json: bool) -> str needs { std.sys.Fs } {
+// Keep bracketed codenames and "/" model separators from the system pci.ids
+// database (e.g. "[Radeon 8050S / 8060S Graphics]") while still scrubbing
+// seeds, paths, URLs, and sensitive tokens.
+priv fn clean_pci_label(raw: str, seeds: [str], cap: u64) -> str {
+    if raw.len() > 1024 { return "oversize diagnostic omitted" }
+    let line = raw.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let result = ""
+    for word in line.split(" ") {
+        if word.is_empty() { continue }
+        let item = ""
+        if word == "/" {
+            item = "/"
+        } else if word.starts_with("/") || word.ends_with("/") || word.contains("//") || word.contains("\\") {
+            if result.len()+9 > cap { result.push("..."); break }
+            if !result.is_empty() { result.push(" ") }
+            result.push("redacted")
+            break
+        } else {
+            let bad = word.split("/").any { part =>
+                let bare = part.replace("[", "").replace("]", "")
+                !bare.is_empty() && sensitive(bare, seeds)
+            }
+            if bad {
+                item = "redacted"
+            } else {
+                let bytes: [u8] = word
+                for c in bytes {
+                    if letter(c) || std.text.is_ascii_digit(c) ||
+                        (c is '.' | ':' | '-' | ',' | '(' | ')' | '[' | ']' | '/' | '+' | '_') {
+                        if c < 128 { std.text.push_byte(mut item, c) }
+                    }
+                }
+                if item.is_empty() || item == "-" { continue }
+            }
+        }
+        if result.len()+item.len()+1 > cap { result.push("..."); break }
+        if !result.is_empty() { result.push(" ") }
+        result.push(item)
+    }
+    let safe = result.replace("](", "] (")
+    if safe.is_empty() { "no message" } else { safe }
+}
+
+priv fn log_lines(r: Run, filename: str, kind: str, json: bool, unfiltered: bool, limit: u64) -> str needs { std.sys.Fs } {
     let stat = std.sys.Fs.lstat(filename) ?? return ""
     if !(stat.kind is .File) || stat.len > 8388608 { return "" }
     let raw = std.sys.Fs.read_text(filename) ?? return ""
@@ -84,19 +127,113 @@ priv fn log_lines(r: Run, filename: str, kind: str, json: bool) -> str needs { s
     let tail: Vec<str> = []
     for i in lines.len().saturating_sub(80)..lines.len() {
         let line = if json { text(std.json.Value.parse(lines[i]) ?? continue, "message") } else { lines[i].trim() }
-        if line.is_empty() || diagnostic(line) == "unclassified" { continue }
+        if line.is_empty() || (!unfiltered && diagnostic(line) == "unclassified") { continue }
         let detail = clean(line, r.seeds, 160)
         if !tail.contains(detail) { tail.push(detail.clone()) }
     }
     let out = ""
-    for i in tail.len().saturating_sub(2)..tail.len() { out.push("    $kind: ${tail[i]}\n") }
+    for i in tail.len().saturating_sub(limit)..tail.len() { out.push("    $kind: ${tail[i]}\n") }
     out
 }
 
+priv fn is_hex_digits(s: str, max_len: u64) -> bool {
+    if s.is_empty() || s.len() > max_len { return false }
+    let bytes: [u8] = s
+    bytes.all { b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+}
+
+// Allow only strictly numeric vaapi-smoke telemetry tokens that would
+// otherwise trip sensitive()'s 8-digit / 8-hex-char heuristics.
+priv fn vaapi_metric(word: str) -> bool {
+    let w = word.replace("(", "").replace(")", "")
+    let t = if w.ends_with(",") { w[0..w.len()-1].clone() } else { w }
+    let coded = t.strip_prefix("coded=") ?? ""
+    if !coded.is_empty() {
+        let parts = coded.split("x")
+        return parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() &&
+            parts[0].len() <= 5 && parts[1].len() <= 5 && digits(parts[0]) && digits(parts[1])
+    }
+    let packed = t.strip_prefix("packed=0x") ?? ""
+    if !packed.is_empty() { return is_hex_digits(packed, 8) }
+    let status = t.strip_prefix("status=0x") ?? ""
+    if !status.is_empty() { return is_hex_digits(status, 8) }
+    let nals = t.strip_prefix("nals=[") ?? ""
+    if nals.ends_with("]") && nals.len() <= 40 {
+        let inner: [u8] = nals[0..nals.len()-1]
+        return inner.all { b => std.text.is_ascii_digit(b) || b == ',' || b == '.' }
+    }
+    false
+}
+
+priv fn clean_vaapi_error(raw: str, seeds: [str], cap: u64) -> str {
+    if raw.len() > 16384 { return "oversize diagnostic omitted" }
+    let line = raw.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let lower = std.text.ascii_lower_str(line)
+    for id in seeds {
+        if id.contains(" ") && lower.contains(std.text.ascii_lower_str(id)) { return "private diagnostic omitted" }
+    }
+    let result = ""
+    for word in line.split(" ") {
+        if word.is_empty() { continue }
+        let item = ""
+        if !vaapi_metric(word) && sensitive(word, seeds) {
+            item = "redacted"
+            if word.contains("/") || word.contains("\\") {
+                if result.len()+item.len()+1 > cap { result.push("..."); break }
+                if !result.is_empty() { result.push(" ") }
+                result.push(item)
+                break
+            }
+        } else {
+            let bytes: [u8] = word
+            for c in bytes {
+                if letter(c) || std.text.is_ascii_digit(c) ||
+                    (c is '.' | ':' | '-' | ',' | '(' | ')' | '=' | '_' | '+' | '[' | ']') {
+                    if c < 128 { std.text.push_byte(mut item, c) }
+                }
+            }
+            if item.is_empty() || item == "-" || item == "=" { continue }
+        }
+        if result.len()+item.len()+1 > cap { result.push("..."); break }
+        if !result.is_empty() { result.push(" ") }
+        result.push(item)
+    }
+    let safe = result.replace("](", "] (")
+    if safe.is_empty() { "no message" } else { safe }
+}
+
+priv fn format_vaapi_errors(v: std.json.Value, seeds: [str]) -> str {
+    let out = ""
+    let count = 0u64
+    for row in rows(field(v, "errors")) {
+        let msg = (row.as_str() ?? "").trim()
+        if msg.is_empty() { continue }
+        out.push("    vaapi: ${clean_vaapi_error(msg, seeds, 260)}\n")
+        count += 1
+        if count >= 6 { break }
+    }
+    if count == 0 {
+        let msg = text(v, "message").trim()
+        if !msg.is_empty() { out.push("    vaapi: ${clean_vaapi_error(msg, seeds, 260)}\n") }
+    }
+    out
+}
+
+priv fn vaapi_log(r: Run) -> str needs { std.sys.Fs } {
+    let filename = path(r.dir, "vaapi.json")
+    let stat = std.sys.Fs.lstat(filename) ?? return ""
+    if !(stat.kind is .File) || stat.len > 1048576 { return "" }
+    let raw = std.sys.Fs.read_text(filename) ?? return ""
+    let v = std.json.Value.parse(raw) ?? return ""
+    format_vaapi_errors(v, r.seeds)
+}
 priv fn notes(r: Run, problem: str) -> str needs { std.sys.Fs } {
     let out = "    hwprobe: $problem\n"
     if device(r.name) { return out }
-    out.push(log_lines(r, path(r.dir, "stderr.log"), "daemon", false))
+    if r.name == "vaapi" { out.push(vaapi_log(r)) }
+    let exited = problem.starts_with("daemon exited")
+    let limit = if exited { 5u64 } else { 2u64 }
+    out.push(log_lines(r, path(r.dir, "stderr.log"), "daemon", false, exited, limit))
     let folder = path(r.dir, "test.logs")
     let entries = std.sys.Fs.list(folder) ?? return out
     let native = ""
@@ -104,10 +241,10 @@ priv fn notes(r: Run, problem: str) -> str needs { std.sys.Fs } {
     for item in entries {
         if !item.name.ends_with(".jsonl") { continue }
         if item.name.contains("-native-") {
-            let lines = log_lines(r, path(folder, item.name), "native", true)
+            let lines = log_lines(r, path(folder, item.name), "native", true, exited, limit)
             if !lines.is_empty() { native = lines.clone() }
         } else {
-            let lines = log_lines(r, path(folder, item.name), "daemon", true)
+            let lines = log_lines(r, path(folder, item.name), "daemon", true, exited, limit)
             if !lines.is_empty() { daemon = lines.clone() }
         }
     }

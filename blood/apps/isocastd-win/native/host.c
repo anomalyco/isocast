@@ -569,6 +569,30 @@ uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
     SYSTEM_INFO si;
     GetSystemInfo(&si);
     uint32_t cores = si.dwNumberOfProcessors ? (uint32_t)si.dwNumberOfProcessors : 1u;
+    if (n == 13 && memcmp(name, "keep_awake_on", 13) == 0) {
+        EXECUTION_STATE prev = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED);
+        bool ok = prev != 0;
+        int wrote = snprintf((char *)dst, cap, "{\"active\":%s,\"reason\":\"%s\"}",
+                             ok ? "true" : "false",
+                             ok ? "" : "Windows refused to hold the display awake.");
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    if (n == 14 && memcmp(name, "keep_awake_off", 14) == 0) {
+        (void)SetThreadExecutionState(ES_CONTINUOUS);
+        int wrote = snprintf((char *)dst, cap, "{\"active\":false,\"reason\":\"\"}");
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    if (n == 11 && memcmp(name, "power_state", 11) == 0) {
+        SYSTEM_POWER_STATUS sps;
+        bool bat = false, low = false;
+        if (GetSystemPowerStatus(&sps)) {
+            bat = sps.ACLineStatus == 0 && sps.BatteryFlag != 128 && sps.BatteryFlag != 255;
+            low = sps.SystemStatusFlag == 1;
+        }
+        int wrote = snprintf((char *)dst, cap, "{\"battery\":%s,\"low_power\":%s,\"throttled\":false}",
+                             bat ? "true" : "false", low ? "true" : "false");
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
     if (n == 13 && memcmp(name, "process_usage", 13) == 0) {
         FILETIME cr, ex, kt, ut;
         if (!GetProcessTimes(GetCurrentProcess(), &cr, &ex, &kt, &ut)) return 0;

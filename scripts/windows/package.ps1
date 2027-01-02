@@ -82,12 +82,27 @@ if ($BloodBundle -eq '1') {
     $executables['isocast-run.exe'] = "$BloodDir\isocast-run.exe"
     $executables['isocast-projector.exe'] = "$BloodDir\isocast-projector.exe"
 }
+$bundleFonts = ($AppTarget -eq 'isocast-ui-blood' -or $EngineTarget -eq 'isocastd-blood')
 if ($AppTarget -eq 'isocast-ui-blood') {
     $executables['isocast-ui.exe'] = "$BloodDir\$AppTarget.exe"
+}
+if ($bundleFonts) {
+    $requiredFonts = @(
+        'MonaSans-Regular.ttf', 'MonaSans-Light.ttf', 'MonaSans-Medium.ttf',
+        'MonaSans-SemiBold.ttf', 'HubotSans-Medium.ttf', 'MartianMono-ExtraLight.ttf'
+    )
     $fontDir = "$BloodDir\fonts"
-    if (-not (Test-Path -LiteralPath $fontDir -PathType Container)) { $fontDir = "$repo\assets\fonts" }
+    $missingBuild = @($requiredFonts | Where-Object {
+        $p = Join-Path $fontDir $_
+        -not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -le 0
+    })
+    if ($missingBuild.Count -gt 0) { $fontDir = "$repo\assets\fonts" }
+    $missing = @($requiredFonts | Where-Object {
+        $p = Join-Path $fontDir $_
+        -not (Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -le 0
+    })
+    if ($missing.Count -gt 0) { throw "Missing bundled fonts in ${fontDir}: $($missing -join ', ')" }
     $fonts = @(Get-ChildItem -LiteralPath $fontDir -File | Where-Object { $_.Extension -eq '.ttf' -or $_.Name -like 'LICENSE-*' })
-    if (-not ($fonts | Where-Object { $_.Extension -eq '.ttf' })) { throw "Missing bundled fonts: $fontDir" }
 }
 foreach ($source in $executables.Values) {
     if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing executable: $source" }
@@ -116,7 +131,7 @@ if (-not (Test-Path "$compilerDir\ISCC.exe")) {
 foreach ($name in $executables.Keys) {
     Copy-Item -LiteralPath $executables[$name] -Destination "$payload\$name"
 }
-if ($AppTarget -eq 'isocast-ui-blood') {
+if ($bundleFonts) {
     New-Item -ItemType Directory "$payload\fonts" | Out-Null
     foreach ($font in $fonts) { Copy-Item -LiteralPath $font.FullName -Destination "$payload\fonts" }
 }
@@ -194,7 +209,7 @@ if ($env:ISOCAST_RELEASE_PAYLOAD -eq 'blood') {
 $files = @(Get-ChildItem $payload -File | Sort-Object Name | ForEach-Object {
     [ordered]@{ name=$_.Name; bytes=$_.Length; sha256=(Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
 })
-if ($AppTarget -eq 'isocast-ui-blood') {
+if ($bundleFonts) {
     $files += @(Get-ChildItem -LiteralPath "$payload\fonts" -File | Sort-Object Name | ForEach-Object {
         [ordered]@{ name="fonts/$($_.Name)"; bytes=$_.Length; sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }
     })
@@ -222,7 +237,7 @@ Compress-Archive -Path "$payload\*" -DestinationPath $portable
 $portableHash = (Get-FileHash $portable -Algorithm SHA256).Hash.ToLowerInvariant()
 [IO.File]::WriteAllText("$portable.sha256", "$portableHash  $([IO.Path]::GetFileName($portable))`n", [Text.Encoding]::ASCII)
 $arguments = @("/DAppVersion=$Version", "/DPayloadDir=$payload", "/DOutputDir=$OutputDir", "/DIconFile=$repo\crates\isocast-rune\windows\isocast.ico")
-if ($AppTarget -eq 'isocast-ui-blood') { $arguments += '/DBundledFonts=1' }
+if ($bundleFonts) { $arguments += '/DBundledFonts=1' }
 if ($sign) {
     # Inno's $q/$f placeholders quote both executable and signing input. It
     # signs the generated uninstaller as well as Setup, before our final hash.

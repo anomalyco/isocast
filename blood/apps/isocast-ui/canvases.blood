@@ -1,0 +1,307 @@
+/// Independent extra canvases in the Scenes dock and Studio Mode. Linked
+/// canvases (`follow_main` true or omitted) share the main canvas's scene and
+/// preview; unlinked ones can be picked, switched, staged and taken on their own.
+namespace isocast_ui
+
+priv const SCENE_CANVAS_BAR_H: f32 = 34.0
+
+/// Raw JSON object for an extra canvas (`vertical` or a `canvases` entry).
+pub fn extra_canvas_row(m: Model, id: str) -> std.json.Value {
+    if id.is_empty() || id == "main" { return .Null }
+    if id == "vertical" {
+        let v = isocast.proto.get(m.raw, "vertical")
+        if v.is_object() { return v }
+    }
+    for c in rows_of(m.raw, "canvases") {
+        if isocast.proto.text(c, "id", "") == id { return c.clone() }
+    }
+    .Null
+}
+
+/// Whether `id` is a configured extra canvas with `follow_main: false`.
+pub fn canvas_independent(m: Model, id: str) -> bool {
+    let row = extra_canvas_row(m, id)
+    row.is_object() && !isocast.proto.flag(row, "follow_main", true)
+}
+
+/// Every extra canvas that switches its own scenes, as `(label, id)`.
+pub fn independent_canvases(m: Model) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (label, id) in more_canvases(m) {
+        if canvas_independent(m, id) { out.push((label.clone(), id.clone())) }
+    }
+    out
+}
+
+/// The canvas the Scenes dock and Studio Mode currently switch.
+pub fn Model.active_canvas(m: Model) -> str {
+    if m.scene_canvas != "main" && canvas_independent(m, m.scene_canvas) {
+        m.scene_canvas.clone()
+    } else {
+        "main"
+    }
+}
+
+/// The scene on air on `canvas` (main's while linked).
+pub fn Model.scene_on(m: Model, canvas: str) -> str {
+    if canvas.is_empty() || canvas == "main" || !canvas_independent(m, canvas) {
+        return m.program.clone()
+    }
+    m.canvas_scenes.get_cloned(canvas) ?? m.program.clone()
+}
+
+/// The scene staged in `canvas`'s preview (main's while linked).
+pub fn Model.preview_on(m: Model, canvas: str) -> str {
+    if canvas.is_empty() || canvas == "main" || !canvas_independent(m, canvas) {
+        return m.preview.clone()
+    }
+    m.canvas_previews.get_cloned(canvas) ?? ""
+}
+
+/// The scene on air on the canvas the Scenes dock switches.
+pub fn Model.active_program(m: Model) -> str { m.scene_on(m.active_canvas()) }
+
+/// The scene staged in preview on the canvas the Scenes dock switches.
+pub fn Model.active_preview(m: Model) -> str { m.preview_on(m.active_canvas()) }
+
+/// Choices for the Scenes dock's canvas picker.
+pub fn scene_canvas_choices(m: Model) -> Vec<Choice> {
+    let now = m.active_canvas()
+    let out: Vec<Choice> = [Choice { label: "Main", value: js("main"), on: now == "main" }]
+    for (label, id) in independent_canvases(m) {
+        out.push(Choice { label: label.clone(), value: js(id), on: id == now })
+    }
+    out
+}
+
+/// Pick which canvas the Scenes dock and Studio Mode switch.
+pub fn select_scene_canvas(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    m.scene_canvas = if id != "main" && canvas_independent(m, id) { id.clone() } else { "main" }
+    if m.scene_canvas != "main" {
+        m.stagex.extra = m.scene_canvas.clone()
+        m.framex.canvas = m.scene_canvas.clone()
+    }
+    if m.studio && far_may_operate(m) { stage_extra_preview(mut m, mut out) }
+}
+
+/// Keep the selected independent canvas's staged preview in step with Studio Mode.
+pub fn stage_extra_preview(mut m: Model, mut out: Vec<Cmd>) {
+    let canvas = m.active_canvas()
+    if canvas == "main" { return }
+    if !m.studio {
+        if m.canvas_previews.remove(canvas).is_some() {
+            call(mut m, mut out, "clear_canvas_preview", jo([("canvas", js(canvas))]))
+        }
+    } else if !m.canvas_previews.contains(canvas) {
+        let scene = m.scene_on(canvas)
+        if !scene.is_empty() {
+            m.canvas_previews.insert(canvas.clone(), scene.clone())
+            call(mut m, mut out, "preview", jo([("scene", js(scene)), ("canvas", js(canvas))]))
+        }
+    }
+}
+
+/// Select `id` on the active canvas (stage in Studio Mode, else switch on air).
+pub fn choose_scene(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    if m.find_scene(id).is_none() { return }
+    let canvas = m.active_canvas()
+    if canvas == "main" {
+        if m.studio {
+            m.preview = id.clone()
+            call(mut m, mut out, "preview", jo([("scene", js(id))]))
+        } else if id != m.program {
+            let old = m.program.clone()
+            leave(mut m, old)
+            m.program = id.clone()
+            let to = jo([("scene", js(id))])
+            let tr = transition(m, m.fades)
+            if !has_change(m, old, id) && isocast.proto.unsupported_transition(tr).is_none() { to = merge(to, jo([("transition", tr)])) }
+            call(mut m, mut out, "switch_scene", to)
+        }
+        return
+    }
+    if m.studio {
+        m.canvas_previews.insert(canvas.clone(), id.clone())
+        call(mut m, mut out, "preview", jo([("scene", js(id)), ("canvas", js(canvas))]))
+        return
+    }
+    let old = m.scene_on(canvas)
+    if id == old { return }
+    m.canvas_scenes.insert(canvas.clone(), id.clone())
+    let to = jo([("scene", js(id)), ("canvas", js(canvas))])
+    let tr = transition(m, m.fades)
+    if !has_change(m, old, id) && isocast.proto.unsupported_transition(tr).is_none() { to = merge(to, jo([("transition", tr)])) }
+    call(mut m, mut out, "switch_scene", to)
+}
+
+/// Put the active canvas's staged preview on air, swapping the previous scene into preview.
+pub fn take_scene(mut m: Model, mut out: Vec<Cmd>, cut: bool) {
+    let canvas = m.active_canvas()
+    if canvas == "main" {
+        if m.preview.is_empty() || m.preview == m.program { return }
+        let old = m.program.clone()
+        let tr = transition(m, !cut && m.fades)
+        let to = if !cut && (has_change(m, old, m.preview) || isocast.proto.unsupported_transition(tr).is_some()) { jo([]) } else { jo([("transition", tr)]) }
+        m.program = m.preview.clone()
+        if !cut { leave(mut m, old) }
+        m.preview = old
+        call(mut m, mut out, "take", to)
+        return
+    }
+    let next = m.preview_on(canvas)
+    let old = m.scene_on(canvas)
+    if next.is_empty() || next == old { return }
+    let tr = transition(m, !cut && m.fades)
+    let to = if !cut && (has_change(m, old, next) || isocast.proto.unsupported_transition(tr).is_some()) {
+        jo([("canvas", js(canvas))])
+    } else {
+        jo([("canvas", js(canvas)), ("transition", tr)])
+    }
+    m.canvas_scenes.insert(canvas.clone(), next)
+    if !old.is_empty() { m.canvas_previews.insert(canvas.clone(), old) }
+    else { let _ = m.canvas_previews.remove(canvas) }
+    call(mut m, mut out, "take", to)
+}
+
+/// Move any independent extra canvas off `id` before deleting that scene.
+pub fn evacuate_extra_canvases(mut m: Model, mut out: Vec<Cmd>, id: str, next: str) {
+    for (_, cid) in independent_canvases(m) {
+        if m.scene_on(cid) == id {
+            m.canvas_scenes.insert(cid.clone(), next.clone())
+            call(mut m, mut out, "switch_scene", jo([("scene", js(next)), ("canvas", js(cid)), ("transition", transition(m, false))]))
+        }
+        if m.canvas_previews.get_cloned(cid) == .Some(id.clone()) {
+            m.canvas_previews.insert(cid.clone(), next.clone())
+            if m.studio { call(mut m, mut out, "preview", jo([("scene", js(next)), ("canvas", js(cid))])) }
+        }
+    }
+}
+
+/// Read each extra canvas's on-air scene and staged preview from a `status` reply.
+pub fn apply_canvas_status(mut m: Model, v: std.json.Value) {
+    let raw = isocast.proto.get(v, "canvases")
+    if !raw.is_array() {
+        if v.get_view("scene").is_some() {
+            m.canvas_scenes.clear()
+            m.canvas_previews.clear()
+        }
+        return
+    }
+    let scenes = std.BTreeMap.new<str, str>()
+    let previews = std.BTreeMap.new<str, str>()
+    for row in isocast.proto.items(raw) {
+        let id = isocast.proto.text(row, "id", "")
+        if id.is_empty() || id == "main" { continue }
+        let sc = isocast.proto.text(row, "scene", "")
+        if !sc.is_empty() { scenes.insert(id.clone(), sc) }
+        let pv = isocast.proto.text(row, "preview", "")
+        if !pv.is_empty() { previews.insert(id.clone(), pv) }
+    }
+    m.canvas_scenes = scenes
+    m.canvas_previews = previews
+}
+
+/// Apply `canvas_scene_changed` / `canvas_preview_changed` watch events immediately.
+pub fn apply_canvas_event(mut m: Model, kind: str, p: std.json.Value) -> bool {
+    if kind == "canvas_scene_changed" {
+        let cid = isocast.proto.text(p, "canvas", "")
+        let sc = isocast.proto.text(p, "scene", "")
+        if !cid.is_empty() && !sc.is_empty() { m.canvas_scenes.insert(cid, sc) }
+        return true
+    }
+    if kind == "canvas_preview_changed" {
+        let cid = isocast.proto.text(p, "canvas", "")
+        if !cid.is_empty() {
+            let sc = isocast.proto.text(p, "scene", "")
+            if sc.is_empty() { let _ = m.canvas_previews.remove(cid) }
+            else { m.canvas_previews.insert(cid, sc) }
+        }
+        return true
+    }
+    false
+}
+
+/// Compact canvas picker at the top of the Scenes dock when at least one extra
+/// canvas switches independently. Draws nothing (0 pt) when all canvases follow main.
+priv fn scene_canvas_bar(m: Model, mut v: ui.View<Msg>, p: Pal, w: f32) -> f32 {
+    if independent_canvases(m).is_empty() { return 0.0 }
+    let pw = std.num.max(w - 2.0 * PAD, 40.0)
+    v.row("canvas-bar", ui.Box { h: .Fixed { pt: SCENE_CANVAS_BAR_H }, align: .Center, pad: ui.Insets.xy(PAD, 4.0) }) { mut v =>
+        pop(mut v, p, "pick", canvas_named(m, m.active_canvas()), pw, "scene-canvas:")
+        v.describe_label("Canvas to switch")
+    }
+    SCENE_CANVAS_BAR_H
+}
+
+test "independent extra canvases can be unlinked, picked, switched, previewed and taken in the app" {
+    let m = live_model()
+    // Default sample canvas follows main: picker stays hidden.
+    assert independent_canvases(m).is_empty() && m.active_canvas() == "main"
+
+    // Settings toggle sends canvas_set with follow_main: false.
+    let unlink_cmd = update(mut m, .Form(.Put { to: "canvas:clips/follow_main", value: jn(false) }))
+    assert params_of(unlink_cmd, "canvas_set").encode() == r#"{"canvas":"clips","follow_main":false}"#
+
+    // Add independent vertical and square canvases in the setup.
+    m.raw = isocast.proto.setup_patch(m.raw, isocast.proto.parse_json(
+        r#"{"vertical":{"width":1080,"height":1920,"fps":60,"follow_main":false},"canvases":[{"id":"square","name":"Square","width":1080,"height":1080,"fps":60,"follow_main":false}]}"#
+    )?)
+    assert m.has_vertical()
+    assert [c.label.clone() for c in choices(m, "scene-canvas:")] == ["Main", "Vertical", "Square"]
+
+    // Pick Square and switch its scene without moving main.
+    let main_before = m.program.clone()
+    let _ = update(mut m, .Form(.Put { to: "scene-canvas:", value: js("square") }))
+    assert m.active_canvas() == "square"
+    let sw = update(mut m, .Select("brb"))
+    let sw_p = params_of(sw, "switch_scene")
+    assert isocast.proto.text(sw_p, "canvas", "") == "square" && isocast.proto.text(sw_p, "scene", "") == "brb"
+    assert m.program == main_before && m.active_program() == "brb"
+
+    // Enter Studio Mode: stages Square's preview, selects another scene into preview, takes, then clears on exit.
+    let st_on = update(mut m, .Studio)
+    assert m.studio && isocast.proto.text(params_of(st_on, "preview"), "scene", "") != ""
+    let pv = update(mut m, .Select("camera"))
+    let pv_p = params_of(pv, "preview")
+    assert isocast.proto.text(pv_p, "canvas", "") == "square" && isocast.proto.text(pv_p, "scene", "") == "camera"
+    let tk = update(mut m, .Take)
+    assert isocast.proto.text(params_of(tk, "take"), "canvas", "") == "square"
+    assert m.scene_on("square") == "camera" && m.preview_on("square") == "brb" && m.program == main_before
+    let st_off = update(mut m, .Studio)
+    assert !m.studio && isocast.proto.text(params_of(st_off, "clear_canvas_preview"), "canvas", "") == "square"
+
+    // Watch events and status replies keep canvas scenes and previews in sync.
+    m.pending.clear()
+    m.keep = false
+    let _ = update(mut m, .Reply(r#"{"method":"event","params":{"type":"canvas_scene_changed","canvas":"vertical","scene":"brb","take":null,"time_seconds":null}}"#))
+    assert m.scene_on("vertical") == "brb"
+    let _ = update(mut m, .Reply(r#"{"method":"event","params":{"type":"canvas_preview_changed","canvas":"vertical","scene":"camera"}}"#))
+    assert m.preview_on("vertical") == "camera"
+    let _ = update(mut m, .Reply(r#"{"method":"event","params":{"type":"canvas_preview_changed","canvas":"vertical","scene":null}}"#))
+    assert m.preview_on("vertical").is_empty()
+    apply_status(mut m, isocast.proto.parse_json(
+        r#"{"state":"idle","scene":"live","canvases":[{"id":"vertical","follow_main":false,"scene":"camera"},{"id":"square","follow_main":false,"scene":"brb","preview":"live"}]}"#
+    )?)
+    assert m.scene_on("vertical") == "camera" && m.scene_on("square") == "brb" && m.preview_on("square") == "live"
+
+    // Relinking Square returns active_canvas to main.
+    m.raw = isocast.proto.setup_patch(m.raw, isocast.proto.parse_json(r#"{"canvases":[{"id":"square","follow_main":true}]}"#)?)
+    assert m.active_canvas() == "main" && m.scene_on("square") == m.program
+
+    // Layout check: Scenes dock with canvas picker and Settings Video page render with zero findings.
+    provide { std.sys.Host } {
+        let d = opened(0)
+        d.raw = isocast.proto.setup_patch(d.raw, isocast.proto.parse_json(
+            r#"{"vertical":{"width":1080,"height":1920,"fps":60,"follow_main":false}}"#
+        )?)
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w, d, mut sh)
+        assert w.rect_of(dock_id(d, .Scenes).child("canvas-bar").child("pick")).is_some()
+        assert findings(w) == 0
+        let _ = update(mut d, .Settings)
+        let _ = update(mut d, .Set(.Page(.Video)))
+        settle(mut w, d, mut sh)
+        assert findings(w) == 0
+    }
+}

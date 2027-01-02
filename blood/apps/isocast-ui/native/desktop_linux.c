@@ -445,14 +445,17 @@ static void *engine_identity_worker(void *arg) {
 
 void ish_linux_desk_open(void);
 void ish_linux_desk_shutdown(void);
+void ish_linux_tray_open(void);
+void ish_linux_tray_shutdown(void);
 
-// Used by desk_portal_linux.c worker threads to send short wake lines, retrying
-// briefly on EAGAIN so a completion notification is not dropped.
-void ish_linux_desk_say(const char *text) {
-    if (!text) return;
+// Used by tray_linux.c and desk_portal_linux.c worker threads to send short
+// wake lines, retrying briefly on EAGAIN without allowing another writer to
+// interleave mid-line.
+bool ish_linux_tray_say(const char *text) {
+    if (!text) return false;
     size_t len = strlen(text);
     char buf[128];
-    if (len + 1u > sizeof buf) { desk_say(text); return; }
+    if (len + 1u > sizeof buf) { desk_say(text); return true; }
     for (size_t i = 0; i < len; ++i) {
         buf[i] = (text[i] == '\n' || text[i] == '\r') ? ' ' : text[i];
     }
@@ -460,7 +463,7 @@ void ish_linux_desk_say(const char *text) {
     size_t total = len + 1u;
     size_t at = 0;
     bool locked = false;
-    for (int tries = 0; tries < 20 && at < total; ++tries) {
+    for (int tries = 0; tries < 100 && at < total; ++tries) {
         bool again = false;
         if (!locked) { pthread_mutex_lock(&g_out_lock); locked = true; }
         while (g_out >= 0 && at < total) {
@@ -478,13 +481,22 @@ void ish_linux_desk_say(const char *text) {
         }
         bool closed = (g_out < 0);
         if (closed || !again || at >= total) break;
-        // Release the lock only before the first byte is written so another
-        // writer cannot interleave inside a partially written wake line.
-        if (at == 0) { pthread_mutex_unlock(&g_out_lock); locked = false; }
+        // Stop early when nothing was written so callers can retry later; once
+        // a partial line is written, keep the lock and retry longer to finish it.
+        if (at == 0) {
+            pthread_mutex_unlock(&g_out_lock);
+            locked = false;
+            if (tries >= 19) break;
+        }
         struct timespec ts = { .tv_sec = 0, .tv_nsec = 10000000L };
         nanosleep(&ts, NULL);
     }
     if (locked) pthread_mutex_unlock(&g_out_lock);
+    return at == total;
+}
+
+void ish_linux_desk_say(const char *text) {
+    (void)ish_linux_tray_say(text);
 }
 
 void ish_desktop_open(int32_t fd) {
@@ -492,6 +504,7 @@ void ish_desktop_open(int32_t fd) {
     g_out = fd;
     pthread_mutex_unlock(&g_out_lock);
     ish_linux_desk_open();
+    ish_linux_tray_open();
 }
 
 void ish_proc_stop_all(void);
@@ -500,6 +513,7 @@ void ish_desktop_close(void) {
     pthread_mutex_lock(&g_out_lock);
     g_out = -1;
     pthread_mutex_unlock(&g_out_lock);
+    ish_linux_tray_shutdown();
     ish_linux_desk_shutdown();
     ish_proc_stop_all();
 }

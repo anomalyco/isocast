@@ -1,5 +1,7 @@
-/// The daemon link: JSON-RPC 2.0, one request per line, over `ISOCAST_SOCKET`.
-/// Replies and `watch` events arrive as `Msg.Reply` lines; the reducer decides.
+/// The daemon link: JSON-RPC 2.0, one request per line, over `ISOCAST_SOCKET`
+/// for a local engine, or through the bundled `isocast` CLI's pinned mTLS
+/// `remote bridge` for another computer's engine. Replies and `watch` events
+/// arrive as `Msg.Reply` lines; the reducer decides.
 namespace isocast_ui
 
 pub struct Link { pub fd: std.os.Fd, pub path: str }
@@ -14,6 +16,148 @@ pub extern service WinPipe {
     @target(os: "windows") fn read(fd: i32, mut bytes: [u8]) -> i32 = "ish_pipe_read"
     @target(os: "windows") fn write(fd: i32, bytes: [u8]) -> i32 = "ish_pipe_write"
     @target(os: "windows") fn close(fd: i32) -> i32 = "ish_pipe_close"
+}
+
+/// Thin nonblocking process runner for the bundled `isocast` CLI.
+pub extern service CliSys {
+    fn spawn(exe: [u8], args: [u8]) -> i32 = "ish_cli_spawn"
+    fn fd(handle: i32) -> i32 = "ish_cli_fd"
+    fn write(handle: i32, data: [u8]) -> i32 = "ish_cli_write"
+    fn close_in(handle: i32) = "ish_cli_close_in"
+    fn read(handle: i32, which: u32, mut buf: [u8]) -> i32 = "ish_cli_read"
+    fn poll(handle: i32) -> i32 = "ish_cli_poll"
+    fn stop(handle: i32) = "ish_cli_stop"
+    fn stop_all() = "ish_cli_stop_all"
+}
+
+pub service FarCli {
+    fn spawn(exe: str, args: [str]) -> i32
+    fn fd(handle: i32) -> i32
+    fn write(handle: i32, data: [u8]) -> i32
+    fn close_in(handle: i32)
+    fn read(handle: i32, which: u32, mut buf: [u8]) -> i32
+    fn poll(handle: i32) -> i32
+    fn stop(handle: i32)
+    fn stop_all()
+}
+
+pub layer FarCli.Noop: FarCli {
+    fn spawn(_exe: str, _args: [str]) -> i32 { 0 }
+    fn fd(_handle: i32) -> i32 { -1 }
+    fn write(_handle: i32, _data: [u8]) -> i32 { -1 }
+    fn close_in(_handle: i32) {}
+    fn read(_handle: i32, _which: u32, mut _buf: [u8]) -> i32 { 0 }
+    fn poll(_handle: i32) -> i32 { -2 }
+    fn stop(_handle: i32) {}
+    fn stop_all() {}
+}
+
+/// Packs `args` as NUL-separated bytes, rejecting any embedded NUL so one
+/// argument can never split into several at the native spawn boundary.
+pub fn far_pack_args(args: [str]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for i in 0..args.len() {
+        if i > 0 { out.push(0u8) }
+        for b in std.bytes.of_str(args[i]) {
+            if b == 0u8 { return .None }
+            out.push(b)
+        }
+    }
+    .Some(out)
+}
+
+priv fn far_has_nul(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if b == 0u8 { return true } }
+    false
+}
+
+pub layer FarCli.Native: FarCli needs { CliSys } {
+    fn spawn(exe: str, args: [str]) -> i32 {
+        if exe.is_empty() || far_has_nul(exe) { return 0 }
+        let .Some(packed) = far_pack_args(args) else { return 0 }
+        CliSys.spawn(exe, packed)
+    }
+    fn fd(handle: i32) -> i32 { CliSys.fd(handle) }
+    fn write(handle: i32, data: [u8]) -> i32 { CliSys.write(handle, data) }
+    fn close_in(handle: i32) { CliSys.close_in(handle) }
+    fn read(handle: i32, which: u32, mut buf: [u8]) -> i32 { CliSys.read(handle, which, mut buf) }
+    fn poll(handle: i32) -> i32 { CliSys.poll(handle) }
+    fn stop(handle: i32) { CliSys.stop(handle) }
+    fn stop_all() { CliSys.stop_all() }
+}
+
+/// Locates the bundled `isocast` CLI: explicit `ISOCAST_CLI` first, then
+/// `isocast` / `isocast-ctl` beside this program (and `Contents/MacOS` on macOS).
+pub fn far_find_cli(os: std.os.Os, override_bin: str, program_dir: str) -> Result<str, str>
+    needs { ProjectorHost } {
+    if !override_bin.is_empty() {
+        if ProjectorHost.is_executable(override_bin) { return .Ok(override_bin.clone()) }
+        return .Err("ISOCAST_CLI is not an executable file: $override_bin")
+    }
+    let cands: Vec<str> = []
+    if !program_dir.is_empty() {
+        if os is .Windows {
+            cands.push("$program_dir\\isocast.exe")
+            cands.push("$program_dir\\isocast-ctl.exe")
+        } else {
+            cands.push("$program_dir/isocast")
+            cands.push("$program_dir/isocast-ctl")
+        }
+    }
+    for c in cands {
+        if ProjectorHost.is_executable(c) { return .Ok(c.clone()) }
+    }
+    .Err("Remote control needs the isocast CLI beside this app (or set ISOCAST_CLI).")
+}
+
+/// Drains up to `budget` available bytes from a CLI child's stdout (`which == 0`)
+/// or stderr (`which == 1`) into `dst`, bounded by total `cap`. Returns
+/// `(eof_or_err, overflow)` and stops immediately on overflow or budget so a
+/// continuously readable child can never monopolize the UI loop.
+pub fn far_drain_cli(handle: i32, which: u32, mut dst: std.bytes.Bytes, cap: u64, budget: u64) -> (bool, bool)
+    needs { FarCli } {
+    if handle <= 0 { return (true, false) }
+    let buf = [0u8; 16384]
+    let used = 0u64
+    while used < budget {
+        let want = std.num.min(buf.len(), budget - used)
+        let n = FarCli.read(handle, which, mut buf[0..want])
+        if n == -2 { return (false, false) }
+        if n <= 0 { return (true, false) }
+        let un = n.to_u64()
+        used += un
+        let room = cap.saturating_sub(dst.len())
+        if un > room {
+            if room > 0 { dst.push_bytes(buf[0..room]) }
+            return (false, true)
+        }
+        dst.push_bytes(buf[0..un])
+    }
+    (false, false)
+}
+
+/// Drains up to `budget` available bytes from a CLI child's stderr, keeping
+/// only the first `cap` bytes in `dst` and discarding excess so a large error
+/// message cannot block the child from exiting or monopolize the UI loop.
+pub fn far_drain_stderr(handle: i32, mut dst: std.bytes.Bytes, cap: u64, budget: u64) -> bool
+    needs { FarCli } {
+    if handle <= 0 { return true }
+    let buf = [0u8; 16384]
+    let used = 0u64
+    while used < budget {
+        let want = std.num.min(buf.len(), budget - used)
+        let n = FarCli.read(handle, 1u32, mut buf[0..want])
+        if n == -2 { return false }
+        if n <= 0 { return true }
+        let un = n.to_u64()
+        used += un
+        let room = cap.saturating_sub(dst.len())
+        if room > 0 {
+            let keep = std.num.min(un, room)
+            dst.push_bytes(buf[0..keep])
+        }
+    }
+    false
 }
 
 priv fn local_pair() -> (std.os.Fd, std.os.Fd) needs { std.os.Libc, WinPipe } fails { std.os.Errno } {
@@ -84,4 +228,11 @@ pub fn take_lines(mut inbox: std.bytes.Bytes) -> Vec<str> {
         inbox.consume(end + 1)
     }
     out
+}
+
+test "far_pack_args rejects embedded NUL bytes" {
+    assert far_pack_args(["--name=Desk", "remote"]).is_some()
+    assert far_pack_args(["--name=a\x00--show"]).is_none()
+    assert far_pack_args(["\x00"]).is_none()
+    assert far_has_nul("/bin/iso\x00cast") && !far_has_nul("/bin/isocast")
 }

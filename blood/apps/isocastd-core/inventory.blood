@@ -7,6 +7,7 @@ pub fn inventory(video: Vec<capture.DeviceInfo>, audio: Vec<audiograph.Device>) 
     let windows: Vec<std.json.Value> = []
     let cameras: Vec<std.json.Value> = []
     let inputs: Vec<std.json.Value> = []
+    let screen_mics: Vec<std.json.Value> = []
     let outputs: Vec<std.json.Value> = []
     let apps: Vec<std.json.Value> = []
     for d in video {
@@ -91,12 +92,19 @@ pub fn inventory(video: Vec<capture.DeviceInfo>, audio: Vec<audiograph.Device>) 
             if !d.channel_names.is_empty() {
                 merged_mic = assigned(merged_mic, "channel_names", isocast.proto.array([isocast.proto.string(cn) for cn in d.channel_names]))
             }
+            if d.is_device_screen { screen_mics.push(isocast.proto.string(d.uid)) }
             inputs.push(merged_mic)
         } else { outputs.push(row) }
     }
-    isocast.proto.object([("displays", isocast.proto.array(displays)), ("windows", isocast.proto.array(windows)),
+    let out = isocast.proto.object([("displays", isocast.proto.array(displays)), ("windows", isocast.proto.array(windows)),
         ("cameras", isocast.proto.array(cameras)), ("microphones", isocast.proto.array(inputs)),
         ("audio_outputs", isocast.proto.array(outputs)), ("audio_apps", isocast.proto.array(apps)), ("notes", isocast.proto.array([]))])
+    // Internal marker carrying the authoritative audio-row screen flag when
+    // cameras were not queried; stripped in apply_inventory before RPC output.
+    if !screen_mics.is_empty() {
+        return assigned(out, "_device_screen_mics", isocast.proto.array(screen_mics))
+    }
+    out
 }
 
 priv fn camera_row(id: str, name: str) -> std.json.Value {
@@ -141,6 +149,7 @@ priv struct InventoryCache {
     inflight: bool = false,
     want_refresh: bool = false,
     worker_active: bool = false,
+    screen_mics: Vec<str> = [],
     waiters: Vec<InventoryWaiter> = [],
 }
 
@@ -161,9 +170,11 @@ priv fn apply_inventory(mut s: Server, next: std.json.Value, now_ms: u64) {
         let merged = if !adapter.is_null() && isocast.proto.get(next, "gpu_adapter").is_null() {
             assigned(next, "gpu_adapter", adapter)
         } else { next.clone() }
-        s.ctl.snapshot.devices = merged.clone()
+        s.inv.screen_mics = isocast.proto.strings(isocast.proto.get(merged, "_device_screen_mics"))
+        let clean = drop_json_field(merged, "_device_screen_mics")
+        s.ctl.snapshot.devices = clean.clone()
         if s.inv.updated_ms != 0 && before.is_object() {
-            emit_device_changes(mut s, before, merged)
+            emit_device_changes(mut s, before, clean)
         }
         if !s.projectors.waiting.is_empty() {
             let clean_displays: Vec<std.json.Value> = []
@@ -222,6 +233,11 @@ priv fn refresh_inventory_if_stale(mut s: Server) needs { Host, std.sys.Fs } {
     refresh_inventory(mut s)
 }
 
+priv fn devices_with_screen_mics(s: Server) -> std.json.Value {
+    if s.inv.screen_mics.is_empty() { return s.ctl.snapshot.devices.clone() }
+    assigned(s.ctl.snapshot.devices, "_device_screen_mics", isocast.proto.value(s.inv.screen_mics))
+}
+
 // Coalesce concurrent device discovery requests onto the background worker.
 // Pure read notifications skip discovery; remote peers read the cached
 // snapshot immediately while a single off-reactor refresh runs when stale.
@@ -271,8 +287,17 @@ priv fn device_checks(s: Server, params: std.json.Value, result: std.json.Value)
             let ci = identities_from_group(devices, group)
             canonical_camera_query(s.cfg.os, raw_query, ci.view_of())
         } else { raw_query }
-        let direct = candidates.any { v => query == "default" || query.is_empty() || isocast.proto.text(v, "id", "") == query ||
-            std.text.ascii_lower_str(isocast.proto.text(v, "name", "")).contains(std.text.ascii_lower_str(query)) }
+        let is_mics = group == "microphones"
+        let q_lower = std.text.ascii_lower_str(query)
+        let direct = candidates.any { v =>
+            let vid = isocast.proto.text(v, "id", "")
+            let vname = std.text.ascii_lower_str(isocast.proto.text(v, "name", ""))
+            if is_mics && is_device_screen_id(devices, vid) {
+                !query.is_empty() && query != "default" && (vid == query || vname == q_lower)
+            } else {
+                query == "default" || query.is_empty() || vid == query || vname.contains(q_lower)
+            }
+        }
         if !direct {
             let dkind = if kind == "camera" { DeviceKind.Camera } else { DeviceKind.Microphone }
             let idents = identities_from_group(devices, group)
