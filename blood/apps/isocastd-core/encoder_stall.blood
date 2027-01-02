@@ -27,26 +27,39 @@ priv fn stall_status_suffix(e: Encoder, code: i32) -> str {
     }
 }
 
-// After the warm-up drain on Windows, immediately replace any encoder that
-// faulted before emitting a single picture (such as a Media Foundation
-// hardware MFT that accepted input, produced no output, and is now skipped for
-// the rest of the process). Recording outputs with no usable fallback fail
-// startup promptly with the recorded cause instead of entering the take dead.
-priv fn recover_warmup_encoder(b: Bridge, mut enc: Encoder, epoch: u64)
+priv fn should_recover_warmup(os: str, control: codec.RateControl) -> bool {
+    if os == "windows" { return true }
+    os == "linux" && (control is .Cbr { .. } | .Vbr { .. })
+}
+
+// After the warm-up drain, immediately replace an encoder that faulted before
+// emitting a single picture when the platform can fall back (Windows stalled
+// MF hardware MFT, or Linux VA-API CBR/VBR failing frame 0 with encoding error
+// and falling back to OpenH264). Recording outputs with no usable fallback
+// fail startup promptly with the recorded cause instead of entering dead.
+priv fn recover_warmup_encoder(b: Bridge, os: str, mut enc: Encoder, epoch: u64)
     needs { Host, codec.VideoEncoder, Codecs, Surfaces, reactor.Reactor } fails { Fault } {
+    if !should_recover_warmup(os, enc.config.control) { return }
     if enc.deferred || !(enc.rec.phase is .Faulted) || enc.rec.ever_emitted || enc.rec.session_emitted > 0 { return }
+    let prev_tag = enc.rec.reopen_tag
     match revive_encoder(mut enc, epoch, true, false) {
         .Ok(_) => {
             if !enc.fallbacks.is_empty() {
                 let why = std.text.join(enc.fallbacks, "; ")
                 warning_notice(b, "${enc.rec.owner_id}: $why; using ${encoder_label(enc)}")
+            } else if os == "linux" && enc.rec.reopen_tag != prev_tag {
+                let prov = if enc.video is .Some(v) { Codecs.encoder_provider(v) } else { "fallback encoder" }
+                warning_notice(b, "${enc.rec.owner_id}: hardware bitrate control failed on frame 0; using $prov")
             }
         },
         .Err(why) => {
-            if enc.rec.file_index.is_some() { fail fault(why) }
+            let msg = if os == "linux" && enc.config.codec != .H264 && why.contains("Error.Disabled") {
+                "$why (VA-API bitrate control unavailable; use constant quality or H.264)"
+            } else { why }
+            if enc.rec.file_index.is_some() { fail fault(msg) }
             if enc.rec.stream_track is .Some(track) {
                 enc.rec.stream_failed_sent = true
-                note_startup_stream_open_failed(b, track, enc.rec.owner_id, why)
+                note_startup_stream_open_failed(b, track, enc.rec.owner_id, msg)
             }
         },
     }
@@ -54,10 +67,10 @@ priv fn recover_warmup_encoder(b: Bridge, mut enc: Encoder, epoch: u64)
 
 priv fn recover_warmup_encoders(b: Bridge, cfg: Settings, mut encs: Vec<Encoder>, epoch: u64)
     needs { Host, codec.VideoEncoder, Codecs, Surfaces, reactor.Reactor } fails { Fault } {
-    if cfg.os != "windows" { return }
-    if !windows_gpu_loss_reason(cfg).is_empty() { return }
+    if !(cfg.os is "windows" | "linux") { return }
+    if cfg.os == "windows" && !windows_gpu_loss_reason(cfg).is_empty() { return }
     for enc in mut encs {
-        recover_warmup_encoder(b, mut enc, epoch)?
+        recover_warmup_encoder(b, cfg.os, mut enc, epoch)?
     }
 }
 
@@ -65,11 +78,11 @@ priv fn recover_warmup_encoders(b: Bridge, cfg: Settings, mut encs: Vec<Encoder>
 // opened at `start` so an unrelated live stream or monitor encoder is untouched.
 priv fn recover_warmup_encoders_at(b: Bridge, cfg: Settings, mut encs: Vec<Encoder>, indices: [u64], epoch: u64)
     needs { Host, codec.VideoEncoder, Codecs, Surfaces, reactor.Reactor } fails { Fault } {
-    if cfg.os != "windows" { return }
-    if !windows_gpu_loss_reason(cfg).is_empty() { return }
+    if !(cfg.os is "windows" | "linux") { return }
+    if cfg.os == "windows" && !windows_gpu_loss_reason(cfg).is_empty() { return }
     for ei in indices {
         if ei < encs.len() {
-            recover_warmup_encoder(b, mut encs[ei], epoch)?
+            recover_warmup_encoder(b, cfg.os, mut encs[ei], epoch)?
         }
     }
 }
@@ -82,4 +95,10 @@ test "merge_fallback_reasons preserves prior NVENC reason without duplicating" {
     assert merge_fallback_reasons([nv.clone()], [mf.clone()]) == [nv.clone(), mf.clone()]
     assert merge_fallback_reasons([nv.clone(), mf.clone()], [nv.clone(), mf.clone()]) == [nv.clone(), mf.clone()]
     assert merge_fallback_reasons(["Media Foundation hardware failed: old"], [mf.clone()]) == [mf.clone()]
+    assert should_recover_warmup("windows", .Quality { q: 70 })
+    assert should_recover_warmup("linux", .Cbr { kbps: 2000 })
+    assert should_recover_warmup("linux", .Vbr { target_kbps: 2000, max_kbps: 4000 })
+    assert !should_recover_warmup("linux", .Quality { q: 70 })
+    assert !should_recover_warmup("linux", .Cqp { qp_i: 22, qp_p: 22, qp_b: 22 })
+    assert !should_recover_warmup("macos", .Cbr { kbps: 2000 })
 }

@@ -568,11 +568,11 @@ static void sample(Meters *m,const Scene *s,uint64_t now) {
         return;
     }
 }
-static void meter(const Meters *m,RECT r,Place p,bool demo,uint64_t now) {
+static void meter(const Meters *m,RECT r,RECT clip,Place p,bool demo,uint64_t now) {
     bool day=(p.look&2)!=0, up=r.bottom-r.top>r.right-r.left;
     int length=up?r.bottom-r.top:r.right-r.left, thick=((up?r.right-r.left:r.bottom-r.top)-1)/2;
-    bool clip=p.row<ROWS && now<m->until[p.row];
-    rect(r,clip?0x782f2d:day?0xd9d9da:0x202023);
+    bool over=p.row<ROWS && now<m->until[p.row];
+    rect(intersect_rect(r,clip),over?0x782f2d:day?0xd9d9da:0x202023);
     if (thick<1) return;
     static const UINT ink[2][3]={{0x64ca86,0xf1bd53,0xf36560},{0x18864b,0xb78014,0xcd3935}};
     for (int c=0;c<2;c++) {
@@ -588,7 +588,7 @@ static void meter(const Meters *m,RECT r,Place p,bool demo,uint64_t now) {
                             (RECT){r.left+start,r.top+a,r.left+end,r.top+a+thick};
                 UINT colour=(p.look&1)?0x85858a:ink[day][i];
                 if (!layer) colour=((colour&0xfefefe)>>1)+(day?0x717171:0x111111);
-                rect(bar,colour);
+                rect(intersect_rect(bar,clip),colour);
             }
         }
     }
@@ -676,7 +676,17 @@ static DWORD WINAPI paint(void *unused) {
             if (!p.visible) continue;
             RECT r={lroundf(scale*p.x),lroundf(scale*p.y),lroundf(scale*(p.x+p.w)),lroundf(scale*(p.y+p.h))};
             if (r.left>=r.right || r.top>=r.bottom) continue;
-            if (i>=METERS) { meter(&meters,r,p,s.demo,now); drew_meter=true; }
+            if (i>=METERS) {
+                RECT bounds={0,0,(LONG)g.width,(LONG)g.height};
+                RECT clip=intersect_rect(r,bounds);
+                if (p.clipped) {
+                    RECT c={lroundf(scale*p.cx),lroundf(scale*p.cy),lroundf(scale*(p.cx+p.cw)),lroundf(scale*(p.cy+p.ch))};
+                    clip=intersect_rect(clip,c);
+                }
+                if (clip.left>=clip.right || clip.top>=clip.bottom) continue;
+                meter(&meters,r,clip,p,s.demo,now);
+                drew_meter=true;
+            }
             else if (i==CLOCK_SLOT) clock_face(&clock,&s,r,p);
             else if (i<=3) {
                 RECT bounds={0,0,(LONG)g.width,(LONG)g.height};

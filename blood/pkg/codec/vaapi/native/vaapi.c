@@ -43,9 +43,17 @@ static struct {
 static pthread_once_t once = PTHREAD_ONCE_INIT;
 static bool available;
 
+static void *open_va_lib(const char *soname, const char *nix_path) {
+    void *h = dlopen(soname, RTLD_NOW | RTLD_LOCAL);
+    if (!h) h = dlopen(nix_path, RTLD_NOW | RTLD_LOCAL);
+    return h;
+}
+
 static void load(void) {
-    void *lib = dlopen("libva.so.2", RTLD_NOW | RTLD_LOCAL);
-    void *drm = dlopen("libva-drm.so.2", RTLD_NOW | RTLD_LOCAL);
+    /* NixOS exposes graphics libraries under /run/opengl-driver/lib, which is
+     * outside glibc's default search path unless added to LD_LIBRARY_PATH. */
+    void *lib = open_va_lib("libva.so.2", "/run/opengl-driver/lib/libva.so.2");
+    void *drm = open_va_lib("libva-drm.so.2", "/run/opengl-driver/lib/libva-drm.so.2");
     if (!lib || !drm) return;
 #define LOAD(f) if (!(va.f = dlsym(lib, "va" #f))) return;
     VA_FUNCTIONS(LOAD)
@@ -146,6 +154,46 @@ static uint32_t rc_mode(const Settings *c) {
 static pthread_mutex_t info_lock = PTHREAD_MUTEX_INITIALIZER;
 static char last_vendor[256];
 static uint32_t last_skip_reason;
+/* Per-process (codec, entrypoint) masks for CBR/VBR: drivers such as Intel iHD
+ * on xe without HuC firmware advertise VA_RC_CBR | VA_RC_VBR on EncSliceLP and
+ * then fail frame 0 with VA_STATUS_ERROR_ENCODING_ERROR (24). Once blocked,
+ * discover() hides CBR/VBR for that pair while keeping CQP available. */
+static uint32_t brc_blocked;
+static uint32_t brc_verified;
+
+static uint32_t brc_bit(uint32_t codec, VAEntrypoint entry) {
+    if (codec != AVC && codec != HEVC) return 0;
+    if (entry != VAEntrypointEncSlice && entry != VAEntrypointEncSliceLP) return 0;
+    unsigned idx = (codec == HEVC ? 2u : 0u) | (entry == VAEntrypointEncSliceLP ? 1u : 0u);
+    return 1u << idx;
+}
+
+static bool is_brc_blocked(uint32_t codec, VAEntrypoint entry) {
+    uint32_t bit = brc_bit(codec, entry);
+    if (!bit) return false;
+    pthread_mutex_lock(&info_lock);
+    bool hit = (brc_blocked & bit) != 0;
+    pthread_mutex_unlock(&info_lock);
+    return hit;
+}
+
+static void mark_brc_verified(uint32_t codec, VAEntrypoint entry) {
+    uint32_t bit = brc_bit(codec, entry);
+    if (!bit) return;
+    pthread_mutex_lock(&info_lock);
+    brc_verified |= bit;
+    pthread_mutex_unlock(&info_lock);
+}
+
+static void mark_brc_blocked(uint32_t codec, VAEntrypoint entry) {
+    uint32_t bit = brc_bit(codec, entry);
+    if (!bit) return;
+    pthread_mutex_lock(&info_lock);
+    /* Never disable BRC once this pair has retired a valid CBR/VBR frame in
+     * this process, so mid-stream recovery stays on VA-API. */
+    if (!(brc_verified & bit)) brc_blocked |= bit;
+    pthread_mutex_unlock(&info_lock);
+}
 
 static void copy_cstr(char *dst, size_t cap, const char *src) {
     if (!cap) return;
@@ -342,6 +390,8 @@ static unsigned discover(Driver *d, const Settings *c, uint32_t *w, uint32_t *h)
                 if (k == n) continue;
                 d->format = j == 4 ? VA_RT_FORMAT_YUV420_10 : VA_RT_FORMAT_YUV420;
                 uint32_t rt = attr(d, VAConfigAttribRTFormat), rc = attr(d, VAConfigAttribRateControl);
+                if (rc != VA_ATTRIB_NOT_SUPPORTED && is_brc_blocked(j < 3 ? AVC : HEVC, d->entry))
+                    rc &= ~(uint32_t)(VA_RC_CBR | VA_RC_VBR);
                 if (rt == VA_ATTRIB_NOT_SUPPORTED || !(rt & d->format) || rc == VA_ATTRIB_NOT_SUPPORTED ||
                     !(rc & (c ? rc_mode(c) : VA_RC_CBR | VA_RC_VBR | VA_RC_CQP))) continue;
                 uint32_t width = attr(d, VAConfigAttribMaxPictureWidth);
@@ -1305,6 +1355,11 @@ static int failed(Session *s, VAStatus status, uint32_t step, uint32_t frame) {
     s->failed = true;
     d->diag.step = step;
     d->diag.frame = frame;
+    if ((s->c.mode == CBR || s->c.mode == VBR) && d->timing.retired == 0 && frame == 0 &&
+        status == VA_STATUS_ERROR_ENCODING_ERROR &&
+        step != STEP_ENQUEUE && step != STEP_IMPORT && step != STEP_UPLOAD) {
+        mark_brc_blocked(s->c.codec, d->entry);
+    }
     if (d->display) destroy_context(d);
     while (s->pending) {
         Job *j = &d->jobs[d->head++ % RING];
@@ -1344,6 +1399,8 @@ static int retire(Session *s, bool wait) {
     --s->pending;
     if (status) return failed(s, status, STEP_UNMAP, frame);
     d->timing.wait_ns += wait_ns;
+    if (d->timing.retired == 0 && (s->c.mode == CBR || s->c.mode == VBR))
+        mark_brc_verified(s->c.codec, d->entry);
     ++d->timing.retired;
     return 0;
 }

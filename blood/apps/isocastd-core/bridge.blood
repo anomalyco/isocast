@@ -49,13 +49,13 @@ priv struct Metrics {
     sleep_late_p99_us: u64 = 0, sleep_late_max_us: u64 = 0, sleep_late_max_slot: u64 = 0,
     sleep_p99_us: u64 = 0, sleep_max_us: u64 = 0, sleep_max_slot: u64 = 0,
     render_p50_us: u64 = 0, render_p99_us: u64 = 0, render_max_us: u64 = 0, render_max_slot: u64 = 0,
-    vt_submit_p99_us: u64 = 0, vt_submit_max_us: u64 = 0, vt_submit_max_slot: u64 = 0,
+    vt_submit_p50_us: u64 = 0, vt_submit_p99_us: u64 = 0, vt_submit_max_us: u64 = 0, vt_submit_max_slot: u64 = 0,
     audio_p99_us: u64 = 0, audio_max_us: u64 = 0, audio_max_slot: u64 = 0,
     writer_send_p99_us: u64 = 0, writer_send_max_us: u64 = 0, writer_send_max_slot: u64 = 0,
     drain_p99_us: u64 = 0, drain_max_us: u64 = 0, drain_max_slot: u64 = 0,
     sessions: u64 = 0, frames: u64 = 0, buffers: u64 = 0, gpu_p50_ns: u64 = 0, gpu_p99_ns: u64 = 0,
     late_p50_us: u64 = 0, late_p99_us: u64 = 0, max_late_us: u64 = 0, wakes: u64 = 0, late_wakes: u64 = 0, realtime: bool = false,
-    archive: bool = false, pso_ns: u64 = 0, shed: u64 = 0, priming: u32 = 0,
+    archive: bool = false, pso_ns: u64 = 0, shed: u64 = 0, bp_busy: u64 = 0, bp_dropped: u64 = 0, priming: u32 = 0,
 }
 
 priv enum Notice {
@@ -85,8 +85,8 @@ priv enum Notice {
     Committed { take: u64, samples: u64, index_bytes: u64, bytes: u64, available: Option<u64> },
     Started { origin: i64 }, Ready, Progress { take: u64, frames: u64, rows: [Counts; 18] }, Incident { frame: u64, iso: bool, status: i32, injected: bool },
     GpuLost { bytes: [u8; 256], len: u64 }, GpuReplaced { bytes: [u8; 256], len: u64 },
-    Finished { split: bool, frames: u64, iso: u64, rows: [Counts; 18] }, Stats(Metrics), Failed { bytes: [u8; 256], len: u64, disk: bool },
-    StartRejected { bytes: [u8; 256], len: u64 },
+    Finished { split: bool, frames: u64, iso: u64, rows: [Counts; 18] }, Stats(Metrics), Failed { bytes: [u8; 512], len: u64, disk: bool },
+    StartRejected { bytes: [u8; 512], len: u64 },
 }
 
 priv struct Deadline {
@@ -245,15 +245,18 @@ priv fn warn_notice(message: str) -> Notice {
     let len = std.slice.copy_bytes(mut bytes, message[0..n])
     .Warn { bytes, len }
 }
-priv fn failure(message: str, disk: bool) -> Notice {
-    let bytes = [0u8; 256]
-    // Pass only bounded, owned data between worker allocation domains.
+priv fn copy_notice_error(message: str) -> ([u8; 512], u64) {
+    let bytes = [0u8; 512]
+    // Never truncate: known secrets are scrubbed later, on the control side.
     let len = if message.len() <= bytes.len() { std.slice.copy_bytes(mut bytes, message) } else { 0u64 }
+    (bytes, len)
+}
+priv fn failure(message: str, disk: bool) -> Notice {
+    let (bytes, len) = copy_notice_error(message)
     .Failed { bytes, len, disk }
 }
 priv fn start_rejected(message: str) -> Notice {
-    let bytes = [0u8; 256]
-    let len = if message.len() <= bytes.len() { std.slice.copy_bytes(mut bytes, message) } else { 0u64 }
+    let (bytes, len) = copy_notice_error(message)
     .StartRejected { bytes, len }
 }
 
@@ -475,5 +478,35 @@ test "replaceable telemetry coalesces without filling critical notices or haltin
         assert !(extra.any { m => m is .Input { state: 3, .. } })
         assert extra.any { m => m is .Input { state: IMAGE_MASK_HIDDEN, .. } }
         assert extra[extra.len() - 1] is .Finished { frames: 77, .. }
+    }
+}
+
+test "failure and start_rejected keep errors past 256 bytes and drop oversized ones" {
+    let gen8 = "ISOCAST_VIDEO_ENCODER: no compatible encoder (nvenc, vaapi or H.264-only openh264); VA-API disabled on Intel Gen8 (Broadwell/Cherryview): Intel iHD 20.1+ has an upstream encoder teardown crash (intel/media-driver #2128); install libva-intel-driver (i965) or use OpenH264"
+    assert gen8.len() > 256 && gen8.len() <= 512
+    match failure(gen8, false) {
+        .Failed { bytes, len, disk } => {
+            assert !disk && len == gen8.len()
+            assert (std.text.from_utf8_slice(bytes[0..len]) ?? "") == gen8
+        },
+        _ => assert false,
+    }
+    let long = ""
+    for _ in 0u64..511 { long.push("a") }
+    let two = std.text.from_utf8_slice([0xc3u8, 0xa9u8]) ?? ""
+    assert two.len() == 2
+    long.push(two)
+    long.push("tail")
+    match failure(long, true) {
+        .Failed { bytes, len, disk } => {
+            assert disk && len == 0 && bytes.len() == 512
+        },
+        _ => assert false,
+    }
+    match start_rejected(long) {
+        .StartRejected { bytes, len } => {
+            assert len == 0 && bytes.len() == 512
+        },
+        _ => assert false,
     }
 }
