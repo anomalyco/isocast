@@ -197,17 +197,48 @@ priv fn learn_from_json(mut pins: CredentialPins, v: std.json.Value, depth: u64,
     }
 }
 
+priv fn netsrc_kind_for_url(kind: str, url: str) -> str {
+    if is_netsrc_kind(kind) { return kind.clone() }
+    let t = url.trim()
+    if redact.starts_with_ascii_ci(t, "rtsp://") || redact.starts_with_ascii_ci(t, "rtsps://") { return "rtsp" }
+    if redact.starts_with_ascii_ci(t, "rtmp://") || redact.starts_with_ascii_ci(t, "rtmps://") { return "rtmp" }
+    ""
+}
+
+// Feed inline RTSP/RTMP URL credentials through the same bounded collector used
+// for bug-report seeding and rotation pinning, without ever tripping
+// pins.overflow (learn_credential keeps the separate 512-entry LRU cache).
+priv fn learn_netsrc_doc(mut pins: CredentialPins, doc: std.json.Value) {
+    if !doc.is_object() { return }
+    let rows = isocast.proto.items(isocast.proto.get(doc, "sources"))
+    let limit = std.num.min(rows.len(), 64u64)
+    for i in 0..limit {
+        let row = rows[i]
+        let url = isocast.proto.text(row, "url", "")
+        if url.is_empty() { continue }
+        let nk = netsrc_kind_for_url(isocast.proto.text(row, "kind", ""), url)
+        if nk.is_empty() { continue }
+        let (toks, _) = netsrc_inline_url_secrets_checked(nk, url)
+        defer wipe_str_vec(mut toks)
+        for t in toks { learn_credential(mut pins, t) }
+    }
+}
+
 priv fn learn_from_request(mut pins: CredentialPins, method: str, params: std.json.Value) {
     let budget = MAX_LEARN_NODES
     let skip_top_key = method is "data_set" | "data_get" | "data_delete"
     learn_from_json(mut pins, params, 0, mut budget, skip_top_key)
-    if method is "apply" | "apply_checked" | "plan" | "estimate_capacity" | "tune" {
-        for pk in isocast.proto.collect_pasted_keys(isocast.proto.get(params, "setup")) {
+    if method is "apply" | "apply_checked" | "plan" | "start" | "estimate_capacity" | "tune" {
+        let setup = isocast.proto.get(params, "setup")
+        let patch = isocast.proto.get(params, "patch")
+        for pk in isocast.proto.collect_pasted_keys(setup) {
             learn_credential(mut pins, pk)
         }
-        for pk in isocast.proto.collect_pasted_keys(isocast.proto.get(params, "patch")) {
+        for pk in isocast.proto.collect_pasted_keys(patch) {
             learn_credential(mut pins, pk)
         }
+        learn_netsrc_doc(mut pins, setup)
+        learn_netsrc_doc(mut pins, patch)
     } else if (method is "stream_key_set" | "optimize" | "speed_test") && params.is_object() {
         for pk in isocast.proto.collect_pasted_keys(isocast.proto.object([("stream", params.clone())])) {
             learn_credential(mut pins, pk)
@@ -837,11 +868,19 @@ test "API-learned credential cache is bounded at 512 LRU, ignores <8 and >4096, 
     let pasted_tok = "pasted-preset-tok-7788"
     let ap = std.json.Value.parse("{\"patch\":{\"stream\":{\"service\":\"twitch\",\"server\":\"rtmps://live.twitch.tv/app/$pasted_tok\"}}}")?
     learn_from_request(mut pins, "apply", ap)
+    let rtsp_ap = std.json.Value.parse(r#"{"patch":{"sources":[{"id":"cam","url":"rtsp://192.0.2.1/live;token=MatrixLearnTok99?next=%2Fview%3Ftoken%3DNestedLearnTok88&password=camcorder%2C8uF3mG7"}]}}"#)?
+    learn_from_request(mut pins, "apply", rtsp_ap)
+    let deep_pl = std.json.Value.parse(r#"{"setup":{"sources":[{"id":"cam","kind":"rtsp","url":"rtsp://192.0.2.1/live?next=%252525252Fend%252525253Ftoken%252525253DDeepTok99"}]}}"#)?
+    learn_from_request(mut pins, "plan", deep_pl)
+    assert !pins.overflow
     let rs = ReportSecrets {}
     defer wipe_report_secrets(mut rs)
     for v in pins.learned { push_report_seed(mut rs, v.expose()) }
     assert scrub_with_report_secrets(rs, "echo opaque-from-data-set-42") == "echo [redacted]"
     assert scrub_with_report_secrets(rs, "echo $pasted_tok") == "echo [redacted]"
+    assert scrub_with_report_secrets(rs, "echo MatrixLearnTok99 NestedLearnTok88") == "echo [redacted] [redacted]"
+    assert scrub_with_report_secrets(rs, "echo camcorder%2C8uF3mG7 camcorder,8uF3mG7") == "echo [redacted] [redacted]"
+    assert scrub_with_report_secrets(rs, "the camcorder dropped a frame") == "the camcorder dropped a frame"
     assert scrub_with_report_secrets(rs, "echo learned-opaque-secret-0") == "echo learned-opaque-secret-0"
     assert scrub_with_report_secrets(rs, "echo learned-opaque-secret-514") == "echo [redacted]"
     // Fixed entry names and template literals are never learned.

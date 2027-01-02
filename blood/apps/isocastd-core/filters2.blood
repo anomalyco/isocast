@@ -43,11 +43,10 @@ priv fn gradient_pass(f: std.json.Value, size: [u32; 2], time: FilterTime) -> co
 }
 
 priv fn find_filter_asset_in_clips(clips: [Clip], lut: bool, raw: str) -> Option<FilterAssetRef> {
-    let key = raw.trim()
-    if key.is_empty() { return .None }
+    if raw.trim().is_empty() { return .None }
     for c in clips {
         if c.filter_asset is .Some(a) && a.lut == lut && a.token.bits() != 0 &&
-            (a.path == key || a.raw_paths.contains(key)) {
+            (a.path == raw || a.raw_paths.contains(raw)) {
             return .Some(a.clone())
         }
     }
@@ -437,8 +436,8 @@ priv fn filters_match_asset(filters: std.json.Value, want_kind: str, a: FilterAs
         let f = filters.at_view(fi) ?? continue
         if !isocast.proto.flag(f, "enabled", true) { continue }
         if isocast.proto.text(f, "kind", "") != want_kind { continue }
-        let raw = isocast.proto.text(f, "path", "").trim()
-        if !raw.is_empty() && (raw == a.path || a.raw_paths.contains(raw)) { return true }
+        let raw = isocast.proto.text(f, "path", "")
+        if !raw.trim().is_empty() && (raw == a.path || a.raw_paths.contains(raw)) { return true }
     }
     false
 }
@@ -464,16 +463,20 @@ priv fn cover_filter_allowed_all(setup: isocast.proto.Setup, cov_sources: std.BT
 
 /// Resolve symlinks on newly selected local-person `image_mask` and `lut` paths
 /// using the exact same `selected_file` + `leaves_root` policy as image sources.
-priv fn selected_filter_files(before_row: std.json.Value, row: std.json.Value, cfg: Settings, roots: [str])
-    -> (std.json.Value, bool) needs { std.sys.Fs } {
-    let raw_filters = isocast.proto.get(row, "filters")
-    if !raw_filters.is_array() { return (row.clone(), false) }
-    let known: Vec<str> = []
-    for f in isocast.proto.items(isocast.proto.get(before_row, "filters")) {
-        let kind = isocast.proto.text(f, "kind", "")
-        if kind == "image_mask" || kind == "lut" {
-            let p = isocast.proto.text(f, "path", "")
-            if !p.is_empty() { known.push(p) }
+priv fn selected_filter_files(before_row: std.json.Value, row: std.json.Value, cfg: Settings, roots: [str],
+    mut cache: std.BTreeMap<str, str>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let .Some(raw_filters) = row.get_view("filters") else { return .None }
+    if !raw_filters.is_array() { return .None }
+    if before_row.get_view("filters") is .Some(bf) && bf == raw_filters { return .None }
+    let known = std.BTreeSet.new<str>()
+    if before_row.get_view("filters") is .Some(bf) && bf is .List { items: brows } {
+        for i in 0..brows.len() {
+            let f = brows.get(i)
+            let kind = isocast.proto.text(f, "kind", "")
+            if kind == "image_mask" || kind == "lut" {
+                let p = isocast.proto.text(f, "path", "")
+                if !p.is_empty() { let _ = known.insert(p) }
+            }
         }
     }
     let filters = isocast.proto.items(raw_filters)
@@ -484,16 +487,24 @@ priv fn selected_filter_files(before_row: std.json.Value, row: std.json.Value, c
         let raw = isocast.proto.text(f, "path", "")
         if raw.is_empty() || known.contains(raw) { continue }
         let lut = kind == "lut"
-        let expanded = filter_asset_path(raw, cfg, lut)
-        if expanded.is_empty() { continue }
-        let target = selected_file(expanded, cfg, roots, true) ?? continue
-        if target == raw || filter_asset_path(target, cfg, lut).is_empty() ||
-            !((std.sys.Fs.lstat(target) ?? continue).kind is .File) { continue }
+        let ckey = if lut { "L:$raw" } else { "M:$raw" }
+        let target = if cache.get_cloned(ckey) is .Some(hit) {
+            hit
+        } else {
+            let expanded = filter_asset_path(raw, cfg, lut)
+            let resolved = if expanded.is_empty() { "" }
+                else if selected_file(expanded, cfg, roots, true) is .Some(t) &&
+                    t != raw && !filter_asset_path(t, cfg, lut).is_empty() &&
+                    ((try std.sys.Fs.lstat(t)) is .Ok(st) && (st.kind is .File)) { t }
+                else { "" }
+            let _ = cache.insert(ckey, resolved.clone())
+            resolved
+        }
+        if target.is_empty() { continue }
         f = assigned(f, "path", isocast.proto.string(target))
         changed = true
     }
-    if changed { (assigned(row, "filters", isocast.proto.array(filters)), true) }
-    else { (row.clone(), false) }
+    if changed { .Some(assigned(row, "filters", isocast.proto.array(filters))) } else { .None }
 }
 
 priv fn has_filter_files(setup: isocast.proto.Setup) -> bool {
@@ -558,7 +569,7 @@ priv fn load_cue_filter_assets(setup: isocast.proto.Setup, target: SnapTarget, v
             let kind = isocast.proto.text(f, "kind", "")
             if kind != "image_mask" && kind != "lut" { continue }
             let lut = kind == "lut"
-            let raw_p = isocast.proto.text(f, "path", "").trim()
+            let raw_p = isocast.proto.text(f, "path", "")
             let path = filter_asset_path(raw_p, cfg, lut)
             if path.is_empty() || seen.contains((lut, path.clone())) { continue }
             seen.push((lut, path.clone()))
@@ -605,7 +616,7 @@ priv fn load_cue_filter_assets(setup: isocast.proto.Setup, target: SnapTarget, v
                 let kind = isocast.proto.text(f, "kind", "")
                 if kind != "image_mask" && kind != "lut" { continue }
                 let lut = kind == "lut"
-                let raw_p = isocast.proto.text(f, "path", "").trim()
+                let raw_p = isocast.proto.text(f, "path", "")
                 let path = filter_asset_path(raw_p, cfg, lut)
                 if path.is_empty() || seen.contains((lut, path.clone())) { continue }
                 seen.push((lut, path.clone()))

@@ -13,6 +13,8 @@ priv struct Ingress {
     a_init: bool = false, a_ssrc: u32 = 0, a_seq: u16 = 0,
     seq_recv: u64 = 0, seq_lost: u64 = 0,
     rate: IngestRate = IngestRate {},
+    media_clock: IngestMediaClock = IngestMediaClock {},
+    pli_pending: bool = false,
 }
 
 priv fn whip_track_seq(mut init: bool, mut ssrc: u32, mut last: u16, p_ssrc: u32, p_seq: u16, mut recv: u64, mut lost: u64) {
@@ -81,16 +83,38 @@ priv fn whip_alive(s: Server, v: Viewer) -> bool {
     s.clients.any { c => c.fd == v.owner && !c.drop }
 }
 
-priv fn whip_report_health(mut x: IngestX, v: Viewer, mut rx: Ingress, now_ms: u64) needs { Host } {
+priv fn whip_pli_packets(sender: u32, media: u32) -> Vec<rtp.Control> {
+    [
+        rtp.Control.Rr { ssrc: sender, reports: [] },
+        rtp.Control.Sdes([rtp.Cname { ssrc: sender, name: "isocast" }]),
+        rtp.Control.Pli { sender, media },
+    ]
+}
+
+priv fn whip_request_keyframe(session: Association, mut io: reactor.Loop, v: Viewer, rx: Ingress, peer: std.sys.SocketAddr) -> bool
+    needs { reactor.Reactor, Rtc } {
+    if !rx.v_init || rx.video == 0 { return true }
+    let raw = rtp.build_rtcp(whip_pli_packets(v.video.ssrc, rx.v_ssrc)) ?? return false
+    let data = Rtc.protect_rtcp(session.slot, raw) ?? return false
+    outgoing(mut io, v.socket, peer, data)
+    true
+}
+
+priv fn whip_report_health(mut x: IngestX, v: Viewer, mut rx: Ingress, now_ms: u64, paused: bool) needs { Host } {
     if rx.binding.source_id.is_empty() { return }
     let connected = v.ready && v.peer.is_some()
-    let has_media = rx.last_media != 0
-    let stale = if has_media { now_ms.saturating_sub(rx.last_media) } else { now_ms.saturating_sub(v.born) }
-    ingest_rate_sample(mut rx.rate, now_ms, rx.bytes, rx.seq_recv, rx.seq_lost, if has_media { stale } else { 0u64 })
+    let wire_stale = if rx.last_media != 0 { now_ms.saturating_sub(rx.last_media) } else { 0u64 }
+    ingest_rate_sample(mut rx.rate, now_ms, rx.bytes, rx.seq_recv, rx.seq_lost, wire_stale)
     let decoded = if rx.assembly.stream == 0 { 0u64 } else { Host.decode(6, rx.assembly.stream, 0, [], 0) }
     let decoded_audio = if rx.assembly.stream == 0 { 0u64 } else { Host.decode(9, rx.assembly.stream, 0, [], 0) }
     let ready = if rx.assembly.stream == 0 { 0u64 } else { Host.decode(10, rx.assembly.stream, 0, [], 0) }
-    let state = ingest_classify_state(connected, has_media, stale, rx.rate.loss_ppm)
+    if rx.media_clock.session == 0 { rx.media_clock.session = ingest_alloc_session(mut x) }
+    // WHIP requires a negotiated video m-line, so classify from arrived video
+    // and keep requiring video across reconnects until reconfigured.
+    let has_video = ingest_note_video(mut x, rx.binding.source_id, rx.video > 0)
+    let sample = ingest_media_sample(mut rx.media_clock, now_ms, connected, rx.assembly.epoch, paused,
+        x.cover_cut_gen, has_video, rx.own_audio, decoded, decoded_audio)
+    let state = ingest_classify_state(connected, sample.has_media, sample.stale_ms, rx.rate.loss_ppm)
     let loss_pm = std.num.min(1000u64, (rx.rate.loss_ppm.to_u64() + 500) / 1000).to_u16()
     let paths: Vec<IngestPathHealth> = if connected {
         [IngestPathHealth {
@@ -107,7 +131,7 @@ priv fn whip_report_health(mut x: IngestX, v: Viewer, mut rx: Ingress, now_ms: u
             state,
             bitrate_kbps: rx.rate.kbps,
             loss_ppm: rx.rate.loss_ppm,
-            stale_ms: std.num.min(if has_media { stale } else { 0u64 }, std.u32.MAX.to_u64()).to_u32(),
+            stale_ms: std.num.min(sample.stale_ms, std.u32.MAX.to_u64()).to_u32(),
             captured_frames: decoded,
             dropped_frames: rx.seq_lost,
         },
@@ -118,6 +142,13 @@ priv fn whip_report_health(mut x: IngestX, v: Viewer, mut rx: Ingress, now_ms: u
         audio_units: rx.audio,
         decoded_frames: decoded,
         decoded_audio,
+        epoch: rx.assembly.epoch,
+        session: rx.media_clock.session,
+        has_media: sample.has_media,
+        media_fresh: sample.fresh,
+        media_seq: sample.seq,
+        paused,
+        wire_stale_ms: wire_stale,
         paths,
     }, now_ms)
 }
@@ -222,4 +253,10 @@ test "WHIP RTP sequence tracking counts forward gaps across 16-bit wrap" {
     // Late/reordered packet does not add fake loss.
     whip_track_seq(mut init, mut ssrc, mut last, 7, 0, mut recv, mut lost)
     assert recv == 3 && lost == 2 && last == 1
+}
+
+test "WHIP keyframe request encodes as a compound RR, SDES and PLI RTCP packet" {
+    let pkts = whip_pli_packets(300001, 42)
+    let raw = rtp.build_rtcp(pkts)?
+    assert rtp.parse_rtcp(raw)? == pkts
 }

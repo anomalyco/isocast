@@ -2484,15 +2484,15 @@ priv fn free_sync_text_resources(res: SyncTextResources) needs { Host, Surfaces 
 
 // --- Local text file path resolution helper (for privacy.blood) ---
 
-priv fn collect_known_text_files(v: std.json.Value, depth: u64, mut out: Vec<str>) {
+priv fn collect_known_text_files(v: std.json.Value, depth: u64, mut out: std.BTreeSet<str>) {
     if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return }
     if v is .List { items: rows } {
         for i in 0..rows.len() { collect_known_text_files(rows.get(i), depth + 1, mut out) }
     } else if v is .Object { keys, values } {
-        let content = isocast.proto.get(v, "content")
-        if content.is_object() && isocast.proto.text(content, "kind", "") == "text" {
+        if v.get_view("content") is .Some(content) && content.is_object() &&
+            isocast.proto.text(content, "kind", "") == "text" {
             let f = isocast.proto.text(content, "file", "")
-            if !f.is_empty() && !out.contains(f) { out.push(f) }
+            if !f.is_empty() { let _ = out.insert(f) }
         }
         for i in 0..keys.len() {
             let child = values.get(i)
@@ -2501,32 +2501,36 @@ priv fn collect_known_text_files(v: std.json.Value, depth: u64, mut out: Vec<str
     }
 }
 
-priv fn resolve_text_content_files(v: std.json.Value, known: Vec<str>, cfg: Settings, roots: [str], depth: u64)
-    -> (std.json.Value, bool) needs { std.sys.Fs } {
-    if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return (v.clone(), false) }
+priv fn resolve_text_content_files(v: std.json.Value, known: std.BTreeSet<str>, cfg: Settings, roots: [str],
+    depth: u64, mut cache: std.BTreeMap<str, str>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return .None }
     if v is .List { items: rows } {
         let out: Vec<std.json.Value> = []
         let changed = false
         for i in 0..rows.len() {
-            let (nv, ch) = resolve_text_content_files(rows.get(i), known, cfg, roots, depth + 1)
-            if ch { changed = true }
-            out.push(nv)
+            if resolve_text_content_files(rows.get(i), known, cfg, roots, depth + 1, mut cache) is .Some(nv) {
+                if !changed {
+                    for j in 0..i { out.push(rows.get(j).clone()) }
+                    changed = true
+                }
+                out.push(nv)
+            } else if changed {
+                out.push(rows.get(i).clone())
+            }
         }
-        return if changed { (isocast.proto.array(out), true) } else { (v.clone(), false) }
+        return if changed { .Some(isocast.proto.array(out)) } else { .None }
     }
     if v is .Object { keys, values } {
-        let cur = v.clone()
+        let cur = std.json.Value.Null
         let changed = false
-        let content = isocast.proto.get(cur, "content")
-        if content.is_object() && isocast.proto.text(content, "kind", "") == "text" {
+        if v.get_view("content") is .Some(content) && content.is_object() &&
+            isocast.proto.text(content, "kind", "") == "text" {
             let raw = isocast.proto.text(content, "file", "")
             if !raw.is_empty() && !known.contains(raw) {
-                if selected_file(picture_path(raw, cfg), cfg, roots, true) is .Some(target) {
-                    if target != raw && !picture_path(target, cfg).is_empty() &&
-                        ((try std.sys.Fs.lstat(target)) is .Ok(st) && (st.kind is .File)) {
-                        cur = assigned(cur, "content", assigned(content, "file", isocast.proto.string(target)))
-                        changed = true
-                    }
+                let target = resolve_picture_cached(raw, cfg, roots, true, mut cache)
+                if !target.is_empty() {
+                    cur = assigned(v, "content", assigned(content, "file", isocast.proto.string(target)))
+                    changed = true
                 }
             }
         }
@@ -2535,13 +2539,15 @@ priv fn resolve_text_content_files(v: std.json.Value, known: Vec<str>, cfg: Sett
             if k == "content" { continue }
             let child = values.get(i)
             if child.is_object() || child.is_array() {
-                let (nv, ch) = resolve_text_content_files(child, known, cfg, roots, depth + 1)
-                if ch { cur = assigned(cur, k, nv); changed = true }
+                if resolve_text_content_files(child, known, cfg, roots, depth + 1, mut cache) is .Some(nv) {
+                    cur = assigned(if changed { cur } else { v }, k, nv)
+                    changed = true
+                }
             }
         }
-        return (cur, changed)
+        return if changed { .Some(cur) } else { .None }
     }
-    (v.clone(), false)
+    .None
 }
 
 // --- Inline unit tests ---
