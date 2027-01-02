@@ -16,6 +16,10 @@
 #include <string.h>
 #include <wchar.h>
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
 enum {
     VST3_MAX_FRAME = 4194304,
     VST3_MAX_CHUNK = 1048576,
@@ -37,6 +41,39 @@ enum {
 };
 
 static const uint64_t SLOW_BLOCK_NS = UINT64_C(10000000);
+static const uint64_t WAIT_ONE_NS = UINT64_C(2000000);
+static const uint64_t WAIT_BURST_NS = UINT64_C(8000000);
+static const uint64_t WAIT_MAX_DEBT_NS = UINT64_C(20000000);
+
+// Shared per-media-thread wait budget: refills at 20% of real time up to an
+// 8 ms burst across frame boundaries, capped at 2 ms per single wait.
+static _Thread_local uint64_t wait_refill_ns;
+static _Thread_local uint64_t wait_credit_ns;
+
+static uint64_t media_wait_budget_ns(uint64_t now) {
+    if (!wait_refill_ns) {
+        wait_credit_ns = WAIT_BURST_NS;
+        wait_refill_ns = now;
+    } else if (now > wait_refill_ns) {
+        uint64_t gained = (now - wait_refill_ns) / 5;
+        if (gained > WAIT_BURST_NS - wait_credit_ns) wait_credit_ns = WAIT_BURST_NS;
+        else wait_credit_ns += gained;
+        wait_refill_ns = now;
+    }
+    return wait_credit_ns < WAIT_ONE_NS ? wait_credit_ns : WAIT_ONE_NS;
+}
+
+static void media_wait_spent(uint64_t end_ns, uint64_t spent_ns) {
+    if (spent_ns <= wait_credit_ns) {
+        wait_credit_ns -= spent_ns;
+        wait_refill_ns = end_ns;
+    } else {
+        uint64_t over = spent_ns - wait_credit_ns;
+        if (over > WAIT_MAX_DEBT_NS) over = WAIT_MAX_DEBT_NS;
+        wait_credit_ns = 0;
+        wait_refill_ns = end_ns + over * 5;
+    }
+}
 static const uint64_t BUSY_DRAIN_RETRY_NS = UINT64_C(10000000);
 static const uint64_t BUSY_CAP_RETRY_NS = UINT64_C(50000000);
 static const uint64_t VST_CAP_GRACE_NS = UINT64_C(300000000);
@@ -1903,6 +1940,8 @@ typedef struct Vst3AudioStream {
     HANDLE thread;
     HANDLE stop_ev;
     HANDLE work_ev;
+    HANDLE out_ev;
+    HANDLE wait_timer;
     _Atomic bool ready;
     _Atomic bool failed;
     _Atomic bool bypassed;
@@ -1930,11 +1969,13 @@ typedef struct Vst3AudioStream {
     uint64_t last_used_ns;
     bool started;
     bool reset;
+    bool wait_armed;
     uint8_t silent_mode;
     unsigned bypass_run;
     bool ever_wet;
     bool has_early;
     Vst3OutItem early;
+    uint64_t queued_num[VST3_DELAY];
     float dry[VST3_DELAY][VST3_SAMPLES];
     float playing[VST3_SAMPLES];
     float staging_main[VST3_SAMPLES];
@@ -1960,6 +2001,8 @@ static void vst3_audio_free_stream(Vst3AudioStream *s) {
     close_null(&s->thread);
     close_null(&s->stop_ev);
     close_null(&s->work_ev);
+    close_null(&s->out_ev);
+    close_null(&s->wait_timer);
     free(s->config);
     free(s);
 }
@@ -2308,13 +2351,15 @@ static DWORD WINAPI vst3_audio_worker(LPVOID arg) {
         if ((uint32_t)(otail - ohead) < VST3_DEPTH) {
             s->out_q[otail & (VST3_DEPTH - 1)] = out_item;
             atomic_store_explicit(&s->out_tail, otail + 1, memory_order_release);
+            SetEvent(s->out_ev);
         }
     }
 
-    vst3_host_stop(&h, !ok);
     if (!ok && !atomic_load_explicit(&s->retired, memory_order_acquire)) {
         atomic_store_explicit(&s->failed, true, memory_order_release);
+        SetEvent(s->out_ev);
     }
+    vst3_host_stop(&h, !ok);
     atomic_fetch_sub_explicit(&vst3_audio_workers, 1, memory_order_acq_rel);
     atomic_store_explicit(&s->done, true, memory_order_release);
     return 0;
@@ -2442,11 +2487,14 @@ static int vst3_audio_spawn_locked(uint32_t id, uint32_t bus, const uint8_t *cfg
     s->silent_mode = (bus != 5) ? vst3_pending_silent[bus][id] : VST_SILENT_NONE;
     if (prev && prev->no_worker && s->silent_mode == VST_SILENT_NONE) vst3_copy_delay_state(s, prev);
     s->reset = true;
+    s->wait_armed = true;
     s->last_used_ns = now;
     s->retry_start = (s->silent_mode != VST_SILENT_NONE) || vst3_pending_reopen[bus][id];
     s->stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     s->work_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!s->stop_ev || !s->work_ev) { vst3_audio_free_stream(s); return -1; }
+    s->out_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    s->wait_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    if (!s->stop_ev || !s->work_ev || !s->out_ev) { vst3_audio_free_stream(s); return -1; }
     atomic_fetch_add_explicit(&vst3_audio_workers, 1, memory_order_acq_rel);
     s->thread = CreateThread(NULL, 0, vst3_audio_worker, s, 0, NULL);
     if (!s->thread) {
@@ -2510,8 +2558,24 @@ void iso_vst3_audio_demand(uint32_t bus, uint32_t mask) {
     ReleaseSRWLockExclusive(&vst3_audio_mu);
 }
 
-// Non-blocking media-thread audio step. Never parses JSON, resolves paths, waits
-// for I/O or thread exit, or blocks on a lock shared with a normal-priority worker.
+// Returns false without blocking if no high-resolution timer is available,
+// since WaitForSingleObject(..., 1) can oversleep to the ~15.6 ms system tick.
+static bool vst3_wait_out(Vst3AudioStream *s, uint64_t avail_ns) {
+    if (!s->wait_timer) return false;
+    LARGE_INTEGER due;
+    int64_t ticks = (int64_t)((avail_ns + 99u) / 100u);
+    if (ticks < 1) ticks = 1;
+    due.QuadPart = -ticks;
+    if (!SetWaitableTimer(s->wait_timer, &due, 0, NULL, NULL, FALSE)) return false;
+    HANDLE hs[2] = { s->out_ev, s->wait_timer };
+    (void)WaitForMultipleObjects(2, hs, FALSE, 5);
+    CancelWaitableTimer(s->wait_timer);
+    return true;
+}
+
+// Media-thread audio step. Never parses JSON, resolves paths, waits for thread
+// exit, or blocks on a lock shared with a normal-priority worker; uses only a
+// bounded, budgeted event wait for an in-flight reply.
 // Returns: 1 = OK (or transiently draining slots), 0 = failed/bypassed (warn).
 int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t at,
                             const uint8_t *cfg, size_t clen, float *block, size_t n,
@@ -2644,6 +2708,7 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
                 uint64_t wanted = s->serial - VST3_DELAY + 1;
                 bool got_wet = false;
                 bool got_bypass = false;
+                bool did_wait = false;
                 for (unsigned tries = 0; tries <= VST3_DEPTH + 2; ++tries) {
                     Vst3OutItem resp;
                     bool have = false;
@@ -2654,6 +2719,33 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
                     } else {
                         uint32_t ohead = atomic_load_explicit(&s->out_head, memory_order_relaxed);
                         uint32_t otail = atomic_load_explicit(&s->out_tail, memory_order_acquire);
+                        if (ohead == otail && !did_wait && s->wait_armed && s->wait_timer &&
+                            s->queued_num[(wanted - 1) % VST3_DELAY] == wanted &&
+                            atomic_load_explicit(&s->ready, memory_order_acquire) &&
+                            !atomic_load_explicit(&s->failed, memory_order_acquire) &&
+                            !atomic_load_explicit(&s->retired, memory_order_acquire)) {
+                            uint64_t t0 = mono_ns();
+                            uint64_t avail = media_wait_budget_ns(t0);
+                            if (avail > 0) {
+                                bool waited_any = false;
+                                uint64_t deadline = t0 + avail;
+                                while (ohead == otail &&
+                                       !atomic_load_explicit(&s->failed, memory_order_acquire) &&
+                                       !atomic_load_explicit(&s->retired, memory_order_acquire)) {
+                                    uint64_t cur = mono_ns();
+                                    if (cur >= deadline) break;
+                                    if (!vst3_wait_out(s, deadline - cur)) break;
+                                    waited_any = true;
+                                    otail = atomic_load_explicit(&s->out_tail, memory_order_acquire);
+                                }
+                                if (waited_any) {
+                                    did_wait = true;
+                                    uint64_t t1 = mono_ns();
+                                    media_wait_spent(t1, t1 > t0 ? t1 - t0 : 0);
+                                    if (ohead == otail) s->wait_armed = false;
+                                }
+                            }
+                        }
                         if (ohead != otail) {
                             resp = s->out_q[ohead & (VST3_DEPTH - 1)];
                             atomic_store_explicit(&s->out_head, ohead + 1, memory_order_release);
@@ -2680,6 +2772,7 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
                     s->ever_wet = true;
                     s->silent_mode = VST_SILENT_NONE;
                     s->bypass_run = 0;
+                    if (!did_wait) s->wait_armed = true;
                     s->missed = 0;
                     s->first_miss_ns = 0;
                 } else {
@@ -2716,6 +2809,8 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
         }
         if (++s->pos == VST3_FRAMES) {
             uint64_t number = ++s->serial;
+            unsigned qslot = (unsigned)((number - 1) % VST3_DELAY);
+            s->queued_num[qslot] = 0;
             atomic_store_explicit(&s->media_serial, number, memory_order_release);
             if (s->no_worker || atomic_load_explicit(&s->failed, memory_order_acquire)) {
                 s->reset = true;
@@ -2731,6 +2826,7 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
                     memcpy(slot->main, s->staging_main, sizeof s->staging_main);
                     if (count) memcpy(slot->side, s->staging_side, sizeof s->staging_side);
                     atomic_store_explicit(&s->in_tail, itail + 1, memory_order_release);
+                    s->queued_num[qslot] = number;
                     SetEvent(s->work_ev);
                 } else {
                     s->reset = true;
