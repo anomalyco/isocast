@@ -1,0 +1,914 @@
+/// `get { resolved: true, canvas }` layout projection matching Rust 0.0.19's
+/// `Resolved` / `ResolvedScene` / `ResolvedItem` / `ResolvedRect` wire shape
+/// (`crates/isocast-protocol/src/api.rs`, `crates/isocast-engine/src/compiled.rs`,
+/// `crates/isocast-engine/src/layout.rs`, `Setup::for_canvas`).
+///
+/// Requests are queued from `dispatch_request` (after authorization, parameter
+/// checks, and canvas validation) and flushed in the same reactor turn where
+/// `typeset.Typeset` is provided, avoiding effect-signature churn across
+/// `dispatch_request` callers while preserving `deferred_authorize`, Cover
+/// isolation, plugin `data_read` filtering, and `finalize_reply_json` redaction.
+namespace isocastd_core
+
+priv const MAX_PENDING_RESOLVED_GETS: u64 = 16
+priv const MAX_RESOLVED_NONLOCAL: u64 = 4
+priv const MAX_RESOLVED_PER_NONLOCAL_PEER: u64 = 1
+priv const MAX_RESOLVED_PER_LOCAL_CLIENT: u64 = 4
+priv const RESOLVED_OUTBOX_HIGH_WATER: u64 = 65536
+priv const RESOLVED_TURN_BUDGET_US: u64 = 4000
+priv const RESOLVED_TURN_MAX_JOBS: u64 = 4
+priv const MAX_RESOLVED_LAYOUT_NODES: u64 = MAX_LAYOUT_NODES
+priv const MAX_RESOLVED_VISITS: u64 = MAX_LAYOUT_NODES * 4
+priv const RESOLVED_NODE_COST: u64 = 64
+
+priv struct PendingResolvedGet {
+    client: u64,
+    req_id: std.json.Value,
+    caller: isocast.proto.Caller,
+    remote: bool,
+    peer_key: str,
+    canvas: str,
+    revision: u64,
+}
+
+@derive(std.Eq)
+priv struct ResolvedCacheKey {
+    revision: u64 = 0,
+    setup_version: u64 = 0,
+    epoch: u64 = 0,
+    covered: bool = false,
+    uses_layout: bool = false,
+    data_version: u64 = 0,
+    pic_digest: u64 = 0,
+    pic_version: u64 = 0,
+    generation: u64 = 0,
+    grant_sig: u64 = 0,
+    collection: str = "",
+    canvas: str = "",
+    plugin_id: str = "",
+    data_read: Vec<str> = [],
+}
+
+priv struct ResolvedCacheEntry {
+    key: ResolvedCacheKey,
+    value: std.json.Value,
+}
+
+/// One cached `Resolved` payload per caller scope (standard, covered, plugin),
+/// keeping plugin `data_read` scopes strictly isolated from each other and
+/// from non-plugin callers.
+priv struct ResolvedCache {
+    standard: Option<ResolvedCacheEntry> = .None,
+    covered: Option<ResolvedCacheEntry> = .None,
+    plugin: Option<ResolvedCacheEntry> = .None,
+}
+
+@derive(Copy)
+priv struct CanvasFit {
+    factor: f32,
+    ox: f32,
+    oy: f32,
+    from_w: u32,
+    from_h: u32,
+    to_w: u32,
+    to_h: u32,
+}
+
+priv fn make_canvas_fit(from_w: u32, from_h: u32, to_w: u32, to_h: u32) -> Option<CanvasFit> {
+    if (from_w == to_w && from_h == to_h) || from_w == 0 || from_h == 0 { return .None }
+    let fw = from_w.to_f32()
+    let fh = from_h.to_f32()
+    let tw = to_w.to_f32()
+    let th = to_h.to_f32()
+    let factor = (tw / fw).min(th / fh)
+    let ox = (tw - fw * factor) / 2.0f32
+    let oy = (th - fh * factor) / 2.0f32
+    .Some(CanvasFit { factor, ox, oy, from_w, from_h, to_w, to_h })
+}
+
+priv fn fit_crop_json(fit: CanvasFit, crop: std.json.Value) -> std.json.Value {
+    let cl = isocast.proto.dimension(crop, "left", 0)
+    let ct = isocast.proto.dimension(crop, "top", 0)
+    let cr = isocast.proto.dimension(crop, "right", 0)
+    let cb = isocast.proto.dimension(crop, "bottom", 0)
+    let left = (fit.ox + fit.factor * cl.to_f32()).round().max(0.0f32)
+    let top = (fit.oy + fit.factor * ct.to_f32()).round().max(0.0f32)
+    let right = (fit.ox + fit.factor * fit.from_w.saturating_sub(cr).to_f32()).round().max(0.0f32)
+    let bottom = (fit.oy + fit.factor * fit.from_h.saturating_sub(cb).to_f32()).round().max(0.0f32)
+    let r_out = (fit.to_w.to_f32() - right).max(0.0f32).to_u32()
+    let b_out = (fit.to_h.to_f32() - bottom).max(0.0f32).to_u32()
+    isocast.proto.object([
+        ("left", isocast.proto.value(left.to_u32())),
+        ("top", isocast.proto.value(top.to_u32())),
+        ("right", isocast.proto.value(r_out)),
+        ("bottom", isocast.proto.value(b_out)),
+    ])
+}
+
+priv fn clean_f64(v: f64) -> f64 {
+    if !v.is_finite() || v == 0.0 { 0.0 } else { v }
+}
+
+priv fn round_f32_nonneg(v: f32) -> f32 {
+    if !v.is_finite() || v <= 0.0f32 { 0.0f32 } else { v.round().max(0.0f32) }
+}
+
+priv fn round_f32(v: f32) -> f32 {
+    if !v.is_finite() { 0.0f32 } else { let r = v.round(); if r == 0.0f32 { 0.0f32 } else { r } }
+}
+
+priv fn rect_json(x: f64, y: f64, w: f64, h: f64) -> std.json.Value {
+    isocast.proto.object([
+        ("x", isocast.proto.value(clean_f64(x))),
+        ("y", isocast.proto.value(clean_f64(y))),
+        ("width", isocast.proto.value(clean_f64(w))),
+        ("height", isocast.proto.value(clean_f64(h))),
+    ])
+}
+
+priv fn scale_item_transform(item: std.json.Value, factor: f32, scale_self: bool) -> std.json.Value {
+    let style = isocast.proto.get(item, "style")
+    let tr = isocast.proto.get(style, "transform")
+    if !tr.is_object() && !scale_self { return item.clone() }
+    let next_tr = if tr.is_object() { tr.clone() } else { isocast.proto.object([]) }
+    let tv = isocast.proto.get(next_tr, "translate")
+    if tv.is_array() {
+        let xs = isocast.proto.items(tv)
+        let tx = if xs.len() > 0 { (xs[0].as_f64() ?? 0.0).to_f32() * factor } else { 0.0f32 }
+        let ty = if xs.len() > 1 { (xs[1].as_f64() ?? 0.0).to_f32() * factor } else { 0.0f32 }
+        next_tr = assigned(next_tr, "translate", isocast.proto.array([
+            isocast.proto.value(clean_f64(tx.to_f64())),
+            isocast.proto.value(clean_f64(ty.to_f64())),
+        ]))
+    }
+    if scale_self {
+        let sc = (isocast.proto.get(next_tr, "scale").as_f64() ?? 1.0).to_f32() * factor
+        next_tr = assigned(next_tr, "scale", isocast.proto.value(clean_f64(sc.to_f64())))
+    }
+    let next_style = if style.is_object() { style.clone() } else { isocast.proto.object([]) }
+    assigned(item, "style", assigned(next_style, "transform", next_tr))
+}
+
+/// Match Rust `fit_level` (`crates/isocast-protocol/src/lib.rs:679-766`) for
+/// the geometry fields that affect `Resolved`.
+priv fn fit_items_for_canvas(rows: std.json.Value, ox: f32, oy: f32, fit: CanvasFit,
+    letterboxed: std.BTreeSet<str>, depth: u64, mut visits: u64) -> std.json.Value {
+    if !rows.is_array() || depth >= MAX_LAYOUT_DEPTH { return isocast.proto.array([]) }
+    if visits >= MAX_RESOLVED_VISITS { return isocast.proto.array([]) }
+    let out: Vec<std.json.Value> = []
+    let factor = fit.factor
+    for row in isocast.proto.items(rows) {
+        if visits >= MAX_RESOLVED_VISITS { break }
+        visits += 1
+        if isocast.proto.get(row, "layout").is_object() {
+            out.push(row.clone())
+            continue
+        }
+        let rv = isocast.proto.get(row, "rect")
+        if !rv.is_object() {
+            out.push(row.clone())
+            continue
+        }
+        let rx = (isocast.proto.get(rv, "x").as_f64() ?? 0.0).to_f32()
+        let ry = (isocast.proto.get(rv, "y").as_f64() ?? 0.0).to_f32()
+        let rw = (isocast.proto.get(rv, "width").as_f64() ?? 0.0).to_f32().max(0.0f32)
+        let rh = (isocast.proto.get(rv, "height").as_f64() ?? 0.0).to_f32().max(0.0f32)
+        let sc_id = isocast.proto.text(row, "scene", "")
+        let nested = !sc_id.is_empty() && letterboxed.contains(sc_id)
+        let is_none_fit = isocast.proto.text(row, "fit", "") == "none"
+        let next = row.clone()
+        if nested {
+            next = scale_item_transform(next, factor, false)
+            let crop = isocast.proto.get(next, "crop")
+            if is_none_fit {
+                let cl = isocast.proto.dimension(crop, "left", 0)
+                let cr = isocast.proto.dimension(crop, "right", 0)
+                let ct = isocast.proto.dimension(crop, "top", 0)
+                let cb = isocast.proto.dimension(crop, "bottom", 0)
+                rw = std.num.max(1u32, fit.from_w.saturating_sub(cl.saturating_add(cr))).to_f32()
+                rh = std.num.max(1u32, fit.from_h.saturating_sub(ct.saturating_add(cb))).to_f32()
+            }
+            next = assigned(next, "crop", fit_crop_json(fit, crop))
+        } else if is_none_fit {
+            let cx = ox + factor * (rx + rw / 2.0f32)
+            let cy = oy + factor * (ry + rh / 2.0f32)
+            let nx = round_f32(cx - rw / 2.0f32)
+            let ny = round_f32(cy - rh / 2.0f32)
+            next = scale_item_transform(next, factor, true)
+            next = assigned(next, "rect", rect_json(nx.to_f64(), ny.to_f64(), rw.to_f64(), rh.to_f64()))
+            out.push(next)
+            continue
+        } else {
+            next = scale_item_transform(next, factor, false)
+        }
+        let x0 = round_f32(ox + factor * rx)
+        let y0 = round_f32(oy + factor * ry)
+        let x1 = round_f32(ox + factor * (rx + rw))
+        let y1 = round_f32(oy + factor * (ry + rh))
+        let nw = (x1 - x0).max(1.0f32)
+        let nh = (y1 - y0).max(1.0f32)
+        next = assigned(next, "rect", rect_json(x0.to_f64(), y0.to_f64(), nw.to_f64(), nh.to_f64()))
+        let kids = isocast.proto.get(next, "children")
+        if kids.is_array() {
+            next = assigned(next, "children", fit_items_for_canvas(kids, 0.0f32, 0.0f32, fit, letterboxed, depth + 1, mut visits))
+        }
+        out.push(next)
+    }
+    isocast.proto.array(out)
+}
+
+/// Match Rust `native_rects` (`crates/isocast-engine/src/layout.rs:304-334`):
+/// a non-layout `fit = "none"` item with a `rect` takes its source's (or the
+/// canvas's, for a nested scene) size minus its crop.
+priv fn apply_native_rects(rows: std.json.Value, target_canvas: isocast.proto.Canvas,
+    sources: [std.json.Value], pic_sizes: PicSizes, depth: u64, mut visits: u64) -> std.json.Value {
+    if !rows.is_array() || depth >= MAX_LAYOUT_DEPTH { return isocast.proto.array([]) }
+    if visits >= MAX_RESOLVED_VISITS { return isocast.proto.array([]) }
+    let out: Vec<std.json.Value> = []
+    for row in isocast.proto.items(rows) {
+        if visits >= MAX_RESOLVED_VISITS { break }
+        visits += 1
+        let next = row.clone()
+        let rv = isocast.proto.get(next, "rect")
+        if isocast.proto.text(next, "fit", "") == "none" && !isocast.proto.get(next, "layout").is_object() && rv.is_object() {
+            let src_id = isocast.proto.text(next, "source", "")
+            let sc_id = isocast.proto.text(next, "scene", "")
+            let sz: Option<(u32, u32)> = if !src_id.is_empty() {
+                let (_, nat) = resolve_source_layout_size(sources, src_id, target_canvas, pic_sizes)
+                if nat is .Some((w, h)) && w > 0.0f32 && h > 0.0f32 { .Some((w.round().to_u32(), h.round().to_u32())) } else { .None }
+            } else if !sc_id.is_empty() {
+                .Some((target_canvas.width, target_canvas.height))
+            } else { .None }
+            if sz is .Some((w, h)) {
+                let crop = isocast.proto.get(next, "crop")
+                let cl = isocast.proto.dimension(crop, "left", 0)
+                let cr = isocast.proto.dimension(crop, "right", 0)
+                let ct = isocast.proto.dimension(crop, "top", 0)
+                let cb = isocast.proto.dimension(crop, "bottom", 0)
+                let nw = std.num.max(1u32, w.saturating_sub(cl).saturating_sub(cr))
+                let nh = std.num.max(1u32, h.saturating_sub(ct).saturating_sub(cb))
+                let rx = isocast.proto.get(rv, "x").as_f64() ?? 0.0
+                let ry = isocast.proto.get(rv, "y").as_f64() ?? 0.0
+                next = assigned(next, "rect", rect_json(rx, ry, nw.to_f64(), nh.to_f64()))
+            }
+        }
+        let kids = isocast.proto.get(next, "children")
+        if kids.is_array() {
+            next = assigned(next, "children", apply_native_rects(kids, target_canvas, sources, pic_sizes, depth + 1, mut visits))
+        }
+        out.push(next)
+    }
+    isocast.proto.array(out)
+}
+
+/// Sources produce their pictures at the main canvas's size (Rust `resolve_canvas` #112):
+/// give unsized `color`/`solid` sources the main canvas dimensions before laying out
+/// an extra canvas.
+priv fn sources_with_main_canvas(raw_sources: [std.json.Value], main_canvas: isocast.proto.Canvas) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for src in raw_sources {
+        let kind = isocast.proto.text(src, "kind", "")
+        if (kind == "color" || kind == "solid") &&
+            (isocast.proto.dimension(src, "width", 0) == 0 || isocast.proto.dimension(src, "height", 0) == 0) {
+            let next = assigned(assigned(src, "width", isocast.proto.value(main_canvas.width)),
+                "height", isocast.proto.value(main_canvas.height))
+            out.push(next)
+        } else {
+            out.push(src.clone())
+        }
+    }
+    out
+}
+
+/// Match Rust `compiled.rs:510-518`:
+/// `T(x + w/2 + tx, y + h/2 + ty) * R(rotate) * S(scale) * F(flip_h, flip_v) * T(-w/2, -h/2)`.
+priv fn item_place_affine(raw: std.json.Value, rx: f64, ry: f64, rw: f64, rh: f64) -> Affine2 {
+    let tr = isocast.proto.get(isocast.proto.get(raw, "style"), "transform")
+    let tx = 0.0f64
+    let ty = 0.0f64
+    let scale = 1.0f64
+    let rotate = 0.0f64
+    let flip_h = false
+    let flip_v = false
+    if tr.is_object() {
+        let tv = isocast.proto.get(tr, "translate")
+        if tv.is_array() {
+            let xs = isocast.proto.items(tv)
+            if xs.len() > 0 { tx = clean_f64(xs[0].as_f64() ?? 0.0) }
+            if xs.len() > 1 { ty = clean_f64(xs[1].as_f64() ?? 0.0) }
+        }
+        let sv = isocast.proto.get(tr, "scale").as_f64() ?? 1.0
+        scale = if sv.is_finite() { sv } else { 1.0 }
+        let rv = isocast.proto.get(tr, "rotate").as_f64() ?? 0.0
+        rotate = if rv.is_finite() { rv } else { 0.0 }
+        flip_h = isocast.proto.flag(tr, "flip_horizontal", false)
+        flip_v = isocast.proto.flag(tr, "flip_vertical", false)
+    }
+    let fx = if flip_h { -1.0f64 } else { 1.0f64 }
+    let fy = if flip_v { -1.0f64 } else { 1.0f64 }
+    let hw = rw * 0.5
+    let hh = rh * 0.5
+    let rot_m = if rotate == 0.0 {
+        Affine2 {}
+    } else {
+        let (sn, cs) = (rotate * std.f64.PI / 180.0).sin_cos()
+        Affine2 { a: cs, b: -sn, c: sn, d: cs }
+    }
+    let m0 = aff_after(Affine2 { tx: rx + hw + tx, ty: ry + hh + ty }, rot_m)
+    let m1 = aff_after(m0, Affine2 { a: scale * fx, d: scale * fy })
+    aff_after(m1, Affine2 { tx: -hw, ty: -hh })
+}
+
+priv fn skip_resolved_nodes(rows: std.json.Value, mut cursor: u64, depth: u64, mut visits: u64) {
+    if !rows.is_array() || depth >= MAX_LAYOUT_DEPTH || visits >= MAX_RESOLVED_VISITS { return }
+    for row in isocast.proto.items(rows) {
+        if visits >= MAX_RESOLVED_VISITS { break }
+        visits += 1
+        cursor += 1
+        let kids = isocast.proto.get(row, "children")
+        if kids.is_array() { skip_resolved_nodes(kids, mut cursor, depth + 1, mut visits) }
+    }
+}
+
+priv fn item_key_opt(raw: std.json.Value) -> str {
+    let id = isocast.proto.text(raw, "id", "")
+    if !id.is_empty() { return id }
+    let src = isocast.proto.text(raw, "source", "")
+    if !src.is_empty() { return src }
+    isocast.proto.text(raw, "scene", "")
+}
+
+priv fn walk_resolved_items(rows: std.json.Value, nodes: [TreeNode], use_nodes: bool,
+    mut cursor: u64, parent_tf: Affine2, parent_shown: bool, depth: u64, mut visits: u64) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if !rows.is_array() || depth >= MAX_LAYOUT_DEPTH || visits >= MAX_RESOLVED_VISITS { return out }
+    for row in isocast.proto.items(rows) {
+        if visits >= MAX_RESOLVED_VISITS { break }
+        visits += 1
+        let node_idx = cursor
+        if use_nodes { cursor += 1 }
+        let has_layout = isocast.proto.get(row, "layout").is_object()
+        let rv = isocast.proto.get(row, "rect")
+        let has_rect = rv.is_object()
+        let kids = isocast.proto.get(row, "children")
+        // Audio-only items have neither rect nor layout and are omitted (Rust compiled.rs:389).
+        if !has_rect && !has_layout {
+            if use_nodes && kids.is_array() { skip_resolved_nodes(kids, mut cursor, depth + 1, mut visits) }
+            continue
+        }
+        let shown = parent_shown && isocast.proto.flag(row, "visible", true)
+        let (rx, ry, rw, rh) = if use_nodes && has_layout && node_idx < nodes.len() {
+            if shown {
+                let rel = nodes[node_idx].rel
+                (round_f32(rel[0]).to_f64(), round_f32(rel[1]).to_f64(),
+                 round_f32_nonneg(rel[2]).to_f64(), round_f32_nonneg(rel[3]).to_f64())
+            } else {
+                (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+            }
+        } else if has_rect {
+            let x = clean_f64(isocast.proto.get(rv, "x").as_f64() ?? 0.0)
+            let y = clean_f64(isocast.proto.get(rv, "y").as_f64() ?? 0.0)
+            let w = clean_f64((isocast.proto.get(rv, "width").as_f64() ?? 0.0).max(0.0))
+            let h = clean_f64((isocast.proto.get(rv, "height").as_f64() ?? 0.0).max(0.0))
+            (x, y, w, h)
+        } else {
+            (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+        }
+        let world = aff_after(parent_tf, item_place_affine(row, rx, ry, rw, rh))
+        let (x0, y0) = aff_pt(world, 0.0, 0.0)
+        let (x1, y1) = aff_pt(world, rw, 0.0)
+        let (x2, y2) = aff_pt(world, 0.0, rh)
+        let (x3, y3) = aff_pt(world, rw, rh)
+        let left = x0.min(x1).min(x2).min(x3)
+        let top = y0.min(y1).min(y2).min(y3)
+        let right = x0.max(x1).max(x2).max(x3)
+        let bottom = y0.max(y1).max(y2).max(y3)
+        let tf_arr = isocast.proto.array([
+            isocast.proto.value(clean_f64(world.a.to_f32().to_f64())),
+            isocast.proto.value(clean_f64(world.b.to_f32().to_f64())),
+            isocast.proto.value(clean_f64(world.tx.to_f32().to_f64())),
+            isocast.proto.value(clean_f64(world.c.to_f32().to_f64())),
+            isocast.proto.value(clean_f64(world.d.to_f32().to_f64())),
+            isocast.proto.value(clean_f64(world.ty.to_f32().to_f64())),
+        ])
+        let children = if kids.is_array() {
+            walk_resolved_items(kids, nodes, use_nodes, mut cursor, world, shown, depth + 1, mut visits)
+        } else { [] }
+        let fields: Vec<(str, std.json.Value)> = []
+        let key = item_key_opt(row)
+        if !key.is_empty() { fields.push(("id", isocast.proto.string(key))) }
+        fields.push(("rect", rect_json(rx, ry, rw, rh)))
+        fields.push(("canvas", rect_json(left.to_f32().to_f64(), top.to_f32().to_f64(),
+            (right - left).to_f32().to_f64(), (bottom - top).to_f32().to_f64())))
+        fields.push(("transform", tf_arr))
+        fields.push(("visible", isocast.proto.value(shown)))
+        if !children.is_empty() { fields.push(("children", isocast.proto.array(children))) }
+        out.push(isocast.proto.object(fields))
+    }
+    out
+}
+
+priv fn resolve_setup_for_canvas(setup: isocast.proto.Setup, raw_doc: std.json.Value, canvas_id: str,
+    revision: u64, generation: u64, values: std.json.Value, pic_sizes: PicSizes)
+    -> std.json.Value needs { typeset.Typeset } {
+    let is_main = canvas_id.is_empty() || canvas_id == "main"
+    let target_canvas = setup.canvas.clone()
+    if !is_main {
+        for c in setup.canvases {
+            if c.id == canvas_id { target_canvas = c.clone(); break }
+        }
+    }
+    let raw_scenes = isocast.proto.items(isocast.proto.get(raw_doc, "scenes"))
+    let raw_sources = isocast.proto.items(isocast.proto.get(raw_doc, "sources"))
+    let eff_sources = if is_main { raw_sources } else { sources_with_main_canvas(raw_sources.view_of(), setup.canvas) }
+    let fit_opt = if is_main { Option<CanvasFit>.None }
+        else { make_canvas_fit(setup.canvas.width, setup.canvas.height, target_canvas.width, target_canvas.height) }
+    let letterboxed = std.BTreeSet.new<str>()
+    if !is_main {
+        for sc in raw_scenes {
+            let sid = isocast.proto.text(sc, "id", "")
+            if !sid.is_empty() && resolve_extra_canvas_slot(sc, canvas_id).is_none() && !scene_uses_layout(sc) {
+                let _ = letterboxed.insert(sid)
+            }
+        }
+    }
+    let empty_files = std.BTreeMap.new<str, str>()
+    let total_cost = 0u64
+    let total_layout_nodes = 0u64
+    let fv = 0u64
+    let nv = 0u64
+    let wv = 0u64
+    let scenes_out: Vec<std.json.Value> = []
+    for raw_sc in raw_scenes {
+        let sid = isocast.proto.text(raw_sc, "id", "")
+        let view_sc = raw_sc.clone()
+        if !is_main {
+            if resolve_extra_canvas_slot(raw_sc, canvas_id) is .Some((arr, _)) {
+                view_sc = arr
+            } else if fit_opt is .Some(fit) {
+                let fitted = fit_items_for_canvas(isocast.proto.get(raw_sc, "items"), fit.ox, fit.oy, fit, letterboxed, 0, mut fv)
+                view_sc = assigned(view_sc, "items", fitted)
+            }
+        }
+        let nv_before = nv
+        let nat_items = apply_native_rects(isocast.proto.get(view_sc, "items"), target_canvas, eff_sources.view_of(), pic_sizes, 0, mut nv)
+        let scene_items = nv.saturating_sub(nv_before)
+        view_sc = assigned(view_sc, "items", nat_items)
+        let cursor = 0u64
+        let items_out = if scene_uses_layout(view_sc) {
+            if total_cost >= MAX_LAYOUT_WORK_BUDGET ||
+                total_layout_nodes.saturating_add(scene_items) > MAX_RESOLVED_LAYOUT_NODES ||
+                nv >= MAX_RESOLVED_VISITS {
+                total_cost = MAX_LAYOUT_WORK_BUDGET
+                []
+            } else {
+                let res = solve_static_layout_sized(view_sc, sid, target_canvas, eff_sources.view_of(), values, empty_files, false, pic_sizes)
+                if res.ok {
+                    total_layout_nodes = total_layout_nodes.saturating_add(res.nodes.len())
+                    total_cost = total_cost.saturating_add(res.cost).saturating_add(res.nodes.len().saturating_mul(RESOLVED_NODE_COST))
+                    walk_resolved_items(isocast.proto.get(view_sc, "items"), res.nodes.view_of(), true,
+                        mut cursor, Affine2 {}, true, 0, mut wv)
+                } else {
+                    total_cost = MAX_LAYOUT_WORK_BUDGET
+                    []
+                }
+            }
+        } else {
+            let no_nodes: Vec<TreeNode> = []
+            walk_resolved_items(isocast.proto.get(view_sc, "items"), no_nodes.view_of(), false,
+                mut cursor, Affine2 {}, true, 0, mut wv)
+        }
+        scenes_out.push(isocast.proto.object([
+            ("id", isocast.proto.string(sid)),
+            ("items", isocast.proto.array(items_out)),
+        ]))
+    }
+    isocast.proto.object([
+        ("generation", isocast.proto.value(generation)),
+        ("revision", isocast.proto.value(revision)),
+        ("scenes", isocast.proto.array(scenes_out)),
+    ])
+}
+
+priv fn revoked_bindings_sig(s: Server) -> u64 {
+    let h = 0u64
+    for g in s.binding_grants {
+        if g.collection == s.book.collection && !plugin_binding_authorized(s, g.plugin, g.key) {
+            if h == 0 { h = 0xcbf29ce484222325u64 }
+            h = fnv_mix_str(h, g.slot)
+            h = fnv_mix_str(h, g.plugin)
+            h = fnv_mix_str(h, g.key)
+        }
+    }
+    h
+}
+
+priv fn cached_resolved_json(mut s: Server, caller: isocast.proto.Caller, canvas_id: str, uses_layout: bool)
+    -> std.json.Value needs { typeset.Typeset } {
+    let setup = s.ctl.setup
+    let covered = s.ctl.cover.on
+    if covered {
+        s.resolved_cache.standard = .None
+        s.resolved_cache.plugin = .None
+    }
+    let live_ok = engine_full_running(s) && s.live_pics.valid &&
+        s.live_pics.epoch == s.demand.epoch && s.live_pics.covered == covered
+    let pic_sizes = if !live_ok {
+        PicSizes {}
+    } else if covered {
+        filter_cover_pic_sizes(setup, s.live_pics.sizes)
+    } else {
+        s.live_pics.sizes.clone()
+    }
+    let generation = if live_ok && s.live_pics.version == s.demand.version { s.layout_gen } else { 0u64 }
+    let is_plugin = !covered && (caller is .Plugin { .. })
+    let plugin_id = if is_plugin {
+        match caller { .Plugin { id, .. } => id.clone(), _ => "" }
+    } else { "" }
+    let data_read = if is_plugin { plugin_data_read(s, caller) } else { [] }
+    let grant_sig = if covered { 0u64 } else { revoked_bindings_sig(s) }
+    let key = ResolvedCacheKey {
+        revision: s.ctl.revision,
+        setup_version: s.demand.version,
+        epoch: s.demand.epoch,
+        covered,
+        uses_layout,
+        data_version: if covered || !uses_layout { 0u64 } else { s.demand.data_version },
+        pic_digest: pic_sizes.digest,
+        pic_version: if live_ok { s.live_pics.version } else { 0u64 },
+        generation,
+        grant_sig,
+        collection: s.book.collection.clone(),
+        canvas: canvas_id.clone(),
+        plugin_id,
+        data_read: data_read.clone(),
+    }
+    if covered {
+        if s.resolved_cache.covered is .Some(e) && e.key == key { return e.value.clone() }
+    } else if is_plugin {
+        if s.resolved_cache.plugin is .Some(e) && e.key == key { return e.value.clone() }
+    } else {
+        if s.resolved_cache.standard is .Some(e) && e.key == key { return e.value.clone() }
+    }
+    let raw_doc = if covered {
+        setup.raw.clone()
+    } else if is_plugin || grant_sig != 0 {
+        render_setup_raw(s, caller)
+    } else {
+        setup.raw.clone()
+    }
+    // Skip serializing and parsing `s.data` when covered or when no scene on
+    // this canvas uses CSS layout (rect-only layouts never read `values`).
+    let values = if covered || !uses_layout {
+        std.json.Value.Null
+    } else {
+        let raw_vals = std.json.Value.parse(s.data.to_json()) ?? .Null
+        if is_plugin {
+            filter_data_values(raw_vals, data_read.view_of())
+        } else {
+            raw_vals
+        }
+    }
+    let value = resolve_setup_for_canvas(setup, raw_doc, canvas_id, s.ctl.revision, generation, values, pic_sizes)
+    let entry = ResolvedCacheEntry { key, value: value.clone() }
+    if covered { s.resolved_cache.covered = .Some(move entry) }
+    else if is_plugin { s.resolved_cache.plugin = .Some(move entry) }
+    else { s.resolved_cache.standard = .Some(move entry) }
+    value
+}
+
+priv fn canvas_uses_layout(setup: isocast.proto.Setup, canvas_id: str) -> bool {
+    let is_main = canvas_id.is_empty() || canvas_id == "main"
+    for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
+        if !is_main {
+            if resolve_extra_canvas_slot(sc, canvas_id) is .Some((arr, _)) {
+                if scene_uses_layout(arr) { return true }
+                continue
+            }
+        }
+        if scene_uses_layout(sc) { return true }
+    }
+    false
+}
+
+priv fn has_pending_resolved(s: Server, client: u64) -> bool {
+    s.resolved_gets.any { j => j.client == client }
+}
+
+priv fn resolved_client_backpressured(s: Server, client: u64) -> bool {
+    if (client & WS_RPC_BIT) != 0 { return false }
+    let .Some(i) = (s.clients.find_index { c => c.fd == client }) else { return false }
+    !s.clients[i].drop && s.clients[i].out.len() >= RESOLVED_OUTBOX_HIGH_WATER
+}
+
+/// Poll timeout adjustment for deferred `get { resolved: true }` jobs: wake
+/// immediately when any job can drain (preventing lost wakeups on pipelined
+/// OBS WebSocket requests or turn-budgeted batches), or wait briefly while
+/// every queued job is blocked on client outbox backpressure.
+priv fn resolved_gets_timeout(s: Server, timeout: i32) -> i32 {
+    if s.resolved_gets.is_empty() { return timeout }
+    if (s.resolved_gets.any { j => !resolved_client_backpressured(s, j.client) }) { return 0 }
+    if timeout < 0 || timeout > 20 { 20 } else { timeout }
+}
+
+priv fn resolved_peer_key(caller: isocast.proto.Caller) -> (bool, str) {
+    match caller {
+        .RemotePeer { id, .. } => (true, "remote:$id"),
+        .Plugin { id, .. } => (true, "plugin:$id"),
+        .ObsWebsocket { id, .. } => (true, "ws:$id"),
+        _ => (false, ""),
+    }
+}
+
+/// Complete a `get { resolved: true }` reply synchronously when idle and no
+/// scene on the target canvas uses CSS layout (so no `typeset.Typeset` or live
+/// picture-size sync is needed); otherwise queue it (without retaining a copy
+/// of the setup reply) for completion via `pump_resolved_gets`.
+priv fn maybe_defer_resolved_get(mut s: Server, client: u64, caller: isocast.proto.Caller,
+    req: isocast.proto.Request, mut out: isocast.control.Outcome) -> bool {
+    if req.method != "get" || req.notification || !isocast.proto.flag(req.params, "resolved", false) {
+        return false
+    }
+    let .Immediate(text) = out.reply else { return false }
+    if text.is_empty() { return false }
+    let doc = std.json.Doc.parse(text) ?? return false
+    let root = doc.root()
+    if root.get("error").is_some() { return false }
+    let .Some(res_node) = root.get("result") else { return false }
+    if !res_node.is_object() { return false }
+    let raw_canvas = isocast.proto.text(req.params, "canvas", "main")
+    let canvas = if raw_canvas.is_empty() { "main" } else { raw_canvas }
+    let uses_layout = canvas_uses_layout(s.ctl.setup, canvas)
+    if !engine_full_running(s) && !uses_layout {
+        let base = res_node.to_value()
+        let resolved = provide { typeset.Typeset.Disabled } { cached_resolved_json(mut s, caller, canvas, false) }
+        let reply = assigned(base, "resolved", resolved)
+        if canvas != "main" {
+            reply = assigned(reply, "canvas", isocast.proto.string(canvas))
+        }
+        out.reply = .Immediate(isocast.proto.success(req.id, reply))
+        return false
+    }
+    if req.id.encode().len() > 4096 {
+        out.reply = .Immediate(isocast.proto.failure(req.id, isocast.proto.invalid("get: request id too long")))
+        return false
+    }
+    let (is_remote, peer_key) = resolved_peer_key(caller)
+    if s.resolved_gets.len() >= MAX_PENDING_RESOLVED_GETS {
+        out.reply = .Immediate(isocast.proto.failure(req.id, wrong_state("get: too many pending resolved requests")))
+        return false
+    }
+    if is_remote {
+        let remote_pending = 0u64
+        let peer_pending = 0u64
+        for j in s.resolved_gets {
+            if j.remote {
+                remote_pending += 1
+                if j.peer_key == peer_key { peer_pending += 1 }
+            }
+        }
+        if peer_pending >= MAX_RESOLVED_PER_NONLOCAL_PEER {
+            out.reply = .Immediate(isocast.proto.failure(req.id, wrong_state("get: resolved request already pending for this peer")))
+            return false
+        }
+        if remote_pending >= MAX_RESOLVED_NONLOCAL {
+            out.reply = .Immediate(isocast.proto.failure(req.id, wrong_state("get: too many pending remote resolved requests")))
+            return false
+        }
+    } else {
+        let mine = 0u64
+        for j in s.resolved_gets { if j.client == client { mine += 1 } }
+        if mine >= MAX_RESOLVED_PER_LOCAL_CLIENT {
+            out.reply = .Immediate(isocast.proto.failure(req.id, wrong_state("get: too many pending resolved requests for this client")))
+            return false
+        }
+    }
+    s.resolved_gets.push(PendingResolvedGet {
+        client,
+        req_id: req.id.clone(),
+        caller: caller.clone(),
+        remote: is_remote,
+        peer_key,
+        canvas,
+        revision: s.ctl.revision,
+    })
+    out.reply = .Immediate("")
+    true
+}
+
+/// Resolve and deliver queued `get { resolved: true }` replies within a small
+/// per-turn budget, skipping clients whose outbox is at/above the 64 KiB high
+/// water mark. Returns true if any reply was delivered to an OBS WebSocket
+/// peer (so the caller can flush `ws_bridge.completions` in the same turn).
+priv fn pump_resolved_gets(mut s: Server) -> bool needs { Host, typeset.Typeset } {
+    if s.resolved_gets.is_empty() { return false }
+    let start_us = micros()
+    let done = 0u64
+    let had_ws = false
+    let i = 0u64
+    while i < s.resolved_gets.len() {
+        if done > 0 && (done >= RESOLVED_TURN_MAX_JOBS || micros().saturating_sub(start_us) >= RESOLVED_TURN_BUDGET_US) {
+            break
+        }
+        let client = s.resolved_gets[i].client
+        let is_ws = (client & WS_RPC_BIT) != 0
+        let restricted = match deferred_authorize(s, client, "get", .Null, false) {
+            .Dead => { let _ = s.resolved_gets.try_remove(i); continue },
+            .Denied(err) => {
+                if s.resolved_gets.try_remove(i) is .Some(job) {
+                    queue(mut s, job.client, finalize_reply_error(s, true, job.req_id, err))
+                    if is_ws { had_ws = true }
+                }
+                continue
+            },
+            .Allowed { restricted } => restricted || !(s.resolved_gets[i].caller is .LocalPerson { .. }),
+        }
+        if resolved_client_backpressured(s, client) {
+            i += 1
+            continue
+        }
+        let .Some(job) = s.resolved_gets.try_remove(i) else { break }
+        if s.ctl.revision != job.revision {
+            if (try isocast.control.check_canvas_exists_for(s.ctl.setup, job.canvas, !restricted)) is .Err(err) {
+                queue(mut s, job.client, finalize_reply_error(s, restricted, job.req_id, err))
+                if is_ws { had_ws = true }
+                done += 1
+                continue
+            }
+        }
+        let uses_layout = canvas_uses_layout(s.ctl.setup, job.canvas)
+        let resolved = cached_resolved_json(mut s, job.caller, job.canvas, uses_layout)
+        let base = isocast.proto.live_result(s.ctl.setup, s.ctl.revision)
+        let reply = assigned(base, "resolved", resolved)
+        if job.canvas != "main" {
+            reply = assigned(reply, "canvas", isocast.proto.string(job.canvas))
+        }
+        let raw = isocast.proto.success(job.req_id, reply)
+        queue(mut s, job.client, finalize_reply_json(s, restricted, raw))
+        if is_ws { had_ws = true }
+        done += 1
+    }
+    had_ws
+}
+
+test "resolve_setup_for_canvas matches Rust shape, transforms, extra canvases, and natural sizes" {
+    provide { typeset.Typeset.Sim } {
+        let setup = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "R",
+            "canvas": {"width": 200, "height": 100, "fps": 30},
+            "canvases": [{"id": "square", "width": 100, "height": 100, "fps": 30}],
+            "sources": [
+                {"id": "c", "kind": "color", "color": "#ff0000"},
+                {"id": "img", "kind": "image", "path": "/tmp/x.png"},
+                {"id": "mic", "kind": "tone"}
+            ],
+            "scenes": [
+                {"id": "s1", "items": [
+                    {"source": "mic"},
+                    {"id": "box", "source": "c", "rect": {"x": 20, "y": 10, "width": 40, "height": 20},
+                     "style": {"transform": {"rotate": 90}},
+                     "children": [
+                         {"source": "c", "rect": {"x": 0, "y": 0, "width": 10, "height": 10}, "visible": false}
+                     ]}
+                ]},
+                {"id": "flex", "layout": {"display": "flex", "direction": "row", "align_items": "start"},
+                 "items": [{"source": "img", "layout": {}}],
+                 "canvases": {"square": {"items": [{"source": "c", "rect": {"x": 5, "y": 6, "width": 50, "height": 60}}]}}}
+            ]
+        }"##)?
+        let ps = PicSizes {}
+        let _ = ps.src.insert("img", (80u32, 40u32))
+        finish_pic_sizes(mut ps)
+
+        let main_r = resolve_setup_for_canvas(setup, setup.raw, "main", 7, 3, .Null, ps)
+        assert isocast.proto.number(main_r, "generation", 0) == 3
+        assert isocast.proto.number(main_r, "revision", 0) == 7
+        let scs = isocast.proto.items(isocast.proto.get(main_r, "scenes"))
+        assert scs.len() == 2
+        // Audio-only item without rect/layout is omitted.
+        let s1_items = isocast.proto.items(isocast.proto.get(scs[0], "items"))
+        assert s1_items.len() == 1
+        assert isocast.proto.text(s1_items[0], "id", "") == "box"
+        // 40x20 centered at (40,20) rotated 90 deg -> 20x40 bbox at (30,0).
+        let cb = isocast.proto.get(s1_items[0], "canvas")
+        assert ((isocast.proto.get(cb, "x").as_f64() ?? -1.0) - 30.0).abs() < 0.01
+        assert ((isocast.proto.get(cb, "y").as_f64() ?? -1.0) - 0.0).abs() < 0.01
+        assert ((isocast.proto.get(cb, "width").as_f64() ?? -1.0) - 20.0).abs() < 0.01
+        assert ((isocast.proto.get(cb, "height").as_f64() ?? -1.0) - 40.0).abs() < 0.01
+        let kids = isocast.proto.items(isocast.proto.get(s1_items[0], "children"))
+        assert kids.len() == 1 && !isocast.proto.flag(kids[0], "visible", true)
+        assert isocast.proto.get(kids[0], "children").is_null()
+
+        // Flex image without declared width/height uses decoded PicSizes (80x40).
+        let f_items = isocast.proto.items(isocast.proto.get(scs[1], "items"))
+        assert f_items.len() == 1
+        let fr = isocast.proto.get(f_items[0], "rect")
+        assert (isocast.proto.get(fr, "width").as_f64() ?? 0.0) == 80.0
+        assert (isocast.proto.get(fr, "height").as_f64() ?? 0.0) == 40.0
+
+        // Extra canvas: s1 is letterboxed (factor 0.5, oy 25), flex uses its square override.
+        let sq_r = resolve_setup_for_canvas(setup, setup.raw, "square", 7, 0, .Null, ps)
+        let sq_scs = isocast.proto.items(isocast.proto.get(sq_r, "scenes"))
+        let sq_box = isocast.proto.get(isocast.proto.items(isocast.proto.get(sq_scs[0], "items"))[0], "rect")
+        assert (isocast.proto.get(sq_box, "x").as_f64() ?? -1.0) == 10.0
+        assert (isocast.proto.get(sq_box, "y").as_f64() ?? -1.0) == 30.0
+        assert (isocast.proto.get(sq_box, "width").as_f64() ?? -1.0) == 20.0
+        assert (isocast.proto.get(sq_box, "height").as_f64() ?? -1.0) == 10.0
+        let sq_flex = isocast.proto.get(isocast.proto.items(isocast.proto.get(sq_scs[1], "items"))[0], "rect")
+        assert (isocast.proto.get(sq_flex, "x").as_f64() ?? -1.0) == 5.0
+        assert (isocast.proto.get(sq_flex, "width").as_f64() ?? -1.0) == 50.0
+    }
+}
+
+test "resolved_gets enforces caps, budget, backpressure, cache isolation, and cleanup" {
+    provide { typeset.Typeset.Sim, Host.Disabled } {
+        let s = deferred_test_server(r##"{
+            "version": 1, "name": "Q",
+            "canvas": {"width": 200, "height": 100, "fps": 30},
+            "canvases": [{"id": "square", "width": 100, "height": 100, "fps": 30}],
+            "sources": [{"id": "c", "kind": "color", "color": "#ff0000"}],
+            "scenes": [
+                {"id": "flex", "layout": {"display": "flex"}, "items": [{"source": "c", "layout": {"width": 40, "height": 20}}]}
+            ]
+        }"##)?
+        let mk_out = isocast.control.Outcome {
+            reply: .Immediate(isocast.proto.success(isocast.proto.value(1u64), isocast.proto.live_result(s.ctl.setup, 0))),
+        }
+        let req = isocast.proto.Request {
+            id: isocast.proto.value(1u64), method: "get",
+            params: isocast.proto.parse_json(r#"{"resolved":true}"#)?,
+        }
+        // Per-peer non-local cap = 1; total non-local cap = 4.
+        let r1 = isocast.proto.Caller.RemotePeer { id: "p1", name: "p1" }
+        let o1 = mk_out.clone()
+        assert maybe_defer_resolved_get(mut s, 10, r1, req, mut o1)
+        let o1b = mk_out.clone()
+        assert !maybe_defer_resolved_get(mut s, 10, r1, req, mut o1b)
+        assert o1b.reply is .Immediate(e1) && e1.contains("already pending")
+        for k in 2u64..5u64 {
+            let rk = isocast.proto.Caller.RemotePeer { id: "p$k", name: "p$k" }
+            let ok = mk_out.clone()
+            assert maybe_defer_resolved_get(mut s, 10 + k, rk, req, mut ok)
+        }
+        let r5 = isocast.proto.Caller.RemotePeer { id: "p5", name: "p5" }
+        let o5 = mk_out.clone()
+        assert !maybe_defer_resolved_get(mut s, 15, r5, req, mut o5)
+        assert o5.reply is .Immediate(e5) && e5.contains("too many pending remote")
+
+        // Local caller still gets capacity (up to 4 per client).
+        let local = isocast.proto.Caller.LocalPerson { by: "local" }
+        for _ in 0u64..4u64 {
+            let ol = mk_out.clone()
+            assert maybe_defer_resolved_get(mut s, 99, local, req, mut ol)
+        }
+        let ol5 = mk_out.clone()
+        assert !maybe_defer_resolved_get(mut s, 99, local, req, mut ol5)
+        assert resolved_gets_timeout(s, -1) == 0
+
+        // Note 1: disconnect & remote revocation purge resolved_gets.
+        drop_remote_identity(mut s, "p1")
+        assert !(s.resolved_gets.any { j => j.peer_key == "remote:p1" })
+        drop_all_remote_identities(mut s)
+        assert !(s.resolved_gets.any { j => j.remote })
+        drop_client_pending_work(mut s, 99)
+        assert s.resolved_gets.is_empty() && resolved_gets_timeout(s, -1) == -1
+
+        // Backpressure: client with >= 64 KiB in outbox stays queued and timeout is bounded (20, not 0).
+        let line = ipc.LineCodec.new(4096)?
+        let ob = ipc.Outbox.new(262144)?
+        let pad = Vec.filled(65536u64, 65u8)
+        ob.try_push(pad.view_of())?
+        s.clients.push(Client { fd: 77, line, out: ob })
+        let ob_out = mk_out.clone()
+        assert maybe_defer_resolved_get(mut s, 77, local, req, mut ob_out)
+        assert resolved_gets_timeout(s, -1) == 20
+        assert !pump_resolved_gets(mut s) && s.resolved_gets.len() == 1
+        s.clients[0].out.consume(65536)?
+        assert resolved_gets_timeout(s, -1) == 0
+        assert !pump_resolved_gets(mut s) && s.resolved_gets.is_empty()
+        assert !s.clients[0].out.is_empty()
+
+        // Cache scope isolation: standard and plugin slots stay separate; Cover clears both.
+        let p_a = isocast.proto.Caller.Plugin { id: "a", scopes: ["get"] }
+        let _ = cached_resolved_json(mut s, p_a, "main", true)
+        assert s.resolved_cache.standard.is_some() && s.resolved_cache.plugin.is_some()
+        s.ctl.cover.on = true
+        let _ = cached_resolved_json(mut s, local, "main", true)
+        assert s.resolved_cache.standard.is_none() && s.resolved_cache.plugin.is_none() && s.resolved_cache.covered.is_some()
+
+        // B3: a failed layout solve (scene id > MAX_ID_BYTES) exhausts total_cost and skips later layout scenes as [].
+        let long_id = "x".repeat(isocast.proto.MAX_ID_BYTES + 1)
+        let b3_raw = std.json.Value.parse("{\"sources\":[{\"id\":\"c\",\"kind\":\"color\"}],\"scenes\":[{\"id\":\"$long_id\",\"layout\":{\"display\":\"flex\"},\"items\":[{\"source\":\"c\",\"layout\":{\"width\":10,\"height\":10}}]},{\"id\":\"after\",\"layout\":{\"display\":\"flex\"},\"items\":[{\"source\":\"c\",\"layout\":{\"width\":10,\"height\":10}}]}]}")?
+        let b3 = resolve_setup_for_canvas(s.ctl.setup, b3_raw, "main", 1, 0, .Null, PicSizes {})
+        let b3_scs = isocast.proto.items(isocast.proto.get(b3, "scenes"))
+        assert b3_scs.len() == 2
+        assert isocast.proto.items(isocast.proto.get(b3_scs[0], "items")).is_empty()
+        assert isocast.proto.items(isocast.proto.get(b3_scs[1], "items")).is_empty()
+
+        // Restricted callers do not receive configured canvas IDs in unknown-canvas errors.
+        let p_err = try snapshot_view_for(s.ctl.setup, isocast.proto.parse_json(r#"{"canvas":"nope"}"#)?, false, false)
+        assert p_err is .Err(pe) && !pe.message.contains("square")
+        let l_err = try snapshot_view_for(s.ctl.setup, isocast.proto.parse_json(r#"{"canvas":"nope"}"#)?, false, true)
+        assert l_err is .Err(le) && le.message.contains("square")
+    }
+}

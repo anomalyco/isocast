@@ -34,6 +34,7 @@ int32_t blood_dxgi_deactivate(uint64_t token);
 int32_t blood_dxgi_alias_external(uint64_t dst, uint64_t src);
 int32_t blood_dxgi_unbind(uint64_t token);
 uint64_t blood_dxgi_adapter_luid(void);
+int32_t blood_dxgi_adapter_info(uint64_t *luid, char *name, size_t cap, int32_t *warp, int32_t *opened);
 int32_t blood_dxgi_is_split(uint64_t token);
 int32_t blood_dxgi_native_format(uint32_t format);
 

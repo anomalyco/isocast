@@ -11,7 +11,11 @@ namespace isocast_ui
 @derive(Copy, Eq, Show) pub struct Turned { pub at: Area, pub cos: f64 = 1.0, pub sin: f64 = 0.0 }
 
 /// One item's box in the scene and canvas being edited. `id` and `path` name its place in `items`.
-pub struct Shape { pub id: str, pub path: str = "", pub source: str = "", pub on: Turned, pub visible: bool = true, pub locked: bool = false }
+pub struct Shape {
+    pub id: str, pub path: str = "", pub source: str = "", pub on: Turned,
+    pub visible: bool = true, pub locked: bool = false,
+    pub parent: StageFrame = StageFrame {}, pub flip_x: bool = false, pub flip_y: bool = false,
+}
 
 /// The lines a drag snaps to, across the canvas and down it, and the ones it's on now.
 pub struct Lines { pub x: Vec<f64> = [], pub y: Vec<f64> = [] }
@@ -31,6 +35,8 @@ pub struct Hold {
     pub tx: f64 = 0.0
     pub ty: f64 = 0.0
     pub unbounded: bool = false
+    /// Enclosing group's local-to-canvas frame (identity for top-level items).
+    pub parent: StageFrame = StageFrame {}
     /// The handle that's held; none while the whole of it moves.
     pub side: Option<u64> = .None
     pub from: Spot
@@ -194,6 +200,7 @@ pub fn handle_at(m: Model, s: Sight, x: f32, y: f32) -> Option<u64> {
     if stage_mask_editing(m) is .Some((_, mk)) {
         return match stage_mask_hit(s, mk.box, x, y) { .Some(k) => if k <= STAGE_MASK_ROTATE { .Some(k) } else { .None }, .None => .None }
     }
+    if stage_is_main(m) && m.propsx.marked_scene == m.edited() && m.propsx.marked.len() >= 2 { return .None }
     let .Some(on) = m.held() else { return .None }
     if on.locked || on.on.holds(s.spot(x, y), 0.5) { return .None }
     let best: Option<(u64, f64)> = .None
@@ -221,9 +228,18 @@ priv fn measure(mut m: Model, scene: std.json.Value) {
         }
     let sources = rows_of(m.raw, "sources")
     let out: Vec<Shape> = []
-    for i in 0..items.len() {
+    measure_level(m, sources, items, "", StageFrame {}, cw, ch, true, false, 0, mut out)
+    m.canvas.shapes = out
+}
+
+/// Recursively collects visual item boxes (groups and their children) in canvas pixels,
+/// composing each parent's transform the same way `isocastd-core/animate.blood` does.
+priv fn measure_level(m: Model, sources: [std.json.Value], items: [std.json.Value], parent_path: str, parent: StageFrame, pw: f64, ph: f64, parent_vis: bool, parent_lck: bool, depth: u64, mut out: Vec<Shape>) {
+    if depth > PROPS_MAX_DEPTH { return }
+    for i in 0..items.len {
         let it = items[i]
         let src = isocast.proto.text(it, "source", "")
+        let kids = rows_of(it, "children")
         if !src.is_empty() {
             let .Some(si) = (sources.find_index { r => isocast.proto.text(r, "id", "") == src }) else { continue }
             if sound_only(isocast.proto.text(sources[si], "kind", "source")) { continue }
@@ -231,29 +247,22 @@ priv fn measure(mut m: Model, scene: std.json.Value) {
             && !isocast.proto.get(it, "content").is_object() && isocast.proto.text(isocast.proto.get(it, "style"), "background", "").is_empty() {
             continue
         }
-        let .Some(raw_at) = stage_item_rect(it, cw, ch) else { continue }
-        let at = stage_effective_rect(m, it, raw_at)
-        let (sc, tx, ty) = stage_item_scale_tr(it)
-        if sc != 1.0 || tx != 0.0 || ty != 0.0 {
-            at = Area { x: at.x + tx + at.w * (1.0 - sc) * 0.5, y: at.y + ty + at.h * (1.0 - sc) * 0.5, w: at.w * sc, h: at.h * sc }
+        let path = stage_path_in(parent_path, stage_seg_at(items, i))
+        let vis = parent_vis && isocast.proto.flag(it, "visible", true)
+        let lck = parent_lck || isocast.proto.flag(it, "locked", false)
+        if stage_item_rect(it, pw, ph) is .Some(raw_at) {
+            let at = stage_effective_rect(m, it, raw_at)
+            if stage_item_frame(it, at, parent) is .Some(box) && stage_decompose_box(box) is .Some((on, flip_x, flip_y)) {
+                out.push(Shape { id: path.clone(), path: path.clone(), source: src, on, visible: vis, locked: lck, parent, flip_x, flip_y })
+            }
+            if !kids.is_empty() && stage_item_frame(it, raw_at, parent) is .Some(gbox) {
+                measure_level(m, sources, kids, path, stage_child_frame(gbox), raw_at.w, raw_at.h, vis, lck, depth + 1, mut out)
+            }
+        } else if !kids.is_empty() && stage_group_box(it, pw, ph) is .Some(gb) && stage_item_frame(it, gb, parent) is .Some(gbox) {
+            // A clipped group (`layout.overflow = "hidden"`) is not itself rect-draggable,
+            // yet its `rect`-placed children remain editable inside its frame.
+            measure_level(m, sources, kids, path, stage_child_frame(gbox), gb.w, gb.h, vis, lck, depth + 1, mut out)
         }
-        if !(at.w > 0.0 && at.h > 0.0 && at.x.is_finite() && at.y.is_finite() && at.w.is_finite() && at.h.is_finite()) { continue }
-        let turn = (look_up(it, "style/transform/rotate").as_f64() ?? 0.0) * 0.017453292519943295
-        if !turn.is_finite() { turn = 0.0 }
-        let path = stage_seg_at(items, i)
-        let vis = isocast.proto.flag(it, "visible", true)
-        let lck = isocast.proto.flag(it, "locked", false)
-        out.push(Shape { id: path.clone(), path, source: src, on: Turned { at, cos: std.f64.cos(turn), sin: std.f64.sin(turn) }, visible: vis, locked: lck })
-    }
-    m.canvas.shapes = out
-    let sc_id = isocast.proto.text(scene, "id", m.edited())
-    if !m.stagex.sel.is_empty() && m.stagex.sel_scene == sc_id && stage_item_chain(items, m.stagex.sel).is_empty() {
-        m.stagex.sel = ""
-    }
-    // Preserve a non-source/extra-canvas selection when `list_sources` clears `source_sel`.
-    if !m.stagex.sel.is_empty() && m.stagex.sel_scene == sc_id && m.source_sel.is_empty() && !m.stagex.last_source_sel.is_empty() {
-        let cur = stage_item_chain(items, m.stagex.sel)
-        if !cur.is_empty() && m.find_source(m.stagex.last_source_sel).is_none() { m.stagex.last_source_sel = "" }
     }
 }
 
@@ -274,12 +283,38 @@ pub fn Model.held(m: Model) -> Option<Shape> {
     .Some(s)
 }
 
+/// The topmost direct child of `parent` at `s`, or `""`.
+priv fn topmost_in(m: Model, parent: str, s: Spot) -> str {
+    let n = m.canvas.shapes.len()
+    for k in 0..n {
+        let x = m.canvas.shapes[n - 1 - k]
+        if x.visible && stage_path_parent(x.path) == parent && x.on.holds(s, 1.0) { return x.id.clone() }
+    }
+    ""
+}
+
 /// The topmost item path at `s`, if there's one. Beside the picture there's nothing to see.
+/// A child already picked in Sources (or entered by double-click) gets priority over its
+/// enclosing group, and clicking a sibling inside the same group picks that sibling.
 pub fn Model.topmost(m: Model, s: Spot) -> str {
     let (cw, ch) = stage_canvas_size(m)
     if s.x < 0.0 || s.y < 0.0 || s.x > cw || s.y > ch { return "" }
+    let sel = stage_sel(m)
+    if sel.contains("/") {
+        if m.held() is .Some(cur) && cur.on.holds(s, 1.0) { return cur.id.clone() }
+        let sib = topmost_in(m, stage_path_parent(sel), s)
+        if !sib.is_empty() { return sib }
+    }
+    let top = topmost_in(m, "", s)
+    if !top.is_empty() { return top }
+    // Fallback for children of a non-rect (e.g. clipped-layout) group that has no shape of its own.
     let n = m.canvas.shapes.len()
-    for k in 0..n { let x = m.canvas.shapes[n - 1 - k]; if x.visible && x.on.holds(s, 1.0) { return x.id.clone() } }
+    for k in 0..n {
+        let x = m.canvas.shapes[n - 1 - k]
+        if !x.visible || !x.path.contains("/") || !x.on.holds(s, 1.0) { continue }
+        let root = x.path.split("/")[0].clone()
+        if !(m.canvas.shapes.any { r => r.path == root }) { return x.id.clone() }
+    }
     ""
 }
 
@@ -287,8 +322,9 @@ pub fn Model.topmost(m: Model, s: Spot) -> str {
 priv fn lines_for(m: Model, id: str) -> Lines {
     let (cw, ch) = stage_canvas_size(m)
     let out = Lines { x: [0.0, cw / 2.0, cw], y: [0.0, ch / 2.0, ch] }
+    let prefix = "$id/"
     for s in m.canvas.shapes {
-        if !s.visible || s.id == id { continue }
+        if !s.visible || s.id == id || s.id.starts_with(prefix) { continue }
         let (xs, ys) = s.on.lines()
         for i in 0..xs.len { out.x.push(xs[i]); out.y.push(ys[i]) }
     }
@@ -310,7 +346,7 @@ pub fn Model.pointer(m: Model) -> ui.PointerCursor {
 
 /// Whether the arrows move the picked item (or its edited mask).
 pub fn Model.nudges(m: Model) -> bool {
-    !m.stagex.locked && m.canvas_dock().is_some() && m.canvas.grip.is_none() && m.pick.is_none() && m.desk.menu is .None && m.ed.naming.is_empty() && m.held() is .Some(s) && !s.locked
+    !m.stagex.locked && m.canvas_dock().is_some() && m.canvas.grip.is_none() && m.propsx.drag.is_empty() && m.propsx.drop.is_none() && props_keys_free(m) && m.held() is .Some(s) && !s.locked
 }
 
 pub fn Area.json(a: Area) -> std.json.Value { rect_of(a.x, a.y, a.w, a.h) }
@@ -320,6 +356,7 @@ pub fn canvas_update(mut m: Model, mut out: Vec<Cmd>, move msg: CanvasMsg) {
         .Over(side) => m.canvas.over = if m.stagex.locked { .None } else { side }
         .Press { at, side } => {
             let .Some(d) = m.canvas_dock() else { return }
+            m.propsx.text_focused = false
             let t = m.tree()
             if t.leaf_of(d) is .Some(leaf) { m.desk.focus = t.nodes[leaf].id }
             let_go(mut m, mut out, true)
@@ -349,10 +386,12 @@ pub fn canvas_update(mut m: Model, mut out: Vec<Cmd>, move msg: CanvasMsg) {
             let cid = stage_edit_canvas(m)
             let scene = m.edited()
             let had_own = cid == "main" || stage_has_arrangement(m.raw, scene, cid)
-            let it = stage_item_at(m, s.path)
+            let chain = stage_item_chain(stage_scene_items(m.raw, scene, cid), s.path)
+            let it = if chain.is_empty() { std.json.Value.Null } else { chain[chain.len() - 1].clone() }
             if !isocast.proto.get(it, "layout").is_null() { return }
             let (cw, ch) = stage_canvas_size(m)
-            let raw_rect = stage_item_rect(it, cw, ch) ?? s.on.at
+            let (pw, ph) = stage_parent_size(chain, cw, ch)
+            let raw_rect = stage_item_rect(it, pw, ph) ?? s.on.at
             let had = isocast.proto.get(it, "rect")
             let (sc, tx, ty) = stage_item_scale_tr(it)
             let had_scale = look_up(it, "style/transform/scale")
@@ -360,7 +399,7 @@ pub fn canvas_update(mut m: Model, mut out: Vec<Cmd>, move msg: CanvasMsg) {
             raw_rect = stage_effective_rect(m, it, raw_rect)
             m.canvas.grip = .Some(Hold {
                 scene, id: s.id.clone(), path: s.path.clone(), canvas: cid, had_own,
-                raw_rect, scale: sc, had_scale, tx, ty, unbounded,
+                raw_rect, scale: sc, had_scale, tx, ty, unbounded, parent: s.parent,
                 side, from: at, was: s.on, had, lines: lines_for(m, s.id), now: s.on.at,
             })
         }
@@ -369,8 +408,9 @@ pub fn canvas_update(mut m: Model, mut out: Vec<Cmd>, move msg: CanvasMsg) {
             canvas_update(mut m, mut out, .Press { at, side: .Some(side) })
             let .Some(g) = m.canvas.grip.take() else { return }
             if g.side.is_none() || g.mask.is_some() { m.canvas.grip = .Some(g); return }
-            let was = fitted(m, g.path, g.was)
-            m.canvas.grip = .Some(Hold { crop: .Some(begin_crop(m, g.path, was.at)), was, now: was.at, ..g })
+            let (fx, fy) = if m.held() is .Some(hs) { (hs.flip_x, hs.flip_y) } else { (false, false) }
+            let was = fitted_with(m, g.path, g.was, fx, fy)
+            m.canvas.grip = .Some(Hold { crop: .Some(begin_crop_with(m, g.path, was.at, fx, fy)), was, now: was.at, ..g })
         }
         .Drag { at, zoom, shift, free, done } => {
             let .Some(g) = m.canvas.grip.take() else { return }
@@ -405,11 +445,22 @@ pub fn canvas_update(mut m: Model, mut out: Vec<Cmd>, move msg: CanvasMsg) {
             if !m.nudges() { return }
             if stage_mask_nudge(mut m, mut out, x, y) { return }
             let .Some(s) = m.held() else { return }
-            let it = stage_item_at(m, s.path)
+            let chain = stage_item_chain(stage_scene_items(m.raw, m.edited(), stage_edit_canvas(m)), s.path)
+            if chain.is_empty() { return }
+            let it = chain[chain.len() - 1].clone()
             if !isocast.proto.get(it, "layout").is_null() { return }
             let (cw, ch) = stage_canvas_size(m)
-            let .Some(r) = stage_item_rect(it, cw, ch) else { return }
-            let to = Area { x: r.x + x, y: r.y + y, ..r }
+            let (pw, ph) = stage_parent_size(chain, cw, ch)
+            let .Some(r) = stage_item_rect(it, pw, ph) else { return }
+            let (dx, dy) = if s.parent.is_identity() { (x, y) } else {
+                let d = s.parent.local(Spot { x: s.parent.origin.x + x, y: s.parent.origin.y + y })
+                let (rx, ry) = (d.x.round(), d.y.round())
+                // Inside a scaled-up group a 1 px canvas step can be under 0.5 local px;
+                // still advance by at least 1 local px in the pressed direction.
+                let most = std.num.max(d.x.abs(), d.y.abs())
+                if rx == 0.0 && ry == 0.0 && most > 1e-9 { ((d.x / most).round(), (d.y / most).round()) } else { (rx, ry) }
+            }
+            let to = Area { x: r.x + dx, y: r.y + dy, ..r }
             let .Some(edit) = stage_item_patch(m, m.edited(), s.path, jo([("rect", to.json())])) else { return }
             let undo = m.canvas.nudged != s.path || m.now_ms.saturating_sub(m.canvas.nudged_ms) >= SETTLE_MS
             m.canvas.nudged = s.path.clone()
@@ -513,6 +564,10 @@ priv fn canvas_input(m: Model, s: Sight, e: ui.InputEvent) -> ui.Reply<Msg> {
             if clicks == 2u32 && side.is_none() && !e.mods.opt && !m.stagex.locked && !m.stagex.mask_left {
                 let hit = m.topmost(at)
                 if !hit.is_empty() && !stage_mask_choices(m, hit).is_empty() { return .Send(.StageX(.DoubleClick(at))) }
+                if !hit.is_empty() {
+                    let child = topmost_in(m, hit, at)
+                    if !child.is_empty() { return .Send(.StageX(.EnterChild(child))) }
+                }
             }
             .Send(.Canvas(if side is .Some(i) && i < SIDES.len && e.mods.opt { .Crop { at, side: i } } else { .Press { at, side } }))
         }
@@ -535,7 +590,13 @@ priv fn canvas_input(m: Model, s: Sight, e: ui.InputEvent) -> ui.Reply<Msg> {
 }
 
 priv fn canvas_marks(m: Model, mut v: ui.View<Msg>, s: Sight, w: f32, h: f32) {
-    let .Some(on) = m.held() else { return }
+    let held = m.held()
+    let multi = stage_is_main(m) && m.propsx.marked_scene == m.edited() && m.propsx.marked.len() >= 2
+    let sel = stage_sel(m)
+    let others: Vec<Shape> = if multi {
+        [sh.clone() for sh in m.canvas.shapes if sh.visible && sh.path != sel && m.propsx.marked.contains(sh.path)]
+    } else { [] }
+    if held.is_none() && others.is_empty() { return }
     // The well is dark in both themes.
     let p = dark()
     let (cw, ch) = stage_canvas_size(m)
@@ -544,13 +605,17 @@ priv fn canvas_marks(m: Model, mut v: ui.View<Msg>, s: Sight, w: f32, h: f32) {
     let guides = if m.canvas.grip is .Some(g) { g.guides } else { Guides {} }
     let lit = if m.canvas.grip is .Some(g) { g.side } else { m.canvas.over }
     let editing_mask = stage_mask_editing(m)
-    let locked = on.locked || m.stagex.locked
     v.canvas_static("marks", ui.Size { w, h }) { mut c =>
         if guides.x is .Some(x) { let at = std.num.min((s.x + x * s.zoom).to_f32().round(), left + wide - 1.0); bar(mut c, at, top, 1.0, tall, p.blue) }
         if guides.y is .Some(y) { let at = std.num.min((s.y + y * s.zoom).to_f32().round(), top + tall - 1.0); bar(mut c, left, at, wide, 1.0, p.blue) }
+        for sh in others {
+            frame(mut c, s, sh.on, if sh.locked || m.stagex.locked { p.dim } else { p.blue })
+        }
+        let .Some(on) = held else { return }
+        let locked = on.locked || m.stagex.locked
         frame(mut c, s, on.on, if locked || editing_mask.is_some() { p.dim } else { p.blue })
         if editing_mask is .Some((_, mk)) { stage_mask_draw(mut c, p, s, mk.box, lit); return }
-        if locked { return }
+        if locked || multi { return }
         for i in 0..SIDES.len {
             let .Some(k) = s.knob(on.on, i) else { continue }
             // Two strokes, each as long as it's wide, along the box's own side.
