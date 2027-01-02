@@ -1543,7 +1543,8 @@ priv fn layout_text_element(
     text_idx: u64, self_close: bool, text_attrs: [XmlAttr],
     ref_w: f64, ref_h: f64,
     text_st: RenderState, text_meta: StateMeta,
-    parent_anc: [CssElemInfo], text_css_info: CssElemInfo, root_in_anc: bool,
+    anc_off: u64, anc_len: u64, mut css_anc: Vec<CssElemInfo>, mut css_sibs: Vec<CssElemInfo>,
+    text_css_info: CssElemInfo, root_in_anc: bool,
     max_chars: u64, bbox_mode: bool, mut bbox_visits: u64, mut ctx: Context,
 ) -> TextLayout {
     if self_close { return TextLayout { next_idx: text_idx + 1u64, styles: [], placed: [] } }
@@ -1574,13 +1575,16 @@ priv fn layout_text_element(
         ref_w, ref_h, text_meta.font_size,
     ))
     let chars: Vec<TextChar> = []
-    let css_anc: Vec<CssElemInfo> = []
-    let empty_sibs: [CssElemInfo] = []
+    let track_sibs = has_css && ctx.css.has_sibling_comb
+    let init_anc_len = css_anc.len()
+    let init_sib_len = css_sibs.len()
+    let sib_base_len = ctx.def_sibs.len()
     if has_css {
-        for a in parent_anc { css_anc.push(a.clone()) }
         css_anc.push(text_css_info.clone())
     }
+    let sib_marks: Vec<u64> = []
     let child_counts: Vec<u64> = [0u64]
+    let last_sib: Vec<Option<u64>> = [.None]
     let saw_any_text = false
 
     if text_store_find(ctx.text_store, text_idx + 1u64) is .Some(sp) {
@@ -1596,6 +1600,8 @@ priv fn layout_text_element(
         ctx.visit_count += 1u64
         if bbox_mode { bbox_visits += 1u64 }
         if render_budget_spent(ctx) || (bbox_mode && bbox_visits >= MAX_BBOX_VISITS) {
+            css_anc.truncate(init_anc_len)
+            css_sibs.truncate(init_sib_len)
             if bbox_mode {
                 return TextLayout { next_idx: events.len(), styles: [], placed: [], aborted: true }
             }
@@ -1623,6 +1629,18 @@ priv fn layout_text_element(
                 let p_hidden = frames[top_i].hidden
                 let p_sidx = frames[top_i].style_idx
                 let p_pres = frames[top_i].preserve
+                let at_tracked_depth = frames.len() == rel + 1u64
+                let cinfo = CssElemInfo {
+                    tag, id: span_empty(), class_attr: span_empty(),
+                    attr_start, attr_len: attr_count,
+                    child_index: 1, has_prev_sib: false, prev_sib_idx: 0,
+                }
+                if has_css && at_tracked_depth {
+                    let cd = child_counts.len() - 1u64
+                    child_counts[cd] += 1u64
+                    let prev_s = last_sib[cd]
+                    cinfo = make_css_elem(doc, tag, attrs, attr_start, attr_count, child_counts[cd], prev_s is .Some, prev_s ?? 0u64)
+                }
                 if !sc {
                     rel += 1u64
                     if is_tspan && !p_hidden && frames.len() < MAX_TEXT_DEPTH && styles.len() < MAX_TEXT_STYLES {
@@ -1630,20 +1648,16 @@ priv fn layout_text_element(
                         let cst = p_style.st.clone()
                         let pmeta = p_style.meta.clone()
                         let cmeta = StateMeta { overflow: .Visible, pushed_layer: false, ..pmeta }
-                        let cinfo = CssElemInfo {
-                            tag, id: span_empty(), class_attr: span_empty(),
-                            attr_start, attr_len: attr_count,
-                            child_index: 1, has_prev_sib: false, prev_sib_idx: 0,
-                        }
                         ctx.css_matched.clear()
                         if has_css {
-                            let cd = child_counts.len() - 1u64
-                            child_counts[cd] += 1u64
-                            cinfo = make_css_elem(doc, tag, attrs, attr_start, attr_count, child_counts[cd], false, 0u64)
-                            let _ = collect_matching_css_rules(
-                                doc, event_attrs, ctx.css, css_anc.view_of(), empty_sibs,
+                            if collect_matching_css_rules_split(
+                                doc, event_attrs, ctx.css,
+                                ctx.def_anc_flat.view_of()[anc_off..anc_off + anc_len], css_anc.view_of(),
+                                ctx.def_sibs.view_of(), css_sibs.view_of(),
                                 cinfo, false, root_in_anc, mut ctx.css_matched,
-                            )
+                            ) {
+                                ctx.coverage_incomplete = true
+                            }
                         }
                         apply_element_attrs(
                             doc, attrs, pmeta, mut cst, mut cmeta,
@@ -1651,6 +1665,7 @@ priv fn layout_text_element(
                             mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
                             mut ctx.dash_patterns, mut ctx.dash_index, mut ctx.dash_tmp, mut ctx.path_commands,
                         )
+                        if cmeta.dash_dropped { ctx.coverage_incomplete = true }
                         // `<tspan>` does not establish a new transform in SVG 1.1; keep `<text>`'s CTM.
                         cst.transform = text_st.transform
                         let c_op = p_style.run_opacity * cst.group_opacity
@@ -1670,20 +1685,55 @@ priv fn layout_text_element(
                             baseline_shift: c_bs, run_opacity: c_op,
                         })
                         frames.push(make_text_frame(doc, attrs, nsidx, c_hidden, c_pres, ref_w, ref_h, c_fsz))
-                        if has_css { css_anc.push(move cinfo); child_counts.push(0u64) }
+                        if track_sibs && at_tracked_depth {
+                            let cd = child_counts.len() - 1u64
+                            if css_sibs.len() < MAX_CSS_SIBS {
+                                let sidx = sib_base_len + css_sibs.len()
+                                css_sibs.push(cinfo.clone())
+                                last_sib[cd] = .Some(sidx)
+                            } else {
+                                last_sib[cd] = .None
+                                ctx.coverage_incomplete = true
+                            }
+                        }
+                        if has_css {
+                            css_anc.push(move cinfo)
+                            child_counts.push(0u64)
+                            last_sib.push(.None)
+                            if track_sibs { sib_marks.push(css_sibs.len()) }
+                        }
                     } else if frames.len() < MAX_TEXT_DEPTH + 1u64 {
+                        if track_sibs && at_tracked_depth {
+                            let cd = child_counts.len() - 1u64
+                            if css_sibs.len() < MAX_CSS_SIBS {
+                                let sidx = sib_base_len + css_sibs.len()
+                                css_sibs.push(cinfo.clone())
+                                last_sib[cd] = .Some(sidx)
+                            } else {
+                                last_sib[cd] = .None
+                                ctx.coverage_incomplete = true
+                            }
+                        }
                         frames.push(TextFrame {
                             style_idx: p_sidx, hidden: true, preserve: p_pres,
                             xs: [], ys: [], dxs: [], dys: [], rots: [], cursor: 0u64,
                         })
                         if has_css {
-                            css_anc.push(CssElemInfo {
-                                tag, id: span_empty(), class_attr: span_empty(),
-                                attr_start, attr_len: attr_count,
-                                child_index: 1, has_prev_sib: false, prev_sib_idx: 0,
-                            })
+                            css_anc.push(move cinfo)
                             child_counts.push(0u64)
+                            last_sib.push(.None)
+                            if track_sibs { sib_marks.push(css_sibs.len()) }
                         }
+                    }
+                } else if track_sibs && at_tracked_depth {
+                    let cd = child_counts.len() - 1u64
+                    if css_sibs.len() < MAX_CSS_SIBS {
+                        let sidx = sib_base_len + css_sibs.len()
+                        css_sibs.push(move cinfo)
+                        last_sib[cd] = .Some(sidx)
+                    } else {
+                        last_sib[cd] = .None
+                        ctx.coverage_incomplete = true
                     }
                 }
                 if text_store_find(ctx.text_store, idx + 1u64) is .Some(sp) {
@@ -1700,9 +1750,15 @@ priv fn layout_text_element(
                 }
                 if frames.len() > rel {
                     frames.truncate(frames.len() - 1u64)
-                    if has_css && !css_anc.is_empty() {
+                    if has_css && css_anc.len() > init_anc_len + 1u64 {
                         css_anc.truncate(css_anc.len() - 1u64)
                         if child_counts.len() > 1u64 { child_counts.truncate(child_counts.len() - 1u64) }
+                        if last_sib.len() > 1u64 { last_sib.truncate(last_sib.len() - 1u64) }
+                        if track_sibs && !sib_marks.is_empty() {
+                            let mark = sib_marks[sib_marks.len() - 1u64]
+                            sib_marks.truncate(sib_marks.len() - 1u64)
+                            css_sibs.truncate(mark)
+                        }
                     }
                 }
                 rel -= 1u64
@@ -1716,6 +1772,9 @@ priv fn layout_text_element(
         }
         idx += 1u64
     }
+
+    css_anc.truncate(init_anc_len)
+    css_sibs.truncate(init_sib_len)
 
     if !has_fonts {
         if saw_any_text { ctx.text_warning = true }
@@ -1831,7 +1890,8 @@ priv fn render_text_element(
     vp: Viewport, cur_frame: ViewportFrame,
     text_st: RenderState, text_meta: StateMeta,
     clip_idx: Option<u64>, mask_idx: Option<u64>, filter_idx: Option<u64>,
-    parent_anc: [CssElemInfo], text_css_info: CssElemInfo, root_in_anc: bool,
+    anc_off: u64, anc_len: u64, mut css_anc: Vec<CssElemInfo>, mut css_sibs: Vec<CssElemInfo>,
+    text_css_info: CssElemInfo, root_in_anc: bool,
     use_depth: u64, mut canvas: Canvas, mut ctx: Context,
 ) -> u64 {
     if self_close { return text_idx + 1u64 }
@@ -1841,7 +1901,8 @@ priv fn render_text_element(
     let layout = layout_text_element(
         doc, events, event_attrs, text_idx, self_close, text_attrs,
         cur_frame.ref_w, cur_frame.ref_h, text_st, text_meta,
-        parent_anc, text_css_info, root_in_anc, max_chars, false, mut dummy_bv, mut ctx,
+        anc_off, anc_len, mut css_anc, mut css_sibs, text_css_info, root_in_anc,
+        max_chars, false, mut dummy_bv, mut ctx,
     )
     let idx = layout.next_idx
     if layout.placed.is_empty() { return idx }

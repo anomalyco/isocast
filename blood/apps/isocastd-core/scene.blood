@@ -198,13 +198,19 @@ priv fn sample_private(mut feeds: Vec<VideoFeed>, setup: isocast.proto.Setup, d:
     if feeds[0].filters.origin is .None { feeds[0].filters.origin = .Some(now) }
     if feeds[0].filters.tracks.is_empty() || !isocast.proto.flag(setup.recording.iso, "filtered", false) { return }
     let slot = elapsed_slots(setup.canvas.fps, now, feeds[0].filters.origin ?? now)
+    let drawn: Option<DrawnFilterOwners> = .None
     for i in 0..feeds[0].filters.tracks.len() {
         let row = feeds[0].filters.tracks[i].source
         if row >= setup.sources.len() { continue }
         let src = setup.sources[row]
         if !filtered_iso(setup, src) { continue }
         if feeds[0].filters.tracks[i].first is .None {
-            if !filter_drawn(setup, d, src) { continue }
+            if !d.record {
+                if drawn.is_none() {
+                    drawn = .Some(collect_drawn_filter_owners(setup, d, false, true, [], []))
+                }
+                if drawn is .Some(ref_d) && !ref_d.sources.contains(src.id) { continue }
+            }
             if (src.kind == "camera" || src.kind == "display" || src.kind == "window" || src.kind == "application") &&
                 !(feeds.any { f => f.spec.id == src.id && f.last is .Some(v) && v.epoch == d.epoch }) { continue }
             feeds[0].filters.tracks[i].first = .Some(slot)
@@ -1308,6 +1314,37 @@ priv struct Dissolve {
     steps: [BlendStep; 8] = [BlendStep {}; 8], count: u64 = 0, start: i64 = 0, epoch: u64 = 0,
 }
 
+/// Discard in-flight dissolve transition steps while preserving the monotonic
+/// filter clock (`origin`, `initial`) and per-owner first-draw table (`starts`).
+priv fn reset_dissolve_steps(mut mix: Dissolve) {
+    mix.steps = [BlendStep {}; 8]
+    mix.count = 0
+    mix.start = 0
+    mix.epoch = 0
+}
+
+priv fn has_first_draw(starts: Vec<FirstDraw>, is_scene: bool, id: str) -> bool {
+    starts.any { row => row.is_scene == is_scene && row.id == id }
+}
+
+priv fn filters_need_first_draw(filters: std.json.Value) -> bool {
+    if !filters.is_array() || filters.len() == 0 { return false }
+    for i in 0..filters.len() {
+        let f = filters.at_view(i) ?? continue
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        let kind = isocast.proto.text(f, "kind", "")
+        if kind == "scroll" { return true }
+        if (kind == "shape_mask" || kind == "gradient_mask" || kind == "source_mask") &&
+            f.get_view("animations") is .Some(anims) && anims.is_array() {
+            for ai in 0..anims.len() {
+                let a = anims.at_view(ai) ?? continue
+                if isocast.proto.text(a, "start", "") != "clock" { return true }
+            }
+        }
+    }
+    false
+}
+
 // Cut the box in canvas coordinates, but cut the UVs against the fitted
 // picture. The two spans differ when a wipe crosses a letterbox bar.
 priv fn cut_x(mut layer: compositor.Layer, left: f32, right: f32) -> bool {
@@ -1435,145 +1472,316 @@ priv fn filtered_iso(setup: isocast.proto.Setup, src: isocast.proto.Source) -> b
         (isocast.proto.flag(iso, "enabled", false) && isocast.proto.strings(isocast.proto.get(iso, "sources")).contains(src.id)))
 }
 
-priv fn filter_drawn(setup: isocast.proto.Setup, d: Demand, src: isocast.proto.Source) -> bool {
-    if d.record && filtered_iso(setup, src) { return true }
+priv const MAX_FILTER_GRAPH_VISITS: u64 = 16384
+
+priv struct DrawnFilterOwners {
+    want_sources: bool = true,
+    sources: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    // Only sources with an enabled `source_mask` filter; avoids linear source
+    // scans and set insertions when walking plain sources.
+    mask_index: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+    masked_sources: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    scenes: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    scene_index: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+    scene_indexed: bool = false,
+    css_cache: std.BTreeMap<u64, bool> = std.BTreeMap.new<u64, bool>(),
+    layouts: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    visits: u64 = 0,
+}
+
+priv fn filters_have_source_mask(filters: std.json.Value) -> bool {
+    if !filters.is_array() || filters.len() == 0 { return false }
+    for i in 0..filters.len() {
+        let f = filters.at_view(i) ?? continue
+        if isocast.proto.flag(f, "enabled", true) && isocast.proto.text(f, "kind", "") == "source_mask" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn drawn_scene_index(setup: isocast.proto.Setup, id: str, mut out: DrawnFilterOwners) -> Option<u64> {
+    if setup.scenes.len() <= 8 {
+        return setup.scenes.find_index { sc => sc.id == id }
+    }
+    if !out.scene_indexed {
+        for i in 0..setup.scenes.len() {
+            if !out.scene_index.contains(setup.scenes[i].id) {
+                out.scene_index.insert(setup.scenes[i].id.clone(), i)
+            }
+        }
+        out.scene_indexed = true
+    }
+    out.scene_index.get_cloned(id)
+}
+
+priv fn source_has_filter_picture(src: isocast.proto.Source, epoch: u64,
+    live: Vec<LivePicture>, clips: Vec<Clip>) -> bool {
+    if src.kind == "color" || src.kind == "solid" || src.kind == "test_pattern" || src.kind == "ramp10" {
+        return true
+    }
+    if (live.any { v => v.id == src.id && v.surface.epoch == epoch }) { return true }
+    clips.any { c => c.id == src.id && !c.inline_image && c.frame is .Some(f) && f.epoch == epoch }
+}
+
+priv fn visit_drawn_source(setup: isocast.proto.Setup, src_id: str, epoch: u64, require_ready: bool,
+    live: Vec<LivePicture>, clips: Vec<Clip>, mut out: DrawnFilterOwners) {
+    if out.want_sources { let _ = out.sources.insert(src_id.clone()) }
+    if out.mask_index.is_empty() || out.visits >= MAX_FILTER_GRAPH_VISITS { return }
+    let idx = out.mask_index.get_cloned(src_id) ?? return
+    if !out.masked_sources.insert(src_id.clone()) { return }
+    let src = setup.sources[idx]
+    if require_ready && !source_has_filter_picture(src, epoch, live, clips) { return }
+    for fi in 0..src.filters.len() {
+        if out.visits >= MAX_FILTER_GRAPH_VISITS { return }
+        let f = src.filters.at_view(fi) ?? continue
+        if !isocast.proto.flag(f, "enabled", true) || isocast.proto.text(f, "kind", "") != "source_mask" { continue }
+        out.visits += 1
+        let ms = isocast.proto.text(f, "mask_source", "")
+        if !ms.is_empty() {
+            visit_drawn_source(setup, ms, epoch, require_ready, live, clips, mut out)
+        }
+        let msc = isocast.proto.text(f, "mask_scene", "")
+        if !msc.is_empty() {
+            if drawn_scene_index(setup, msc, mut out) is .Some(si) {
+                // mask_scene is always rendered on its main layout.
+                visit_drawn_scene(setup, si, "", epoch, require_ready, live, clips, mut out)
+            }
+        }
+    }
+}
+
+priv fn visit_drawn_raw_items(setup: isocast.proto.Setup, rows: std.json.Value, canvas_id: str, depth: u64,
+    epoch: u64, require_ready: bool, live: Vec<LivePicture>, clips: Vec<Clip>, mut out: DrawnFilterOwners) {
+    if depth >= MAX_LAYOUT_DEPTH || !rows.is_array() { return }
+    let check_sources = out.want_sources || !out.mask_index.is_empty()
+    for i in 0..rows.len() {
+        if out.visits >= MAX_FILTER_GRAPH_VISITS { return }
+        let row = rows.at_view(i) ?? continue
+        if !row.is_object() || !isocast.proto.flag(row, "visible", true) { continue }
+        out.visits += 1
+        // Keyframe opacity multiplies base opacity, so base opacity <= 0 never draws.
+        // Match ItemSnap.of: non-numeric style.opacity falls back to item opacity, then 1.0.
+        let style_op: Option<f64> = if row.get_view("style") is .Some(st) && st.get_view("opacity") is .Some(ov) {
+            ov.as_f64()
+        } else { .None }
+        let item_op: Option<f64> = if row.get_view("opacity") is .Some(ov) { ov.as_f64() } else { .None }
+        let op = style_op ?? item_op ?? 1.0
+        if op.is_finite() && op <= 0.0 { continue }
+        if check_sources {
+            let src_id = isocast.proto.text(row, "source", "")
+            if !src_id.is_empty() {
+                visit_drawn_source(setup, src_id, epoch, require_ready, live, clips, mut out)
+            }
+        }
+        let sc_id = isocast.proto.text(row, "scene", "")
+        if !sc_id.is_empty() {
+            if drawn_scene_index(setup, sc_id, mut out) is .Some(ni) {
+                visit_drawn_scene(setup, ni, canvas_id, epoch, require_ready, live, clips, mut out)
+            }
+        }
+        if row.get_view("children") is .Some(ch) && ch.is_array() && ch.len() > 0 {
+            visit_drawn_raw_items(setup, ch, canvas_id, depth + 1, epoch, require_ready, live, clips, mut out)
+        }
+    }
+}
+
+priv fn visit_drawn_scene(setup: isocast.proto.Setup, root_idx: u64, canvas_id: str, epoch: u64,
+    require_ready: bool, live: Vec<LivePicture>, clips: Vec<Clip>, mut out: DrawnFilterOwners) {
+    if root_idx >= setup.scenes.len() || out.visits >= MAX_FILTER_GRAPH_VISITS { return }
+    let sid = setup.scenes[root_idx].id
+    let _ = out.scenes.insert(sid.clone())
+    // Match compose_resolved_body / resolve_scene_surface: fall back to the main
+    // canvas when a scene has neither an explicit override nor a CSS layout.
+    let req_cid = if canvas_id == "main" { "" } else { canvas_id }
+    let esid = escape_path_seg(sid)
+    let rkey = if req_cid.is_empty() { esid.clone() }
+        else { "${escape_path_seg(req_cid)}:${esid}" }
+    if !out.layouts.insert(rkey) { return }
+    let has_extra = !req_cid.is_empty() && extra_layout_view(setup, root_idx, req_cid).is_some()
+    let raw_uses_css = if !has_extra && !req_cid.is_empty() {
+        match out.css_cache.get_cloned(root_idx) {
+            .Some(v) => v,
+            .None => {
+                let v = raw_scene_uses_layout(setup, root_idx)
+                out.css_cache.insert(root_idx, v)
+                v
+            },
+        }
+    } else { false }
+    let eff_cid = if has_extra || raw_uses_css { req_cid } else { "" }
+    if eff_cid.is_empty() && !req_cid.is_empty() && !out.layouts.insert(esid) { return }
+    if has_extra && extra_layout_view(setup, root_idx, eff_cid) is .Some(lay) {
+        if lay.get_view("items") is .Some(its) {
+            visit_drawn_raw_items(setup, its, eff_cid, 0, epoch, require_ready, live, clips, mut out)
+        }
+        return
+    }
+    if setup.raw.get_view("scenes") is .Some(rs) && rs.at_view(root_idx) is .Some(rsc) &&
+        rsc.get_view("items") is .Some(its) {
+        visit_drawn_raw_items(setup, its, eff_cid, 0, epoch, require_ready, live, clips, mut out)
+        return
+    }
+    let check_sources = out.want_sources || !out.mask_index.is_empty()
+    for it in setup.scenes[root_idx].items {
+        if out.visits >= MAX_FILTER_GRAPH_VISITS { return }
+        if !it.visible || it.opacity <= 0.0 { continue }
+        out.visits += 1
+        if check_sources && !it.source.is_empty() {
+            visit_drawn_source(setup, it.source, epoch, require_ready, live, clips, mut out)
+        }
+        if !it.scene.is_empty() {
+            if drawn_scene_index(setup, it.scene, mut out) is .Some(ni) {
+                visit_drawn_scene(setup, ni, eff_cid, epoch, require_ready, live, clips, mut out)
+            }
+        }
+    }
+}
+
+priv fn extra_canvas_output_active(setup: isocast.proto.Setup, d: Demand,
+    c: isocast.proto.Canvas, extra_profiles: [StreamProfile]) -> bool {
+    if d.record && c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true) { return true }
+    if d.portrait && (c.id == "vertical" || (c.stream.is_object() && isocast.proto.flag(c.stream, "enabled", true))) { return true }
+    if extra_canvas_replay_or_track(setup, d, c.id) { return true }
+    d.stream_tracks != 0u64 && (extra_profiles.any { p =>
+        p.canvas == c.id && p.track < 64 && (d.stream_tracks & (1u64 << p.track)) != 0u64
+    })
+}
+
+priv fn collect_drawn_filter_owners(setup: isocast.proto.Setup, d: Demand, require_ready: bool,
+    want_sources: bool, live: Vec<LivePicture>, clips: Vec<Clip>) -> DrawnFilterOwners {
+    let out = DrawnFilterOwners { want_sources }
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        if filters_have_source_mask(src.filters) && !out.mask_index.contains(src.id) {
+            out.mask_index.insert(src.id.clone(), i)
+        }
+    }
+    // Standalone source ISOs and previews skip source_mask, so record only the
+    // source itself without expanding its mask edges (scene visits still expand them).
+    if want_sources && d.record {
+        for src in setup.sources {
+            if filtered_iso(setup, src) { let _ = out.sources.insert(src.id.clone()) }
+        }
+    }
     if d.covered {
         let safe = isocast.proto.text(setup.cover, "scene", "")
-        if safe.is_empty() { return false }
-        let si = setup.scenes.find_index { sc => sc.id == safe } ?? return false
-        if filter_visible(setup, setup.scenes[si].items, src.id) { return true }
-        for c in setup.canvases {
-            if !c.id.is_empty() && c.id != "main" && layout_uses(setup, si, c, src.id) { return true }
+        if !safe.is_empty() && (setup.scenes.find_index { sc => sc.id == safe }) is .Some(si) {
+            visit_drawn_scene(setup, si, "", d.epoch, require_ready, live, clips, mut out)
+            for c in setup.canvases {
+                if !c.id.is_empty() && c.id != "main" {
+                    visit_drawn_scene(setup, si, c.id, d.epoch, require_ready, live, clips, mut out)
+                }
+            }
         }
-        return false
+        return out
     }
-    if d.scene < setup.scenes.len() && filter_visible(setup, setup.scenes[d.scene].items, src.id) { return true }
+    if d.scene < setup.scenes.len() {
+        visit_drawn_scene(setup, d.scene, "", d.epoch, require_ready, live, clips, mut out)
+    }
     let camera = d.camera_out
     if camera.generation != 0 && !(camera.view is .Source | .Program) {
         let name = std.text.from_utf8_slice(camera.name[0..camera.len]) ?? ""
         if camera.view is .Canvas {
             for c in setup.canvases {
-                if c.id == name && layout_uses(setup, selected_canvas_scene(d, name), c, src.id) { return true }
+                if c.id == name {
+                    visit_drawn_scene(setup, selected_canvas_scene(d, name), c.id, d.epoch, require_ready, live, clips, mut out)
+                }
             }
         } else {
             let at = if camera.view is .Preview { d.preview ?? d.scene }
                 else { setup.scenes.find_index { sc => sc.id == name } ?? setup.scenes.len() }
-            if at < setup.scenes.len() && filter_visible(setup, setup.scenes[at].items, src.id) { return true }
+            visit_drawn_scene(setup, at, "", d.epoch, require_ready, live, clips, mut out)
         }
     }
     for feed in d.feeds {
         if feed.owner == 0 { continue }
-        if feed.filtered && feed_source_index(setup, feed) is .Some(i) && setup.sources[i].id == src.id { return true }
+        if want_sources && feed.filtered && feed_source_index(setup, feed) is .Some(i) {
+            let _ = out.sources.insert(setup.sources[i].id.clone())
+        }
         if feed.source.is_some() || feed.canvas.is_some() { continue }
         let at_opt: Option<u64> = if feed.preview { .Some(d.preview ?? d.scene) }
             else if feed.scene.is_some() { feed_scene_index(setup, feed) }
             else { .Some(d.scene) }
-        if at_opt is .Some(at) && at < setup.scenes.len() && filter_visible(setup, setup.scenes[at].items, src.id) { return true }
+        if at_opt is .Some(at) {
+            visit_drawn_scene(setup, at, "", d.epoch, require_ready, live, clips, mut out)
+        }
     }
     for m in d.monitors {
-        if m.viewers != 0 && monitor_scene_index(setup, m) is .Some(sc) &&
-           filter_visible(setup, setup.scenes[sc].items, src.id) { return true }
+        if m.viewers != 0 && !m.program && monitor_scene_index(setup, m) is .Some(sc) {
+            visit_drawn_scene(setup, sc, "", d.epoch, require_ready, live, clips, mut out)
+        }
     }
+    let extra_profiles = if d.stream_tracks != 0u64 && !setup.canvases.is_empty() {
+        stream_extra_profiles(setup)
+    } else { [] }
     for i in 0..setup.canvases.len() {
         let c = setup.canvases[i]
         let selected = selected_canvas_scene(d, c.id)
-        if ((d.record && c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true)) ||
-            (d.portrait && (c.id == "vertical" || (c.stream.is_object() && isocast.proto.flag(c.stream, "enabled", true)))) ||
-            extra_canvas_replay_or_track(setup, d, c.id)) &&
-            layout_uses(setup, selected, c, src.id) { return true }
+        if extra_canvas_output_active(setup, d, c, extra_profiles.view_of()) {
+            visit_drawn_scene(setup, selected, c.id, d.epoch, require_ready, live, clips, mut out)
+        }
         for f in d.feeds {
             if f.owner == 0 || feed_canvas_index(setup, f) != .Some(i) || f.source.is_some() { continue }
             let at_opt: Option<u64> = if f.preview { .Some(selected_canvas_preview(d, c.id) ?? selected) }
                 else if f.scene.is_some() { feed_scene_index(setup, f) }
                 else { .Some(selected) }
-            if at_opt is .Some(at) && layout_uses(setup, at, c, src.id) { return true }
-        }
-    }
-    false
-}
-
-priv fn layout_uses(setup: isocast.proto.Setup, at: u64, c: isocast.proto.Canvas, id: str) -> bool {
-    if at >= setup.scenes.len() { return false }
-    if extra_scene(setup, at, c) is .Some(extra) { return filter_visible(setup, extra.items, id) }
-    filter_visible(setup, setup.scenes[at].items, id)
-}
-
-priv fn scene_shown_in(setup: isocast.proto.Setup, root_idx: u64, target_id: str, mut seen: std.BTreeSet<str>) -> bool {
-    if root_idx >= setup.scenes.len() { return false }
-    let sid = setup.scenes[root_idx].id
-    if sid == target_id { return true }
-    if !seen.insert(sid.clone()) { return false }
-    for it in setup.scenes[root_idx].items {
-        if !it.visible || it.opacity <= 0.0 || it.scene.is_empty() { continue }
-        if (setup.scenes.find_index { sc => sc.id == it.scene }) is .Some(ni) {
-            if scene_shown_in(setup, ni, target_id, mut seen) { return true }
-        }
-    }
-    false
-}
-
-priv fn scene_filter_drawn(setup: isocast.proto.Setup, d: Demand, scene_id: str) -> bool {
-    if d.covered {
-        let safe = isocast.proto.text(setup.cover, "scene", "")
-        if safe.is_empty() { return false }
-        let si = setup.scenes.find_index { sc => sc.id == safe } ?? return false
-        let seen = std.BTreeSet.new<str>()
-        if scene_shown_in(setup, si, scene_id, mut seen) { return true }
-        for c in setup.canvases {
-            if c.id.is_empty() || c.id == "main" { continue }
-            if extra_scene(setup, si, c) is .Some(extra) {
-                for it in extra.items {
-                    if !it.visible || it.opacity <= 0.0 || it.scene.is_empty() { continue }
-                    if (setup.scenes.find_index { sc => sc.id == it.scene }) is .Some(ni) {
-                        let s2 = std.BTreeSet.new<str>()
-                        if scene_shown_in(setup, ni, scene_id, mut s2) { return true }
-                    }
-                }
-            }
-        }
-        return false
-    }
-    let seen = std.BTreeSet.new<str>()
-    if d.scene < setup.scenes.len() && scene_shown_in(setup, d.scene, scene_id, mut seen) { return true }
-    if extra_scene_filter_drawn(setup, d, scene_id) { return true }
-    for m in d.monitors {
-        if m.viewers != 0 && !m.program {
-            if monitor_scene_index(setup, m) is .Some(ms) && ms < setup.scenes.len() {
-                let s2 = std.BTreeSet.new<str>()
-                if scene_shown_in(setup, ms, scene_id, mut s2) { return true }
+            if at_opt is .Some(at) {
+                visit_drawn_scene(setup, at, c.id, d.epoch, require_ready, live, clips, mut out)
             }
         }
     }
-    false
+    out
+}
+
+/// Drop first-draw entries whose owner was removed or no longer has filters.
+/// Called on every setup apply (even while paused) as well as in start_filters
+/// so a removed-and-re-added ID cannot inherit the prior owner's timestamp.
+priv fn prune_filter_starts(mut mix: Dissolve, setup: isocast.proto.Setup) {
+    if mix.starts.is_empty() { return }
+    mix.starts.retain { row =>
+        if row.is_scene { setup.scenes.any { sc => sc.id == row.id && sc.filters.len() > 0 } }
+        else { setup.sources.any { src => src.id == row.id && src.filters.len() > 0 } }
+    }
 }
 
 priv fn start_filters(mut mix: Dissolve, setup: isocast.proto.Setup, d: Demand, slot: u64,
     live: Vec<LivePicture>, clips: Vec<Clip>) {
-    if !mix.starts.is_empty() {
-        mix.starts.retain { row =>
-            if row.is_scene { setup.scenes.any { sc => sc.id == row.id && sc.filters.len() > 0 } }
-            else { setup.sources.any { src => src.id == row.id && src.filters.len() > 0 } }
-        }
+    prune_filter_starts(mut mix, setup)
+    let need_src = setup.sources.any { src =>
+        src.filters.len() > 0 && !has_first_draw(mix.starts, false, src.id) &&
+            tracked_source(src) && source_has_filter_picture(src, d.epoch, live, clips)
     }
-    for src in setup.sources {
-        if src.filters.len() == 0 || (mix.starts.any { s => !s.is_scene && s.id == src.id }) || !tracked_source(src) { continue }
-        if src.kind != "color" && src.kind != "solid" && src.kind != "test_pattern" && src.kind != "ramp10" {
-            let captured = live.any { v => v.id == src.id && v.surface.epoch == d.epoch }
-            if !captured && !(clips.any { c => c.id == src.id && c.frame is .Some(f) && f.epoch == d.epoch }) { continue }
-        }
-        let start = slot
-        // A private filtered capture can have become ready for the
-        // first time while the program was covered.
-        if !live.is_empty() && (src.kind == "camera" || src.kind == "display" || src.kind == "window" || src.kind == "application") {
-            for k in 0..live[0].times.len() {
-                if live[0].times[k].id == src.id { start = slot.saturating_sub(live[0].times[k].age); break }
+    let need_sc = setup.scenes.any { sc =>
+        sc.filters.len() > 0 && !has_first_draw(mix.starts, true, sc.id) && tracked_scene(sc)
+    }
+    if need_src || need_sc {
+        let drawn = collect_drawn_filter_owners(setup, d, true, need_src, live, clips)
+        if need_src {
+            for src in setup.sources {
+                if src.filters.len() == 0 || has_first_draw(mix.starts, false, src.id) || !tracked_source(src) { continue }
+                if !source_has_filter_picture(src, d.epoch, live, clips) { continue }
+                let start = slot
+                // A private filtered capture can have become ready for the
+                // first time while the program was covered.
+                if !live.is_empty() && (src.kind == "camera" || src.kind == "display" || src.kind == "window" || src.kind == "application") {
+                    for k in 0..live[0].times.len() {
+                        if live[0].times[k].id == src.id { start = slot.saturating_sub(live[0].times[k].age); break }
+                    }
+                }
+                if start < slot || drawn.sources.contains(src.id) {
+                    mix.starts.push(FirstDraw { id: src.id.clone(), slot: start })
+                }
             }
         }
-        if start < slot || filter_drawn(setup, d, src) { mix.starts.push(FirstDraw { id: src.id.clone(), slot: start }) }
-    }
-    for sc in setup.scenes {
-        if sc.filters.len() == 0 || (mix.starts.any { s => s.is_scene && s.id == sc.id }) || !tracked_scene(sc) { continue }
-        if scene_filter_drawn(setup, d, sc.id) { mix.starts.push(FirstDraw { is_scene: true, id: sc.id.clone(), slot }) }
+        if need_sc {
+            for sc in setup.scenes {
+                if sc.filters.len() == 0 || has_first_draw(mix.starts, true, sc.id) || !tracked_scene(sc) { continue }
+                if drawn.scenes.contains(sc.id) {
+                    mix.starts.push(FirstDraw { is_scene: true, id: sc.id.clone(), slot })
+                }
+            }
+        }
     }
     if !live.is_empty() {
         for i in 0..live[0].times.len() {
