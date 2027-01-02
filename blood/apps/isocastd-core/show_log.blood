@@ -1,0 +1,1003 @@
+namespace isocastd_core
+
+priv const MAX_SHOW_FILE_BYTES: u64 = 8 * 1024 * 1024
+
+priv const MAX_QUEUED_SHOW_JOBS: u64 = 16
+
+priv struct ShowSaveJob {
+    dir: str,
+    private_dirs: Vec<str>,
+    path: str,
+    id: str,
+    ctx: isocast.control.ShowPersistCtx,
+    show: isocast.control.Show,
+    now_ms: u64,
+    prune: bool,
+}
+
+priv struct ShowBus {
+    queue: std.sync.Shared<std.sync.Mutex<Vec<ShowSaveJob>>> = std.sync.Shared.new_mutex([]),
+    wake: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1),
+}
+
+priv fn release_show_bus(move bus: ShowBus) {
+    let ShowBus { queue, wake } = move bus
+    let _ = queue.with_mutex { mut q => std.mem.take(mut q) }
+    std.sync.Shared.release_mutex(move queue)
+    std.sync.Channel.release(move wake)
+}
+
+priv fn enqueue_show_job(bus: ShowBus, job: ShowSaveJob) {
+    bus.queue.with_mutex { mut q =>
+        if (q.find_index { item => item.path == job.path }) is .Some(idx) {
+            q[idx] = job.clone()
+        } else {
+            while q.len() >= MAX_QUEUED_SHOW_JOBS { let _ = q.try_remove(0) }
+            q.push(job.clone())
+        }
+    }
+    let _ = bus.wake.try_send(true)
+}
+
+priv fn take_show_job(bus: ShowBus) -> Option<ShowSaveJob> {
+    bus.queue.with_mutex { mut q => q.try_remove(0) }
+}
+
+priv fn private_dir_paths(private_dirs: Vec<str>, path: str) -> bool needs { std.sys.Fs } {
+    if std.path.host_flavor() is .Windows {
+        return private_dirs.contains(path) && (std.sys.Fs.lstat(path) ?? return false).kind is .Dir
+    }
+    if !(std.sys.Fs.exists(path) ?? true) { std.sys.Fs.create_dir_mode(path, 0o700) ?? return false }
+    let info = std.sys.Fs.lstat(path) ?? return false
+    info.kind is .Dir && (info.mode & 0o077) == 0
+}
+
+priv fn encode_persisted_show_parts(ctx: isocast.control.ShowPersistCtx, show: isocast.control.Show, now_ms: u64) -> str {
+    let summary = isocast.control.show_summary_from_ctx(ctx, show, now_ms, false)
+    let by_rows: Vec<std.json.Value> = []
+    for pair in show.by_output {
+        by_rows.push(isocast.proto.array([isocast.proto.string(pair.0), isocast.proto.value(pair.1)]))
+    }
+    let base_rows: Vec<std.json.Value> = []
+    for b in show.scene_baseline {
+        base_rows.push(isocast.proto.array([isocast.proto.string(b.0), isocast.proto.string(b.1),
+            isocast.proto.value(b.2), isocast.proto.value(b.3)]))
+    }
+    let meta = std.json.object()
+    meta.push("_v", isocast.proto.value(1u64))
+    meta.push("_started_ms", isocast.proto.value(show.started_ms))
+    meta.push("_ended_ms", isocast.proto.value(show.ended_ms))
+    meta.push("_duration", isocast.proto.value(isocast.proto.get(summary, "duration_seconds").as_f64() ?? show.duration))
+    meta.push("_dropped", isocast.proto.value(show.dropped))
+    meta.push("_audio_dropouts", isocast.proto.value(show.audio_dropouts))
+    meta.push("_stream", isocast.proto.value(show.stream))
+    meta.push("_interrupted", isocast.proto.value(show.interrupted))
+    meta.push("_managed_streams", isocast.proto.value(show.managed_streams))
+    meta.push("_destinations", isocast.proto.value(show.destinations))
+    meta.push("_takes", isocast.proto.value(show.takes))
+    meta.push("_scene_baseline", isocast.proto.array(base_rows))
+    meta.push("_dropped_scenes", isocast.proto.value(show.dropped_scene_switches))
+    meta.push("_dropped_markers", isocast.proto.value(show.dropped_markers))
+    meta.push("_dropped_outages", isocast.proto.value(show.dropped_outages))
+    meta.push("_dropped_warnings", isocast.proto.value(show.dropped_warnings))
+    meta.push("_dropped_alerts", isocast.proto.value(show.dropped_alerts))
+    meta.push("_dropped_replays", isocast.proto.value(show.dropped_replays))
+    meta.push("_raw_scenes", isocast.proto.array(show.scenes))
+    meta.push("_raw_clocks", isocast.proto.array(show.clocks))
+    meta.push("_raw_markers", isocast.proto.array(show.markers))
+    meta.push("_by_output", isocast.proto.array(by_rows))
+    let doc = isocast.proto.merge_patch(summary, meta.finish())
+    let encoded = redact.scrub_json_line(doc.encode())
+    if encoded.len() <= MAX_SHOW_FILE_BYTES { return encoded }
+    // S6 safety bound: if a show still exceeds 8 MB, trim raw arrays while keeping aggregated summary.
+    let compact = isocast.proto.merge_patch(doc, isocast.proto.object([
+        ("_raw_scenes", isocast.proto.array([])),
+        ("_raw_markers", isocast.proto.array([])),
+    ]))
+    redact.scrub_json_line(compact.encode())
+}
+
+priv fn write_show_job(job: ShowSaveJob) needs { std.sys.Fs, mediaio.Storage } {
+    if !private_dir_paths(job.private_dirs, job.dir) { return }
+    let record = encode_persisted_show_parts(job.ctx, job.show, job.now_ms)
+    let ok = (try atomic(job.path, "$record\n")).is_ok()
+    if ok && job.prune { prune_saved_shows(job.dir, job.id) }
+}
+
+priv fn show_worker(bus: ShowBus) needs { std.sys.Fs, mediaio.Storage } {
+    while (try bus.wake.recv()) is .Ok(_) {
+        loop {
+            let .Some(job) = take_show_job(bus) else { break }
+            write_show_job(job)
+        }
+    }
+    loop {
+        let .Some(job) = take_show_job(bus) else { break }
+        write_show_job(job)
+    }
+}
+
+priv fn show_clock_id(canvas: str, dest: str) -> str {
+    isocast.control.stream_clock_id(canvas, dest)
+}
+
+priv fn show_now_offset(show: isocast.control.Show, now_ms: u64) -> f64 {
+    if show.started_ms > 0 && now_ms >= show.started_ms {
+        return isocast.control.round_ms((now_ms.saturating_sub(show.started_ms)).to_f64() / 1000.0)
+    }
+    isocast.control.round_ms(show.duration)
+}
+
+priv fn show_tag_metadata(mut s: Server) {
+    if s.ctl.show.take() is .Some(show) {
+        if show.collection.is_empty() && !s.book.collection.is_empty() { show.collection = s.book.collection.clone() }
+        if show.profile.is_empty() {
+            let prof = current(s.book.lib, .Profile)
+            if !prof.is_empty() { show.profile = prof }
+        }
+        s.ctl.show = .Some(show)
+    }
+}
+
+priv fn show_mark_managed_streams(mut s: Server) {
+    show_tag_metadata(mut s)
+    if s.ctl.show.take() is .Some(show) {
+        show.managed_streams = true
+        s.ctl.show = .Some(show)
+    }
+    s.show_dirty = true
+}
+
+priv fn route_clock_offset(show: isocast.control.Show, d: Publish, now_ms: u64, now_off: f64) -> f64 {
+    let cid = show_clock_id(d.canvas, d.id)
+    for clk in show.clocks {
+        if isocast.proto.text(clk, "id", "") != cid { continue }
+        let secs = isocast.proto.items(isocast.proto.get(clk, "_sections"))
+        if !secs.is_empty() {
+            let last = secs[secs.len()-1]
+            let start = isocast.proto.get(last, "start").as_f64() ?? 0.0
+            return std.num.max(0.0, now_off - start)
+        }
+        let start = isocast.proto.get(clk, "start_offset_seconds").as_f64() ?? 0.0
+        return std.num.max(0.0, now_off - start)
+    }
+    if d.start > 0 && now_ms >= d.start { return (now_ms.saturating_sub(d.start)).to_f64() / 1000.0 }
+    0.0
+}
+
+priv fn show_active_clocks_vec(s: Server, now_ms: u64) -> Vec<(str, f64)> needs { Host } {
+    let out: Vec<(str, f64)> = []
+    let seen: Vec<str> = []
+    if s.ctl.show is .Some(show) {
+        let now_off = show_now_offset(show, now_ms)
+        for d in s.net.routes {
+            if d.done || (!d.live && d.since == 0) { continue }
+            let cid = show_clock_id(d.canvas, d.id)
+            if seen.contains(cid) { continue }
+            seen.push(cid.clone())
+            let off = std.num.max(0.0, route_clock_offset(show, d, now_ms, now_off))
+            out.push((cid, off))
+        }
+        if s.demand.portrait && !seen.contains("vertical:main") {
+            seen.push("vertical:main")
+            let off = std.num.max(0.0, now_off - s.portrait_offset)
+            out.push(("vertical:main", off))
+        }
+    }
+    if s.ctl.session is .Some(sess) {
+        let tid = "take-${sess.manifest.take_index}"
+        if !seen.contains(tid) {
+            let at = isocast.control.media_tick(sess, ticks()).to_f64() / mediatime.TICKS_PER_SEC.to_f64()
+            out.push((tid, std.num.max(0.0, at)))
+        }
+    }
+    out
+}
+
+priv fn show_active_clocks(s: Server, now_ms: u64) -> std.json.Value needs { Host } {
+    let clocks = std.json.object()
+    for pair in show_active_clocks_vec(s, now_ms) {
+        clocks.push(pair.0, isocast.proto.value(isocast.control.round_ms(pair.1)))
+    }
+    clocks.finish()
+}
+
+@derive(Copy)
+priv struct StreamPrior {
+    frames: u64 = 0, drops: u64 = 0, outage_frames: u64 = 0,
+    outage_secs: f64 = 0.0, audio_drops: u64 = 0, reconnects: u64 = 0,
+}
+
+priv fn read_prior(clk: std.json.Value, from_totals: bool) -> StreamPrior {
+    if from_totals {
+        return StreamPrior {
+            frames: isocast.proto.get(clk, "frames_sent").as_u64() ?? 0,
+            drops: isocast.proto.get(clk, "dropped_frames").as_u64() ?? 0,
+            outage_frames: isocast.proto.get(clk, "outage_frames").as_u64() ?? 0,
+            outage_secs: isocast.proto.get(clk, "outage_seconds").as_f64() ?? 0.0,
+            audio_drops: isocast.proto.get(clk, "audio_dropouts").as_u64() ?? 0,
+            reconnects: isocast.proto.get(clk, "reconnects").as_u64() ?? 0,
+        }
+    }
+    StreamPrior {
+        frames: isocast.proto.get(clk, "_p_frames").as_u64() ?? 0,
+        drops: isocast.proto.get(clk, "_p_drops").as_u64() ?? 0,
+        outage_frames: isocast.proto.get(clk, "_p_outage_frames").as_u64() ?? 0,
+        outage_secs: isocast.proto.get(clk, "_p_outage_secs").as_f64() ?? 0.0,
+        audio_drops: isocast.proto.get(clk, "_p_audio_drops").as_u64() ?? 0,
+        reconnects: isocast.proto.get(clk, "_p_reconnects").as_u64() ?? 0,
+    }
+}
+
+priv fn make_stream_clock_json_with_prior(cid: str, canvas: str, service: str, start_off: f64, dur: f64,
+    stats: isocast.control.StreamStats, outage_secs: f64, prior: StreamPrior, ended_reason: str,
+    sections: Vec<std.json.Value>, short_outages: Vec<std.json.Value>, ended: bool) -> std.json.Value {
+    let svc = if service.is_empty() { "custom" } else { service.clone() }
+    let out = std.json.object()
+    out.push("id", isocast.proto.string(cid))
+    out.push("kind", isocast.proto.string("stream"))
+    out.push("label", isocast.proto.string("$cid ($svc)"))
+    if !canvas.is_empty() && canvas != "main" { out.push("canvas", isocast.proto.string(canvas)) }
+    out.push("start_offset_seconds", isocast.proto.value(isocast.control.round_ms(start_off)))
+    out.push("duration_seconds", isocast.proto.value(isocast.control.round_ms(dur)))
+    out.push("paused_seconds", isocast.proto.value(0.0f64))
+    out.push("service", isocast.proto.string(svc))
+    out.push("frames_sent", isocast.proto.value(prior.frames.saturating_add(stats.frames_sent)))
+    out.push("dropped_frames", isocast.proto.value(prior.drops.saturating_add(stats.dropped_frames)))
+    out.push("outage_frames", isocast.proto.value(prior.outage_frames.saturating_add(stats.outage_frames)))
+    out.push("outage_seconds", isocast.proto.value(isocast.control.round_ms(prior.outage_secs + outage_secs)))
+    out.push("audio_dropouts", isocast.proto.value(prior.audio_drops.saturating_add(stats.audio_dropouts)))
+    out.push("reconnects", isocast.proto.value(prior.reconnects.saturating_add(stats.reconnects)))
+    if !ended_reason.is_empty() { out.push("ended_reason", isocast.proto.string(ended_reason)) }
+    out.push("_sections", isocast.proto.array(sections))
+    out.push("_short_outages", isocast.proto.array(short_outages))
+    out.push("_ended", isocast.proto.value(ended))
+    out.push("_p_frames", isocast.proto.value(prior.frames))
+    out.push("_p_drops", isocast.proto.value(prior.drops))
+    out.push("_p_outage_frames", isocast.proto.value(prior.outage_frames))
+    out.push("_p_outage_secs", isocast.proto.value(prior.outage_secs))
+    out.push("_p_audio_drops", isocast.proto.value(prior.audio_drops))
+    out.push("_p_reconnects", isocast.proto.value(prior.reconnects))
+    out.finish()
+}
+
+priv fn make_stream_clock_json(cid: str, canvas: str, service: str, start_off: f64, dur: f64,
+    stats: isocast.control.StreamStats, outage_secs: f64, ended_reason: str,
+    sections: Vec<std.json.Value>, short_outages: Vec<std.json.Value>, ended: bool) -> std.json.Value {
+    make_stream_clock_json_with_prior(cid, canvas, service, start_off, dur, stats, outage_secs, StreamPrior {}, ended_reason, sections, short_outages, ended)
+}
+
+priv fn section_duration(sections: Vec<std.json.Value>, end_off: f64) -> f64 {
+    let total = 0.0
+    for sec in sections {
+        let start = isocast.proto.get(sec, "start").as_f64() ?? 0.0
+        let stop = isocast.proto.get(sec, "end").as_f64() ?? end_off
+        if stop > start { total += stop - start }
+    }
+    total
+}
+
+priv fn ensure_live_show_for_stream(mut s: Server, now_ms: u64) {
+    if s.ctl.show.is_none() || (s.ctl.show is .Some(sh) && (sh.ended_at.is_some() || sh.interrupted)) {
+        isocast.control.begin_show(mut s.ctl, "stream-$now_ms", now_ms)
+        if s.ctl.show.take() is .Some(show) {
+            show.stream = true
+            show.managed_streams = true
+            let label = s.ctl.scene.clone()
+            for row in s.ctl.setup.scenes { if row.id == s.ctl.scene && !row.name.is_empty() { label = row.name.clone() } }
+            show.scenes.push(isocast.proto.object([
+                ("scene", isocast.proto.string(s.ctl.scene)), ("label", isocast.proto.string(label)),
+                ("take", .Null), ("time_seconds", isocast.proto.value(0.0f64)), ("take_time_seconds", .Null),
+                ("main", .Null), ("initial", isocast.proto.value(true)), ("clocks", isocast.proto.object([])),
+            ]))
+            s.ctl.show = .Some(show)
+        }
+    }
+    show_mark_managed_streams(mut s)
+}
+
+priv fn show_route_live(mut s: Server, d: Publish, now_ms: u64) {
+    ensure_live_show_for_stream(mut s, now_ms)
+    let .Some(show) = s.ctl.show.take() else { return }
+    show.stream = true
+    show.managed_streams = true
+    let cid = show_clock_id(d.canvas, d.id)
+    if !show.destinations.contains(cid) { show.destinations.push(cid.clone()) }
+    let now_off = show_now_offset(show, now_ms)
+
+    let recovered_gap: Option<(f64, f64)> = .None
+    for i in 0..show.outages.len() {
+        let o = show.outages[i]
+        if isocast.proto.text(o, "destination", "") != cid || !isocast.proto.get(o, "ended_at_seconds").is_null() { continue }
+        let start_s = isocast.proto.get(o, "started_at_seconds").as_f64() ?? now_off
+        let gap = std.num.max(0.0, now_off - start_s)
+        let closed = isocast.proto.merge_patch(o, isocast.proto.object([
+            ("ended_at_seconds", isocast.proto.value(now_off)),
+            ("duration_seconds", isocast.proto.value(isocast.control.round_ms(gap))),
+            ("recovered", isocast.proto.value(true)),
+        ]))
+        show.outages[i] = closed
+        recovered_gap = .Some((start_s, gap))
+    }
+
+    let idx = show.clocks.find_index { row => isocast.proto.text(row, "id", "") == cid }
+    if idx is .Some(i) {
+        let old = show.clocks[i]
+        let start_off = isocast.proto.get(old, "start_offset_seconds").as_f64() ?? now_off
+        let sections = isocast.proto.items(isocast.proto.get(old, "_sections"))
+        let shorts = isocast.proto.items(isocast.proto.get(old, "_short_outages"))
+        let was_ended = isocast.proto.flag(old, "_ended", false)
+        let prior = read_prior(old, was_ended)
+        if sections.is_empty() {
+            sections.push(isocast.proto.object([("start", isocast.proto.value(start_off))]))
+        }
+        if recovered_gap is .Some((drop_s, gap)) {
+            if gap > 90.0 {
+                let last_i = sections.len() - 1
+                sections[last_i] = isocast.proto.merge_patch(sections[last_i], isocast.proto.object([("end", isocast.proto.value(drop_s))]))
+                if sections.len() < isocast.control.MAX_SHOW_SECTIONS {
+                    sections.push(isocast.proto.object([
+                        ("start", isocast.proto.value(now_off)),
+                        ("split_after_outage_seconds", isocast.proto.value(isocast.control.round_ms(gap))),
+                    ]))
+                } else {
+                    isocast.control.note_show_cap(mut show, "Show log reached its entry limit; additional stream sections were omitted.")
+                }
+            } else {
+                let sec_start = isocast.proto.get(sections[sections.len()-1], "start").as_f64() ?? start_off
+                let at_clock = std.num.max(0.0, drop_s - sec_start)
+                if shorts.len() < isocast.control.MAX_SHOW_SECTIONS {
+                    shorts.push(isocast.proto.object([
+                        ("at_clock", isocast.proto.value(isocast.control.round_ms(at_clock))),
+                        ("gap", isocast.proto.value(isocast.control.round_ms(gap))),
+                    ]))
+                }
+            }
+        } else if was_ended {
+            if sections.len() < isocast.control.MAX_SHOW_SECTIONS {
+                sections.push(isocast.proto.object([("start", isocast.proto.value(now_off))]))
+            } else {
+                isocast.control.note_show_cap(mut show, "Show log reached its entry limit; additional stream sections were omitted.")
+            }
+        }
+        let dur = section_duration(sections, now_off)
+        show.clocks[i] = make_stream_clock_json_with_prior(cid, d.canvas, d.spec.service, start_off, dur, d.stats, d.stats.outage_seconds, prior, "", sections, shorts, false)
+    } else {
+        let sections: Vec<std.json.Value> = [isocast.proto.object([("start", isocast.proto.value(now_off))])]
+        show.clocks.push(make_stream_clock_json(cid, d.canvas, d.spec.service, now_off, 0.0, d.stats, d.stats.outage_seconds, "", sections, [], false))
+    }
+    s.ctl.show = .Some(show)
+    s.show_dirty = true
+}
+
+priv fn show_route_reconnecting(mut s: Server, d: Publish, now_ms: u64) needs { Host } {
+    let cid = show_clock_id(d.canvas, d.id)
+    let active_clocks = show_active_clocks(s, now_ms)
+    let .Some(show) = s.ctl.show.take() else { return }
+    if show.ended_at.is_some() || !show.destinations.contains(cid) {
+        s.ctl.show = .Some(show)
+        return
+    }
+    let already_open = show.outages.any { o => isocast.proto.text(o, "destination", "") == cid && isocast.proto.get(o, "ended_at_seconds").is_null() }
+    if !already_open {
+        if show.outages.len() >= isocast.control.MAX_SHOW_OUTAGES {
+            show.dropped_outages = show.dropped_outages.saturating_add(1)
+            isocast.control.note_show_cap(mut show, "Show log reached its entry limit; additional outages were omitted.")
+        } else {
+            let now_off = show_now_offset(show, now_ms)
+            let entry = std.json.object()
+            entry.push("destination", isocast.proto.string(cid))
+            entry.push("started_at_seconds", isocast.proto.value(now_off))
+            if active_clocks is .Object { keys, .. } && keys.len() > 0 {
+                entry.push("clocks", active_clocks)
+            }
+            entry.push("duration_seconds", isocast.proto.value(0.0f64))
+            entry.push("recovered", isocast.proto.value(false))
+            entry.push("reason", isocast.proto.string("connection_lost"))
+            show.outages.push(entry.finish())
+        }
+    }
+    s.ctl.show = .Some(show)
+    s.show_dirty = true
+}
+
+priv fn show_route_ended(mut s: Server, d: Publish, now_ms: u64) {
+    let cid = show_clock_id(d.canvas, d.id)
+    let .Some(show) = s.ctl.show.take() else { return }
+    if !show.destinations.contains(cid) {
+        s.ctl.show = .Some(show)
+        return
+    }
+    let now_off = show_now_offset(show, now_ms)
+    for i in 0..show.outages.len() {
+        let o = show.outages[i]
+        if isocast.proto.text(o, "destination", "") != cid || !isocast.proto.get(o, "ended_at_seconds").is_null() { continue }
+        let start_s = isocast.proto.get(o, "started_at_seconds").as_f64() ?? now_off
+        let gap = std.num.max(0.0, now_off - start_s)
+        show.outages[i] = isocast.proto.merge_patch(o, isocast.proto.object([
+            ("ended_at_seconds", isocast.proto.value(now_off)),
+            ("duration_seconds", isocast.proto.value(isocast.control.round_ms(gap))),
+            ("recovered", isocast.proto.value(false)),
+        ]))
+    }
+    let reason = if d.state == "failed" { "stream_failed" } else { "" }
+    let outage_s = d.stats.outage_seconds + (if d.since != 0 && !d.done { now_ms.saturating_sub(d.since).to_f64() / 1000.0 } else { 0.0 })
+    if (show.clocks.find_index { row => isocast.proto.text(row, "id", "") == cid }) is .Some(i) {
+        let old = show.clocks[i]
+        let start_off = isocast.proto.get(old, "start_offset_seconds").as_f64() ?? 0.0
+        let sections = isocast.proto.items(isocast.proto.get(old, "_sections"))
+        let shorts = isocast.proto.items(isocast.proto.get(old, "_short_outages"))
+        let prior = read_prior(old, false)
+        if sections.is_empty() {
+            sections.push(isocast.proto.object([("start", isocast.proto.value(start_off)), ("end", isocast.proto.value(now_off))]))
+        } else {
+            let last_i = sections.len() - 1
+            if isocast.proto.get(sections[last_i], "end").is_null() {
+                sections[last_i] = isocast.proto.merge_patch(sections[last_i], isocast.proto.object([("end", isocast.proto.value(now_off))]))
+            }
+        }
+        let dur = section_duration(sections, now_off)
+        show.clocks[i] = make_stream_clock_json_with_prior(cid, d.canvas, d.spec.service, start_off, dur, d.stats, outage_s, prior, reason, sections, shorts, true)
+    }
+    s.ctl.show = .Some(show)
+    s.show_dirty = true
+}
+
+priv fn show_sync_live_routes(mut s: Server, now_ms: u64) {
+    show_tag_metadata(mut s)
+    let .Some(show) = s.ctl.show.take() else { return }
+    if show.ended_at.is_some() || show.interrupted {
+        s.ctl.show = .Some(show)
+        return
+    }
+    let now_off = show_now_offset(show, now_ms)
+    for d in s.net.routes {
+        let cid = show_clock_id(d.canvas, d.id)
+        if !show.destinations.contains(cid) { continue }
+        let outage_s = d.stats.outage_seconds + (if d.since != 0 && !d.done { now_ms.saturating_sub(d.since).to_f64() / 1000.0 } else { 0.0 })
+        if (show.clocks.find_index { row => isocast.proto.text(row, "id", "") == cid }) is .Some(i) {
+            let old = show.clocks[i]
+            let start_off = isocast.proto.get(old, "start_offset_seconds").as_f64() ?? 0.0
+            let sections = isocast.proto.items(isocast.proto.get(old, "_sections"))
+            let shorts = isocast.proto.items(isocast.proto.get(old, "_short_outages"))
+            let ended = isocast.proto.flag(old, "_ended", false)
+            let reason = isocast.proto.text(old, "ended_reason", "")
+            let prior = read_prior(old, false)
+            let dur = section_duration(sections, now_off)
+            show.clocks[i] = make_stream_clock_json_with_prior(cid, d.canvas, d.spec.service, start_off, dur, d.stats, outage_s, prior, reason, sections, shorts, ended)
+        }
+    }
+    s.ctl.show = .Some(show)
+}
+
+// Note 5: scrub known stream keys and passwords as well as general patterns.
+priv fn show_push_warning(mut s: Server, raw_msg: str, now_ms: u64) needs { Host } {
+    let msg = scrub(s, raw_msg)
+    if msg.is_empty() { return }
+    let warn_clocks = show_active_clocks(s, now_ms)
+    let .Some(show) = s.ctl.show.take() else { return }
+    if show.ended_at.is_some() || show.interrupted {
+        s.ctl.show = .Some(show)
+        return
+    }
+    let off = show_now_offset(show, now_ms)
+    let dup = !show.warnings.is_empty() &&
+        isocast.proto.text(show.warnings[show.warnings.len()-1], "message", "") == msg &&
+        ((isocast.proto.get(show.warnings[show.warnings.len()-1], "time_seconds").as_f64() ?? -99.0) - off).abs() < 0.05
+    if !dup {
+        if show.warnings.len() >= isocast.control.MAX_SHOW_WARNINGS {
+            show.dropped_warnings = show.dropped_warnings.saturating_add(1)
+            isocast.control.note_show_cap(mut show, "Show log reached its entry limit; additional warnings were omitted.")
+        } else {
+            let w = std.json.object()
+            w.push("time_seconds", isocast.proto.value(off))
+            if warn_clocks is .Object { keys, .. } && keys.len() > 0 { w.push("clocks", warn_clocks) }
+            w.push("message", isocast.proto.string(msg))
+            show.warnings.push(w.finish())
+        }
+    }
+    s.ctl.show = .Some(show)
+    s.show_dirty = true
+}
+
+priv fn show_record_replay(mut s: Server, saved: std.json.Value, canvas: str, now_ms: u64) {
+    let .Some(show) = s.ctl.show.take() else { return }
+    if show.ended_at.is_none() && !show.interrupted {
+        if show.replays.len() >= isocast.control.MAX_SHOW_REPLAYS {
+            show.dropped_replays = show.dropped_replays.saturating_add(1)
+            isocast.control.note_show_cap(mut show, "Show log reached its entry limit; additional replays were omitted.")
+        } else {
+            let entry = std.json.object()
+            entry.push("time_seconds", isocast.proto.value(show_now_offset(show, now_ms)))
+            entry.push("path", isocast.proto.get(saved, "path"))
+            entry.push("seconds", isocast.proto.value(isocast.control.round_ms(isocast.proto.get(saved, "seconds").as_f64() ?? 0.0)))
+            if !canvas.is_empty() && canvas != "main" { entry.push("canvas", isocast.proto.string(canvas)) }
+            show.replays.push(entry.finish())
+        }
+    }
+    s.ctl.show = .Some(show)
+    s.show_dirty = true
+}
+
+priv fn valid_saved_show_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    if has_separator(id) || id.contains("..") { return false }
+    true
+}
+
+priv fn encode_persisted_show(s: Server, show: isocast.control.Show, now_ms: u64) -> str needs { Host } {
+    let ctx = isocast.control.show_persist_ctx(s.ctl, show, ticks())
+    encode_persisted_show_parts(ctx, show, now_ms)
+}
+
+// S6 & Note 1: non-blocking handoff to show_worker on the control thread.
+// Summary building, JSON encoding, redaction, secret scrubbing and atomic disk I/O
+// all execute on show_worker. Coalesces rapid bursts (250 ms) per show path and
+// persists live shows every 1 s (both recording and stream-only).
+priv fn pump_show_save(mut s: Server, bus: ShowBus, force: bool) needs { Host } {
+    if s.book.dir.is_empty() { return }
+    let .Some(cur) = s.ctl.show else { return }
+    if !valid_saved_show_id(cur.id) { return }
+    let now_ms = Host.wall()
+    let live = cur.ended_at.is_none() && !cur.interrupted
+    let ended_unsaved = !live && cur.id != s.last_show
+    let due_periodic = live && now_ms.saturating_sub(s.show_saved_ms) >= 1000
+    let due_dirty = s.show_dirty && (force || !live || now_ms.saturating_sub(s.show_saved_ms) >= 250)
+    if !force && !ended_unsaved && !due_periodic && !due_dirty { return }
+    if force && !s.show_dirty && !ended_unsaved && !live { return }
+
+    show_sync_live_routes(mut s, now_ms)
+    let .Some(show) = s.ctl.show else { return }
+    let dir = "${s.book.dir}/shows"
+    let job = ShowSaveJob {
+        dir: dir.clone(),
+        private_dirs: s.book.private_dirs.clone(),
+        path: "$dir/${show.id}.jsonl",
+        id: show.id.clone(),
+        ctx: isocast.control.show_persist_ctx(s.ctl, show, ticks()),
+        show: show.clone(),
+        now_ms,
+        prune: !live,
+    }
+    enqueue_show_job(bus, job)
+    s.show_dirty = false
+    s.show_saved_ms = now_ms
+    if !live { s.last_show = show.id.clone() }
+}
+
+priv fn show_save_timeout(s: Server, old: i32) -> i32 needs { Host } {
+    let .Some(show) = s.ctl.show else { return old }
+    let live = show.ended_at.is_none() && !show.interrupted
+    if !live && !s.show_dirty && show.id == s.last_show { return old }
+    let now_ms = Host.wall()
+    let interval = if !live || (s.show_dirty && s.show_saved_ms == 0) { 0u64 }
+        else if s.show_dirty { 250u64 }
+        else { 1000u64 }
+    let target = s.show_saved_ms.saturating_add(interval)
+    let rem = target.saturating_sub(now_ms)
+    let wait = std.num.min(rem, 1000u64).to_i32()
+    if old < 0 || wait < old { wait } else { old }
+}
+
+priv fn prune_saved_shows(dir: str, keep_id: str) needs { std.sys.Fs, mediaio.Storage } {
+    let entries = mediaio.Storage.list_dir(dir) ?? return
+    let files: Vec<(std.time.Timestamp, str)> = []
+    for item in entries {
+        if !(item.kind is .File) || !item.name.ends_with(".jsonl") { continue }
+        let stem = item.name[0..item.name.len()-6].clone()
+        if stem == keep_id { continue }
+        let mtime = (std.sys.Fs.stat("$dir/${item.name}") ?? continue).modified
+        files.push((mtime, item.name.clone()))
+    }
+    if files.len() < 100 { return }
+    files.sort_by { a, b =>
+        let c = b.0.cmp(a.0)
+        if c is .Equal { b.1.cmp(a.1) } else { c }
+    }
+    for i in 100..files.len() {
+        if (try std.sys.Fs.remove("$dir/${files[i].1}")).is_err() { continue }
+    }
+}
+
+priv fn decode_saved_show(doc: std.json.Value) -> Option<(isocast.control.Show, bool)> {
+    let id = isocast.proto.text(doc, "id", "")
+    let started_at = isocast.proto.text(doc, "started_at", "")
+    if id.is_empty() || started_at.is_empty() { return .None }
+    let status = isocast.proto.text(doc, "status", "finished")
+    let ended_at = isocast.proto.get(doc, "ended_at").as_str()
+    let recovered = status == "live" && ended_at.is_none()
+    let interrupted = recovered || status == "interrupted" || isocast.proto.flag(doc, "_interrupted", false)
+    let duration = isocast.proto.get(doc, "_duration").as_f64()
+        ?? isocast.proto.get(doc, "duration_seconds").as_f64() ?? 0.0
+    let clocks = if isocast.proto.get(doc, "_raw_clocks").is_array() {
+        isocast.proto.items(isocast.proto.get(doc, "_raw_clocks"))
+    } else {
+        isocast.proto.items(isocast.proto.get(doc, "clocks"))
+    }
+    for pub_clk in isocast.proto.items(isocast.proto.get(doc, "clocks")) {
+        let cid = isocast.proto.text(pub_clk, "id", "")
+        if !cid.is_empty() && !(clocks.any { row => isocast.proto.text(row, "id", "") == cid }) {
+            clocks.push(pub_clk.clone())
+        }
+    }
+    let scene_baseline: Vec<(str, str, f64, u64)> = []
+    for row in isocast.proto.items(isocast.proto.get(doc, "_scene_baseline")) {
+        let xs = isocast.proto.items(row)
+        if xs.len() == 4 {
+            let sid = xs[0].as_str() ?? ""
+            let nm = xs[1].as_str() ?? sid
+            let sec = xs[2].as_f64() ?? 0.0
+            let sw = xs[3].as_u64() ?? 0
+            if !sid.is_empty() { scene_baseline.push((sid, nm, sec, sw)) }
+        }
+    }
+    let scenes = if isocast.proto.get(doc, "_raw_scenes").is_array() {
+        isocast.proto.items(isocast.proto.get(doc, "_raw_scenes"))
+    } else {
+        let out: Vec<std.json.Value> = []
+        let t = 0.0
+        for sc in isocast.proto.items(isocast.proto.get(doc, "scenes")) {
+            let sid = isocast.proto.text(sc, "scene", "")
+            if sid.is_empty() { continue }
+            let nm = isocast.proto.text(sc, "name", isocast.proto.text(sc, "label", sid))
+            let dur_s = isocast.proto.get(sc, "seconds").as_f64() ?? 0.0
+            out.push(isocast.proto.object([
+                ("scene", isocast.proto.string(sid)), ("label", isocast.proto.string(nm)),
+                ("time_seconds", isocast.proto.value(t)), ("initial", isocast.proto.value(out.is_empty())),
+                ("clocks", isocast.proto.object([])),
+            ]))
+            t += dur_s
+        }
+        out
+    }
+    let markers = if isocast.proto.get(doc, "_raw_markers").is_array() {
+        isocast.proto.items(isocast.proto.get(doc, "_raw_markers"))
+    } else {
+        isocast.proto.items(isocast.proto.get(doc, "markers"))
+    }
+    let marker_bytes = 0u64
+    for m in markers { marker_bytes = marker_bytes.saturating_add(m.encode().len()) }
+    let dests = isocast.proto.strings(isocast.proto.get(doc, "_destinations"))
+    let takes = isocast.proto.strings(isocast.proto.get(doc, "_takes"))
+    for clk in clocks {
+        let kind = isocast.proto.text(clk, "kind", "")
+        let cid = isocast.proto.text(clk, "id", "")
+        if kind == "stream" && !cid.is_empty() && !dests.contains(cid) { dests.push(cid.clone()) }
+        if kind == "take" && !cid.is_empty() && !takes.contains(cid) { takes.push(cid.clone()) }
+    }
+    let outages: Vec<std.json.Value> = []
+    for o in isocast.proto.items(isocast.proto.get(doc, "outages")) {
+        if recovered && isocast.proto.get(o, "ended_at_seconds").is_null() {
+            let start_s = isocast.proto.get(o, "started_at_seconds").as_f64() ?? 0.0
+            let gap = isocast.control.round_ms(std.num.max(0.0, duration - start_s))
+            outages.push(isocast.proto.merge_patch(o, isocast.proto.object([
+                ("ended_at_seconds", isocast.proto.value(isocast.control.round_ms(duration))),
+                ("duration_seconds", isocast.proto.value(gap)),
+                ("recovered", isocast.proto.value(false)),
+            ])))
+        } else {
+            outages.push(o.clone())
+        }
+    }
+    let notes = isocast.proto.strings(isocast.proto.get(doc, "notes"))
+    if recovered && !notes.contains("the engine stopped unexpectedly before the show ended; recovered on next start") {
+        notes.push("the engine stopped unexpectedly before the show ended; recovered on next start")
+    }
+    let by_out: Vec<(str, u64)> = []
+    for pair in isocast.proto.items(isocast.proto.get(doc, "_by_output")) {
+        let xs = isocast.proto.items(pair)
+        if xs.len() == 2 {
+            let k = xs[0].as_str() ?? ""
+            let v = xs[1].as_u64() ?? 0
+            if !k.is_empty() && v > 0 { by_out.push((k, v)) }
+        }
+    }
+    let drops_obj = isocast.proto.get(doc, "dropped_frames")
+    let dropped = isocast.proto.get(doc, "_dropped").as_u64() ?? isocast.proto.get(drops_obj, "recording").as_u64() ?? 0
+    let audio_dropouts = isocast.proto.get(doc, "_audio_dropouts").as_u64() ?? isocast.proto.get(drops_obj, "audio_dropouts").as_u64() ?? 0
+    if recovered {
+        for ci in 0..clocks.len() {
+            let start_s = isocast.proto.get(clocks[ci], "start_offset_seconds").as_f64() ?? 0.0
+            let dur_s = isocast.proto.get(clocks[ci], "duration_seconds").as_f64() ?? 0.0
+            if dur_s <= 0.0 && duration > start_s {
+                clocks[ci] = isocast.proto.merge_patch(clocks[ci], isocast.proto.object([
+                    ("duration_seconds", isocast.proto.value(isocast.control.round_ms(duration - start_s))),
+                ]))
+            }
+        }
+    }
+    let started_ms = isocast.proto.get(doc, "_started_ms").as_u64() ?? 0
+    let ended_ms = isocast.proto.get(doc, "_ended_ms").as_u64() ?? 0
+    if recovered {
+        if ended_ms < started_ms { ended_ms = started_ms.saturating_add((std.num.max(0.0, duration) * 1000.0).round().to_u64()) }
+        if ended_at.is_none() && ended_ms > 0 { ended_at = .Some(isocast.proto.timestamp(ended_ms)) }
+    }
+    let show = isocast.control.Show {
+        id,
+        name: isocast.proto.text(doc, "setup", ""),
+        collection: isocast.proto.text(doc, "collection", ""),
+        profile: isocast.proto.text(doc, "profile", ""),
+        started_at,
+        started_ms,
+        ended_at,
+        ended_ms,
+        duration,
+        dropped,
+        audio_dropouts,
+        stream: isocast.proto.flag(doc, "_stream", !dests.is_empty()),
+        interrupted,
+        managed_streams: isocast.proto.flag(doc, "_managed_streams", true),
+        destinations: dests,
+        takes,
+        clocks,
+        scenes,
+        scene_baseline,
+        dropped_scene_switches: isocast.proto.get(doc, "_dropped_scenes").as_u64() ?? 0,
+        dropped_markers: isocast.proto.get(doc, "_dropped_markers").as_u64() ?? 0,
+        marker_bytes,
+        dropped_outages: isocast.proto.get(doc, "_dropped_outages").as_u64() ?? 0,
+        dropped_warnings: isocast.proto.get(doc, "_dropped_warnings").as_u64() ?? 0,
+        dropped_alerts: isocast.proto.get(doc, "_dropped_alerts").as_u64() ?? 0,
+        dropped_replays: isocast.proto.get(doc, "_dropped_replays").as_u64() ?? 0,
+        markers,
+        outages,
+        warnings: isocast.proto.items(isocast.proto.get(doc, "warnings")),
+        alerts: isocast.proto.items(isocast.proto.get(doc, "alerts")),
+        replays: isocast.proto.items(isocast.proto.get(doc, "replays")),
+        notes,
+        by_output: by_out,
+    }
+    .Some((show, recovered))
+}
+
+priv fn load_saved_shows(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
+    if s.book.dir.is_empty() { return }
+    let dir = "${s.book.dir}/shows"
+    if !(std.sys.Fs.exists(dir) ?? false) { return }
+    if !private_dir(s.book, dir) { return }
+    let entries = mediaio.Storage.list_dir(dir) ?? return
+    let loaded: Vec<isocast.control.Show> = []
+    let rewritten: Vec<isocast.control.Show> = []
+    for item in entries {
+        if !(item.kind is .File) || !item.name.ends_with(".jsonl") { continue }
+        let path = "$dir/${item.name}"
+        let info = std.sys.Fs.lstat(path) ?? continue
+        if !(info.kind is .File) || info.len == 0 || info.len > 16777216 { continue }
+        let raw = std.sys.Fs.read_text(path) ?? continue
+        let last_line = ""
+        for line in raw.lines() {
+            let trimmed = line.trim()
+            if !trimmed.is_empty() { last_line = trimmed.clone() }
+        }
+        if last_line.is_empty() { continue }
+        let doc = std.json.Value.parse(last_line) ?? continue
+        let .Some((show, recovered)) = decode_saved_show(doc) else { continue }
+        if recovered { rewritten.push(show.clone()) }
+        loaded.push(show)
+    }
+    loaded.sort_by { a, b =>
+        if b.started_ms > a.started_ms { std.Ordering.Greater }
+        else if b.started_ms < a.started_ms { std.Ordering.Less }
+        else {
+            let c = b.started_at.cmp(a.started_at)
+            if c is .Equal { b.id.cmp(a.id) } else { c }
+        }
+    }
+    loaded.truncate(100)
+    for rec in rewritten {
+        if valid_saved_show_id(rec.id) {
+            let line = encode_persisted_show(s, rec, Host.wall())
+            if (try atomic("$dir/${rec.id}.jsonl", "$line\n")).is_err() { continue }
+        }
+    }
+    s.ctl.past = loaded
+}
+
+test "saved shows use async writer, bound 50000 switches, scrub secrets, and recover interrupted live shows" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory } {
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"LiveShow","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[{"id":"one","name":"One","items":[{"source":"bars"}]},{"id":"two","name":"Two","items":[{"source":"bars"}]}],"recording":{"folder":"/recs","program":{"encoder":{"codec":"h264"}}},"stream":{"enabled":true,"service":"custom","server":"rtmp://127.0.0.1:1935/live"}}"#)?
+        let cfg = Settings { home: "/h", obs_folder: "/o", os: "macos", ring_transport: "memfd-unix", ring_service: "r",
+            service: "s", plugins: "/p", file_keys: false, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "/s.sock", setup: "/s.json",
+            cache: "/c", meter: "/m", shader: "", inject: "", hold: "", log: "/logs", require_hw: false }
+        std.sys.Fs.make_dir_all("/book/shows")?
+        let book = Book { dir: "/book", private_dirs: ["/book/shows"], log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s = Server { local: 0, book, cfg: cfg.clone(), ctl: isocast.control.Controller.new(setup), key: secrets.Secret.new(b"super-secret-stream-key") }
+        defer s.key.wipe()
+
+        // 1. Stream starts, recording joins -> single show; warning scrubs known stream key (Note 5)
+        let st_spec = isocast.proto.stream(isocast.proto.parse_json(r#"{"service":"custom","server":"rtmp://127.0.0.1:1935/live","enabled":true}"#)?, setup.canvas)
+        let route = Publish { id: "main", canvas: "main", spec: st_spec, key: secrets.Secret.new(b"k"), start: 1000, state: "live", live: true, track: 0, vod: false }
+        defer route.key.wipe()
+        show_route_live(mut s, route, 1000)
+        assert s.ctl.show is .Some(sh0) && sh0.destinations == ["main"]
+        let show_id = if s.ctl.show is .Some(sh) { sh.id.clone() } else { "" }
+        let rec_req = isocast.proto.Request { method: "start", params: isocast.proto.object([]) }
+        let _ = isocast.control.handle_rpc(mut s.ctl, .LocalPerson { by: "local" }, rec_req, 0, 7000)
+        assert s.ctl.past.is_empty()
+        assert s.ctl.show is .Some(sh1) && sh1.destinations == ["main"] && sh1.takes == ["take-1"]
+        assert s.ctl.session is .Some(sess) && sess.show_offset == 6.0
+        show_push_warning(mut s, "bad key super-secret-stream-key", 8000)
+
+        // S6: 5000 scene switches stay bounded at MAX_SHOW_SCENES with baseline totals & cap note
+        for step in 0u64..5000 {
+            let target = if step % 2 == 0 { "two" } else { "one" }
+            let sw_req = isocast.proto.Request { method: "switch_scene", params: isocast.proto.object([("scene", isocast.proto.string(target))]) }
+            let _ = isocast.control.handle_rpc(mut s.ctl, .LocalPerson { by: "local" }, sw_req, 0, 9000 + step * 10)
+        }
+        assert s.ctl.show is .Some(sh_cap) && sh_cap.scenes.len() <= isocast.control.MAX_SHOW_SCENES
+        assert s.ctl.show is .Some(sh_note) && (sh_note.notes.any { n => n.contains("entry limit") })
+
+        // S6 async handoff via ShowBus (latest-wins coalescing per path, zero control-thread encode/scrub/disk I/O)
+        let bus = ShowBus {}
+        defer release_show_bus(move bus)
+        for _ in 0..20 {
+            s.show_dirty = true
+            pump_show_save(mut s, bus, true)
+        }
+        assert bus.queue.with_mutex { q => q.len() } == 1
+        let job = take_show_job(bus)
+        assert job is .Some(_)
+        if job is .Some(j) {
+            let enc = encode_persisted_show_parts(j.ctx, j.show, j.now_ms)
+            assert enc.len() < 2 * 1024 * 1024 && !enc.contains("super-secret-stream-key")
+            write_show_job(j)
+        }
+
+        let saved_bytes = mediaio.SimControl.crash_snapshot("/book/shows/$show_id.jsonl", [])?
+        std.sys.Fs.write("/book/shows/$show_id.jsonl", saved_bytes)?
+
+        // 2. Simulate crash and restart -> live show reloads as "interrupted" with scrubbed warning & accurate scene switches!
+        let book2 = Book { dir: "/book", private_dirs: ["/book/shows"], log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s2 = Server { local: 0, book: book2, cfg, ctl: isocast.control.Controller.new(setup), key: secrets.Secret.new([]) }
+        load_saved_shows(mut s2)
+        assert s2.ctl.past.len() == 1
+        let reloaded = isocast.control.show_summary_value(s2.ctl, s2.ctl.past[0], 0, 90000, false)
+        assert isocast.proto.text(reloaded, "status", "") == "interrupted"
+        let warns = isocast.proto.items(isocast.proto.get(reloaded, "warnings"))
+        assert warns.len() == 1 && !isocast.proto.text(warns[0], "message", "").contains("super-secret-stream-key")
+        let brief = isocast.control.show_summary_value(s2.ctl, s2.ctl.past[0], 0, 90000, true)
+        assert isocast.proto.strings(isocast.proto.get(brief, "destinations")) == ["main"]
+        assert isocast.proto.strings(isocast.proto.get(brief, "takes")) == ["take-1"]
+        assert isocast.proto.number(brief, "scene_change_count", 0) == 5000
+    }
+}
+priv layer SlowStorage(entered: std.sync.Channel<bool>, release: std.sync.Channel<bool>, writes: std.sync.Shared<std.sync.Mutex<u64>>): mediaio.Storage needs { mediaio.Storage } {
+    fn write_atomic(path: str, data: [u8], file_mode: u32) fails { mediaio.Error } {
+        let _ = entered.try_send(true)
+        match (try release.recv()) { .Ok(_) => (), .Err(_) => () }
+        writes.with_mutex { mut w => w += 1 }
+        mediaio.Storage.write_atomic(path, data, file_mode)?
+    }
+    ..
+}
+
+test "S6: slow shows disk does not block control saves and coalesces per show path" {
+    let entered = std.sync.Channel.new<bool>(8)
+    let release = std.sync.Channel.new<bool>(8)
+    let writes = std.sync.Shared.new_mutex(0u64)
+    defer {
+        std.sync.Channel.release(move entered)
+        std.sync.Channel.release(move release)
+        std.sync.Shared.release_mutex(move writes)
+    }
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory, std.tasks.PoolTasks } {
+        provide { SlowStorage(entered, release, writes) } {
+            let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"SlowDisk","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[{"id":"one","name":"One","items":[{"source":"bars"}]}],"recording":{"folder":"/recs","program":{"encoder":{"codec":"h264"}}}}"#)?
+            let cfg = Settings { home: "/h", obs_folder: "/o", os: "macos", ring_transport: "memfd-unix", ring_service: "r",
+                service: "s", plugins: "/p", file_keys: false, report_to: "", twitch: "", youtube: "", kick: "",
+                stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "/s.sock", setup: "/s.json",
+                cache: "/c", meter: "/m", shader: "", inject: "", hold: "", log: "/logs", require_hw: false }
+            std.sys.Fs.make_dir_all("/slowbook/shows")?
+            let book = Book { dir: "/slowbook", private_dirs: ["/slowbook/shows"], log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+            let s = Server { local: 0, book, cfg, ctl: isocast.control.Controller.new(setup), key: secrets.Secret.new(b"slow-secret-key") }
+            defer s.key.wipe()
+            let bus = ShowBus {}
+            defer release_show_bus(move bus)
+            scope {
+                let worker = fork { show_worker(bus) }
+
+                // Start show A and trigger first save -> worker enters blocked write_atomic
+                isocast.control.begin_show(mut s.ctl, "show-a", 1000)
+                s.show_dirty = true
+                pump_show_save(mut s, bus, true)
+                assert (try entered.recv()).is_ok()
+
+                // While disk is blocked, enqueue 20 updates to show A (coalesce to 1) + a distinct show B (both kept!)
+                for _ in 0..20 {
+                    s.show_dirty = true
+                    pump_show_save(mut s, bus, true)
+                }
+                isocast.control.begin_show(mut s.ctl, "show-b", 2000)
+                s.show_dirty = true
+                pump_show_save(mut s, bus, true)
+                assert bus.queue.with_mutex { q => q.len() } == 2
+
+                // Unblock disk for in-flight write + coalesced show-a + show-b, then close wake and join worker
+                let _ = release.send(true)
+                let _ = release.send(true)
+                let _ = release.send(true)
+                bus.wake.close()
+                worker.join()
+            }
+            assert writes.with_mutex { w => w } == 3
+        }
+    }
+}
+test "R1 and R4: second take in existing project gets unique show id, and common-word key does not corrupt saved show" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory } {
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"R1R4","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[{"id":"one","name":"One","items":[{"source":"bars"}]}],"recording":{"folder":"/recs","program":{"encoder":{"codec":"h264"}}},"stream":{"enabled":true,"service":"custom","server":"rtmp://127.0.0.1:1935/live"}}"#)?
+        let cfg = Settings { home: "/h", obs_folder: "/o", os: "macos", ring_transport: "memfd-unix", ring_service: "r",
+            service: "s", plugins: "/p", file_keys: false, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "/s.sock", setup: "/s.json",
+            cache: "/c", meter: "/m", shader: "", inject: "", hold: "", log: "/logs", require_hw: false }
+        std.sys.Fs.make_dir_all("/r4book/shows")?
+        let book = Book { dir: "/r4book", private_dirs: ["/r4book/shows"], log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        // R4: stream key is the common word "stream"
+        let s = Server { local: 0, book, cfg: cfg.clone(), ctl: isocast.control.Controller.new(setup), key: secrets.Secret.new(b"stream") }
+        defer s.key.wipe()
+
+        let st_spec = isocast.proto.stream(isocast.proto.parse_json(r#"{"service":"custom","server":"rtmp://127.0.0.1:1935/live","enabled":true}"#)?, setup.canvas)
+        let route = Publish { id: "main", canvas: "main", spec: st_spec, key: secrets.Secret.new(b"stream"), start: 1000, state: "live", live: true, track: 0, vod: false }
+        defer route.key.wipe()
+        show_route_live(mut s, route, 1000)
+        show_push_warning(mut s, "rejected stream key", 1500)
+        let prev_key = s.key.clone()
+        defer prev_key.wipe()
+        s.key.wipe()
+        s.key = secrets.Secret.new(b"long-secret-stream-key-999")
+        show_push_warning(mut s, "bad token long-secret-stream-key-999", 1800)
+        show_route_ended(mut s, route, 2500)
+        let _ = isocast.control.handle_signal(mut s.ctl, .StreamStateChanged { state: .Idle, stats: isocast.control.StreamStats {} }, 0, 2500)
+
+        let bus = ShowBus {}
+        defer release_show_bus(move bus)
+        let sid_stream = if s.ctl.show is .Some(sh) { sh.id.clone() } else { "" }
+        assert sid_stream.starts_with("stream-")
+        s.show_dirty = true
+        pump_show_save(mut s, bus, true)
+        if take_show_job(bus) is .Some(j) { write_show_job(j) }
+        let saved_stream = mediaio.SimControl.crash_snapshot("/r4book/shows/$sid_stream.jsonl", [])?
+        std.sys.Fs.write("/r4book/shows/$sid_stream.jsonl", saved_stream)?
+
+        // R1: two recordings into the same existing project folder produce two distinct show ids
+        let req1 = isocast.proto.Request { method: "start", params: isocast.proto.object([("folder", isocast.proto.string("/recs/proj-1"))]) }
+        let _ = isocast.control.handle_rpc(mut s.ctl, .LocalPerson { by: "local" }, req1, 0, 5000)
+        let sid1 = if s.ctl.show is .Some(sh) { sh.id.clone() } else { "" }
+        let _ = isocast.control.handle_signal(mut s.ctl, .RecordingStarted(sid1.clone()), 10, 5100)
+        let stop_req = isocast.proto.Request { method: "stop", params: isocast.proto.object([]) }
+        let _ = isocast.control.handle_rpc(mut s.ctl, .LocalPerson { by: "local" }, stop_req, 100, 6000)
+        let _ = isocast.control.handle_signal(mut s.ctl, .RecordingStopped(isocast.control.Report { session: sid1.clone(), take: 1, files: [] }), 100, 6500)
+        s.show_dirty = true
+        pump_show_save(mut s, bus, true)
+        if take_show_job(bus) is .Some(j) { write_show_job(j) }
+        let b1 = mediaio.SimControl.crash_snapshot("/r4book/shows/$sid1.jsonl", [])?
+        std.sys.Fs.write("/r4book/shows/$sid1.jsonl", b1)?
+
+        s.ctl.append_project = .Some(("/recs/proj-1", sid1.clone(), 2u64))
+        let req2 = isocast.proto.Request { method: "start", params: isocast.proto.object([("folder", isocast.proto.string("/recs/proj-1"))]) }
+        let _ = isocast.control.handle_rpc(mut s.ctl, .LocalPerson { by: "local" }, req2, 200, 8000)
+        let sid2 = if s.ctl.show is .Some(sh) { sh.id.clone() } else { "" }
+        assert sid1 != sid2 && !sid1.is_empty() && !sid2.is_empty()
+        let _ = isocast.control.handle_signal(mut s.ctl, .RecordingStarted(sid1.clone()), 210, 8100)
+        let _ = isocast.control.handle_rpc(mut s.ctl, .LocalPerson { by: "local" }, stop_req, 300, 9000)
+        let _ = isocast.control.handle_signal(mut s.ctl, .RecordingStopped(isocast.control.Report { session: sid1.clone(), take: 2, files: [] }), 300, 9500)
+        s.show_dirty = true
+        pump_show_save(mut s, bus, true)
+        if take_show_job(bus) is .Some(j) { write_show_job(j) }
+        let b2 = mediaio.SimControl.crash_snapshot("/r4book/shows/$sid2.jsonl", [])?
+        std.sys.Fs.write("/r4book/shows/$sid2.jsonl", b2)?
+
+        // Reload after restart -> all 3 shows intact; stream show keeps id "stream-..." and clock kind "stream"
+        let book2 = Book { dir: "/r4book", private_dirs: ["/r4book/shows"], log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s2 = Server { local: 0, book: book2, cfg, ctl: isocast.control.Controller.new(setup), key: secrets.Secret.new([]) }
+        load_saved_shows(mut s2)
+        assert s2.ctl.past.len() == 3
+        let found_st = s2.ctl.past.find_index { sh => sh.id == sid_stream }
+        assert found_st is .Some(si) && s2.ctl.past[si].destinations == ["main"] &&
+            isocast.proto.text(s2.ctl.past[si].clocks[0], "kind", "") == "stream" &&
+            s2.ctl.past[si].warnings.len() == 2 &&
+            !isocast.proto.text(s2.ctl.past[si].warnings[1], "message", "").contains("long-secret-stream-key-999")
+        assert (s2.ctl.past.any { sh => sh.id == sid1 }) && (s2.ctl.past.any { sh => sh.id == sid2 })
+    }
+}

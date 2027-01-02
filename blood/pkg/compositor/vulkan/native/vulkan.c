@@ -866,7 +866,20 @@ static int acquire(Engine *e, Frame *f, uint64_t token, uint32_t w, uint32_t h, 
     s->lease = v;
     for (unsigned i = 0; i < OUTPUTS; ++i) {
         Export *x = &e->exports[i];
-        if (x->lease != v) continue;
+        if (!x->lease) continue;
+        if (x->lease != v) {
+            const BloodDmaImport *xi = &x->lease->image;
+            bool match = xi->fourcc == im->fourcc && xi->width == im->width &&
+                         xi->height == im->height && xi->count == im->count && im->count > 0;
+            for (uint32_t j = 0; match && j < im->count; ++j) {
+                const BloodDmaPlane *xp = &xi->planes[j], *vp = &im->planes[j];
+                match = vp->opaque_size && xp->opaque_size == vp->opaque_size &&
+                        x->lease->sizes[j] == v->sizes[j] && xp->offset == vp->offset &&
+                        xp->stride == vp->stride && xp->modifier == vp->modifier &&
+                        same_file(xp->fd, vp->fd);
+            }
+            if (!match) continue;
+        }
         ++x->users;
         s->owned = x;
         s->planes[0] = x->buffer;

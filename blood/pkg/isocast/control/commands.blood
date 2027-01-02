@@ -272,7 +272,13 @@ priv fn configure(mut c: Controller, mut out: Outcome, caller: isocast.proto.Cal
     let channels = isocast.proto.get(isocast.proto.get(doc, "chat"), "channels")
     if channels.is_array() && channels.len() == 0 { doc = isocast.proto.merge_patch(doc, isocast.proto.object([("chat", .Null)])) }
     let next = isocast.proto.from_setup(doc)?
-    let problems = isocast.proto.validate_edit(if saved { next } else { c.setup }, next)
+    let problems = if saved {
+        isocast.proto.validate_edit(next, next)
+    } else if !full.is_null() {
+        isocast.proto.validate_full(c.setup, next)
+    } else {
+        isocast.proto.validate_edit(c.setup, next)
+    }
     if apply && !problems.is_empty() { fail isocast.proto.invalid(problems[0].message) }
     if !apply {
         let json = isocast.proto.setup_json(next)
@@ -290,24 +296,36 @@ priv fn configure(mut c: Controller, mut out: Outcome, caller: isocast.proto.Cal
         }
     }
     let changes = isocast.proto.diff(c.setup, next)
+    let fresh_warns = if saved { [] } else { isocast.proto.warning_messages(isocast.proto.new_warnings(c.setup, next).view_of()) }
     if !apply {
-        let plan = isocast.proto.plan_result(next, c.revision, changes, problems)
+        let plan = isocast.proto.plan_result_with_notes(next, c.revision, changes, problems, fresh_warns.view_of())
         return if kept_hk { add_hotkeys_note(plan) } else { plan }
     }
     isocast.proto.authorize_change(caller, c.setup, next)?
     let scene = c.scene.clone()
     let preview = c.preview.clone()
     install(mut c, mut out, caller, next)?
+    // Drop cleared take warnings so re-introducing an unsupported setting warns again.
+    let active_take = isocast.proto.warning_messages(isocast.proto.take_warnings(c.setup).view_of())
+    c.warned_take.retain { w => active_take.contains(w) }
     // Preserve runtime choices independently of the saved setup defaults.
     if c.engine_state is .Idle && c.session.is_none() && !is_streaming(c) {
         if !select && (next.scenes.any { row => row.id == scene }) { c.scene = scene }
         if edit.get_view("preview_scene").is_none() && (next.scenes.any { row => row.id == preview }) { c.preview = preview }
     }
     let done = isocast.proto.applied(c.revision, changes)
+    if !fresh_warns.is_empty() {
+        let notes = isocast.proto.items(isocast.proto.get(done, "notes"))
+        for w in fresh_warns {
+            notes.push(isocast.proto.string(w))
+            emit(c, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(w))]))
+        }
+        done = with_field(done, "notes", isocast.proto.array(notes))
+    }
     if kept_hk { add_hotkeys_note(done) } else { done }
 }
 
-priv fn switch_scene(mut c: Controller, mut out: Outcome, method: isocast.proto.Method, params: std.json.Value, tick: i64) -> std.json.Value fails { isocast.proto.RpcError } {
+priv fn switch_scene(mut c: Controller, mut out: Outcome, method: isocast.proto.Method, params: std.json.Value, tick: i64, ms: u64) -> std.json.Value fails { isocast.proto.RpcError } {
     let preview = method is .Preview
     let id = if method is .Take { c.preview.clone() } else { isocast.proto.text(params, "scene", "") }
     if (c.setup.scenes.find_index { scene => scene.id == id }) is .None { fail isocast.proto.invalid("scene: expected a scene id from get") }
@@ -333,7 +351,14 @@ priv fn switch_scene(mut c: Controller, mut out: Outcome, method: isocast.proto.
         let overrides = isocast.proto.get(scene, "transition_from")
         if (try overrides.get(c.scene)) is .Ok(value) { transition = value.clone() }
     }
-    if (try params.get("transition")) is .Ok(value) { transition = value.clone() }
+    if (try params.get("transition")) is .Ok(value) {
+        if isocast.proto.unsupported_transition(value) is .Some((what, _)) {
+            fail isocast.proto.invalid("transition.kind: $what")
+        }
+        transition = value.clone()
+    } else if !preview && isocast.proto.unsupported_transition(transition) is .Some((what, _)) {
+        emit(c, mut out, "warning", isocast.proto.object([("message", isocast.proto.string("transition.kind: $what; falling back to cut"))]))
+    }
     let take = std.json.Value.Null
     let time = std.json.Value.Null
     if preview { c.preview = id.clone() }
@@ -350,7 +375,7 @@ priv fn switch_scene(mut c: Controller, mut out: Outcome, method: isocast.proto.
             c.session = .Some(s)
         }
     }
-    if !preview { remember_scene(mut c, take, time) }
+    if !preview { remember_scene(mut c, take, time, ms) }
     out.effects.push(.SwitchScene { scene: id.clone(), preview, transition })
     let result = isocast.proto.object([("scene", isocast.proto.string(c.scene)), ("preview", isocast.proto.string(c.preview)), ("take", take),
         ("time_seconds", time), ("covered", isocast.proto.value(c.cover.on))])
@@ -684,4 +709,40 @@ test "install and plan reject setups whose expanded get/watch or overview reply 
     ])
     let grow_out = call(mut c2, "apply", grow, 0)
     assert grow_out.reply is .Immediate(graw) && graw.contains("6 MiB") && c2.revision == 2
+}
+
+test "unsupported setting warnings emit only when new and scale_filter stays out of take warnings" {
+    let c = example()?
+    // Patch adding scale_filter="area" emits one warning on the first edit, none on follow-up edits.
+    let p1 = call(mut c, "apply", isocast.proto.parse_json(r#"{"revision":0,"patch":{"scenes":[{"id":"main","items":[{"source":"bars","scale_filter":"area"}]}]}}"#)?, 0)
+    let r1 = result(p1)?
+    assert isocast.proto.items(isocast.proto.get(r1, "notes")).any { n => (n.as_str() ?? "").contains("scale_filter") }
+    assert p1.events.any { ev => ev.kind == "warning" && ev.json.contains("scale_filter") }
+
+    let p2 = call(mut c, "apply", isocast.proto.parse_json(r#"{"revision":1,"patch":{"name":"Renamed"}}"#)?, 0)
+    let r2 = result(p2)?
+    assert isocast.proto.items(isocast.proto.get(r2, "notes")).is_empty()
+    assert !(p2.events.any { ev => ev.kind == "warning" })
+
+    // Starting a take omits scale_filter from take warnings, while history_frames warns once across takes.
+    let _ = result(call(mut c, "apply", isocast.proto.parse_json(r#"{"revision":2,"patch":{"sources":[{"id":"bars","history_frames":12}]}}"#)?, 0))?
+    let t1 = begin(mut c)?
+    assert c.session is .Some(s1) && (s1.manifest.warnings.any { w => w.contains("history_frames") })
+    assert c.session is .Some(s1b) && !(s1b.manifest.warnings.any { w => w.contains("scale_filter") })
+    let _ = call(mut c, "stop", .Null, 2)
+    let _ = handle_signal(mut c, .RecordingStopped(Report { session: t1, take: 1, files: [] }), 2 * 141120000, 2000)
+    let _ = handle_signal(mut c, .EngineStopped, 2 * 141120000, 2000)
+    let t2 = begin(mut c)?
+    assert c.session is .Some(s2) && s2.manifest.warnings.is_empty()
+    let _ = call(mut c, "stop", .Null, 3)
+    let _ = handle_signal(mut c, .RecordingStopped(Report { session: t2, take: 1, files: [] }), 3 * 141120000, 3000)
+    let _ = handle_signal(mut c, .EngineStopped, 3 * 141120000, 3000)
+
+    // Patch adding rtmp is refused; applying a full setup containing rtmp succeeds with a warning.
+    let bad_patch = call(mut c, "apply", isocast.proto.parse_json(r#"{"revision":3,"patch":{"sources":[{"id":"in1","kind":"rtmp"}]}}"#)?, 4)
+    assert bad_patch.reply is .Immediate(msg) && msg.contains("-32602") && msg.contains("rtmp")
+    let full_doc = isocast.proto.setup_patch(c.setup.raw, isocast.proto.parse_json(r#"{"sources":[{"id":"in1","kind":"rtmp"}]}"#)?)
+    let ok_full = call(mut c, "apply", isocast.proto.object([("revision", isocast.proto.value(c.revision)), ("setup", full_doc)]), 5)
+    let rf = result(ok_full)?
+    assert isocast.proto.items(isocast.proto.get(rf, "notes")).any { n => (n.as_str() ?? "").contains("rtmp") }
 }

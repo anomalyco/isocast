@@ -103,6 +103,24 @@ pub fn write_i420(bank: u16, slot: u16, data: [u8]) -> frame.Token needs { Sys }
     frame.Token.from_bits(token)
 }
 
+pub const QUALITY_STEP_BASE: i32 = 0x4f480000
+
+/// Consume and return the stepped-up QP (1..51) if OpenH264 lowered quality
+/// to keep encoding a dense frame, or 0 if no new step-down occurred.
+pub fn take_quality_step_qp(s: codec.VideoSession) -> i32 needs { Sys, Scope } {
+    let id = handle(s) ?? return 0
+    let qp = Sys.control(id, 5, 0)
+    if qp > 0 && qp <= 51 { qp } else { 0 }
+}
+
+/// Return the currently active degraded QP (1..51) while OpenH264 is stepped
+/// down from the requested quality/rate control, or 0 once recovered.
+pub fn active_degraded_qp(s: codec.VideoSession) -> i32 needs { Sys, Scope } {
+    let id = handle(s) ?? return 0
+    let qp = Sys.control(id, 6, 0)
+    if qp > 0 && qp <= 51 { qp } else { 0 }
+}
+
 pub fn last_config_record(s: codec.VideoSession) -> Vec<u8> needs { Sys, Scope } {
     let id = handle(s) ?? std.u64.MAX
     let empty: Vec<u8> = []
@@ -430,5 +448,129 @@ test "CBR pads flat pictures to target and tracks live bitrate changes without p
             }
             assert other_filler == 0
         }
+    }
+}
+
+test "very dense high-entropy frames recover without Fault across quality, CBR and VBR" {
+    provide { Sys, Live } {
+        if (try codec.VideoEncoder.capabilities()) is .Err(.Disabled) { return }
+        let rate = mediatime.Rate.new(30, 1)?
+        for (w, h, bank) in [(64u32, 48u32, 4626u16), (640u32, 360u32, 4627u16)] {
+            alloc_bank(bank, 1, w, h)?
+            defer { free_bank(bank) ?? () }
+            let nbytes = w.to_u64() * h.to_u64() * 3 / 2
+            let noise = Vec.filled(nbytes, 0u8)
+            let seed = 0x12345678u32
+            for i in 0u64..nbytes {
+                seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+                noise[i] = (seed >> 24).to_u8()
+            }
+            let token = write_i420(bank, 0, noise)?
+            for pass in 0u32..4 {
+                let c = codec.VideoConfig.h264(w, h, rate)
+                c.keyint = 60
+                c.control = match pass {
+                    0 => .Quality { q: 70 },
+                    1 => .Quality { q: 100 },
+                    2 => .Cbr { kbps: 500 },
+                    _ => .Vbr { target_kbps: 500, max_kbps: 900 },
+                }
+                c.format = .I420
+                let s = codec.VideoEncoder.open(c)?
+                defer codec.VideoEncoder.close(move s)
+                let f = frame.SurfaceDesc { width: w, height: h, format: .I420, color: c.color,
+                    token, pts: 0, duration: 4704000, epoch: 1,
+                    flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+                let opts = codec.SubmitOptions.default()
+                let got_key = false
+                let got_inter = false
+                for i in 0i64..4 {
+                    f.pts = i * f.duration
+                    codec.VideoEncoder.submit(mut s, f, opts)?
+                    while codec.VideoEncoder.poll(mut s)? is .Some(p) {
+                        if p.kind == .Key { got_key = true }
+                        if p.kind == .Inter { got_inter = true }
+                        if p.kind != .Config {
+                            let bytes = Vec.filled(p.len, 0u8)
+                            assert read_packet(p.token, mut bytes) == p.len
+                            let it = h264.avcc(bytes, 4)?
+                            let nals = 0u32
+                            while it.next()? is .Some(_) { nals += 1 }
+                            assert nals > 0
+                        }
+                        codec.VideoEncoder.release_packet(p.token)
+                    }
+                }
+                assert got_key && got_inter
+            }
+        }
+    }
+}
+
+test "dense recovery reports quality step-down once, recovers at later keyframes, and set_bitrate stays safe" {
+    provide { Sys, Live } {
+        if (try codec.VideoEncoder.capabilities()) is .Err(.Disabled) { return }
+        let rate = mediatime.Rate.new(30, 1)?
+        let w = 640u32
+        let h = 360u32
+        alloc_bank(4628, 2, w, h)?
+        defer { free_bank(4628) ?? () }
+        let nbytes = w.to_u64() * h.to_u64() * 3 / 2
+        let noise = Vec.filled(nbytes, 0u8)
+        let seed = 0x12345678u32
+        for i in 0u64..nbytes {
+            seed = seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+            noise[i] = (seed >> 24).to_u8()
+        }
+        let calm = Vec.filled(nbytes, 128u8)
+        let tok_noise = write_i420(4628, 0, noise)?
+        let tok_calm = write_i420(4628, 1, calm)?
+
+        // Quality mode: dense frame triggers step-down warning once, then calm keyframes recover to 0.
+        let c = codec.VideoConfig.h264(w, h, rate)
+        c.keyint = 4
+        c.control = .Quality { q: 100 }
+        c.format = .I420
+        let s = codec.VideoEncoder.open(c)?
+        defer codec.VideoEncoder.close(move s)
+        let f = frame.SurfaceDesc { width: w, height: h, format: .I420, color: c.color,
+            token: tok_noise, pts: 0, duration: 4704000, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { key_fill_alpha: false, discontinuity: false } }
+        codec.VideoEncoder.submit(mut s, f, codec.SubmitOptions.default())?
+        while codec.VideoEncoder.poll(mut s)? is .Some(p) { codec.VideoEncoder.release_packet(p.token) }
+        let warned_qp = take_quality_step_qp(s)
+        // Consume-once semantics: second read without another step-down is 0.
+        assert take_quality_step_qp(s) == 0
+        if warned_qp > 0 {
+            assert active_degraded_qp(s) > 0
+            // Feed calm frames across enough GOPs for stepwise QP recovery back to requested quality.
+            f.token = tok_calm
+            for i in 1i64..40 {
+                f.pts = i * f.duration
+                codec.VideoEncoder.submit(mut s, f, codec.SubmitOptions.default())?
+                while codec.VideoEncoder.poll(mut s)? is .Some(p) { codec.VideoEncoder.release_packet(p.token) }
+            }
+            assert active_degraded_qp(s) == 0
+        }
+
+        // CBR mode: dense frame + dynamic set_bitrate stays safe and recovers cleanly.
+        let cbr = codec.VideoConfig.h264(w, h, rate)
+        cbr.keyint = 4
+        cbr.control = .Cbr { kbps: 500 }
+        cbr.format = .I420
+        let sc = codec.VideoEncoder.open(cbr)?
+        defer codec.VideoEncoder.close(move sc)
+        f.token = tok_noise
+        f.pts = 0
+        codec.VideoEncoder.submit(mut sc, f, codec.SubmitOptions.default())?
+        while codec.VideoEncoder.poll(mut sc)? is .Some(p) { codec.VideoEncoder.release_packet(p.token) }
+        codec.VideoEncoder.set_bitrate(mut sc, 800)?
+        f.token = tok_calm
+        for i in 1i64..16 {
+            f.pts = i * f.duration
+            codec.VideoEncoder.submit(mut sc, f, codec.SubmitOptions.default())?
+            while codec.VideoEncoder.poll(mut sc)? is .Some(p) { codec.VideoEncoder.release_packet(p.token) }
+        }
+        assert active_degraded_qp(sc) == 0
     }
 }

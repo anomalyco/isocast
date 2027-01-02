@@ -189,6 +189,7 @@ foreach ($name in @('LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES')) {
 }
 if ($env:ISOCAST_RELEASE_PAYLOAD -eq 'blood') {
     Copy-Item -LiteralPath "$repo\blood\apps\isocast-browser-win\LICENSE-WebView2" -Destination "$payload\LICENSE-WebView2"
+    Copy-Item -LiteralPath "$repo\blood\apps\isocastd-win\LICENSE-libopus" -Destination "$payload\LICENSE-libopus"
 }
 $files = @(Get-ChildItem $payload -File | Sort-Object Name | ForEach-Object {
     [ordered]@{ name=$_.Name; bytes=$_.Length; sha256=(Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant() }

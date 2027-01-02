@@ -5,6 +5,8 @@ namespace isocastd_core
 priv struct Projectors {
     next: u64 = 1,
     entries: Vec<std.json.Value> = [],
+    waiting: Vec<std.json.Value> = [],
+    restored_ids: Vec<str> = [],
     placements: Vec<(str, std.json.Value)> = [],
     displays: Vec<std.json.Value> = [],
     displays_at: u64 = 0,
@@ -205,6 +207,7 @@ priv fn check_frame_rect(frame: std.json.Value, prefix: str) fails { isocast.pro
 
 priv fn list_projectors(mut s: Server, refresh: bool) -> std.json.Value needs { Host } {
     let displays = projector_displays(mut s, refresh)
+    reopen_waiting_projectors(mut s, displays.view_of())
     isocast.proto.object([
         ("projectors", isocast.proto.array(s.projectors.entries)),
         ("displays", isocast.proto.array(displays)),
@@ -212,7 +215,10 @@ priv fn list_projectors(mut s: Server, refresh: bool) -> std.json.Value needs { 
 }
 
 priv fn retained(s: Server) -> bool {
-    s.projectors.entries.any { p => isocast.proto.flag(p, "keep_running_when_hidden", false) }
+    s.projectors.entries.any { p =>
+        isocast.proto.flag(p, "keep_running_when_hidden", false) &&
+            !s.projectors.restored_ids.contains(isocast.proto.text(p, "id", ""))
+    }
 }
 
 priv fn fill_multiview_canvases(mut f: Feed, entry: std.json.Value, setup_canvases: [isocast.proto.Canvas]) {
@@ -265,14 +271,21 @@ priv fn projectors(mut s: Server, method: str, p: std.json.Value) -> std.json.Va
         let base = isocast.proto.merge_patch(s.projectors.entries[i], isocast.proto.object([("placement", .Null)]))
         result = isocast.proto.merge_patch(base, isocast.proto.object([("placement", place), ("shown", isocast.proto.value(shown))]))
         s.projectors.entries[i] = result.clone()
+        if shown {
+            s.projectors.restored_ids = [rid.clone() for rid in s.projectors.restored_ids if rid != id]
+        }
         remember_placement(mut s, result)
     } else if method == "projector_close" {
         if all && id.is_empty() {
             for entry in s.projectors.entries { remember_placement(mut s, entry) }
             s.projectors.entries.clear()
+            s.projectors.waiting.clear()
+            s.projectors.restored_ids.clear()
         } else if !all && idx is .Some(i) {
+            let closed_id = isocast.proto.text(s.projectors.entries[i], "id", "")
             remember_placement(mut s, s.projectors.entries[i])
             let _ = s.projectors.entries.try_remove(i)
+            s.projectors.restored_ids = [rid.clone() for rid in s.projectors.restored_ids if rid != closed_id]
         } else {
             fail isocast.proto.invalid("id: give an open projector id or all=true")
         }
@@ -324,6 +337,7 @@ priv fn projectors(mut s: Server, method: str, p: std.json.Value) -> std.json.Va
                 ("source", isocast.proto.get(p, "source")),
             ])
             let probe_key = projector_view_key(probe)
+            s.projectors.waiting = [row.clone() for row in s.projectors.waiting if projector_view_key(row) != probe_key]
             idx = s.projectors.entries.find_index { row => projector_view_key(row) == probe_key }
             let existing_pl: Option<std.json.Value> = if idx is .Some(i) {
                 .Some(isocast.proto.get(s.projectors.entries[i], "placement"))
@@ -355,6 +369,12 @@ priv fn projectors(mut s: Server, method: str, p: std.json.Value) -> std.json.Va
                 ("display", out_disp),
                 ("frame", out_frame),
             ])
+            if fs_in.is_none() && resolved_disp.is_none() && projector_display_missing(s.cfg.os, placement, attached.view_of()) {
+                placement = isocast.proto.object([("fullscreen", isocast.proto.value(false)), ("display", .Null), ("frame", .Null)])
+            }
+            if frame_val.is_null() && projector_window_display_missing(s.cfg.os, placement, attached.view_of()) {
+                placement = isocast.proto.object([("fullscreen", isocast.proto.value(false)), ("display", .Null), ("frame", .Null)])
+            }
             if idx is .Some(i) {
                 previous = s.projectors.entries[i].clone()
                 let base = isocast.proto.merge_patch(previous, isocast.proto.object([("placement", .Null)]))
@@ -413,9 +433,14 @@ priv fn projectors(mut s: Server, method: str, p: std.json.Value) -> std.json.Va
             ("mode", isocast.proto.string(mode)),
             ("keep_running_when_hidden", isocast.proto.value(keep)),
         ]))
+        if method == "projector_set_policy" && keep {
+            let active_id = isocast.proto.text(result, "id", "")
+            s.projectors.restored_ids = [rid.clone() for rid in s.projectors.restored_ids if rid != active_id]
+        }
         if idx is .Some(i) { s.projectors.entries[i] = result.clone() } else { s.projectors.entries.push(result.clone()) }
     } else { fail isocast.proto.invalid("projector: unknown method") }
     if emit_change {
+        mark_projectors_dirty(mut s)
         // Match Rust's Event::Projectors: emit only projector entries on watch events
         // so display details go only to local projector_list / projector_close callers.
         let out = isocast.control.Outcome { reply: .Immediate("") }
