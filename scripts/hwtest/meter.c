@@ -557,3 +557,47 @@ int32_t hwprobe_x11_pick(const uint8_t *heading, size_t hlen, const uint8_t *lab
     return answer;
 #endif
 }
+
+#ifdef __APPLE__
+#include <dlfcn.h>
+#include <limits.h>
+#include <spawn.h>
+#include <unistd.h>
+extern char **environ;
+#endif
+
+// On macOS, replace this process with `prog` (plus optional single `arg`)
+// while disclaiming the launching terminal's TCC responsibility, so camera,
+// microphone and screen prompts attach to the bundled app's own bundle ID and
+// Info.plist usage descriptions. Returns 127 on failure or other platforms.
+int32_t hwprobe_exec_disclaimed(const char *prog, size_t n, const char *arg, size_t an) {
+#ifdef __APPLE__
+    char pbuf[PATH_MAX], abuf[256];
+    if (!prog || n == 0 || n >= sizeof pbuf || an >= sizeof abuf) return 127;
+    memcpy(pbuf, prog, n);
+    pbuf[n] = '\0';
+    if (an > 0 && arg) {
+        memcpy(abuf, arg, an);
+        abuf[an] = '\0';
+    }
+    char *argv[3] = { pbuf, (an > 0 && arg) ? abuf : NULL, NULL };
+    typedef int (*disclaim_fn)(posix_spawnattr_t *, int);
+    disclaim_fn setdisclaim = (disclaim_fn)dlsym(RTLD_DEFAULT, "responsibility_spawnattrs_setdisclaim");
+    if (setdisclaim) {
+        posix_spawnattr_t attr;
+        if (posix_spawnattr_init(&attr) == 0) {
+            short flags = POSIX_SPAWN_SETEXEC;
+            if (posix_spawnattr_setflags(&attr, flags) == 0 && setdisclaim(&attr, 1) == 0) {
+                pid_t pid = 0;
+                (void)posix_spawn(&pid, pbuf, NULL, &attr, argv, environ);
+            }
+            posix_spawnattr_destroy(&attr);
+        }
+    }
+    execve(pbuf, argv, environ);
+    return 127;
+#else
+    (void)prog; (void)n; (void)arg; (void)an;
+    return 127;
+#endif
+}

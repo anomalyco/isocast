@@ -5,6 +5,8 @@
     $base = '@BASE@'
     $archive = '@windows-x64@'
     $expected = '@windows-x64-sha@'
+    $appArchive = '@windows-x64-app@'
+    $appExpected = '@windows-x64-app-sha@'
     if (-not [Environment]::Is64BitOperatingSystem -or
         ($env:PROCESSOR_ARCHITEW6432 -and $env:PROCESSOR_ARCHITEW6432 -ne 'AMD64') -or
         (!$env:PROCESSOR_ARCHITEW6432 -and $env:PROCESSOR_ARCHITECTURE -ne 'AMD64')) {
@@ -41,28 +43,74 @@
             }
         } finally { $client.Dispose() }
     }
+    function Expand-Verified($url, $zip, $want, $dest) {
+        Get-Kit $url $zip
+        $hash = [Security.Cryptography.SHA256]::Create()
+        $inputFile = [IO.File]::OpenRead($zip)
+        try { $actual = [BitConverter]::ToString($hash.ComputeHash($inputFile)).Replace('-', '') }
+        finally { $inputFile.Dispose(); $hash.Dispose() }
+        if ($actual -ne $want) { throw 'Isocast archive checksum mismatch.' }
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $dest)
+        [IO.File]::Delete($zip)
+    }
+    function Stop-KitProcesses($root) {
+        $prefix = [IO.Path]::GetFullPath($root).TrimEnd('\') + '\'
+        foreach ($proc in [Diagnostics.Process]::GetProcesses()) {
+            try {
+                if ($proc.Id -eq $PID) { continue }
+                $exePath = $null
+                try { $exePath = $proc.MainModule.FileName } catch { continue }
+                if ($exePath -and $exePath.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+                    try { $proc.Kill() } catch {}
+                    try { $null = $proc.WaitForExit(2000) } catch {}
+                }
+            } finally { $proc.Dispose() }
+        }
+    }
+    function Remove-KitDir($target) {
+        if (-not [IO.Directory]::Exists($target)) { return }
+        for ($try = 0; $try -lt 25; $try++) {
+            try {
+                [IO.Directory]::Delete($target, $true)
+                return
+            } catch {
+                if (-not [IO.Directory]::Exists($target)) { return }
+                if ($try -eq 2) {
+                    try {
+                        foreach ($f in [IO.Directory]::EnumerateFiles($target, '*', [IO.SearchOption]::AllDirectories)) {
+                            try { [IO.File]::SetAttributes($f, [IO.FileAttributes]::Normal) } catch {}
+                        }
+                    } catch {}
+                }
+                [Threading.Thread]::Sleep(200)
+            }
+        }
+        if ([IO.Directory]::Exists($target)) {
+            [Console]::Error.WriteLine("Warning: could not remove locked temporary folder: $target")
+        }
+    }
+    $handson = $args -ccontains '--hands-on'
     $kit = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'ihw-' + [Guid]::NewGuid().ToString('N').Substring(0,16))
     $null = [IO.Directory]::CreateDirectory($kit)
     $preserve = $false
     try {
         [Console]::Error.WriteLine('Downloading Isocast edge (@COMMIT@)...')
-        $zip = [IO.Path]::Combine($kit, 'kit.zip')
-        Get-Kit "$base/$archive" $zip
-        $hash = [Security.Cryptography.SHA256]::Create()
-        $inputFile = [IO.File]::OpenRead($zip)
-        try { $actual = [BitConverter]::ToString($hash.ComputeHash($inputFile)).Replace('-', '') }
-        finally { $inputFile.Dispose(); $hash.Dispose() }
-        if ($actual -ne $expected) { throw 'Isocast archive checksum mismatch.' }
-        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $kit)
-        [IO.File]::Delete($zip)
+        Expand-Verified "$base/$archive" ([IO.Path]::Combine($kit, 'kit.zip')) $expected $kit
+        if ($handson) {
+            [Console]::Error.WriteLine('Downloading Isocast desktop app (@COMMIT@)...')
+            $appDir = [IO.Path]::Combine($kit, 'app')
+            $null = [IO.Directory]::CreateDirectory($appDir)
+            Expand-Verified "$base/$appArchive" ([IO.Path]::Combine($kit, 'app.zip')) $appExpected $appDir
+        }
         & ([IO.Path]::Combine($kit, 'hwprobe.exe')) $kit @args
         $code = $LASTEXITCODE
-        $preserve = ($args -ccontains '--keep') -and ($code -in 0,1)
+        $preserve = (-not $handson) -and ($args -ccontains '--keep') -and ($code -in 0,1)
     } finally {
+        Stop-KitProcesses $kit
         if ($preserve) {
-            foreach ($dir in [IO.Directory]::GetDirectories($kit, 'run-*')) { [IO.Directory]::Delete($dir, $true) }
+            foreach ($dir in [IO.Directory]::GetDirectories($kit, 'run-*')) { Remove-KitDir $dir }
         } else {
-            [IO.Directory]::Delete($kit, $true)
+            Remove-KitDir $kit
         }
     }
     # A failed check already printed its report. Keep the interactive shell alive.
