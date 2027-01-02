@@ -9,12 +9,16 @@ priv struct Demand {
     reload: [u64; 32] = [0; 32],
     camera_out: CameraFeed = CameraFeed {},
     monitors: [Monitor; 6] = [Monitor {}; 6], watching: u32 = 0, remote: u32 = 0, version: u64 = 0, edge: i64 = 0, running: bool = false, record: bool = false, paused: bool = false, broadcast: bool = false,
-    portrait: bool = false, portrait_live: bool = false, live: bool = false, covered: bool = false, debug: bool = false, epoch: u64 = 1,
+    portrait: bool = false, portrait_live: bool = false, live: bool = false, covered: bool = false, cover_mute: bool = true, debug: bool = false, epoch: u64 = 1,
     take: u64 = 1, session: u64 = 0, limit: u64 = 0, split_at: i64 = 0, preview: Option<u64> = .None, vertical_preview: Option<u64> = .None, scene: u64 = 0, vertical: u64 = 0, sounds: [Sound; 32] = [Sound {}; 32], vod: bool = false, replaying: bool = false,
     feeds: [Feed; 4] = [Feed {}, Feed {}, Feed {}, Feed {}], revision: u64 = 0, cover_time: f64 = 0.0, zoom: u64 = 0, zoom_edges: [u64; 64] = [0; 64], data_version: u64 = 0, values: [u8; 4096] = [0; 4096], data_len: u64 = 0,
     moving: bool = false, ease: layout.Easing = .Linear, stagger: i64 = 0, freeze_before: bool = false, wipe: bool = false,
     changed: i64 = 0, duration_ticks: i64 = 0, steps: u64 = 0, slide: bool = false,
     tr: TransitionSpec = TransitionSpec {},
+    extra_scenes: [CanvasSceneDemand; 8] = [CanvasSceneDemand {}, CanvasSceneDemand {}, CanvasSceneDemand {}, CanvasSceneDemand {}, CanvasSceneDemand {}, CanvasSceneDemand {}, CanvasSceneDemand {}, CanvasSceneDemand {}],
+    extra_scene_count: u8 = 0,
+    canvas_audio: [CanvasAudio; 9] = [CanvasAudio {}; 9], canvas_count: u8 = 1,
+    stream_audio: [StreamAudioNeed; 16] = [StreamAudioNeed {}; 16], stream_audio_len: u8 = 0,
     reserve_bytes: f64 = 0.0, idr: u64 = 0, folder: [u8; 1024] = [0; 1024], len: u64 = 0,
     proj_pin: mediaio.DirPin = mediaio.DirPin.none(), root_pin: mediaio.DirPin = mediaio.DirPin.none(), local_record: bool = false,
 }
@@ -22,13 +26,13 @@ priv struct Demand {
 // slot holds the video frame slot, or the AAC mixer generation when audio is true.
 @derive(Copy)
 priv struct Sample {
-    track: u64 = 0, slot: u64 = 0, monitor: bool = false, token: frame.Token, len: u64, pts: i64, epoch: u64, key: bool, config: bool, audio: bool, output: u64, archive: bool = false, portrait: bool = false,
+    slot: u64 = 0, token: frame.Token, len: u64, pts: i64, epoch: u64, output: u64, track: u32 = 0, audio_canvas_mask: u16 = 1, audio_bitrate_kbps: u16 = 0, monitor: bool = false, key: bool, config: bool, audio: bool, archive: bool = false, portrait: bool = false,
 }
 
 @derive(Copy)
 priv enum Write {
     EncoderLog, Persist, Flush, Pulse { frames: u64, pending: bool, failed: u64 },
-    Begin { take: u64, delay: u32, reserve: f64, audio: bool, sizes: [(u32, u32); 18] }, Data(Sample), IsoEnded, End { split: bool, frames: u64, iso_frames: u64 },
+    Begin { take: u64, delay: u32, reserve: f64, audio: bool, sizes: [(u32, u32); 18] }, Data(Sample), IsoEnded, RetireCanvas { canvas_bit: u16 }, End { split: bool, frames: u64, iso_frames: u64 },
 }
 
 @derive(std.Json)
@@ -52,11 +56,12 @@ priv struct Metrics {
 }
 
 priv enum Notice {
-    VstBypass,
+    VstBypass { bytes: [u8; 256], len: u64 },
     Warn { bytes: [u8; 256], len: u64 },
     Warning { bytes: [u8; 256], len: u64 },
     Input { bytes: [u8; 256], len: u64, state: u32 },
     SourceSize { bytes: [u8; 256], len: u64, width: u32, height: u32 },
+    CaptureMode { bytes: [u8; 256], len: u64, mode: u8 },
     TakeSizes { take: u64, sizes: [(u32, u32); 18] },
     PictureWarning { bytes: [u8; 256], len: u64 },
     DiskLow, DiskLimit { take: u64, space: bool }, ManifestFailed(u64),
@@ -68,6 +73,8 @@ priv enum Notice {
     Page { bytes: [u8; 256], len: u64, epoch: u64, data: [u8; 4096], size: u64 },
     CoverApplied { epoch: u64, drawn: bool, active: bool, take: u64, file_slot: u64, on: bool },
     StreamOrigin { portrait: bool, at: u64 },
+    StreamAudioFailed { canvas_mask: u16, kbps: u16, archive: bool },
+    RecAudioOwners { take: u64, owned: u16, failed: u16 },
     PausedAt { slot: u64, file_slot: u64, paused: bool },
     Committed { take: u64, samples: u64, index_bytes: u64, bytes: u64, available: Option<u64> },
     Started { origin: i64 }, Ready, Progress { take: u64, frames: u64, rows: [Counts; 18] }, Incident { frame: u64, iso: bool, status: i32, injected: bool },
@@ -266,6 +273,9 @@ priv fn same_overflow_key(a: Notice, b: Notice) -> bool {
         .SourceSize { bytes: ab, len: al, .. } => {
             b is .SourceSize { bytes: bb, len: bl, .. } && al == bl && ab[0..al] == bb[0..bl]
         },
+        .CaptureMode { bytes: ab, len: al, .. } => {
+            b is .CaptureMode { bytes: bb, len: bl, .. } && al == bl && ab[0..al] == bb[0..bl]
+        },
         _ => false,
     }
 }
@@ -312,7 +322,7 @@ priv fn notice(b: Bridge, message: Notice) needs { reactor.Reactor } {
     // state without halting media; bound excess WebLoss/Page traffic by
     // replacing matching source entries or evicting the oldest replaceable one.
     b.overflow.with { mut list =>
-        if (message is .Input { .. } | .Page { .. } | .SourceSize { .. }) &&
+        if (message is .Input { .. } | .Page { .. } | .SourceSize { .. } | .CaptureMode { .. }) &&
             (list.find_index { old => same_overflow_key(old, message) }) is .Some(idx) {
             let _ = list.try_remove(idx)
             list.push(message.clone())

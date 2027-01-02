@@ -1,0 +1,635 @@
+namespace isocast.control
+
+/// Validate a canvas id against the protocol's `[a-z0-9-]{1,32}` rule.
+pub fn valid_canvas_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 32 { return false }
+    for i in 0..id.len() {
+        let ch = id.byte(i)
+        if !(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9') && ch != '-' {
+            return false
+        }
+    }
+    true
+}
+
+/// Raw JSON object for an extra canvas (`vertical` or a `[[canvases]]` entry).
+pub fn extra_canvas_row(setup: isocast.proto.Setup, id: str) -> Option<std.json.Value> {
+    if id.is_empty() || id == "main" { return .None }
+    if id == "vertical" {
+        let v = isocast.proto.get(setup.raw, "vertical")
+        if v.is_object() { return .Some(v) }
+    }
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "canvases")) {
+        if isocast.proto.text(row, "id", "") == id { return .Some(row.clone()) }
+    }
+    .None
+}
+
+/// Whether `canvas` tracks the main canvas's scene and preview.
+pub fn canvas_follows_main(setup: isocast.proto.Setup, id: str) -> bool {
+    if id.is_empty() || id == "main" { return true }
+    match extra_canvas_row(setup, id) {
+        .Some(row) => isocast.proto.flag(row, "follow_main", true),
+        .None => true,
+    }
+}
+
+/// Extra canvas `id` of `setup`: `.None` if absent, else `.Some(follow_main)`.
+pub fn canvas_link(setup: isocast.proto.Setup, id: str) -> Option<bool> {
+    let .Some(row) = extra_canvas_row(setup, id) else { return .None }
+    .Some(isocast.proto.flag(row, "follow_main", true))
+}
+
+/// Every extra canvas in `setup` (`vertical` first, then `[[canvases]]`), paired
+/// with whether it follows the main canvas.
+pub fn canvas_links(setup: isocast.proto.Setup) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    for c in setup.canvases {
+        if c.id.is_empty() || c.id == "main" { continue }
+        if (out.any { pair => pair.0 == c.id }) { continue }
+        out.push((c.id.clone(), canvas_follows_main(setup, c.id)))
+    }
+    out
+}
+
+/// Setup field path for a canvas (`canvas`, `vertical`, or `canvases[i]`).
+pub fn canvas_field(setup: isocast.proto.Setup, id: str) -> str {
+    if id == "main" { return "canvas" }
+    if id == "vertical" && isocast.proto.get(setup.raw, "vertical").is_object() { return "vertical" }
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "canvases"))
+    for i in 0..rows.len() {
+        if isocast.proto.text(rows[i], "id", "") == id { return "canvases[$i]" }
+    }
+    if id == "vertical" { "vertical" } else { "canvases[id=$id]" }
+}
+
+priv fn known_canvas_ids(setup: isocast.proto.Setup) -> str {
+    let ids: Vec<str> = ["main"]
+    for c in setup.canvases {
+        if !c.id.is_empty() && !ids.contains(c.id) { ids.push(c.id.clone()) }
+    }
+    std.text.join(ids, ", ")
+}
+
+/// Ensure `canvas` is a valid, configured, independent (`follow_main = false`)
+/// extra canvas, returning errors matching the daemon's `canvas: ...` contract.
+pub fn check_independent_canvas(setup: isocast.proto.Setup, canvas: str, what: str) fails { isocast.proto.RpcError } {
+    if !valid_canvas_id(canvas) {
+        fail isocast.proto.invalid("canvas \"$canvas\": a canvas id uses lowercase letters, digits and dashes, at most 32")
+    }
+    let .Some(follows) = canvas_link(setup, canvas) else {
+        if canvas == "vertical" {
+            fail wrong("canvas: the live setup has no vertical canvas; add one with the patch {\"vertical\": {}} (`isocast apply --patch`, or MCP's apply_change), then its stream destinations with `isocast stream destination add SERVICE --canvas vertical`")
+        }
+        let known = known_canvas_ids(setup)
+        fail wrong("canvas: the setup has no canvas \"$canvas\"; canvases: $known; add it with `isocast canvas add $canvas` (or MCP's canvas_add)")
+    }
+    if follows {
+        let field = canvas_field(setup, canvas)
+        let patch = if canvas == "vertical" && field == "vertical" {
+            "the patch {\"vertical\": {\"follow_main\": false}}"
+        } else {
+            "`isocast canvas set $canvas --follow-main false`"
+        }
+        fail wrong("canvas: the $canvas canvas follows the main one ($field.follow_main), so it shows the main canvas's scenes and preview; to $what it, use the main canvas, or let it pick its own scenes with $patch")
+    }
+}
+
+priv fn has_scene(setup: isocast.proto.Setup, id: str) -> bool {
+    !id.is_empty() && (setup.scenes.any { sc => sc.id == id })
+}
+
+/// Set an extra canvas's stored scene and keep `Controller.vertical` mirrored.
+pub fn set_canvas_scene_raw(mut c: Controller, canvas: str, scene: str) {
+    c.canvas_scenes.insert(canvas.clone(), scene.clone())
+    if canvas == "vertical" { c.vertical = scene.clone() }
+}
+
+/// Remove an extra canvas's stored scene and keep `Controller.vertical` mirrored.
+pub fn remove_canvas_scene_raw(mut c: Controller, canvas: str) {
+    let _ = c.canvas_scenes.remove(canvas)
+    if canvas == "vertical" { c.vertical = "" }
+}
+
+/// The scene an independent extra canvas was explicitly switched to, while it
+/// remains unlinked and the setup still contains that scene.
+pub fn chosen_canvas_scene(c: Controller, canvas: str) -> Option<str> {
+    if canvas_link(c.setup, canvas) != .Some(false) { return .None }
+    let scene = c.canvas_scenes.get_cloned(canvas) ?? (if canvas == "vertical" && !c.vertical.is_empty() { c.vertical.clone() } else { return .None })
+    if has_scene(c.setup, scene) { .Some(scene) } else { .None }
+}
+
+/// The scene staged in an independent extra canvas's own preview, while it
+/// remains unlinked and the setup still contains that scene.
+pub fn chosen_canvas_preview(c: Controller, canvas: str) -> Option<str> {
+    if canvas_link(c.setup, canvas) != .Some(false) { return .None }
+    let scene = c.canvas_previews.get_cloned(canvas) ?? return .None
+    if has_scene(c.setup, scene) { .Some(scene) } else { .None }
+}
+
+/// The uncovered scene on air for `canvas` (`main`, `vertical`, or `[[canvases]]`).
+pub fn canvas_scene_of(c: Controller, canvas: str) -> str {
+    if canvas.is_empty() || canvas == "main" { return c.scene.clone() }
+    if canvas_follows_main(c.setup, canvas) { return c.scene.clone() }
+    chosen_canvas_scene(c, canvas) ?? c.scene.clone()
+}
+
+/// The scene staged in `canvas`'s preview (main's preview while linked, else its own).
+pub fn canvas_preview_of(c: Controller, canvas: str) -> str {
+    if canvas.is_empty() || canvas == "main" { return c.preview.clone() }
+    if canvas_follows_main(c.setup, canvas) { return c.preview.clone() }
+    chosen_canvas_preview(c, canvas) ?? ""
+}
+
+/// True when `tr` represents an immediate cut (matches Rust `Transition::is_cut`).
+pub fn transition_is_cut(tr: std.json.Value) -> bool {
+    if !tr.is_object() { return true }
+    let kind = isocast.proto.text(tr, "kind", "cut")
+    if kind == "cut" { return true }
+    if kind == "stinger" { return false }
+    isocast.proto.number(tr, "duration_ms", 300) == 0
+}
+
+/// Resolve the effective transition from `from_scene` to `to_scene`, preferring
+/// an explicit call argument, then `transition_from[from]`, then scene, then setup.
+pub fn resolve_scene_transition(setup: isocast.proto.Setup, from_scene: str, to_scene: str, explicit: std.json.Value) -> std.json.Value {
+    if explicit.is_object() { return explicit.clone() }
+    let transition = setup.transition.clone()
+    for scene in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
+        if isocast.proto.text(scene, "id", "") != to_scene { continue }
+        if (try scene.get("transition")) is .Ok(value) && !value.is_null() { transition = value.clone() }
+        if !from_scene.is_empty() {
+            let overrides = isocast.proto.get(scene, "transition_from")
+            if (try overrides.get(from_scene)) is .Ok(value) && !value.is_null() { transition = value.clone() }
+        }
+    }
+    transition
+}
+
+/// Whether `extra` writes its own program file during a recording.
+pub fn canvas_is_recorded(extra: isocast.proto.Canvas) -> bool {
+    extra.recording.is_object() && isocast.proto.flag(extra.recording, "enabled", true)
+}
+
+/// Append a scene change to a recorded extra canvas's manifest timeline.
+pub fn record_canvas_scene_change(mut m: isocast.proto.Manifest, canvas: str, change: isocast.proto.SceneChange) {
+    if canvas == "vertical" {
+        m.vertical_scenes.push(change.clone())
+        return
+    }
+    let entry = isocast.proto.value(change)
+    let out = std.json.object()
+    let found = false
+    if m.canvas_scenes is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k == canvas {
+                let rows = isocast.proto.items(values.get(i))
+                rows.push(entry.clone())
+                out.push(k, isocast.proto.array(rows))
+                found = true
+            } else {
+                out.push(k, values.get(i).clone())
+            }
+        }
+    }
+    if !found {
+        out.push(canvas, isocast.proto.array([entry]))
+    }
+    m.canvas_scenes = out.finish()
+}
+
+/// Seed `vertical_scenes` and `canvas_scenes` for every recorded extra canvas.
+pub fn initial_canvas_scenes(mut m: isocast.proto.Manifest, c: Controller) {
+    for extra in c.setup.canvases {
+        if extra.id.is_empty() || extra.id == "main" || !canvas_is_recorded(extra) { continue }
+        let active = canvas_scene_of(c, extra.id)
+        if active.is_empty() { continue }
+        record_canvas_scene_change(mut m, extra.id, isocast.proto.SceneChange { scene: active, time_seconds: 0.0 })
+    }
+}
+
+/// Mirror a main-canvas scene change onto every recorded `follow_main` extra canvas.
+pub fn record_following_scene_change(mut m: isocast.proto.Manifest, setup: isocast.proto.Setup, change: isocast.proto.SceneChange) {
+    for extra in setup.canvases {
+        if extra.id.is_empty() || extra.id == "main" || !canvas_is_recorded(extra) { continue }
+        if canvas_follows_main(setup, extra.id) {
+            record_canvas_scene_change(mut m, extra.id, change)
+        }
+    }
+}
+
+priv fn record_take_canvas_scene(mut s: Session, canvas: str, scene: str, at: f64, transition: std.json.Value) -> bool {
+    let row = isocast.proto.SceneChange {
+        scene: scene.clone(),
+        time_seconds: at,
+        transition: isocast.proto.bound_manifest_transition(transition),
+    }
+    if canvas == "vertical" {
+        if s.manifest_budget.vertical_scene_count != s.manifest.vertical_scenes.len() {
+            s.manifest_budget.vertical_scene_bytes = isocast.proto.scenes_encoded_bytes(s.manifest.vertical_scenes)
+            s.manifest_budget.vertical_scene_count = s.manifest.vertical_scenes.len()
+        }
+        if s.manifest.vertical_scenes.len() >= isocast.proto.MAX_MANIFEST_SCENES {
+            return isocast.proto.push_manifest_warning(mut s.manifest, MANIFEST_SCENE_LIMIT_WARNING)
+        }
+        let with_comma = !s.manifest.vertical_scenes.is_empty()
+        let add_bytes = isocast.proto.scene_change_encoded_bytes(row, with_comma)
+        if !row.transition.is_null()
+            && (s.manifest_budget.vertical_scene_bytes.saturating_add(add_bytes) > isocast.proto.MAX_MANIFEST_VERTICAL_SCENE_BYTES
+                || !check_live_total_room(mut s, add_bytes)) {
+            row.transition = .Null
+            add_bytes = isocast.proto.scene_change_encoded_bytes(row, with_comma)
+        }
+        if s.manifest_budget.vertical_scene_bytes.saturating_add(add_bytes) > isocast.proto.MAX_MANIFEST_VERTICAL_SCENE_BYTES
+            || !check_live_total_room(mut s, add_bytes) {
+            return isocast.proto.push_manifest_warning(mut s.manifest, MANIFEST_SCENE_LIMIT_WARNING)
+        }
+        s.manifest.vertical_scenes.push(row)
+        s.manifest_budget.vertical_scene_bytes = s.manifest_budget.vertical_scene_bytes.saturating_add(add_bytes)
+        s.manifest_budget.vertical_scene_count = s.manifest.vertical_scenes.len()
+        s.manifest_budget.total_est = s.manifest_budget.total_est.saturating_add(add_bytes)
+        s.manifest_budget.ops_since_sync += 1
+        return true
+    }
+    let cur_len = match s.manifest.canvas_scenes.get_view(canvas) {
+        .Some(v) => if v.is_array() { v.len() } else { 0u64 },
+        .None => 0u64,
+    }
+    if cur_len >= isocast.proto.MAX_MANIFEST_SCENES {
+        return isocast.proto.push_manifest_warning(mut s.manifest, MANIFEST_SCENE_LIMIT_WARNING)
+    }
+    let add_bytes = isocast.proto.scene_change_encoded_bytes(row, cur_len > 0)
+        .saturating_add(if cur_len == 0 { canvas.len().saturating_add(24) } else { 0u64 })
+    if !row.transition.is_null() && !check_live_total_room(mut s, add_bytes) {
+        row.transition = .Null
+        add_bytes = isocast.proto.scene_change_encoded_bytes(row, cur_len > 0)
+            .saturating_add(if cur_len == 0 { canvas.len().saturating_add(24) } else { 0u64 })
+    }
+    if !check_live_total_room(mut s, add_bytes) {
+        return isocast.proto.push_manifest_warning(mut s.manifest, MANIFEST_SCENE_LIMIT_WARNING)
+    }
+    record_canvas_scene_change(mut s.manifest, canvas, row)
+    s.manifest_budget.total_est = s.manifest_budget.total_est.saturating_add(add_bytes)
+    s.manifest_budget.ops_since_sync += 1
+    true
+}
+
+priv fn record_take_following_scenes(mut s: Session, setup: isocast.proto.Setup, scene: str, at: f64, transition: std.json.Value) -> bool {
+    let dirty = false
+    for extra in setup.canvases {
+        if extra.id.is_empty() || extra.id == "main" || !canvas_is_recorded(extra) { continue }
+        if canvas_follows_main(setup, extra.id) {
+            if record_take_canvas_scene(mut s, extra.id, scene, at, transition) { dirty = true }
+        }
+    }
+    dirty
+}
+
+/// Strip `follow_main` and `name` from `vertical` and `canvases[]` for live-edit
+/// comparison while not recording (linking does not replace encoders or devices).
+priv fn strip_canvas_linking(doc: std.json.Value) -> std.json.Value {
+    let out = doc.clone()
+    let mask = isocast.proto.object([("follow_main", .Null), ("name", .Null)])
+    let vert = isocast.proto.get(out, "vertical")
+    if vert.is_object() {
+        out = with_field(out, "vertical", isocast.proto.merge_patch(vert, mask))
+    }
+    let list = isocast.proto.get(out, "canvases")
+    if list.is_array() {
+        let rows: Vec<std.json.Value> = []
+        for row in isocast.proto.items(list) {
+            rows.push(if row.is_object() { isocast.proto.merge_patch(row, mask) } else { row.clone() })
+        }
+        out = with_field(out, "canvases", isocast.proto.array(rows))
+    }
+    out
+}
+
+priv fn emit_canvas_scene_changed(c: Controller, mut out: Outcome, canvas: str, scene: str,
+    take: std.json.Value, time: std.json.Value, transition: std.json.Value) {
+    let ev = std.json.object()
+    ev.push("canvas", isocast.proto.string(canvas))
+    ev.push("scene", isocast.proto.string(scene))
+    ev.push("take", take)
+    ev.push("time_seconds", time)
+    if !transition_is_cut(transition) { ev.push("transition", transition) }
+    emit(c, mut out, "canvas_scene_changed", ev.finish())
+}
+
+priv fn emit_canvas_preview_changed(c: Controller, mut out: Outcome, canvas: str, scene: str) {
+    let val = if scene.is_empty() { std.json.Value.Null } else { isocast.proto.string(scene) }
+    emit(c, mut out, "canvas_preview_changed", isocast.proto.object([
+        ("canvas", isocast.proto.string(canvas)),
+        ("scene", val),
+    ]))
+}
+
+priv fn switched_canvas_result(canvas: str, scene: str, preview: str, take: std.json.Value,
+    time: std.json.Value, transition: std.json.Value, covered: bool) -> std.json.Value {
+    let res = std.json.object()
+    res.push("scene", isocast.proto.string(scene))
+    if !preview.is_empty() { res.push("preview", isocast.proto.string(preview)) }
+    res.push("take", take)
+    res.push("time_seconds", time)
+    if !transition_is_cut(transition) { res.push("transition", transition) }
+    res.push("canvas", isocast.proto.string(canvas))
+    if covered { res.push("covered", isocast.proto.value(true)) }
+    res.finish()
+}
+
+/// How `sync_canvases` reconciles independent extra canvases after a setup change.
+@derive(Copy, Eq)
+pub enum CanvasSync { Keep, Reset, ResetSilent }
+
+/// Seed independent extra canvases on a freshly constructed controller without emitting events.
+priv fn init_canvas_scenes(mut c: Controller) {
+    let scratch = outcome()
+    sync_canvases(mut c, mut scratch, [], .ResetSilent)
+}
+
+/// Reconcile every extra canvas's own scene and preview with `c.setup` after a
+/// setup change, given `before` from `canvas_links`. Matches Rust `sync_canvases`.
+pub fn sync_canvases(mut c: Controller, mut out: Outcome, before: [(str, bool)], mode: CanvasSync) {
+    let reset = mode is .Reset | .ResetSilent
+    let publish = !(mode is .ResetSilent)
+    let ids: Vec<str> = []
+    for pair in before {
+        if !ids.contains(pair.0) { ids.push(pair.0.clone()) }
+    }
+    for pair in canvas_links(c.setup) {
+        if !ids.contains(pair.0) { ids.push(pair.0.clone()) }
+    }
+    for k in c.canvas_scenes.keys_cloned() {
+        if !ids.contains(k) { ids.push(k.clone()) }
+    }
+    for k in c.canvas_previews.keys_cloned() {
+        if !ids.contains(k) { ids.push(k.clone()) }
+    }
+    if !c.vertical.is_empty() && !ids.contains("vertical") { ids.push("vertical") }
+
+    for canvas in ids {
+        let was: Option<bool> = .None
+        for pair in before {
+            if pair.0 == canvas { was = .Some(pair.1); break }
+        }
+        match canvas_link(c.setup, canvas) {
+            .None | .Some(true) => {
+                remove_canvas_scene_raw(mut c, canvas)
+                let _ = c.canvas_previews.remove(canvas)
+            },
+            .Some(false) => {
+                let fresh = reset || was != .Some(false)
+                let cur_scene = c.canvas_scenes.get_cloned(canvas) ?? ""
+                let scene_gone = cur_scene.is_empty() || !has_scene(c.setup, cur_scene)
+                if fresh || scene_gone {
+                    if !c.scene.is_empty() && has_scene(c.setup, c.scene) {
+                        let next_scene = c.scene.clone()
+                        set_canvas_scene_raw(mut c, canvas, next_scene)
+                        if publish {
+                            emit_canvas_scene_changed(c, mut out, canvas, next_scene, .Null, .Null, .Null)
+                        }
+                    } else {
+                        remove_canvas_scene_raw(mut c, canvas)
+                    }
+                } else if canvas == "vertical" {
+                    c.vertical = cur_scene
+                }
+                let had_preview = c.canvas_previews.get_cloned(canvas)
+                let preview_gone = had_preview is .Some(pv) && !has_scene(c.setup, pv)
+                if fresh || preview_gone {
+                    let next_preview = if fresh {
+                        if has_scene(c.setup, c.preview) { c.preview.clone() } else { "" }
+                    } else {
+                        c.canvas_scenes.get_cloned(canvas) ?? ""
+                    }
+                    if !next_preview.is_empty() {
+                        c.canvas_previews.insert(canvas.clone(), next_preview.clone())
+                    } else {
+                        let _ = c.canvas_previews.remove(canvas)
+                    }
+                    if publish {
+                        emit_canvas_preview_changed(c, mut out, canvas, next_preview)
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Handle `switch_scene`, `preview`, or `take` for an extra canvas (`canvas != "main"`).
+pub fn switch_canvas_scene(mut c: Controller, mut out: Outcome, method: isocast.proto.Method,
+    canvas: str, params: std.json.Value, tick: i64) -> std.json.Value fails { isocast.proto.RpcError } {
+    let is_preview = method is .Preview
+    let is_take = method is .Take
+    if !valid_canvas_id(canvas) {
+        fail isocast.proto.invalid("canvas \"$canvas\": a canvas id uses lowercase letters, digits and dashes, at most 32")
+    }
+    let id = if is_take {
+        check_independent_canvas(c.setup, canvas, "take a preview on")?
+        chosen_canvas_preview(c, canvas) ?? fail wrong(
+            "nothing in the $canvas canvas's preview; stage a scene first (`isocast preview SCENE --canvas $canvas`, or preview with canvas \"$canvas\")"
+        )
+    } else {
+        let target = isocast.proto.text(params, "scene", "")
+        if !has_scene(c.setup, target) { fail isocast.proto.invalid("scene: expected a scene id from get") }
+        check_independent_canvas(c.setup, canvas, if is_preview { "stage a preview on" } else { "switch scenes on" })?
+        target
+    }
+    isocast.proto.check_scene_complexity(c.setup, id, canvas, isocast.proto.MAX_SCENE_LAYERS)?
+    if is_preview {
+        c.canvas_previews.insert(canvas.clone(), id.clone())
+        let on_air = canvas_scene_of(c, canvas)
+        out.effects.push(.SwitchScene { canvas: canvas.clone(), scene: id.clone(), preview: true, transition: .Null })
+        emit_canvas_preview_changed(c, mut out, canvas, id)
+        return switched_canvas_result(canvas, on_air, id, .Null, .Null, .Null, c.cover.on)
+    }
+    let was = canvas_scene_of(c, canvas)
+    let explicit = isocast.proto.get(params, "transition")
+    if !explicit.is_null() {
+        if isocast.proto.unsupported_transition(explicit) is .Some((what, _)) {
+            fail isocast.proto.invalid("transition.kind: $what")
+        }
+    }
+    let resolved = resolve_scene_transition(c.setup, was, id, explicit)
+    if explicit.is_null() && !c.cover.on && isocast.proto.unsupported_transition(resolved) is .Some((what, _)) {
+        emit(c, mut out, "warning", isocast.proto.object([("message", isocast.proto.string("transition.kind: $what; falling back to cut"))]))
+    }
+    // Covered, a switch only chooses what comes back once uncovered: cut at once.
+    let transition = if c.cover.on { std.json.Value.Null } else { resolved }
+    let take = std.json.Value.Null
+    let time = std.json.Value.Null
+    set_canvas_scene_raw(mut c, canvas, id)
+    let swapped = is_take && !was.is_empty()
+    if swapped {
+        c.canvas_previews.insert(canvas.clone(), was.clone())
+    }
+    let recorded = c.setup.canvases.any { extra => extra.id == canvas && canvas_is_recorded(extra) }
+    if c.session.take() is .Some(s) {
+        let at = seconds(media_tick(s, tick))
+        take = isocast.proto.value(s.manifest.take_index)
+        time = isocast.proto.value(at)
+        if recorded {
+            let saved = if transition_is_cut(transition) { std.json.Value.Null } else { transition.clone() }
+            if record_take_canvas_scene(mut s, canvas, id, at, saved) {
+                out.effects.push(.SaveManifestAtomic(s.manifest.clone()))
+            }
+        }
+        c.session = .Some(s)
+    }
+    let preview = c.canvas_previews.get_cloned(canvas) ?? ""
+    out.effects.push(.SwitchScene { canvas: canvas.clone(), scene: id.clone(), preview: false, transition: transition.clone() })
+    emit_canvas_scene_changed(c, mut out, canvas, id, take, time, transition)
+    if swapped {
+        emit_canvas_preview_changed(c, mut out, canvas, preview)
+    }
+    switched_canvas_result(canvas, id, preview, take, time, transition, c.cover.on)
+}
+
+/// Clear an extra canvas's staged preview (or main's when `canvas == "main"`).
+pub fn clear_canvas_preview(mut c: Controller, mut out: Outcome, canvas: str) -> std.json.Value fails { isocast.proto.RpcError } {
+    if canvas == "main" {
+        c.preview = ""
+        emit(c, mut out, "preview_cleared", isocast.proto.object([]))
+        let res = std.json.object()
+        res.push("scene", isocast.proto.string(c.scene))
+        res.push("take", .Null)
+        res.push("time_seconds", .Null)
+        if c.cover.on { res.push("covered", isocast.proto.value(true)) }
+        return res.finish()
+    }
+    check_independent_canvas(c.setup, canvas, "clear the preview of")?
+    let _ = c.canvas_previews.remove(canvas)
+    let scene = canvas_scene_of(c, canvas)
+    emit_canvas_preview_changed(c, mut out, canvas, "")
+    switched_canvas_result(canvas, scene, "", .Null, .Null, .Null, c.cover.on)
+}
+
+test "extra canvases switch, preview, take, follow_main, sync, emit events and record timelines" {
+    let raw = r##"{
+        "version": 1, "name": "multi",
+        "canvas": {"width": 640, "height": 360, "fps": 30},
+        "vertical": {"width": 360, "height": 640, "fps": 30, "follow_main": false, "recording": {"enabled": true}},
+        "canvases": [
+            {"id": "square", "width": 360, "height": 360, "fps": 30, "follow_main": false, "recording": {"enabled": true}},
+            {"id": "linked", "width": 640, "height": 360, "fps": 30, "follow_main": true, "recording": {"enabled": true}}
+        ],
+        "recording": {"folder": "/tmp/out", "program": {"enabled": true, "encoder": {"codec": "h264"}}},
+        "sources": [{"id": "bg", "kind": "color", "color": "#112233"}],
+        "scenes": [
+            {"id": "a", "items": [{"source": "bg"}]},
+            {"id": "b", "items": [{"source": "bg"}]},
+            {"id": "c", "items": [{"source": "bg"}], "transition_from": {"b": {"kind": "fade", "duration_ms": 400}}}
+        ]
+    }"##
+    let c = Controller.new(isocast.proto.parse_setup(raw)?)
+    // Independent canvases start pinned to the initial scene; switching main leaves them behind.
+    assert canvas_scene_of(c, "vertical") == "a" && canvas_scene_of(c, "square") == "a" && canvas_scene_of(c, "linked") == "a"
+    let _ = result(call(mut c, "switch_scene", isocast.proto.parse_json(r#"{"scene":"b"}"#)?, 0))?
+    assert c.scene == "b" && canvas_scene_of(c, "linked") == "b"
+    assert canvas_scene_of(c, "vertical") == "a" && canvas_scene_of(c, "square") == "a"
+
+    // Linked, missing, and invalid canvases are refused with clear errors.
+    let linked_err = call(mut c, "switch_scene", isocast.proto.parse_json(r#"{"scene":"c","canvas":"linked"}"#)?, 0)
+    assert linked_err.reply is .Immediate(msg) && msg.contains("canvases[1].follow_main") && msg.contains("${isocast.proto.WRONG_STATE}")
+    let missing_err = call(mut c, "switch_scene", isocast.proto.parse_json(r#"{"scene":"c","canvas":"nope"}"#)?, 0)
+    assert missing_err.reply is .Immediate(msg2) && msg2.contains("no canvas") && msg2.contains("square")
+    let bad_err = call(mut c, "switch_scene", isocast.proto.parse_json(r#"{"scene":"c","canvas":"Bad!"}"#)?, 0)
+    assert bad_err.reply is .Immediate(msg3) && msg3.contains("${isocast.proto.INVALID_PARAMS}")
+
+    // Take without staged preview fails with WRONG_STATE.
+    let empty_take = call(mut c, "take", isocast.proto.parse_json(r#"{"canvas":"square"}"#)?, 0)
+    assert empty_take.reply is .Immediate(msg4) && msg4.contains("nothing in the square canvas's preview")
+
+    // Switch square to b, preview c, then take (resolves transition_from.b -> fade 400).
+    let sw = call(mut c, "switch_scene", isocast.proto.parse_json(r#"{"scene":"b","canvas":"square"}"#)?, 0)
+    let sw_res = result(sw)?
+    assert isocast.proto.text(sw_res, "canvas", "") == "square" && isocast.proto.text(sw_res, "scene", "") == "b"
+    assert sw_res.get_view("transition").is_none() && sw_res.get_view("covered").is_none()
+    assert sw.events.len() == 1 && sw.events[0].kind == "canvas_scene_changed"
+
+    let pv = call(mut c, "preview", isocast.proto.parse_json(r#"{"scene":"c","canvas":"square"}"#)?, 0)
+    assert pv.events.len() == 1 && pv.events[0].kind == "canvas_preview_changed"
+    assert canvas_preview_of(c, "square") == "c" && c.preview.is_empty()
+
+    // Unrelated apply while idle preserves both independent scene and staged preview.
+    let _ = result(call(mut c, "apply", isocast.proto.parse_json(r#"{"revision":0,"patch":{"name":"renamed"}}"#)?, 0))?
+    assert canvas_scene_of(c, "square") == "b" && canvas_preview_of(c, "square") == "c"
+    assert c.scene == "b" && canvas_scene_of(c, "vertical") == "a"
+
+    // Start recording and take on square: swaps b into preview, emits both events, writes manifest.canvas_scenes.
+    let _ = result(call(mut c, "start", isocast.proto.object([]), 0))?
+    let tk = call(mut c, "take", isocast.proto.parse_json(r#"{"canvas":"square"}"#)?, 141120000)
+    let tk_res = result(tk)?
+    assert isocast.proto.text(tk_res, "scene", "") == "c" && isocast.proto.text(tk_res, "preview", "") == "b"
+    assert isocast.proto.text(isocast.proto.get(tk_res, "transition"), "kind", "") == "fade"
+    assert isocast.proto.number(tk_res, "take", 0) == 1
+    assert tk.events.len() == 2 && tk.events[0].kind == "canvas_scene_changed" && tk.events[1].kind == "canvas_preview_changed"
+    assert c.canvas_scenes.get_cloned("square") == .Some("c")
+
+    // Removing a scene on air on square while recording is refused.
+    let rm = call(mut c, "apply", isocast.proto.parse_json(r#"{"revision":1,"patch":{"scenes":[{"id":"c","remove":true}]}}"#)?, 141120000)
+    assert rm.reply is .Immediate(rmsg) && rmsg.contains("c is on air on square: switch to another scene first")
+
+    // Switching under Cover forces a cut (no transition in reply or event) and sets covered: true.
+    let _ = result(call(mut c, "cover", isocast.proto.parse_json(r#"{"on":true}"#)?, 282240000))?
+    let cov_sw = call(mut c, "switch_scene", isocast.proto.parse_json(r#"{"scene":"a","canvas":"square","transition":{"kind":"fade","duration_ms":900}}"#)?, 282240000)
+    let cov_res = result(cov_sw)?
+    assert isocast.proto.flag(cov_res, "covered", false) && cov_res.get_view("transition").is_none()
+    assert !cov_sw.events[0].json.contains("\"transition\"")
+
+    // Manifest encodes canvas_scenes.square and canvas_scenes.linked cleanly and round-trips.
+    let .Some(sess) = c.session else { assert false; return }
+    let mjson = isocast.proto.manifest_json(sess.manifest)
+    let mdoc = isocast.proto.parse_json(mjson)?
+    let sq_tl = isocast.proto.items(isocast.proto.get(isocast.proto.get(mdoc, "canvas_scenes"), "square"))
+    assert sq_tl.len() == 3
+    assert isocast.proto.text(sq_tl[0], "scene", "") == "b"
+    assert isocast.proto.text(sq_tl[1], "scene", "") == "c"
+    assert isocast.proto.text(sq_tl[2], "scene", "") == "a"
+    assert isocast.proto.get(sq_tl[2], "transition").is_null()
+    let decoded = std.json.decode<isocast.proto.Manifest>(mjson)?
+    assert decoded.canvas_scenes.is_object()
+
+    // Manifest without recorded [[canvases]] omits canvas_scenes (never emits null).
+    let plain = isocast.proto.Manifest { session: "s", folder: "/f", take_index: 1, setup: "x", started_at: "2027-01-01T00:00:00Z", host_time_ns: 0 }
+    assert isocast.proto.parse_json(isocast.proto.manifest_json(plain))?.get_view("canvas_scenes").is_none()
+
+    // Unlinking linked while idle seeds it from main's current scene; relinking drops its override.
+    let idle = Controller.new(isocast.proto.parse_setup(raw)?)
+    let _ = result(call(mut idle, "switch_scene", isocast.proto.parse_json(r#"{"scene":"c"}"#)?, 0))?
+    let unlink = call(mut idle, "apply", isocast.proto.parse_json(r#"{"revision":0,"patch":{"canvases":[{"id":"linked","follow_main":false}]}}"#)?, 0)
+    let _ = result(unlink)?
+    assert idle.canvas_scenes.get_cloned("linked") == .Some("c")
+    assert unlink.events.any { e => e.kind == "canvas_scene_changed" && e.json.contains("\"linked\"") }
+    let _ = result(call(mut idle, "switch_scene", isocast.proto.parse_json(r#"{"scene":"a"}"#)?, 0))?
+    assert canvas_scene_of(idle, "linked") == "c"
+    let _ = result(call(mut idle, "apply", isocast.proto.parse_json(r#"{"revision":1,"patch":{"canvases":[{"id":"linked","follow_main":true}]}}"#)?, 0))?
+    assert !idle.canvas_scenes.contains("linked") && canvas_scene_of(idle, "linked") == "a"
+
+    // Removing a staged preview scene while idle keeps Studio Mode on that canvas by falling back to its scene.
+    let _ = result(call(mut idle, "switch_scene", isocast.proto.parse_json(r#"{"scene":"b","canvas":"square"}"#)?, 0))?
+    let _ = result(call(mut idle, "preview", isocast.proto.parse_json(r#"{"scene":"c","canvas":"square"}"#)?, 0))?
+    let _ = result(call(mut idle, "apply", isocast.proto.parse_json(r#"{"revision":2,"patch":{"scenes":[{"id":"c","remove":true}]}}"#)?, 0))?
+    assert canvas_scene_of(idle, "square") == "b" && canvas_preview_of(idle, "square") == "b"
+    let clr_out = outcome()
+    let clr = clear_canvas_preview(mut idle, mut clr_out, "square")?
+    assert clr.get_view("preview").is_none() && canvas_preview_of(idle, "square").is_empty()
+    assert clr_out.events.len() == 1 && clr_out.events[0].kind == "canvas_preview_changed"
+
+    // More than 8 extra canvases is rejected by validate.
+    let many_rows: Vec<std.json.Value> = []
+    for i in 0u64..9 {
+        many_rows.push(isocast.proto.object([
+            ("id", isocast.proto.string("c$i")),
+            ("width", isocast.proto.value(320u64)),
+            ("height", isocast.proto.value(180u64)),
+            ("fps", isocast.proto.value(30u64)),
+        ]))
+    }
+    let many_doc = isocast.proto.setup_patch(isocast.proto.parse_json(raw)?, isocast.proto.object([
+        ("vertical", .Null), ("canvases", isocast.proto.array(many_rows)),
+    ]))
+    let many_probs = isocast.proto.validate(isocast.proto.from_setup(many_doc)?)
+    assert many_probs.any { p => p.path == "canvases" && p.message.contains("at most 8") }
+}

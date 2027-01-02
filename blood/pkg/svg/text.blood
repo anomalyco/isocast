@@ -1,0 +1,1980 @@
+/// Bounded pure-Blood SFNT/TrueType outline reader and SVG 1.1 `<text>` / `<tspan>`
+/// layout and renderer (`caps: []`, zero `unsafe`, zero FFI).
+/// Fonts are supplied as raw TTF byte slices by the caller (in `isocastd`, streamed
+/// by the parent daemon over stdin to the stdio-only `--svg-render` child).
+namespace svg
+
+priv const MAX_FONTS: u64 = 16
+priv const MAX_FONT_BYTES: u64 = 4 * 1024 * 1024
+priv const MAX_SFNT_TABLES: u64 = 256
+priv const MAX_CMAP_SUBTABLES: u64 = 64
+priv const MAX_NAME_RECORDS: u64 = 512
+priv const MAX_FONT_NAME_BYTES: u64 = 128
+priv const MAX_GPOS_LOOKUPS: u64 = 16
+priv const MAX_GPOS_SUBTABLES: u64 = 32
+priv const MAX_COMPOSITE_DEPTH: u64 = 4
+priv const MAX_COMPOSITE_PARTS: u64 = 32
+priv const MAX_COMPOSITE_VISITS_PER_GLYPH: u64 = 64
+priv const MAX_GLYPH_CONTOURS: u64 = 2048
+priv const MAX_GLYPH_POINTS: u64 = 16_384
+priv const MAX_TEXT_BYTES: u64 = 262_144
+priv const MAX_TEXT_SCAN_BYTES: u64 = 4 * 1024 * 1024
+priv const MAX_TEXT_RUNS: u64 = 65_536
+priv const MAX_TEXT_GLYPHS: u64 = 16_384
+priv const MAX_TEXT_DEPTH: u64 = 32
+priv const MAX_TEXT_POS_LIST: u64 = 256
+priv const MAX_TEXT_STYLES: u64 = 1024
+priv const DEFAULT_FONT_SIZE: f64 = 12.0
+
+@derive(Copy, Eq)
+priv enum TextAnchor {
+    Start,
+    Middle,
+    End,
+}
+
+@derive(Copy, Eq)
+priv enum DominantBaseline {
+    Auto,
+    Middle,
+    Central,
+    Hanging,
+    TextBeforeEdge,
+    TextAfterEdge,
+    Mathematical,
+    Ideographic,
+}
+
+/// Decoded character data recorded inside `<text>` elements during XML tokenization.
+/// `after_event` is `events.len()` at the moment the text token was scanned, so runs
+/// are sorted in non-decreasing `after_event` order.
+@derive(Copy)
+priv struct TextRun {
+    priv after_event: u64,
+    priv span: Span,
+}
+
+priv struct TextStore {
+    priv buf: Vec<u8>,
+    priv runs: Vec<TextRun>,
+    priv truncated: bool,
+}
+
+priv fn text_store_new() -> TextStore {
+    TextStore {
+        buf: Vec.with_capacity<u8>(0),
+        runs: Vec.with_capacity<TextRun>(0),
+        truncated: false,
+    }
+}
+
+priv fn text_store_clear(mut ts: TextStore) {
+    ts.buf.clear()
+    ts.runs.clear()
+    ts.truncated = false
+}
+
+priv fn text_store_push(mut ts: TextStore, after_event: u64, bytes: [u8]) {
+    if bytes.is_empty() { return }
+    if ts.buf.len() >= MAX_TEXT_BYTES {
+        ts.truncated = true
+        return
+    }
+    let rem = MAX_TEXT_BYTES - ts.buf.len()
+    let take = std.num.min(bytes.len, rem)
+    if take < bytes.len { ts.truncated = true }
+    let start = ts.buf.len()
+    let rn = ts.runs.len()
+    if rn > 0 && ts.runs[rn - 1].after_event == after_event && ts.runs[rn - 1].span.end == start {
+        ts.buf.push_bytes(bytes[0..take])
+        ts.runs[rn - 1].span.end = start + take
+        return
+    }
+    if rn >= MAX_TEXT_RUNS {
+        ts.truncated = true
+        return
+    }
+    ts.buf.push_bytes(bytes[0..take])
+    ts.runs.push(TextRun { after_event, span: Span { start, end: start + take } })
+}
+
+priv fn text_store_find(ts: TextStore, after_event: u64) -> Option<Span> {
+    let n = ts.runs.len()
+    if n == 0 { return .None }
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let ae = ts.runs[mid].after_event
+        if ae < after_event {
+            lo = mid + 1
+        } else if ae > after_event {
+            hi = mid
+        } else {
+            return .Some(ts.runs[mid].span)
+        }
+    }
+    .None
+}
+
+// --- Bounds-checked big-endian SFNT readers ---
+
+@inline
+priv fn ttf_u8(b: [u8], off: u64) -> Option<u8> {
+    if off >= b.len { return .None }
+    .Some(b[off])
+}
+
+@inline
+priv fn ttf_u16(b: [u8], off: u64) -> Option<u16> {
+    if off > b.len || b.len - off < 2u64 { return .None }
+    .Some(std.bytes.load_u16_be(b, off))
+}
+
+@inline
+priv fn ttf_i16(b: [u8], off: u64) -> Option<i32> {
+    let .Some(u) = ttf_u16(b, off) else { return .None }
+    .Some(if u >= 0x8000u16 { u.to_i32() - 65536i32 } else { u.to_i32() })
+}
+
+@inline
+priv fn ttf_u32(b: [u8], off: u64) -> Option<u32> {
+    if off > b.len || b.len - off < 4u64 { return .None }
+    .Some(std.bytes.load_u32_be(b, off))
+}
+
+@inline
+priv fn ttf_tag(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+}
+
+@derive(Copy)
+priv struct GposPairSub {
+    priv off: u64,
+    priv lookup_id: u16,
+    priv is_single: bool,
+}
+
+priv struct TtfFace {
+    priv data_off: u64,
+    priv data_len: u64,
+    priv upem: u16,
+    priv loca_long: bool,
+    priv num_glyphs: u32,
+    priv num_hmetrics: u32,
+    priv ascender: i32,
+    priv descender: i32,
+    priv x_height: i32,
+    priv cap_height: i32,
+    priv weight: u16,
+    priv italic: bool,
+    priv is_mono: bool,
+    priv cmap_off: u64,
+    priv cmap_len: u64,
+    priv cmap_fmt: u16,
+    priv hmtx_off: u64,
+    priv hmtx_len: u64,
+    priv loca_off: u64,
+    priv loca_len: u64,
+    priv glyf_off: u64,
+    priv glyf_len: u64,
+    priv kern0_off: u64,
+    priv kern0_pairs: u32,
+    priv gpos_subs: Vec<GposPairSub>,
+    priv family: Vec<u8>,
+    priv typo_family: Vec<u8>,
+}
+
+/// Caller-supplied collection of TrueType/SFNT fonts used to render `<text>` and `<tspan>`.
+pub struct FontSet {
+    priv data: Vec<u8>,
+    priv faces: Vec<TtfFace>,
+}
+
+/// Creates an empty `FontSet`.
+pub fn font_set_new() -> FontSet {
+    FontSet {
+        data: Vec.with_capacity<u8>(0),
+        faces: Vec.with_capacity<TtfFace>(0),
+    }
+}
+
+/// Returns the number of valid parsed faces in `fs`.
+pub fn FontSet.len(fs: FontSet) -> u64 { fs.faces.len() }
+
+/// Returns `true` when `fs` holds no parsed faces.
+pub fn FontSet.is_empty(fs: FontSet) -> bool { fs.faces.is_empty() }
+
+/// Parses and appends one TrueType/SFNT font (capped at 16 faces and 4 MiB total).
+/// Returns `true` if accepted; invalid, unsupported (e.g. CFF), or over-budget fonts
+/// are ignored cleanly without failing.
+pub fn FontSet.add_ttf(mut fs: FontSet, bytes: [u8]) -> bool {
+    if fs.faces.len() >= MAX_FONTS || bytes.len < 12u64 { return false }
+    if fs.data.len() > MAX_FONT_BYTES || bytes.len > MAX_FONT_BYTES - fs.data.len() {
+        return false
+    }
+    let base = fs.data.len()
+    let .Some(face) = parse_ttf_face(bytes, base) else { return false }
+    fs.data.push_bytes(bytes)
+    fs.faces.push(move face)
+    true
+}
+
+priv fn decode_ttf_name_lower(b: [u8], off: u64, len: u64, utf16be: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(std.num.min(len, MAX_FONT_NAME_BYTES))
+    if off > b.len || len > b.len - off { return out }
+    if utf16be {
+        let i: u64 = 0
+        while i + 2 <= len && out.len() < MAX_FONT_NAME_BYTES {
+            let hi = b[off + i]
+            let lo = b[off + i + 1]
+            if hi == 0u8 && lo >= 0x20u8 && lo < 0x7fu8 {
+                let lc = if lo >= 'A' && lo <= 'Z' { lo + 32u8 } else { lo }
+                out.push(lc)
+            }
+            i += 2
+        }
+    } else {
+        let i: u64 = 0
+        while i < len && out.len() < MAX_FONT_NAME_BYTES {
+            let c = b[off + i]
+            if c >= 0x20u8 && c < 0x7fu8 {
+                let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+                out.push(lc)
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn parse_gpos_kern_subs(b: [u8], goff: u64, glen: u64, mut out: Vec<GposPairSub>) {
+    if glen < 10u64 || goff > b.len || glen > b.len - goff { return }
+    let gend = goff + glen
+    let .Some(maj) = ttf_u16(b, goff) else { return }
+    if maj != 1u16 { return }
+    let .Some(flo) = ttf_u16(b, goff + 6) else { return }
+    let .Some(llo) = ttf_u16(b, goff + 8) else { return }
+    let fl = goff + flo.to_u64()
+    let ll = goff + llo.to_u64()
+    if fl + 2 > gend || ll + 2 > gend { return }
+    let .Some(fcnt_u) = ttf_u16(b, fl) else { return }
+    let fcnt = std.num.min(fcnt_u.to_u64(), 128u64)
+    let .Some(lcnt_u) = ttf_u16(b, ll) else { return }
+    let lcnt = lcnt_u.to_u64()
+    let kern_tag = ttf_tag('k', 'e', 'r', 'n')
+    let wanted: Vec<u16> = []
+    for i in 0..fcnt {
+        let rec = fl + 2 + i * 6
+        if rec + 6 > gend { break }
+        let .Some(tag) = ttf_u32(b, rec) else { break }
+        if tag != kern_tag { continue }
+        let .Some(fo) = ttf_u16(b, rec + 4) else { continue }
+        let ft = fl + fo.to_u64()
+        if ft + 4 > gend { continue }
+        let .Some(icnt_u) = ttf_u16(b, ft + 2) else { continue }
+        let icnt = std.num.min(icnt_u.to_u64(), MAX_GPOS_LOOKUPS)
+        for k in 0..icnt {
+            if ft + 4 + k * 2 + 2 > gend || wanted.len() >= MAX_GPOS_LOOKUPS { break }
+            let .Some(li) = ttf_u16(b, ft + 4 + k * 2) else { break }
+            if li.to_u64() < lcnt && !wanted.contains(li) {
+                wanted.push(li)
+            }
+        }
+        // First `kern` feature record covers the default Latin kerning lookups.
+        if !wanted.is_empty() { break }
+    }
+    for li in wanted {
+        let lrec = ll + 2 + li.to_u64() * 2
+        if lrec + 2 > gend { continue }
+        let .Some(lo_rel) = ttf_u16(b, lrec) else { continue }
+        let lo = ll + lo_rel.to_u64()
+        if lo + 6 > gend { continue }
+        let .Some(ltype) = ttf_u16(b, lo) else { continue }
+        if ltype != 1u16 && ltype != 2u16 && ltype != 9u16 { continue }
+        let .Some(scnt_u) = ttf_u16(b, lo + 4) else { continue }
+        let scnt = std.num.min(scnt_u.to_u64(), MAX_GPOS_SUBTABLES)
+        for si in 0..scnt {
+            if out.len() >= MAX_GPOS_SUBTABLES { return }
+            let srec = lo + 6 + si * 2
+            if srec + 2 > gend { break }
+            let .Some(so_rel) = ttf_u16(b, srec) else { break }
+            let so = lo + so_rel.to_u64()
+            if so + 2 > gend { continue }
+            if ltype == 1u16 || ltype == 2u16 {
+                out.push(GposPairSub { off: so, lookup_id: li, is_single: ltype == 1u16 })
+            } else if so + 8 <= gend {
+                // ExtensionPosFormat1 (type 9)
+                let .Some(efmt) = ttf_u16(b, so) else { continue }
+                let .Some(etype) = ttf_u16(b, so + 2) else { continue }
+                let .Some(eoff) = ttf_u32(b, so + 4) else { continue }
+                if efmt == 1u16 && (etype == 1u16 || etype == 2u16) {
+                    let eo = eoff.to_u64()
+                    if eo <= gend - so && so + eo + 2 <= gend {
+                        out.push(GposPairSub { off: so + eo, lookup_id: li, is_single: etype == 1u16 })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_ttf_face(b: [u8], data_off: u64) -> Option<TtfFace> {
+    if b.len < 12u64 { return .None }
+    let .Some(sfnt) = ttf_u32(b, 0) else { return .None }
+    if sfnt != 0x0001_0000u32 && sfnt != 0x7472_7565u32 { return .None }
+    let .Some(ntab_u) = ttf_u16(b, 4) else { return .None }
+    let ntab = ntab_u.to_u64()
+    if ntab == 0 || ntab > MAX_SFNT_TABLES || 12u64 + ntab * 16u64 > b.len { return .None }
+
+    let head = (0u64, 0u64)
+    let maxp = (0u64, 0u64)
+    let hhea = (0u64, 0u64)
+    let hmtx = (0u64, 0u64)
+    let cmap = (0u64, 0u64)
+    let loca = (0u64, 0u64)
+    let glyf = (0u64, 0u64)
+    let os2 = (0u64, 0u64)
+    let name_t = (0u64, 0u64)
+    let post = (0u64, 0u64)
+    let kern = (0u64, 0u64)
+    let gpos = (0u64, 0u64)
+
+    let t_head = ttf_tag('h', 'e', 'a', 'd')
+    let t_maxp = ttf_tag('m', 'a', 'x', 'p')
+    let t_hhea = ttf_tag('h', 'h', 'e', 'a')
+    let t_hmtx = ttf_tag('h', 'm', 't', 'x')
+    let t_cmap = ttf_tag('c', 'm', 'a', 'p')
+    let t_loca = ttf_tag('l', 'o', 'c', 'a')
+    let t_glyf = ttf_tag('g', 'l', 'y', 'f')
+    let t_os2 = ttf_tag('O', 'S', '/', '2')
+    let t_name = ttf_tag('n', 'a', 'm', 'e')
+    let t_post = ttf_tag('p', 'o', 's', 't')
+    let t_kern = ttf_tag('k', 'e', 'r', 'n')
+    let t_gpos = ttf_tag('G', 'P', 'O', 'S')
+
+    for i in 0..ntab {
+        let rec = 12u64 + i * 16u64
+        let .Some(tag) = ttf_u32(b, rec) else { return .None }
+        let .Some(off_u) = ttf_u32(b, rec + 8) else { return .None }
+        let .Some(len_u) = ttf_u32(b, rec + 12) else { return .None }
+        let off = off_u.to_u64()
+        let len = len_u.to_u64()
+        if off > b.len || len > b.len - off { continue }
+        if tag == t_head { head = (off, len) }
+        else if tag == t_maxp { maxp = (off, len) }
+        else if tag == t_hhea { hhea = (off, len) }
+        else if tag == t_hmtx { hmtx = (off, len) }
+        else if tag == t_cmap { cmap = (off, len) }
+        else if tag == t_loca { loca = (off, len) }
+        else if tag == t_glyf { glyf = (off, len) }
+        else if tag == t_os2 { os2 = (off, len) }
+        else if tag == t_name { name_t = (off, len) }
+        else if tag == t_post { post = (off, len) }
+        else if tag == t_kern { kern = (off, len) }
+        else if tag == t_gpos { gpos = (off, len) }
+    }
+
+    if head.1 < 54u64 || maxp.1 < 6u64 || hhea.1 < 36u64 || hmtx.1 < 4u64 ||
+       cmap.1 < 4u64 || loca.1 < 2u64 || glyf.1 == 0u64 {
+        return .None
+    }
+    let .Some(upem) = ttf_u16(b, head.0 + 18) else { return .None }
+    if upem < 16u16 || upem > 16384u16 { return .None }
+    let .Some(loca_fmt) = ttf_i16(b, head.0 + 50) else { return .None }
+    if loca_fmt != 0i32 && loca_fmt != 1i32 { return .None }
+    let loca_long = loca_fmt == 1i32
+
+    let .Some(ng_u) = ttf_u16(b, maxp.0 + 4) else { return .None }
+    let num_glyphs = ng_u.to_u32()
+    if num_glyphs == 0u32 { return .None }
+    let loca_need = (num_glyphs.to_u64() + 1u64) * (if loca_long { 4u64 } else { 2u64 })
+    if loca.1 < loca_need { return .None }
+
+    let .Some(asc) = ttf_i16(b, hhea.0 + 4) else { return .None }
+    let .Some(desc) = ttf_i16(b, hhea.0 + 6) else { return .None }
+    let .Some(nhm_u) = ttf_u16(b, hhea.0 + 34) else { return .None }
+    let num_hmetrics = nhm_u.to_u32()
+    if num_hmetrics == 0u32 || num_hmetrics > num_glyphs || hmtx.1 < num_hmetrics.to_u64() * 4u64 {
+        return .None
+    }
+
+    // Select best Unicode cmap subtable: prefer format 12, else format 4.
+    let .Some(nc_u) = ttf_u16(b, cmap.0 + 2) else { return .None }
+    let nc = std.num.min(nc_u.to_u64(), MAX_CMAP_SUBTABLES)
+    let best_off: u64 = 0
+    let best_len: u64 = 0
+    let best_fmt: u16 = 0
+    let best_rank: u32 = 0
+    for i in 0..nc {
+        let rec = cmap.0 + 4u64 + i * 8u64
+        if rec + 8u64 > cmap.0 + cmap.1 { break }
+        let .Some(pid) = ttf_u16(b, rec) else { break }
+        let .Some(eid) = ttf_u16(b, rec + 2) else { break }
+        let .Some(soff_u) = ttf_u32(b, rec + 4) else { break }
+        let soff = soff_u.to_u64()
+        if soff >= cmap.1 || cmap.1 - soff < 4u64 { continue }
+        let abs_o = cmap.0 + soff
+        let avail = cmap.1 - soff
+        let .Some(fmt) = ttf_u16(b, abs_o) else { continue }
+        let is_uni = pid == 0u16 || (pid == 3u16 && (eid == 1u16 || eid == 10u16))
+        if !is_uni { continue }
+        let rank: u32 = if fmt == 12u16 && avail >= 16u64 {
+            3u32
+        } else if fmt == 4u16 && avail >= 14u64 {
+            if pid == 3u16 { 2u32 } else { 1u32 }
+        } else {
+            0u32
+        }
+        if rank > best_rank {
+            best_rank = rank
+            best_off = abs_o
+            best_len = avail
+            best_fmt = fmt
+        }
+    }
+    if best_rank == 0u32 { return .None }
+
+    let weight: u16 = 400u16
+    let italic = false
+    let x_height = (upem.to_i32() * 5) / 10
+    let cap_height = (upem.to_i32() * 7) / 10
+    if os2.1 >= 72u64 {
+        if ttf_u16(b, os2.0 + 4) is .Some(w) {
+            if w >= 1u16 && w <= 1000u16 { weight = w }
+        }
+        if ttf_u16(b, os2.0 + 62) is .Some(fs) {
+            if (fs & 0x0001u16) != 0u16 || (fs & 0x0200u16) != 0u16 { italic = true }
+        }
+        if ttf_u16(b, os2.0) is .Some(ver) {
+            if ver >= 2u16 && os2.1 >= 90u64 {
+                if ttf_i16(b, os2.0 + 86) is .Some(xh) { if xh > 0 { x_height = xh } }
+                if ttf_i16(b, os2.0 + 88) is .Some(ch) { if ch > 0 { cap_height = ch } }
+            }
+        }
+    }
+    let is_mono = false
+    if post.1 >= 16u64 {
+        if ttf_u32(b, post.0 + 12) is .Some(fp) {
+            if fp != 0u32 { is_mono = true }
+        }
+    }
+
+    let family: Vec<u8> = []
+    let typo_family: Vec<u8> = []
+    if name_t.1 >= 6u64 {
+        let ncnt = std.num.min((ttf_u16(b, name_t.0 + 2) ?? 0u16).to_u64(), MAX_NAME_RECORDS)
+        let stro = (ttf_u16(b, name_t.0 + 4) ?? 0u16).to_u64()
+        let nend = name_t.0 + name_t.1
+        if name_t.0 + stro <= nend {
+            let sbase = name_t.0 + stro
+            for i in 0..ncnt {
+                let rec = name_t.0 + 6u64 + i * 12u64
+                if rec + 12u64 > nend { break }
+                let pid = ttf_u16(b, rec) ?? 0xffffu16
+                let eid = ttf_u16(b, rec + 2) ?? 0xffffu16
+                let nid = ttf_u16(b, rec + 6) ?? 0xffffu16
+                if nid != 1u16 && nid != 16u16 { continue }
+                let slen = (ttf_u16(b, rec + 8) ?? 0u16).to_u64()
+                let soff = (ttf_u16(b, rec + 10) ?? 0u16).to_u64()
+                if soff > nend - sbase || slen > (nend - sbase) - soff { continue }
+                let is_win_uni = pid == 3u16 && (eid == 1u16 || eid == 10u16)
+                let is_uni = pid == 0u16
+                let is_mac = pid == 1u16 && eid == 0u16
+                if !is_win_uni && !is_uni && !is_mac { continue }
+                let dec = decode_ttf_name_lower(b, sbase + soff, slen, !is_mac)
+                if dec.is_empty() { continue }
+                if nid == 16u16 && (typo_family.is_empty() || is_win_uni) {
+                    typo_family = move dec
+                } else if nid == 1u16 && (family.is_empty() || is_win_uni) {
+                    family = move dec
+                }
+            }
+        }
+    }
+    if !is_mono && (has_ascii_needle_lower(typo_family.view_of(), "mono") ||
+                    has_ascii_needle_lower(family.view_of(), "mono")) {
+        is_mono = true
+    }
+
+    // Optional legacy `kern` format 0 horizontal subtable.
+    let kern0_off: u64 = 0
+    let kern0_pairs: u32 = 0
+    if kern.1 >= 18u64 {
+        let kver = ttf_u16(b, kern.0) ?? 0xffffu16
+        let knt = ttf_u16(b, kern.0 + 2) ?? 0u16
+        if kver == 0u16 && knt >= 1u16 {
+            let so = kern.0 + 4u64
+            let cov = ttf_u16(b, so + 4) ?? 0u16
+            // Horizontal (bit 0 = 1), not cross-stream (bit 2 = 0), format 0 (high byte = 0).
+            if (cov & 0xff05u16) == 0x0001u16 && so + 14u64 <= kern.0 + kern.1 {
+                let np = (ttf_u16(b, so + 6) ?? 0u16).to_u32()
+                let avail = (kern.0 + kern.1) - (so + 14u64)
+                if np.to_u64() * 6u64 <= avail {
+                    kern0_off = so + 14u64
+                    kern0_pairs = np
+                }
+            }
+        }
+    }
+
+    let gpos_subs: Vec<GposPairSub> = []
+    if gpos.1 >= 10u64 {
+        parse_gpos_kern_subs(b, gpos.0, gpos.1, mut gpos_subs)
+    }
+
+    .Some(TtfFace {
+        data_off,
+        data_len: b.len,
+        upem,
+        loca_long,
+        num_glyphs,
+        num_hmetrics,
+        ascender: asc,
+        descender: desc,
+        x_height,
+        cap_height,
+        weight,
+        italic,
+        is_mono,
+        cmap_off: best_off,
+        cmap_len: best_len,
+        cmap_fmt: best_fmt,
+        hmtx_off: hmtx.0,
+        hmtx_len: hmtx.1,
+        loca_off: loca.0,
+        loca_len: loca.1,
+        glyf_off: glyf.0,
+        glyf_len: glyf.1,
+        kern0_off,
+        kern0_pairs,
+        gpos_subs: move gpos_subs,
+        family: move family,
+        typo_family: move typo_family,
+    })
+}
+
+priv fn ttf_glyph_id(b: [u8], face: TtfFace, cp: u32) -> u32 {
+    let co = face.cmap_off
+    let cend = co + face.cmap_len
+    if cend > b.len { return 0u32 }
+    if face.cmap_fmt == 4u16 {
+        if cp > 0xffffu32 || face.cmap_len < 14u64 { return 0u32 }
+        let seg_x2 = (ttf_u16(b, co + 6) ?? 0u16).to_u64()
+        let seg_cnt = seg_x2 >> 1
+        if seg_cnt == 0u64 || 16u64 + seg_cnt * 8u64 > face.cmap_len { return 0u32 }
+        let end_off = co + 14u64
+        let start_off = end_off + seg_cnt * 2u64 + 2u64
+        let delta_off = start_off + seg_cnt * 2u64
+        let range_off = delta_off + seg_cnt * 2u64
+        let lo: u64 = 0
+        let hi = seg_cnt
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let ec = (ttf_u16(b, end_off + mid * 2u64) ?? 0u16).to_u32()
+            if ec < cp { lo = mid + 1 } else { hi = mid }
+        }
+        if lo >= seg_cnt { return 0u32 }
+        let sc = (ttf_u16(b, start_off + lo * 2u64) ?? 0xffffu16).to_u32()
+        let ec = (ttf_u16(b, end_off + lo * 2u64) ?? 0u16).to_u32()
+        if cp < sc || cp > ec { return 0u32 }
+        let delta = (ttf_u16(b, delta_off + lo * 2u64) ?? 0u16).to_u32()
+        let ro_pos = range_off + lo * 2u64
+        let ro = (ttf_u16(b, ro_pos) ?? 0u16).to_u64()
+        let gid = if ro == 0u64 {
+            (cp + delta) & 0xffffu32
+        } else {
+            let idx_pos = ro_pos.saturating_add(ro).saturating_add((cp - sc).to_u64() * 2u64)
+            if idx_pos + 2u64 > cend { return 0u32 }
+            let raw = (ttf_u16(b, idx_pos) ?? 0u16).to_u32()
+            if raw == 0u32 { 0u32 } else { (raw + delta) & 0xffffu32 }
+        }
+        if gid < face.num_glyphs { gid } else { 0u32 }
+    } else if face.cmap_fmt == 12u16 {
+        if face.cmap_len < 16u64 { return 0u32 }
+        let ng = (ttf_u32(b, co + 12) ?? 0u32).to_u64()
+        if ng > (face.cmap_len - 16u64) / 12u64 { return 0u32 }
+        let lo: u64 = 0
+        let hi = ng
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let rec = co + 16u64 + mid * 12u64
+            let ec = ttf_u32(b, rec + 4) ?? 0u32
+            if ec < cp { lo = mid + 1 } else { hi = mid }
+        }
+        if lo >= ng { return 0u32 }
+        let rec = co + 16u64 + lo * 12u64
+        let sc = ttf_u32(b, rec) ?? 0xffff_ffffu32
+        let ec = ttf_u32(b, rec + 4) ?? 0u32
+        let sg = ttf_u32(b, rec + 8) ?? 0u32
+        if cp < sc || cp > ec { return 0u32 }
+        let gid = sg.saturating_add(cp - sc)
+        if gid < face.num_glyphs { gid } else { 0u32 }
+    } else {
+        0u32
+    }
+}
+
+priv fn ttf_advance_width(b: [u8], face: TtfFace, gid: u32) -> u32 {
+    if face.num_hmetrics == 0u32 { return 0u32 }
+    let idx = if gid < face.num_hmetrics { gid } else { face.num_hmetrics - 1u32 }
+    let off = face.hmtx_off + idx.to_u64() * 4u64
+    if off + 2u64 > face.hmtx_off + face.hmtx_len || off + 2u64 > b.len { return 0u32 }
+    (ttf_u16(b, off) ?? 0u16).to_u32()
+}
+
+@inline
+priv fn gpos_val_rec_len(vf: u16) -> u64 {
+    let m = vf & 0xffu16
+    let c: u64 = 0
+    let bit: u16 = 1u16
+    for _ in 0..8u64 {
+        if (m & bit) != 0u16 { c += 2u64 }
+        bit = bit << 1
+    }
+    c
+}
+
+priv fn gpos_coverage_index(b: [u8], cov_off: u64, gid: u32) -> Option<u64> {
+    if gid > 0xffffu32 { return .None }
+    let .Some(fmt) = ttf_u16(b, cov_off) else { return .None }
+    let .Some(cnt_u) = ttf_u16(b, cov_off + 2) else { return .None }
+    let cnt = cnt_u.to_u64()
+    if fmt == 1u16 {
+        if cov_off + 4u64 > b.len || cnt > (b.len - (cov_off + 4u64)) / 2u64 { return .None }
+        let lo: u64 = 0
+        let hi = cnt
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let g = (ttf_u16(b, cov_off + 4u64 + mid * 2u64) ?? 0u16).to_u32()
+            if g < gid { lo = mid + 1 }
+            else if g > gid { hi = mid }
+            else { return .Some(mid) }
+        }
+        .None
+    } else if fmt == 2u16 {
+        if cov_off + 4u64 > b.len || cnt > (b.len - (cov_off + 4u64)) / 6u64 { return .None }
+        let lo: u64 = 0
+        let hi = cnt
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let rec = cov_off + 4u64 + mid * 6u64
+            let sg = (ttf_u16(b, rec) ?? 0u16).to_u32()
+            let eg = (ttf_u16(b, rec + 2) ?? 0u16).to_u32()
+            if gid < sg { hi = mid }
+            else if gid > eg { lo = mid + 1 }
+            else {
+                let sci = (ttf_u16(b, rec + 4) ?? 0u16).to_u64()
+                return .Some(sci + (gid - sg).to_u64())
+            }
+        }
+        .None
+    } else {
+        .None
+    }
+}
+
+priv fn gpos_class_of(b: [u8], cd_off: u64, gid: u32) -> u64 {
+    if gid > 0xffffu32 { return 0u64 }
+    let .Some(fmt) = ttf_u16(b, cd_off) else { return 0u64 }
+    if fmt == 1u16 {
+        let .Some(sg_u) = ttf_u16(b, cd_off + 2) else { return 0u64 }
+        let .Some(cnt_u) = ttf_u16(b, cd_off + 4) else { return 0u64 }
+        let sg = sg_u.to_u32()
+        let cnt = cnt_u.to_u32()
+        if gid < sg || gid - sg >= cnt { return 0u64 }
+        let off = cd_off + 6u64 + (gid - sg).to_u64() * 2u64
+        (ttf_u16(b, off) ?? 0u16).to_u64()
+    } else if fmt == 2u16 {
+        let .Some(cnt_u) = ttf_u16(b, cd_off + 2) else { return 0u64 }
+        let cnt = cnt_u.to_u64()
+        if cd_off + 4u64 > b.len || cnt > (b.len - (cd_off + 4u64)) / 6u64 { return 0u64 }
+        let lo: u64 = 0
+        let hi = cnt
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let rec = cd_off + 4u64 + mid * 6u64
+            let sg = (ttf_u16(b, rec) ?? 0u16).to_u32()
+            let eg = (ttf_u16(b, rec + 2) ?? 0u16).to_u32()
+            if gid < sg { hi = mid }
+            else if gid > eg { lo = mid + 1 }
+            else { return (ttf_u16(b, rec + 4) ?? 0u16).to_u64() }
+        }
+        0u64
+    } else {
+        0u64
+    }
+}
+
+priv fn gpos_pair_sub_kern(b: [u8], so: u64, g1: u32, g2: u32) -> Option<i32> {
+    let .Some(fmt) = ttf_u16(b, so) else { return .None }
+    let .Some(cov_rel) = ttf_u16(b, so + 2) else { return .None }
+    let .Some(vf1) = ttf_u16(b, so + 4) else { return .None }
+    let .Some(vf2) = ttf_u16(b, so + 6) else { return .None }
+    let .Some(ci) = gpos_coverage_index(b, so + cov_rel.to_u64(), g1) else { return .None }
+    let vr1 = gpos_val_rec_len(vf1)
+    let vr2 = gpos_val_rec_len(vf2)
+    let has_xadv = (vf1 & 0x0004u16) != 0u16
+    let xadv_off = gpos_val_rec_len(vf1 & 0x0003u16)
+    if fmt == 1u16 {
+        let .Some(ps_cnt) = ttf_u16(b, so + 8) else { return .None }
+        if ci >= ps_cnt.to_u64() { return .None }
+        let .Some(ps_rel) = ttf_u16(b, so + 10u64 + ci * 2u64) else { return .None }
+        let ps = so + ps_rel.to_u64()
+        let .Some(pv_cnt_u) = ttf_u16(b, ps) else { return .None }
+        let pv_cnt = pv_cnt_u.to_u64()
+        let stride = 2u64 + vr1 + vr2
+        if ps + 2u64 > b.len || pv_cnt > (b.len - (ps + 2u64)) / stride { return .None }
+        let lo: u64 = 0
+        let hi = pv_cnt
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let rec = ps + 2u64 + mid * stride
+            let sg = (ttf_u16(b, rec) ?? 0u16).to_u32()
+            if sg < g2 { lo = mid + 1 }
+            else if sg > g2 { hi = mid }
+            else {
+                let v = if has_xadv { ttf_i16(b, rec + 2u64 + xadv_off) ?? 0i32 } else { 0i32 }
+                return .Some(v)
+            }
+        }
+        .None
+    } else if fmt == 2u16 {
+        let .Some(cd1_rel) = ttf_u16(b, so + 8) else { return .None }
+        let .Some(cd2_rel) = ttf_u16(b, so + 10) else { return .None }
+        let .Some(c1_cnt) = ttf_u16(b, so + 12) else { return .None }
+        let .Some(c2_cnt) = ttf_u16(b, so + 14) else { return .None }
+        let c1 = gpos_class_of(b, so + cd1_rel.to_u64(), g1)
+        let c2 = gpos_class_of(b, so + cd2_rel.to_u64(), g2)
+        if c1 >= c1_cnt.to_u64() || c2 >= c2_cnt.to_u64() { return .None }
+        let stride = vr1 + vr2
+        let idx = c1.saturating_mul(c2_cnt.to_u64()).saturating_add(c2)
+        let base = so + 16u64
+        if base > b.len || (stride > 0u64 && idx >= (b.len - base) / stride) { return .None }
+        let rec = base + idx * stride
+        let v = if has_xadv { ttf_i16(b, rec + xadv_off) ?? 0i32 } else { 0i32 }
+        .Some(v)
+    } else {
+        .None
+    }
+}
+
+priv fn gpos_single_sub_adj(b: [u8], so: u64, gid: u32) -> Option<(i32, i32)> {
+    let .Some(fmt) = ttf_u16(b, so) else { return .None }
+    let .Some(cov_rel) = ttf_u16(b, so + 2) else { return .None }
+    let .Some(vf) = ttf_u16(b, so + 4) else { return .None }
+    let .Some(ci) = gpos_coverage_index(b, so + cov_rel.to_u64(), gid) else { return .None }
+    let vr = gpos_val_rec_len(vf)
+    let rec = if fmt == 1u16 {
+        so + 6u64
+    } else if fmt == 2u16 {
+        let .Some(cnt) = ttf_u16(b, so + 6) else { return .None }
+        if ci >= cnt.to_u64() { return .None }
+        let base = so + 8u64
+        if base > b.len || (vr > 0u64 && ci >= (b.len - base) / vr) { return .None }
+        base + ci * vr
+    } else {
+        return .None
+    }
+    if rec > b.len || vr > b.len - rec { return .None }
+    let xp = if (vf & 0x0001u16) != 0u16 { ttf_i16(b, rec) ?? 0i32 } else { 0i32 }
+    let xa = if (vf & 0x0004u16) != 0u16 {
+        ttf_i16(b, rec + gpos_val_rec_len(vf & 0x0003u16)) ?? 0i32
+    } else {
+        0i32
+    }
+    .Some((xp, xa))
+}
+
+priv fn ttf_single_pos(b: [u8], face: TtfFace, gid: u32) -> (i32, i32) {
+    if face.gpos_subs.is_empty() { return (0i32, 0i32) }
+    let xp: i32 = 0
+    let xa: i32 = 0
+    let matched_lookup: Option<u16> = .None
+    for sub in face.gpos_subs {
+        if !sub.is_single || matched_lookup == .Some(sub.lookup_id) { continue }
+        if gpos_single_sub_adj(b, sub.off, gid) is .Some((dxp, dxa)) {
+            xp = xp.saturating_add(dxp)
+            xa = xa.saturating_add(dxa)
+            matched_lookup = .Some(sub.lookup_id)
+        }
+    }
+    (xp, xa)
+}
+
+priv fn ttf_kern_pair(b: [u8], face: TtfFace, g1: u32, g2: u32) -> i32 {
+    if !face.gpos_subs.is_empty() {
+        let total: i32 = 0
+        let matched_lookup: Option<u16> = .None
+        for sub in face.gpos_subs {
+            if sub.is_single || matched_lookup == .Some(sub.lookup_id) { continue }
+            if gpos_pair_sub_kern(b, sub.off, g1, g2) is .Some(v) {
+                total = total.saturating_add(v)
+                matched_lookup = .Some(sub.lookup_id)
+            }
+        }
+        return total
+    }
+    if face.kern0_pairs > 0u32 && g1 <= 0xffffu32 && g2 <= 0xffffu32 {
+        let key = (g1 << 16) | g2
+        let lo: u64 = 0
+        let hi = face.kern0_pairs.to_u64()
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1)
+            let rec = face.kern0_off + mid * 6u64
+            let k = ttf_u32(b, rec) ?? 0u32
+            if k < key { lo = mid + 1 }
+            else if k > key { hi = mid }
+            else { return ttf_i16(b, rec + 4u64) ?? 0i32 }
+        }
+    }
+    0i32
+}
+
+priv fn ttf_glyph_range(b: [u8], face: TtfFace, gid: u32) -> Option<(u64, u64)> {
+    if gid >= face.num_glyphs { return .None }
+    let gi = gid.to_u64()
+    let (o0, o1): (u64, u64) = if face.loca_long {
+        let p = face.loca_off + gi * 4u64
+        if p + 8u64 > face.loca_off + face.loca_len { return .None }
+        ((ttf_u32(b, p) ?? 0u32).to_u64(), (ttf_u32(b, p + 4u64) ?? 0u32).to_u64())
+    } else {
+        let p = face.loca_off + gi * 2u64
+        if p + 4u64 > face.loca_off + face.loca_len { return .None }
+        ((ttf_u16(b, p) ?? 0u16).to_u64() * 2u64, (ttf_u16(b, p + 2u64) ?? 0u16).to_u64() * 2u64)
+    }
+    if o1 <= o0 || o1 > face.glyf_len { return .None }
+    let start = face.glyf_off + o0
+    let end = face.glyf_off + o1
+    if end > b.len || end - start < 10u64 { return .None }
+    .Some((start, end))
+}
+
+priv fn ttf_emit_simple_glyph(
+    b: [u8], start: u64, end: u64, n_contours: u64, tf: Transform,
+    mut path_commands: u64, mut out: PathBuf,
+) -> bool {
+    if n_contours == 0u64 || n_contours > MAX_GLYPH_CONTOURS { return true }
+    let ends_off = start + 10u64
+    if ends_off + n_contours * 2u64 + 2u64 > end { return true }
+    let last_pt = (ttf_u16(b, ends_off + (n_contours - 1u64) * 2u64) ?? 0u16).to_u64()
+    let n_pts = last_pt + 1u64
+    if n_pts > MAX_GLYPH_POINTS { return true }
+    let ins_len = (ttf_u16(b, ends_off + n_contours * 2u64) ?? 0u16).to_u64()
+    let pos = ends_off + n_contours * 2u64 + 2u64
+    if ins_len > end - pos { return true }
+    pos += ins_len
+
+    let flags: Vec<u8> = Vec.with_capacity<u8>(n_pts)
+    while flags.len() < n_pts {
+        if pos >= end { return true }
+        let fl = b[pos]
+        pos += 1u64
+        flags.push(fl)
+        if (fl & 0x08u8) != 0u8 {
+            if pos >= end { return true }
+            let rep = b[pos].to_u64()
+            pos += 1u64
+            let rem = n_pts - flags.len()
+            let take = std.num.min(rep, rem)
+            for _ in 0..take { flags.push(fl) }
+        }
+    }
+
+    let xs: Vec<i32> = Vec.with_capacity<i32>(n_pts)
+    let cur_x: i32 = 0
+    for i in 0..n_pts {
+        let fl = flags[i]
+        let short_x = (fl & 0x02u8) != 0u8
+        let same_or_pos = (fl & 0x10u8) != 0u8
+        if short_x {
+            if pos >= end { return true }
+            let d = b[pos].to_i32()
+            pos += 1u64
+            cur_x = if same_or_pos { cur_x.saturating_add(d) } else { cur_x.saturating_sub(d) }
+        } else if !same_or_pos {
+            if pos + 2u64 > end { return true }
+            let d = ttf_i16(b, pos) ?? 0i32
+            pos += 2u64
+            cur_x = cur_x.saturating_add(d)
+        }
+        xs.push(cur_x)
+    }
+
+    let ys: Vec<i32> = Vec.with_capacity<i32>(n_pts)
+    let cur_y: i32 = 0
+    for i in 0..n_pts {
+        let fl = flags[i]
+        let short_y = (fl & 0x04u8) != 0u8
+        let same_or_pos = (fl & 0x20u8) != 0u8
+        if short_y {
+            if pos >= end { return true }
+            let d = b[pos].to_i32()
+            pos += 1u64
+            cur_y = if same_or_pos { cur_y.saturating_add(d) } else { cur_y.saturating_sub(d) }
+        } else if !same_or_pos {
+            if pos + 2u64 > end { return true }
+            let d = ttf_i16(b, pos) ?? 0i32
+            pos += 2u64
+            cur_y = cur_y.saturating_add(d)
+        }
+        ys.push(cur_y)
+    }
+
+    // Charge upper bound of emitted path commands (at most n_pts + 2 * n_contours).
+    let est = n_pts.saturating_add(n_contours.saturating_mul(2u64))
+    if !charge_path_commands(mut path_commands, est) { return false }
+    if out.cmds.len().saturating_add(est) > MAX_PATH_COMMANDS { return false }
+
+    let c_start: u64 = 0
+    for ci in 0..n_contours {
+        let c_end = (ttf_u16(b, ends_off + ci * 2u64) ?? 0u16).to_u64()
+        if c_end < c_start || c_end >= n_pts { break }
+        let clen = c_end - c_start + 1u64
+        if clen >= 2u64 {
+            let first_on = (flags[c_start] & 0x01u8) != 0u8
+            let last_on = (flags[c_end] & 0x01u8) != 0u8
+            let (sx, sy, start_k): (f64, f64, u64) = if first_on {
+                (xs[c_start].to_f64(), ys[c_start].to_f64(), 1u64)
+            } else if last_on {
+                (xs[c_end].to_f64(), ys[c_end].to_f64(), 0u64)
+            } else {
+                (
+                    (xs[c_start].to_f64() + xs[c_end].to_f64()) * 0.5,
+                    (ys[c_start].to_f64() + ys[c_end].to_f64()) * 0.5,
+                    0u64,
+                )
+            }
+            let sp = tf.apply(sx, sy)
+            out.move_to(sp.x, sp.y)
+            let has_off = false
+            let ox = 0.0
+            let oy = 0.0
+            for k in start_k..clen {
+                let pi = c_start + k
+                let px = xs[pi].to_f64()
+                let py = ys[pi].to_f64()
+                let on = (flags[pi] & 0x01u8) != 0u8
+                if on {
+                    let tp = tf.apply(px, py)
+                    if has_off {
+                        let cp = tf.apply(ox, oy)
+                        out.quad_to(cp.x, cp.y, tp.x, tp.y)
+                        has_off = false
+                    } else {
+                        out.line_to(tp.x, tp.y)
+                    }
+                } else if has_off {
+                    let mx = (ox + px) * 0.5
+                    let my = (oy + py) * 0.5
+                    let cp = tf.apply(ox, oy)
+                    let mp = tf.apply(mx, my)
+                    out.quad_to(cp.x, cp.y, mp.x, mp.y)
+                    ox = px
+                    oy = py
+                } else {
+                    ox = px
+                    oy = py
+                    has_off = true
+                }
+            }
+            if has_off {
+                let cp = tf.apply(ox, oy)
+                out.quad_to(cp.x, cp.y, sp.x, sp.y)
+            }
+            out.close()
+        }
+        c_start = c_end + 1u64
+    }
+    true
+}
+
+priv fn ttf_emit_glyph(
+    b: [u8], face: TtfFace, gid: u32, tf: Transform, depth: u64,
+    mut comp_visits: u64, mut path_commands: u64, mut out: PathBuf,
+) -> bool {
+    if depth > MAX_COMPOSITE_DEPTH || !tf.is_finite() { return true }
+    if comp_visits >= MAX_COMPOSITE_VISITS_PER_GLYPH { return true }
+    comp_visits += 1u64
+    let .Some((start, end)) = ttf_glyph_range(b, face, gid) else { return true }
+    let .Some(nc) = ttf_i16(b, start) else { return true }
+    if nc == 0i32 { return true }
+    if nc > 0i32 {
+        return ttf_emit_simple_glyph(b, start, end, nc.to_u64(), tf, mut path_commands, mut out)
+    }
+    // Composite glyph (nc < 0).
+    if depth >= MAX_COMPOSITE_DEPTH { return true }
+    let pos = start + 10u64
+    let parts: u64 = 0
+    while parts < MAX_COMPOSITE_PARTS && pos + 4u64 <= end {
+        parts += 1u64
+        let fl = ttf_u16(b, pos) ?? 0u16
+        let cgid = (ttf_u16(b, pos + 2u64) ?? 0u16).to_u32()
+        pos += 4u64
+        let words = (fl & 0x0001u16) != 0u16
+        let args_xy = (fl & 0x0002u16) != 0u16
+        let (dx, dy): (f64, f64) = if words {
+            if pos + 4u64 > end { break }
+            let a1 = if args_xy { (ttf_i16(b, pos) ?? 0i32).to_f64() } else { 0.0 }
+            let a2 = if args_xy { (ttf_i16(b, pos + 2u64) ?? 0i32).to_f64() } else { 0.0 }
+            pos += 4u64
+            (a1, a2)
+        } else {
+            if pos + 2u64 > end { break }
+            let b1 = (ttf_u8(b, pos) ?? 0u8).to_i32()
+            let b2 = (ttf_u8(b, pos + 1u64) ?? 0u8).to_i32()
+            pos += 2u64
+            if args_xy {
+                let s1 = if b1 >= 128i32 { b1 - 256i32 } else { b1 }
+                let s2 = if b2 >= 128i32 { b2 - 256i32 } else { b2 }
+                (s1.to_f64(), s2.to_f64())
+            } else {
+                (0.0, 0.0)
+            }
+        }
+        let ca = 1.0
+        let cb = 0.0
+        let cc = 0.0
+        let cd = 1.0
+        if (fl & 0x0008u16) != 0u16 {
+            if pos + 2u64 > end { break }
+            let s = (ttf_i16(b, pos) ?? 16384i32).to_f64() / 16384.0
+            pos += 2u64
+            ca = s; cd = s
+        } else if (fl & 0x0040u16) != 0u16 {
+            if pos + 4u64 > end { break }
+            ca = (ttf_i16(b, pos) ?? 16384i32).to_f64() / 16384.0
+            cd = (ttf_i16(b, pos + 2u64) ?? 16384i32).to_f64() / 16384.0
+            pos += 4u64
+        } else if (fl & 0x0080u16) != 0u16 {
+            if pos + 8u64 > end { break }
+            ca = (ttf_i16(b, pos) ?? 16384i32).to_f64() / 16384.0
+            cb = (ttf_i16(b, pos + 2u64) ?? 0i32).to_f64() / 16384.0
+            cc = (ttf_i16(b, pos + 4u64) ?? 0i32).to_f64() / 16384.0
+            cd = (ttf_i16(b, pos + 6u64) ?? 16384i32).to_f64() / 16384.0
+            pos += 8u64
+        }
+        let (tx, ty) = if (fl & 0x0800u16) != 0u16 && (fl & 0x1000u16) == 0u16 {
+            // SCALED_COMPONENT_OFFSET
+            (dx * ca + dy * cc, dx * cb + dy * cd)
+        } else {
+            (dx, dy)
+        }
+        if !charge_path_commands(mut path_commands, 1u64) { return false }
+        if cgid != gid && cgid < face.num_glyphs {
+            let ctf = tf_mul(tf, Transform { a: ca, b: cb, c: cc, d: cd, e: tx, f: ty })
+            if !ttf_emit_glyph(b, face, cgid, ctf, depth + 1u64, mut comp_visits, mut path_commands, mut out) {
+                return false
+            }
+        }
+        if (fl & 0x0020u16) == 0u16 { break }
+    }
+    true
+}
+
+// --- Font matching & CSS text-property parsing ---
+
+priv fn bytes_eq_lower_slice(raw: [u8], lower: [u8]) -> bool {
+    if raw.len != lower.len { return false }
+    for i in 0..raw.len {
+        let c = raw[i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != lower[i] { return false }
+    }
+    true
+}
+
+priv fn weight_match_score(face_w: u16, want_w: u16, face_it: bool, want_it: bool) -> u32 {
+    let it_pen: u32 = if face_it == want_it { 0u32 } else { 10_000u32 }
+    if face_w == want_w { return it_pen }
+    let fw = face_w.to_i32()
+    let ww = want_w.to_i32()
+    let d = if fw > ww { (fw - ww).to_u32() } else { (ww - fw).to_u32() }
+    // CSS Fonts 3 directional tie-break: 400 prefers 500, <400 prefers lighter, >500 prefers heavier.
+    let dir_pen: u32 = if ww == 400i32 && fw == 500i32 {
+        0u32
+    } else if ww == 500i32 && fw == 400i32 {
+        0u32
+    } else if ww < 400i32 && fw > ww {
+        2000u32
+    } else if ww > 500i32 && fw < ww {
+        2000u32
+    } else {
+        0u32
+    }
+    it_pen + dir_pen + d
+}
+
+priv fn pick_best_face(fs: FontSet, fam_data: [u8], fam_span: Span, weight: u16, italic: bool) -> Option<u64> {
+    if fs.faces.is_empty() { return .None }
+    if !fam_span.is_empty() && fam_span.end <= fam_data.len {
+        let i = fam_span.start
+        let end = fam_span.end
+        let entries: u64 = 0
+        while i < end && entries < 16u64 {
+            let cs = i
+            while i < end && fam_data[i] != ',' { i += 1u64 }
+            let ce = i
+            if i < end { i += 1u64 }
+            entries += 1u64
+            let t = trim_span(fam_data, Span { start: cs, end: ce })
+            if t.len() >= 2u64 && ((fam_data[t.start] == '"' && fam_data[t.end - 1] == '"') ||
+                                   (fam_data[t.start] == '\'' && fam_data[t.end - 1] == '\'')) {
+                t = trim_span(fam_data, Span { start: t.start + 1u64, end: t.end - 1u64 })
+            }
+            if t.is_empty() { continue }
+            let raw = fam_data[t.start..t.end]
+            let want_mono = span_eq_ascii_lower(fam_data, t, "monospace") ||
+                            span_eq_ascii_lower(fam_data, t, "ui-monospace")
+            let want_sans = span_eq_ascii_lower(fam_data, t, "sans-serif") ||
+                            span_eq_ascii_lower(fam_data, t, "system-ui") ||
+                            span_eq_ascii_lower(fam_data, t, "ui-sans-serif")
+            let best_i: Option<u64> = .None
+            let best_sc: u32 = std.u32.MAX
+            for fi in 0..fs.faces.len() {
+                let f = fs.faces[fi]
+                let matches = if want_mono {
+                    f.is_mono
+                } else if want_sans {
+                    !f.is_mono && (bytes_eq_lower_slice(b"mona sans", f.typo_family.view_of()) ||
+                                   bytes_eq_lower_slice(b"mona sans", f.family.view_of()))
+                } else {
+                    bytes_eq_lower_slice(raw, f.typo_family.view_of()) ||
+                    bytes_eq_lower_slice(raw, f.family.view_of())
+                }
+                if matches {
+                    let sc = weight_match_score(f.weight, weight, f.italic, italic)
+                    if sc < best_sc { best_sc = sc; best_i = .Some(fi) }
+                }
+            }
+            if best_i is .Some { return best_i }
+        }
+    }
+    // Fallback: prefer Mona Sans (or any non-mono face) matching requested weight, else any face.
+    let best_i: u64 = 0
+    let best_sc: u32 = std.u32.MAX
+    for fi in 0..fs.faces.len() {
+        let f = fs.faces[fi]
+        let is_mona = bytes_eq_lower_slice(b"mona sans", f.typo_family.view_of()) ||
+                      bytes_eq_lower_slice(b"mona sans", f.family.view_of())
+        let fam_pen: u32 = if is_mona { 0u32 } else if !f.is_mono { 50_000u32 } else { 100_000u32 }
+        let sc = fam_pen + weight_match_score(f.weight, weight, f.italic, italic)
+        if sc < best_sc { best_sc = sc; best_i = fi }
+    }
+    .Some(best_i)
+}
+
+priv fn parse_text_length(data: [u8], raw: Span, ref_len: f64, font_size: f64, fallback: f64) -> f64 {
+    let s = trim_span(data, raw)
+    let .Some(pair) = parse_f64_at(data, s.start, s.end) else { return fallback }
+    let rest = trim_span(data, Span { start: pair.1, end: s.end })
+    if rest.len() == 2u64 {
+        let u = std.bytes.load_u16_le(data, rest.start) | 0x2020u16
+        if u == 0x6d65u16 {
+            let v = pair.0 * font_size
+            return if v.is_finite() { v } else { fallback }
+        }
+        if u == 0x7865u16 {
+            let v = pair.0 * font_size * 0.5
+            return if v.is_finite() { v } else { fallback }
+        }
+    } else if rest.len() == 3u64 && span_eq_ascii_lower(data, rest, "rem") {
+        let v = pair.0 * DEFAULT_FONT_SIZE
+        return if v.is_finite() { v } else { fallback }
+    }
+    parse_length(data, s, ref_len, fallback)
+}
+
+priv fn parse_font_size_val(data: [u8], v: Span, parent_sz: f64) -> Option<f64> {
+    if span_eq_ascii_lower(data, v, "xx-small") { return .Some(DEFAULT_FONT_SIZE * 0.6) }
+    if span_eq_ascii_lower(data, v, "x-small") { return .Some(DEFAULT_FONT_SIZE * 0.75) }
+    if span_eq_ascii_lower(data, v, "small") { return .Some(DEFAULT_FONT_SIZE * (8.0 / 9.0)) }
+    if span_eq_ascii_lower(data, v, "medium") { return .Some(DEFAULT_FONT_SIZE) }
+    if span_eq_ascii_lower(data, v, "large") { return .Some(DEFAULT_FONT_SIZE * 1.2) }
+    if span_eq_ascii_lower(data, v, "x-large") { return .Some(DEFAULT_FONT_SIZE * 1.5) }
+    if span_eq_ascii_lower(data, v, "xx-large") { return .Some(DEFAULT_FONT_SIZE * 2.0) }
+    if span_eq_ascii_lower(data, v, "smaller") { return .Some(parent_sz / 1.2) }
+    if span_eq_ascii_lower(data, v, "larger") { return .Some(parent_sz * 1.2) }
+    let sz = parse_text_length(data, v, parent_sz, parent_sz, std.f64.NAN)
+    if sz.is_finite() && sz >= 0.0 { .Some(clamp_f64(sz, 0.0, 16384.0)) } else { .None }
+}
+
+priv fn parse_font_weight_val(data: [u8], v: Span, parent_w: u16) -> Option<u16> {
+    if span_eq_ascii_lower(data, v, "normal") { return .Some(400u16) }
+    if span_eq_ascii_lower(data, v, "bold") { return .Some(700u16) }
+    if span_eq_ascii_lower(data, v, "bolder") {
+        return .Some(if parent_w < 400u16 { 400u16 } else if parent_w < 600u16 { 700u16 } else { 900u16 })
+    }
+    if span_eq_ascii_lower(data, v, "lighter") {
+        return .Some(if parent_w < 600u16 { 100u16 } else if parent_w < 800u16 { 400u16 } else { 700u16 })
+    }
+    let n = parse_f64_span(data, v, std.f64.NAN)
+    if n.is_finite() && n >= 1.0 && n <= 1000.0 {
+        .Some(std.f64.floor(n + 0.5).to_u16())
+    } else {
+        .None
+    }
+}
+
+priv fn parse_dominant_baseline(data: [u8], v: Span) -> Option<DominantBaseline> {
+    if span_eq_ascii_lower(data, v, "auto") || span_eq_ascii_lower(data, v, "alphabetic") ||
+       span_eq_ascii_lower(data, v, "baseline") {
+        .Some(.Auto)
+    } else if span_eq_ascii_lower(data, v, "middle") {
+        .Some(.Middle)
+    } else if span_eq_ascii_lower(data, v, "central") {
+        .Some(.Central)
+    } else if span_eq_ascii_lower(data, v, "hanging") {
+        .Some(.Hanging)
+    } else if span_eq_ascii_lower(data, v, "text-before-edge") || span_eq_ascii_lower(data, v, "text-top") ||
+              span_eq_ascii_lower(data, v, "before-edge") {
+        .Some(.TextBeforeEdge)
+    } else if span_eq_ascii_lower(data, v, "text-after-edge") || span_eq_ascii_lower(data, v, "text-bottom") ||
+              span_eq_ascii_lower(data, v, "after-edge") {
+        .Some(.TextAfterEdge)
+    } else if span_eq_ascii_lower(data, v, "mathematical") {
+        .Some(.Mathematical)
+    } else if span_eq_ascii_lower(data, v, "ideographic") {
+        .Some(.Ideographic)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_text_decoration(data: [u8], v: Span) -> u8 {
+    if span_eq_ascii_lower(data, v, "none") { return 0u8 }
+    let mask: u8 = 0u8
+    let i = v.start
+    while i < v.end {
+        i = skip_ws(data, i, v.end)
+        let ts = i
+        while i < v.end && !is_xml_ws(data[i]) { i += 1u64 }
+        let tok = Span { start: ts, end: i }
+        if span_eq_ascii_lower(data, tok, "underline") { mask |= 1u8 }
+        else if span_eq_ascii_lower(data, tok, "line-through") { mask |= 2u8 }
+        else if span_eq_ascii_lower(data, tok, "overline") { mask |= 4u8 }
+    }
+    mask
+}
+
+priv fn parse_baseline_shift(data: [u8], v: Span, font_size: f64) -> f64 {
+    if span_eq_ascii_lower(data, v, "baseline") { return 0.0 }
+    if span_eq_ascii_lower(data, v, "sub") { return -font_size * 0.2 }
+    if span_eq_ascii_lower(data, v, "super") { return font_size * 0.4 }
+    parse_text_length(data, v, font_size, font_size, 0.0)
+}
+
+priv fn parse_text_len_list(data: [u8], attrs: [XmlAttr], name: str, ref_len: f64, font_size: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let .Some(raw) = find_attr(data, attrs, name) else { return out }
+    let s = trim_span(data, raw)
+    let i = s.start
+    while i < s.end && out.len() < MAX_TEXT_POS_LIST {
+        while i < s.end && (is_xml_ws(data[i]) || data[i] == ',') { i += 1u64 }
+        if i >= s.end { break }
+        let ts = i
+        while i < s.end && !is_xml_ws(data[i]) && data[i] != ',' { i += 1u64 }
+        let v = parse_text_length(data, Span { start: ts, end: i }, ref_len, font_size, std.f64.NAN)
+        if v.is_finite() { out.push(v) } else { break }
+    }
+    out
+}
+
+priv fn parse_text_num_list(data: [u8], attrs: [XmlAttr], name: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let .Some(raw) = find_attr(data, attrs, name) else { return out }
+    let s = trim_span(data, raw)
+    let i = s.start
+    while i < s.end && out.len() < MAX_TEXT_POS_LIST {
+        while i < s.end && (is_xml_ws(data[i]) || data[i] == ',') { i += 1u64 }
+        if i >= s.end { break }
+        let .Some(pair) = parse_f64_at(data, i, s.end) else { break }
+        if !pair.0.is_finite() { break }
+        out.push(pair.0)
+        i = pair.1
+    }
+    out
+}
+
+priv fn decode_utf8_next(b: [u8], mut pos: u64) -> Option<u32> {
+    if pos >= b.len { return .None }
+    let b0 = b[pos]
+    if b0 < 0x80u8 {
+        pos += 1u64
+        return .Some(b0.to_u32())
+    }
+    if (b0 & 0xe0u8) == 0xc0u8 && pos + 2u64 <= b.len {
+        let b1 = b[pos + 1u64]
+        if (b1 & 0xc0u8) == 0x80u8 {
+            let cp = ((b0 & 0x1fu8).to_u32() << 6) | (b1 & 0x3fu8).to_u32()
+            pos += 2u64
+            return .Some(if cp >= 0x80u32 { cp } else { 0xfffdu32 })
+        }
+    } else if (b0 & 0xf0u8) == 0xe0u8 && pos + 3u64 <= b.len {
+        let b1 = b[pos + 1u64]
+        let b2 = b[pos + 2u64]
+        if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 {
+            let cp = ((b0 & 0x0fu8).to_u32() << 12) | ((b1 & 0x3fu8).to_u32() << 6) | (b2 & 0x3fu8).to_u32()
+            pos += 3u64
+            return .Some(if cp >= 0x800u32 && !(cp >= 0xd800u32 && cp <= 0xdfffu32) { cp } else { 0xfffdu32 })
+        }
+    } else if (b0 & 0xf8u8) == 0xf0u8 && pos + 4u64 <= b.len {
+        let b1 = b[pos + 1u64]
+        let b2 = b[pos + 2u64]
+        let b3 = b[pos + 3u64]
+        if (b1 & 0xc0u8) == 0x80u8 && (b2 & 0xc0u8) == 0x80u8 && (b3 & 0xc0u8) == 0x80u8 {
+            let cp = ((b0 & 0x07u8).to_u32() << 18) | ((b1 & 0x3fu8).to_u32() << 12) |
+                     ((b2 & 0x3fu8).to_u32() << 6) | (b3 & 0x3fu8).to_u32()
+            pos += 4u64
+            return .Some(if cp >= 0x10000u32 && cp <= 0x10ffffu32 { cp } else { 0xfffdu32 })
+        }
+    }
+    pos += 1u64
+    .Some(0xfffdu32)
+}
+
+// --- `<text>` / `<tspan>` layout and rendering ---
+
+priv struct TextSpanStyle {
+    priv st: RenderState,
+    priv meta: StateMeta,
+    priv face_idx: u64,
+    priv baseline_shift: f64,
+    priv run_opacity: f64,
+}
+
+priv struct TextFrame {
+    priv style_idx: u64,
+    priv hidden: bool,
+    priv preserve: bool,
+    priv xs: Vec<f64>,
+    priv ys: Vec<f64>,
+    priv dxs: Vec<f64>,
+    priv dys: Vec<f64>,
+    priv rots: Vec<f64>,
+    priv cursor: u64,
+}
+
+priv struct TextChar {
+    priv cp: u32,
+    priv style_idx: u64,
+    priv preserve: bool,
+    priv abs_x: Option<f64>,
+    priv abs_y: Option<f64>,
+    priv dx: f64,
+    priv dy: f64,
+    priv rot: f64,
+}
+
+@derive(Copy)
+priv struct PlacedGlyph {
+    priv style_idx: u64,
+    priv face_idx: u64,
+    priv gid: u32,
+    priv x: f64,
+    priv y: f64,
+    priv adv: f64,
+    priv rot: f64,
+    priv is_space: bool,
+}
+
+priv fn baseline_offset_px(face: TtfFace, db: DominantBaseline, scale: f64) -> f64 {
+    match db {
+        .Auto => 0.0
+        .Middle => 0.5 * face.x_height.to_f64() * scale
+        .Central => 0.5 * (face.ascender + face.descender).to_f64() * scale
+        .Hanging => 0.8 * face.ascender.to_f64() * scale
+        .TextBeforeEdge => face.ascender.to_f64() * scale
+        .TextAfterEdge | .Ideographic => face.descender.to_f64() * scale
+        .Mathematical => 0.5 * face.cap_height.to_f64() * scale
+    }
+}
+
+priv fn push_text_run_chars(
+    ts: TextStore, after_event: u64,
+    mut frames: Vec<TextFrame>, mut chars: Vec<TextChar>, max_chars: u64,
+    mut scan_bytes: u64, mut text_warning: bool,
+) {
+    if frames.is_empty() { return }
+    let top_i = frames.len() - 1u64
+    if frames[top_i].hidden { return }
+    let .Some(sp) = text_store_find(ts, after_event) else { return }
+    if sp.is_empty() || sp.end > ts.buf.len() { return }
+    if chars.len() >= max_chars || scan_bytes >= MAX_TEXT_SCAN_BYTES {
+        text_warning = true
+        return
+    }
+    let slice = ts.buf.view_of()[sp.start..sp.end]
+    let rem_scan = MAX_TEXT_SCAN_BYTES - scan_bytes
+    let scan_end = std.num.min(slice.len, rem_scan)
+    if scan_end < slice.len { text_warning = true }
+    let preserve = frames[top_i].preserve
+    let sidx = frames[top_i].style_idx
+    let pos: u64 = 0
+    while pos < scan_end {
+        if chars.len() >= max_chars {
+            text_warning = true
+            break
+        }
+        let .Some(raw_cp) = decode_utf8_next(slice, mut pos) else { break }
+        let cp = if preserve {
+            if raw_cp == 9u32 || raw_cp == 10u32 || raw_cp == 13u32 { 32u32 } else { raw_cp }
+        } else {
+            if raw_cp == 10u32 || raw_cp == 13u32 { continue }
+            if raw_cp == 9u32 { 32u32 } else { raw_cp }
+        }
+        // Collapse leading and consecutive spaces under `xml:space="default"` before consuming
+        // `x`/`y`/`dx`/`dy`/`rotate` character positions (matches SVG 1.1 & usvg).
+        if !preserve && cp == 32u32 {
+            if chars.is_empty() { continue }
+            let prev = chars[chars.len() - 1u64]
+            if prev.cp == 32u32 && !prev.preserve { continue }
+        }
+        // Resolve innermost active x/y/dx/dy/rotate for this character and advance all frame cursors.
+        let ax: Option<f64> = .None
+        let ay: Option<f64> = .None
+        let dx = 0.0
+        let dy = 0.0
+        let has_dx = false
+        let has_dy = false
+        let rot = 0.0
+        let has_rot = false
+        let fi = frames.len()
+        while fi > 0u64 {
+            fi -= 1u64
+            let c = frames[fi].cursor
+            if ax is .None && c < frames[fi].xs.len() { ax = .Some(frames[fi].xs[c]) }
+            if ay is .None && c < frames[fi].ys.len() { ay = .Some(frames[fi].ys[c]) }
+            if !has_dx && c < frames[fi].dxs.len() { dx = frames[fi].dxs[c]; has_dx = true }
+            if !has_dy && c < frames[fi].dys.len() { dy = frames[fi].dys[c]; has_dy = true }
+            if !has_rot && !frames[fi].rots.is_empty() {
+                let ri = if c < frames[fi].rots.len() { c } else { frames[fi].rots.len() - 1u64 }
+                rot = frames[fi].rots[ri]
+                has_rot = true
+            }
+            frames[fi].cursor = c.saturating_add(1u64)
+        }
+        chars.push(TextChar { cp, style_idx: sidx, preserve, abs_x: ax, abs_y: ay, dx, dy, rot })
+    }
+    // B4: charge every scanned byte, including collapsed/skipped whitespace.
+    scan_bytes = scan_bytes.saturating_add(pos)
+}
+
+priv fn make_text_frame(
+    doc: [u8], attrs: [XmlAttr], style_idx: u64, hidden: bool, preserve: bool,
+    ref_w: f64, ref_h: f64, font_size: f64,
+) -> TextFrame {
+    TextFrame {
+        style_idx,
+        hidden,
+        preserve,
+        xs: parse_text_len_list(doc, attrs, "x", ref_w, font_size),
+        ys: parse_text_len_list(doc, attrs, "y", ref_h, font_size),
+        dxs: parse_text_len_list(doc, attrs, "dx", ref_w, font_size),
+        dys: parse_text_len_list(doc, attrs, "dy", ref_h, font_size),
+        rots: parse_text_num_list(doc, attrs, "rotate"),
+        cursor: 0u64,
+    }
+}
+
+priv fn apply_xml_space_attr(doc: [u8], attrs: [XmlAttr], cur: bool) -> bool {
+    for a in attrs {
+        if span_eq(doc, a.name, "xml:space") || span_eq(doc, local_name(doc, a.name), "space") {
+            let v = trim_span(doc, a.val)
+            if span_eq(doc, v, "preserve") { return true }
+            if span_eq(doc, v, "default") { return false }
+        }
+    }
+    cur
+}
+
+priv fn glyph_user_tf(face: TtfFace, font_size: f64, want_italic: bool, gx: f64, gy: f64, rot: f64) -> Transform {
+    let sc = font_size / face.upem.to_f64()
+    // TrueType Y is up; SVG Y is down.
+    let gtf = Transform { a: sc, b: 0.0, c: 0.0, d: -sc, e: 0.0, f: 0.0 }
+    if want_italic && !face.italic {
+        // Synthetic oblique (~12 deg, tan(12 deg) = 0.21255656).
+        gtf = tf_mul(Transform { a: 1.0, b: 0.0, c: -0.21255656, d: 1.0, e: 0.0, f: 0.0 }, gtf)
+    }
+    if std.f64.abs(rot) > 1e-6 {
+        gtf = tf_mul(tf_rotate_deg(rot), gtf)
+    }
+    tf_mul(tf_translate(gx, gy), gtf)
+}
+
+priv struct TextLayout {
+    priv next_idx: u64,
+    priv styles: Vec<TextSpanStyle>,
+    priv placed: Vec<PlacedGlyph>,
+    priv aborted: bool = false,
+}
+
+priv fn placed_glyphs_bbox(fonts: FontSet, styles: [TextSpanStyle], placed: [PlacedGlyph]) -> BBox {
+    let bb = bbox_empty()
+    for pg in placed {
+        let sty = styles[pg.style_idx]
+        let fsz = sty.meta.font_size
+        if !(fsz > 1e-9) { continue }
+        let face = fonts.faces[pg.face_idx]
+        let sc = fsz / face.upem.to_f64()
+        if !(sc > 1e-12) || !sc.is_finite() { continue }
+        let adv_fu = pg.adv / sc
+        let x0 = std.f64.min(0.0, adv_fu)
+        let x1 = std.f64.max(0.0, adv_fu)
+        let y0 = face.descender.to_f64()
+        let y1 = face.ascender.to_f64()
+        let gtf = glyph_user_tf(face, fsz, sty.meta.font_italic, pg.x, pg.y, pg.rot)
+        let c0 = gtf.apply(x0, y0)
+        let c1 = gtf.apply(x1, y0)
+        let c2 = gtf.apply(x0, y1)
+        let c3 = gtf.apply(x1, y1)
+        bbox_include(mut bb, c0.x, c0.y)
+        bbox_include(mut bb, c1.x, c1.y)
+        bbox_include(mut bb, c2.x, c2.y)
+        bbox_include(mut bb, c3.x, c3.y)
+    }
+    bb
+}
+
+/// Shared bounded `<text>` / `<tspan>` layout used by both `render_text_element` and
+/// `compute_subtree_bbox` (B5). Always charges scanned text bytes to `ctx.text_scan_bytes` (B4).
+priv fn layout_text_element(
+    doc: [u8], events: [XmlEvent], event_attrs: [XmlAttr],
+    text_idx: u64, self_close: bool, text_attrs: [XmlAttr],
+    ref_w: f64, ref_h: f64,
+    text_st: RenderState, text_meta: StateMeta,
+    parent_anc: [CssElemInfo], text_css_info: CssElemInfo, root_in_anc: bool,
+    max_chars: u64, bbox_mode: bool, mut bbox_visits: u64, mut ctx: Context,
+) -> TextLayout {
+    if self_close { return TextLayout { next_idx: text_idx + 1u64, styles: [], placed: [] } }
+    let has_fonts = !ctx.fonts.is_empty()
+    let has_css = !ctx.css.rules.is_empty()
+
+    let styles: Vec<TextSpanStyle> = []
+    let root_fam_src: [u8] = if text_meta.font_family_in_css { ctx.css.buf.view_of() } else { doc }
+    let root_face = pick_best_face(ctx.fonts, root_fam_src, text_meta.font_family, text_meta.font_weight, text_meta.font_italic) ?? 0u64
+    let root_preserve = apply_xml_space_attr(doc, text_attrs, text_meta.xml_space_preserve)
+    let root_bs = match find_attr(doc, text_attrs, "baseline-shift") {
+        .Some(s) => parse_baseline_shift(doc, trim_span(doc, s), text_meta.font_size)
+        .None => 0.0
+    }
+    let root_st_clean = text_st.clone()
+    root_st_clean.group_opacity = 1.0
+    styles.push(TextSpanStyle {
+        st: root_st_clean,
+        meta: text_meta.clone(),
+        face_idx: root_face,
+        baseline_shift: root_bs,
+        run_opacity: 1.0,
+    })
+
+    let frames: Vec<TextFrame> = []
+    frames.push(make_text_frame(
+        doc, text_attrs, 0u64, false, root_preserve,
+        ref_w, ref_h, text_meta.font_size,
+    ))
+    let chars: Vec<TextChar> = []
+    let css_anc: Vec<CssElemInfo> = []
+    let empty_sibs: [CssElemInfo] = []
+    if has_css {
+        for a in parent_anc { css_anc.push(a.clone()) }
+        css_anc.push(text_css_info.clone())
+    }
+    let child_counts: Vec<u64> = [0u64]
+    let saw_any_text = false
+
+    if text_store_find(ctx.text_store, text_idx + 1u64) is .Some(sp) {
+        if !sp.is_empty() { saw_any_text = true }
+    }
+    if has_fonts {
+        push_text_run_chars(ctx.text_store, text_idx + 1u64, mut frames, mut chars, max_chars, mut ctx.text_scan_bytes, mut ctx.text_warning)
+    }
+
+    let idx = text_idx + 1u64
+    let rel: u64 = 0
+    while idx < events.len() {
+        ctx.visit_count += 1u64
+        if bbox_mode { bbox_visits += 1u64 }
+        if render_budget_spent(ctx) || (bbox_mode && bbox_visits >= MAX_BBOX_VISITS) {
+            if bbox_mode {
+                return TextLayout { next_idx: events.len(), styles: [], placed: [], aborted: true }
+            }
+            // In render mode, advance to end of `<text>` so caller's stack stays balanced;
+            // `render_subtree` terminates immediately on the next iteration because budget is spent.
+            while idx < events.len() {
+                match events[idx] {
+                    .Open { self_close: sc, .. } => if !sc { rel += 1u64 },
+                    .Close => {
+                        if rel == 0u64 { return TextLayout { next_idx: idx + 1u64, styles: [], placed: [], aborted: true } }
+                        rel -= 1u64
+                    }
+                }
+                idx += 1u64
+            }
+            return TextLayout { next_idx: idx, styles: [], placed: [], aborted: true }
+        }
+        match events[idx] {
+            .Open { name, self_close: sc, attr_start, attr_len: attr_count } => {
+                let tag = local_name(doc, name)
+                let attrs = event_attrs[attr_start..attr_start + attr_count]
+                let is_tspan = span_eq(doc, tag, "tspan") || span_eq(doc, tag, "a")
+                if span_eq(doc, tag, "textPath") { ctx.text_warning = true }
+                let top_i = frames.len() - 1u64
+                let p_hidden = frames[top_i].hidden
+                let p_sidx = frames[top_i].style_idx
+                let p_pres = frames[top_i].preserve
+                if !sc {
+                    rel += 1u64
+                    if is_tspan && !p_hidden && frames.len() < MAX_TEXT_DEPTH && styles.len() < MAX_TEXT_STYLES {
+                        let p_style = styles[p_sidx]
+                        let cst = p_style.st.clone()
+                        let pmeta = p_style.meta.clone()
+                        let cmeta = StateMeta { overflow: .Visible, pushed_layer: false, ..pmeta }
+                        let cinfo = CssElemInfo {
+                            tag, id: span_empty(), class_attr: span_empty(),
+                            attr_start, attr_len: attr_count,
+                            child_index: 1, has_prev_sib: false, prev_sib_idx: 0,
+                        }
+                        ctx.css_matched.clear()
+                        if has_css {
+                            let cd = child_counts.len() - 1u64
+                            child_counts[cd] += 1u64
+                            cinfo = make_css_elem(doc, tag, attrs, attr_start, attr_count, child_counts[cd], false, 0u64)
+                            collect_matching_css_rules(
+                                doc, event_attrs, ctx.css, css_anc.view_of(), empty_sibs,
+                                cinfo, false, root_in_anc, mut ctx.css_matched,
+                            )
+                        }
+                        apply_element_attrs(
+                            doc, attrs, pmeta, mut cst, mut cmeta,
+                            ctx.css, ctx.css_matched.view_of(),
+                            mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
+                            mut ctx.dash_patterns, mut ctx.dash_index, mut ctx.dash_tmp, mut ctx.path_commands,
+                        )
+                        // `<tspan>` does not establish a new transform in SVG 1.1; keep `<text>`'s CTM.
+                        cst.transform = text_st.transform
+                        let c_op = p_style.run_opacity * cst.group_opacity
+                        cst.group_opacity = 1.0
+                        let c_hidden = cst.display_none || c_op <= 1e-6
+                        let c_pres = apply_xml_space_attr(doc, attrs, p_pres || cmeta.xml_space_preserve)
+                        let c_bs = p_style.baseline_shift + match find_attr(doc, attrs, "baseline-shift") {
+                            .Some(s) => parse_baseline_shift(doc, trim_span(doc, s), cmeta.font_size)
+                            .None => 0.0
+                        }
+                        let fsrc: [u8] = if cmeta.font_family_in_css { ctx.css.buf.view_of() } else { doc }
+                        let c_face = pick_best_face(ctx.fonts, fsrc, cmeta.font_family, cmeta.font_weight, cmeta.font_italic) ?? 0u64
+                        let nsidx = styles.len()
+                        let c_fsz = cmeta.font_size
+                        styles.push(TextSpanStyle {
+                            st: cst, meta: cmeta, face_idx: c_face,
+                            baseline_shift: c_bs, run_opacity: c_op,
+                        })
+                        frames.push(make_text_frame(doc, attrs, nsidx, c_hidden, c_pres, ref_w, ref_h, c_fsz))
+                        if has_css { css_anc.push(move cinfo); child_counts.push(0u64) }
+                    } else if frames.len() < MAX_TEXT_DEPTH + 1u64 {
+                        frames.push(TextFrame {
+                            style_idx: p_sidx, hidden: true, preserve: p_pres,
+                            xs: [], ys: [], dxs: [], dys: [], rots: [], cursor: 0u64,
+                        })
+                        if has_css {
+                            css_anc.push(CssElemInfo {
+                                tag, id: span_empty(), class_attr: span_empty(),
+                                attr_start, attr_len: attr_count,
+                                child_index: 1, has_prev_sib: false, prev_sib_idx: 0,
+                            })
+                            child_counts.push(0u64)
+                        }
+                    }
+                }
+                if text_store_find(ctx.text_store, idx + 1u64) is .Some(sp) {
+                    if !sp.is_empty() && !frames[frames.len() - 1u64].hidden { saw_any_text = true }
+                }
+                if has_fonts {
+                    push_text_run_chars(ctx.text_store, idx + 1u64, mut frames, mut chars, max_chars, mut ctx.text_scan_bytes, mut ctx.text_warning)
+                }
+            }
+            .Close => {
+                if rel == 0u64 {
+                    idx += 1u64
+                    break
+                }
+                if frames.len() > rel {
+                    frames.truncate(frames.len() - 1u64)
+                    if has_css && !css_anc.is_empty() {
+                        css_anc.truncate(css_anc.len() - 1u64)
+                        if child_counts.len() > 1u64 { child_counts.truncate(child_counts.len() - 1u64) }
+                    }
+                }
+                rel -= 1u64
+                if text_store_find(ctx.text_store, idx + 1u64) is .Some(sp) {
+                    if !sp.is_empty() && !frames[frames.len() - 1u64].hidden { saw_any_text = true }
+                }
+                if has_fonts {
+                    push_text_run_chars(ctx.text_store, idx + 1u64, mut frames, mut chars, max_chars, mut ctx.text_scan_bytes, mut ctx.text_warning)
+                }
+            }
+        }
+        idx += 1u64
+    }
+
+    if !has_fonts {
+        if saw_any_text { ctx.text_warning = true }
+        return TextLayout { next_idx: idx, styles: [], placed: [] }
+    }
+
+    // Trim trailing collapsed whitespace under `xml:space="default"`.
+    while !chars.is_empty() {
+        let last = chars[chars.len() - 1u64]
+        if last.cp == 32u32 && !last.preserve {
+            chars.truncate(chars.len() - 1u64)
+        } else {
+            break
+        }
+    }
+    if chars.is_empty() { return TextLayout { next_idx: idx, styles: [], placed: [] } }
+
+    // Position glyphs and apply `text-anchor` per text chunk.
+    let fdata = ctx.fonts.data.view_of()
+    let placed: Vec<PlacedGlyph> = Vec.with_capacity<PlacedGlyph>(chars.len())
+    let cur_x = 0.0
+    let cur_y = 0.0
+    let chunk_start: u64 = 0
+    let chunk_x0 = 0.0
+    let chunk_anchor: TextAnchor = .Start
+    let prev_face: Option<u64> = .None
+    let prev_gid: u32 = 0u32
+
+    for ci in 0..chars.len() {
+        let ch = chars[ci]
+        let sty = styles[ch.style_idx]
+        let new_chunk = ci == 0u64 || (ch.abs_x is .Some) || (ch.abs_y is .Some)
+        if new_chunk && ci > chunk_start {
+            let cw = cur_x - chunk_x0
+            let shift = match chunk_anchor {
+                .Start => 0.0
+                .Middle => -0.5 * cw
+                .End => -cw
+            }
+            if std.f64.abs(shift) > 1e-9 {
+                for k in chunk_start..placed.len() { placed[k].x += shift }
+            }
+        }
+        if ch.abs_x is .Some(ax) { cur_x = ax }
+        if ch.abs_y is .Some(ay) { cur_y = ay }
+        cur_x += ch.dx
+        cur_y += ch.dy
+        if new_chunk {
+            chunk_start = placed.len()
+            chunk_x0 = cur_x
+            chunk_anchor = sty.meta.text_anchor
+            prev_face = .None
+        }
+
+        // Resolve glyph ID with fallback across loaded faces.
+        let fi = sty.face_idx
+        let f0 = ctx.fonts.faces[fi]
+        let gid = ttf_glyph_id(fdata[f0.data_off..f0.data_off + f0.data_len], f0, ch.cp)
+        if gid == 0u32 && ch.cp != 32u32 {
+            for alt in 0..ctx.fonts.faces.len() {
+                if alt == fi { continue }
+                let fa = ctx.fonts.faces[alt]
+                let ag = ttf_glyph_id(fdata[fa.data_off..fa.data_off + fa.data_len], fa, ch.cp)
+                if ag != 0u32 { fi = alt; gid = ag; break }
+            }
+        }
+        let face = ctx.fonts.faces[fi]
+        let fb = fdata[face.data_off..face.data_off + face.data_len]
+        let fsz = sty.meta.font_size
+        let sc = fsz / face.upem.to_f64()
+        if prev_face == .Some(fi) && gid != 0u32 && prev_gid != 0u32 && !new_chunk {
+            let k = ttf_kern_pair(fb, face, prev_gid, gid)
+            if k != 0i32 { cur_x += k.to_f64() * sc }
+        }
+        let (s_xp, s_xa) = if gid != 0u32 { ttf_single_pos(fb, face, gid) } else { (0i32, 0i32) }
+        let adv = (ttf_advance_width(fb, face, gid).to_f64() + s_xa.to_f64()) * sc
+        let bl_y = cur_y + baseline_offset_px(face, sty.meta.dominant_baseline, sc) - sty.baseline_shift
+        placed.push(PlacedGlyph {
+            style_idx: ch.style_idx,
+            face_idx: fi,
+            gid,
+            x: cur_x + s_xp.to_f64() * sc,
+            y: bl_y,
+            adv,
+            rot: ch.rot,
+            is_space: ch.cp == 32u32,
+        })
+        cur_x += adv + sty.meta.letter_spacing
+        if ch.cp == 32u32 { cur_x += sty.meta.word_spacing }
+        prev_face = .Some(fi)
+        prev_gid = gid
+    }
+    if placed.len() > chunk_start {
+        let cw = cur_x - chunk_x0
+        let shift = match chunk_anchor {
+            .Start => 0.0
+            .Middle => -0.5 * cw
+            .End => -cw
+        }
+        if std.f64.abs(shift) > 1e-9 {
+            for k in chunk_start..placed.len() { placed[k].x += shift }
+        }
+    }
+    TextLayout { next_idx: idx, styles: move styles, placed: move placed }
+}
+
+/// Renders a `<text>` element starting at `text_idx` (whose `st` and `elem_meta` have already
+/// been resolved by `render_subtree`). Returns the event index immediately after the matching
+/// `</text>` (or `text_idx + 1` if `self_close`).
+priv fn render_text_element(
+    doc: [u8], events: [XmlEvent], event_attrs: [XmlAttr],
+    text_idx: u64, self_close: bool, text_attrs: [XmlAttr],
+    vp: Viewport, cur_frame: ViewportFrame,
+    text_st: RenderState, text_meta: StateMeta,
+    clip_idx: Option<u64>, mask_idx: Option<u64>, filter_idx: Option<u64>,
+    parent_anc: [CssElemInfo], text_css_info: CssElemInfo, root_in_anc: bool,
+    use_depth: u64, mut canvas: Canvas, mut ctx: Context,
+) -> u64 {
+    if self_close { return text_idx + 1u64 }
+    let max_chars = if ctx.text_glyphs >= MAX_TEXT_GLYPHS { 0u64 } else { MAX_TEXT_GLYPHS - ctx.text_glyphs }
+    let elem_op = text_st.group_opacity
+    let dummy_bv: u64 = 0u64
+    let layout = layout_text_element(
+        doc, events, event_attrs, text_idx, self_close, text_attrs,
+        cur_frame.ref_w, cur_frame.ref_h, text_st, text_meta,
+        parent_anc, text_css_info, root_in_anc, max_chars, false, mut dummy_bv, mut ctx,
+    )
+    let idx = layout.next_idx
+    if layout.placed.is_empty() { return idx }
+    let styles = move layout.styles
+    let placed = move layout.placed
+    ctx.text_glyphs = ctx.text_glyphs.saturating_add(placed.len())
+
+    // Compute user-space bbox when needed for effects (clip-path / mask / filter).
+    let has_fx = (clip_idx is .Some) || (mask_idx is .Some) || (filter_idx is .Some)
+    let t_bb = if has_fx && effects_need_bbox(clip_idx, mask_idx, filter_idx, ctx) {
+        placed_glyphs_bbox(ctx.fonts, styles.view_of(), placed.view_of())
+    } else {
+        bbox_empty()
+    }
+
+    let t_clip_idx = clip_idx
+    let t_frame = cur_frame
+    if t_clip_idx is .Some(ci) && filter_idx is .None {
+        if try_fast_clip_rect(
+            doc, events, event_attrs, ci, t_bb, text_st.transform,
+            cur_frame.ref_w, cur_frame.ref_h, cur_frame.clip,
+            canvas.width, canvas.height, 0, mut ctx,
+        ) is .Some(fr) {
+            t_clip_idx = .None
+            t_frame = ViewportFrame { clip: fr, ..cur_frame }
+            if fr.x0 >= fr.x1 || fr.y0 >= fr.y1 { return idx }
+        }
+    }
+
+    let t_has_fx = (t_clip_idx is .Some) || (mask_idx is .Some) || (filter_idx is .Some)
+    let layer_base = ctx.layers.len()
+    let need_layer = t_has_fx || (elem_op < 0.9999 && elem_op > 1e-6)
+    let layered = if t_has_fx {
+        push_effect_layer(LayerEffect {
+            opacity: elem_op, clip_idx: t_clip_idx, mask_idx, filter_idx,
+            bbox: t_bb, ctm: text_st.transform,
+            ref_w: cur_frame.ref_w, ref_h: cur_frame.ref_h,
+            clip_rect: t_frame.clip, use_depth,
+        }, mut canvas, mut ctx)
+    } else if need_layer {
+        push_composite_layer(elem_op, mut canvas, mut ctx)
+    } else {
+        false
+    }
+    let outer_op = if layered { 1.0 } else { elem_op }
+
+    // Emit and paint contiguous runs sharing the same `style_idx`.
+    let ri: u64 = 0
+    while ri < placed.len() && !render_budget_spent(ctx) {
+        let sidx = placed[ri].style_idx
+        let rend = ri + 1u64
+        while rend < placed.len() && placed[rend].style_idx == sidx { rend += 1u64 }
+        let sty = styles[sidx]
+        if sty.st.visible && sty.meta.font_size > 1e-6 {
+            ctx.path.clear()
+            let fdata_v = ctx.fonts.data.view_of()
+            for k in ri..rend {
+                let pg = placed[k]
+                let face = ctx.fonts.faces[pg.face_idx]
+                if !pg.is_space {
+                    let gtf = glyph_user_tf(face, sty.meta.font_size, sty.meta.font_italic, pg.x, pg.y, pg.rot)
+                    let fb = fdata_v[face.data_off..face.data_off + face.data_len]
+                    let cv: u64 = 0u64
+                    if !ttf_emit_glyph(fb, face, pg.gid, gtf, 0u64, mut cv, mut ctx.path_commands, mut ctx.path) {
+                        break
+                    }
+                }
+                if sty.meta.text_decoration != 0u8 && pg.adv > 0.0 {
+                    let fsz = sty.meta.font_size
+                    let thick = std.f64.max(fsz * 0.06, 0.5)
+                    let sc = fsz / face.upem.to_f64()
+                    let dec = sty.meta.text_decoration
+                    if (dec & 1u8) != 0u8 && charge_path_commands(mut ctx.path_commands, 5u64) {
+                        let uy = pg.y + fsz * 0.1
+                        ctx.path.move_to(pg.x, uy); ctx.path.line_to(pg.x + pg.adv, uy)
+                        ctx.path.line_to(pg.x + pg.adv, uy + thick); ctx.path.line_to(pg.x, uy + thick); ctx.path.close()
+                    }
+                    if (dec & 2u8) != 0u8 && charge_path_commands(mut ctx.path_commands, 5u64) {
+                        let sy = pg.y - face.x_height.to_f64() * sc * 0.5 - thick * 0.5
+                        ctx.path.move_to(pg.x, sy); ctx.path.line_to(pg.x + pg.adv, sy)
+                        ctx.path.line_to(pg.x + pg.adv, sy + thick); ctx.path.line_to(pg.x, sy + thick); ctx.path.close()
+                    }
+                    if (dec & 4u8) != 0u8 && charge_path_commands(mut ctx.path_commands, 5u64) {
+                        let oy = pg.y - face.ascender.to_f64() * sc
+                        ctx.path.move_to(pg.x, oy); ctx.path.line_to(pg.x + pg.adv, oy)
+                        ctx.path.line_to(pg.x + pg.adv, oy + thick); ctx.path.line_to(pg.x, oy + thick); ctx.path.close()
+                    }
+                }
+            }
+            if !ctx.path.is_empty() {
+                let rst = sty.st.clone()
+                // TrueType glyph outlines always use non-zero winding.
+                rst.fill_rule = .NonZero
+                let run_op = outer_op * sty.run_opacity
+                let has_fill = !(rst.fill is .None)
+                let draw_stroke = expand_elem_stroke(rst, sty.meta, cur_frame, mut ctx)
+                if has_fill {
+                    paint_path_ex(
+                        doc, events, event_attrs, vp, use_depth,
+                        mut canvas, rst, sty.meta.fill_fallback, sty.meta.fill_url_in_css,
+                        mut ctx, true, run_op, t_frame,
+                    )
+                }
+                if draw_stroke {
+                    paint_path_ex(
+                        doc, events, event_attrs, vp, use_depth,
+                        mut canvas, rst, sty.meta.stroke_fallback, sty.meta.stroke_url_in_css,
+                        mut ctx, false, run_op, t_frame,
+                    )
+                }
+            }
+        }
+        ri = rend
+    }
+
+    if layered && ctx.layers.len() > layer_base {
+        pop_composite_layer(doc, events, event_attrs, vp, mut canvas, mut ctx)
+    }
+    idx
+}
+
+test "SFNT parser rejects malformed/truncated bytes and text without fonts sets warning" {
+    let fs = font_set_new()
+    assert fs.is_empty()
+    assert !fs.add_ttf(b"")
+    assert !fs.add_ttf(b"not a font at all!!")
+    assert !fs.add_ttf(b"\x00\x01\x00\x00\x00\xff\x00\x00\x00\x00\x00\x00")
+    assert fs.len() == 0u64
+
+    let out = render_bounded_with_fonts(
+        b"<svg xmlns='http://www.w3.org/2000/svg' width='32' height='16'><text x='2' y='12'>Hi</text></svg>",
+        0, 0, 8192, fs,
+    )?
+    assert out.text_warning
+    assert out.surface.width == 32 && out.surface.height == 16
+}

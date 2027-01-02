@@ -1,0 +1,3740 @@
+/// Pure-CPU keyframe animation, `enter`/`exit` lifecycle, `animate_changes`
+/// interpolation, and 2D affine transform engine matching
+/// `crates/isocast-engine/src/animate.rs` and `draw_list.rs`.
+///
+/// Keyframe sets compile once per setup version into `KeyframeBank` so items
+/// hold compact `AnimRun` references with no stop duplication or per-frame JSON
+/// parsing. Every table, iteration, and per-scene evaluation is strictly
+/// bounded, and all live temporal state is wiped on Cover or epoch change.
+namespace isocastd_core
+
+// --- Bounds and constants ---
+
+priv const PROP_TRANSLATE: u8 = 0
+priv const PROP_OPACITY: u8 = 3
+priv const PROP_COUNT: u8 = 10
+
+priv const BIT_TRANSLATE: u16 = 1
+priv const BIT_SCALE: u16 = 2
+priv const BIT_ROTATE: u16 = 4
+priv const BIT_OPACITY: u16 = 8
+priv const BIT_BACKGROUND: u16 = 16
+priv const BIT_BORDER_COLOR: u16 = 32
+priv const BIT_BORDER_WIDTH: u16 = 64
+priv const BIT_RADIUS: u16 = 128
+priv const BIT_SHADOW: u16 = 256
+priv const BIT_CROP: u16 = 512
+
+priv const CHG_LAYOUT: u8 = 1
+priv const CHG_OPACITY: u8 = 2
+priv const CHG_TRANSFORM: u8 = 4
+priv const CHG_BACKGROUND: u8 = 8
+priv const CHG_BORDER: u8 = 16
+priv const CHG_RADIUS: u8 = 32
+priv const CHG_SHADOW: u8 = 64
+priv const CHG_CROP: u8 = 128
+priv const CHG_ALL: u8 = 255
+
+priv const MAX_KEYFRAME_SETS: u64 = 512
+priv const MAX_STOPS_PER_SET: u64 = 256
+priv const MAX_TOTAL_KEYFRAME_STOPS: u64 = 16384
+priv const MAX_ANIMS_PER_ITEM: u64 = 32
+priv const MAX_ANIM_RUNS_PER_SCENE: u64 = 4096
+priv const MAX_EVAL_TRACKS_PER_SCENE: u64 = 16384
+priv const MAX_EXIT_GHOSTS: u64 = 64
+priv const MAX_EXIT_DRAWS: u64 = 512
+priv const MAX_EXIT_PINS: u64 = 64
+priv const MAX_ACTIVE_ENTERS: u64 = 256
+priv const MAX_OWNED_STOPS: u64 = 32768
+priv const MAX_GLOBAL_EE_STOPS: u64 = 32768
+priv const MAX_COVER_COMPILED: u64 = 16
+priv const MAX_CLIP_DEPTH: u64 = 16
+priv const MAX_TRACKED_SCENES: u64 = 64
+priv const MAX_TRACKED_SHOWN: u64 = 8192
+priv const MAX_CANVAS_STARTS: u64 = 64
+priv const MAX_TRANSITION_NS: i64 = 10_000_000_000
+priv const EXIT_GHOST_BANK: u16 = 19192
+priv const NS_PER_MS: i64 = 1_000_000
+priv const MAX_U32_U64: u64 = 4294967295
+priv const MAX_I32_I64: i64 = 2147483647
+priv const MIN_I32_I64: i64 = -2147483648
+priv const MAX_EXACT_F64_INT: f64 = 4503599627370496.0 // 2^52
+
+priv const PX_POS_TOL: f32 = 0.05
+priv const PX_VEL_TOL: f32 = 0.5
+priv const UNIT_POS_TOL: f32 = 0.0005
+priv const UNIT_VEL_TOL: f32 = 0.005
+
+priv fn prop_bit(p: u8) -> u16 { 1u16 << p.to_u16() }
+
+priv fn prop_span(p: u8) -> (u64, u64) {
+    match p {
+        0 => (0, 2),   // translate
+        1 => (2, 1),   // scale
+        2 => (3, 1),   // rotate
+        3 => (4, 1),   // opacity
+        4 => (5, 4),   // background (premul RGBA)
+        5 => (9, 4),   // border_color (premul RGBA)
+        6 => (13, 1),  // border_width
+        7 => (14, 4),  // radius [tl, tr, br, bl]
+        8 => (18, 7),  // shadow [x, y, blur, r*a, g*a, b*a, a]
+        _ => (25, 4),  // crop [left, top, right, bottom]
+    }
+}
+
+// --- 2D affine transforms (f64, no f64 `%` to avoid fmod@GLIBC_2.38) ---
+
+priv fn deg_to_rad_f64(deg: f64) -> f64 {
+    if !deg.is_finite() { return 0.0 }
+    let angle = deg
+    if deg.abs() >= 360.0 {
+        let span = 360.0
+        while span <= deg.abs() * 0.5 { span *= 2.0 }
+        while span >= 360.0 {
+            if angle >= span { angle -= span }
+            else if angle <= -span { angle += span }
+            span *= 0.5
+        }
+    }
+    let rad = angle * 0.017453292519943295
+    if rad.is_finite() { rad } else { 0.0 }
+}
+
+/// 2D affine matrix mapping (x, y) -> (a*x + b*y + tx, c*x + d*y + ty).
+@derive(Copy)
+priv struct Affine2 {
+    a: f64 = 1.0,
+    b: f64 = 0.0,
+    tx: f64 = 0.0,
+    c: f64 = 0.0,
+    d: f64 = 1.0,
+    ty: f64 = 0.0,
+}
+
+priv fn Affine2.identity() -> Affine2 { Affine2 {} }
+
+priv fn Affine2.translate(x: f64, y: f64) -> Affine2 {
+    Affine2 { tx: x, ty: y }
+}
+
+priv fn Affine2.scale(s: f64) -> Affine2 {
+    Affine2 { a: s, d: s }
+}
+
+priv fn Affine2.scale_xy(sx: f64, sy: f64) -> Affine2 {
+    Affine2 { a: sx, d: sy }
+}
+
+priv fn Affine2.rotate_deg(deg: f64) -> Affine2 {
+    if deg == 0.0 || !deg.is_finite() { return Affine2.identity() }
+    let (sn, cs) = deg_to_rad_f64(deg).sin_cos()
+    Affine2 { a: cs, b: -sn, c: sn, d: cs }
+}
+
+priv fn Affine2.rotate_rad(rad: f64) -> Affine2 {
+    if rad == 0.0 || !rad.is_finite() { return Affine2.identity() }
+    let (sn, cs) = rad.sin_cos()
+    Affine2 { a: cs, b: -sn, c: sn, d: cs }
+}
+
+priv fn Affine2.is_finite(m: Affine2) -> bool {
+    m.a.is_finite() && m.b.is_finite() && m.tx.is_finite() &&
+    m.c.is_finite() && m.d.is_finite() && m.ty.is_finite()
+}
+
+/// Apply `other` first, then `m` (matches Rust `Affine::after`).
+priv fn Affine2.after(m: Affine2, o: Affine2) -> Affine2 {
+    Affine2 {
+        a: m.a * o.a + m.b * o.c,
+        b: m.a * o.b + m.b * o.d,
+        tx: m.a * o.tx + m.b * o.ty + m.tx,
+        c: m.c * o.a + m.d * o.c,
+        d: m.c * o.b + m.d * o.d,
+        ty: m.c * o.tx + m.d * o.ty + m.ty,
+    }
+}
+
+priv fn Affine2.apply_pt(m: Affine2, x: f64, y: f64) -> (f64, f64) {
+    (m.a * x + m.b * y + m.tx, m.c * x + m.d * y + m.ty)
+}
+
+priv fn Affine2.try_inverse(m: Affine2) -> Option<Affine2> {
+    if !m.is_finite() { return .None }
+    let det = m.a * m.d - m.b * m.c
+    if !det.is_finite() || det.abs() <= 1e-24 { return .None }
+    let inv = Affine2 {
+        a: m.d / det,
+        b: -m.b / det,
+        tx: (m.b * m.ty - m.d * m.tx) / det,
+        c: -m.c / det,
+        d: m.a / det,
+        ty: (m.c * m.tx - m.a * m.ty) / det,
+    }
+    if inv.is_finite() { .Some(inv) } else { .None }
+}
+
+priv fn Affine2.inverse_or_id(m: Affine2) -> Affine2 {
+    m.try_inverse() ?? Affine2.identity()
+}
+
+// Package-visible free helpers for sibling files in isocastd_core.
+priv fn aff_id() -> Affine2 { Affine2.identity() }
+priv fn aff_translate(x: f64, y: f64) -> Affine2 { Affine2.translate(x, y) }
+priv fn aff_scale(s: f64) -> Affine2 { Affine2.scale(s) }
+priv fn aff_scale_xy(sx: f64, sy: f64) -> Affine2 { Affine2.scale_xy(sx, sy) }
+priv fn aff_rotate_deg(deg: f64) -> Affine2 { Affine2.rotate_deg(deg) }
+priv fn aff_rotate_rad(rad: f64) -> Affine2 { Affine2.rotate_rad(rad) }
+priv fn aff_finite(m: Affine2) -> bool { m.is_finite() }
+priv fn aff_after(m: Affine2, o: Affine2) -> Affine2 { m.after(o) }
+priv fn aff_pt(m: Affine2, x: f64, y: f64) -> (f64, f64) { m.apply_pt(x, y) }
+priv fn aff_inv(m: Affine2) -> Option<Affine2> { m.try_inverse() }
+
+@derive(Copy)
+priv struct DecomposedPose {
+    box: compositor.Rect,
+    angle: f32,
+    flip_x: bool,
+    flip_y: bool,
+    sx: f64,
+    sy: f64,
+    uniform: bool,
+    sheared: bool,
+}
+
+/// Decompose a local-to-target affine matrix for a `[0..w, 0..h]` box into
+/// `T(cx, cy) * R(angle) * diag(sx, sy) * F(flip_x, flip_y) * T(-w/2, -h/2)`.
+/// Returns `.None` when collapsed or non-finite in `f32`.
+priv fn decompose_affine(world: Affine2, w: f64, h: f64) -> Option<DecomposedPose> {
+    if !world.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return .None
+    }
+    let (cx, cy) = world.apply_pt(w * 0.5, h * 0.5)
+    if !cx.is_finite() || !cy.is_finite() { return .None }
+    let sx = std.f64.hypot(world.a, world.c)
+    let sy = std.f64.hypot(world.b, world.d)
+    if !sx.is_finite() || !sy.is_finite() || sx <= 1e-9 || sy <= 1e-9 { return .None }
+    let det = world.a * world.d - world.b * world.c
+    if !det.is_finite() || det.abs() <= 1e-18 { return .None }
+    let cos_shear = (world.a * world.b + world.c * world.d) / (sx * sy)
+    let sheared = !cos_shear.is_finite() || cos_shear.abs() > 1e-4
+    let max_s = std.num.max(sx, sy)
+    let uniform = !sheared && (sx - sy).abs() <= 1e-4 * max_s
+    let flip_x = false
+    let flip_y = false
+    let angle = 0.0f64
+    if det < 0.0 {
+        if world.a >= 0.0 && world.d < 0.0 && world.c.abs() <= 1e-9 * sx && world.b.abs() <= 1e-9 * sy {
+            flip_y = true
+            angle = 0.0
+        } else {
+            flip_x = true
+            angle = std.f64.atan2(-world.c, -world.a)
+        }
+    } else if world.a < 0.0 && world.d < 0.0 && world.c.abs() <= 1e-9 * sx && world.b.abs() <= 1e-9 * sy {
+        flip_x = true
+        flip_y = true
+        angle = 0.0
+    } else {
+        angle = std.f64.atan2(world.c, world.a)
+    }
+    if angle.abs() < 1e-12 { angle = 0.0 }
+    let dw = w * sx
+    let dh = h * sy
+    let dx = cx - dw * 0.5
+    let dy = cy - dh * 0.5
+    let box = compositor.Rect.new(dx.to_f32(), dy.to_f32(), dw.to_f32(), dh.to_f32())
+    let ang_f = angle.to_f32()
+    if !box.is_finite() || !ang_f.is_finite() || box.width <= 0.0 || box.height <= 0.0 {
+        return .None
+    }
+    if !(box.x.abs() + box.width).is_finite() || !(box.y.abs() + box.height).is_finite() {
+        return .None
+    }
+    .Some(DecomposedPose { box, angle: ang_f, flip_x, flip_y, sx, sy, uniform, sheared })
+}
+
+@derive(Copy)
+priv struct Svd2 {
+    phi: f64,
+    s1: f64,
+    s2: f64,
+    theta: f64,
+    flip_x: bool,
+}
+
+/// Exact 2x2 SVD: `A = R(phi) * diag(s1, s2) * R(theta) * diag(flip_x ? -1 : 1, 1)`
+/// with `s1 >= s2 > 0`. Used only for sheared or decorated non-uniform poses
+/// (e.g. mid-flight `animate_changes` flip transitions).
+priv fn svd_2x2(m: Affine2) -> Option<Svd2> {
+    if !m.is_finite() { return .None }
+    let det = m.a * m.d - m.b * m.c
+    if !det.is_finite() || det.abs() <= 1e-18 { return .None }
+    let flip_x = det < 0.0
+    let a = if flip_x { -m.a } else { m.a }
+    let b = m.b
+    let c = if flip_x { -m.c } else { m.c }
+    let d = m.d
+    let e = (a + d) * 0.5
+    let f = (a - d) * 0.5
+    let g = (c + b) * 0.5
+    let h = (c - b) * 0.5
+    let q = std.f64.hypot(e, h)
+    let r = std.f64.hypot(f, g)
+    let s1 = q + r
+    // Avoid cancellation when s2 << s1 using s1 * s2 = |det|.
+    let s2 = if s1 > 0.0 { det.abs() / s1 } else { 0.0 }
+    if !s1.is_finite() || !s2.is_finite() || s1 <= 1e-9 || s2 <= 1e-9 { return .None }
+    let a1 = std.f64.atan2(g, f)
+    let a2 = std.f64.atan2(h, e)
+    let theta = (a2 - a1) * 0.5
+    let phi = (a2 + a1) * 0.5
+    if !theta.is_finite() || !phi.is_finite() { return .None }
+    .Some(Svd2 { phi, s1, s2, theta, flip_x })
+}
+
+// --- Scene layout / path helpers ---
+
+priv fn items_have_css_layout(rows: [std.json.Value], depth: u64, mut seen: u64) -> bool {
+    if depth >= MAX_LAYOUT_DEPTH || seen > MAX_LAYOUT_NODES { return false }
+    for row in rows {
+        seen += 1
+        if seen > MAX_LAYOUT_NODES { return false }
+        if isocast.proto.get(row, "layout").is_object() { return true }
+        let ch = isocast.proto.get(row, "children")
+        if ch.is_array() {
+            let sub = isocast.proto.items(ch)
+            if !sub.is_empty() && items_have_css_layout(sub.view_of(), depth + 1, mut seen) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Matches Rust `Scene::letterboxed_on`: true only when the scene or a
+/// descendant sets `layout` (rect-only `children` groups still letterbox on
+/// extra canvases).
+priv fn scene_has_css_layout(raw_scene: std.json.Value) -> bool {
+    if isocast.proto.get(raw_scene, "layout").is_object() { return true }
+    let seen = 0u64
+    let rows = isocast.proto.items(isocast.proto.get(raw_scene, "items"))
+    items_have_css_layout(rows.view_of(), 0, mut seen)
+}
+
+/// Matches Rust `SceneItem::key()` = `id.or(source).or(scene)`, else `#idx`.
+priv fn item_node_path(parent_path: str, raw: std.json.Value, idx: u64) -> str {
+    let id = isocast.proto.text(raw, "id", "")
+    let src = isocast.proto.text(raw, "source", "")
+    let sc = isocast.proto.text(raw, "scene", "")
+    let key = if !id.is_empty() { id } else if !src.is_empty() { src } else { sc }
+    let seg = if !key.is_empty() && key.len() <= isocast.proto.MAX_ID_BYTES {
+        key
+    } else {
+        "#${idx}"
+    }
+    if parent_path.len().saturating_add(1).saturating_add(seg.len()) > isocast.proto.MAX_ITEM_PATH_BYTES {
+        return ""
+    }
+    "${parent_path}/${seg}"
+}
+
+priv fn item_clips_children(raw: std.json.Value) -> bool {
+    let lay = isocast.proto.get(raw, "layout")
+    lay.is_object() && isocast.proto.text(lay, "overflow", "") == "hidden"
+}
+
+// --- Color, radius, crop, and length parsing ---
+
+priv fn premul_rgba(c: compositor.Rgba) -> [f32; 4] {
+    let a = if c.a.is_finite() { c.a.clamp(0.0, 1.0) } else { 0.0f32 }
+    let r = if c.r.is_finite() { c.r.clamp(0.0, 1.0) } else { 0.0f32 }
+    let g = if c.g.is_finite() { c.g.clamp(0.0, 1.0) } else { 0.0f32 }
+    let b = if c.b.is_finite() { c.b.clamp(0.0, 1.0) } else { 0.0f32 }
+    [r * a, g * a, b * a, a]
+}
+
+priv fn premul_hex(v: std.json.Value) -> Option<[f32; 4]> {
+    let s = v.as_str() ?? return .None
+    if s.len() > 16 { return .None }
+    match item_color(s) {
+        .Some(c) => .Some(premul_rgba(c)),
+        .None => .Some([0.0f32; 4]),
+    }
+}
+
+priv fn straight_rgba(p0: f32, p1: f32, p2: f32, p3: f32) -> compositor.Rgba {
+    if !p3.is_finite() { return compositor.Rgba.transparent() }
+    let a = p3.clamp(0.0, 1.0)
+    if a <= 0.0 { return compositor.Rgba.transparent() }
+    let r = if p0.is_finite() { (p0 / a).clamp(0.0, 1.0) } else { 0.0f32 }
+    let g = if p1.is_finite() { (p1 / a).clamp(0.0, 1.0) } else { 0.0f32 }
+    let b = if p2.is_finite() { (p2 / a).clamp(0.0, 1.0) } else { 0.0f32 }
+    compositor.Rgba.new(r, g, b, a)
+}
+
+priv fn finite_f32_opt(v: std.json.Value) -> Option<f32> {
+    let n = v.as_f64() ?? return .None
+    if !n.is_finite() { return .None }
+    let f = n.to_f32()
+    if f.is_finite() { .Some(f) } else { .None }
+}
+
+priv fn finite_f32_or(v: std.json.Value, fallback: f32) -> f32 {
+    finite_f32_opt(v) ?? fallback
+}
+
+priv fn parse_radius_opt(v: std.json.Value) -> Option<[f32; 4]> {
+    if v.is_null() { return .None }
+    if v.is_array() {
+        if v.len() != 4 { return .None }
+        let out = [0.0f32; 4]
+        for i in 0..4u64 {
+            let elem = v.at_view(i) ?? return .None
+            let n = elem.as_f64() ?? return .None
+            if !n.is_finite() { return .None }
+            let f = std.num.clamp(n, 0.0, 1e9).to_f32()
+            out[i] = f
+        }
+        return .Some(out)
+    }
+    let n = v.as_f64() ?? return .None
+    if !n.is_finite() { return .None }
+    let f = std.num.clamp(n, 0.0, 1e9).to_f32()
+    .Some([f, f, f, f])
+}
+
+priv fn parse_style_radius(raw: std.json.Value, style: std.json.Value) -> [f32; 4] {
+    if parse_radius_opt(isocast.proto.get(style, "radius")) is .Some(r) { return r }
+    if parse_radius_opt(isocast.proto.get(style, "corner_radius")) is .Some(r) { return r }
+    if parse_radius_opt(isocast.proto.get(raw, "corner_radius")) is .Some(r) { return r }
+    [0.0f32; 4]
+}
+
+priv fn parse_crop_edge(v: std.json.Value, k: str) -> f32 {
+    let n = isocast.proto.get(v, k).as_f64() ?? 0.0
+    if !n.is_finite() || n <= 0.0 { 0.0f32 } else { std.num.min(n, 4294967295.0).to_f32() }
+}
+
+priv fn parse_crop_f32(v: std.json.Value) -> [f32; 4] {
+    if !v.is_object() { return [0.0f32; 4] }
+    [parse_crop_edge(v, "left"), parse_crop_edge(v, "top"), parse_crop_edge(v, "right"), parse_crop_edge(v, "bottom")]
+}
+
+/// Returns `(value, is_percent)` where `is_percent` means `value / 100.0 * size`.
+priv fn parse_translate_len(v: std.json.Value) -> (f32, bool) {
+    match parse_json_length(v, true, true, false) {
+        .Some(.Px(x)) => (x, false),
+        .Some(.Pct(p)) => (p, true),
+        _ => (0.0f32, false),
+    }
+}
+
+// --- Timing and compiled keyframe sets ---
+
+@derive(Copy, std.Eq)
+priv enum AnimDir { Normal, Reverse, Alternate, AlternateReverse }
+
+@derive(Copy, std.Eq)
+priv enum AnimFill { Both, Forwards, Backwards, None }
+
+@derive(Copy, std.Eq)
+priv enum AnimClock { OnAir, Shown, Clock }
+
+@derive(Copy)
+priv struct AnimTiming {
+    duration_ns: i64 = 0,
+    delay_ns: i64 = 0,
+    infinite: bool = false,
+    iterations: f64 = 1.0,
+    direction: AnimDir = .Normal,
+    fill: AnimFill = .Both,
+    clock: AnimClock = .OnAir,
+}
+
+priv fn parse_anim_timing(spec: std.json.Value) -> AnimTiming {
+    let dur_ms = std.num.min(isocast.proto.number(spec, "duration_ms", 0), MAX_U32_U64)
+    let delay_v = isocast.proto.get(spec, "delay_ms")
+    let delay_ms = if delay_v.as_i64() is .Some(i) {
+        std.num.clamp(i, MIN_I32_I64, MAX_I32_I64)
+    } else if delay_v.as_f64() is .Some(f) && f.is_finite() {
+        std.num.clamp(f, MIN_I32_I64.to_f64(), MAX_I32_I64.to_f64()).to_i64()
+    } else { 0i64 }
+    let it_v = isocast.proto.get(spec, "iterations")
+    let infinite = false
+    let iterations = 1.0f64
+    if it_v.is_null() {
+        iterations = 1.0
+    } else if (it_v.as_str() ?? "") == "infinite" {
+        infinite = true
+        iterations = 0.0
+    } else if it_v.as_f64() is .Some(n) {
+        if !n.is_finite() {
+            if n > 0.0 { infinite = true }
+            iterations = 0.0
+        } else {
+            // Match Rust Iterations::Count(f32) -> f64::from(count.max(0.0)).
+            let nf = std.num.max(0.0, n).to_f32()
+            if !nf.is_finite() { infinite = true; iterations = 0.0 }
+            else { iterations = nf.to_f64() }
+        }
+    }
+    let direction = match isocast.proto.text(spec, "direction", "normal") {
+        "reverse" => AnimDir.Reverse,
+        "alternate" => AnimDir.Alternate,
+        "alternate_reverse" => AnimDir.AlternateReverse,
+        _ => AnimDir.Normal,
+    }
+    let fill = match isocast.proto.text(spec, "fill", "both") {
+        "forwards" => AnimFill.Forwards,
+        "backwards" => AnimFill.Backwards,
+        "none" => AnimFill.None,
+        _ => AnimFill.Both,
+    }
+    let clock = match isocast.proto.text(spec, "start", "on_air") {
+        "shown" => AnimClock.Shown,
+        "clock" => AnimClock.Clock,
+        _ => AnimClock.OnAir,
+    }
+    AnimTiming {
+        duration_ns: dur_ms.to_i64() * NS_PER_MS,
+        delay_ns: delay_ms * NS_PER_MS,
+        infinite,
+        iterations,
+        direction,
+        fill,
+        clock,
+    }
+}
+
+priv fn AnimTiming.directed(t: AnimTiming, odd: bool, simple: f64) -> f64 {
+    let forwards = match t.direction {
+        .Normal => true,
+        .Reverse => false,
+        .Alternate => !odd,
+        .AlternateReverse => odd,
+    }
+    if forwards { simple } else { 1.0 - simple }
+}
+
+/// Progress in `[0, 1]` at `elapsed_ns` after the animation's clock started, or
+/// `.None` when outside its active interval without a matching fill mode.
+/// Matches `crates/isocast-engine/src/animate.rs:Timing::progress`.
+priv fn AnimTiming.progress(t: AnimTiming, elapsed_ns: i64) -> Option<f64> {
+    let local = elapsed_ns.saturating_sub(t.delay_ns)
+    let holds_start = t.fill is .Backwards | .Both
+    let holds_end = t.fill is .Forwards | .Both
+    if local < 0 {
+        return if holds_start { .Some(t.directed(false, 0.0)) } else { .None }
+    }
+    let ended = t.duration_ns <= 0 ||
+        (!t.infinite && local.to_f64() >= t.duration_ns.to_f64() * t.iterations)
+    if ended {
+        if !holds_end { return .None }
+        if t.infinite {
+            return .Some(t.directed(false, 1.0))
+        }
+        let count = t.iterations
+        if !count.is_finite() || count <= 0.0 {
+            return .Some(t.directed(false, 0.0))
+        }
+        if count >= MAX_EXACT_F64_INT {
+            // Every IEEE-754 f64 >= 2^53 is an even integer (and >= 2^52 has
+            // zero fractional part); count - 1 is odd when count is even.
+            let odd = if count >= 9007199254740992.0 { true } else { (count.to_i64() - 1) % 2 != 0 }
+            return .Some(t.directed(odd, 1.0))
+        }
+        let fl = count.floor()
+        let fr = count - fl
+        if fr == 0.0 {
+            let last_iter = fl.to_i64() - 1
+            return .Some(t.directed(last_iter % 2 != 0, 1.0))
+        }
+        let iter_i = fl.to_i64()
+        return .Some(t.directed(iter_i % 2 != 0, fr))
+    }
+    let iter_i = local / t.duration_ns
+    let rem = local % t.duration_ns
+    let simple = rem.to_f64() / t.duration_ns.to_f64()
+    .Some(t.directed(iter_i % 2 != 0, simple))
+}
+
+priv fn AnimTiming.capped_duration_ns(t: AnimTiming) -> i64 {
+    if t.infinite || !t.iterations.is_finite() { return MAX_TRANSITION_NS }
+    let total = t.delay_ns.to_f64() + t.duration_ns.to_f64() * std.num.max(0.0, t.iterations)
+    if !total.is_finite() || total >= MAX_TRANSITION_NS.to_f64() { return MAX_TRANSITION_NS }
+    if total <= 0.0 { return 0 }
+    total.round().to_i64()
+}
+
+@derive(Copy)
+priv struct AnimStop {
+    at: f32 = 0.0,
+    val: [f32; 7] = [0.0; 7],
+    // For PROP_TRANSLATE: bit 0 = x is percent, bit 1 = y is percent.
+    pct_mask: u8 = 0,
+    has_easing: bool = false,
+    easing: layout.Easing = .EaseInOut,
+}
+
+priv struct CompiledTrack {
+    prop: u8,
+    stops: Vec<AnimStop>,
+}
+
+priv struct CompiledSet {
+    props: u16 = 0,
+    tracks: Vec<CompiledTrack> = [],
+}
+
+priv struct KeyframeBank {
+    version: u64 = 0,
+    valid: bool = false,
+    sets: Vec<CompiledSet> = [],
+    index: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+}
+
+priv fn stop_value_at(prop: u8, frame: std.json.Value) -> Option<([f32; 7], u8)> {
+    let out = [0.0f32; 7]
+    let pct = 0u8
+    match prop {
+        0 => { // translate
+            let tv = isocast.proto.get(frame, "translate")
+            if !tv.is_array() || tv.len() != 2 { return .None }
+            let x0 = tv.at_view(0) ?? return .None
+            let y0 = tv.at_view(1) ?? return .None
+            let (xv, xp) = parse_translate_len(x0)
+            let (yv, yp) = parse_translate_len(y0)
+            out[0] = xv
+            out[1] = yv
+            if xp { pct |= 1u8 }
+            if yp { pct |= 2u8 }
+        },
+        1 => { // scale
+            out[0] = finite_f32_opt(isocast.proto.get(frame, "scale")) ?? return .None
+        },
+        2 => { // rotate
+            out[0] = finite_f32_opt(isocast.proto.get(frame, "rotate")) ?? return .None
+        },
+        3 => { // opacity
+            out[0] = finite_f32_opt(isocast.proto.get(frame, "opacity")) ?? return .None
+        },
+        4 => { // background
+            let c = premul_hex(isocast.proto.get(frame, "background")) ?? return .None
+            out[0] = c[0]; out[1] = c[1]; out[2] = c[2]; out[3] = c[3]
+        },
+        5 => { // border_color
+            let c = premul_hex(isocast.proto.get(frame, "border_color")) ?? return .None
+            out[0] = c[0]; out[1] = c[1]; out[2] = c[2]; out[3] = c[3]
+        },
+        6 => { // border_width
+            out[0] = finite_f32_opt(isocast.proto.get(frame, "border_width")) ?? return .None
+        },
+        7 => { // radius
+            let r = parse_radius_opt(isocast.proto.get(frame, "radius")) ?? return .None
+            out[0] = r[0]; out[1] = r[1]; out[2] = r[2]; out[3] = r[3]
+        },
+        8 => { // shadow
+            let sv = isocast.proto.get(frame, "shadow")
+            if !sv.is_object() { return .None }
+            let c = premul_hex(isocast.proto.get(sv, "color")) ?? [0.0f32; 4]
+            out[0] = finite_f32_or(isocast.proto.get(sv, "x"), 0.0)
+            out[1] = finite_f32_or(isocast.proto.get(sv, "y"), 0.0)
+            out[2] = finite_f32_or(isocast.proto.get(sv, "blur"), 0.0)
+            out[3] = c[0]; out[4] = c[1]; out[5] = c[2]; out[6] = c[3]
+        },
+        _ => { // crop
+            let cv = isocast.proto.get(frame, "crop")
+            if !cv.is_object() { return .None }
+            let c = parse_crop_f32(cv)
+            out[0] = c[0]; out[1] = c[1]; out[2] = c[2]; out[3] = c[3]
+        },
+    }
+    .Some((out, pct))
+}
+
+/// Iterative bottom-up stable merge sort of frame indices by `ats[idx]`
+/// (O(n log n) worst case; O(n) fast path for already-ordered valid stops).
+priv fn sort_order_by_at(mut order: Vec<u64>, ats: [f32]) {
+    let n = order.len()
+    if n <= 1 { return }
+    let ordered = for i in 1..n {
+        if ats[order[i]] < ats[order[i - 1]] { break false }
+    } else { true }
+    if ordered { return }
+    let tmp = Vec.filled(n, 0u64)
+    let width = 1u64
+    while width < n {
+        let left = 0u64
+        while left < n {
+            let mid = std.num.min(left.saturating_add(width), n)
+            let right = std.num.min(mid.saturating_add(width), n)
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if ats[order[i]] <= ats[order[j]] {
+                    tmp[k] = order[i]; i += 1
+                } else {
+                    tmp[k] = order[j]; j += 1
+                }
+                k += 1
+            }
+            while i < mid { tmp[k] = order[i]; i += 1; k += 1 }
+            while j < right { tmp[k] = order[j]; j += 1; k += 1 }
+            for m in left..right { order[m] = tmp[m] }
+            left = right
+        }
+        width = width.saturating_mul(2)
+    }
+}
+
+priv fn builtin_fade(a: f32, b: f32) -> CompiledSet {
+    let s0 = AnimStop { at: 0.0, val: [a, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+    let s1 = AnimStop { at: 1.0, val: [b, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+    CompiledSet {
+        props: BIT_OPACITY,
+        tracks: [CompiledTrack { prop: PROP_OPACITY, stops: [s0, s1] }],
+    }
+}
+
+priv fn builtin_slide(ax: f32, ay: f32, bx: f32, by: f32) -> CompiledSet {
+    let s0 = AnimStop { at: 0.0, val: [ax, ay, 0.0, 0.0, 0.0, 0.0, 0.0], pct_mask: 3u8 }
+    let s1 = AnimStop { at: 1.0, val: [bx, by, 0.0, 0.0, 0.0, 0.0, 0.0], pct_mask: 3u8 }
+    CompiledSet {
+        props: BIT_TRANSLATE,
+        tracks: [CompiledTrack { prop: PROP_TRANSLATE, stops: [s0, s1] }],
+    }
+}
+
+priv fn push_builtin_set(mut bank: KeyframeBank, id: str, move set: CompiledSet) {
+    let idx = bank.sets.len()
+    bank.sets.push(move set)
+    bank.index.insert(id.clone(), idx)
+}
+
+priv fn compile_keyframe_set(seq: std.json.Value, mut frame_budget: u64, mut stop_budget: u64) -> CompiledSet {
+    let .Some(frames_v) = seq.get_view("frames") else { return CompiledSet {} }
+    if !frames_v.is_array() || frame_budget == 0 || stop_budget == 0 { return CompiledSet {} }
+    let count = std.num.min(frames_v.len(), std.num.min(MAX_STOPS_PER_SET, frame_budget))
+    frame_budget = frame_budget.saturating_sub(count)
+    let ats: Vec<f32> = []
+    let has_e: Vec<bool> = []
+    let eases: Vec<layout.Easing> = []
+    let valid_idx: Vec<u64> = []
+    for i in 0..count {
+        let .Some(fr) = frames_v.at_view(i) else { continue }
+        if !fr.is_object() { continue }
+        let at_n = isocast.proto.get(fr, "at").as_f64() ?? continue
+        if !at_n.is_finite() { continue }
+        let at = std.num.clamp(at_n, 0.0, 1.0).to_f32()
+        let ev = isocast.proto.get(fr, "easing")
+        let he = !ev.is_null()
+        let ea = if he { easing(ev) } else { layout.Easing.EaseInOut }
+        ats.push(at)
+        has_e.push(he)
+        eases.push(ea)
+        valid_idx.push(i)
+    }
+    if valid_idx.is_empty() { return CompiledSet {} }
+    // Sort frame order once per set (not once per property track).
+    let order: Vec<u64> = [k for k in 0..valid_idx.len()]
+    sort_order_by_at(mut order, ats.view_of())
+    let tracks: Vec<CompiledTrack> = []
+    let props = 0u16
+    for p in 0u8..PROP_COUNT {
+        if stop_budget == 0 { break }
+        let stops: Vec<AnimStop> = []
+        for oi in 0..order.len() {
+            if stop_budget == 0 { break }
+            let k = order[oi]
+            let .Some(fr) = frames_v.at_view(valid_idx[k]) else { continue }
+            if stop_value_at(p, fr) is .Some((val, pct_mask)) {
+                stop_budget -= 1
+                stops.push(AnimStop {
+                    at: ats[k], val, pct_mask, has_easing: has_e[k], easing: eases[k],
+                })
+            }
+        }
+        if !stops.is_empty() {
+            props |= prop_bit(p)
+            tracks.push(CompiledTrack { prop: p, stops: move stops })
+        }
+    }
+    CompiledSet { props, tracks: move tracks }
+}
+
+priv fn compile_keyframe_bank(setup: isocast.proto.Setup, version: u64) -> KeyframeBank {
+    let bank = KeyframeBank { version, valid: true }
+    // Built-ins first; setup-defined sets override if present (matching Rust
+    // `lookup_keyframes`, though valid setups reserve built-in ids).
+    push_builtin_set(mut bank, "fade-in", builtin_fade(0.0, 1.0))
+    push_builtin_set(mut bank, "fade-out", builtin_fade(1.0, 0.0))
+    push_builtin_set(mut bank, "slide-in-left", builtin_slide(-100.0, 0.0, 0.0, 0.0))
+    push_builtin_set(mut bank, "slide-in-right", builtin_slide(100.0, 0.0, 0.0, 0.0))
+    push_builtin_set(mut bank, "slide-in-up", builtin_slide(0.0, -100.0, 0.0, 0.0))
+    push_builtin_set(mut bank, "slide-in-down", builtin_slide(0.0, 100.0, 0.0, 0.0))
+    push_builtin_set(mut bank, "slide-out-left", builtin_slide(0.0, 0.0, -100.0, 0.0))
+    push_builtin_set(mut bank, "slide-out-right", builtin_slide(0.0, 0.0, 100.0, 0.0))
+    push_builtin_set(mut bank, "slide-out-up", builtin_slide(0.0, 0.0, 0.0, -100.0))
+    push_builtin_set(mut bank, "slide-out-down", builtin_slide(0.0, 0.0, 0.0, 100.0))
+    let .Some(raw_kfs) = setup.raw.get_view("keyframes") else { return bank }
+    if !raw_kfs.is_array() { return bank }
+    let limit = std.num.min(raw_kfs.len(), MAX_KEYFRAME_SETS)
+    let frame_budget = MAX_TOTAL_KEYFRAME_STOPS
+    let stop_budget = MAX_TOTAL_KEYFRAME_STOPS
+    for i in 0..limit {
+        if frame_budget == 0 || stop_budget == 0 { break }
+        let .Some(seq) = raw_kfs.at_view(i) else { continue }
+        if !seq.is_object() { continue }
+        let id = isocast.proto.text(seq, "id", "")
+        if id.is_empty() || id.len() > isocast.proto.MAX_ID_BYTES { continue }
+        let set = compile_keyframe_set(seq, mut frame_budget, mut stop_budget)
+        let idx = bank.sets.len()
+        bank.sets.push(move set)
+        bank.index.insert(id, idx)
+    }
+    bank
+}
+
+priv fn resolve_stop_vals(stop: AnimStop, prop: u8, size: [f32; 2]) -> [f32; 7] {
+    let out = stop.val
+    if prop == PROP_TRANSLATE && stop.pct_mask != 0 {
+        if (stop.pct_mask & 1u8) != 0 {
+            let v = (out[0].to_f64() / 100.0 * size[0].to_f64()).to_f32()
+            out[0] = if v.is_finite() { v } else { 0.0f32 }
+        }
+        if (stop.pct_mask & 2u8) != 0 {
+            let v = (out[1].to_f64() / 100.0 * size[1].to_f64()).to_f32()
+            out[1] = if v.is_finite() { v } else { 0.0f32 }
+        }
+    }
+    out
+}
+
+priv fn lerp_safe(a: f32, b: f32, t: f32) -> f32 {
+    let v = a + (b - a) * t
+    if v.is_finite() { return v }
+    let vd = a.to_f64() + (b.to_f64() - a.to_f64()) * t.to_f64()
+    let vf = vd.to_f32()
+    if vf.is_finite() { vf } else if a.is_finite() { a } else { 0.0f32 }
+}
+
+priv fn stop_virt_at(stops: [AnimStop], has_imp0: bool, vi: u64) -> f32 {
+    let n = stops.len()
+    if has_imp0 {
+        if vi == 0 { 0.0f32 }
+        else if vi - 1 < n { stops[vi - 1].at }
+        else { 1.0f32 }
+    } else if vi < n {
+        stops[vi].at
+    } else {
+        1.0f32
+    }
+}
+
+/// Sample one compiled track at `progress` in `[0, 1]`, with CSS implicit 0%
+/// and 100% stops inheriting the current `values` underneath. Matches
+/// `crates/isocast-engine/src/animate.rs:sample` (including `steps` at `t=0`).
+priv fn sample_track(
+    track: CompiledTrack,
+    default_ease: layout.Easing,
+    size: [f32; 2],
+    progress: f32,
+    mut values: [f32; 29],
+) {
+    let n = track.stops.len()
+    if n == 0 { return }
+    let (off, width) = prop_span(track.prop)
+    let under = [0.0f32; 7]
+    for k in 0..width { under[k] = values[off + k] }
+
+    let has_imp0 = track.stops[0].at > 0.0
+    let has_imp1 = track.stops[n - 1].at < 1.0
+    let total = n + (if has_imp0 { 1u64 } else { 0u64 }) + (if has_imp1 { 1u64 } else { 0u64 })
+    if total < 2 {
+        let only = resolve_stop_vals(track.stops[0], track.prop, size)
+        for k in 0..width { values[off + k] = only[k] }
+        return
+    }
+
+    // Find largest `seg` in `0..=(total - 2)` such that `stop_virt_at(seg) <= progress`
+    // (matching `while at + 2 < len && stops[at + 1].at <= progress`).
+    let seg = 0u64
+    let last_seg = total - 2
+    if total <= 8 {
+        while seg < last_seg && stop_virt_at(track.stops.view_of(), has_imp0, seg + 1) <= progress {
+            seg += 1
+        }
+    } else {
+        let lo = 0u64
+        let hi = last_seg
+        while lo < hi {
+            let mid = lo + (hi - lo + 1) / 2
+            if stop_virt_at(track.stops.view_of(), has_imp0, mid) <= progress { lo = mid } else { hi = mid - 1 }
+        }
+        seg = lo
+    }
+
+    let from_is_imp = (has_imp0 && seg == 0) || (if has_imp0 { seg - 1 >= n } else { seg >= n })
+    let to_vi = seg + 1
+    let to_is_imp = (has_imp0 && to_vi == 0) || (if has_imp0 { to_vi - 1 >= n } else { to_vi >= n })
+
+    let from_at = 0.0f32
+    let from_ease = default_ease
+    let a = under
+    if !from_is_imp {
+        let s = track.stops[if has_imp0 { seg - 1 } else { seg }]
+        from_at = s.at
+        from_ease = if s.has_easing { s.easing } else { default_ease }
+        a = resolve_stop_vals(s, track.prop, size)
+    } else if seg > 0 {
+        from_at = 1.0f32
+    }
+
+    let to_at = 1.0f32
+    let b = under
+    if !to_is_imp {
+        let s = track.stops[if has_imp0 { to_vi - 1 } else { to_vi }]
+        to_at = s.at
+        b = resolve_stop_vals(s, track.prop, size)
+    } else if to_vi == 0 {
+        to_at = 0.0f32
+    }
+
+    let span = to_at - from_at
+    let t = if span > 0.0 {
+        from_ease.sample((progress - from_at) / span)
+    } else {
+        1.0f32
+    }
+    let safe_t = if t.is_finite() { t } else { 1.0f32 }
+    for k in 0..width {
+        values[off + k] = lerp_safe(a[k], b[k], safe_t)
+    }
+}
+
+priv fn eval_set_at_progress(
+    set: CompiledSet,
+    default_ease: layout.Easing,
+    size: [f32; 2],
+    progress: f32,
+    mut values: [f32; 29],
+    mut budget: u64,
+) {
+    for tr in set.tracks {
+        if budget == 0 { return }
+        budget -= 1
+        sample_track(tr, default_ease, size, progress, mut values)
+    }
+}
+
+@derive(Copy)
+priv struct AnimRun {
+    set_idx: u32,
+    timing: AnimTiming,
+    easing: layout.Easing,
+}
+
+/// Self-contained compiled animation for `enter` and `exit` (survives edits
+/// that modify or remove the setup's keyframe set).
+priv struct OwnedAnim {
+    timing: AnimTiming,
+    easing: layout.Easing,
+    size: [f32; 2],
+    set: CompiledSet,
+}
+
+priv fn OwnedAnim.is_finished(a: OwnedAnim, elapsed_ns: i64) -> bool {
+    elapsed_ns >= a.timing.capped_duration_ns()
+}
+
+priv fn OwnedAnim.eval_elapsed(a: OwnedAnim, elapsed_ns: i64, mut values: [f32; 29], mut budget: u64) -> bool {
+    let .Some(p) = a.timing.progress(std.num.max(0i64, elapsed_ns)) else { return false }
+    eval_set_at_progress(a.set, a.easing, a.size, p.to_f32(), mut values, mut budget)
+    true
+}
+
+priv fn set_stop_count(set: CompiledSet) -> u64 {
+    let total = 0u64
+    for tr in set.tracks { total = total.saturating_add(tr.stops.len()) }
+    total
+}
+
+/// Compile an `enter` reference directly against `bank.sets` (no clone; `enter`
+/// is only materialized during adoption while `bank` is current).
+priv fn compile_bank_run(spec: std.json.Value, bank: KeyframeBank) -> Option<AnimRun> {
+    if !spec.is_object() { return .None }
+    let name = isocast.proto.text(spec, "keyframes", "")
+    if name.is_empty() || name.len() > isocast.proto.MAX_ID_BYTES { return .None }
+    let idx = bank.index.get_cloned(name) ?? return .None
+    if idx >= bank.sets.len() || bank.sets[idx].props == 0 { return .None }
+    .Some(AnimRun {
+        set_idx: idx.to_u32(),
+        timing: parse_anim_timing(spec),
+        easing: easing(isocast.proto.get(spec, "easing")),
+    })
+}
+
+/// Compile an `exit` reference, deduplicating its `CompiledSet` into `ee_sets`
+/// (so it survives a later setup edit replacing `bank`) under a shared stop cap.
+priv fn compile_exit_run(
+    spec: std.json.Value,
+    bank: KeyframeBank,
+    mut ee_sets: Vec<CompiledSet>,
+    mut ee_map: std.BTreeMap<u64, u32>,
+    mut ee_stops: u64,
+    mut ee_budget: u64,
+) -> Option<AnimRun> {
+    if !spec.is_object() { return .None }
+    let name = isocast.proto.text(spec, "keyframes", "")
+    if name.is_empty() || name.len() > isocast.proto.MAX_ID_BYTES { return .None }
+    let idx = bank.index.get_cloned(name) ?? return .None
+    if idx >= bank.sets.len() || bank.sets[idx].props == 0 { return .None }
+    let local_idx = match ee_map.get_cloned(idx) {
+        .Some(li) => li,
+        .None => {
+            let cost = set_stop_count(bank.sets[idx])
+            if cost > ee_budget { return .None }
+            ee_budget -= cost
+            ee_stops = ee_stops.saturating_add(cost)
+            let li = ee_sets.len().to_u32()
+            ee_sets.push(bank.sets[idx].clone())
+            ee_map.insert(idx, li)
+            li
+        },
+    }
+    .Some(AnimRun {
+        set_idx: local_idx,
+        timing: parse_anim_timing(spec),
+        easing: easing(isocast.proto.get(spec, "easing")),
+    })
+}
+
+priv fn materialize_ee_anim(
+    run: AnimRun,
+    size: [f32; 2],
+    ee_sets: [CompiledSet],
+    mut stop_budget: u64,
+) -> Option<OwnedAnim> {
+    let si = run.set_idx.to_u64()
+    if si >= ee_sets.len() { return .None }
+    let cost = set_stop_count(ee_sets[si])
+    if cost > stop_budget { return .None }
+    stop_budget -= cost
+    .Some(OwnedAnim {
+        timing: run.timing,
+        easing: run.easing,
+        size,
+        set: ee_sets[si].clone(),
+    })
+}
+
+// --- ItemSnap and EvalStyle ---
+
+priv struct EvalStyle {
+    background: Option<compositor.Rgba> = .None,
+    border: Option<compositor.Border> = .None,
+    radius: [f32; 4] = [0.0; 4],
+    shadow: Option<compositor.Shadow> = .None,
+    crop: [f32; 4] = [0.0; 4],
+    has_crop: bool = false,
+}
+
+priv fn EvalStyle.has_decoration(s: EvalStyle) -> bool {
+    if s.border is .Some(b) && b.width > 0.0 { return true }
+    if s.shadow is .Some(sh) && sh.color.a > 0.0 { return true }
+    s.radius[0] > 0.0 || s.radius[1] > 0.0 || s.radius[2] > 0.0 || s.radius[3] > 0.0
+}
+
+priv fn EvalStyle.has_fill_or_shadow(s: EvalStyle) -> bool {
+    if s.background is .Some(bg) && bg.a > 0.0 { return true }
+    if s.border is .Some(b) && b.width > 0.0 && b.color.a > 0.0 { return true }
+    if s.shadow is .Some(sh) && sh.color.a > 0.0 { return true }
+    false
+}
+
+priv fn style_has_decoration(s: EvalStyle) -> bool { s.has_decoration() }
+priv fn style_has_fill_or_shadow(s: EvalStyle) -> bool { s.has_fill_or_shadow() }
+
+/// All `animate_changes`-eligible properties of an item as flat floats.
+/// Matches `crates/isocast-engine/src/animate.rs:ItemSnapshot`.
+priv struct ItemSnap {
+    layout: [f32; 4] = [0.0; 4],
+    opacity: f32 = 1.0,
+    transform: [f32; 6] = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0],
+    background: [f32; 4] = [0.0; 4],
+    has_background: bool = false,
+    border: [f32; 5] = [0.0; 5],
+    has_border: bool = false,
+    // Kept for `animate.rs:base()` when `style.border` has `width == 0`.
+    raw_border_color: [f32; 4] = [0.0; 4],
+    has_raw_border: bool = false,
+    radius: [f32; 4] = [0.0; 4],
+    shadow: [f32; 7] = [0.0; 7],
+    has_shadow: bool = false,
+    crop: [f32; 4] = [0.0; 4],
+}
+
+priv fn ItemSnap.of(raw: std.json.Value, rect: [f32; 4]) -> ItemSnap {
+    let style = isocast.proto.get(raw, "style")
+    let own_op = isocast.proto.get(style, "opacity").as_f64()
+        ?? isocast.proto.get(raw, "opacity").as_f64()
+        ?? 1.0
+    let opacity = if own_op.is_finite() { std.num.clamp(own_op, 0.0, 1.0).to_f32() } else { 1.0f32 }
+
+    let t = isocast.proto.get(style, "transform")
+    let tx = 0.0f32
+    let ty = 0.0f32
+    let sc = 1.0f32
+    let rot = 0.0f32
+    let fh = 1.0f32
+    let fv = 1.0f32
+    if t.is_object() {
+        let tr = isocast.proto.get(t, "translate")
+        if tr.is_array() && tr.len() == 2 {
+            if tr.at_view(0) is .Some(v0) { tx = finite_f32_or(v0, 0.0) }
+            if tr.at_view(1) is .Some(v1) { ty = finite_f32_or(v1, 0.0) }
+        }
+        sc = finite_f32_or(isocast.proto.get(t, "scale"), 1.0)
+        rot = finite_f32_or(isocast.proto.get(t, "rotate"), 0.0)
+        if isocast.proto.flag(t, "flip_horizontal", false) { fh = -1.0 }
+        if isocast.proto.flag(t, "flip_vertical", false) { fv = -1.0 }
+    }
+
+    let bg_v = isocast.proto.get(style, "background")
+    let has_background = false
+    let background = [0.0f32; 4]
+    if premul_hex(bg_v) is .Some(c) {
+        has_background = true
+        background = c
+    }
+
+    let bd_v = isocast.proto.get(style, "border")
+    let has_border = false
+    let border = [0.0f32; 5]
+    let has_raw_border = false
+    let raw_border_color = [0.0f32; 4]
+    if bd_v.is_object() {
+        let bw = finite_f32_or(isocast.proto.get(bd_v, "width"), 0.0)
+        let bc = premul_hex(isocast.proto.get(bd_v, "color")) ?? [0.0f32; 4]
+        has_raw_border = true
+        raw_border_color = bc
+        if bw > 0.0 {
+            has_border = true
+            border = [bw, bc[0], bc[1], bc[2], bc[3]]
+        }
+    }
+
+    let sh_v = isocast.proto.get(style, "shadow")
+    let has_shadow = false
+    let shadow = [0.0f32; 7]
+    if sh_v.is_object() {
+        let sx = finite_f32_or(isocast.proto.get(sh_v, "x"), 0.0)
+        let sy = finite_f32_or(isocast.proto.get(sh_v, "y"), 0.0)
+        let sb = finite_f32_or(isocast.proto.get(sh_v, "blur"), 0.0)
+        let sc_rgba = premul_hex(isocast.proto.get(sh_v, "color")) ?? [0.0f32; 4]
+        has_shadow = true
+        shadow = [sx, sy, sb, sc_rgba[0], sc_rgba[1], sc_rgba[2], sc_rgba[3]]
+    }
+
+    let radius = parse_style_radius(raw, style)
+    let crop = parse_crop_f32(isocast.proto.get(raw, "crop"))
+    ItemSnap {
+        layout: rect, opacity, transform: [tx, ty, sc, rot, fh, fv],
+        background, has_background, border, has_border,
+        raw_border_color, has_raw_border, radius, shadow, has_shadow, crop,
+    }
+}
+
+priv fn ItemSnap.center_and_own(s: ItemSnap) -> ([f64; 2], Affine2) {
+    let x = s.layout[0].to_f64()
+    let y = s.layout[1].to_f64()
+    let w = s.layout[2].to_f64()
+    let h = s.layout[3].to_f64()
+    let tx = s.transform[0].to_f64()
+    let ty = s.transform[1].to_f64()
+    let sc = s.transform[2].to_f64()
+    let rot = s.transform[3].to_f64()
+    let fh = s.transform[4].to_f64()
+    let fv = s.transform[5].to_f64()
+    let own = Affine2.translate(tx, ty)
+        .after(Affine2.rotate_deg(rot))
+        .after(Affine2.scale(sc))
+        .after(Affine2.scale_xy(fh, fv))
+        .after(Affine2.translate(-w * 0.5, -h * 0.5))
+    ([x + w * 0.5, y + h * 0.5], own)
+}
+
+priv fn place_from_center_own(center: [f64; 2], own: Affine2, kf_tx: f32, kf_ty: f32, kf_scale: f32, kf_rot: f32) -> Affine2 {
+    let place = Affine2.translate(center[0] + kf_tx.to_f64(), center[1] + kf_ty.to_f64())
+    if kf_rot != 0.0 {
+        place = place.after(Affine2.rotate_deg(kf_rot.to_f64()))
+    }
+    if kf_scale != 1.0 {
+        place = place.after(Affine2.scale(kf_scale.to_f64()))
+    }
+    place.after(own)
+}
+
+priv fn ItemSnap.place_with_keyframes(s: ItemSnap, kf_tx: f32, kf_ty: f32, kf_scale: f32, kf_rot: f32) -> Affine2 {
+    let (center, own) = s.center_and_own()
+    place_from_center_own(center, own, kf_tx, kf_ty, kf_scale, kf_rot)
+}
+
+priv fn snap_place_kf(s: ItemSnap, kf_tx: f32, kf_ty: f32, kf_scale: f32, kf_rot: f32) -> Affine2 {
+    s.place_with_keyframes(kf_tx, kf_ty, kf_scale, kf_rot)
+}
+
+priv fn ItemSnap.base_values(s: ItemSnap, use_raw_border: bool) -> [f32; 29] {
+    let v = [0.0f32; 29]
+    v[2] = 1.0
+    v[4] = 1.0
+    for i in 0..4u64 { v[5 + i] = s.background[i] }
+    if use_raw_border && !s.has_border && s.has_raw_border {
+        for i in 0..4u64 { v[9 + i] = s.raw_border_color[i] }
+        v[13] = 0.0
+    } else {
+        for i in 0..4u64 { v[9 + i] = s.border[1 + i] }
+        v[13] = s.border[0]
+    }
+    for i in 0..4u64 { v[14 + i] = s.radius[i] }
+    for i in 0..7u64 { v[18 + i] = s.shadow[i] }
+    for i in 0..4u64 { v[25 + i] = s.crop[i] }
+    v
+}
+
+priv fn ItemSnap.to_eval_style(s: ItemSnap) -> EvalStyle {
+    let bg: Option<compositor.Rgba> = if s.has_background || s.background[3] > 0.0 {
+        .Some(straight_rgba(s.background[0], s.background[1], s.background[2], s.background[3]))
+    } else { .None }
+    let bd: Option<compositor.Border> = if s.has_border || s.border[0] > 0.0 {
+        let w = if s.border[0].is_finite() { s.border[0].max(0.0) } else { 0.0f32 }
+        .Some(compositor.Border {
+            color: straight_rgba(s.border[1], s.border[2], s.border[3], s.border[4]),
+            width: w,
+        })
+    } else { .None }
+    let rad = [
+        if s.radius[0].is_finite() { s.radius[0].max(0.0) } else { 0.0f32 },
+        if s.radius[1].is_finite() { s.radius[1].max(0.0) } else { 0.0f32 },
+        if s.radius[2].is_finite() { s.radius[2].max(0.0) } else { 0.0f32 },
+        if s.radius[3].is_finite() { s.radius[3].max(0.0) } else { 0.0f32 },
+    ]
+    let sh: Option<compositor.Shadow> = if s.has_shadow || s.shadow[6] > 0.0 {
+        let sx = if s.shadow[0].is_finite() { s.shadow[0] } else { 0.0f32 }
+        let sy = if s.shadow[1].is_finite() { s.shadow[1] } else { 0.0f32 }
+        let sb = if s.shadow[2].is_finite() { s.shadow[2].max(0.0) } else { 0.0f32 }
+        .Some(compositor.Shadow {
+            color: straight_rgba(s.shadow[3], s.shadow[4], s.shadow[5], s.shadow[6]),
+            x: sx, y: sy, blur: sb,
+        })
+    } else { .None }
+    let crop = [
+        if s.crop[0].is_finite() { s.crop[0].max(0.0) } else { 0.0f32 },
+        if s.crop[1].is_finite() { s.crop[1].max(0.0) } else { 0.0f32 },
+        if s.crop[2].is_finite() { s.crop[2].max(0.0) } else { 0.0f32 },
+        if s.crop[3].is_finite() { s.crop[3].max(0.0) } else { 0.0f32 },
+    ]
+    let has_crop = crop[0] > 0.0 || crop[1] > 0.0 || crop[2] > 0.0 || crop[3] > 0.0
+    EvalStyle { background: bg, border: bd, radius: rad, shadow: sh, crop, has_crop }
+}
+
+priv fn apply_kf_style(props: u16, v: [f32; 29], mut st: EvalStyle) {
+    if (props & BIT_BACKGROUND) != 0 {
+        st.background = .Some(straight_rgba(v[5], v[6], v[7], v[8]))
+    }
+    if (props & (BIT_BORDER_COLOR | BIT_BORDER_WIDTH)) != 0 {
+        let w = if v[13].is_finite() { v[13].max(0.0) } else { 0.0f32 }
+        st.border = .Some(compositor.Border {
+            color: straight_rgba(v[9], v[10], v[11], v[12]),
+            width: w,
+        })
+    }
+    if (props & BIT_RADIUS) != 0 {
+        for i in 0..4u64 {
+            let r = v[14 + i]
+            st.radius[i] = if r.is_finite() { r.max(0.0) } else { 0.0f32 }
+        }
+    }
+    if (props & BIT_SHADOW) != 0 {
+        let sx = if v[18].is_finite() { v[18] } else { 0.0f32 }
+        let sy = if v[19].is_finite() { v[19] } else { 0.0f32 }
+        let sb = if v[20].is_finite() { v[20].max(0.0) } else { 0.0f32 }
+        st.shadow = .Some(compositor.Shadow {
+            color: straight_rgba(v[21], v[22], v[23], v[24]),
+            x: sx, y: sy, blur: sb,
+        })
+    }
+    if (props & BIT_CROP) != 0 {
+        for i in 0..4u64 {
+            let c = v[25 + i]
+            st.crop[i] = if c.is_finite() { c.max(0.0) } else { 0.0f32 }
+        }
+        st.has_crop = st.crop[0] > 0.0 || st.crop[1] > 0.0 || st.crop[2] > 0.0 || st.crop[3] > 0.0
+    }
+}
+
+// --- animate_changes tracks ---
+
+@derive(Copy)
+priv struct AnimateChangesCfg {
+    duration_ms: u32 = 0,
+    easing: layout.Easing = .EaseInOut,
+    mask: u8 = CHG_ALL,
+}
+
+priv fn parse_animate_changes(spec: std.json.Value) -> Option<AnimateChangesCfg> {
+    if !spec.is_object() { return .None }
+    let dur = std.num.min(isocast.proto.number(spec, "duration_ms", 0), MAX_U32_U64).to_u32()
+    let ease = easing(isocast.proto.get(spec, "easing"))
+    let pv = isocast.proto.get(spec, "properties")
+    let mask = CHG_ALL
+    if pv.is_array() && pv.len() > 0 {
+        mask = 0u8
+        let list = isocast.proto.strings(pv)
+        if list.is_empty() {
+            mask = CHG_ALL
+        } else {
+            for name in list {
+                match name {
+                    "layout" => mask |= CHG_LAYOUT,
+                    "opacity" => mask |= CHG_OPACITY,
+                    "transform" => mask |= CHG_TRANSFORM,
+                    "background" => mask |= CHG_BACKGROUND,
+                    "border" => mask |= CHG_BORDER,
+                    "radius" => mask |= CHG_RADIUS,
+                    "shadow" => mask |= CHG_SHADOW,
+                    "crop" => mask |= CHG_CROP,
+                    _ => {},
+                }
+            }
+        }
+    }
+    .Some(AnimateChangesCfg { duration_ms: dur, easing: ease, mask })
+}
+
+priv struct ChangeTrack {
+    len: u8 = 0,
+    from: [f32; 7] = [0.0; 7],
+    vel: [f32; 7] = [0.0; 7],
+    to: [f32; 7] = [0.0; 7],
+    began_ns: i64 = 0,
+    duration_ns: i64 = 0,
+    easing: layout.Easing = .EaseInOut,
+}
+
+priv fn ChangeTrack.eval(tr: ChangeTrack, at_ns: i64, pos_tol: f32, vel_tol: f32) -> ([f32; 7], [f32; 7], bool) {
+    let n = std.num.min(tr.len.to_u64(), 7u64)
+    let elapsed = std.num.max(0i64, at_ns.saturating_sub(tr.began_ns))
+    if tr.easing is .Spring { stiffness, damping, mass } {
+        if tr.duration_ns <= 0 || elapsed >= MAX_TRANSITION_NS {
+            return (tr.to, [0.0f32; 7], true)
+        }
+        let t_sec = (elapsed.to_f64() / 1e9).to_f32()
+        let val = [0.0f32; 7]
+        let vel = [0.0f32; 7]
+        let settled = true
+        for i in 0..n {
+            let (x, v) = layout.spring_eval(stiffness, damping, mass, t_sec, tr.from[i], tr.vel[i], tr.to[i])
+            let sx = if x.is_finite() { x } else { tr.to[i] }
+            let sv = if v.is_finite() { v } else { 0.0f32 }
+            val[i] = sx
+            vel[i] = sv
+            if !layout.spring_settled(stiffness, damping, mass, sx, sv, tr.to[i], pos_tol, vel_tol) {
+                settled = false
+            }
+        }
+        if settled { return (tr.to, [0.0f32; 7], true) }
+        return (val, vel, false)
+    }
+    if tr.duration_ns <= 0 || elapsed >= tr.duration_ns {
+        return (tr.to, [0.0f32; 7], true)
+    }
+    let dur_sec = (tr.duration_ns.to_f64() / 1e9).to_f32()
+    let p = std.num.clamp(elapsed.to_f64() / tr.duration_ns.to_f64(), 0.0, 1.0).to_f32()
+    let t = tr.easing.sample(p)
+    let safe_t = if t.is_finite() { t } else { 1.0f32 }
+    let deriv = if dur_sec > 0.0 { tr.easing.derivative(p) / dur_sec } else { 0.0f32 }
+    let val = [0.0f32; 7]
+    let vel = [0.0f32; 7]
+    for i in 0..n {
+        val[i] = lerp_safe(tr.from[i], tr.to[i], safe_t)
+        let dv = ((tr.to[i].to_f64() - tr.from[i].to_f64()) * deriv.to_f64()).to_f32()
+        vel[i] = if dv.is_finite() { dv } else { 0.0f32 }
+    }
+    (val, vel, false)
+}
+
+priv fn slice_differs(a: [f32; 7], b: [f32; 7], n: u64) -> bool {
+    for i in 0..n {
+        let d = (a[i].to_f64() - b[i].to_f64()).abs()
+        if !d.is_finite() || d > 1e-5 { return true }
+    }
+    false
+}
+
+priv fn sync_change_track(
+    mut slot: Option<ChangeTrack>,
+    len: u8,
+    old_v: [f32; 7],
+    new_v: [f32; 7],
+    enabled: bool,
+    at_ns: i64,
+    cfg: AnimateChangesCfg,
+    pos_tol: f32,
+    vel_tol: f32,
+) {
+    if !enabled || cfg.duration_ms == 0 {
+        slot = .None
+        return
+    }
+    let n = std.num.min(len.to_u64(), 7u64)
+    let dur_ns = cfg.duration_ms.to_i64() * NS_PER_MS
+    if slot.is_some() {
+        let tr = slot.take() ?? return
+        if slice_differs(tr.to, new_v, n) {
+            let (curr, vel, _) = tr.eval(at_ns, pos_tol, vel_tol)
+            slot = .Some(ChangeTrack {
+                len, from: curr, vel, to: new_v,
+                began_ns: at_ns, duration_ns: dur_ns, easing: cfg.easing,
+            })
+        } else {
+            let (_, _, done) = tr.eval(at_ns, pos_tol, vel_tol)
+            if !done { slot = .Some(move tr) }
+        }
+    } else if slice_differs(old_v, new_v, n) {
+        slot = .Some(ChangeTrack {
+            len, from: old_v, vel: [0.0f32; 7], to: new_v,
+            began_ns: at_ns, duration_ns: dur_ns, easing: cfg.easing,
+        })
+    }
+}
+
+priv fn pack1(x: f32) -> [f32; 7] { [x, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+priv fn pack4(a: [f32; 4]) -> [f32; 7] { [a[0], a[1], a[2], a[3], 0.0, 0.0, 0.0] }
+priv fn pack5(a: [f32; 5]) -> [f32; 7] { [a[0], a[1], a[2], a[3], a[4], 0.0, 0.0] }
+priv fn pack6(a: [f32; 6]) -> [f32; 7] { [a[0], a[1], a[2], a[3], a[4], a[5], 0.0] }
+
+priv struct NodeChangeState {
+    layout: Option<ChangeTrack> = .None,
+    opacity: Option<ChangeTrack> = .None,
+    transform: Option<ChangeTrack> = .None,
+    background: Option<ChangeTrack> = .None,
+    border: Option<ChangeTrack> = .None,
+    radius: Option<ChangeTrack> = .None,
+    shadow: Option<ChangeTrack> = .None,
+    crop: Option<ChangeTrack> = .None,
+}
+
+priv fn NodeChangeState.is_empty(s: NodeChangeState) -> bool {
+    s.layout.is_none() && s.opacity.is_none() && s.transform.is_none() &&
+    s.background.is_none() && s.border.is_none() && s.radius.is_none() &&
+    s.shadow.is_none() && s.crop.is_none()
+}
+
+priv fn NodeChangeState.sync(mut s: NodeChangeState, old: ItemSnap, new_s: ItemSnap, cfg: AnimateChangesCfg, at_ns: i64) {
+    sync_change_track(mut s.layout, 4, pack4(old.layout), pack4(new_s.layout), (cfg.mask & CHG_LAYOUT) != 0, at_ns, cfg, PX_POS_TOL, PX_VEL_TOL)
+    sync_change_track(mut s.opacity, 1, pack1(old.opacity), pack1(new_s.opacity), (cfg.mask & CHG_OPACITY) != 0, at_ns, cfg, UNIT_POS_TOL, UNIT_VEL_TOL)
+    sync_change_track(mut s.transform, 6, pack6(old.transform), pack6(new_s.transform), (cfg.mask & CHG_TRANSFORM) != 0, at_ns, cfg, UNIT_POS_TOL, UNIT_VEL_TOL)
+    sync_change_track(mut s.background, 4, pack4(old.background), pack4(new_s.background), (cfg.mask & CHG_BACKGROUND) != 0, at_ns, cfg, UNIT_POS_TOL, UNIT_VEL_TOL)
+    sync_change_track(mut s.border, 5, pack5(old.border), pack5(new_s.border), (cfg.mask & CHG_BORDER) != 0, at_ns, cfg, UNIT_POS_TOL, UNIT_VEL_TOL)
+    sync_change_track(mut s.radius, 4, pack4(old.radius), pack4(new_s.radius), (cfg.mask & CHG_RADIUS) != 0, at_ns, cfg, PX_POS_TOL, PX_VEL_TOL)
+    let old_sh = if !old.has_shadow && new_s.has_shadow {
+        [new_s.shadow[0], new_s.shadow[1], new_s.shadow[2], 0.0, 0.0, 0.0, 0.0]
+    } else { old.shadow }
+    let new_sh = if old.has_shadow && !new_s.has_shadow {
+        [old.shadow[0], old.shadow[1], old.shadow[2], 0.0, 0.0, 0.0, 0.0]
+    } else { new_s.shadow }
+    sync_change_track(mut s.shadow, 7, old_sh, new_sh, (cfg.mask & CHG_SHADOW) != 0, at_ns, cfg, UNIT_POS_TOL, UNIT_VEL_TOL)
+    sync_change_track(mut s.crop, 4, pack4(old.crop), pack4(new_s.crop), (cfg.mask & CHG_CROP) != 0, at_ns, cfg, PX_POS_TOL, PX_VEL_TOL)
+}
+
+priv fn NodeChangeState.evaluate(mut s: NodeChangeState, target: ItemSnap, at_ns: i64) -> (ItemSnap, bool) {
+    let out = target.clone()
+    let active = false
+    if s.layout.take() is .Some(tr) {
+        let (v, _, done) = tr.eval(at_ns, PX_POS_TOL, PX_VEL_TOL)
+        out.layout = [v[0], v[1], v[2], v[3]]
+        if !done { s.layout = .Some(move tr); active = true }
+    }
+    if s.opacity.take() is .Some(tr) {
+        let (v, _, done) = tr.eval(at_ns, UNIT_POS_TOL, UNIT_VEL_TOL)
+        out.opacity = v[0].clamp(0.0, 1.0)
+        if !done { s.opacity = .Some(move tr); active = true }
+    }
+    if s.transform.take() is .Some(tr) {
+        let (v, _, done) = tr.eval(at_ns, UNIT_POS_TOL, UNIT_VEL_TOL)
+        out.transform = [v[0], v[1], v[2], v[3], v[4], v[5]]
+        if !done { s.transform = .Some(move tr); active = true }
+    }
+    if s.background.take() is .Some(tr) {
+        let (v, _, done) = tr.eval(at_ns, UNIT_POS_TOL, UNIT_VEL_TOL)
+        out.background = [v[0], v[1], v[2], v[3]]
+        if v[3] > 0.0 { out.has_background = true }
+        if !done { s.background = .Some(move tr); active = true }
+    }
+    if s.border.take() is .Some(tr) {
+        let (v, _, done) = tr.eval(at_ns, UNIT_POS_TOL, UNIT_VEL_TOL)
+        out.border = [v[0], v[1], v[2], v[3], v[4]]
+        if v[0] > 0.0 && v[4] > 0.0 { out.has_border = true }
+        if !done { s.border = .Some(move tr); active = true }
+    }
+    if s.radius.take() is .Some(tr) {
+        let (v, _, done) = tr.eval(at_ns, PX_POS_TOL, PX_VEL_TOL)
+        out.radius = [v[0], v[1], v[2], v[3]]
+        if !done { s.radius = .Some(move tr); active = true }
+    }
+    if s.shadow.take() is .Some(tr) {
+        let (v, _, done) = tr.eval(at_ns, UNIT_POS_TOL, UNIT_VEL_TOL)
+        out.shadow = v
+        if v[6] > 0.0 { out.has_shadow = true }
+        if !done { s.shadow = .Some(move tr); active = true }
+    }
+    if s.crop.take() is .Some(tr) {
+        let (v, _, done) = tr.eval(at_ns, PX_POS_TOL, PX_VEL_TOL)
+        out.crop = [v[0], v[1], v[2], v[3]]
+        if !done { s.crop = .Some(move tr); active = true }
+    }
+    (out, active)
+}
+
+priv fn NodeChangeState.peek(s: NodeChangeState, target: ItemSnap, at_ns: i64) -> ItemSnap {
+    let copy = s.clone()
+    copy.evaluate(target, at_ns).0
+}
+
+// --- Scene tree (pre-order, parents strictly before children) ---
+
+priv struct TreeNode {
+    parent: Option<u64> = .None,
+    path: str = "",
+    rel: [f32; 4] = [0.0; 4],
+    own_visible: bool = true,
+    shown: bool = true,
+    has_box: bool = true,
+    has_children: bool = false,
+    clips: bool = false,
+    item_idx: Option<u64> = .None,
+    item: isocast.proto.Item,
+    snap: ItemSnap = ItemSnap {},
+    changes: Option<AnimateChangesCfg> = .None,
+    raw_anims: std.json.Value = .Null,
+    raw_enter: std.json.Value = .Null,
+    raw_exit: std.json.Value = .Null,
+    show_tr: Option<ItemVisSpec> = .None,
+    hide_tr: Option<ItemVisSpec> = .None,
+}
+
+priv struct SolvedSceneTree {
+    scene_id: str,
+    canvas_id: str,
+    nodes: Vec<TreeNode>,
+}
+
+priv fn blank_proto_item(raw: std.json.Value, text_key: str) -> isocast.proto.Item {
+    let fit = isocast.proto.text(raw, "fit", "stretch")
+    isocast.proto.Item {
+        id: isocast.proto.text(raw, "id", ""),
+        blend: isocast.proto.text(raw, "blend", "normal"),
+        align: isocast.proto.text(raw, "align", "center"),
+        native_fit: fit == "none" && isocast.proto.get(raw, "rect").is_object() && !isocast.proto.get(raw, "layout").is_object(),
+        scale_filter: isocast.proto.text(raw, "scale_filter", "bilinear"),
+        temporal: isocast.proto.get(raw, "temporal"),
+        text_key: text_key.clone(),
+        image_key: isocast.proto.item_image_key(raw),
+        source: isocast.proto.text(raw, "source", ""),
+        scene: isocast.proto.text(raw, "scene", ""),
+        x: 0.0, y: 0.0, w: 0.0, h: 0.0,
+        crop: .Null, fit, corner_radius: 0.0, opacity: 1.0, visible: true, z: 0.0,
+    }
+}
+
+priv fn make_tree_node(
+    parent: Option<u64>,
+    path: str,
+    raw: std.json.Value,
+    rel: [f32; 4],
+    shown: bool,
+    has_box: bool,
+    has_children: bool,
+    item_idx: Option<u64>,
+    item: isocast.proto.Item,
+) -> TreeNode {
+    let own_visible = isocast.proto.flag(raw, "visible", true)
+    let clips = item_clips_children(raw)
+    let snap = ItemSnap.of(raw, rel)
+    let changes = parse_animate_changes(isocast.proto.get(raw, "animate_changes"))
+    let raw_anims = isocast.proto.get(raw, "animations")
+    let raw_enter = isocast.proto.get(raw, "enter")
+    let raw_exit = isocast.proto.get(raw, "exit")
+    TreeNode {
+        parent, path: path.clone(), rel, own_visible, shown, has_box, has_children, clips,
+        item_idx, item: item.clone(), snap, changes,
+        raw_anims: if raw_anims.is_array() && raw_anims.len() > 0 { raw_anims } else { .Null },
+        raw_enter: if raw_enter.is_object() { raw_enter } else { .Null },
+        raw_exit: if raw_exit.is_object() { raw_exit } else { .Null },
+        show_tr: parse_vis_spec(raw, true),
+        hide_tr: parse_vis_spec(raw, false),
+    }
+}
+
+priv fn build_flat_tree(
+    raw_scene: std.json.Value,
+    scene_id: str,
+    items: [isocast.proto.Item],
+) -> Vec<TreeNode> {
+    let .Some(rows) = raw_scene.get_view("items") else { return [] }
+    if !rows.is_array() { return [] }
+    let n = std.num.min(std.num.min(rows.len(), items.len()), MAX_LAYOUT_NODES)
+    let out: Vec<TreeNode> = []
+    for i in 0..n {
+        let .Some(raw) = rows.at_view(i) else { continue }
+        let it = items[i]
+        let rx = it.x.to_f32()
+        let ry = it.y.to_f32()
+        let rw = it.w.to_f32()
+        let rh = it.h.to_f32()
+        let rel = [
+            if rx.is_finite() { rx } else { 0.0f32 },
+            if ry.is_finite() { ry } else { 0.0f32 },
+            if rw.is_finite() && rw >= 0.0 { rw } else { 0.0f32 },
+            if rh.is_finite() && rh >= 0.0 { rh } else { 0.0f32 },
+        ]
+        let path = item_node_path(scene_id, raw, i)
+        out.push(make_tree_node(.None, path, raw, rel, it.visible, true, false, .Some(i), it))
+    }
+    out
+}
+
+priv fn nodes_are_trivial(nodes: [TreeNode]) -> bool {
+    for n in nodes {
+        if n.parent.is_some() || n.has_children || n.clips { return false }
+        if !n.raw_anims.is_null() || !n.raw_enter.is_null() || !n.raw_exit.is_null() { return false }
+        if n.changes.is_some() { return false }
+        if n.snap.has_shadow && n.item.source.is_empty() && n.item.scene.is_empty() &&
+            n.item.text_key.is_empty() && n.item.image_key.is_empty() && !n.snap.has_background && !n.snap.has_border {
+            return false
+        }
+    }
+    true
+}
+
+priv fn nodes_have_anims(nodes: [TreeNode]) -> bool {
+    for n in nodes {
+        if !n.raw_anims.is_null() { return true }
+    }
+    false
+}
+
+priv struct CompiledNode {
+    parent: Option<u64>,
+    path: str,
+    own_visible: bool,
+    shown: bool,
+    has_box: bool,
+    clips: bool,
+    item_idx: Option<u64>,
+    item: isocast.proto.Item,
+    snap: ItemSnap,
+    size: [f32; 2],
+    base_world: Affine2,
+    base_opacity: f32,
+    changes: Option<AnimateChangesCfg>,
+    run_start: u32,
+    run_end: u32,
+    anim_props: u16,
+    enter: Option<AnimRun>,
+    exit: Option<AnimRun>,
+    show_tr: Option<ItemVisSpec> = .None,
+    hide_tr: Option<ItemVisSpec> = .None,
+}
+
+priv struct CompiledTree {
+    scene_id: str = "",
+    canvas_id: str = "",
+    version: u64 = 0,
+    data_version: u64 = 0,
+    file_ver: u64 = 0,
+    tree_rev: u64 = 0,
+    trivial: bool = true,
+    has_any_exit: bool = false,
+    nodes: Vec<CompiledNode> = [],
+    runs: Vec<AnimRun> = [],
+    ee_sets: Vec<CompiledSet> = [],
+    ee_stops: u64 = 0,
+    by_path: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>(),
+}
+
+priv fn compile_scene_tree(
+    scene_id: str,
+    canvas_id: str,
+    version: u64,
+    data_version: u64,
+    file_ver: u64,
+    tree_rev: u64,
+    src_nodes: [TreeNode],
+    bank: KeyframeBank,
+    with_ee: bool,
+    ee_budget_in: u64,
+) -> CompiledTree {
+    let out = CompiledTree {
+        scene_id: scene_id.clone(), canvas_id: canvas_id.clone(),
+        version, data_version, file_ver, tree_rev,
+        trivial: nodes_are_trivial(src_nodes),
+    }
+    let ee_map = std.BTreeMap.new<u64, u32>()
+    let ee_budget = if with_ee { ee_budget_in } else { 0u64 }
+    let count = std.num.min(src_nodes.len(), MAX_LAYOUT_NODES)
+    for i in 0..count {
+        let tn = src_nodes[i]
+        let parent: Option<u64> = match tn.parent {
+            .Some(p) => if p < i { .Some(p) } else { .None },
+            .None => .None,
+        }
+        let parent_world = match parent { .Some(p) => out.nodes[p].base_world, .None => Affine2.identity() }
+        let parent_op = match parent { .Some(p) => out.nodes[p].base_opacity, .None => 1.0f32 }
+        let parent_shown = match parent { .Some(p) => out.nodes[p].shown, .None => true }
+        let shown = parent_shown && tn.own_visible
+        let place = tn.snap.place_with_keyframes(0.0, 0.0, 1.0, 0.0)
+        let base_world = parent_world.after(place)
+        let base_opacity = (parent_op * tn.snap.opacity).clamp(0.0, 1.0)
+        let size = [tn.rel[2].max(0.0), tn.rel[3].max(0.0)]
+
+        let run_start = out.runs.len().to_u32()
+        let anim_props = 0u16
+        if bank.valid && tn.raw_anims.is_array() && out.runs.len() < MAX_ANIM_RUNS_PER_SCENE {
+            let alim = std.num.min(tn.raw_anims.len(), MAX_ANIMS_PER_ITEM)
+            for ai in 0..alim {
+                if out.runs.len() >= MAX_ANIM_RUNS_PER_SCENE { break }
+                let .Some(spec) = tn.raw_anims.at_view(ai) else { continue }
+                if !spec.is_object() { continue }
+                let name = isocast.proto.text(spec, "keyframes", "")
+                if name.is_empty() || name.len() > isocast.proto.MAX_ID_BYTES { continue }
+                let .Some(sidx) = bank.index.get_cloned(name) else { continue }
+                if sidx >= bank.sets.len() { continue }
+                let sp = bank.sets[sidx].props
+                if sp == 0 { continue }
+                anim_props |= sp
+                out.runs.push(AnimRun {
+                    set_idx: sidx.to_u32(),
+                    timing: parse_anim_timing(spec),
+                    easing: easing(isocast.proto.get(spec, "easing")),
+                })
+            }
+        }
+        let run_end = out.runs.len().to_u32()
+        let enter: Option<AnimRun> = if with_ee { compile_bank_run(tn.raw_enter, bank) } else { .None }
+        let exit: Option<AnimRun> = if with_ee {
+            compile_exit_run(tn.raw_exit, bank, mut out.ee_sets, mut ee_map, mut out.ee_stops, mut ee_budget)
+        } else { .None }
+        if exit.is_some() { out.has_any_exit = true }
+        if !tn.path.is_empty() && !out.by_path.contains(tn.path) {
+            out.by_path.insert(tn.path.clone(), i)
+        }
+        out.nodes.push(CompiledNode {
+            parent, path: tn.path.clone(), own_visible: tn.own_visible, shown,
+            has_box: tn.has_box, clips: tn.clips, item_idx: tn.item_idx,
+            item: tn.item.clone(), snap: tn.snap.clone(), size, base_world, base_opacity,
+            changes: tn.changes, run_start, run_end, anim_props, enter, exit,
+            show_tr: tn.show_tr, hide_tr: tn.hide_tr,
+        })
+    }
+    out
+}
+
+// --- Active looks from motion.blood (show/hide transitions & Move) ---
+
+@derive(Copy)
+priv struct ActiveLook {
+    item_idx: u64,
+    opacity_factor: f32 = 1.0,
+    shift: [f32; 2] = [0.0; 2],
+    shown: bool = true,
+    is_move: bool = false,
+    move_rect: [f32; 4] = [0.0; 4],
+    move_opacity: f32 = 1.0,
+}
+
+priv fn motion_active_looks(m: Motion, d: Demand, due: i64) -> Vec<ActiveLook> {
+    if d.covered || !m.active || m.items.is_empty() { return [] }
+    let out: Vec<ActiveLook> = []
+    for i in 0..m.items.len() {
+        let t = m.items[i]
+        if t.change is .Some(change) {
+            let frac = shown_fraction(change, t.item.visible, due)
+            if change.slide[0] == 0.0 && change.slide[1] == 0.0 {
+                out.push(ActiveLook { item_idx: i, opacity_factor: frac, shown: frac > 0.0 })
+            } else if due < change.start.saturating_add(change.duration) {
+                out.push(ActiveLook {
+                    item_idx: i, opacity_factor: 1.0,
+                    shift: [change.slide[0] * (1.0 - frac), change.slide[1] * (1.0 - frac)],
+                    shown: true,
+                })
+            }
+        } else if t.is_move && t.duration > 0 {
+            let r = t.current.rect
+            out.push(ActiveLook {
+                item_idx: i, is_move: true,
+                move_rect: [r.x, r.y, r.w, r.h],
+                move_opacity: t.current.opacity,
+                shown: t.current.opacity > 0.0,
+            })
+        }
+    }
+    out
+}
+
+// --- Temporal state: enter, exit ghosts, pinned surfaces, clocks ---
+
+priv struct ActiveEnter {
+    began_ns: i64,
+    anim: OwnedAnim,
+}
+
+priv struct GhostSourceMeta {
+    src: isocast.proto.Source,
+    solid_color: compositor.Rgba,
+}
+
+priv struct GhostPin {
+    id: str,
+    slot: u16,
+    desc: frame.SurfaceDesc,
+    pinned_version: u64,
+    pinned_epoch: u64,
+    pinned_at_ns: i64 = 0,
+}
+
+priv struct ExitingDraw {
+    is_root: bool,
+    rel_transform: Affine2,
+    rel_opacity: f32,
+    size: [f32; 2],
+    style: EvalStyle,
+    item: isocast.proto.Item,
+    static_crop: [f32; 4],
+    ghost_src: Option<GhostSourceMeta> = .None,
+}
+
+priv struct ExitingGhost {
+    path: str,
+    parent_path: str,
+    next_sibling_path: str,
+    outer: Affine2,
+    center: [f64; 2],
+    own: Affine2,
+    live_opacity: f32,
+    base: [f32; 29],
+    began_ns: i64,
+    anim: OwnedAnim,
+    draws: Vec<ExitingDraw>,
+}
+
+priv struct SceneMotion {
+    scene_id: str,
+    canvas_id: str,
+    width: u32 = 0,
+    height: u32 = 0,
+    sized: bool = false,
+    tree: CompiledTree,
+    // Cached flat items for trivial non-main scenes (avoids per-frame cloning).
+    trivial_items: Vec<isocast.proto.Item> = [],
+    // Cached evaluated scene for static grouped/clipped scenes (no runs/motion).
+    static_eval: Option<EvalScene> = .None,
+    world: Vec<Affine2> = [],
+    opacity: Vec<f32> = [],
+    live_snap: Vec<ItemSnap> = [],
+    shown: Vec<bool> = [],
+    changes: std.BTreeMap<str, NodeChangeState> = std.BTreeMap.new<str, NodeChangeState>(),
+    enters: std.BTreeMap<str, ActiveEnter> = std.BTreeMap.new<str, ActiveEnter>(),
+    enter_stops: u64 = 0,
+    exits: Vec<ExitingGhost> = [],
+    vis_changes: std.BTreeMap<str, ActiveVisChange> = std.BTreeMap.new<str, ActiveVisChange>(),
+    last_used_ns: i64 = 0,
+}
+
+priv struct CachedCoverTree {
+    scene_id: str,
+    canvas_id: str,
+    width: u32,
+    height: u32,
+    tree: CompiledTree,
+    static_eval: Option<EvalScene> = .None,
+}
+
+priv fn scene_motion_matches(sm: SceneMotion, sid: str, cid: str, w: u32, h: u32, sized: bool) -> bool {
+    sm.width == w && sm.height == h && sm.sized == sized && sm.scene_id == sid && sm.canvas_id == cid
+}
+
+priv fn empty_scene_motion() -> SceneMotion {
+    SceneMotion { scene_id: "", canvas_id: "", tree: CompiledTree {} }
+}
+
+priv struct FeedStart {
+    scene_id: str,
+    since_ns: i64,
+}
+
+priv struct CanvasStart {
+    canvas_id: str,
+    scene_id: str,
+    since_ns: i64,
+}
+
+priv struct AnimState {
+    has_epoch: bool = false,
+    epoch_ns: i64 = 0,
+    now_ns: i64 = 0,
+    privacy_epoch: u64 = 0,
+    covered: bool = false,
+    initialized: bool = false,
+    shown_version: u64 = std.u64.MAX,
+    prev_version: u64 = std.u64.MAX,
+    version_changed_ns: i64 = 0,
+    has_version_changed: bool = false,
+    // Global `shown` clock start (ns) keyed by item path across all scenes.
+    shown: std.BTreeMap<str, i64> = std.BTreeMap.new<str, i64>(),
+    // Paths that were shown in the immediately preceding setup version.
+    prev_shown: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    has_prev_shown: bool = false,
+    program_starts: Vec<FeedStart> = [],
+    preview_starts: Vec<FeedStart> = [],
+    cover_starts: Vec<FeedStart> = [],
+    canvas_starts: Vec<CanvasStart> = [],
+    bank: KeyframeBank = KeyframeBank {},
+    // Single-slot scratch keyframe bank for isolated snapshots / priv: ISOs,
+    // keyed strictly by (iso_bank_tag, iso_bank_version) and never shared with
+    // live or Cover callers.
+    iso_bank_tag: str = "",
+    iso_bank_version: u64 = 0,
+    iso_bank: KeyframeBank = KeyframeBank {},
+    scenes: Vec<SceneMotion> = [],
+    ghost_pins: Vec<GhostPin> = [],
+    ghost_sources: Vec<GhostSourceMeta> = [],
+    // Sources swapped, disabled, or removed with filters/protection at the
+    // current version; skipped when capturing exit ghosts.
+    revoked_version: u64 = std.u64.MAX,
+    revoked_sources: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    revoked_all_version: u64 = std.u64.MAX,
+    // Cached active-scene tree copied from `Motion` only when `tree_rev` changes.
+    active_scene_id: str = "",
+    active_tree_rev: u64 = 0,
+    active_tree_ok: bool = true,
+    active_version: u64 = 0,
+    active_data_version: u64 = 0,
+    active_file_ver: u64 = 0,
+    active_nodes: Vec<TreeNode> = [],
+    // Cached Cover-only pre-solved and compiled trees (never mixed with uncovered state).
+    cover_version: u64 = 0,
+    cover_epoch: u64 = 0,
+    cover_file_ver: u64 = 0,
+    cover_scene: str = "",
+    cover_trees: Vec<SolvedSceneTree> = [],
+    cover_compiled: Vec<CachedCoverTree> = [],
+}
+
+priv fn release_anim_pins(mut st: AnimState) needs { Surfaces } {
+    for p in st.ghost_pins {
+        Surfaces.unbind(p.desc.token) ?? ()
+    }
+    st.ghost_pins.clear()
+    st.ghost_sources.clear()
+}
+
+priv fn clear_live_anim_motion(mut st: AnimState) needs { Surfaces } {
+    release_anim_pins(mut st)
+    st.scenes.clear()
+    st.active_nodes.clear()
+    st.active_scene_id = ""
+    st.active_tree_rev = 0
+    st.active_tree_ok = true
+    st.prev_shown.clear()
+    st.has_prev_shown = false
+    st.has_version_changed = false
+    st.version_changed_ns = 0
+    st.prev_version = std.u64.MAX
+    st.revoked_sources.clear()
+    st.revoked_version = std.u64.MAX
+    st.revoked_all_version = std.u64.MAX
+    st.iso_bank = KeyframeBank {}
+    st.iso_bank_tag = ""
+}
+
+priv fn update_feed_starts(mut list: Vec<FeedStart>, a: str, b: str, now_ns: i64) {
+    let want_a = !a.is_empty()
+    let want_b = !b.is_empty() && b != a
+    list.retain { e => (want_a && e.scene_id == a) || (want_b && e.scene_id == b) }
+    if want_a && !(list.any { e => e.scene_id == a }) {
+        list.push(FeedStart { scene_id: a.clone(), since_ns: now_ns })
+    }
+    if want_b && !(list.any { e => e.scene_id == b }) {
+        list.push(FeedStart { scene_id: b.clone(), since_ns: now_ns })
+    }
+}
+
+priv fn anim_note_canvas_start(mut st: AnimState, canvas_id: str, scene_id: str, now_ns: i64) -> i64 {
+    if canvas_id.is_empty() || scene_id.is_empty() { return now_ns }
+    for i in 0..st.canvas_starts.len() {
+        if st.canvas_starts[i].canvas_id == canvas_id {
+            if st.canvas_starts[i].scene_id != scene_id {
+                st.canvas_starts[i].scene_id = scene_id.clone()
+                st.canvas_starts[i].since_ns = now_ns
+            }
+            return st.canvas_starts[i].since_ns
+        }
+    }
+    if st.canvas_starts.len() < MAX_CANVAS_STARTS {
+        st.canvas_starts.push(CanvasStart {
+            canvas_id: canvas_id.clone(), scene_id: scene_id.clone(), since_ns: now_ns,
+        })
+    }
+    now_ns
+}
+
+priv fn anim_lookup_on_air(mut st: AnimState, canvas_id: str, scene_id: str, covered: bool, now_ns: i64, allow_mutate: bool) -> i64 {
+    if covered {
+        for e in st.cover_starts {
+            if e.scene_id == scene_id { return e.since_ns }
+        }
+        return now_ns
+    }
+    if !canvas_id.is_empty() {
+        if allow_mutate {
+            return anim_note_canvas_start(mut st, canvas_id, scene_id, now_ns)
+        }
+        for e in st.canvas_starts {
+            if e.canvas_id == canvas_id && e.scene_id == scene_id { return e.since_ns }
+        }
+        return now_ns
+    }
+    for e in st.program_starts {
+        if e.scene_id == scene_id { return e.since_ns }
+    }
+    for e in st.preview_starts {
+        if e.scene_id == scene_id { return e.since_ns }
+    }
+    now_ns
+}
+
+priv fn walk_shown_items(
+    rows: [std.json.Value],
+    parent_path: str,
+    parent_shown: bool,
+    depth: u64,
+    now_ns: i64,
+    old_shown: std.BTreeMap<str, i64>,
+    mut next_shown: std.BTreeMap<str, i64>,
+    mut visits: u64,
+    mut path_bytes: u64,
+) {
+    if depth >= MAX_LAYOUT_DEPTH || visits >= MAX_TRACKED_SHOWN || path_bytes >= isocast.proto.MAX_SETUP_PATH_BYTES {
+        return
+    }
+    for i in 0..rows.len() {
+        if visits >= MAX_TRACKED_SHOWN || path_bytes >= isocast.proto.MAX_SETUP_PATH_BYTES { return }
+        visits += 1
+        let row = rows[i]
+        if !row.is_object() { continue }
+        let vis = parent_shown && isocast.proto.flag(row, "visible", true)
+        let path = item_node_path(parent_path, row, i)
+        if path.is_empty() { continue }
+        if path_bytes.saturating_add(path.len()) > isocast.proto.MAX_SETUP_PATH_BYTES {
+            path_bytes = isocast.proto.MAX_SETUP_PATH_BYTES
+            return
+        }
+        path_bytes += path.len()
+        if vis && next_shown.len() < MAX_TRACKED_SHOWN {
+            let since = old_shown.get_cloned(path) ?? now_ns
+            next_shown.insert(path.clone(), since)
+        }
+        let ch = isocast.proto.get(row, "children")
+        if ch.is_array() && ch.len() > 0 {
+            let sub = isocast.proto.items(ch)
+            walk_shown_items(sub.view_of(), path, vis, depth + 1, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes)
+        }
+    }
+}
+
+priv fn collect_shown_map(
+    setup: isocast.proto.Setup,
+    now_ns: i64,
+    old_shown: std.BTreeMap<str, i64>,
+) -> std.BTreeMap<str, i64> {
+    let next_shown = std.BTreeMap.new<str, i64>()
+    let visits = 0u64
+    let path_bytes = 0u64
+    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    for sc in raw_scenes {
+        if visits >= MAX_TRACKED_SHOWN || path_bytes >= isocast.proto.MAX_SETUP_PATH_BYTES { break }
+        let sid = isocast.proto.text(sc, "id", "")
+        if sid.is_empty() || sid.len() > isocast.proto.MAX_ID_BYTES { continue }
+        let rows = isocast.proto.items(isocast.proto.get(sc, "items"))
+        walk_shown_items(rows.view_of(), sid, true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes)
+        let vert = isocast.proto.get(sc, "vertical")
+        if vert.is_object() {
+            let vrows = isocast.proto.items(isocast.proto.get(vert, "items"))
+            walk_shown_items(vrows.view_of(), "vertical:${sid}", true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes)
+        }
+        let cvs = isocast.proto.get(sc, "canvases")
+        if cvs is .Object { keys, values } {
+            for ki in 0..keys.len() {
+                if visits >= MAX_TRACKED_SHOWN || path_bytes >= isocast.proto.MAX_SETUP_PATH_BYTES { break }
+                let cid = keys.get(ki)
+                let cv = values.get(ki)
+                if cv.is_object() && cid.len() <= isocast.proto.MAX_ID_BYTES {
+                    let crows = isocast.proto.items(isocast.proto.get(cv, "items"))
+                    walk_shown_items(crows.view_of(), "${cid}:${sid}", true, 0, now_ns, old_shown, mut next_shown, mut visits, mut path_bytes)
+                }
+            }
+        }
+    }
+    next_shown
+}
+
+priv fn note_shown_all_scenes(mut st: AnimState, setup: isocast.proto.Setup, now_ns: i64, keep_prev: bool) {
+    let next_shown = collect_shown_map(setup, now_ns, st.shown)
+    if keep_prev && st.initialized {
+        let prev = std.BTreeSet.new<str>()
+        for k in st.shown.keys_cloned() { let _ = prev.insert(k.clone()) }
+        st.prev_shown = move prev
+        st.has_prev_shown = true
+    } else {
+        st.prev_shown.clear()
+        st.has_prev_shown = false
+    }
+    st.shown = move next_shown
+}
+
+priv fn ensure_keyframe_bank(mut st: AnimState, setup: isocast.proto.Setup, version: u64) {
+    if !st.bank.valid || st.bank.version != version {
+        st.bank = compile_keyframe_bank(setup, version)
+    }
+}
+
+priv fn ensure_iso_keyframe_bank(mut st: AnimState, setup: isocast.proto.Setup, tag: str, version: u64) {
+    if !st.iso_bank.valid || st.iso_bank_version != version || st.iso_bank_tag != tag {
+        st.iso_bank = compile_keyframe_bank(setup, version)
+        st.iso_bank_version = version
+        st.iso_bank_tag = tag.clone()
+    }
+}
+
+priv fn global_ee_stops(st: AnimState, skip_idx: Option<u64>) -> u64 {
+    let total = 0u64
+    for i in 0..st.scenes.len() {
+        if skip_idx is .Some(si) && si == i { continue }
+        total = total.saturating_add(st.scenes[i].tree.ee_stops)
+    }
+    total
+}
+
+priv fn global_enter_stops(st: AnimState) -> u64 {
+    let total = 0u64
+    for sm in st.scenes { total = total.saturating_add(sm.enter_stops) }
+    total
+}
+
+priv fn global_exit_stops(st: AnimState) -> u64 {
+    let total = 0u64
+    for sm in st.scenes {
+        for ex in sm.exits { total = total.saturating_add(set_stop_count(ex.anim.set)) }
+    }
+    total
+}
+
+priv fn source_has_enabled_filters(src: isocast.proto.Source) -> bool {
+    if !src.filters.is_array() { return false }
+    for i in 0..src.filters.len() {
+        let .Some(f) = src.filters.at_view(i) else { continue }
+        if isocast.proto.flag(f, "enabled", true) { return true }
+    }
+    false
+}
+
+/// Live capture / external feeds are never pinned into `EXIT_GHOST_BANK`:
+/// while still present and allowed, `raw_layer_ctx` draws their live frame;
+/// once removed, disabled, or stopped by `enforce_window_hidden`, their exit
+/// picture is skipped rather than replaying a stale protected frame.
+priv fn source_is_protected_live(kind: str) -> bool {
+    kind is "window" | "display" | "camera" | "application" | "browser" | "srt" | "whip" | "rtmp" | "rtsp"
+}
+
+priv fn source_is_pinnable_clip(kind: str) -> bool {
+    kind is "image" | "slideshow" | "media" | "text" | "chat"
+}
+
+priv fn source_is_synthetic(kind: str) -> bool {
+    kind is "color" | "solid" | "test_pattern" | "ramp10"
+}
+
+priv fn unbind_pin_ids(mut st: AnimState, bad: std.BTreeSet<str>) needs { Surfaces } {
+    if bad.is_empty() { return }
+    if !st.ghost_pins.is_empty() {
+        let kept: Vec<GhostPin> = []
+        let old = std.mem.replace(mut st.ghost_pins, [])
+        for p in old {
+            if bad.contains(p.id) { Surfaces.unbind(p.desc.token) ?? () }
+            else { kept.push(p.clone()) }
+        }
+        st.ghost_pins = move kept
+    }
+    if !st.ghost_sources.is_empty() {
+        st.ghost_sources.retain { g => !bad.contains(g.src.id) }
+    }
+    for sm in mut st.scenes {
+        if sm.exits.is_empty() { continue }
+        for ex in mut sm.exits {
+            ex.draws.retain { dr => dr.item.source.is_empty() || !bad.contains(dr.item.source) }
+        }
+        sm.exits.retain { ex => !ex.draws.is_empty() }
+    }
+}
+
+/// Drop pinned surfaces (and, on shared-folder revocation, all active exits and
+/// new exit captures for `version`; on `hidden_apps` change, any active exit
+/// referencing a window/display source).
+priv fn anim_revoke_exit_ghosts(mut st: AnimState, version: u64, drop_all: bool) needs { Surfaces } {
+    release_anim_pins(mut st)
+    if drop_all {
+        st.revoked_all_version = version
+        for sm in mut st.scenes { sm.exits.clear() }
+        return
+    }
+    for sm in mut st.scenes {
+        if sm.exits.is_empty() { continue }
+        for ex in mut sm.exits {
+            ex.draws.retain { dr =>
+                if dr.ghost_src is .Some(gm) { !source_is_protected_live(gm.src.kind) } else { true }
+            }
+        }
+        sm.exits.retain { ex => !ex.draws.is_empty() }
+    }
+}
+
+priv fn prune_all_expired_exits(mut st: AnimState, now_ns: i64) {
+    for sm in mut st.scenes {
+        if sm.exits.is_empty() { continue }
+        sm.exits.retain { ex =>
+            let elapsed = std.num.max(0i64, now_ns.saturating_sub(ex.began_ns))
+            !ex.anim.is_finished(elapsed)
+        }
+    }
+}
+
+priv fn enforce_global_exit_cap(mut st: AnimState) {
+    let total_ghosts = 0u64
+    let total_draws = 0u64
+    for sm in st.scenes {
+        total_ghosts = total_ghosts.saturating_add(sm.exits.len())
+        for ex in sm.exits { total_draws = total_draws.saturating_add(ex.draws.len()) }
+    }
+    while (total_ghosts > MAX_EXIT_GHOSTS || total_draws > MAX_EXIT_DRAWS) && total_ghosts > 0 {
+        let best_s = 0u64
+        let best_e = 0u64
+        let best_t = std.i64.MAX
+        let found = false
+        for si in 0..st.scenes.len() {
+            for ei in 0..st.scenes[si].exits.len() {
+                let t = st.scenes[si].exits[ei].began_ns
+                if !found || t < best_t {
+                    found = true; best_t = t; best_s = si; best_e = ei
+                }
+            }
+        }
+        if !found { break }
+        let removed_draws = st.scenes[best_s].exits[best_e].draws.len()
+        let kept: Vec<ExitingGhost> = []
+        let old_exits = std.mem.replace(mut st.scenes[best_s].exits, [])
+        for ei in 0..old_exits.len() {
+            if ei != best_e { kept.push(old_exits[ei].clone()) }
+        }
+        st.scenes[best_s].exits = move kept
+        total_ghosts = total_ghosts.saturating_sub(1)
+        total_draws = total_draws.saturating_sub(removed_draws)
+    }
+}
+
+priv fn alloc_pin_slot(pins: [GhostPin]) -> Option<u16> {
+    if pins.len() >= MAX_EXIT_PINS { return .None }
+    for s in 0u16..64u16 {
+        if !(pins.any { p => p.slot == s }) { return .Some(s) }
+    }
+    .None
+}
+
+priv fn pin_clip_if_needed(
+    mut st: AnimState,
+    id: str,
+    version: u64,
+    epoch: u64,
+    now_ns: i64,
+    clips: [Clip],
+    live: [LivePicture],
+) needs { Surfaces } {
+    if id.is_empty() { return }
+    if (st.ghost_pins.any { p => p.id == id && p.pinned_epoch == epoch }) { return }
+    let src_desc: Option<frame.SurfaceDesc> = .None
+    if isocast.proto.is_image_content_key(id) {
+        if (clips.find_index { c => is_inline_image_clip(c, id) }) is .Some(ci) {
+            if clips[ci].frame is .Some(sd) && sd.epoch == epoch { src_desc = .Some(sd) }
+        }
+    } else {
+        if (clips.find_index { c => c.id == id && c.filter_asset.is_none() && !c.inline_image }) is .Some(ci) {
+            if clips[ci].frame is .Some(sd) && sd.epoch == epoch { src_desc = .Some(sd) }
+        }
+        if src_desc.is_none() {
+            if (live.find_index { lp => lp.id == id && lp.surface.epoch == epoch }) is .Some(li) {
+                src_desc = .Some(live[li].surface.clone())
+            }
+        }
+    }
+    let .Some(desc) = src_desc else { return }
+    let .Some(slot) = alloc_pin_slot(st.ghost_pins.view_of()) else { return }
+    let alias = frame.Token.new(EXIT_GHOST_BANK, slot, next_monotonic_gen())
+    if (try Surfaces.alias_external(alias, desc.token)).is_ok() {
+        let pinned = desc
+        pinned.token = alias
+        st.ghost_pins.push(GhostPin {
+            id: id.clone(), slot, desc: pinned,
+            pinned_version: version, pinned_epoch: epoch, pinned_at_ns: now_ns,
+        })
+    }
+}
+
+priv fn record_ghost_source(mut st: AnimState, setup: isocast.proto.Setup, src_id: str) {
+    if src_id.is_empty() || st.ghost_sources.len() >= MAX_EXIT_DRAWS { return }
+    if (st.ghost_sources.any { g => g.src.id == src_id }) { return }
+    let .Some(si) = (setup.sources.find_index { s => s.id == src_id }) else { return }
+    let src = setup.sources[si]
+    if source_has_enabled_filters(src) || source_is_protected_live(src.kind) { return }
+    let col = if src.kind == "color" || src.kind == "solid" { solid(setup, src_id) } else { compositor.Rgba.transparent() }
+    st.ghost_sources.push(GhostSourceMeta { src: src.clone(), solid_color: col })
+}
+
+/// Before a setup update drops departed text/image/media/source slots:
+/// 1. Unbind existing pins and drop active exit draws for any source that was
+///    swapped, disabled, or removed while filtered or protected.
+/// 2. Alias unfiltered clip-backed surfaces (and inline text) referenced by
+///    currently-shown items carrying `exit` that become hidden/removed in `next`.
+///    Filtered or protected live sources are never pinned (their exit is skipped
+///    if their exact filtered/live picture is no longer available).
+priv fn anim_pin_exit_candidates(
+    mut st: AnimState,
+    old_setup: isocast.proto.Setup,
+    next_setup: isocast.proto.Setup,
+    d: Demand,
+    now_ns: i64,
+    clips: [Clip],
+    live: [LivePicture],
+    allow_pin: bool,
+) needs { Surfaces } {
+    if d.covered || st.covered || st.privacy_epoch != d.epoch { return }
+    let revoked = std.BTreeSet.new<str>()
+    for osrc in old_setup.sources {
+        let old_row = source_row(old_setup, osrc.id)
+        let new_row = source_row(next_setup, osrc.id)
+        if new_row.is_object() {
+            if !isocast.proto.flag(new_row, "enabled", true) || !isocast.proto.json_equal(new_row, old_row) {
+                let _ = revoked.insert(osrc.id.clone())
+            }
+        } else if !isocast.proto.flag(old_row, "enabled", true) ||
+            source_has_enabled_filters(osrc) || source_is_protected_live(osrc.kind) {
+            let _ = revoked.insert(osrc.id.clone())
+        }
+    }
+    unbind_pin_ids(mut st, revoked)
+    st.revoked_sources = move revoked
+    st.revoked_version = d.version
+
+    if !allow_pin || st.scenes.is_empty() { return }
+    let any_exit = st.scenes.any { sm => sm.tree.has_any_exit }
+    if !any_exit { return }
+    let next_shown = collect_shown_map(next_setup, 0, std.BTreeMap.new<str, i64>())
+    let seen_ids = std.BTreeSet.new<str>()
+    let seen_srcs = std.BTreeSet.new<str>()
+    let want_ids: Vec<str> = []
+    let want_srcs: Vec<str> = []
+    for sm in st.scenes {
+        if !sm.tree.has_any_exit { continue }
+        if !(next_setup.scenes.any { s => s.id == sm.scene_id }) { continue }
+        let n = sm.tree.nodes.len()
+        let exiting = Vec.filled(n, false)
+        for i in 0..n {
+            if i >= sm.shown.len() || !sm.shown[i] { continue }
+            let nd = sm.tree.nodes[i]
+            let anc = match nd.parent { .Some(p) => p < i && exiting[p], .None => false }
+            if anc {
+                exiting[i] = true
+            } else if nd.exit.is_some() && !nd.path.is_empty() {
+                let lookup_key = if sm.canvas_id.is_empty() { nd.path.clone() } else { "${sm.canvas_id}:${nd.path}" }
+                if !next_shown.contains(lookup_key) && !next_shown.contains(nd.path) {
+                    exiting[i] = true
+                }
+            }
+            if !exiting[i] { continue }
+            if !nd.item.text_key.is_empty() && want_ids.len() < MAX_EXIT_PINS {
+                if seen_ids.insert(nd.item.text_key.clone()) {
+                    want_ids.push(nd.item.text_key.clone())
+                }
+            }
+            if !nd.item.image_key.is_empty() && want_ids.len() < MAX_EXIT_PINS {
+                if seen_ids.insert(nd.item.image_key.clone()) {
+                    want_ids.push(nd.item.image_key.clone())
+                }
+            }
+            let sid = nd.item.source
+            if sid.is_empty() || st.revoked_sources.contains(sid) { continue }
+            let .Some(si) = (old_setup.sources.find_index { s => s.id == sid }) else { continue }
+            let osrc = old_setup.sources[si]
+            let still_present = next_setup.sources.any { s => s.id == sid }
+            if !still_present && (source_has_enabled_filters(osrc) || source_is_protected_live(osrc.kind)) { continue }
+            let can_pin = source_is_pinnable_clip(osrc.kind) || (still_present && live_capture_kind(osrc.kind))
+            if can_pin && want_ids.len() < MAX_EXIT_PINS {
+                if seen_ids.insert(sid.clone()) {
+                    want_ids.push(sid.clone())
+                }
+            }
+            if !source_has_enabled_filters(osrc) &&
+                (source_is_pinnable_clip(osrc.kind) || source_is_synthetic(osrc.kind)) &&
+                want_srcs.len() < MAX_EXIT_DRAWS {
+                if seen_srcs.insert(sid.clone()) {
+                    want_srcs.push(sid.clone())
+                }
+            }
+        }
+    }
+    for id in want_ids {
+        pin_clip_if_needed(mut st, id, d.version, d.epoch, now_ns, clips, live)
+    }
+    for sid in want_srcs {
+        record_ghost_source(mut st, old_setup, sid)
+    }
+}
+
+priv fn anim_prune_pins(mut st: AnimState, version: u64, epoch: u64) needs { Surfaces } {
+    if st.ghost_pins.is_empty() && st.ghost_sources.is_empty() { return }
+    let needed = std.BTreeSet.new<str>()
+    let pending = std.BTreeSet.new<str>()
+    let within_window = st.has_version_changed &&
+        st.now_ns.saturating_sub(st.version_changed_ns) < MAX_TRANSITION_NS
+    for sm in st.scenes {
+        for ex in sm.exits {
+            for dr in ex.draws {
+                if !dr.item.text_key.is_empty() { let _ = needed.insert(dr.item.text_key.clone()) }
+                if !dr.item.image_key.is_empty() { let _ = needed.insert(dr.item.image_key.clone()) }
+                if !dr.item.source.is_empty() { let _ = needed.insert(dr.item.source.clone()) }
+            }
+        }
+        if within_window && sm.tree.has_any_exit && sm.tree.version != version {
+            for i in 0..sm.tree.nodes.len() {
+                if i >= sm.shown.len() || !sm.shown[i] { continue }
+                let nd = sm.tree.nodes[i]
+                if !nd.item.text_key.is_empty() { let _ = pending.insert(nd.item.text_key.clone()) }
+                if !nd.item.image_key.is_empty() { let _ = pending.insert(nd.item.image_key.clone()) }
+                if !nd.item.source.is_empty() { let _ = pending.insert(nd.item.source.clone()) }
+            }
+        }
+    }
+    let kept: Vec<GhostPin> = []
+    let old = std.mem.replace(mut st.ghost_pins, [])
+    for p in old {
+        let keep_pending = within_window && p.pinned_version == version &&
+            st.now_ns.saturating_sub(p.pinned_at_ns) < MAX_TRANSITION_NS &&
+            pending.contains(p.id)
+        if p.pinned_epoch == epoch && (needed.contains(p.id) || keep_pending) {
+            kept.push(p.clone())
+        } else {
+            Surfaces.unbind(p.desc.token) ?? ()
+        }
+    }
+    st.ghost_pins = move kept
+    st.ghost_sources.retain { g => needed.contains(g.src.id) || pending.contains(g.src.id) }
+}
+
+/// Per-tick hook invoked from `engine.blood` right after `scene_motion_with_data`.
+priv fn anim_sync_tick(
+    mut st: AnimState,
+    m: Motion,
+    setup: isocast.proto.Setup,
+    d: Demand,
+    trans: TransitionState,
+    due: i64,
+    full_mode: bool,
+) needs { Surfaces } {
+    let now_ns = due_to_ns(due)
+    st.now_ns = now_ns
+    let epoch_changed = st.privacy_epoch != d.epoch
+    let cover_changed = st.covered != d.covered
+    if d.covered || epoch_changed || cover_changed {
+        clear_live_anim_motion(mut st)
+        if !d.covered {
+            st.cover_trees.clear()
+            st.cover_compiled.clear()
+            st.cover_starts.clear()
+            st.cover_scene = ""
+        }
+        st.privacy_epoch = d.epoch
+        st.covered = d.covered
+        if epoch_changed {
+            st.program_starts.clear()
+            st.preview_starts.clear()
+            st.canvas_starts.clear()
+            st.shown.clear()
+            st.shown_version = std.u64.MAX
+            st.initialized = false
+        }
+    }
+
+    if d.covered {
+        if st.cover_version != m.cover_version || st.cover_epoch != d.epoch ||
+            st.cover_file_ver != m.cover_file_ver || st.cover_scene != m.cover_scene {
+            st.cover_trees = m.cover_trees.clone()
+            st.cover_compiled.clear()
+            st.cover_version = m.cover_version
+            st.cover_epoch = d.epoch
+            st.cover_file_ver = m.cover_file_ver
+            st.cover_scene = m.cover_scene.clone()
+        }
+        if full_mode {
+            if !st.has_epoch { st.epoch_ns = now_ns; st.has_epoch = true }
+            let safe = isocast.proto.text(setup.cover, "scene", "")
+            update_feed_starts(mut st.cover_starts, safe, "", now_ns)
+        }
+        ensure_keyframe_bank(mut st, setup, d.version)
+        return
+    }
+
+    // Copy the active scene's solved tree only when `motion` re-solved it.
+    if st.active_tree_rev != m.tree_rev || st.active_scene_id != m.scene ||
+        st.active_version != m.version || st.active_data_version != m.revision ||
+        st.active_file_ver != m.file_ver {
+        st.active_scene_id = m.scene.clone()
+        st.active_tree_rev = m.tree_rev
+        st.active_tree_ok = m.tree_ok
+        st.active_version = m.version
+        st.active_data_version = m.revision
+        st.active_file_ver = m.file_ver
+        st.active_nodes = m.tree.clone()
+    }
+
+    ensure_keyframe_bank(mut st, setup, d.version)
+    if !full_mode { return }
+
+    if !st.has_epoch {
+        st.epoch_ns = now_ns
+        st.has_epoch = true
+    }
+    if st.shown_version != d.version {
+        st.prev_version = st.shown_version
+        note_shown_all_scenes(mut st, setup, now_ns, !epoch_changed && !cover_changed)
+        st.shown_version = d.version
+        st.version_changed_ns = now_ns
+        st.has_version_changed = true
+        st.initialized = true
+        if st.iso_bank_version != d.version {
+            st.iso_bank = KeyframeBank {}
+            st.iso_bank_tag = ""
+        }
+        // Drop tracked motion for scenes removed from the setup.
+        st.scenes.retain { sm => setup.scenes.any { sc => sc.id == sm.scene_id } }
+    }
+
+    let cur_id = if d.scene < setup.scenes.len() { setup.scenes[d.scene].id.clone() } else { "" }
+    let out_id = ""
+    if !d.moving && trans.has_shown && d.tr.kind != TR_CUT && d.changed != trans.cut_changed {
+        let tr_dur = effective_transition_duration(trans, d)
+        if tr_dur > 0 && due.saturating_sub(d.changed) < tr_dur {
+            let from_idx = if !trans.was_active || trans.began != d.changed { trans.shown_scene } else { trans.from_scene }
+            if from_idx < setup.scenes.len() { out_id = setup.scenes[from_idx].id.clone() }
+        }
+    }
+    update_feed_starts(mut st.program_starts, cur_id, out_id, now_ns)
+    let prev_id = match d.preview {
+        .Some(pi) => if pi < setup.scenes.len() { setup.scenes[pi].id.clone() } else { "" },
+        .None => "",
+    }
+    update_feed_starts(mut st.preview_starts, prev_id, "", now_ns)
+    for c in setup.canvases {
+        if c.id.is_empty() { continue }
+        let ci = selected_canvas_scene(d, c.id)
+        if ci < setup.scenes.len() {
+            let _ = anim_note_canvas_start(mut st, c.id, setup.scenes[ci].id, now_ns)
+        }
+    }
+    prune_all_expired_exits(mut st, now_ns)
+}
+
+priv fn find_ghost_source(st: AnimState, setup: isocast.proto.Setup, src_id: str) -> Option<GhostSourceMeta> {
+    if src_id.is_empty() { return .None }
+    if (st.ghost_sources.find_index { g => g.src.id == src_id }) is .Some(i) {
+        return .Some(st.ghost_sources[i].clone())
+    }
+    if (setup.sources.find_index { s => s.id == src_id }) is .Some(si) {
+        let src = setup.sources[si].clone()
+        let col = if src.kind == "color" || src.kind == "solid" { solid(setup, src_id) } else { compositor.Rgba.transparent() }
+        return .Some(GhostSourceMeta { src, solid_color: col })
+    }
+    .None
+}
+
+
+priv fn tree_path_shown(tree: CompiledTree, path: str) -> bool {
+    if path.is_empty() { return false }
+    match tree.by_path.get_cloned(path) {
+        .Some(ni) => ni < tree.nodes.len() && tree.nodes[ni].shown,
+        .None => false,
+    }
+}
+
+priv fn init_scene_motion_arrays(mut sm: SceneMotion) {
+    sm.world = [nd.base_world for nd in sm.tree.nodes]
+    sm.opacity = [nd.base_opacity for nd in sm.tree.nodes]
+    sm.live_snap = [nd.snap.clone() for nd in sm.tree.nodes]
+    sm.shown = [nd.shown for nd in sm.tree.nodes]
+}
+
+priv fn adopt_into_scene_motion(
+    mut sm: SceneMotion,
+    move new_tree: CompiledTree,
+    adopt_ns: i64,
+    now_ns: i64,
+    st_view: AnimState,
+    setup: isocast.proto.Setup,
+) {
+    let old_tree = std.mem.replace(mut sm.tree, move new_tree)
+    sm.static_eval = .None
+    sm.trivial_items.clear()
+    let on = old_tree.nodes.len()
+    let nn = sm.tree.nodes.len()
+    let at_ns = adopt_ns
+    let age_ns = std.num.max(0i64, now_ns.saturating_sub(adopt_ns))
+    let skipped_versions = st_view.has_prev_shown && old_tree.version != sm.tree.version &&
+        old_tree.version != st_view.prev_version
+    let all_revoked = st_view.revoked_all_version == sm.tree.version
+    let has_revoked = st_view.revoked_version == sm.tree.version && !st_view.revoked_sources.is_empty()
+
+    let old_snap = if sm.live_snap.len() == on {
+        sm.live_snap.clone()
+    } else {
+        [nd.snap.clone() for nd in old_tree.nodes]
+    }
+    let old_world = Vec.filled(on, Affine2.identity())
+    let old_opacity = Vec.filled(on, 1.0f32)
+    for oi in 0..on {
+        let nd = old_tree.nodes[oi]
+        let has_chg = !nd.path.is_empty() && sm.changes.contains(nd.path)
+        if has_chg && sm.changes.get_cloned(nd.path) is .Some(ch) {
+            old_snap[oi] = ch.peek(nd.snap, at_ns)
+        }
+        let pw = match nd.parent { .Some(p) => if p < oi { old_world[p] } else { Affine2.identity() }, .None => Affine2.identity() }
+        let po = match nd.parent { .Some(p) => if p < oi { old_opacity[p] } else { 1.0f32 }, .None => 1.0f32 }
+        let place = old_snap[oi].place_with_keyframes(0.0, 0.0, 1.0, 0.0)
+        old_world[oi] = if has_chg || oi >= sm.world.len() { pw.after(place) } else { sm.world[oi] }
+        old_opacity[oi] = if has_chg || oi >= sm.opacity.len() { (po * old_snap[oi].opacity).clamp(0.0, 1.0) } else { sm.opacity[oi] }
+    }
+
+    // Prune expired or re-shown exits.
+    let kept_prev_exits: Vec<ExitingGhost> = []
+    let prev_exits = std.mem.replace(mut sm.exits, [])
+    for ex in prev_exits {
+        let elapsed = std.num.max(0i64, now_ns.saturating_sub(ex.began_ns))
+        if !all_revoked && !ex.anim.is_finished(elapsed) && !tree_path_shown(sm.tree, ex.path) {
+            kept_prev_exits.push(ex.clone())
+        }
+    }
+    sm.exits = move kept_prev_exits
+
+    // Capture newly hidden or removed items with `exit` in O(N): precompute
+    // `next_shown_idx`, scan contiguous pre-order subtrees once, and
+    // materialize only the surviving tail (matching Rust's earliest-insertion
+    // eviction when many items exit on the same tick).
+    if !all_revoked && old_tree.has_any_exit && on > 0 && age_ns < MAX_TRANSITION_NS {
+        let still = Vec.filled(on, false)
+        for k in 0..on {
+            still[k] = tree_path_shown(sm.tree, old_tree.nodes[k].path)
+        }
+        let next_shown_idx = Vec.filled(on + 1, on)
+        let bk = on
+        while bk > 0 {
+            bk -= 1
+            next_shown_idx[bk] = if still[bk] { bk } else { next_shown_idx[bk + 1] }
+        }
+        let cands: Vec<(u64, u64, AnimRun)> = []
+        let oi = 0u64
+        while oi < on {
+            let was_shown = oi < sm.shown.len() && sm.shown[oi]
+            let ond = old_tree.nodes[oi]
+            if !was_shown || ond.path.is_empty() || still[oi] {
+                oi += 1
+                continue
+            }
+            let .Some(exit_run) = ond.exit else {
+                oi += 1
+                continue
+            }
+            // Pre-order subtrees are contiguous: every descendant's parent lies in [oi, end).
+            let end = oi + 1
+            while end < on {
+                if old_tree.nodes[end].parent is .Some(p) && p >= oi && p < end {
+                    end += 1
+                } else { break }
+            }
+            let was_in_prev = if skipped_versions {
+                let lk = if sm.canvas_id.is_empty() { ond.path.clone() } else { "${sm.canvas_id}:${ond.path}" }
+                st_view.prev_shown.contains(lk) || st_view.prev_shown.contains(ond.path)
+            } else { true }
+            if was_in_prev && exit_run.timing.capped_duration_ns() > age_ns && !(sm.exits.any { e => e.path == ond.path }) {
+                cands.push((oi, end, exit_run))
+            }
+            oi = end
+        }
+        let exit_stop_budget = MAX_OWNED_STOPS.saturating_sub(global_exit_stops(st_view))
+        for ex in sm.exits {
+            exit_stop_budget = exit_stop_budget.saturating_sub(set_stop_count(ex.anim.set))
+        }
+        let rev_new: Vec<ExitingGhost> = []
+        let new_draws = 0u64
+        let ci = cands.len()
+        while ci > 0 && rev_new.len() < MAX_EXIT_GHOSTS && new_draws < MAX_EXIT_DRAWS {
+            ci -= 1
+            let (ri, end, exit_run) = cands[ci]
+            let ond = old_tree.nodes[ri]
+            let si = exit_run.set_idx.to_u64()
+            if si >= old_tree.ee_sets.len() { continue }
+            let exit_props = old_tree.ee_sets[si].props
+            let root_world = old_world[ri]
+            let root_inv = root_world.inverse_or_id()
+            let root_op = old_opacity[ri]
+            let draws: Vec<ExitingDraw> = []
+            for di in ri..end {
+                if draws.len() >= MAX_EXIT_DRAWS { break }
+                if di >= sm.shown.len() || !sm.shown[di] { continue }
+                let dnd = old_tree.nodes[di]
+                let dw = old_snap[di].layout[2].max(0.0)
+                let dh = old_snap[di].layout[3].max(0.0)
+                if dw <= 0.0 || dh <= 0.0 { continue }
+                let st_eval = old_snap[di].to_eval_style()
+                let is_root = di == ri
+                let has_pic = !dnd.item.source.is_empty() || !dnd.item.scene.is_empty() || !dnd.item.text_key.is_empty() || !dnd.item.image_key.is_empty()
+                let root_may_fill = is_root && (exit_props & (BIT_BACKGROUND | BIT_BORDER_COLOR | BIT_BORDER_WIDTH | BIT_SHADOW)) != 0
+                if !has_pic && !st_eval.has_fill_or_shadow() && !root_may_fill { continue }
+                let rel_t = if is_root { Affine2.identity() } else { root_inv.after(old_world[di]) }
+                let rel_o = if is_root || root_op <= 0.0 { 1.0f32 } else { (old_opacity[di] / root_op).clamp(0.0, 1.0) }
+                if !dnd.item.source.is_empty() {
+                    if has_revoked && st_view.revoked_sources.contains(dnd.item.source) { continue }
+                    let cur_row = source_row(setup, dnd.item.source)
+                    if cur_row.is_object() && !isocast.proto.flag(cur_row, "enabled", true) { continue }
+                    if !cur_row.is_object() {
+                        // Removed source: skip unless an unfiltered, non-protected ghost_src was recorded.
+                        let ok_rem = match find_ghost_source(st_view, setup, dnd.item.source) {
+                            .Some(gm) => !source_has_enabled_filters(gm.src) && !source_is_protected_live(gm.src.kind),
+                            .None => false,
+                        }
+                        if !ok_rem { continue }
+                    }
+                }
+                let gsrc = find_ghost_source(st_view, setup, dnd.item.source)
+                draws.push(ExitingDraw {
+                    is_root, rel_transform: rel_t, rel_opacity: rel_o,
+                    size: [dw, dh], style: st_eval, item: dnd.item.clone(),
+                    static_crop: dnd.snap.crop, ghost_src: gsrc,
+                })
+            }
+            if draws.is_empty() { continue }
+            let .Some(exit_anim) = materialize_ee_anim(exit_run, ond.size, old_tree.ee_sets.view_of(), mut exit_stop_budget) else {
+                continue
+            }
+            let nsi = next_shown_idx[end]
+            let next_sib = if nsi < on { old_tree.nodes[nsi].path.clone() } else { "" }
+            let outer = match ond.parent {
+                .Some(p) => if p < ri { old_world[p] } else { Affine2.identity() },
+                .None => Affine2.identity(),
+            }
+            let parent_path = match ond.parent {
+                .Some(p) => if p < ri { old_tree.nodes[p].path.clone() } else { "" },
+                .None => "",
+            }
+            let (center, own) = old_snap[ri].center_and_own()
+            let base = old_snap[ri].base_values(false)
+            new_draws = new_draws.saturating_add(draws.len())
+            rev_new.push(ExitingGhost {
+                path: ond.path.clone(), parent_path, next_sibling_path: next_sib,
+                outer, center, own, live_opacity: root_op, base,
+                began_ns: at_ns, anim: move exit_anim, draws: move draws,
+            })
+        }
+        let rj = rev_new.len()
+        while rj > 0 {
+            rj -= 1
+            sm.exits.push(rev_new[rj].clone())
+        }
+    }
+
+    // Retain still-active enters on still-shown nodes; start new enters (globally bounded).
+    let next_enters = std.BTreeMap.new<str, ActiveEnter>()
+    let enter_stop_budget = MAX_OWNED_STOPS.saturating_sub(global_enter_stops(st_view))
+    let used_enter_stops = 0u64
+    for (k, en) in sm.enters.entries_cloned() {
+        let elapsed = std.num.max(0i64, now_ns.saturating_sub(en.began_ns))
+        if !en.anim.is_finished(elapsed) && tree_path_shown(sm.tree, k) {
+            let cost = set_stop_count(en.anim.set)
+            enter_stop_budget = enter_stop_budget.saturating_sub(cost)
+            used_enter_stops = used_enter_stops.saturating_add(cost)
+            next_enters.insert(k.clone(), en.clone())
+        }
+    }
+    if age_ns < MAX_TRANSITION_NS {
+        for ni in 0..nn {
+            if next_enters.len() >= MAX_ACTIVE_ENTERS || enter_stop_budget == 0 { break }
+            let nd = sm.tree.nodes[ni]
+            if !nd.shown || nd.path.is_empty() { continue }
+            let was_shown = if skipped_versions {
+                let lk = if sm.canvas_id.is_empty() { nd.path.clone() } else { "${sm.canvas_id}:${nd.path}" }
+                st_view.prev_shown.contains(lk) || st_view.prev_shown.contains(nd.path)
+            } else {
+                match old_tree.by_path.get_cloned(nd.path) {
+                    .Some(oi) => oi < sm.shown.len() && sm.shown[oi],
+                    .None => false,
+                }
+            }
+            if !was_shown && nd.enter is .Some(en_run) && en_run.timing.capped_duration_ns() > age_ns {
+                let before_b = enter_stop_budget
+                if materialize_ee_anim(en_run, nd.size, st_view.bank.sets.view_of(), mut enter_stop_budget) is .Some(en_anim) {
+                    used_enter_stops = used_enter_stops.saturating_add(before_b.saturating_sub(enter_stop_budget))
+                    next_enters.insert(nd.path.clone(), ActiveEnter { began_ns: at_ns, anim: move en_anim })
+                }
+            }
+        }
+    }
+    sm.enters = move next_enters
+    sm.enter_stops = used_enter_stops
+
+    // Sync `animate_changes` for items shown in both old and new.
+    let next_changes = std.BTreeMap.new<str, NodeChangeState>()
+    for ni in 0..nn {
+        let nd = sm.tree.nodes[ni]
+        if !nd.shown || nd.path.is_empty() { continue }
+        let .Some(cfg) = nd.changes else { continue }
+        let .Some(oi) = old_tree.by_path.get_cloned(nd.path) else { continue }
+        if oi >= sm.shown.len() || !sm.shown[oi] { continue }
+        let entry = sm.changes.get_cloned(nd.path) ?? NodeChangeState {}
+        entry.sync(old_tree.nodes[oi].snap, nd.snap, cfg, at_ns)
+        if now_ns > at_ns && !entry.is_empty() {
+            let _ = entry.evaluate(nd.snap, now_ns)
+        }
+        if !entry.is_empty() {
+            next_changes.insert(nd.path.clone(), entry)
+        }
+    }
+    sm.changes = move next_changes
+    sync_vis_transitions(mut sm.vis_changes, old_tree, sm.tree, at_ns, now_ns)
+
+    init_scene_motion_arrays(mut sm)
+    sm.last_used_ns = now_ns
+}
+
+priv fn get_or_adopt_scene_motion(
+    mut st: AnimState,
+    scene_id: str,
+    canvas_id: str,
+    width: u32,
+    height: u32,
+    sized: bool,
+    version: u64,
+    data_version: u64,
+    file_ver: u64,
+    tree_rev: u64,
+    nodes: [TreeNode],
+    setup: isocast.proto.Setup,
+    at_ns: i64,
+) -> u64 {
+    if (st.scenes.find_index { sm => scene_motion_matches(sm, scene_id, canvas_id, width, height, sized) }) is .Some(idx) {
+        let same = st.scenes[idx].tree.version == version &&
+            st.scenes[idx].tree.data_version == data_version &&
+            st.scenes[idx].tree.file_ver == file_ver &&
+            st.scenes[idx].tree.tree_rev == tree_rev
+        if !same {
+            let ee_budget = MAX_GLOBAL_EE_STOPS.saturating_sub(global_ee_stops(st, .Some(idx)))
+            let compiled = compile_scene_tree(scene_id, canvas_id, version, data_version, file_ver, tree_rev, nodes, st.bank, true, ee_budget)
+            let adopt_ns = if st.scenes[idx].tree.version != version && st.has_version_changed && st.shown_version == version {
+                st.version_changed_ns
+            } else { at_ns }
+            let sm = std.mem.replace(mut st.scenes[idx], empty_scene_motion())
+            adopt_into_scene_motion(mut sm, move compiled, adopt_ns, at_ns, st, setup)
+            st.scenes[idx] = move sm
+            enforce_global_exit_cap(mut st)
+        } else {
+            st.scenes[idx].last_used_ns = at_ns
+        }
+        return idx
+    }
+    let evict_idx: Option<u64> = if st.scenes.len() >= MAX_TRACKED_SCENES {
+        let lru = 0u64
+        for i in 1..st.scenes.len() {
+            if st.scenes[i].last_used_ns < st.scenes[lru].last_used_ns { lru = i }
+        }
+        .Some(lru)
+    } else { .None }
+    let ee_budget = MAX_GLOBAL_EE_STOPS.saturating_sub(global_ee_stops(st, evict_idx))
+    let compiled = compile_scene_tree(scene_id, canvas_id, version, data_version, file_ver, tree_rev, nodes, st.bank, true, ee_budget)
+    let sm = SceneMotion {
+        scene_id: scene_id.clone(), canvas_id: canvas_id.clone(),
+        width, height, sized, tree: move compiled, last_used_ns: at_ns,
+    }
+    init_scene_motion_arrays(mut sm)
+    // If this scene is being compiled for the first time after an earlier
+    // setup version already existed, start `enter` only for items that were
+    // not shown in that prior version (matching Rust's global adoption).
+    if st.has_prev_shown {
+        let enter_stop_budget = MAX_OWNED_STOPS.saturating_sub(global_enter_stops(st))
+        let used = 0u64
+        for nd in sm.tree.nodes {
+            if sm.enters.len() >= MAX_ACTIVE_ENTERS || enter_stop_budget == 0 { break }
+            if !nd.shown || nd.path.is_empty() { continue }
+            let .Some(en_run) = nd.enter else { continue }
+            let lk = if canvas_id.is_empty() { nd.path.clone() } else { "${canvas_id}:${nd.path}" }
+            let was = st.prev_shown.contains(lk) || st.prev_shown.contains(nd.path)
+            if !was {
+                let began = st.shown.get_cloned(lk) ?? st.shown.get_cloned(nd.path) ?? at_ns
+                let elapsed = std.num.max(0i64, at_ns.saturating_sub(began))
+                if elapsed < en_run.timing.capped_duration_ns() {
+                    let before_b = enter_stop_budget
+                    if materialize_ee_anim(en_run, nd.size, st.bank.sets.view_of(), mut enter_stop_budget) is .Some(en_anim) {
+                        used = used.saturating_add(before_b.saturating_sub(enter_stop_budget))
+                        sm.enters.insert(nd.path.clone(), ActiveEnter { began_ns: began, anim: move en_anim })
+                    }
+                }
+            }
+        }
+        sm.enter_stops = used
+    }
+    // Evict least-recently-used scene motion in place when at capacity.
+    if evict_idx is .Some(lru) {
+        st.scenes[lru] = move sm
+        return lru
+    }
+    let idx = st.scenes.len()
+    st.scenes.push(move sm)
+    idx
+}
+
+// --- Evaluated draw list ---
+
+priv struct ClipNode {
+    parent: u32 = 0, // 1-based index into EvalScene.clips, 0 for none
+    world: Affine2 = Affine2 {},
+    w: f64 = 0.0,
+    h: f64 = 0.0,
+    radii: [f32; 4] = [0.0; 4],
+}
+
+priv struct EvalDraw {
+    item: isocast.proto.Item,
+    size: [f32; 2],
+    // Parent-space parameters retained for `native_fit` re-centering.
+    parent_world: Affine2,
+    snap: ItemSnap,
+    kf_pose: [f32; 4], // [tx, ty, scale, rotate]
+    world: Affine2,    // canvas-space (before view letterbox)
+    opacity: f32,
+    shift: [f32; 2],
+    style: EvalStyle,
+    static_crop: [f32; 4],
+    clip_id: u32,      // 1-based index into EvalScene.clips, 0 for none
+    is_ghost: bool = false,
+    ghost_src: Option<GhostSourceMeta> = .None,
+}
+
+priv struct EvalScene {
+    draws: Vec<EvalDraw> = [],
+    clips: Vec<ClipNode> = [],
+}
+
+/// O(1) amortized lookup: both `motion_active_looks` and `tree.nodes` are
+/// ordered by strictly increasing `item_idx`.
+priv fn find_active_look_cursor(looks: [ActiveLook], item_idx: Option<u64>, mut cursor: u64) -> Option<ActiveLook> {
+    if looks.is_empty() { return .None }
+    let idx = item_idx ?? return .None
+    while cursor < looks.len() && looks[cursor].item_idx < idx {
+        cursor += 1
+    }
+    if cursor < looks.len() && looks[cursor].item_idx == idx {
+        return .Some(looks[cursor])
+    }
+    .None
+}
+
+priv fn push_ghost_draws(
+    mut out: Vec<EvalDraw>,
+    ex: ExitingGhost,
+    root_world: Affine2,
+    root_op: f32,
+    kf_values: [f32; 29],
+) {
+    for gd in ex.draws {
+        let op = (root_op * gd.rel_opacity).clamp(0.0, 1.0)
+        if op <= 0.0 || gd.size[0] <= 0.0 || gd.size[1] <= 0.0 { continue }
+        let st = gd.style.clone()
+        if gd.is_root {
+            apply_kf_style(ex.anim.set.props, kf_values, mut st)
+        }
+        let world = root_world.after(gd.rel_transform)
+        out.push(EvalDraw {
+            item: gd.item.clone(),
+            size: gd.size,
+            parent_world: world,
+            snap: ItemSnap {},
+            kf_pose: [0.0, 0.0, 1.0, 0.0],
+            world,
+            opacity: op,
+            shift: [0.0; 2],
+            style: st,
+            static_crop: gd.static_crop,
+            // Matches Rust `animate.rs:1723`: exiting ghosts are not tied to
+            // old compiled clip indices.
+            clip_id: 0,
+            is_ghost: true,
+            ghost_src: gd.ghost_src.clone(),
+        })
+    }
+}
+
+/// Evaluate a compiled tree with optional live `SceneMotion` (for `animate_changes`,
+/// `enter`, and `exit`). When `still` is true, all clocks are 0 and no live
+/// temporal state is read or mutated (matching `snapshot.rs:220`).
+priv fn evaluate_compiled_tree(
+    tree: CompiledTree,
+    bank: KeyframeBank,
+    mut changes: std.BTreeMap<str, NodeChangeState>,
+    mut enters: std.BTreeMap<str, ActiveEnter>,
+    mut exits: Vec<ExitingGhost>,
+    mut vis_changes: std.BTreeMap<str, ActiveVisChange>,
+    mut out_world: Vec<Affine2>,
+    mut out_opacity: Vec<f32>,
+    mut out_snap: Vec<ItemSnap>,
+    shown_map: std.BTreeMap<str, i64>,
+    looks: [ActiveLook],
+    at_ns: i64,
+    on_air_ns: i64,
+    epoch_ns: i64,
+    still: bool,
+) -> EvalScene {
+    let res = EvalScene {}
+    let n = tree.nodes.len()
+    if out_world.len() != n { out_world = Vec.filled(n, Affine2.identity()) }
+    if out_opacity.len() != n { out_opacity = Vec.filled(n, 1.0f32) }
+    if out_snap.len() != n {
+        out_snap.clear()
+        for _ in 0..n { out_snap.push(ItemSnap {}) }
+    }
+    let eff_shown = Vec.filled(n, false)
+    let node_clip = Vec.filled(n, 0u32)
+    let has_exits = !still && !exits.is_empty()
+    let node_draws: Vec<Option<EvalDraw>> = []
+    let budget = MAX_EVAL_TRACKS_PER_SCENE
+    let has_dynamic = !still && (!changes.is_empty() || !enters.is_empty())
+    let look_cursor = 0u64
+
+    for ni in 0..n {
+        let nd = tree.nodes[ni]
+        let snap = nd.snap.clone()
+        if !still && !nd.path.is_empty() && !changes.is_empty() && changes.get_cloned(nd.path) is .Some(ch) {
+            let cur_ch = ch
+            let (live_s, still_active) = cur_ch.evaluate(nd.snap, at_ns)
+            snap = live_s
+            if still_active { changes.insert(nd.path.clone(), cur_ch) }
+            else { let _ = changes.remove(nd.path) }
+        }
+        let look: Option<ActiveLook> = if still { .None } else {
+            let main_lk = find_active_look_cursor(looks, nd.item_idx, mut look_cursor)
+            let vis_lk = sample_vis_change(mut vis_changes, nd.path, at_ns)
+            if main_lk.is_some() { main_lk } else { vis_lk }
+        }
+        if look is .Some(lk) && lk.is_move && nd.parent.is_none() {
+            snap.layout = lk.move_rect
+            snap.opacity = lk.move_opacity.clamp(0.0, 1.0)
+        }
+        out_snap[ni] = snap.clone()
+
+        let values = snap.base_values(!has_dynamic)
+        let kf_props = 0u16
+        if nd.run_end > nd.run_start {
+            let shown_ns = if still {
+                at_ns
+            } else if !tree.canvas_id.is_empty() {
+                let lk = "${tree.canvas_id}:${nd.path}"
+                shown_map.get_cloned(lk) ?? shown_map.get_cloned(nd.path) ?? at_ns
+            } else {
+                shown_map.get_cloned(nd.path) ?? at_ns
+            }
+            for ri in nd.run_start.to_u64()..nd.run_end.to_u64() {
+                if budget == 0 { break }
+                if ri >= tree.runs.len() { break }
+                let run = tree.runs[ri]
+                let sidx = run.set_idx.to_u64()
+                if sidx >= bank.sets.len() { continue }
+                let start_ns = match run.timing.clock {
+                    .OnAir => on_air_ns,
+                    .Shown => shown_ns,
+                    .Clock => epoch_ns,
+                }
+                let elapsed = std.num.max(0i64, at_ns.saturating_sub(start_ns))
+                if run.timing.progress(elapsed) is .Some(prog) {
+                    eval_set_at_progress(bank.sets[sidx], run.easing, nd.size, prog.to_f32(), mut values, mut budget)
+                }
+            }
+            kf_props |= nd.anim_props
+        }
+        if !still && !nd.path.is_empty() && enters.get_cloned(nd.path) is .Some(en) {
+            let elapsed = std.num.max(0i64, at_ns.saturating_sub(en.began_ns))
+            if en.anim.is_finished(elapsed) {
+                let _ = enters.remove(nd.path)
+            } else {
+                let _ = en.anim.eval_elapsed(elapsed, mut values, mut budget)
+                kf_props |= en.anim.set.props
+            }
+        }
+
+        let parent_world = match nd.parent {
+            .Some(p) => if p < ni { out_world[p] } else { Affine2.identity() },
+            .None => Affine2.identity(),
+        }
+        let parent_op = match nd.parent {
+            .Some(p) => if p < ni { out_opacity[p] } else { 1.0f32 },
+            .None => 1.0f32,
+        }
+        let parent_shown = match nd.parent {
+            .Some(p) => if p < ni { eff_shown[p] } else { true },
+            .None => true,
+        }
+        let parent_clip = match nd.parent {
+            .Some(p) => if p < ni { node_clip[p] } else { 0u32 },
+            .None => 0u32,
+        }
+
+        let kf_tx = if (kf_props & BIT_TRANSLATE) != 0 { values[0] } else { 0.0f32 }
+        let kf_ty = if (kf_props & BIT_TRANSLATE) != 0 { values[1] } else { 0.0f32 }
+        let kf_sc = if (kf_props & BIT_SCALE) != 0 { values[2] } else { 1.0f32 }
+        let kf_rot = if (kf_props & BIT_ROTATE) != 0 { values[3] } else { 0.0f32 }
+        let kf_op = if (kf_props & BIT_OPACITY) != 0 {
+            if values[4].is_finite() { values[4].clamp(0.0, 1.0) } else { 0.0f32 }
+        } else { 1.0f32 }
+
+        let place = snap.place_with_keyframes(kf_tx, kf_ty, kf_sc, kf_rot)
+        let world = parent_world.after(place)
+        out_world[ni] = world
+
+        let look_op = 1.0f32
+        let look_shift = [0.0f32; 2]
+        let look_shown = false
+        if look is .Some(lk) && !lk.is_move {
+            look_op = lk.opacity_factor
+            look_shift = lk.shift
+            look_shown = lk.shown
+        }
+        let eff_op = (parent_op * snap.opacity * kf_op * look_op).clamp(0.0, 1.0)
+        out_opacity[ni] = eff_op
+        let is_shown = parent_shown && (nd.own_visible || look_shown)
+        eff_shown[ni] = is_shown
+
+        let w = snap.layout[2].max(0.0)
+        let h = snap.layout[3].max(0.0)
+        let st = snap.to_eval_style()
+        if kf_props != 0 { apply_kf_style(kf_props, values, mut st) }
+
+        if nd.clips {
+            let cid = (res.clips.len() + 1).to_u32()
+            res.clips.push(ClipNode {
+                parent: parent_clip,
+                world,
+                w: w.to_f64(),
+                h: h.to_f64(),
+                radii: compositor.fit_corners(st.radius, w, h),
+            })
+            node_clip[ni] = cid
+        } else {
+            node_clip[ni] = parent_clip
+        }
+
+        if is_shown && eff_op > 0.0 && w > 0.0 && h > 0.0 && nd.has_box {
+            let ed = EvalDraw {
+                item: nd.item.clone(),
+                size: [w, h],
+                parent_world,
+                snap,
+                kf_pose: [kf_tx, kf_ty, kf_sc, kf_rot],
+                world,
+                opacity: eff_op,
+                shift: look_shift,
+                style: st,
+                static_crop: nd.snap.crop,
+                clip_id: parent_clip,
+            }
+            if has_exits { node_draws.push(.Some(move ed)) }
+            else { res.draws.push(move ed) }
+        } else if has_exits {
+            node_draws.push(.None)
+        }
+    }
+
+    if !has_exits { return res }
+
+    // Evaluate active exit ghosts (live only).
+    let live_exits: Vec<(ExitingGhost, Affine2, f32, [f32; 29])> = []
+    if has_exits {
+        let kept: Vec<ExitingGhost> = []
+        let old_exits = std.mem.replace(mut exits, [])
+        for ex in old_exits {
+            let elapsed = std.num.max(0i64, at_ns.saturating_sub(ex.began_ns))
+            if ex.anim.is_finished(elapsed) { continue }
+            let pw = if !ex.parent_path.is_empty() {
+                match tree.by_path.get_cloned(ex.parent_path) {
+                    .Some(pi) => if pi < n && eff_shown[pi] { out_world[pi] } else { ex.outer },
+                    .None => ex.outer,
+                }
+            } else { ex.outer }
+            let vals = ex.base
+            let _ = ex.anim.eval_elapsed(elapsed, mut vals, mut budget)
+            let rw = pw.after(place_from_center_own(ex.center, ex.own, vals[0], vals[1], vals[2], vals[3]))
+            let kf_op = if (ex.anim.set.props & BIT_OPACITY) != 0 {
+                if vals[4].is_finite() { vals[4].clamp(0.0, 1.0) } else { 0.0f32 }
+            } else { 1.0f32 }
+            let ro = (ex.live_opacity * kf_op).clamp(0.0, 1.0)
+            live_exits.push((ex.clone(), rw, ro, vals))
+            kept.push(ex.clone())
+        }
+        exits = move kept
+    }
+
+    // Emit in painter's order, inserting exit ghosts right before their next sibling.
+    let drawn_exit = Vec.filled(live_exits.len(), false)
+    for ni in 0..n {
+        if !live_exits.is_empty() {
+            let np = tree.nodes[ni].path
+            if !np.is_empty() {
+                for ei in 0..live_exits.len() {
+                    if !drawn_exit[ei] && live_exits[ei].0.next_sibling_path == np {
+                        drawn_exit[ei] = true
+                        let (ex, rw, ro, vals) = live_exits[ei]
+                        push_ghost_draws(mut res.draws, ex, rw, ro, vals)
+                    }
+                }
+            }
+        }
+        if node_draws[ni] is .Some(dr) {
+            res.draws.push(dr.clone())
+        }
+    }
+    for ei in 0..live_exits.len() {
+        if !drawn_exit[ei] {
+            let (ex, rw, ro, vals) = live_exits[ei]
+            push_ghost_draws(mut res.draws, ex, rw, ro, vals)
+        }
+    }
+    res
+}
+
+priv fn evaluate_stateless_tree(tree: CompiledTree, bank: KeyframeBank, at_ns: i64, on_air_ns: i64, epoch_ns: i64) -> EvalScene {
+    let ch = std.BTreeMap.new<str, NodeChangeState>()
+    let en = std.BTreeMap.new<str, ActiveEnter>()
+    let ex: Vec<ExitingGhost> = []
+    let ow: Vec<Affine2> = []
+    let oo: Vec<f32> = []
+    let os: Vec<ItemSnap> = []
+    let empty_shown = std.BTreeMap.new<str, i64>()
+    let vc = std.BTreeMap.new<str, ActiveVisChange>()
+    evaluate_compiled_tree(tree, bank, mut ch, mut en, mut ex, mut vc, mut ow, mut oo, mut os,
+        empty_shown, [], at_ns, on_air_ns, epoch_ns, false)
+}
+
+priv fn evaluate_still_tree(tree: CompiledTree, bank: KeyframeBank) -> EvalScene {
+    let ch = std.BTreeMap.new<str, NodeChangeState>()
+    let en = std.BTreeMap.new<str, ActiveEnter>()
+    let ex: Vec<ExitingGhost> = []
+    let vc = std.BTreeMap.new<str, ActiveVisChange>()
+    let ow: Vec<Affine2> = []
+    let oo: Vec<f32> = []
+    let os: Vec<ItemSnap> = []
+    let empty_shown = std.BTreeMap.new<str, i64>()
+    evaluate_compiled_tree(tree, bank, mut ch, mut en, mut ex, mut vc, mut ow, mut oo, mut os,
+        empty_shown, [], 0, 0, 0, true)
+}
+
+priv fn evaluate_live_motion(
+    mut st: AnimState,
+    idx: u64,
+    looks: [ActiveLook],
+    at_ns: i64,
+    on_air_ns: i64,
+) -> EvalScene {
+    let sm = std.mem.replace(mut st.scenes[idx], empty_scene_motion())
+    let before_en = sm.enters.len()
+    let res = evaluate_compiled_tree(
+        sm.tree, st.bank, mut sm.changes, mut sm.enters, mut sm.exits, mut sm.vis_changes,
+        mut sm.world, mut sm.opacity, mut sm.live_snap,
+        st.shown, looks, at_ns, on_air_ns, st.epoch_ns, false,
+    )
+    if sm.enters.len() != before_en {
+        if sm.enters.is_empty() {
+            sm.enter_stops = 0
+        } else {
+            let es = 0u64
+            for (_, en) in sm.enters.entries_cloned() { es = es.saturating_add(set_stop_count(en.anim.set)) }
+            sm.enter_stops = es
+        }
+    }
+    st.scenes[idx] = move sm
+    res
+}
+
+// --- Inline unit tests ---
+
+test "affine2 composition, inverse, decomposition and 2x2 SVD are exact and overflow-safe" {
+    let p = Affine2.translate(100.0, 50.0)
+        .after(Affine2.rotate_deg(30.0))
+        .after(Affine2.scale(1.5))
+        .after(Affine2.scale_xy(-1.0, 1.0))
+        .after(Affine2.translate(-40.0, -20.0))
+    let c = Affine2.translate(20.0, 10.0)
+        .after(Affine2.rotate_deg(-45.0))
+        .after(Affine2.scale(0.5))
+        .after(Affine2.translate(-10.0, -5.0))
+    let w = p.after(c)
+    let inv = w.try_inverse() ?? { assert false; Affine2.identity() }
+    let id = inv.after(w)
+    assert (id.a - 1.0).abs() < 1e-9 && id.b.abs() < 1e-9 && id.tx.abs() < 1e-9
+    assert id.c.abs() < 1e-9 && (id.d - 1.0).abs() < 1e-9 && id.ty.abs() < 1e-9
+
+    let dec = decompose_affine(w, 20.0, 10.0) ?? { assert false; DecomposedPose { box: compositor.Rect.unit(), angle: 0.0, flip_x: false, flip_y: false, sx: 1.0, sy: 1.0, uniform: true, sheared: false } }
+    assert dec.uniform && !dec.sheared && (dec.flip_x != dec.flip_y)
+    let fx = if dec.flip_x { -1.0 } else { 1.0 }
+    let fy = if dec.flip_y { -1.0 } else { 1.0 }
+    let cx = (dec.box.x + dec.box.width * 0.5).to_f64()
+    let cy = (dec.box.y + dec.box.height * 0.5).to_f64()
+    let recon = Affine2.translate(cx, cy)
+        .after(Affine2.rotate_rad(dec.angle.to_f64()))
+        .after(Affine2.scale_xy(dec.sx * fx, dec.sy * fy))
+        .after(Affine2.translate(-10.0, -5.0))
+    let (x0, y0) = w.apply_pt(3.0, 7.0)
+    let (x1, y1) = recon.apply_pt(3.0, 7.0)
+    assert (x0 - x1).abs() < 1e-4 && (y0 - y1).abs() < 1e-4
+
+    // Pure vertical flip stays unrotated.
+    let vf = Affine2.translate(50.0, 50.0).after(Affine2.scale_xy(1.0, -1.0)).after(Affine2.translate(-10.0, -10.0))
+    let vdec = decompose_affine(vf, 20.0, 20.0) ?? { assert false; dec }
+    assert !vdec.flip_x && vdec.flip_y && vdec.angle == 0.0
+
+    // Sheared matrix (mid-flip parent with rotated child) reconstructs via SVD.
+    let sh = Affine2.scale_xy(-0.4, 1.0).after(Affine2.rotate_deg(37.0))
+    let sdec = decompose_affine(sh, 40.0, 20.0) ?? { assert false; dec }
+    assert sdec.sheared
+    let sv = svd_2x2(sh) ?? { assert false; Svd2 { phi: 0.0, s1: 1.0, s2: 1.0, theta: 0.0, flip_x: false } }
+    let srec = Affine2.rotate_rad(sv.phi)
+        .after(Affine2.scale_xy(sv.s1, sv.s2))
+        .after(Affine2.rotate_rad(sv.theta))
+        .after(Affine2.scale_xy(if sv.flip_x { -1.0 } else { 1.0 }, 1.0))
+    assert (srec.a - sh.a).abs() < 1e-9 && (srec.b - sh.b).abs() < 1e-9
+    assert (srec.c - sh.c).abs() < 1e-9 && (srec.d - sh.d).abs() < 1e-9
+
+    // Collapsed and huge transforms return None cleanly.
+    assert decompose_affine(Affine2.scale(0.0), 10.0, 10.0).is_none()
+    assert decompose_affine(Affine2.scale(1e40), 10.0, 10.0).is_none()
+    assert deg_to_rad_f64(1e300).is_finite()
+}
+
+test "timing progress covers fills, directions, fractional/infinite/huge iterations and delays" {
+    let t = AnimTiming { duration_ns: 1000 * NS_PER_MS, delay_ns: 200 * NS_PER_MS, iterations: 2.5, direction: .Alternate, fill: .None }
+    assert t.progress(0).is_none()
+    assert t.progress(199 * NS_PER_MS).is_none()
+    assert ((t.progress(700 * NS_PER_MS) ?? -1.0) - 0.5).abs() < 1e-9
+    assert ((t.progress(1450 * NS_PER_MS) ?? -1.0) - 0.75).abs() < 1e-9
+    assert t.progress(2700 * NS_PER_MS).is_none()
+
+    let tb = AnimTiming { fill: .Both, direction: .AlternateReverse, iterations: 2.0, ..t }
+    assert ((tb.progress(0) ?? -1.0) - 1.0).abs() < 1e-9
+    assert ((tb.progress(5000 * NS_PER_MS) ?? -1.0) - 1.0).abs() < 1e-9
+
+    let tneg = AnimTiming { duration_ns: 1000 * NS_PER_MS, delay_ns: -250 * NS_PER_MS, iterations: 1.0, direction: .Reverse, fill: .Both }
+    assert ((tneg.progress(0) ?? -1.0) - 0.75).abs() < 1e-9
+
+    let tzero = AnimTiming { duration_ns: 0, iterations: 0.0, fill: .Forwards }
+    assert ((tzero.progress(0) ?? -1.0) - 0.0).abs() < 1e-9
+
+    // Huge iterations and extreme i64 elapsed never overflow or trap.
+    let thuge = AnimTiming { duration_ns: 0, iterations: 1e30, direction: .Alternate, fill: .Forwards }
+    assert ((thuge.progress(std.i64.MAX) ?? -1.0) - 0.0).abs() < 1e-9
+    let tinf = AnimTiming { duration_ns: 1000 * NS_PER_MS, delay_ns: MIN_I32_I64 * NS_PER_MS, infinite: true, direction: .Alternate }
+    assert tinf.progress(std.i64.MAX).is_some()
+    assert tinf.capped_duration_ns() == MAX_TRANSITION_NS
+}
+
+test "keyframes interpolate all 10 properties, premultiplied colors, implicit stops, stacking, steps and built-ins" {
+    let setup = isocast.proto.parse_setup(r##"{
+        "canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"c","kind":"color","color":"#000000"}],
+        "keyframes":[
+            {"id":"all","frames":[
+                {"at":0,"translate":["-50%",10],"scale":0.5,"rotate":0,"opacity":0.2,
+                 "background":"#ff000000","border_color":"#00ff00","border_width":2,
+                 "radius":4,"shadow":{"x":0,"y":0,"blur":0,"color":"#00000000"},
+                 "crop":{"left":0,"top":0,"right":0,"bottom":0}},
+                {"at":1,"translate":["50%",30],"scale":1.5,"rotate":90,"opacity":1.0,
+                 "background":"#0000ffff","border_color":"#0000ff","border_width":10,
+                 "radius":[12,20,28,36],"shadow":{"x":10,"y":20,"blur":8,"color":"#ff0000ff"},
+                 "crop":{"left":11,"top":5,"right":3,"bottom":1}}
+            ]},
+            {"id":"imp","frames":[{"at":0.5,"opacity":0.2}]},
+            {"id":"step","frames":[{"at":0,"rotate":0},{"at":1,"rotate":100}]}
+        ],
+        "scenes":[{"id":"s","items":[
+            {"id":"a","source":"c","rect":{"x":10,"y":20,"width":200,"height":100},
+             "style":{"opacity":0.5},
+             "animations":[{"keyframes":"all","duration_ms":1000,"delay_ms":-500,"easing":"linear"}]},
+            {"id":"b","rect":{"x":0,"y":0,"width":100,"height":50},
+             "style":{"background":"#ffffff","opacity":0.8},
+             "animations":[
+                {"keyframes":"imp","duration_ms":1000,"delay_ms":-250,"easing":"linear"},
+                {"keyframes":"step","duration_ms":1000,"easing":{"steps":4,"position":"start"}}
+             ]},
+            {"id":"u","rect":{"x":0,"y":0,"width":100,"height":40},
+             "style":{"background":"#ffffff"},
+             "animations":[{"keyframes":"slide-in-up","duration_ms":1000,"delay_ms":-500,"easing":"linear"}]}
+        ]}]
+    }"##)?
+    let bank = compile_keyframe_bank(setup, 1)
+    let raw_sc = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))[0]
+    let nodes = build_flat_tree(raw_sc, "s", setup.scenes[0].items.view_of())
+    let tree = compile_scene_tree("s", "", 1, 0, 0, 1, nodes.view_of(), bank, false, 0)
+    let ev = evaluate_still_tree(tree, bank)
+    assert ev.draws.len() == 3
+
+    let da = ev.draws[0]
+    assert (da.kf_pose[0] - 0.0).abs() < 1e-4 && (da.kf_pose[1] - 20.0).abs() < 1e-4
+    assert (da.kf_pose[2] - 1.0).abs() < 1e-4 && (da.kf_pose[3] - 45.0).abs() < 1e-4
+    assert (da.opacity - 0.3).abs() < 1e-4 // 0.5 * 0.6
+    // Premultiplied #ff000000 -> #0000ffff stays pure blue at alpha 0.5 (not purple!).
+    let bg = da.style.background ?? { assert false; compositor.Rgba.black() }
+    assert bg.r < 1e-4 && bg.g < 1e-4 && (bg.b - 1.0).abs() < 1e-4 && (bg.a - 0.5).abs() < 1e-4
+    let bd = da.style.border ?? { assert false; compositor.Border { color: compositor.Rgba.black(), width: 0.0 } }
+    assert (bd.width - 6.0).abs() < 1e-4 && (bd.color.g - 0.5).abs() < 1e-3 && (bd.color.b - 0.5).abs() < 1e-3
+    assert (da.style.radius[0] - 8.0).abs() < 1e-4 && (da.style.radius[3] - 20.0).abs() < 1e-4
+    let sh = da.style.shadow ?? { assert false; compositor.Shadow { color: compositor.Rgba.black() } }
+    assert (sh.x - 5.0).abs() < 1e-4 && (sh.y - 10.0).abs() < 1e-4 && (sh.blur - 4.0).abs() < 1e-4
+    assert (sh.color.r - 1.0).abs() < 1e-4 && (sh.color.a - 0.5).abs() < 1e-4
+    // Fractional crop preserved.
+    assert (da.style.crop[0] - 5.5).abs() < 1e-4 && (da.style.crop[1] - 2.5).abs() < 1e-4
+
+    // Implicit 0% stop (1.0 -> 0.2 at 0.5, sampled at 0.25 => 0.6) * 0.8 = 0.48; steps(4, start) jumps at t=0.
+    let db = ev.draws[1]
+    assert (db.opacity - 0.48).abs() < 1e-4
+    assert (db.kf_pose[3] - 25.0).abs() < 1e-4
+
+    // Built-in slide-in-up starts at -100% (-40px), midpoint is -20px.
+    let du = ev.draws[2]
+    assert (du.kf_pose[1] - (-20.0)).abs() < 1e-4
+}
+
+test "animate_changes all 8 properties, shadow toggle, enter/exit lifecycle, caps and Cover wipe" {
+    provide { Surfaces.Disabled } {
+        let s1 = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[],
+            "scenes":[{"id":"s","items":[
+                {"id":"m","rect":{"x":0,"y":0,"width":100,"height":50},
+                 "style":{"opacity":1.0,"background":"#ff0000","border":{"width":2,"color":"#00ff00"},"radius":0,
+                          "transform":{"translate":[0,0],"scale":1,"rotate":0,"flip_horizontal":false}},
+                 "crop":{"left":0,"top":0,"right":0,"bottom":0},
+                 "animate_changes":{"duration_ms":1000,"easing":"linear"}},
+                {"id":"gone","rect":{"x":10,"y":10,"width":40,"height":40},
+                 "style":{"background":"#00ff00"},
+                 "exit":{"keyframes":"slide-out-right","duration_ms":500,"easing":"linear"}},
+                {"id":"top","rect":{"x":0,"y":0,"width":10,"height":10},"style":{"background":"#ffffff"}}
+            ]}]
+        }"##)?
+        let s2 = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[],
+            "scenes":[{"id":"s","items":[
+                {"id":"m","rect":{"x":100,"y":20,"width":200,"height":100},
+                 "style":{"opacity":0.5,"background":"#0000ff","border":{"width":10,"color":"#0000ff"},"radius":20,
+                          "shadow":{"x":12,"y":8,"blur":6,"color":"#000000ff"},
+                          "transform":{"translate":[20,10],"scale":2,"rotate":90,"flip_horizontal":true}},
+                 "crop":{"left":10,"top":20,"right":30,"bottom":40},
+                 "animate_changes":{"duration_ms":1000,"easing":"linear"}},
+                {"id":"top","rect":{"x":0,"y":0,"width":10,"height":10},"style":{"background":"#ffffff"}},
+                {"id":"arr","rect":{"x":50,"y":50,"width":60,"height":30},
+                 "style":{"background":"#ffff00"},
+                 "enter":{"keyframes":"slide-in-left","duration_ms":400,"easing":"linear"}}
+            ]}]
+        }"##)?
+        let st = AnimState { has_epoch: true, epoch_ns: 0, privacy_epoch: 1 }
+        ensure_keyframe_bank(mut st, s1, 1)
+        let r1 = isocast.proto.items(isocast.proto.get(s1.raw, "scenes"))[0]
+        let n1 = build_flat_tree(r1, "s", s1.scenes[0].items.view_of())
+        let idx = get_or_adopt_scene_motion(mut st, "s", "", 320, 180, true, 1, 0, 0, 1, n1.view_of(), s1, 0)
+        let _ = evaluate_live_motion(mut st, idx, [], 0, 0)
+
+        ensure_keyframe_bank(mut st, s2, 2)
+        let r2 = isocast.proto.items(isocast.proto.get(s2.raw, "scenes"))[0]
+        let n2 = build_flat_tree(r2, "s", s2.scenes[0].items.view_of())
+        let idx2 = get_or_adopt_scene_motion(mut st, "s", "", 320, 180, true, 2, 0, 0, 2, n2.view_of(), s2, 1000 * NS_PER_MS)
+        let mid = evaluate_live_motion(mut st, idx2, [], 1250 * NS_PER_MS, 0)
+        // Order: m, ghost(gone) before top, top, arr.
+        assert mid.draws.len() == 4
+        assert mid.draws[1].is_ghost
+        let (gx, _) = mid.draws[1].world.apply_pt(0.0, 0.0)
+        assert (gx - 30.0).abs() < 1e-3 // 10 + 0.5 * 40
+        // arr at 250/400 = 0.625 of slide-in-left (-60 -> 0 => -22.5).
+        assert (mid.draws[3].kf_pose[0] - (-22.5)).abs() < 1e-3
+
+        // At 1500ms (50% of m's animate_changes), ghost has expired and enter has finished.
+        let half = evaluate_live_motion(mut st, idx2, [], 1500 * NS_PER_MS, 0)
+        assert half.draws.len() == 3
+        let dm = half.draws[0]
+        assert (dm.size[0] - 150.0).abs() < 1e-3 && (dm.opacity - 0.75).abs() < 1e-3
+        assert (dm.snap.transform[2] - 1.5).abs() < 1e-3 && (dm.snap.transform[3] - 45.0).abs() < 1e-3
+        assert dm.snap.transform[4].abs() < 1e-3 // mid-flip +1 -> -1
+        assert (dm.style.radius[0] - 10.0).abs() < 1e-3
+        assert (dm.style.crop[0] - 5.0).abs() < 1e-3 && (dm.style.crop[3] - 20.0).abs() < 1e-3
+        // Shadow turned on: offset/blur stay at target while alpha fades 0 -> 1.
+        let sh = dm.style.shadow ?? { assert false; compositor.Shadow { color: compositor.Rgba.black() } }
+        assert (sh.x - 12.0).abs() < 1e-3 && (sh.y - 8.0).abs() < 1e-3 && (sh.blur - 6.0).abs() < 1e-3
+        assert (sh.color.a - 0.5).abs() < 1e-3
+
+        // Cover wipes all live motion immediately.
+        clear_live_anim_motion(mut st)
+        assert st.scenes.is_empty() && st.ghost_pins.is_empty()
+    }
+}
+
+test "exit ghost cap, spring retargeting and hostile keyframe bounds" {
+    // 1. 80 exiting items cap at MAX_EXIT_GHOSTS (64), evicting oldest.
+    let items_json: Vec<std.json.Value> = []
+    for i in 0..80u64 {
+        items_json.push(isocast.proto.parse_json(
+            "{\"id\":\"g${i}\",\"rect\":{\"x\":0,\"y\":0,\"width\":10,\"height\":10},\"style\":{\"background\":\"#fff\"},\"exit\":{\"keyframes\":\"fade-out\",\"duration_ms\":500}}"
+        )?)
+    }
+    let mk = isocast.proto.object([
+        ("canvas", isocast.proto.parse_json(r#"{"width":100,"height":100,"fps":30}"#)?),
+        ("sources", isocast.proto.array([])),
+        ("scenes", isocast.proto.array([isocast.proto.object([
+            ("id", isocast.proto.string("s")),
+            ("items", isocast.proto.array(items_json)),
+        ])])),
+    ])
+    let s_many = isocast.proto.from_setup(mk)?
+    let s_empty = isocast.proto.parse_setup(r#"{"canvas":{"width":100,"height":100,"fps":30},"sources":[],"scenes":[{"id":"s","items":[]}]}"#)?
+    let st = AnimState { has_epoch: true, privacy_epoch: 1 }
+    ensure_keyframe_bank(mut st, s_many, 1)
+    let rm = isocast.proto.items(isocast.proto.get(s_many.raw, "scenes"))[0]
+    let nm = build_flat_tree(rm, "s", s_many.scenes[0].items.view_of())
+    let idx0 = get_or_adopt_scene_motion(mut st, "s", "", 100, 100, true, 1, 0, 0, 0, nm.view_of(), s_many, 0)
+    assert st.scenes[idx0].tree.ee_sets.len() == 1
+    let re = isocast.proto.items(isocast.proto.get(s_empty.raw, "scenes"))[0]
+    let ne = build_flat_tree(re, "s", s_empty.scenes[0].items.view_of())
+    let idx = get_or_adopt_scene_motion(mut st, "s", "", 100, 100, true, 2, 0, 0, 0, ne.view_of(), s_empty, 100 * NS_PER_MS)
+    assert st.scenes[idx].exits.len() == MAX_EXIT_GHOSTS
+
+    // 2. Hostile 400-stop keyframe set is capped at MAX_STOPS_PER_SET (256).
+    let stops: Vec<std.json.Value> = []
+    for i in 0..400u64 {
+        let at = i.to_f64() / 400.0
+        stops.push(isocast.proto.object([("at", isocast.proto.value(at)), ("opacity", isocast.proto.value(0.5f64))]))
+    }
+    let hdoc = isocast.proto.object([
+        ("canvas", isocast.proto.parse_json(r#"{"width":100,"height":100,"fps":30}"#)?),
+        ("sources", isocast.proto.array([])),
+        ("scenes", isocast.proto.array([])),
+        ("keyframes", isocast.proto.array([isocast.proto.object([
+            ("id", isocast.proto.string("big")),
+            ("frames", isocast.proto.array(stops)),
+        ])])),
+    ])
+    let hbank = compile_keyframe_bank(isocast.proto.from_setup(hdoc)?, 1)
+    let bidx = hbank.index.get_cloned("big") ?? { assert false; 0u64 }
+    assert hbank.sets[bidx].tracks[0].stops.len() == MAX_STOPS_PER_SET
+
+    // 3. Spring retarget preserves non-zero velocity at the interrupt instant.
+    let sp = layout.Easing.Spring { stiffness: 170.0, damping: 26.0, mass: 1.0 }
+    let cfg = AnimateChangesCfg { duration_ms: 500, easing: sp, mask: CHG_LAYOUT }
+    let a = ItemSnap { layout: [0.0, 0.0, 10.0, 10.0] }
+    let b = ItemSnap { layout: [100.0, 0.0, 10.0, 10.0] }
+    let c = ItemSnap { layout: [200.0, 0.0, 10.0, 10.0] }
+    let cs = NodeChangeState {}
+    cs.sync(a, b, cfg, 0)
+    cs.sync(b, c, cfg, 100 * NS_PER_MS)
+    let tr = cs.layout.clone() ?? { assert false; ChangeTrack {} }
+    assert tr.from[0] > 0.0 && tr.from[0] < 100.0 && tr.vel[0] > 10.0
+}
+
+test "r2: B1 pin expiry and no stale off-air replay, B2/B3/N6 safe pinning, B4 stop caps, N2/N5" {
+    let mock = std.sync.Shared.new_mutex(MockTransState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    provide { MockTransSurfaces(mock) } {
+        // B1 + B2 + B3 + N6: off-air scene A, on-air scene B, filtered/window/swapped/disabled sources,
+        // plus 70 duplicate color/image items before a distinct image item.
+        let mk_sd = frame.SurfaceDesc {
+            width: 32, height: 32, format: .Bgra8, color: frame.ColorInfo.bt709(),
+            token: frame.Token.new(PICTURE_BANK_ID, 0, 1), pts: 0, duration: 1, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+        }
+        let s1 = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":100,"height":100,"fps":30},
+            "sources":[
+                {"id":"img_a","kind":"image","path":"/a.png"},
+                {"id":"img_b","kind":"image","path":"/b.png"},
+                {"id":"img_filt","kind":"image","path":"/f.png","filters":[{"kind":"crop_pad","left":10}]},
+                {"id":"img_swap","kind":"image","path":"/s1.png"},
+                {"id":"img_off","kind":"image","path":"/o.png"},
+                {"id":"win","kind":"window","device":"app"},
+                {"id":"col","kind":"color","color":"#ff0000"}
+            ],
+            "scenes":[
+                {"id":"A","items":[
+                    {"id":"ia","source":"img_a","rect":{"x":0,"y":0,"width":20,"height":20},"exit":{"keyframes":"fade-out","duration_ms":500}}
+                ]},
+                {"id":"B","items":[
+                    {"id":"ib","source":"img_b","rect":{"x":0,"y":0,"width":20,"height":20},"exit":{"keyframes":"fade-out","duration_ms":500}},
+                    {"id":"if","source":"img_filt","rect":{"x":0,"y":0,"width":20,"height":20},"exit":{"keyframes":"fade-out","duration_ms":500}},
+                    {"id":"is","source":"img_swap","rect":{"x":0,"y":0,"width":20,"height":20},"exit":{"keyframes":"fade-out","duration_ms":500}},
+                    {"id":"io","source":"img_off","rect":{"x":0,"y":0,"width":20,"height":20},"exit":{"keyframes":"fade-out","duration_ms":500}},
+                    {"id":"iw","source":"win","rect":{"x":0,"y":0,"width":20,"height":20},"exit":{"keyframes":"fade-out","duration_ms":500}}
+                ]}
+            ]
+        }"##)?
+        let s2 = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":100,"height":100,"fps":30},
+            "sources":[
+                {"id":"img_swap","kind":"image","path":"/s2.png"},
+                {"id":"img_off","kind":"image","path":"/o.png","enabled":false},
+                {"id":"col","kind":"color","color":"#ff0000"}
+            ],
+            "scenes":[
+                {"id":"A","items":[]},
+                {"id":"B","items":[]}
+            ]
+        }"##)?
+        let clips: Vec<Clip> = [
+            Clip { id: "img_a", image: true, restart: false, audio: false, sound_only: false, frame: .Some(mk_sd.clone()) },
+            Clip { id: "img_b", image: true, restart: false, audio: false, sound_only: false, frame: .Some(mk_sd.clone()) },
+            Clip { id: "img_filt", image: true, restart: false, audio: false, sound_only: false, frame: .Some(mk_sd.clone()) },
+            Clip { id: "img_swap", image: true, restart: false, audio: false, sound_only: false, frame: .Some(mk_sd.clone()) },
+            Clip { id: "img_off", image: true, restart: false, audio: false, sound_only: false, frame: .Some(mk_sd.clone()) },
+        ]
+        let st = AnimState { has_epoch: true, privacy_epoch: 1, shown_version: 1, initialized: true }
+        ensure_keyframe_bank(mut st, s1, 1)
+        let r1 = isocast.proto.items(isocast.proto.get(s1.raw, "scenes"))
+        let na1 = build_flat_tree(r1[0], "A", s1.scenes[0].items.view_of())
+        let nb1 = build_flat_tree(r1[1], "B", s1.scenes[1].items.view_of())
+        let _ = get_or_adopt_scene_motion(mut st, "A", "", 100, 100, true, 1, 0, 0, 0, na1.view_of(), s1, 0)
+        let _ = get_or_adopt_scene_motion(mut st, "B", "", 100, 100, true, 1, 0, 0, 0, nb1.view_of(), s1, 0)
+
+        let t_upd = 1000 * NS_PER_MS
+        st.now_ns = t_upd
+        anim_pin_exit_candidates(mut st, s1, s2, Demand { version: 2, epoch: 1 }, t_upd, clips.view_of(), [], true)
+        // Only unfiltered, unchanged/removed clip sources img_a and img_b are pinned.
+        assert st.ghost_pins.len() == 2
+        assert (st.ghost_pins.any { p => p.id == "img_a" })
+        assert (st.ghost_pins.any { p => p.id == "img_b" })
+
+        st.prev_version = 1
+        st.shown_version = 2
+        st.version_changed_ns = t_upd
+        st.has_version_changed = true
+        ensure_keyframe_bank(mut st, s2, 2)
+        let r2 = isocast.proto.items(isocast.proto.get(s2.raw, "scenes"))
+        let nb2 = build_flat_tree(r2[1], "B", s2.scenes[1].items.view_of())
+        let bi = get_or_adopt_scene_motion(mut st, "B", "", 100, 100, true, 2, 0, 0, 0, nb2.view_of(), s2, t_upd)
+        // Only img_b's exit ghost was captured; filtered, swapped, disabled, and window were skipped.
+        assert st.scenes[bi].exits.len() == 1 && st.scenes[bi].exits[0].path == "B/ib"
+
+        // After B's 500ms exit finishes, img_b is released immediately even though A is still unadopted!
+        st.now_ns = t_upd + 600 * NS_PER_MS
+        prune_all_expired_exits(mut st, st.now_ns)
+        anim_prune_pins(mut st, 2, 1)
+        assert st.ghost_pins.len() == 1 && st.ghost_pins[0].id == "img_a"
+
+        // After MAX_TRANSITION_NS, off-air A's pending pin is also released, and switching back to A does not replay exit.
+        st.now_ns = t_upd + MAX_TRANSITION_NS + 1
+        anim_prune_pins(mut st, 2, 1)
+        assert st.ghost_pins.is_empty() && st.ghost_sources.is_empty()
+        let na2 = build_flat_tree(r2[0], "A", s2.scenes[0].items.view_of())
+        let ai = get_or_adopt_scene_motion(mut st, "A", "", 100, 100, true, 2, 0, 0, 0, na2.view_of(), s2, st.now_ns)
+        assert st.scenes[ai].exits.is_empty()
+
+        // N2: allow_mutate=false does not overwrite live extra-canvas on_air clock.
+        assert anim_lookup_on_air(mut st, "vertical", "A", false, 500, true) == 500
+        assert anim_lookup_on_air(mut st, "vertical", "B", false, 900, false) == 900
+        assert anim_lookup_on_air(mut st, "vertical", "A", false, 1200, false) == 500
+
+        // N5: ordered cursor lookup matches and skips cleanly.
+        let looks = [ActiveLook { item_idx: 1, opacity_factor: 0.2 }, ActiveLook { item_idx: 5, opacity_factor: 0.8 }]
+        let cur = 0u64
+        assert find_active_look_cursor(looks, .Some(0u64), mut cur).is_none()
+        assert (find_active_look_cursor(looks, .Some(1u64), mut cur) ?? ActiveLook { item_idx: 0 }).opacity_factor == 0.2
+        assert find_active_look_cursor(looks, .Some(3u64), mut cur).is_none()
+        assert (find_active_look_cursor(looks, .Some(5u64), mut cur) ?? ActiveLook { item_idx: 0 }).opacity_factor == 0.8
+
+        // B4: 10 sets x 256 reverse-sorted frames x 10 properties caps emitted AnimStops at MAX_TOTAL_KEYFRAME_STOPS.
+        let frs: Vec<std.json.Value> = []
+        for i in 0..256u64 {
+            let at = (255u64 - i).to_f64() / 255.0
+            frs.push(isocast.proto.parse_json(
+                "{\"at\":${at},\"translate\":[1,2],\"scale\":1,\"rotate\":0,\"opacity\":1,\"background\":\"#fff\",\"border_color\":\"#000\",\"border_width\":1,\"radius\":2,\"shadow\":{\"color\":\"#000\"},\"crop\":{\"left\":1}}"
+            )?)
+        }
+        let kfs: Vec<std.json.Value> = []
+        for s in 0..10u64 {
+            kfs.push(isocast.proto.object([("id", isocast.proto.string("k${s}")), ("frames", isocast.proto.array(frs.clone()))]))
+        }
+        let bdoc = isocast.proto.object([
+            ("canvas", isocast.proto.parse_json(r#"{"width":100,"height":100,"fps":30}"#)?),
+            ("sources", isocast.proto.array([])),
+            ("scenes", isocast.proto.array([])),
+            ("keyframes", isocast.proto.array(kfs)),
+        ])
+        let bbank = compile_keyframe_bank(isocast.proto.from_setup(bdoc)?, 1)
+        let emitted = 0u64
+        for i in 10u64..bbank.sets.len() { emitted = emitted.saturating_add(set_stop_count(bbank.sets[i])) }
+        assert emitted <= MAX_TOTAL_KEYFRAME_STOPS
+        // Verify reverse-sorted frames came out ascending.
+        let k0 = bbank.index.get_cloned("k0") ?? { assert false; 0u64 }
+        assert bbank.sets[k0].tracks[0].stops[0].at == 0.0 && bbank.sets[k0].tracks[0].stops[255].at == 1.0
+
+        // with_ee=false emits zero ee_sets; global ee_budget caps exit set clones.
+        let t_no_ee = compile_scene_tree("A", "", 1, 0, 0, 0, na1.view_of(), bbank, false, MAX_GLOBAL_EE_STOPS)
+        assert t_no_ee.ee_sets.is_empty() && t_no_ee.ee_stops == 0
+        let t_zero_b = compile_scene_tree("A", "", 1, 0, 0, 0, na1.view_of(), bbank, true, 0)
+        assert t_zero_b.ee_sets.is_empty() && t_zero_b.ee_stops == 0
+
+        // N6: 70 exiting color + duplicate image items do not starve a later distinct image.
+        let dup_items: Vec<std.json.Value> = []
+        for i in 0..70u64 {
+            let src_nm = if i % 2 == 0 { "col" } else { "img_a" }
+            dup_items.push(isocast.proto.parse_json(
+                "{\"id\":\"d${i}\",\"source\":\"${src_nm}\",\"rect\":{\"x\":0,\"y\":0,\"width\":10,\"height\":10},\"exit\":{\"keyframes\":\"fade-out\",\"duration_ms\":500}}"
+            )?)
+        }
+        dup_items.push(isocast.proto.parse_json(
+            r#"{"id":"last","source":"img_b","rect":{"x":0,"y":0,"width":10,"height":10},"exit":{"keyframes":"fade-out","duration_ms":500}}"#
+        )?)
+        let ddoc = isocast.proto.object([
+            ("canvas", isocast.proto.parse_json(r#"{"width":100,"height":100,"fps":30}"#)?),
+            ("sources", isocast.proto.parse_json(r##"[{"id":"col","kind":"color","color":"#f00"},{"id":"img_a","kind":"image","path":"/a.png"},{"id":"img_b","kind":"image","path":"/b.png"}]"##)?),
+            ("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("D")), ("items", isocast.proto.array(dup_items))])])),
+        ])
+        let sd1 = isocast.proto.from_setup(ddoc)?
+        let sd2 = isocast.proto.parse_setup(r#"{"canvas":{"width":100,"height":100,"fps":30},"sources":[],"scenes":[{"id":"D","items":[]}]}"#)?
+        let st_d = AnimState { has_epoch: true, privacy_epoch: 1, shown_version: 1, initialized: true }
+        ensure_keyframe_bank(mut st_d, sd1, 1)
+        let rd1 = isocast.proto.items(isocast.proto.get(sd1.raw, "scenes"))[0]
+        let nd1 = build_flat_tree(rd1, "D", sd1.scenes[0].items.view_of())
+        let _ = get_or_adopt_scene_motion(mut st_d, "D", "", 100, 100, true, 1, 0, 0, 0, nd1.view_of(), sd1, 0)
+        anim_pin_exit_candidates(mut st_d, sd1, sd2, Demand { version: 2, epoch: 1 }, 100, clips.view_of(), [], true)
+        assert st_d.ghost_pins.len() == 2 && (st_d.ghost_pins.any { p => p.id == "img_b" })
+        release_anim_pins(mut st_d)
+
+        release_anim_pins(mut st)
+    }
+}

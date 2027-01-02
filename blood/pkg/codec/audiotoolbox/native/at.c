@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SESSIONS = 16, SLOTS = 256, INPUTS = 32, MAX_BYTES = 4096, BUDGET = 8 };
+enum { SESSIONS = 32, SLOTS = 512, INPUTS = 32, MAX_BYTES = 4096, BUDGET = 8 };
 enum { AAC_BANK = 0x4154, PCM_BANK = 0x5043, DRY = 'dry!' };
 enum { INVALID = -1, STALE = -2, BUSY = -3, FAULT = -4, OLD = -6, TIME_OVERFLOW = -7 };
 enum { FREE, RESERVED, QUEUED, LEASED };

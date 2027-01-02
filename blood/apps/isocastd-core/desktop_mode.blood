@@ -1,0 +1,601 @@
+namespace isocastd_core
+
+priv const CAPTURE_MODE_NONE: u8 = 0
+priv const CAPTURE_MODE_SINK_MONITOR: u8 = 1
+priv const CAPTURE_MODE_PW_EXCLUDE_OWN: u8 = 2
+priv const CAPTURE_MODE_ENDPOINT_LOOPBACK: u8 = 3
+priv const CAPTURE_MODE_PROCESS_EXCLUDE: u8 = 4
+// macOS ordinary system tap (monitoring off, no named exclusions): omits
+// capture_mode in status (matching Rust), while tracking that strict
+// self-exclusion is not active so monitoring cannot start against it.
+priv const CAPTURE_MODE_MAC_TAP_RELAXED: u8 = 5
+
+priv const AUDIO_WARN_SKIPPED_FILTER: u32 = 1
+priv const AUDIO_WARN_UNSUPPORTED_SINK: u32 = 2
+priv const AUDIO_WARN_LINK_LOSS: u32 = 4
+priv const AUDIO_WARN_GRAPH_OVERFLOW: u32 = 8
+
+@derive(std.Eq)
+priv struct SystemAudioMode {
+    name: str,
+    captures_monitor: bool,
+    warning: Option<str> = .None,
+}
+
+priv fn capture_mode_name(code: u8) -> str {
+    match code {
+        1 => "sink-monitor",
+        2 => "playback-links-exclude-own",
+        3 => "endpoint-loopback",
+        4 => "process-loopback-exclude",
+        _ => "",
+    }
+}
+
+priv fn capture_mode_refusal_label(code: u8) -> str {
+    if code == CAPTURE_MODE_MAC_TAP_RELAXED { return "non-strict system-tap" }
+    capture_mode_name(code)
+}
+
+priv fn capture_mode_captures_monitor(code: u8) -> bool {
+    code == CAPTURE_MODE_SINK_MONITOR ||
+        code == CAPTURE_MODE_ENDPOINT_LOOPBACK ||
+        code == CAPTURE_MODE_MAC_TAP_RELAXED
+}
+
+/// True only for desktop-audio open configs that strictly exclude this engine's
+/// own playback and fail closed if that exclusion cannot be maintained.
+priv fn desktop_open_excludes_own(os: str, cfg: audiograph.Open) -> bool {
+    if os == "macos" {
+        return cfg.uid == "system-strict:" || (cfg.uid == "system:" && !cfg.exclude.is_empty())
+    }
+    if os == "windows" { return cfg.uid.starts_with("exclude:") || cfg.uid.starts_with("exclude-path:") }
+    if os == "linux" { return cfg.uid.starts_with("desktop-exclude-own:") }
+    false
+}
+
+priv fn capture_mode_code_for_open(os: str, cfg: audiograph.Open) -> u8 {
+    if os == "linux" {
+        if cfg.uid.starts_with("desktop-exclude-own:") { return CAPTURE_MODE_PW_EXCLUDE_OWN }
+        return CAPTURE_MODE_SINK_MONITOR
+    }
+    if os == "windows" {
+        if cfg.uid.starts_with("exclude:") || cfg.uid.starts_with("exclude-path:") { return CAPTURE_MODE_PROCESS_EXCLUDE }
+        return CAPTURE_MODE_ENDPOINT_LOOPBACK
+    }
+    if os == "macos" {
+        if desktop_open_excludes_own(os, cfg) { return CAPTURE_MODE_NONE }
+        return CAPTURE_MODE_MAC_TAP_RELAXED
+    }
+    CAPTURE_MODE_NONE
+}
+
+/// Matches Rust `Setup::monitors()` (crates/isocast-protocol/src/lib.rs).
+priv fn first_monitored_source(setup: isocast.proto.Setup) -> Option<u64> {
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    for i in 0..rows.len() {
+        let mode = isocast.proto.text(isocast.proto.get(rows[i], "audio"), "monitor", "off")
+        if !mode.is_empty() && mode != "off" { return .Some(i) }
+    }
+    .None
+}
+
+priv fn setup_monitors(setup: isocast.proto.Setup) -> bool {
+    first_monitored_source(setup).is_some()
+}
+
+/// Matches Rust `Platform::system_audio_mode`. macOS returns `.None` because
+/// its CoreAudio process tap does not report a separate `capture_mode`.
+priv fn system_audio_mode(os: str, exclude: [str], monitoring: bool) -> Option<SystemAudioMode> {
+    if os == "linux" {
+        return .Some(SystemAudioMode {
+            name: if monitoring { "playback-links-exclude-own" } else { "sink-monitor" },
+            captures_monitor: !monitoring,
+            warning: if !exclude.is_empty() {
+                .Some("system_audio.exclude is not supported by Linux desktop audio capture; use an empty list")
+            } else { .None },
+        })
+    }
+    if os == "windows" {
+        if exclude.is_empty() && !monitoring {
+            return .Some(SystemAudioMode { name: "endpoint-loopback", captures_monitor: true })
+        }
+        return .Some(SystemAudioMode { name: "process-loopback-exclude", captures_monitor: false })
+    }
+    .None
+}
+
+/// Matches Rust monitoring lifetime: plays during unpaused recording,
+/// streaming, replay buffer, and full idle preview (never snapshot-only),
+/// and stays silent under Cover.
+priv fn monitor_demand_active(d: Demand) -> bool {
+    if d.covered { return false }
+    let rec = d.record && !d.paused
+    let stream = d.broadcast || d.live || d.portrait || d.portrait_live ||
+        active_stream_canvas_mask(d, false) != 0u16 || active_stream_canvas_mask(d, true) != 0u16
+    let preview = d.running && !d.record && (d.watching & SNAP_ONLY) == 0
+    rec || stream || d.replaying || preview
+}
+
+priv fn has_unfiltered_desktop_port(ports: Vec<Endpoint>) -> bool {
+    for p in ports {
+        if !p.spec.id.is_empty() && desktop_kind(p.spec.kind) && p.stream.is_some() && !p.excludes_own {
+            return true
+        }
+    }
+    false
+}
+
+priv fn monitor_output_listening(ports: Vec<Endpoint>, d: Demand) -> bool {
+    if !monitor_demand_active(d) || has_unfiltered_desktop_port(ports) { return false }
+    for p in ports {
+        if !p.spec.id.is_empty() && p.spec.kind == "output" && p.stream.is_some() { return true }
+    }
+    false
+}
+
+priv fn desktop_target_exclude_own(p: Endpoint, d: Demand, want_exclude_own: bool) -> bool {
+    if d.record && p.take_pinned { return p.take_exclude_own }
+    p.spec.exclude_own || want_exclude_own
+}
+
+priv fn desktop_needs_mode_flip(p: Endpoint, d: Demand, want_exclude_own: bool) -> bool {
+    if p.spec.id.is_empty() || !desktop_kind(p.spec.kind) || p.stream.is_none() { return false }
+    let want = desktop_target_exclude_own(p, d, want_exclude_own)
+    if want && !p.excludes_own { return true }
+    if !want && p.excludes_own && p.spec.exclude.is_empty() { return true }
+    false
+}
+
+priv fn emit_desktop_warnings(b: Bridge, id: str, prev: u32, cur: u32) needs { reactor.Reactor } {
+    let added = cur & (cur ^ prev)
+    if (added & AUDIO_WARN_SKIPPED_FILTER) != 0 {
+        warning_notice(b, "$id: skipping a filter or loopback node feeding the output because Isocast's monitor routes through it; route monitoring around that filter to capture other apps sharing it")
+    }
+    if (added & AUDIO_WARN_UNSUPPORTED_SINK) != 0 {
+        warning_notice(b, "$id: default output has an unsupported channel layout; monitor exclusion supports mono, FL/FR stereo or AUX0/AUX1 only; desktop capture will be silent until a supported output is selected")
+    }
+    if (added & AUDIO_WARN_LINK_LOSS) != 0 {
+        warning_notice(b, "$id: could not link one or more playback streams for filtered desktop audio; some desktop audio may be missing")
+    }
+    if (added & AUDIO_WARN_GRAPH_OVERFLOW) != 0 {
+        warning_notice(b, "$id: PipeWire graph exceeded tracking limits; filtered desktop capture is silent to avoid recording monitor playback")
+    }
+}
+
+priv fn capture_mode_notice(b: Bridge, id: str, mode: u8) needs { reactor.Reactor } {
+    let bytes = [0u8; 256]
+    let len = std.slice.copy_bytes(mut bytes, id)
+    notice(b, .CaptureMode { bytes, len, mode })
+}
+
+priv fn set_capture_mode(mut modes: Vec<(str, u8)>, id: str, mode: u8) {
+    modes = [r.clone() for r in modes if r.0 != id]
+    if mode != CAPTURE_MODE_NONE { modes.push((id.clone(), mode)) }
+}
+
+priv fn get_capture_mode(modes: [(str, u8)], id: str) -> u8 {
+    for (k, v) in modes {
+        if k == id { return v }
+    }
+    CAPTURE_MODE_NONE
+}
+
+priv fn extra_canvas_audio_ids(s: isocast.proto.Setup) -> Vec<str> {
+    let out: Vec<str> = []
+    let vert_rec = isocast.proto.get(isocast.proto.get(s.raw, "vertical"), "recording")
+    for id in isocast.proto.strings(isocast.proto.get(vert_rec, "audio")) {
+        if !id.is_empty() && !out.contains(id) { out.push(id.clone()) }
+    }
+    for cv in s.canvases {
+        for id in isocast.proto.strings(isocast.proto.get(cv.recording, "audio")) {
+            if !id.is_empty() && !out.contains(id) { out.push(id.clone()) }
+        }
+    }
+    out
+}
+
+priv fn output_session_active(s: Server) -> bool {
+    s.demand.record || s.ctl.session.is_some() || s.demand.broadcast ||
+        s.demand.live || s.demand.portrait || s.demand.portrait_live || s.demand.replaying ||
+        active_stream_canvas_mask(s.demand, false) != 0u16 ||
+        active_stream_canvas_mask(s.demand, true) != 0u16
+}
+
+priv fn check_monitor_setup_refusal(s: Server, next: isocast.proto.Setup) fails { isocast.proto.RpcError } {
+    let modes = effective_unfiltered_modes(s)
+    if modes.is_empty() { return }
+    if monitor_setup_refusal(s.ctl.setup, next, modes.view_of()) is .Some((path, msg)) {
+        fail isocast.proto.invalid("$path: $msg")
+    }
+}
+
+/// Returns unfiltered desktop captures that block enabling monitoring right now.
+/// While no recording, stream or replay is active (idle preview), returns empty
+/// so enabling monitoring reopens desktop capture in excluding mode instead of
+/// refusing. During an active output session, also includes enabled desktop
+/// sources whose initial `CaptureMode` notice has not arrived yet (fail closed).
+priv fn pending_unfiltered_modes(os: str, setup: isocast.proto.Setup, extras: Vec<str>,
+    known: [(str, u8)]) -> Vec<(str, u8)> {
+    let out: Vec<(str, u8)> = []
+    if setup_monitors(setup) { return out }
+    for port in audio_ports(setup, extras) {
+        if !desktop_kind(port.kind) || port.id.is_empty() { continue }
+        if get_capture_mode(known, port.id) != CAPTURE_MODE_NONE { continue }
+        if port.invalid_exclude || !port.exclude.is_empty() { continue }
+        let planned = if os == "linux" { CAPTURE_MODE_SINK_MONITOR }
+            else if os == "windows" { CAPTURE_MODE_ENDPOINT_LOOPBACK }
+            else if os == "macos" { CAPTURE_MODE_MAC_TAP_RELAXED }
+            else { CAPTURE_MODE_NONE }
+        if planned != CAPTURE_MODE_NONE { out.push((port.id.clone(), planned)) }
+    }
+    out
+}
+
+priv fn effective_unfiltered_modes(s: Server) -> Vec<(str, u8)> {
+    if !engine_running(s) || !output_session_active(s) { return [] }
+    let out: Vec<(str, u8)> = []
+    for (id, code) in s.capture_modes {
+        if capture_mode_captures_monitor(code) { out.push((id.clone(), code)) }
+    }
+    let extras = wasm_keys(wasm_specs(s.ctl.setup, s.extensions))
+    for row in pending_unfiltered_modes(s.cfg.os, s.ctl.setup, extras, s.capture_modes.view_of()) {
+        out.push(row.clone())
+    }
+    out
+}
+
+/// Matches Rust `setup_refusal` (crates/isocast-engine/src/record/engine.rs):
+/// turning monitoring on while an unfiltered desktop capture is pinned by an
+/// active recording, stream or replay is refused.
+priv fn monitor_setup_refusal(current: isocast.proto.Setup, next: isocast.proto.Setup,
+    modes: [(str, u8)]) -> Option<(str, str)> {
+    if setup_monitors(current) { return .None }
+    let .Some(index) = first_monitored_source(next) else { return .None }
+    for (id, code) in modes {
+        if capture_mode_captures_monitor(code) {
+            let mode = capture_mode_refusal_label(code)
+            return .Some((
+                "sources[$index].audio.monitor",
+                "desktop source \"$id\" is running in $mode mode and would record monitor playback. Leave monitoring off, or stop recording, streaming and replay before enabling monitoring",
+            ))
+        }
+    }
+    .None
+}
+
+priv fn annotate_monitor_refusal(s: Server, method: str, params: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let modes = effective_unfiltered_modes(s)
+    if modes.is_empty() { return result.clone() }
+    let target = if method == "plan" {
+        let planned = isocast.proto.get(result, "setup")
+        if !planned.is_object() { return result.clone() }
+        isocast.proto.from_setup(planned) ?? return result.clone()
+    } else {
+        // apply_checked dry_run records the refusal directly in start_apply_checked
+        // using its {severity, where, what, fix} problem schema.
+        let _ = params
+        return result.clone()
+    }
+    let .Some((path, msg)) = monitor_setup_refusal(s.ctl.setup, target, modes.view_of()) else {
+        return result.clone()
+    }
+    let problems = isocast.proto.items(isocast.proto.get(result, "problems"))
+    if !(problems.any { p => isocast.proto.text(p, "path", "") == path && isocast.proto.text(p, "message", "") == msg }) {
+        problems.push(isocast.proto.object([("path", isocast.proto.string(path)), ("message", isocast.proto.string(msg))]))
+    }
+    assigned(result, "problems", isocast.proto.array(problems))
+}
+
+priv fn default_output_label(devices: std.json.Value) -> str {
+    let outs = isocast.proto.items(isocast.proto.get(devices, "audio_outputs"))
+    for row in outs {
+        if isocast.proto.flag(row, "default", false) {
+            let name = isocast.proto.text(row, "name", "")
+            if !name.is_empty() { return name }
+        }
+    }
+    "default output"
+}
+
+/// Planned desktop audio mode check for `doctor`, matching Rust's
+/// `source: <id>` shape (`doctor.rs` + platform `probe` / `system_audio_mode`).
+priv fn doctor_system_audio_check(os: str, setup: isocast.proto.Setup, id: str,
+    raw_row: std.json.Value, devices: std.json.Value) -> Option<std.json.Value> {
+    if !isocast.proto.flag(raw_row, "enabled", true) { return .None }
+    let ex = parse_exclude_list(raw_row)
+    let monitoring = setup_monitors(setup)
+    let .Some(mode) = system_audio_mode(os, ex.items.view_of(), monitoring) else { return .None }
+    let name = "source: $id"
+    if !ex.valid {
+        return .Some(make_check(CheckEntry {
+            name, status: "problem",
+            detail: "system_audio.exclude: expected an array of non-empty app names or bundle ids",
+            fix: "remove empty or invalid entries from sources.$id.exclude",
+        }))
+    }
+    if os == "linux" {
+        let detail = "default output monitor (${mode.name}): 2 channels"
+        if mode.warning is .Some(w) {
+            return .Some(make_check(CheckEntry {
+                name, status: "warning", detail: "$detail; $w",
+                fix: "set sources.$id.exclude to []",
+            }))
+        }
+        return .Some(make_check(CheckEntry { name, status: "ok", detail }))
+    }
+    // Windows
+    if mode.captures_monitor {
+        let ep = default_output_label(devices)
+        return .Some(make_check(CheckEntry {
+            name, status: "ok",
+            detail: "$ep (endpoint-loopback; no apps excluded): 2 channels",
+        }))
+    }
+    if ex.items.len() > 1 {
+        return .Some(make_check(CheckEntry {
+            name, status: "problem",
+            detail: "system_audio.exclude: expected at most one named app in the same tree as Isocast. WASAPI cannot exclude multiple independent trees; use exclude=[] for no named exclusion, or use application_audio sources for the apps you want to record",
+            fix: "use exclude=[] or application_audio sources",
+        }))
+    }
+    let desc = if ex.items.is_empty() {
+        "All render endpoints except the Isocast engine process tree (process-loopback-exclude; no other apps excluded): 2 channels"
+    } else {
+        "All render endpoints except Isocast and \"${ex.items[0]}\" (process-loopback-exclude): 2 channels"
+    }
+    .Some(make_check(CheckEntry { name, status: "ok", detail: desc }))
+}
+
+test "desktop audio modes, setup_refusal, doctor check, and monitoring demand/fail-closed gating" {
+    // 1. system_audio_mode matches Rust on all three OSes; macOS relaxed tap omits status name.
+    let lm_off = system_audio_mode("linux", [], false) ?? fail isocast.proto.invalid("linux off")
+    assert lm_off.name == "sink-monitor" && lm_off.captures_monitor && lm_off.warning.is_none()
+    let lm_on = system_audio_mode("linux", [], true) ?? fail isocast.proto.invalid("linux on")
+    assert lm_on.name == "playback-links-exclude-own" && !lm_on.captures_monitor && lm_on.warning.is_none()
+    let lm_ex = system_audio_mode("linux", ["Firefox"], false) ?? fail isocast.proto.invalid("linux ex")
+    assert lm_ex.warning.is_some()
+    let wm_off = system_audio_mode("windows", [], false) ?? fail isocast.proto.invalid("win off")
+    assert wm_off.name == "endpoint-loopback" && wm_off.captures_monitor
+    let wm_on = system_audio_mode("windows", [], true) ?? fail isocast.proto.invalid("win on")
+    assert wm_on.name == "process-loopback-exclude" && !wm_on.captures_monitor
+    let wm_ex = system_audio_mode("windows", ["Spotify"], false) ?? fail isocast.proto.invalid("win ex")
+    assert wm_ex.name == "process-loopback-exclude" && !wm_ex.captures_monitor
+    assert system_audio_mode("macos", [], true).is_none()
+    assert capture_mode_name(CAPTURE_MODE_MAC_TAP_RELAXED).is_empty()
+    assert capture_mode_captures_monitor(CAPTURE_MODE_MAC_TAP_RELAXED)
+
+    // 2. monitor_demand_active: unpaused recording, streaming, replay, and full idle preview (not SNAP_ONLY or Cover).
+    assert !monitor_demand_active(Demand {})
+    assert monitor_demand_active(Demand { running: true })
+    assert !monitor_demand_active(Demand { running: true, watching: SNAP_ONLY })
+    assert !monitor_demand_active(Demand { running: true, watching: SNAP_ONLY | SNAP_VIEWER })
+    assert monitor_demand_active(Demand { record: true })
+    assert !monitor_demand_active(Demand { running: true, record: true, paused: true })
+    assert monitor_demand_active(Demand { broadcast: true })
+    assert monitor_demand_active(Demand { live: true })
+    assert monitor_demand_active(Demand { portrait_live: true })
+    assert monitor_demand_active(Demand { replaying: true })
+    assert monitor_demand_active(Demand { running: true, record: true, paused: true, replaying: true })
+    assert !monitor_demand_active(Demand { running: true, record: true, live: true, replaying: true, covered: true })
+
+    // 3. setup_refusal refuses enabling monitoring only while an unfiltered desktop capture is listed.
+    let s_off = isocast.proto.parse_setup(r#"{"version":1,"name":"m","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"sys","kind":"system_audio"},{"id":"mic","kind":"microphone"}],"scenes":[{"id":"main","items":[]}],"recording":{"program":{"audio":["sys","mic"]}}}"#)?
+    let s_on = isocast.proto.parse_setup(r#"{"version":1,"name":"m","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"sys","kind":"system_audio"},{"id":"mic","kind":"microphone","audio":{"monitor":"monitor_only"}}],"scenes":[{"id":"main","items":[]}],"recording":{"program":{"audio":["sys"]}}}"#)?
+    let ref_lin = monitor_setup_refusal(s_off, s_on, [("sys", CAPTURE_MODE_SINK_MONITOR)])
+    assert ref_lin is .Some((p, m)) && p == "sources[1].audio.monitor" && m.contains("sink-monitor")
+    let ref_win = monitor_setup_refusal(s_off, s_on, [("sys", CAPTURE_MODE_ENDPOINT_LOOPBACK)])
+    assert ref_win is .Some((p, m)) && p == "sources[1].audio.monitor" && m.contains("endpoint-loopback")
+    let ref_mac = monitor_setup_refusal(s_off, s_on, [("sys", CAPTURE_MODE_MAC_TAP_RELAXED)])
+    assert ref_mac is .Some((_, mm)) && mm.contains("system-tap")
+    assert monitor_setup_refusal(s_off, s_on, [("sys", CAPTURE_MODE_PW_EXCLUDE_OWN)]).is_none()
+    assert monitor_setup_refusal(s_off, s_on, [("sys", CAPTURE_MODE_PROCESS_EXCLUDE)]).is_none()
+    assert monitor_setup_refusal(s_off, s_on, []).is_none()
+    assert monitor_setup_refusal(s_on, s_on, [("sys", CAPTURE_MODE_SINK_MONITOR)]).is_none()
+
+    // 4. doctor_system_audio_check emits planned mode in Rust's shape.
+    let sys_row = isocast.proto.parse_json(r#"{"id":"sys","kind":"system_audio"}"#)?
+    let devs = isocast.proto.parse_json(r#"{"audio_outputs":[{"id":"spk","name":"Speakers","default":true}]}"#)?
+    let dc_lo = doctor_system_audio_check("linux", s_on, "sys", sys_row, devs) ?? fail isocast.proto.invalid("dc lo")
+    assert isocast.proto.text(dc_lo, "name", "") == "source: sys" && isocast.proto.text(dc_lo, "detail", "").contains("playback-links-exclude-own")
+    let dc_wo = doctor_system_audio_check("windows", s_off, "sys", sys_row, devs) ?? fail isocast.proto.invalid("dc wo")
+    assert isocast.proto.text(dc_wo, "detail", "") == "Speakers (endpoint-loopback; no apps excluded): 2 channels"
+    let dc_wm = doctor_system_audio_check("windows", s_on, "sys", sys_row, devs) ?? fail isocast.proto.invalid("dc wm")
+    assert isocast.proto.text(dc_wm, "detail", "").contains("process-loopback-exclude")
+    assert doctor_system_audio_check("macos", s_on, "sys", sys_row, devs).is_none()
+
+    // 5. Linux explicit display-name selector resolves through monitor: devices (B7); macOS strict vs relaxed (B5).
+    let usb_mon = audiograph.Device { uid: "monitor:42", name: "USB Speakers", input: true, channels: 2, sample_rate: 48000,
+        is_default: false, transport: 0, is_bluetooth_hfp: false }
+    let lin_named = audio_device(SoundPort { id: "sys", kind: "system_audio", query: "speakers", exclude_own: true }, "linux", [usb_mon])?
+    assert lin_named.uid == "desktop-exclude-own:42"
+    let lin_def = audio_device(SoundPort { id: "sys", kind: "system_audio", query: "default", exclude_own: true }, "linux", [])?
+    assert lin_def.uid == "desktop-exclude-own:"
+    assert (try audio_device(SoundPort { id: "sys", kind: "system_audio", query: "missing", exclude_own: true }, "linux", [])) is .Err(.Device)
+    let mac_rel = audio_device(SoundPort { id: "sys", kind: "system_audio", query: "" }, "macos", [])?
+    assert mac_rel.uid == "system:" && !desktop_open_excludes_own("macos", mac_rel)
+    let mac_str = audio_device(SoundPort { id: "sys", kind: "system_audio", query: "", exclude_own: true }, "macos", [])?
+    assert mac_str.uid == "system-strict:" && desktop_open_excludes_own("macos", mac_str)
+    let mac_ex = audio_device(SoundPort { id: "sys", kind: "system_audio", query: "", exclude: ["Music"] }, "macos", [])?
+    assert mac_ex.uid == "system:" && desktop_open_excludes_own("macos", mac_ex)
+
+    // 6. pull_audio: idle preview opens filtered desktop + output, immediate idle reopen without waiting
+    //    for retry, Cover detaches, and take-mode pin survives monitor-off + pause/Cover reset + read error (B4).
+    let sec = mediatime.TICKS_PER_SEC
+    let out_dev = audiograph.Device { uid: "sink:1", name: "Speakers", input: false, channels: 2, sample_rate: 48000,
+        is_default: true, transport: 0, is_bluetooth_hfp: false }
+    let mon_dev = audiograph.Device { uid: "monitor:1", name: "Speakers Monitor", input: true, channels: 2, sample_rate: 48000,
+        is_default: true, transport: 0, is_bluetooth_hfp: false }
+    for (os, want_uid, want_mode) in [
+        ("linux", "desktop-exclude-own:", CAPTURE_MODE_PW_EXCLUDE_OWN),
+        ("windows", "exclude:self", CAPTURE_MODE_PROCESS_EXCLUDE),
+        ("macos", "system-strict:", CAPTURE_MODE_NONE),
+    ] {
+        let st = std.sync.Shared.new_mutex(FakeAudioState { devices: [out_dev.clone(), mon_dev.clone()] })
+        defer std.sync.Shared.release_mutex(move st)
+        provide { Host.Disabled, GrantedAudioHost(os == "macos"), FakeAudioIo(st), reactor.Reactor.Disabled } {
+            let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+            defer reactor.Loop.abandon(move io)
+            let frames = std.sync.Shared.new_mutex(CoverFrames {})
+            defer std.sync.Shared.release_mutex(move frames)
+            let b = bridge(io.waker(), frames)?
+            defer release_bridge(move b)
+            let ports = Vec.new_linear<Endpoint>()
+            defer close_audio(move ports)
+            let isos: Vec<IsoAudio> = []
+            // Put output BEFORE desktop in ports to prove two-pass ordering still works.
+            reconcile_audio(mut ports, [
+                SoundPort { id: "audio.monitoring_device", kind: "output", query: "default" },
+                SoundPort { id: "sys", kind: "system_audio", query: "" },
+            ])
+            // Start idle preview with monitoring OFF -> unfiltered desktop opens (retry set to 3s).
+            pull_audio(b, mut ports, mut isos, os, s_off, 1 * sec, 0, Demand { epoch: 1, running: true }, false)
+            assert ports[1].stream.is_some() && !ports[1].excludes_own
+            assert !monitor_output_listening(ports, Demand { epoch: 1, running: true })
+            // Enable monitoring at 1.1s (BEFORE 3s retry deadline): immediately reopens in excluding mode!
+            st.with_mutex { mut s => s.emit_block = true }
+            pull_audio(b, mut ports, mut isos, os, s_on, 1 * sec + sec / 10, 0, Demand { epoch: 1, running: true }, false)
+            assert ports[1].stream.is_some() && ports[1].device == want_uid && ports[1].excludes_own && ports[1].capture_mode == want_mode
+            assert ports[0].stream.is_some() && ports[0].state == 1
+            assert monitor_output_listening(ports, Demand { epoch: 1, running: true })
+            // Snapshot-only demand does not count as listening and detaches output.
+            assert !monitor_output_listening(ports, Demand { epoch: 1, running: true, watching: SNAP_ONLY })
+            // Start recording with s_on -> pins take_exclude_own = true.
+            st.with_mutex { mut s => s.emit_block = true }
+            pull_audio(b, mut ports, mut isos, os, s_on, 2 * sec, 0, Demand { epoch: 1, running: true, record: true }, false)
+            assert ports[1].take_pinned && ports[1].take_exclude_own
+            // Turn monitoring off, then trigger Cover/pause reset (reset=true) -> STILL reopens in filtered mode (B4)!
+            st.with_mutex { mut s => s.emit_block = true }
+            pull_audio(b, mut ports, mut isos, os, s_off, 3 * sec, 0, Demand { epoch: 2, running: true, record: true, covered: true }, true)
+            assert ports[0].stream.is_none() && ports[0].state == 0
+            assert ports[1].stream.is_some() && ports[1].device == want_uid && ports[1].excludes_own
+            // Device read error mid-take followed by retry -> STILL reopens in filtered mode (B4)!
+            st.with_mutex { mut s => s.read_err = .Some(.Device) }
+            pull_audio(b, mut ports, mut isos, os, s_off, 4 * sec, 0, Demand { epoch: 2, running: true, record: true }, false)
+            assert ports[1].stream.is_none() && ports[1].take_pinned && ports[1].take_exclude_own
+            st.with_mutex { mut s => { s.read_err = .None; s.emit_block = true } }
+            pull_audio(b, mut ports, mut isos, os, s_off, 6 * sec, 0, Demand { epoch: 2, running: true, record: true }, false)
+            assert ports[1].stream.is_some() && ports[1].device == want_uid && ports[1].excludes_own
+            // End recording -> pin clears and desktop returns to unfiltered mode immediately.
+            st.with_mutex { mut s => s.emit_block = true }
+            pull_audio(b, mut ports, mut isos, os, s_off, 6 * sec + sec / 10, 0, Demand { epoch: 2, running: true }, false)
+            assert !ports[1].take_pinned && ports[1].stream.is_some() && !ports[1].excludes_own
+        }
+    }
+
+    // 7. Fail closed mid-take + racing idle apply(s_on) + start serialization.
+    let st_fc = std.sync.Shared.new_mutex(FakeAudioState { devices: [out_dev, mon_dev] })
+    defer std.sync.Shared.release_mutex(move st_fc)
+    provide { Host.Disabled, GrantedAudioHost(false), FakeAudioIo(st_fc), reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let isos: Vec<IsoAudio> = []
+        reconcile_audio(mut ports, [SoundPort { id: "sys", kind: "system_audio", query: "" }])
+        pull_audio(b, mut ports, mut isos, "linux", s_off, 1 * sec, 0, Demand { epoch: 1, record: true }, false)
+        assert ports[0].stream.is_some() && ports[0].device == "monitor:1" && !ports[0].excludes_own && ports[0].take_pinned && !ports[0].take_exclude_own
+        reconcile_audio(mut ports, [
+            SoundPort { id: "sys", kind: "system_audio", query: "" },
+            SoundPort { id: "audio.monitoring_device", kind: "output", query: "default" },
+        ])
+        st_fc.with_mutex { mut s => s.emit_block = true }
+        pull_audio(b, mut ports, mut isos, "linux", s_on, 4 * sec, 0, Demand { epoch: 1, record: true }, false)
+        assert ports[0].device == "monitor:1" && !ports[0].excludes_own
+        assert ports[1].stream.is_none() && ports[1].state == 8
+        // End take (idle unfiltered), then race apply(s_on) + start on the very next tick -> reopens filtered & pins true.
+        st_fc.with_mutex { mut s => s.emit_block = true }
+        pull_audio(b, mut ports, mut isos, "linux", s_off, 5 * sec, 0, Demand { epoch: 1, running: true }, false)
+        assert !ports[0].take_pinned && ports[0].device == "monitor:1"
+        st_fc.with_mutex { mut s => s.emit_block = true }
+        pull_audio(b, mut ports, mut isos, "linux", s_on, 5 * sec + sec / 10, 0, Demand { epoch: 1, running: true, record: true }, false)
+        assert ports[0].device == "desktop-exclude-own:" && ports[0].excludes_own && ports[0].take_pinned && ports[0].take_exclude_own
+    }
+
+    // 8. Unknown OS ("sim") fails closed when exclude_own is requested.
+    assert (try audio_device(SoundPort { id: "sys", kind: "system_audio", query: "", exclude_own: true }, "sim", [])) is .Err(.Disabled)
+
+    // 9. Unused enabled desktop source does not block enabling monitoring during a take (R2b #3);
+    //    demanded (program, compressor sidechain, Wasm sidechain) pending desktop sources still block.
+    let s_unused = isocast.proto.parse_setup(r#"{"version":1,"name":"u","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"sys","kind":"system_audio"},{"id":"mic","kind":"microphone"}],"scenes":[{"id":"main","items":[]}],"recording":{"program":{"audio":["mic"]}}}"#)?
+    assert pending_unfiltered_modes("linux", s_unused, [], []).is_empty()
+    assert pending_unfiltered_modes("linux", s_unused, ["sys"], []).len() == 1
+    assert pending_unfiltered_modes("linux", s_off, [], []).len() == 1
+    assert pending_unfiltered_modes("linux", s_off, [], [("sys", CAPTURE_MODE_PW_EXCLUDE_OWN)]).is_empty()
+    let s_sc = isocast.proto.parse_setup(r#"{"version":1,"name":"sc","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"sys","kind":"system_audio"},{"id":"mic","kind":"microphone","audio_filters":[{"kind":"compressor","sidechain_source":"sys"}]}],"scenes":[{"id":"main","items":[]}],"recording":{"program":{"audio":["mic"]}}}"#)?
+    assert pending_unfiltered_modes("windows", s_sc, [], []) == [("sys", CAPTURE_MODE_ENDPOINT_LOOPBACK)]
+
+    // 10. WouldBlock from write_block (e.g. while macOS async self-exclusion barrier settles)
+    //     is treated as "not yet" and never closes or fails the monitor output (48 kHz and 44.1 kHz).
+    for rate in [48000u32, 44100u32] {
+        let out_r = audiograph.Device { uid: "sink:r", name: "Out", input: false, channels: 2, sample_rate: rate,
+            is_default: true, transport: 0, is_bluetooth_hfp: false }
+        let st_wb = std.sync.Shared.new_mutex(FakeAudioState { devices: [out_r], open_rate: rate, stats_rate: rate, write_err: .Some(.WouldBlock) })
+        defer std.sync.Shared.release_mutex(move st_wb)
+        provide { Host.Disabled, GrantedAudioHost(true), FakeAudioIo(st_wb), reactor.Reactor.Disabled } {
+            let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+            defer reactor.Loop.abandon(move io)
+            let frames = std.sync.Shared.new_mutex(CoverFrames {})
+            defer std.sync.Shared.release_mutex(move frames)
+            let b = bridge(io.waker(), frames)?
+            defer release_bridge(move b)
+            let ports = Vec.new_linear<Endpoint>()
+            defer close_audio(move ports)
+            let isos: Vec<IsoAudio> = []
+            reconcile_audio(mut ports, [SoundPort { id: "audio.monitoring_device", kind: "output", query: "default" }])
+            pull_audio(b, mut ports, mut isos, "macos", s_on, 1 * sec, 0, Demand { epoch: 1, running: true }, false)
+            assert ports[0].stream.is_some() && ports[0].state == 1
+            let tone = audiograph.Block { samples: [0.25f32; 256] }
+            for _ in 0u32..4 { write_monitor(mut ports, tone) }
+            assert ports[0].stream.is_some() && ports[0].state == 1
+        }
+    }
+
+    // 11. Extra-canvas desktop audio counts as demanded (both follow_scene on vertical and explicit canvas recording.audio),
+    //     and extra-canvas streaming activates monitoring demand (while Cover with cover_mute=false still keeps it off).
+    let s_vert_fs = isocast.proto.parse_setup(r#"{"version":1,"name":"vf","canvas":{"width":320,"height":180,"fps":30},"vertical":{"width":180,"height":320,"fps":30,"follow_main":true},"sources":[{"id":"sys","kind":"system_audio","audio":{"follow_scene":true}},{"id":"mic","kind":"microphone"}],"scenes":[{"id":"main","items":[],"vertical":{"items":[{"source":"sys"}]}}],"recording":{"program":{"audio":["sys","mic"]}}}"#)?
+    assert pending_unfiltered_modes("linux", s_vert_fs, [], []) == [("sys", CAPTURE_MODE_SINK_MONITOR)]
+    let s_extra_rec = isocast.proto.parse_setup(r#"{"version":1,"name":"er","canvas":{"width":320,"height":180,"fps":30},"canvases":[{"id":"sq","width":320,"height":320,"fps":30,"recording":{"audio":["sys"]}}],"sources":[{"id":"sys","kind":"system_audio"},{"id":"mic","kind":"microphone"}],"scenes":[{"id":"main","items":[]}],"recording":{"program":{"audio":["mic"]}}}"#)?
+    assert pending_unfiltered_modes("linux", s_extra_rec, [], []) == [("sys", CAPTURE_MODE_SINK_MONITOR)]
+    let d_extra_st = Demand { stream_audio_len: 1 }
+    d_extra_st.stream_audio[0] = StreamAudioNeed { canvas_idx: 2, live: true }
+    assert monitor_demand_active(d_extra_st)
+    assert !monitor_demand_active(Demand { running: true, record: true, covered: true, cover_mute: false })
+
+    // 12. Local monitoring honours follow_scene including groups (children) and nested scenes, matching Rust.
+    let s_fs = isocast.proto.parse_setup(r#"{
+        "version":1,"name":"fs","canvas":{"width":320,"height":180,"fps":30},
+        "sources":[
+            {"id":"m_grp","kind":"microphone","audio":{"monitor":"monitor_only","follow_scene":true}},
+            {"id":"m_hgrp","kind":"microphone","audio":{"monitor":"monitor_only","follow_scene":true}},
+            {"id":"m_nest","kind":"microphone","audio":{"monitor":"monitor_and_output","follow_scene":true}},
+            {"id":"m_hnest","kind":"microphone","audio":{"monitor":"monitor_only","follow_scene":true}},
+            {"id":"m_free","kind":"microphone","audio":{"monitor":"monitor_only"}}
+        ],
+        "scenes":[
+            {"id":"sub","items":[{"source":"m_nest"}]},
+            {"id":"hsub","items":[{"source":"m_hnest"}]},
+            {"id":"live","items":[
+                {"id":"g1","visible":true,"children":[{"source":"m_grp"}]},
+                {"id":"g2","visible":false,"children":[{"source":"m_hgrp"}]},
+                {"scene":"sub","visible":true},
+                {"scene":"hsub","visible":false}
+            ]},
+            {"id":"away","items":[]}
+        ],
+        "active_scene":"live",
+        "recording":{"program":{"audio":["m_nest"]}}
+    }"#)?
+    let c_fs = isocast.control.Controller.new(s_fs)
+    let d_fs = Demand { epoch: 1, running: true }
+    canvas_sound_controls(mut d_fs, c_fs, [])
+    assert d_fs.sounds[0].monitor && !d_fs.sounds[1].monitor && d_fs.sounds[2].monitor && !d_fs.sounds[3].monitor && d_fs.sounds[4].monitor
+    retarget_scene_sounds(mut d_fs, s_fs, "away")
+    assert !d_fs.sounds[0].monitor && !d_fs.sounds[1].monitor && !d_fs.sounds[2].monitor && !d_fs.sounds[3].monitor && d_fs.sounds[4].monitor
+    retarget_scene_sounds(mut d_fs, s_fs, "live")
+    assert d_fs.sounds[0].monitor && !d_fs.sounds[1].monitor && d_fs.sounds[2].monitor && !d_fs.sounds[3].monitor && d_fs.sounds[4].monitor
+}
