@@ -7,17 +7,25 @@ priv fn assigned(doc: std.json.Value, field: str, value: std.json.Value) -> std.
 }
 
 priv fn extra_canvas(doc: std.json.Value, id: str) -> std.json.Value {
-    if id == "vertical" { return isocast.proto.get(doc, id) }
+    if id == "vertical" {
+        let top = isocast.proto.get(doc, id)
+        if top.is_object() { return top }
+    }
     for row in isocast.proto.items(isocast.proto.get(doc, "canvases")) { if isocast.proto.text(row, "id", "") == id { return row.clone() } }
     .Null
 }
 
 priv fn replace_canvas(doc: std.json.Value, id: str, value: std.json.Value) -> std.json.Value {
-    if id == "vertical" { return assigned(doc, id, value) }
+    if id == "vertical" && isocast.proto.get(doc, id).is_object() {
+        return assigned(doc, id, value)
+    }
     let rows = isocast.proto.items(isocast.proto.get(doc, "canvases"))
     if (rows.find_index { row => isocast.proto.text(row, "id", "") == id }) is .Some(i) {
         if value.is_null() { let _ = rows.try_remove(i) } else { rows[i] = value.clone() }
-    } else if !value.is_null() { rows.push(value.clone()) }
+        return assigned(doc, "canvases", isocast.proto.array(rows))
+    }
+    if id == "vertical" { return assigned(doc, id, value) }
+    if !value.is_null() { rows.push(value.clone()) }
     assigned(doc, "canvases", isocast.proto.array(rows))
 }
 
@@ -178,20 +186,11 @@ priv fn destinations(s: Server, canvas: isocast.proto.Canvas, st: std.json.Value
 }
 
 priv fn canvas_scene(s: Server, id: str) -> str {
-    if id == "vertical" && !s.ctl.vertical.is_empty() { return s.ctl.vertical.clone() }
-    if id != "main" && !isocast.proto.flag(extra_canvas(s.ctl.setup.raw, id), "follow_main", true) { return s.ctl.setup.active_scene.clone() }
-    s.ctl.scene.clone()
+    isocast.control.canvas_scene_of(s.ctl, id)
 }
 
 priv fn clear_preview(mut s: Server, mut out: isocast.control.Outcome, id: str) -> std.json.Value fails { isocast.proto.RpcError } {
-    if id == "main" {
-        s.ctl.preview = ""
-        isocast.control.emit(s.ctl, mut out, "preview_cleared", isocast.proto.object([]))
-    } else {
-        return stage_canvas(mut s, mut out, id, .Null)?
-    }
-    isocast.proto.object([("canvas", isocast.proto.string(id)), ("scene", isocast.proto.string(canvas_scene(s, id))), ("preview", .Null), ("take", .Null),
-        ("time_seconds", .Null), ("covered", isocast.proto.value(s.ctl.cover.on))])
+    isocast.control.clear_canvas_preview(mut s.ctl, mut out, id)?
 }
 
 priv fn edit_output(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, method: str, p: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
@@ -214,7 +213,7 @@ priv fn edit_output(mut s: Server, mut out: isocast.control.Outcome, caller: iso
             let follow = !main && isocast.proto.flag(row, "follow_main", true)
             let label = if main { "Main" } else { isocast.proto.text(row, "name", if c.id == "vertical" { "Vertical" } else { c.id.clone() }) }
             rows.push(isocast.proto.object([("id", isocast.proto.string(c.id)), ("name", isocast.proto.string(label)), ("follow_main", isocast.proto.value(follow)),
-                ("scene", isocast.proto.string(canvas_scene(s, c.id))), ("preview", if main && !s.ctl.preview.is_empty() { isocast.proto.string(s.ctl.preview) } else { isocast.proto.get(s.staged, c.id) }),
+                ("scene", isocast.proto.string(canvas_scene(s, c.id))), ("preview", { let pv = isocast.control.canvas_preview_of(s.ctl, c.id); if pv.is_empty() { std.json.Value.Null } else { isocast.proto.string(pv) } }),
                 ("recorded", isocast.proto.value(if main { s.ctl.setup.recording.enabled } else { c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true) })),
                 ("canvas", isocast.proto.value_canvas(c)), ("streams", destinations(s, c, if main { isocast.proto.get(next, "stream") } else { isocast.proto.get(row, "stream") }))]))
         }
@@ -245,24 +244,6 @@ priv fn edit_output(mut s: Server, mut out: isocast.control.Outcome, caller: iso
     let c = s.ctl.setup.canvas.clone()
     for extra in s.ctl.setup.canvases { if extra.id == id { c = extra.clone() } }
     isocast.proto.object([("revision", isocast.proto.value(s.ctl.revision)), ("id", isocast.proto.string(changed)), ("destinations", destinations(s, c, st))])
-}
-
-priv fn independent_canvas(s: Server, id: str) fails { isocast.proto.RpcError } {
-    let row = extra_canvas(s.ctl.setup.raw, id)
-    if row.is_null() { fail isocast.proto.invalid("canvas: unknown canvas '$id'") }
-    if isocast.proto.flag(row, "follow_main", true) { fail wrong_state("canvas: expected an independent canvas") }
-}
-
-priv fn stage_canvas(mut s: Server, mut out: isocast.control.Outcome, id: str, scene: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
-    independent_canvas(s, id)?
-    if !scene.is_null() {
-        let name = scene.as_str() ?? fail isocast.proto.invalid("scene: expected a scene id")
-        if !(s.ctl.setup.scenes.any { sc => sc.id == name }) { fail isocast.proto.invalid("scene: expected a scene id from get") }
-    }
-    s.staged = assigned(s.staged, id, scene)
-    isocast.control.emit(s.ctl, mut out, "canvas_preview_changed", isocast.proto.object([("canvas", isocast.proto.string(id)), ("scene", scene.clone())]))
-    isocast.proto.object([("canvas", isocast.proto.string(id)), ("scene", isocast.proto.string(canvas_scene(s, id))), ("preview", scene.clone()), ("take", .Null),
-        ("time_seconds", .Null), ("covered", isocast.proto.value(s.ctl.cover.on))])
 }
 
 test "canvas_add refuses reserved scene field names while allowing canvas_remove on legacy entries" {
@@ -299,4 +280,31 @@ test "restricted stream_destination_set and canvas_set enforce placeholder write
     // Restricted canvas_add refuses placeholder name.
     assert (try edit_output(mut s, mut out, remote, "canvas_add",
         isocast.proto.parse_json(r#"{"canvas":"vertical","name":"[private]"}"#)?)) is .Err(e3) && e3.code == isocast.proto.NOT_PERMITTED
+}
+
+test "canvas_set and canvas_remove update the vertical representation actually present" {
+    // Array-form vertical: canvas_set edits in place without creating top-level vertical;
+    // canvas_remove removes the array row (not just scene overrides).
+    let arr = isocast.proto.parse_json(r#"{"version":1,"name":"V","canvas":{"width":320,"height":180,"fps":30},"canvases":[{"id":"vertical","width":180,"height":320,"fps":30,"follow_main":true,"recording":{}}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["mic"]}},"sources":[{"id":"mic","kind":"mic","audio":{"follow_scene":true}}],"scenes":[{"id":"main","items":[{"source":"mic"}],"vertical":{}}]}"#)?
+    let edited = change_canvas(arr, "vertical", "canvas_set", isocast.proto.object([("follow_main", isocast.proto.value(false))]))?
+    assert isocast.proto.get(edited, "vertical").is_null()
+    let edited_setup = isocast.proto.from_setup(edited)?
+    assert isocast.proto.validate(edited_setup).is_empty()
+    assert edited_setup.canvases.len() == 1 && !isocast.proto.canvas_follow_main(edited_setup, "vertical")
+    let removed = change_canvas(edited, "vertical", "canvas_remove", isocast.proto.object([]))?
+    assert extra_canvas(removed, "vertical").is_null()
+    let removed_setup = isocast.proto.from_setup(removed)?
+    assert isocast.proto.validate(removed_setup).is_empty() && removed_setup.canvases.is_empty()
+    assert isocast.proto.get(isocast.proto.items(isocast.proto.get(removed, "scenes"))[0], "vertical").is_null()
+
+    // Adding a brand-new vertical when neither form exists uses the top-level field,
+    // and canvas_set/canvas_remove on it stay on the top-level field.
+    let added = change_canvas(removed, "vertical", "canvas_add", isocast.proto.object([("width", isocast.proto.value(180u64)), ("height", isocast.proto.value(320u64))]))?
+    assert isocast.proto.get(added, "vertical").is_object()
+    assert isocast.proto.items(isocast.proto.get(added, "canvases")).is_empty()
+    let top_set = change_canvas(added, "vertical", "canvas_set", isocast.proto.object([("follow_main", isocast.proto.value(false))]))?
+    assert isocast.proto.get(top_set, "vertical").is_object()
+    assert isocast.proto.items(isocast.proto.get(top_set, "canvases")).is_empty()
+    let top_rm = change_canvas(top_set, "vertical", "canvas_remove", isocast.proto.object([]))?
+    assert extra_canvas(top_rm, "vertical").is_null()
 }

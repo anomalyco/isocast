@@ -1,7 +1,12 @@
 namespace isocast.advisor
 
-priv fn constrain() -> FixOption {
-    option("Constrain preview and encoder load", "Reduces preview detail first.", .SetEncoderLoadHint { constrained: true })
+priv fn constrain(enabled: bool) -> FixOption {
+    if !enabled {
+        option("Auto-adjust", "Slows previews and extra canvases when busy.", .SetEncoderLoadHint { constrained: true })
+    } else {
+        advice_option("Lower canvas size or frame rate", "Auto-adjust is already on.",
+            "Lower canvas size, frame rate, or active outputs.", .SetEncoderLoadHint { constrained: true })
+    }
 }
 
 priv fn load_rules(mut r: Report, s: Snapshot) {
@@ -13,51 +18,73 @@ priv fn load_rules(mut r: Report, s: Snapshot) {
         }
     }
     if t.gpu_percent >= 90 || t.frame_us > half {
-        let choices: Vec<FixOption> = [constrain()]
+        let choices: Vec<FixOption> = [constrain(t.governor_enabled)]
         for o in s.outputs {
             if encoded(o) && o.effects {
-                choices.push(option("Disable lookahead, AQ and multipass on ${o.id}", "Reduces encoder analysis.",
+                choices.push(advice_option("Disable lookahead, AQ and multipass on ${o.id}", "Reduces encoder analysis.",
+                    "Isocast has no lookahead or AQ toggle.",
                     .DisableLookaheadAq { output_id: o.id.clone() }))
             }
         }
-        finding(mut r, "load.gpu_starvation", "machine", .Warning, .Load, "Little GPU time remains",
-            "GPU usage is ${t.gpu_percent}%. Compositing takes ${t.frame_us} µs per frame. Reserve half the frame interval.",
-            Impact {}, move choices)
+        let ms = std.num.max(1u64, rounded(t.frame_us, 1, 1000))
+        let why = if t.gpu_percent > 0 {
+            "Graphics usage is ${t.gpu_percent}%, leaving little room for smooth video."
+        } else {
+            "Frames are taking about $ms ms to draw."
+        }
+        finding(mut r, "load.gpu_starvation", "machine", .Warning, .Load, "Graphics busy",
+            move why, Impact {}, move choices)
     }
     if t.vram_total > 0 && scale(t.vram_used, 100, t.vram_total) >= 88 {
-        advise(mut r, "load.vram_pressure", "machine", .Warning, .Load, "Video memory is nearly full",
-            "${t.vram_used} of ${t.vram_total} bytes in use (${scale(t.vram_used, 100, t.vram_total)}%).", constrain())
+        let pct = rounded(t.vram_used, 100, t.vram_total)
+        advise(mut r, "load.vram_pressure", "machine", .Warning, .Load, "Video memory low",
+            "Video memory is $pct% full.", constrain(t.governor_enabled))
     }
     if t.battery || t.low_power || t.throttled {
-        let reason = if t.throttled { "Thermal throttling" } else if t.low_power { "Low Power Mode" } else { "Battery power" }
+        let title = if t.throttled { "Running hot" } else if t.low_power { "Low Power Mode is on" } else { "On battery power" }
+        let note = if t.throttled { "Improve cooling or turn off extra outputs." }
+            else if t.low_power { "Turn off Low Power Mode in system settings." }
+            else { "Plug in power before a long show." }
         advise(mut r, "load.power_or_thermal", "machine", if t.throttled { .Warning } else { .Suggestion },
-            .Load, "Power limits can reduce throughput", "$reason is active with ${s.outputs.len()} configured outputs.", constrain())
+            .Load, title, "Performance may drop during a show.",
+            advice_option("Check power", "Keeps full speed available.", note,
+                .SetEncoderLoadHint { constrained: true }))
     }
     for src in s.sources {
         if !src.active {
             if src.keep_hot && src.kind is .Camera | .Browser | .Media {
-                advise(mut r, "load.hot_hidden_sources", src.id, .Suggestion, .Load, "Hidden source remains active",
-                    "An unused ${src.width}×${src.height} source keeps its capture or decoder open.",
-                    option("Unload while hidden", "Reopening can delay the first frame.", .UnloadHiddenSource { source_id: src.id.clone() }))
+                advise(mut r, "load.hot_hidden_sources", src.id, .Suggestion, .Load, "Hidden source still running",
+                    "A source in another scene stays open in the background.",
+                    option("Pause when hidden", "May take a moment to reopen.", .UnloadHiddenSource { source_id: src.id.clone() }))
             }
             continue
         }
         let area = pixels(src.width, src.height)
         if src.kind is .Browser && src.static_overlay && known(src.fps) && src.fps.num.to_u64() > pixels(15, src.fps.den) &&
             (area >= 8294400 || src.fps.num.to_u64() >= pixels(60, src.fps.den)) {
-            let edit = option("Refresh at 15 fps", "Animated elements will be less smooth.",
+            let edit = option("Use 15 fps", "Animations will look less smooth.",
                 .SetBrowserSourceFps { source_id: src.id.clone(), fps: 15 })
             edit.impact.pixels_per_sec_saved = delta(per_second(area, src.fps), area.saturating_mul(15))
-            advise(mut r, "load.heavy_browser_source", src.id, .Suggestion, .Load, "Static overlay refreshes too often",
-                "${src.width}×${src.height} at ${src.fps.num}/${src.fps.den} fps costs ${per_second(area, src.fps)} pixels/s.", move edit)
+            advise(mut r, "load.heavy_browser_source", src.id, .Suggestion, .Load, "Browser frame rate too high",
+                "A still overlay does not need to refresh this often.", move edit)
+        } else if src.kind is .Browser && !src.static_overlay && known(src.fps) {
+            if (s.canvases.find { c => c.id == src.canvas_id }) is .Some(c) &&
+                known(c.fps) && c.fps.den == 1 && c.fps.num >= 1 && c.fps.num <= 60 &&
+                pixels(src.fps.num, c.fps.den) > pixels(c.fps.num, src.fps.den) {
+                let edit = option("Use ${c.fps.num} fps", "Matches the canvas frame rate.",
+                    .SetBrowserSourceFps { source_id: src.id.clone(), fps: c.fps.num })
+                edit.impact.pixels_per_sec_saved = delta(per_second(area, src.fps), area.saturating_mul(c.fps.num.to_u64()))
+                advise(mut r, "load.heavy_browser_source", src.id, .Suggestion, .Load, "Browser frame rate too high",
+                    "This page refreshes faster than the canvas.", move edit)
+            }
         }
         if src.capture_id.is_empty() || !(src.kind is .Display | .Window) || !src.shared_with.is_empty() { continue }
         for other in s.sources {
             if other.active && other.id < src.id && other.kind == src.kind && other.capture_id == src.capture_id &&
                 other.shared_with.is_empty() {
-                advise(mut r, "load.duplicate_capture", src.id, .Warning, .Load, "Capture is open twice",
-                    "Two sources capture ${src.capture_id}. One capture can feed both.",
-                    option("Reuse ${other.id}", "Both views follow the same capture clock.",
+                advise(mut r, "load.duplicate_capture", src.id, .Warning, .Load, "Screen captured twice",
+                    "Two sources capture the same screen or window.",
+                    option("Reuse one capture", "Both views share one capture.",
                         .ShareCapture { source_id: src.id.clone(), with_id: other.id.clone() }))
                 break
             }

@@ -134,6 +134,27 @@ priv struct StateMeta {
     priv dash_idx: u64 = 0,
     priv dash_offset: f64 = 0.0,
     priv dash_offset_pct: bool = false,
+    // Inherited marker refs.
+    priv marker_start: Option<Span> = .None,
+    priv marker_start_in_css: bool = false,
+    priv marker_mid: Option<Span> = .None,
+    priv marker_mid_in_css: bool = false,
+    priv marker_end: Option<Span> = .None,
+    priv marker_end_in_css: bool = false,
+    // Inherited text/font properties.
+    priv font_family: Span = span_empty(),
+    priv font_family_in_css: bool = false,
+    priv font_size: f64 = DEFAULT_FONT_SIZE,
+    priv font_weight: u16 = 400,
+    priv font_italic: bool = false,
+    priv text_anchor: TextAnchor = .Start,
+    priv dominant_baseline: DominantBaseline = .Auto,
+    priv letter_spacing: f64 = 0.0,
+    priv word_spacing: f64 = 0.0,
+    priv text_decoration: u8 = 0,
+    priv xml_space_preserve: bool = false,
+    // Inherited image-rendering hint (true = nearest-neighbor).
+    priv image_nearest: bool = false,
     // Non-inherited effect refs on the current element.
     priv clip_path: Option<Span> = .None,
     priv clip_path_in_css: bool = false,
@@ -224,6 +245,12 @@ pub struct Context {
     priv filter_defs: Vec<FilterDef>,
     priv filter_index: Vec<u64>,
     priv filter_hrefs: Vec<Span>,
+    priv pattern_defs: Vec<PatternDef> = [],
+    priv pattern_index: Vec<u64> = [],
+    priv marker_defs: Vec<MarkerDef> = [],
+    priv marker_index: Vec<u64> = [],
+    priv text_store: TextStore = text_store_new(),
+    priv fonts: FontSet = font_set_new(),
     priv ids: Vec<IdEntry>,
     priv id_index: Vec<u64>,
     priv css: CssSheet,
@@ -247,7 +274,19 @@ pub struct Context {
     priv active_clips: Vec<u64>,
     priv active_masks: Vec<u64>,
     priv active_filters: Vec<u64>,
+    priv active_patterns: Vec<u64> = [],
+    priv active_markers: Vec<u64> = [],
     priv filter_ops: u64,
+    priv pattern_ops: u64 = 0,
+    priv markers_drawn: u64 = 0,
+    priv text_glyphs: u64 = 0,
+    priv text_scan_bytes: u64 = 0,
+    priv text_warning: bool = false,
+    priv image_count: u64 = 0,
+    priv image_bytes_decoded: u64 = 0,
+    priv image_bbox_probes: u64 = 0,
+    priv image_probe_bytes: u64 = 0,
+    priv image_warning: bool = false,
     pub entity_buf: std.bytes.Bytes,
     pub ancestor_starts: Vec<u64>,
     priv ancestor_counts: Map<u64, u64> = Map.new<u64, u64>(),
@@ -534,46 +573,53 @@ priv fn resolve_out_dim(req: u64, other_req: u64, nat: f64, other_nat: f64) -> u
 /// matching Rust `usvg` 0.48's `calculate_svg_bbox` when `viewBox` is absent and `width` or `height`
 /// is omitted or a percentage. Percentages resolve against `(init_w, init_h)`.
 priv fn compute_restore_viewbox_size_from_events(
-    doc: [u8], events: [XmlEvent], event_attrs: [XmlAttr], css: CssSheet,
-    init_w: f64, init_h: f64,
+    doc: [u8], events: [XmlEvent], event_attrs: [XmlAttr],
+    init_w: f64, init_h: f64, mut ctx: Context,
 ) -> Option<(f64, f64)> {
     if events.is_empty() { return .None }
-    let ids: Vec<IdEntry> = []
+    ctx.ids.clear()
     for i in 0..events.len() {
         if events[i] is .Open { attr_start, attr_len, .. } {
             let attrs = event_attrs[attr_start..attr_start + attr_len]
             if find_attr(doc, attrs, "id") is .Some(id) {
-                if !id.is_empty() { ids.push(IdEntry { id, start: i }) }
+                if !id.is_empty() { ctx.ids.push(IdEntry { id, start: i }) }
             }
         }
     }
-    let id_idx: Vec<u64> = []
-    build_span_index(doc, ids.view_of(), mut id_idx) { e => e.id }
+    build_span_index(doc, ctx.ids.view_of(), mut ctx.id_index) { e => e.id }
     for idx in 0..events.len() {
         if events[idx] is .Open { name, self_close, attr_start, attr_len } {
             let ln = local_name(doc, name)
             if span_eq(doc, ln, "svg") {
                 if self_close { return .None }
                 let vp = Viewport { width: 100, height: 100, root_tf: tf_identity(), ref_w: init_w, ref_h: init_h }
-                let bb = bbox_empty()
-                let visits: u64 = 0
-                let path_cmds: u64 = 0
-                let bbox_cmds: u64 = 0
-                let scratch_path = path_buf_new(64)
-                let styles: Vec<XmlAttr> = []
-                let styles_imp: Vec<XmlAttr> = []
-                let matched: Vec<u64> = []
+                let rattrs = event_attrs[attr_start..attr_start + attr_len]
+                let base_meta = StateMeta { overflow: .Visible, stroke_width_pct: .None, pushed_layer: false }
+                let init_meta = base_meta.clone()
+                let root_st = default_state()
                 let root_anc: Vec<CssElemInfo> = []
-                if !css.rules.is_empty() {
-                    let rattrs = event_attrs[attr_start..attr_start + attr_len]
-                    root_anc.push(make_css_elem(doc, ln, rattrs, attr_start, attr_len, 1, false, 0))
+                ctx.css_matched.clear()
+                if !ctx.css.rules.is_empty() {
+                    let root_info = make_css_elem(doc, ln, rattrs, attr_start, attr_len, 1, false, 0)
+                    let empty_anc: [CssElemInfo] = []
+                    collect_matching_css_rules(
+                        doc, event_attrs, ctx.css,
+                        empty_anc, empty_anc, root_info, true, false, mut ctx.css_matched,
+                    )
+                    root_anc.push(move root_info)
                 }
-                compute_subtree_bbox(
-                    doc, events, event_attrs, idx + 1, false, vp,
-                    tf_identity(), 0, mut visits, mut path_cmds, mut bbox_cmds,
-                    ids.view_of(), id_idx.view_of(), css, root_anc.view_of(), true,
-                    mut scratch_path, mut styles, mut styles_imp, mut matched, mut bb,
+                apply_element_attrs(
+                    doc, rattrs, base_meta, mut root_st, mut init_meta,
+                    ctx.css, ctx.css_matched.view_of(),
+                    mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
+                    mut ctx.dash_patterns, mut ctx.dash_index, mut ctx.dash_tmp, mut ctx.path_commands,
                 )
+                let bb = compute_ctx_subtree_bbox(
+                    doc, events, event_attrs, idx + 1, false, vp,
+                    0, root_anc.view_of(), true, init_meta, mut ctx,
+                )
+                ctx.ids.clear()
+                ctx.id_index.clear()
                 if bb.valid && bb.max_x.is_finite() && bb.max_y.is_finite() && bb.max_x > 0.0 && bb.max_y > 0.0 {
                     return .Some((bb.max_x, bb.max_y))
                 }
@@ -581,6 +627,8 @@ priv fn compute_restore_viewbox_size_from_events(
             }
         }
     }
+    ctx.ids.clear()
+    ctx.id_index.clear()
     .None
 }
 
@@ -602,7 +650,9 @@ priv fn compute_restore_viewbox_size(data: [u8], init_w: f64, init_h: f64) -> Op
         decode_event_attrs(data, mut s, .All, mut saved, mut scratch)
     }
     let doc: [u8] = if norm.is_empty() { data } else { norm.view_of() }
-    compute_restore_viewbox_size_from_events(doc, events.view_of(), event_attrs.view_of(), css, init_w, init_h)
+    let tmp_ctx = svg_context_new()
+    tmp_ctx.css = move css
+    compute_restore_viewbox_size_from_events(doc, events.view_of(), event_attrs.view_of(), init_w, init_h, mut tmp_ctx)
 }
 
 priv struct RootSizeInfo {
@@ -863,6 +913,10 @@ priv fn apply_prop_kv(
                 base_meta.filter_ref, base_meta.filter_ref_in_css,
                 mut meta.filter_ref, mut meta.filter_ref_in_css,
             )
+        } else if prop_key_eq(key_data, key, "marker") {
+            apply_url_ref_prop(key_data, in_css, raw_val, vdata, v, inherit, base_meta.marker_start, base_meta.marker_start_in_css, mut meta.marker_start, mut meta.marker_start_in_css)
+            apply_url_ref_prop(key_data, in_css, raw_val, vdata, v, inherit, base_meta.marker_mid, base_meta.marker_mid_in_css, mut meta.marker_mid, mut meta.marker_mid_in_css)
+            apply_url_ref_prop(key_data, in_css, raw_val, vdata, v, inherit, base_meta.marker_end, base_meta.marker_end_in_css, mut meta.marker_end, mut meta.marker_end_in_css)
         },
         7 => if prop_key_eq(key_data, key, "opacity") {
             st.group_opacity = if inherit {
@@ -896,6 +950,9 @@ priv fn apply_prop_kv(
                 base_meta.clip_path, base_meta.clip_path_in_css,
                 mut meta.clip_path, mut meta.clip_path_in_css,
             )
+        } else if prop_key_eq(key_data, key, "font-size") {
+            if inherit { meta.font_size = base_meta.font_size }
+            else if parse_font_size_val(vdata, v, base_meta.font_size) is .Some(sz) { meta.font_size = sz }
         },
         10 => if prop_key_eq(key_data, key, "visibility") {
             if inherit {
@@ -906,6 +963,36 @@ priv fn apply_prop_kv(
             } else if span_eq_ascii_lower(vdata, v, "visible") {
                 st.visible = true
             }
+        } else if prop_key_eq(key_data, key, "font-style") {
+            if inherit { meta.font_italic = base_meta.font_italic }
+            else if span_eq_ascii_lower(vdata, v, "normal") { meta.font_italic = false }
+            else if span_eq_ascii_lower(vdata, v, "italic") || span_eq_ascii_lower(vdata, v, "oblique") { meta.font_italic = true }
+        } else if prop_key_eq(key_data, key, "marker-mid") {
+            apply_url_ref_prop(key_data, in_css, raw_val, vdata, v, inherit, base_meta.marker_mid, base_meta.marker_mid_in_css, mut meta.marker_mid, mut meta.marker_mid_in_css)
+        } else if prop_key_eq(key_data, key, "marker-end") {
+            apply_url_ref_prop(key_data, in_css, raw_val, vdata, v, inherit, base_meta.marker_end, base_meta.marker_end_in_css, mut meta.marker_end, mut meta.marker_end_in_css)
+        },
+        11 => if prop_key_eq(key_data, key, "font-family") {
+            if inherit {
+                meta.font_family = base_meta.font_family
+                meta.font_family_in_css = base_meta.font_family_in_css
+            } else {
+                // Keep a span into the persistent buffer (`doc` or `css.buf`), never `entity_buf`.
+                meta.font_family = match raw_val { .Some(rv) => trim_span(key_data, rv), .None => v }
+                meta.font_family_in_css = in_css
+            }
+        } else if prop_key_eq(key_data, key, "font-weight") {
+            if inherit { meta.font_weight = base_meta.font_weight }
+            else if parse_font_weight_val(vdata, v, base_meta.font_weight) is .Some(w) { meta.font_weight = w }
+        } else if prop_key_eq(key_data, key, "text-anchor") {
+            if inherit { meta.text_anchor = base_meta.text_anchor }
+            else if span_eq_ascii_lower(vdata, v, "start") { meta.text_anchor = .Start }
+            else if span_eq_ascii_lower(vdata, v, "middle") { meta.text_anchor = .Middle }
+            else if span_eq_ascii_lower(vdata, v, "end") { meta.text_anchor = .End }
+        } else if prop_key_eq(key_data, key, "white-space") {
+            if inherit { meta.xml_space_preserve = base_meta.xml_space_preserve }
+            else if span_eq_ascii_lower(vdata, v, "pre") || span_eq_ascii_lower(vdata, v, "pre-wrap") { meta.xml_space_preserve = true }
+            else if span_eq_ascii_lower(vdata, v, "normal") || span_eq_ascii_lower(vdata, v, "nowrap") { meta.xml_space_preserve = false }
         },
         12 => if prop_key_eq(key_data, key, "fill-opacity") {
             st.fill_opacity = if inherit {
@@ -927,6 +1014,15 @@ priv fn apply_prop_kv(
                     meta.stroke_width_pct = .None
                 }
             }
+        } else if prop_key_eq(key_data, key, "marker-start") {
+            apply_url_ref_prop(key_data, in_css, raw_val, vdata, v, inherit, base_meta.marker_start, base_meta.marker_start_in_css, mut meta.marker_start, mut meta.marker_start_in_css)
+        } else if prop_key_eq(key_data, key, "word-spacing") {
+            if inherit { meta.word_spacing = base_meta.word_spacing }
+            else if span_eq_ascii_lower(vdata, v, "normal") { meta.word_spacing = 0.0 }
+            else {
+                let ws = parse_text_length(vdata, v, meta.font_size, meta.font_size, std.f64.NAN)
+                if ws.is_finite() { meta.word_spacing = ws }
+            }
         },
         14 => if prop_key_eq(key_data, key, "stroke-opacity") {
             st.stroke_opacity = if inherit {
@@ -939,12 +1035,32 @@ priv fn apply_prop_kv(
             else if span_eq_ascii_lower(vdata, v, "round") { st.stroke_cap = .Round }
             else if span_eq_ascii_lower(vdata, v, "square") { st.stroke_cap = .Square }
             else if span_eq_ascii_lower(vdata, v, "butt") { st.stroke_cap = .Butt }
+        } else if prop_key_eq(key_data, key, "letter-spacing") {
+            if inherit { meta.letter_spacing = base_meta.letter_spacing }
+            else if span_eq_ascii_lower(vdata, v, "normal") { meta.letter_spacing = 0.0 }
+            else {
+                let ls = parse_text_length(vdata, v, meta.font_size, meta.font_size, std.f64.NAN)
+                if ls.is_finite() { meta.letter_spacing = ls }
+            }
         },
         15 => if prop_key_eq(key_data, key, "stroke-linejoin") {
             if inherit { st.stroke_join = base.stroke_join }
             else if span_eq_ascii_lower(vdata, v, "round") { st.stroke_join = .Round }
             else if span_eq_ascii_lower(vdata, v, "bevel") { st.stroke_join = .Bevel }
             else if span_eq_ascii_lower(vdata, v, "miter") { st.stroke_join = .Miter }
+        } else if prop_key_eq(key_data, key, "text-decoration") {
+            meta.text_decoration = if inherit { base_meta.text_decoration } else { parse_text_decoration(vdata, v) }
+        } else if prop_key_eq(key_data, key, "image-rendering") {
+            if inherit { meta.image_nearest = base_meta.image_nearest }
+            else if span_eq_ascii_lower(vdata, v, "pixelated") ||
+                    span_eq_ascii_lower(vdata, v, "crisp-edges") ||
+                    span_eq_ascii_lower(vdata, v, "optimizespeed") {
+                meta.image_nearest = true
+            } else if span_eq_ascii_lower(vdata, v, "auto") ||
+                      span_eq_ascii_lower(vdata, v, "optimizequality") ||
+                      span_eq_ascii_lower(vdata, v, "smooth") {
+                meta.image_nearest = false
+            }
         },
         16 => if prop_key_eq(key_data, key, "stroke-dasharray") {
             if inherit {
@@ -975,6 +1091,13 @@ priv fn apply_prop_kv(
                 let o = parse_length(vdata, v, 0.0, std.f64.NAN)
                 if o.is_finite() { meta.dash_offset = o; meta.dash_offset_pct = false }
             }
+        } else if prop_key_eq(key_data, key, "dominant-baseline") {
+            if inherit { meta.dominant_baseline = base_meta.dominant_baseline }
+            else if parse_dominant_baseline(vdata, v) is .Some(db) { meta.dominant_baseline = db }
+        },
+        18 => if prop_key_eq(key_data, key, "alignment-baseline") {
+            if inherit { meta.dominant_baseline = base_meta.dominant_baseline }
+            else if parse_dominant_baseline(vdata, v) is .Some(db) { meta.dominant_baseline = db }
         },
         _ => (),
     }
@@ -1543,6 +1666,8 @@ priv fn index_definitions(
     ctx.mask_defs.clear()
     ctx.filter_defs.clear()
     ctx.filter_hrefs.clear()
+    ctx.pattern_defs.clear()
+    ctx.marker_defs.clear()
     ctx.ids.clear()
     let has_css = !ctx.css.rules.is_empty()
     let frames: Vec<DefFrame> = [DefFrame {
@@ -1568,6 +1693,8 @@ priv fn index_definitions(
     let filter_depth: u64 = 0
     let active_merge: Option<u64> = .None
     let merge_depth: u64 = 0
+    let active_ct: Option<u64> = .None
+    let ct_depth: u64 = 0
     let total_filter_prims: u64 = 0
     let total_filter_merges: u64 = 0
     let depth: u64 = 0
@@ -1680,6 +1807,16 @@ priv fn index_definitions(
                         mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
                     )
                     if !md.id.is_empty() { ctx.mask_defs.push(md) }
+                } else if span_eq(data, ln, "pattern") {
+                    if ctx.pattern_defs.len() < MAX_PATTERN_DEFS {
+                        let pd = parse_pattern_def(data, attrs, idx, self_close, events)
+                        if !pd.id.is_empty() { ctx.pattern_defs.push(move pd) }
+                    }
+                } else if span_eq(data, ln, "marker") {
+                    if ctx.marker_defs.len() < MAX_MARKER_DEFS {
+                        let mk = parse_marker_def(data, attrs, idx, self_close, events)
+                        if !mk.id.is_empty() { ctx.marker_defs.push(move mk) }
+                    }
                 } else if span_eq(data, ln, "filter") {
                     let fd = parse_filter_elem(data, attrs)
                     fd.color_interp = elem.color_interp
@@ -1688,14 +1825,16 @@ priv fn index_definitions(
                         ctx.filter_defs.push(move fd)
                         ctx.filter_hrefs.push(fhref)
                         if !self_close {
-                            // B1: clear any enclosing `<feMerge>` when entering a nested `<filter>`.
+                            // B1: clear any enclosing `<feMerge>` / `<feComponentTransfer>` on nested `<filter>`.
                             active_filter = .Some(ctx.filter_defs.len() - 1)
                             filter_depth = depth
                             active_merge = .None
+                            active_ct = .None
                         }
                     } else if !self_close && !fd.id.is_empty() {
                         active_filter = .None
                         active_merge = .None
+                        active_ct = .None
                     }
                 } else if is_in_filter {
                     if active_filter is .Some(fi) {
@@ -1713,6 +1852,19 @@ priv fn index_definitions(
                                     total_filter_merges += 1
                                 }
                             }
+                        } else if (active_ct is .Some) && depth == ct_depth + 1 &&
+                                  (span_eq(data, ln, "feFuncR") || span_eq(data, ln, "feFuncG") ||
+                                   span_eq(data, ln, "feFuncB") || span_eq(data, ln, "feFuncA")) {
+                            if active_ct is .Some(pi) {
+                                if pi < ctx.filter_defs[fi].prims.len() &&
+                                   ctx.filter_defs[fi].prims[pi].ct_funcs.len() == 4u64 {
+                                    let ch_i: u64 = if span_eq(data, ln, "feFuncR") { 0u64 }
+                                        else if span_eq(data, ln, "feFuncG") { 1u64 }
+                                        else if span_eq(data, ln, "feFuncB") { 2u64 }
+                                        else { 3u64 }
+                                    ctx.filter_defs[fi].prims[pi].ct_funcs[ch_i] = parse_transfer_func(data, attrs)
+                                }
+                            }
                         } else if depth == filter_depth + 1 {
                             let is_fe = span_starts_with_lower(data, ln, "fe")
                             if ctx.filter_defs[fi].prims.len() >= MAX_FILTER_PRIMITIVES {
@@ -1727,11 +1879,15 @@ priv fn index_definitions(
                                 ) is .Some(prim) {
                                     if total_filter_prims < MAX_TOTAL_FILTER_PRIMS {
                                         let is_merge = prim.kind is .Merge
+                                        let is_ct = prim.kind is .ComponentTransfer
                                         ctx.filter_defs[fi].prims.push(move prim)
                                         total_filter_prims += 1
                                         if is_merge && !self_close {
                                             active_merge = .Some(ctx.filter_defs[fi].prims.len() - 1)
                                             merge_depth = depth
+                                        } else if is_ct && !self_close {
+                                            active_ct = .Some(ctx.filter_defs[fi].prims.len() - 1)
+                                            ct_depth = depth
                                         }
                                     } else {
                                         ctx.filter_defs[fi].over_limit = true
@@ -1781,9 +1937,11 @@ priv fn index_definitions(
                 }
                 if (active_grad is .Some) && depth == grad_depth { active_grad = .None }
                 if (active_merge is .Some) && depth == merge_depth { active_merge = .None }
+                if (active_ct is .Some) && depth == ct_depth { active_ct = .None }
                 if (active_filter is .Some) && depth == filter_depth {
                     active_filter = .None
                     active_merge = .None
+                    active_ct = .None
                 }
             }
         }
@@ -1792,9 +1950,12 @@ priv fn index_definitions(
     build_span_index(data, ctx.clip_defs.view_of(), mut ctx.clip_index) { c => c.id }
     build_span_index(data, ctx.mask_defs.view_of(), mut ctx.mask_index) { m => m.id }
     build_span_index(data, ctx.filter_defs.view_of(), mut ctx.filter_index) { f => f.id }
+    build_span_index(data, ctx.pattern_defs.view_of(), mut ctx.pattern_index) { p => p.id }
+    build_span_index(data, ctx.marker_defs.view_of(), mut ctx.marker_index) { m => m.id }
     build_span_index(data, ctx.ids.view_of(), mut ctx.id_index) { e => e.id }
     resolve_gradient_hrefs(data, mut ctx.gradients, ctx.grad_index.view_of())
     resolve_filter_hrefs(data, mut ctx.filter_defs, ctx.filter_hrefs.view_of(), ctx.filter_index.view_of())
+    resolve_pattern_hrefs(data, mut ctx.pattern_defs, ctx.pattern_index.view_of())
 }
 
 @overflow(wrap)
@@ -1881,6 +2042,8 @@ priv fn clear_span_indexes(mut ctx: Context) {
     ctx.clip_index.clear()
     ctx.mask_index.clear()
     ctx.filter_index.clear()
+    ctx.pattern_index.clear()
+    ctx.marker_index.clear()
     ctx.id_index.clear()
 }
 
@@ -2018,6 +2181,12 @@ priv fn clone_filter_prim(p: FilterPrim) -> FilterPrim {
         comp_op: p.comp_op, k1: p.k1, k2: p.k2, k3: p.k3, k4: p.k4,
         blend_mode: p.blend_mode,
         merge_ins: p.merge_ins.clone(),
+        ct_funcs: p.ct_funcs.clone(),
+        morph_dilate: p.morph_dilate,
+        turb_fractal: p.turb_fractal,
+        turb_stitch: p.turb_stitch,
+        turb_octaves: p.turb_octaves,
+        turb_seed: p.turb_seed,
     }
 }
 
@@ -2078,8 +2247,50 @@ priv fn resolve_filter_hrefs(
     }
 }
 
-priv fn paint_path(
+priv fn expand_elem_stroke(st: RenderState, meta: StateMeta, cur_frame: ViewportFrame, mut ctx: Context) -> bool {
+    if st.stroke is .None { return false }
+    let diag = safe_diag(cur_frame.ref_w, cur_frame.ref_h)
+    let stroke_width = match meta.stroke_width_pct {
+        .Some(fraction) => fraction * diag
+        .None => st.stroke_width
+    }
+    if !stroke_width.is_finite() || stroke_width <= 1e-9 || !path_transformed_finite(ctx.path, st.transform) {
+        return false
+    }
+    let sc_factor = st.transform.max_scale()
+    let tol = std.f64.max(0.08 / sc_factor, 1e-9)
+    let ss = StrokeStyle {
+        width: stroke_width,
+        cap: st.stroke_cap,
+        join: st.stroke_join,
+        miter_limit: st.stroke_miter,
+    }
+    if meta.dash_idx > 0 && meta.dash_idx <= ctx.dash_patterns.len() {
+        let pat = ctx.dash_patterns[meta.dash_idx - 1]
+        ctx.stroke_sc.dash_resolved.clear()
+        for e in pat.entries {
+            ctx.stroke_sc.dash_resolved.push(if e.is_pct { e.val * diag } else { e.val })
+        }
+        let doff = if meta.dash_offset_pct { meta.dash_offset * diag } else { meta.dash_offset }
+        let d_slice = ctx.stroke_sc.dash_resolved.clone()
+        ctx.outline_commands += expand_stroke_dashed_in(
+            ctx.path, ss, d_slice.view_of(), doff, tol, st.transform,
+            mut ctx.stroke_sc, mut ctx.stroke_path,
+        )
+    } else {
+        ctx.outline_commands += expand_stroke_in(
+            ctx.path, ss, tol, st.transform, mut ctx.stroke_sc, mut ctx.stroke_path,
+        )
+    }
+    !ctx.stroke_path.is_empty()
+}
+
+priv fn paint_path_ex(
     data: [u8],
+    events: [XmlEvent],
+    event_attrs: [XmlAttr],
+    vp: Viewport,
+    use_depth: u64,
     mut canvas: Canvas,
     st: RenderState,
     fallback: PaintFallback,
@@ -2094,17 +2305,34 @@ priv fn paint_path(
     let op = (if is_fill { st.fill_opacity } else { st.stroke_opacity }) * elem_opacity
     if op <= 1e-6 { return }
     let grad_idx: Option<u64> = .None
+    let pat_idx: Option<u64> = .None
     if paint is .Url(id) {
         let needle_src: [u8] = if url_in_css { ctx.css.buf.view_of() } else { data }
         if id.end <= needle_src.len {
+            let needle = needle_src[id.start..id.end]
             grad_idx = find_grad_index_bytes(
-                data, ctx.gradients.view_of(), ctx.grad_index.view_of(), needle_src[id.start..id.end],
+                data, ctx.gradients.view_of(), ctx.grad_index.view_of(), needle,
             )
+            if grad_idx is .None && !ctx.pattern_defs.is_empty() {
+                pat_idx = find_span_index_bytes(
+                    data, ctx.pattern_defs.view_of(), ctx.pattern_index.view_of(), needle, |p| p.id,
+                )
+            }
         }
-        if grad_idx is .None { paint = fallback_to_paint(fallback) }
+        if grad_idx is .None && pat_idx is .None { paint = fallback_to_paint(fallback) }
+    }
+    if paint is .None { return }
+    // B3: charge clipped destination-pixel area for all paints inside marker expansion
+    // (direct, fallback, and overflow="visible" paths; patterns charge *4 in `paint_path_pattern`).
+    if !ctx.active_markers.is_empty() && pat_idx is .None {
+        let m_bb = if is_fill { path_bbox(ctx.path) } else { path_bbox(ctx.stroke_path) }
+        let .Some((m_clip, m_bytes)) = clipped_bbox_paint_rect(m_bb, st.transform, clip, canvas.width, canvas.height) else { return }
+        if !charge_layer_work(std.num.max(m_bytes.saturating_mul(2u64), 256u64), mut ctx) { return }
+        clip = m_clip
     }
     let rule: FillRule = if is_fill { st.fill_rule } else { .NonZero }
-    let track = ctx.layers.len() > 0 || !ctx.active_masks.is_empty()
+    let track = ctx.layers.len() > 0 || !ctx.active_masks.is_empty() ||
+                !ctx.active_patterns.is_empty() || !ctx.active_markers.is_empty()
     if track { ctx.raster_sc.min_y = canvas.height; ctx.raster_sc.max_y = 0 }
     match paint {
         .None => {}
@@ -2120,6 +2348,17 @@ priv fn paint_path(
             }
         }
         .Url(_) => {
+            if pat_idx is .Some(pi) {
+                paint_path_pattern(
+                    data, events, event_attrs, vp, pi, is_fill, rule, op,
+                    st, frame, use_depth, mut canvas, mut ctx,
+                )
+                if track && ctx.raster_sc.min_y < ctx.raster_sc.max_y {
+                    if ctx.raster_sc.min_y < ctx.dirty_min { ctx.dirty_min = ctx.raster_sc.min_y }
+                    if ctx.raster_sc.max_y > ctx.dirty_max { ctx.dirty_max = ctx.raster_sc.max_y }
+                }
+                return
+            }
             let .Some(gi) = grad_idx else { return }
             let bbox = if ctx.gradients[gi].units is .ObjectBoundingBox {
                 path_bbox(ctx.path)
@@ -2169,7 +2408,8 @@ priv fn opt_attr_len(data: [u8], attrs: [XmlAttr], name: str, ref_len: f64) -> O
 }
 
 priv fn default_overflow(data: [u8], tag: Span) -> OverflowMode {
-    if span_eq(data, tag, "svg") || span_eq(data, tag, "symbol") {
+    if span_eq(data, tag, "svg") || span_eq(data, tag, "symbol") ||
+       span_eq(data, tag, "image") || span_eq(data, tag, "marker") || span_eq(data, tag, "pattern") {
         .Clip
     } else {
         .Visible
@@ -2450,16 +2690,14 @@ priv fn compute_subtree_bbox(
     data: [u8], events: [XmlEvent], event_attrs: [XmlAttr],
     start_idx: u64, single_element: bool, vp: Viewport,
     local_tf: Transform, use_depth: u64,
-    mut visits: u64, mut path_commands: u64, mut bbox_cmds: u64,
-    ctx_ids: [IdEntry], ctx_id_index: [u64],
-    css: CssSheet, init_anc: [CssElemInfo], root_in_anc: bool,
-    mut scratch_path: PathBuf,
-    mut styles: Vec<XmlAttr>, mut styles_imp: Vec<XmlAttr>, mut matched: Vec<u64>,
-    mut acc: BBox,
+    mut visits: u64, mut bbox_cmds: u64,
+    init_anc: [CssElemInfo], root_in_anc: bool,
+    init_meta: StateMeta, mut ctx: Context, mut acc: BBox,
 ) {
     if use_depth > MAX_USE_DEPTH || visits >= MAX_BBOX_VISITS || bbox_cmds >= MAX_BBOX_PATH_COMMANDS { return }
-    if path_commands >= MAX_TOTAL_PATH_COMMANDS { return }
-    let has_css = !css.rules.is_empty()
+    if render_budget_spent(ctx) { return }
+    let has_css = !ctx.css.rules.is_empty()
+    let has_text = !ctx.fonts.is_empty() && !ctx.text_store.runs.is_empty()
     let css_anc: Vec<CssElemInfo> = []
     if has_css {
         for a in init_anc { css_anc.push(a.clone()) }
@@ -2468,10 +2706,11 @@ priv fn compute_subtree_bbox(
     let empty_sibs: [CssElemInfo] = []
     let tf_stack: Vec<Transform> = [local_tf]
     let hide_stack: Vec<bool> = [false]
+    let meta_stack: Vec<StateMeta> = if has_text { [init_meta.clone()] } else { [] }
     let rel_depth: u64 = 0
     let idx = start_idx
     while idx < events.len() && visits < MAX_BBOX_VISITS && bbox_cmds < MAX_BBOX_PATH_COMMANDS &&
-          path_commands < MAX_TOTAL_PATH_COMMANDS {
+          !render_budget_spent(ctx) {
         let ev_idx = idx
         idx += 1
         match events[ev_idx] {
@@ -2483,7 +2722,7 @@ priv fn compute_subtree_bbox(
                     attr_bytes = attr_bytes.saturating_add(a.name.len()).saturating_add(a.val.len())
                 }
                 let ac = attrs.len().saturating_add(attr_bytes_cost(attr_bytes))
-                if !charge_bbox_commands(mut path_commands, mut bbox_cmds, ac) { break }
+                if !charge_bbox_commands(mut ctx.path_commands, mut bbox_cmds, ac) { break }
                 let tag = local_name(data, name)
                 let cur_tf = tf_stack[tf_stack.len() - 1]
                 let hidden = hide_stack[hide_stack.len() - 1]
@@ -2500,49 +2739,86 @@ priv fn compute_subtree_bbox(
                     }
                 }
                 if !hidden {
-                    matched.clear()
+                    ctx.css_matched.clear()
                     if has_css {
                         collect_matching_css_rules(
-                            data, event_attrs, css, css_anc.view_of(), empty_sibs,
-                            css_info, false, root_in_anc, mut matched,
+                            data, event_attrs, ctx.css, css_anc.view_of(), empty_sibs,
+                            css_info, false, root_in_anc, mut ctx.css_matched,
                         )
                     }
-                    if elem_is_display_none(data, attrs, css, matched.view_of(), mut styles, mut styles_imp) {
+                    if elem_is_display_none(data, attrs, ctx.css, ctx.css_matched.view_of(), mut ctx.styles, mut ctx.styles_imp) {
                         hidden = true
                     }
+                }
+                let is_text = span_eq(data, tag, "text")
+                let is_use = span_eq(data, tag, "use")
+                let cur_meta = if has_text { meta_stack[meta_stack.len() - 1].clone() } else { init_meta.clone() }
+                if !hidden && has_text && (!self_close || is_text || is_use) {
+                    let pmeta = cur_meta.clone()
+                    let dummy_st = default_state()
+                    apply_element_attrs(
+                        data, attrs, pmeta, mut dummy_st, mut cur_meta,
+                        ctx.css, ctx.css_matched.view_of(),
+                        mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
+                        mut ctx.dash_patterns, mut ctx.dash_index, mut ctx.dash_tmp, mut ctx.path_commands,
+                    )
                 }
                 if !hidden {
                     if find_attr(data, attrs, "transform") is .Some(tv) {
                         let c = tf_mul(cur_tf, parse_transform(data, tv))
                         if c.is_finite() { cur_tf = c }
                     }
-                    if span_eq(data, tag, "use") {
+                    if is_use {
                         let ux = attr_len(data, attrs, "x", vp.ref_w, 0.0)
                         let uy = attr_len(data, attrs, "y", vp.ref_h, 0.0)
                         if parse_local_href(data, attrs) is .Some(tid) {
-                            if find_span_index(data, ctx_ids, ctx_id_index, tid, { e => e.id }) is .Some(ip) {
-                                let tpos = ctx_ids[ip].start
+                            if find_span_index(data, ctx.ids.view_of(), ctx.id_index.view_of(), tid, { e => e.id }) is .Some(ip) {
+                                let tpos = ctx.ids[ip].start
                                 if tpos != ev_idx {
                                     let utf = if ux != 0.0 || uy != 0.0 { tf_mul(cur_tf, tf_translate(ux, uy)) } else { cur_tf }
                                     let no_anc: [CssElemInfo] = []
                                     compute_subtree_bbox(
                                         data, events, event_attrs, tpos, true, vp,
-                                        utf, use_depth + 1, mut visits, mut path_commands, mut bbox_cmds,
-                                        ctx_ids, ctx_id_index, css, no_anc, false,
-                                        mut scratch_path, mut styles, mut styles_imp, mut matched, mut acc,
+                                        utf, use_depth + 1, mut visits, mut bbox_cmds,
+                                        no_anc, false, cur_meta, mut ctx, mut acc,
                                     )
                                 }
                             }
                         }
-                    } else if build_shape_into(data, tag, attrs, vp, mut scratch_path) {
-                        if !charge_bbox_commands(mut path_commands, mut bbox_cmds, scratch_path.cmds.len()) { break }
-                        let sb = path_bbox(scratch_path)
+                    } else if is_text && has_text {
+                        // B5: share bounded `<text>`/`<tspan>` layout with `render_text_element`.
+                        let t_st = default_state()
+                        let layout = layout_text_element(
+                            data, events, event_attrs, ev_idx, self_close, attrs,
+                            vp.ref_w, vp.ref_h, t_st, cur_meta,
+                            css_anc.view_of(), css_info, root_in_anc,
+                            MAX_TEXT_GLYPHS, true, mut visits, mut ctx,
+                        )
+                        if layout.aborted || render_budget_spent(ctx) || visits >= MAX_BBOX_VISITS { break }
+                        let pn = layout.placed.len()
+                        if pn > 0u64 {
+                            if !charge_bbox_commands(mut ctx.path_commands, mut bbox_cmds, pn) { break }
+                            let tb = placed_glyphs_bbox(ctx.fonts, layout.styles.view_of(), layout.placed.view_of())
+                            bbox_include_transformed(mut acc, tb, cur_tf)
+                        }
+                        idx = layout.next_idx
+                        if single_element && rel_depth == 0 { break }
+                        continue
+                    } else if span_eq(data, tag, "image") {
+                        // B5: include intrinsic / aspect-derived bounds when width or height is omitted.
+                        if compute_image_bbox(data, attrs, vp.ref_w, vp.ref_h, mut bbox_cmds, mut ctx) is .Some(ib) {
+                            bbox_include_transformed(mut acc, ib, cur_tf)
+                        }
+                    } else if build_shape_into(data, tag, attrs, vp, mut ctx.path) {
+                        if !charge_bbox_commands(mut ctx.path_commands, mut bbox_cmds, ctx.path.cmds.len()) { break }
+                        let sb = path_bbox(ctx.path)
                         bbox_include_transformed(mut acc, sb, cur_tf)
                     }
                 }
                 if !self_close {
                     tf_stack.push(cur_tf)
                     hide_stack.push(hidden)
+                    if has_text { meta_stack.push(move cur_meta) }
                     if has_css { css_anc.push(move css_info) }
                     rel_depth += 1
                 } else if single_element && rel_depth == 0 {
@@ -2554,6 +2830,7 @@ priv fn compute_subtree_bbox(
                 rel_depth -= 1
                 if tf_stack.len() > 1 { tf_stack.truncate(tf_stack.len() - 1) }
                 if hide_stack.len() > 1 { hide_stack.truncate(hide_stack.len() - 1) }
+                if has_text && meta_stack.len() > 1 { meta_stack.truncate(meta_stack.len() - 1) }
                 if has_css && css_anc.len() > init_anc_len { css_anc.truncate(css_anc.len() - 1) }
                 if single_element && rel_depth == 0 { break }
             }
@@ -2565,17 +2842,15 @@ priv fn compute_ctx_subtree_bbox(
     data: [u8], events: [XmlEvent], event_attrs: [XmlAttr],
     start_idx: u64, single_element: bool, vp: Viewport,
     use_depth: u64, init_anc: [CssElemInfo], root_in_anc: bool,
-    mut ctx: Context,
+    init_meta: StateMeta, mut ctx: Context,
 ) -> BBox {
     let bb = bbox_empty()
     let vis: u64 = 0
     let bcmds: u64 = 0
     compute_subtree_bbox(
         data, events, event_attrs, start_idx, single_element, vp,
-        tf_identity(), use_depth, mut vis, mut ctx.path_commands, mut bcmds,
-        ctx.ids.view_of(), ctx.id_index.view_of(),
-        ctx.css, init_anc, root_in_anc,
-        mut ctx.path, mut ctx.styles, mut ctx.styles_imp, mut ctx.css_matched, mut bb,
+        tf_identity(), use_depth, mut vis, mut bcmds,
+        init_anc, root_in_anc, init_meta, mut ctx, mut bb,
     )
     bb
 }
@@ -2592,6 +2867,17 @@ priv fn charge_path_commands(mut path_commands: u64, cost: u64) -> bool {
         return false
     }
     path_commands += cost
+    true
+}
+
+@inline
+priv fn charge_layer_work(cost: u64, mut ctx: Context) -> bool {
+    if ctx.layer_work_bytes >= MAX_RENDER_LAYER_WORK_BYTES ||
+       cost > MAX_RENDER_LAYER_WORK_BYTES - ctx.layer_work_bytes {
+        ctx.layer_work_bytes = MAX_RENDER_LAYER_WORK_BYTES
+        return false
+    }
+    ctx.layer_work_bytes += cost
     true
 }
 
@@ -3106,7 +3392,7 @@ priv fn rasterize_clip_path_mask(
     clip_idx: u64, bbox: BBox, ctm: Transform, ref_w: f64, ref_h: f64,
     clip_rect: ClipRect, cw: u64, ch: u64, use_depth: u64, mut ctx: Context,
 ) -> Option<(MaskBuf, u64, u64, bool)> {
-    if use_depth > MAX_USE_DEPTH || ctx.active_clips.len() >= MAX_CLIP_DEPTH ||
+    if use_depth >= MAX_USE_DEPTH || ctx.active_clips.len() >= MAX_CLIP_DEPTH ||
        ctx.active_clips.contains(clip_idx) || render_budget_spent(ctx) {
         return .None
     }
@@ -3401,9 +3687,33 @@ priv fn apply_clip_path_to_layer(
 
 /// Returns true if the `<mask>` subtree starting at `start_idx` might invoke a `<filter>`
 /// (in which case horizontal banding would clip blur/offset inputs across band seams).
+priv fn elem_attrs_may_filter(doc: [u8], name: Span, attrs: [XmlAttr]) -> bool {
+    if span_eq(doc, local_name(doc, name), "use") { return true }
+    for a in attrs {
+        let k = local_name(doc, a.name)
+        if span_eq(doc, k, "filter") { return true }
+        if span_eq(doc, k, "style") && has_ascii_needle_lower(doc[a.val.start..a.val.end], "filter") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn target_subtree_may_filter(doc: [u8], events: [XmlEvent], event_attrs: [XmlAttr], start_idx: u64, ctx: Context) -> bool {
+    if ctx.filter_defs.is_empty() { return false }
+    if !ctx.css.rules.is_empty() && has_ascii_needle_lower(ctx.css.buf.view_of(), "filter") { return true }
+    if start_idx >= events.len() { return false }
+    if events[start_idx] is .Open { name, self_close, attr_start, attr_len: attr_count } {
+        if elem_attrs_may_filter(doc, name, event_attrs[attr_start..attr_start + attr_count]) { return true }
+        if self_close { return false }
+        return mask_subtree_may_filter(doc, events, event_attrs, start_idx, ctx)
+    }
+    false
+}
+
 priv fn mask_subtree_may_filter(doc: [u8], events: [XmlEvent], event_attrs: [XmlAttr], start_idx: u64, ctx: Context) -> bool {
     if ctx.filter_defs.is_empty() { return false }
-    if !ctx.css.rules.is_empty() { return true }
+    if !ctx.css.rules.is_empty() && has_ascii_needle_lower(ctx.css.buf.view_of(), "filter") { return true }
     let idx = start_idx + 1
     let rel: u64 = 0
     let steps: u64 = 0
@@ -3926,10 +4236,11 @@ priv fn render_subtree(
                                     if has_fx && effects_need_bbox(clip_idx, mask_idx, filter_idx, ctx) {
                                         u_bb = compute_ctx_subtree_bbox(
                                             data, events, event_attrs, tpos, true, cur_vp,
-                                            use_depth + 1, no_anc, false, mut ctx,
+                                            use_depth + 1, no_anc, false, elem_meta, mut ctx,
                                         )
                                     }
-                                    if u_clip_idx is .Some(ci) && filter_idx is .None {
+                                    if u_clip_idx is .Some(ci) && filter_idx is .None &&
+                                       !target_subtree_may_filter(data, events, event_attrs, tpos, ctx) {
                                         if try_fast_clip_rect(
                                             data, events, event_attrs, ci, u_bb, use_st.transform,
                                             cur_frame.ref_w, cur_frame.ref_h, cur_frame.clip,
@@ -3982,6 +4293,34 @@ priv fn render_subtree(
                                 }
                             }
                         }
+                    } else if span_eq(data, tag, "text") {
+                        let next_i = render_text_element(
+                            data, events, event_attrs, ev_idx, self_close, attrs,
+                            cur_vp, cur_frame, st, elem_meta,
+                            clip_idx, mask_idx, filter_idx,
+                            css_anc.view_of(), css_info, root_in_anc,
+                            use_depth, mut canvas, mut ctx,
+                        )
+                        if track_sibs {
+                            let ci_d = child_counts.len() - 1
+                            if css_sibs.len() < MAX_CSS_SIBS {
+                                let sidx = css_sibs.len()
+                                css_sibs.push(css_info.clone())
+                                last_sib[ci_d] = .Some(sidx)
+                            } else {
+                                last_sib[ci_d] = .None
+                            }
+                        }
+                        idx = next_i
+                        if single_element && rel_depth == 0 { break }
+                        continue
+                    } else if span_eq(data, tag, "image") {
+                        render_image_element(
+                            data, events, event_attrs, attrs,
+                            cur_vp, cur_frame, st, elem_meta,
+                            clip_idx, mask_idx, filter_idx,
+                            use_depth, mut canvas, mut ctx,
+                        )
                     } else if st.visible && build_shape_into(
                         data, tag, attrs, cur_vp, mut ctx.path,
                     ) {
@@ -4008,47 +4347,24 @@ priv fn render_subtree(
                             }
                             if !s_skip {
                                 let has_fill = !(st.fill is .None)
-                                let draw_stroke = false
-                                if !(st.stroke is .None) {
-                                    let diag = safe_diag(cur_frame.ref_w, cur_frame.ref_h)
-                                    let stroke_width = match elem_meta.stroke_width_pct {
-                                        .Some(fraction) => fraction * diag
-                                        .None => st.stroke_width
+                                let draw_stroke = expand_elem_stroke(st, elem_meta, cur_frame, mut ctx)
+                                let (mk_s, mk_m, mk_e): (Option<u64>, Option<u64>, Option<u64>) =
+                                    if !ctx.marker_defs.is_empty() && tag_accepts_markers(data, tag) {
+                                        (
+                                            resolve_marker_ref(data, elem_meta.marker_start, elem_meta.marker_start_in_css, ctx),
+                                            resolve_marker_ref(data, elem_meta.marker_mid, elem_meta.marker_mid_in_css, ctx),
+                                            resolve_marker_ref(data, elem_meta.marker_end, elem_meta.marker_end_in_css, ctx),
+                                        )
+                                    } else {
+                                        (.None, .None, .None)
                                     }
-                                    if stroke_width.is_finite() && stroke_width > 1e-9 && path_transformed_finite(ctx.path, st.transform) {
-                                        let sc_factor = st.transform.max_scale()
-                                        let tol = std.f64.max(0.08 / sc_factor, 1e-9)
-                                        let ss = StrokeStyle {
-                                            width: stroke_width,
-                                            cap: st.stroke_cap,
-                                            join: st.stroke_join,
-                                            miter_limit: st.stroke_miter,
-                                        }
-                                        if elem_meta.dash_idx > 0 && elem_meta.dash_idx <= ctx.dash_patterns.len() {
-                                            let pat = ctx.dash_patterns[elem_meta.dash_idx - 1]
-                                            ctx.stroke_sc.dash_resolved.clear()
-                                            for e in pat.entries {
-                                                ctx.stroke_sc.dash_resolved.push(if e.is_pct { e.val * diag } else { e.val })
-                                            }
-                                            let doff = if elem_meta.dash_offset_pct { elem_meta.dash_offset * diag } else { elem_meta.dash_offset }
-                                            let d_slice = ctx.stroke_sc.dash_resolved.clone()
-                                            ctx.outline_commands += expand_stroke_dashed_in(
-                                                ctx.path, ss, d_slice.view_of(), doff, tol, st.transform,
-                                                mut ctx.stroke_sc, mut ctx.stroke_path,
-                                            )
-                                        } else {
-                                            ctx.outline_commands += expand_stroke_in(
-                                                ctx.path, ss, tol, st.transform, mut ctx.stroke_sc, mut ctx.stroke_path,
-                                            )
-                                        }
-                                        draw_stroke = !ctx.stroke_path.is_empty()
-                                    }
-                                }
+                                let has_markers = (mk_s is .Some) || (mk_m is .Some) || (mk_e is .Some)
                                 let s_has_fx = (s_clip_idx is .Some) || (mask_idx is .Some) || (filter_idx is .Some)
                                 let shape_layer_base = ctx.layers.len()
                                 let saved_fo = st.fill_opacity
                                 let saved_so = st.stroke_opacity
-                                let isolate = s_has_fx || (has_fill && draw_stroke && elem_op < 0.9999 && elem_op > 1e-6)
+                                let multi_paint = (has_fill && draw_stroke) || has_markers
+                                let isolate = s_has_fx || (multi_paint && elem_op < 0.9999 && elem_op > 1e-6)
                                 let shape_layered = if s_has_fx {
                                     push_effect_layer(LayerEffect {
                                         opacity: elem_op, clip_idx: s_clip_idx, mask_idx, filter_idx,
@@ -4065,15 +4381,30 @@ priv fn render_subtree(
                                 // folded `elem_op` into `st.fill_opacity` and `st.stroke_opacity`.
                                 let draw_op = if shape_layered || (!s_has_fx && isolate) { 1.0 } else { elem_op }
                                 if has_fill {
-                                    paint_path(
-                                        data, mut canvas, st, elem_meta.fill_fallback, elem_meta.fill_url_in_css,
+                                    paint_path_ex(
+                                        data, events, event_attrs, cur_vp, use_depth,
+                                        mut canvas, st, elem_meta.fill_fallback, elem_meta.fill_url_in_css,
                                         mut ctx, true, draw_op, s_frame,
                                     )
                                 }
                                 if draw_stroke {
-                                    paint_path(
-                                        data, mut canvas, st, elem_meta.stroke_fallback, elem_meta.stroke_url_in_css,
+                                    paint_path_ex(
+                                        data, events, event_attrs, cur_vp, use_depth,
+                                        mut canvas, st, elem_meta.stroke_fallback, elem_meta.stroke_url_in_css,
                                         mut ctx, false, draw_op, s_frame,
+                                    )
+                                }
+                                if has_markers {
+                                    let diag = safe_diag(cur_frame.ref_w, cur_frame.ref_h)
+                                    let mk_sw = match elem_meta.stroke_width_pct {
+                                        .Some(fraction) => fraction * diag
+                                        .None => st.stroke_width
+                                    }
+                                    let mk_op = if shape_layered { 1.0 } else { elem_op }
+                                    render_shape_markers(
+                                        data, events, event_attrs, cur_vp,
+                                        mk_s, mk_m, mk_e, st.transform, mk_sw, s_frame,
+                                        mk_op, use_depth, mut canvas, mut ctx,
                                     )
                                 }
                                 st.fill_opacity = saved_fo
@@ -4144,11 +4475,12 @@ priv fn render_subtree(
                             if has_css { css_anc.push(css_info.clone()) }
                             g_bb = compute_ctx_subtree_bbox(
                                 data, events, event_attrs, idx, false, g_vp,
-                                use_depth, css_anc.view_of(), root_in_anc, mut ctx,
+                                use_depth, css_anc.view_of(), root_in_anc, elem_meta, mut ctx,
                             )
                             if has_css { css_anc.truncate(css_anc.len() - 1) }
                         }
-                        if g_clip_idx is .Some(ci) && filter_idx is .None {
+                        if g_clip_idx is .Some(ci) && filter_idx is .None &&
+                           !mask_subtree_may_filter(data, events, event_attrs, ev_idx, ctx) {
                             if try_fast_clip_rect(
                                 data, events, event_attrs, ci, g_bb, st.transform,
                                 g_ref_w, g_ref_h, g_clip_rect,
@@ -4302,9 +4634,21 @@ priv fn reset_render_context(mut ctx: Context, canvas_w: u64, canvas_h: u64) {
     ctx.active_clips.clear()
     ctx.active_masks.clear()
     ctx.active_filters.clear()
+    ctx.active_patterns.clear()
+    ctx.active_markers.clear()
     ctx.dash_patterns.clear()
     ctx.dash_index.clear()
     ctx.filter_ops = 0
+    ctx.pattern_ops = 0
+    ctx.markers_drawn = 0
+    ctx.text_glyphs = 0
+    ctx.text_scan_bytes = 0
+    ctx.text_warning = false
+    ctx.image_count = 0
+    ctx.image_bytes_decoded = 0
+    ctx.image_bbox_probes = 0
+    ctx.image_probe_bytes = 0
+    ctx.image_warning = false
     ctx.dirty_min = 0
     ctx.dirty_max = 0
     ctx.layer_bytes = 0
@@ -4328,6 +4672,8 @@ priv fn render_svg_events_into(
         has_ascii_needle(raw_data, "clipPath") ||
         has_ascii_needle(raw_data, "mask") ||
         has_ascii_needle(raw_data, "filter") ||
+        has_ascii_needle(raw_data, "pattern") ||
+        has_ascii_needle(raw_data, "marker") ||
         has_ascii_needle(raw_data, "<use") ||
         has_ascii_needle(raw_data, ":use")
     )
@@ -4339,6 +4685,8 @@ priv fn render_svg_events_into(
         ctx.mask_defs.clear()
         ctx.filter_defs.clear()
         ctx.filter_hrefs.clear()
+        ctx.pattern_defs.clear()
+        ctx.marker_defs.clear()
         ctx.ids.clear()
         clear_span_indexes(mut ctx)
     }
@@ -4390,7 +4738,7 @@ priv fn render_svg_events_into(
                            effects_need_bbox(r_clip, r_mask, r_filt, ctx) {
                             r_bb = compute_ctx_subtree_bbox(
                                 doc, events, event_attrs, idx + 1, false, vp,
-                                0, root_anc.view_of(), true, mut ctx,
+                                0, root_anc.view_of(), true, root_meta, mut ctx,
                             )
                         }
                         if r_clip is .Some(ci) && r_filt is .None {
@@ -4457,7 +4805,7 @@ pub fn render_svg_into(
     let events = std.mem.replace(mut ctx.events, Vec.with_capacity<XmlEvent>(0))
     let event_attrs = std.mem.replace(mut ctx.event_attrs, Vec.with_capacity<XmlAttr>(0))
     let tokenized: bool = try {
-        tokenize_xml_with_css(data, mut events, mut event_attrs, mut ctx.css, mut ctx.entity_buf)?
+        tokenize_xml_with_css_and_text(data, mut events, mut event_attrs, mut ctx.css, mut ctx.text_store, mut ctx.entity_buf)?
         true
     } catch {
         Error.CanvasTooLarge { .. } | Error.InvalidDimension | Error.LimitExceeded => false
@@ -4478,6 +4826,8 @@ pub fn render_svg_into(
         ctx.clip_defs.clear()
         ctx.mask_defs.clear()
         ctx.filter_defs.clear()
+        ctx.pattern_defs.clear()
+        ctx.marker_defs.clear()
         clear_span_indexes(mut ctx)
         let gi: u64 = 0
         for ev in events {
@@ -4498,7 +4848,7 @@ pub fn render_svg_into(
 }
 
 priv fn find_root_size_from_events(
-    doc: [u8], events: [XmlEvent], event_attrs: [XmlAttr], css: CssSheet,
+    doc: [u8], events: [XmlEvent], event_attrs: [XmlAttr], mut ctx: Context,
 ) -> Option<(u64, u64, RootSizeInfo)> {
     for idx in 0..events.len() {
         if events[idx] is .Open { name, attr_start, attr_len: attr_count, .. } {
@@ -4506,7 +4856,7 @@ priv fn find_root_size_from_events(
                 let attrs = event_attrs[attr_start..attr_start + attr_count]
                 let info = parse_root_size_info(doc, attrs)
                 if info.restore_vb {
-                    if compute_restore_viewbox_size_from_events(doc, events, event_attrs, css, info.ref_w, info.ref_h) is .Some((bw, bh)) {
+                    if compute_restore_viewbox_size_from_events(doc, events, event_attrs, info.ref_w, info.ref_h, mut ctx) is .Some((bw, bh)) {
                         info.nat_w = bw
                         info.nat_h = bh
                     }
@@ -4525,24 +4875,32 @@ pub struct RenderOutput {
     pub orig_w: u64,
     pub orig_h: u64,
     pub css_warning: bool,
+    pub text_warning: bool = false,
+    pub image_warning: bool = false,
 }
 
 /// Single-tokenization render path for `isocastd`'s `--svg-render` child (note 14).
 /// Uses `ceil` for intrinsic dimensions when `req_w == 0 || req_h == 0` and proportionally
 /// scales down when either side exceeds `max_dim` (when `max_dim > 0`), matching Rust `picture.rs`.
 pub fn render_bounded(data: [u8], req_w: u64, req_h: u64, max_dim: u64) -> RenderOutput fails { Error } {
+    render_bounded_with_fonts(data, req_w, req_h, max_dim, font_set_new())?
+}
+
+/// Like `render_bounded`, using caller-supplied TrueType/SFNT fonts to render `<text>`/`<tspan>`.
+pub fn render_bounded_with_fonts(data: [u8], req_w: u64, req_h: u64, max_dim: u64, move fonts: FontSet) -> RenderOutput fails { Error } {
     validate_svg_xml(data)?
     let ctx = svg_context_new()
+    ctx.fonts = move fonts
     let events: Vec<XmlEvent> = Vec.with_capacity<XmlEvent>(64)
     let event_attrs: Vec<XmlAttr> = Vec.with_capacity<XmlAttr>(128)
-    tokenize_xml_with_css(data, mut events, mut event_attrs, mut ctx.css, mut ctx.entity_buf)?
+    tokenize_xml_with_css_and_text(data, mut events, mut event_attrs, mut ctx.css, mut ctx.text_store, mut ctx.entity_buf)?
     let saved: Vec<(u64, Span)> = []
     let norm = {
         let s = event_attrs.slice_mut(0, event_attrs.len())
         decode_event_attrs(data, mut s, .All, mut saved, mut ctx.entity_buf)
     }
     let doc: [u8] = if norm.is_empty() { data } else { norm.view_of() }
-    let root_opt = find_root_size_from_events(doc, events.view_of(), event_attrs.view_of(), ctx.css)
+    let root_opt = find_root_size_from_events(doc, events.view_of(), event_attrs.view_of(), mut ctx)
     let (nat_w, nat_h): (f64, f64) = match root_opt {
         .Some((_, _, info)) => (info.nat_w, info.nat_h)
         .None => (100.0, 100.0)
@@ -4579,7 +4937,9 @@ pub fn render_bounded(data: [u8], req_w: u64, req_h: u64, max_dim: u64) -> Rende
     reset_render_context(mut ctx, vp.width, vp.height)
     render_svg_events_into(data, doc, events.view_of(), event_attrs.view_of(), true, vp, mut canvas, mut ctx)
     let css_warning = ctx.css.truncated || ctx.css.has_unsupported
-    RenderOutput { surface: canvas_into_surface(move canvas), orig_w, orig_h, css_warning }
+    let text_warning = ctx.text_warning || ctx.text_store.truncated
+    let image_warning = ctx.image_warning
+    RenderOutput { surface: canvas_into_surface(move canvas), orig_w, orig_h, css_warning, text_warning, image_warning }
 }
 
 /// Renders `data` onto a transparent background and returns tightly packed straight RGBA8 pixels.
@@ -4594,14 +4954,14 @@ pub fn render_with_background(data: [u8], width: u64, height: u64, bg: Rgba8) ->
     let ctx = svg_context_new()
     let events: Vec<XmlEvent> = Vec.with_capacity<XmlEvent>(64)
     let event_attrs: Vec<XmlAttr> = Vec.with_capacity<XmlAttr>(128)
-    tokenize_xml_with_css(data, mut events, mut event_attrs, mut ctx.css, mut ctx.entity_buf)?
+    tokenize_xml_with_css_and_text(data, mut events, mut event_attrs, mut ctx.css, mut ctx.text_store, mut ctx.entity_buf)?
     let saved: Vec<(u64, Span)> = []
     let norm = {
         let s = event_attrs.slice_mut(0, event_attrs.len())
         decode_event_attrs(data, mut s, .All, mut saved, mut ctx.entity_buf)
     }
     let doc: [u8] = if norm.is_empty() { data } else { norm.view_of() }
-    let vp = match find_root_size_from_events(doc, events.view_of(), event_attrs.view_of(), ctx.css) {
+    let vp = match find_root_size_from_events(doc, events.view_of(), event_attrs.view_of(), mut ctx) {
         .Some((as_, al_, info)) => finalize_viewport(doc, event_attrs[as_..as_ + al_], info, width, height)?
         .None => default_viewport(width, height)?
     }
