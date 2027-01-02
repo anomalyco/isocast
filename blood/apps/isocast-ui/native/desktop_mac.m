@@ -43,7 +43,14 @@ enum {
     LOOK_PALETTE = 16384u,
     LOOK_CHAT = 32768u,
     LOOK_REMOTE = 65536u,
+    LOOK_VCAM_AVAIL = 131072u,
+    LOOK_VCAM_ON = 262144u,
+    LOOK_VCAM_CAN = 524288u,
 };
+
+static NSMenuItem *g_vcam_item;
+static NSMenuItem *g_vcam_sep;
+static id g_menu_obs;
 
 static int g_out = -1;
 static os_unfair_lock g_out_lock = OS_UNFAIR_LOCK_INIT;
@@ -424,6 +431,14 @@ static void updates_start(void) {
     else if ([what isEqual:@"menu dock-vertical"]) on = (g_look & LOOK_VERTICAL) != 0;
     else if ([what hasPrefix:@"layout "]) on = [what substringFromIndex:7].integerValue == (NSInteger)g_layout;
     item.state = on ? NSControlStateValueOn : NSControlStateValueOff;
+    if ([what isEqual:@"menu vcam"]) {
+        BOOL avail = (g_look & LOOK_VCAM_AVAIL) != 0;
+        item.hidden = !avail;
+        if (g_vcam_sep) g_vcam_sep.hidden = !avail;
+        item.title = (g_look & LOOK_VCAM_ON) ? @"Stop Virtual Camera" : @"Start Virtual Camera";
+        if (!avail || (g_look & LOOK_MODAL)) return NO;
+        return (g_look & LOOK_VCAM_CAN) != 0;
+    }
     if ([what isEqual:@"menu palette"] && (g_look & LOOK_PALETTE)) return YES;
     if (g_look & LOOK_MODAL) return NO;
     if ((g_look & LOOK_REMOTE) && ([what isEqual:@"menu accounts"] || [what isEqual:@"menu projectors"] || [what isEqual:@"menu optimize"] || [what isEqual:@"menu permissions"])) return NO;
@@ -541,6 +556,11 @@ static NSMenu *menu_docks(void) {
 
 static NSMenu *menu_tools(void) {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Tools"];
+    g_vcam_item = menu_say(menu, @"Start Virtual Camera", @"menu vcam", @"", 0);
+    g_vcam_sep = [NSMenuItem separatorItem];
+    [menu addItem:g_vcam_sep];
+    g_vcam_item.hidden = YES;
+    g_vcam_sep.hidden = YES;
     menu_say(menu, @"Auto-Configuration Wizard\u2026", @"menu optimize", @"", 0);
     menu_say(menu, @"Add Cue\u2026", @"menu add-cue", @"", 0);
     menu_say(menu, @"Accounts\u2026", @"menu accounts", @"", 0);
@@ -569,11 +589,29 @@ void ish_desktop_open(int32_t fd) {
     g_out = fd;
     os_unfair_lock_unlock(&g_out_lock);
     if (!g_engine_q) g_engine_q = dispatch_queue_create("isocast-ui.engine", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    @autoreleasepool {
+        if (!g_menu_obs) {
+            g_menu_obs = [NSNotificationCenter.defaultCenter
+                addObserverForName:NSMenuDidBeginTrackingNotification
+                object:nil
+                queue:nil
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    desk_say(@"menu-open");
+                }];
+        }
+    }
 }
 
 void ish_proc_stop_all(void);
 
 void ish_desktop_close(void) {
+    @autoreleasepool {
+        if (g_menu_obs) {
+            [NSNotificationCenter.defaultCenter removeObserver:g_menu_obs];
+            g_menu_obs = nil;
+        }
+    }
     ish_proc_stop_all();
     os_unfair_lock_lock(&g_out_lock);
     g_out = -1;
@@ -636,6 +674,12 @@ void ish_desktop_menus(const uint8_t *words, size_t len) {
 void ish_desktop_look(uint32_t flags, uint32_t layout) {
     g_look = flags;
     g_layout = layout;
+    if (g_vcam_item) {
+        BOOL avail = (flags & LOOK_VCAM_AVAIL) != 0;
+        g_vcam_item.hidden = !avail;
+        if (g_vcam_sep) g_vcam_sep.hidden = !avail;
+        g_vcam_item.title = (flags & LOOK_VCAM_ON) ? @"Stop Virtual Camera" : @"Start Virtual Camera";
+    }
 }
 
 // --- The pointer over a corner. ---

@@ -660,6 +660,7 @@ void iso_clips_close(void) {
         g_audio_timer = NULL;
     }
     blood_dxgi_free_bank(19000);
+    blood_dxgi_free_bank(19160);
 }
 
 static bool checked_format_track(Track *t, bool video, Layout *layout_out) {

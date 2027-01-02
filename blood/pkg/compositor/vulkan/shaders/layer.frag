@@ -9,6 +9,15 @@ layout(location = 0) out vec4 color;
 layout(std430, binding = 0) readonly buffer Pixels { uint8_t pixels[]; };
 layout(std430, binding = 1) readonly buffer Chroma { uint8_t chroma[]; };
 layout(constant_id = 0) const uint ENABLE_RESAMPLE = 1u;
+// CPU-driver specialization (0 on hardware GPUs, keeping one general shader).
+// Older lavapipe (Mesa 22.3) predicates dynamic branches instead of skipping
+// them, so splitting common draws avoids running dead stages on every pixel.
+// 0: general, 1: plain solid, 2: plain BGRA, 3: plain NV12, 4: plain pattern,
+// 5: styled non-stage (no pattern), 6: filter stage only.
+layout(constant_id = 1) const uint LAYER_MODE = 0u;
+// 1 on CPU drivers: avoid 5x inlined tp_texel, dynamic const-array indexing,
+// and runtime integer division in pattern_rust.
+layout(constant_id = 2) const uint SOFT_PATTERN = 0u;
 
 uint word(uint i) {
     return uint(pixels[i]) | (uint(pixels[i + 1]) << 8);
@@ -36,8 +45,8 @@ float half_to_float(uint h) {
 
 vec4 fetchPixel(ivec2 xy, ivec2 size, bool second) {
     uvec2 q = uvec2(clamp(xy, ivec2(0), size - 1));
-    bool ten = l.kind == 3;
-    if (second) {
+    bool ten = (LAYER_MODE == 2u || LAYER_MODE == 3u) ? false : (l.kind == 3);
+    if (LAYER_MODE != 2u && second) {
         uint i = l.uvOffset + q.y * l.uvPitch + q.x * (ten ? 4 : 2);
         if (!ten) return vec4(uint(chroma[i]), uint(chroma[i + 1]), 0, 0);
         uint u = uint(chroma[i]) | (uint(chroma[i + 1]) << 8);
@@ -45,11 +54,11 @@ vec4 fetchPixel(ivec2 xy, ivec2 size, bool second) {
         return vec4(u, v, 0, 0) / 64.0;
     }
     uint i = l.offset + q.y * l.pitch;
-    if (l.kind == 1) {
+    if (LAYER_MODE == 2u || (LAYER_MODE != 3u && l.kind == 1)) {
         i += q.x * 4;
         return vec4(uint(pixels[i + 2]), uint(pixels[i + 1]), uint(pixels[i]), uint(pixels[i + 3])) / 255.0;
     }
-    if (l.kind == 6) {
+    if (LAYER_MODE != 2u && LAYER_MODE != 3u && l.kind == 6) {
         i += q.x * 8;
 #ifdef ISO_SOFT_HALF
         return vec4(half_to_float(word(i)), half_to_float(word(i + 2)),
@@ -103,7 +112,31 @@ const uint kTpGlyphHi[42] = uint[42](
     );
 uint tp_glyph_row(uint code, uint r) {
     uint idx = min(code, 41u);
-    return (r < 6u) ? ((kTpGlyphLo[idx] >> (r * 5u)) & 31u) : kTpGlyphHi[idx];
+    if (SOFT_PATTERN == 0u) {
+        return (r < 6u) ? ((kTpGlyphLo[idx] >> (r * 5u)) & 31u) : kTpGlyphHi[idx];
+    }
+    uint g0 = 0u, g1 = 0u;
+#define TP_G(k) if (idx == uint(k)) { g0 = kTpGlyphLo[k]; g1 = kTpGlyphHi[k]; }
+    TP_G(1)  TP_G(2)  TP_G(3)  TP_G(4)  TP_G(5)  TP_G(6)  TP_G(7)
+    TP_G(8)  TP_G(9)  TP_G(10) TP_G(11) TP_G(12) TP_G(13) TP_G(14)
+    TP_G(15) TP_G(16) TP_G(17) TP_G(18) TP_G(19) TP_G(20) TP_G(21)
+    TP_G(22) TP_G(23) TP_G(24) TP_G(25) TP_G(26) TP_G(27) TP_G(28)
+    TP_G(29) TP_G(30) TP_G(31) TP_G(32) TP_G(33) TP_G(34) TP_G(35)
+    TP_G(36) TP_G(37) TP_G(38) TP_G(39) TP_G(40) TP_G(41)
+#undef TP_G
+    return (r < 6u) ? ((g0 >> (r * 5u)) & 31u) : g1;
+}
+
+// Exact floor(a / b) for 1 <= b <= 2048 and a / b < 65536 without integer udiv.
+uint tp_div_small(uint a, uint b, float inv_b) {
+    uint q = uint(float(a) * inv_b);
+    if (q * b > a) q -= 1u;
+    if ((q + 1u) * b <= a) q += 1u;
+    return q;
+}
+
+uint tp_mod_small(uint a, uint b, float inv_b) {
+    return a - tp_div_small(a, b, inv_b) * b;
 }
 
 uint tp_char_at(uint line, uint col, uint label_len, uint w0, uint w1, uint w2, uint frame_lo, uint total_ms) {
@@ -173,18 +206,21 @@ vec3 tp_texel(uint ix, uint iy, uint src_w, uint src_h, uint shift, bool flash,
     if (ix >= orig && ix < orig + box_w && iy >= orig && iy < orig + box_h) {
         uint pad = 2u * s;
         if (ix >= orig + pad && iy >= orig + pad) {
-            uint gx = ix - (orig + pad);
-            uint gy = iy - (orig + pad);
+            uint gx = SOFT_PATTERN != 0u ? (max(ix, orig + pad) - (orig + pad)) : (ix - (orig + pad));
+            uint gy = SOFT_PATTERN != 0u ? (max(iy, orig + pad) - (orig + pad)) : (iy - (orig + pad));
             uint adv = 6u * s;
             uint lh = 9u * s;
-            uint line = gy / lh;
+            uint line = SOFT_PATTERN != 0u ? tp_div_small(gy, lh, 1.0 / float(lh)) : (gy / lh);
             uint gy_in = gy - line * lh;
-            uint col = gx / adv;
+            uint col = SOFT_PATTERN != 0u ? tp_div_small(gx, adv, 1.0 / float(adv)) : (gx / adv);
             uint gx_in = gx - col * adv;
             if (line < 3u && gy_in < 7u * s && gx_in < 5u * s) {
                 uint ch = tp_char_at(line, col, label_len, w0, w1, w2, frame_lo, total_ms);
-                uint bits = tp_glyph_row(ch, gy_in / s);
-                if ((bits & (16u >> (gx_in / s))) != 0u) return vec3(1.0);
+                float inv_s = SOFT_PATTERN != 0u ? (1.0 / float(s)) : 0.0;
+                uint gr = SOFT_PATTERN != 0u ? tp_div_small(gy_in, s, inv_s) : (gy_in / s);
+                uint gc = SOFT_PATTERN != 0u ? tp_div_small(gx_in, s, inv_s) : (gx_in / s);
+                uint bits = tp_glyph_row(ch, gr);
+                if ((bits & (16u >> gc)) != 0u) return vec3(1.0);
             }
         }
         return vec3(0.0);
@@ -213,9 +249,20 @@ vec3 pattern_rust(vec2 st) {
     float fx = tc.x - float(ix0);
     float fy = tc.y - float(iy0);
     uint period = fps << 2u;
-    uint phase = (l.hi == 0u) ? (l.lo % period)
-        : (((l.hi % period) * (((0xFFFFFFFFu % period) + 1u) % period) + (l.lo % period)) % period);
-    uint shift = (phase * src_w) / period;
+    uint phase, shift;
+    if (SOFT_PATTERN != 0u) {
+        float inv_p = 1.0 / float(period);
+        uint m = tp_mod_small(65536u, period, inv_p);
+        uint r = tp_mod_small(l.hi >> 16u, period, inv_p);
+        r = tp_mod_small(r * m + (l.hi & 0xffffu), period, inv_p);
+        r = tp_mod_small(r * m + (l.lo >> 16u), period, inv_p);
+        phase = tp_mod_small(r * m + (l.lo & 0xffffu), period, inv_p);
+        shift = tp_div_small(phase * src_w, period, inv_p);
+    } else {
+        phase = (l.hi == 0u) ? (l.lo % period)
+            : (((l.hi % period) * (((0xFFFFFFFFu % period) + 1u) % period) + (l.lo % period)) % period);
+        shift = (phase * src_w) / period;
+    }
     if (shift >= src_w) shift -= src_w;
     uint s = max(src_h / 120u, 1u);
     uint longest = max(label_len, 14u);
@@ -228,7 +275,30 @@ vec3 pattern_rust(vec2 st) {
         if (fx < 1e-4) return b0;
         return mix(b0, tp_bar_rgb(ix1, src_w, shift, inv_w), fx);
     }
-    uint total_ms = (l.lo / fps) * 1000u + ((l.lo % fps) * 1000u) / fps;
+    uint total_ms;
+    if (SOFT_PATTERN != 0u) {
+        float inv_fps = 1.0 / float(fps);
+        uint hi16 = l.lo >> 16u;
+        uint q1 = tp_div_small(hi16, fps, inv_fps);
+        uint rem = ((hi16 - q1 * fps) << 16u) | (l.lo & 0xffffu);
+        uint q0 = tp_div_small(rem, fps, inv_fps);
+        uint r0 = rem - q0 * fps;
+        total_ms = ((q1 << 16u) + q0) * 1000u + tp_div_small(r0 * 1000u, fps, inv_fps);
+        bool exact = fx < 1e-4 && fy < 1e-4;
+        uint n = exact ? 1u : 4u;
+        vec3 c00 = vec3(0.0), c10 = vec3(0.0), c01 = vec3(0.0), c11 = vec3(0.0);
+        for (uint k = 0u; k < n; ++k) {
+            uint tx = (k & 1u) == 0u ? ix0 : ix1;
+            uint ty = (k & 2u) == 0u ? iy0 : iy1;
+            vec3 t = tp_texel(tx, ty, src_w, src_h, shift, flash, s, orig, box_w, box_h, label_len, w0, w1, l.seed, l.lo, total_ms);
+            if (k == 0u) c00 = t;
+            else if (k == 1u) c10 = t;
+            else if (k == 2u) c01 = t;
+            else c11 = t;
+        }
+        return exact ? c00 : mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
+    }
+    total_ms = (l.lo / fps) * 1000u + ((l.lo % fps) * 1000u) / fps;
     if (fx < 1e-4 && fy < 1e-4) {
         return tp_texel(ix0, iy0, src_w, src_h, shift, flash, s, orig, box_w, box_h, label_len, w0, w1, l.seed, l.lo, total_ms);
     }
@@ -334,11 +404,15 @@ vec2 clamp_inside_crop(vec2 st, vec4 bounds, vec2 dims) {
 }
 
 vec4 read_picture(vec2 st, float screen_x) {
+    if (LAYER_MODE == 1u) return l.solid;
+    if (LAYER_MODE == 2u) return samplePlane(clamp_inside_crop(st, l.crop, vec2(float(l.width), float(l.height))), false);
+    if (LAYER_MODE == 3u) return vec4(decodeYuv(clamp_inside_crop(st, l.crop, vec2(float(l.width), float(l.height)))), 1);
+    if (LAYER_MODE == 4u) return vec4(pattern(st), 1);
     vec4 col;
     if (l.kind == 0) col = l.solid;
     else if (l.kind == 1 || l.kind == 6) col = samplePlane(clamp_inside_crop(st, l.crop, vec2(float(l.width), float(l.height))), false);
     else if (l.kind == 2 || l.kind == 3) col = vec4(decodeYuv(clamp_inside_crop(st, l.crop, vec2(float(l.width), float(l.height)))), 1);
-    else if (l.kind == 4) col = vec4(vec3(clamp((screen_x - .5) / max(l.canvas.x - 1, 1.0), 0.0, 1.0)), 1);
+    else if (LAYER_MODE == 5u || l.kind == 4) col = vec4(vec3(clamp((screen_x - .5) / max(l.canvas.x - 1, 1.0), 0.0, 1.0)), 1);
     else col = vec4(pattern(st), 1);
     return col;
 }
@@ -817,7 +891,24 @@ void main() {
     uint flags = l.flags;
     // Filter-stage passes always bind the ENABLE_RESAMPLE == 0 pipeline, so
     // resample pipelines drop filter_stage completely at specialization time.
-    if (ENABLE_RESAMPLE == 0u && (flags & 4096u) != 0u) {
+    if (LAYER_MODE == 6u) {
+        color = filter_stage(effects[l.fxIndex].stage, gl_FragCoord.xy);
+        return;
+    }
+    if (LAYER_MODE >= 1u && LAYER_MODE <= 4u) {
+        vec4 pcol = read_picture(l.crop.xy + uv * l.crop.zw, gl_FragCoord.x);
+        if ((flags & 8192u) != 0u) {
+            float alpha = clamp(pcol.a, 0.0, 1.0);
+            pcol = vec4(clamp(pcol.rgb, 0.0, alpha), alpha) * l.opacity;
+        } else {
+            float alpha = clamp(pcol.a, 0.0, 1.0) * l.opacity;
+            pcol = vec4(pcol.rgb * alpha, alpha);
+        }
+        if ((flags & 256u) != 0u) pcol.rgb += 1.0 - pcol.a;
+        color = pcol;
+        return;
+    }
+    if (LAYER_MODE == 0u && ENABLE_RESAMPLE == 0u && (flags & 4096u) != 0u) {
         color = filter_stage(effects[l.fxIndex].stage, gl_FragCoord.xy);
         return;
     }

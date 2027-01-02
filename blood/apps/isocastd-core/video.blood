@@ -148,7 +148,9 @@ priv linear struct Encoder {
     pending: std.VecDeque<Picture> = std.VecDeque.new<Picture>(), destinations: u32 = 0,
     video: codec.VideoSession, config: codec.VideoConfig, session: u64, bank: u16, pool: frame.SlotPool,
     next_pts: i64 = 0, last_pts: i64 = -1, software: bool, iso: bool, retried: bool = false, inject: i32 = 0, restarted: i32 = 0, synthetic: bool = false,
-    quality_step_qp: i32 = 0, quality_warned: bool = false,
+    quality_step_qp: i32 = 0, quality_warned: bool = false, force_next: bool = false,
+    hw_dirty: bool = false, hw_unknown: bool = false, hw_retried: bool = false,
+    bp: Backpressure = Backpressure {},
 }
 
 priv fn program_codec(name: str) -> codec.VideoCodec {
@@ -266,22 +268,23 @@ priv fn dispose(move enc: Encoder) needs { codec.VideoEncoder, Surfaces } {
 priv fn collect(b: Bridge, mut r: Router, mut e: Encoder, flush: bool)
     needs { Host, codec.VideoEncoder, Surfaces, Codecs, reactor.Reactor }
     fails { Fault } {
+    r.lost += take_bp_drops(mut e)
     if flush {
         let at = Host.mark()
         codec.VideoEncoder.flush(mut e.video) ?? fail fault("${Host.label(.Video)} flush")
         Host.span(11, at)
+        note_bp_flush(mut e)
     }
-    while Codecs.released_surface(e.video) is .Some(token) {
-        if token.bank() == e.bank { Surfaces.deactivate(token) ?? fail fault("release ${Host.label(.Surface)}") }
-        else { Surfaces.unbind(token) ?? fail fault("unbind capture") }
-        let _ = e.pool.release(frame.Token.new(e.bank, token.slot(), token.gen())) ?? fail fault("release generation")
-    }
+    reclaim_inputs(mut e)?
     loop {
         let next = codec.VideoEncoder.poll(mut e.video) catch { err => fail fault("${Host.label(.Video)} poll: $err") }
         let .Some(packet) = next else { break }
+        if e.hw_unknown && !e.hw_retried { e.hw_dirty = true; e.hw_retried = true }
         r.hub.packet(e.session, packet) ?? fail fault("${Host.label(.Video)} packet ownership")
         dispatch(b, mut r)?
     }
+    // Poll-driven encoders (VA-API) enqueue returned surfaces inside poll().
+    reclaim_inputs(mut e)?
 }
 
 priv fn target(mut e: Encoder) -> compositor.OutputSpec needs { Host, Surfaces } fails { Fault } {
@@ -291,23 +294,26 @@ priv fn target(mut e: Encoder) -> compositor.OutputSpec needs { Host, Surfaces }
     compositor.OutputSpec.new(e.session.to_u32(), c.width, c.height, c.format, c.color, token)
 }
 
-priv fn submit(mut e: Encoder, token: frame.Token, pts: i64, duration: i64, epoch: u64, force: bool)
+priv fn submit_once(mut e: Encoder, token: frame.Token, pts: i64, duration: i64, epoch: u64, force: bool) -> bool
     needs { Host, codec.VideoEncoder, Codecs } fails { Fault } {
     let c = e.config
     let desc = frame.SurfaceDesc { width: c.width, height: c.height, format: c.format, color: c.color,
         token, pts, duration, epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+    let want_key = force || e.bp.force_next
     let code = e.inject
     let synthetic = code != 0
     e.inject = 0
     if !synthetic {
-        let result = try codec.VideoEncoder.submit(mut e.video, desc, codec.SubmitOptions { force_keyframe: force, track: e.destinations })
+        let result = try codec.VideoEncoder.submit(mut e.video, desc, codec.SubmitOptions { force_keyframe: want_key, track: e.destinations })
         if result is .Ok(_) {
             if !e.quality_warned {
                 let st = Codecs.last_status(e.video)
                 if st > 0x4f480000 && st <= 0x4f480033 { e.quality_step_qp = st - 0x4f480000 }
             }
-            return
+            bp_accepted(mut e.bp, epoch)
+            return true
         }
+        if result is .Err(.Backpressure) { return false }
         code = Codecs.last_status(e.video)
         if code > 0x4f480000 && code <= 0x4f480033 { code = 0 }
         if code == 0 && result is .Err(err) { fail fault("${Host.label(.Video)} submit: $err") }
@@ -323,14 +329,20 @@ priv fn submit(mut e: Encoder, token: frame.Token, pts: i64, duration: i64, epoc
         err => fail fault("${Host.label(.Video)} restart: $err (initial ${Host.label(.Status)} $code)"),
     }
     codec.VideoEncoder.close(std.mem.replace(mut e.video, move next))
+    e.hw_dirty = true
+    e.hw_unknown = false
+    e.hw_retried = false
+    e.restarted = code
+    e.synthetic = synthetic
     let again = try codec.VideoEncoder.submit(mut e.video, desc, codec.SubmitOptions { force_keyframe: true, track: e.destinations })
+    if again is .Err(.Backpressure) { note_bp_flush(mut e); e.bp.force_next = true; return false }
     if again is .Err(err) {
         let retry_code = Codecs.last_status(e.video)
         if retry_code > 0x4f480000 && retry_code <= 0x4f480033 { retry_code = 0 }
         fail fault(retry_fault(Host.label(.Video), Host.label(.Status), code, retry_code, err))
     }
-    e.restarted = code
-    e.synthetic = synthetic
+    bp_accepted(mut e.bp, epoch)
+    true
 }
 
 priv fn retry_fault(video: str, status: str, initial: i32, retry: i32, err: codec.Error) -> str {

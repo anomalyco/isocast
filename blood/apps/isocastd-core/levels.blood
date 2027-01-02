@@ -1,35 +1,667 @@
 namespace isocastd_core
 
+// Reported meter floor and ceiling in dBFS, matching crates/isocast-engine.
+priv const MIN_METER_DB: f64 = -120.0
+priv const MAX_METER_DB: f64 = 36.0
+priv const MAX_METER_LINEAR: f32 = 63.095734f32
+
 @derive(Copy)
-priv struct Level { present: bool = false, peak: f32 = 0.0, rms: f32 = 0.0 }
+priv struct Level {
+    present: bool = false,
+    peak: f32 = 0.0, rms: f32 = 0.0,
+    peak_l: f32 = 0.0, peak_r: f32 = 0.0,
+    rms_l: f32 = 0.0, rms_r: f32 = 0.0,
+}
+
+// Whole-interval stereo peak and sum-of-squares accumulator matching Rust's
+// Meter / StereoMeter. Non-finite samples are excluded from peak and power
+// while still counting toward frames so they cannot poison valid audio.
+@derive(Copy)
+priv struct MeterAcc {
+    peak_l: f32 = 0.0, peak_r: f32 = 0.0,
+    power_l: f64 = 0.0, power_r: f64 = 0.0,
+    frames: u64 = 0,
+}
+
+priv struct MixerMeters {
+    inputs: [MeterAcc; 32] = [MeterAcc {}; 32],
+    last_inputs: [Level; 32] = [Level {}; 32],
+    last_gains: [f32; 32] = [0.0f32; 32],
+    fallback_armed: bool = false,
+    program: MeterAcc = MeterAcc {},
+    epoch: u64 = 0,
+    version: u64 = 0,
+}
+
+priv fn meter_acc_block(mut a: MeterAcc, block: audiograph.Block) {
+    for i in 0u64..128 {
+        let l = block.samples[i]
+        if l.is_finite() {
+            let al = std.num.min(l.abs(), MAX_METER_LINEAR)
+            if al > a.peak_l { a.peak_l = al }
+            let dl = al.to_f64()
+            a.power_l += dl * dl
+        }
+        let r = block.samples[128 + i]
+        if r.is_finite() {
+            let ar = std.num.min(r.abs(), MAX_METER_LINEAR)
+            if ar > a.peak_r { a.peak_r = ar }
+            let dr = ar.to_f64()
+            a.power_r += dr * dr
+        }
+    }
+    a.frames = a.frames.saturating_add(128)
+}
+
+priv fn meter_acc_peek(a: MeterAcc) -> Level {
+    if a.frames == 0 { return Level {} }
+    let f = a.frames.to_f64()
+    let rms_l = std.f64.sqrt(a.power_l / f).to_f32()
+    let rms_r = std.f64.sqrt(a.power_r / f).to_f32()
+    let rms = std.f64.sqrt((a.power_l + a.power_r) / (f * 2.0)).to_f32()
+    Level {
+        present: true,
+        peak: std.num.max(a.peak_l, a.peak_r),
+        rms,
+        peak_l: a.peak_l, peak_r: a.peak_r,
+        rms_l, rms_r,
+    }
+}
+
+priv fn meter_acc_take(mut a: MeterAcc) -> Level {
+    let out = meter_acc_peek(a)
+    a = MeterAcc {}
+    out
+}
+
+priv fn level_merge(prev: Level, cur: Level) -> Level {
+    if !prev.present { return cur }
+    if !cur.present { return prev }
+    Level {
+        present: true,
+        peak: std.num.max(prev.peak, cur.peak),
+        rms: std.num.max(prev.rms, cur.rms),
+        peak_l: std.num.max(prev.peak_l, cur.peak_l),
+        peak_r: std.num.max(prev.peak_r, cur.peak_r),
+        rms_l: std.num.max(prev.rms_l, cur.rms_l),
+        rms_r: std.num.max(prev.rms_r, cur.rms_r),
+    }
+}
+
+priv fn meter_reset(mut m: Mixer, epoch: u64, version: u64) {
+    m.meters = MixerMeters { epoch, version }
+}
+
+priv fn meter_sync(mut m: Mixer, d: Demand) {
+    if m.meters.epoch != d.epoch {
+        m.meters = MixerMeters { epoch: d.epoch, version: d.version }
+        return
+    }
+    if m.meters.version != d.version {
+        // Start a fresh accumulation window for the new setup, but keep the
+        // same-epoch last reading per slot so an early 0-quantum publication
+        // right after a setup change still reports continuing playing sources.
+        for j in 0u64..32 {
+            if m.meters.inputs[j].frames > 0 {
+                m.meters.last_inputs[j] = meter_acc_peek(m.meters.inputs[j])
+            }
+        }
+        m.meters.inputs = [MeterAcc {}; 32]
+        m.meters.program = MeterAcc {}
+        m.meters.fallback_armed = true
+        m.meters.version = d.version
+    }
+}
+
+// Accumulate one post-filter, post-fader, pre-pan 128-frame quantum for a
+// non-device voice (live capture devices are metered pre-mute on InputPcm).
+priv fn meter_record_voice(mut m: Mixer, d: Demand, j: u64, block: audiograph.Block) {
+    if j >= 32 || j >= m.voices.len() { return }
+    meter_sync(mut m, d)
+    let v = m.voices[j]
+    if v.live && v.external >= EXT_NONE { return }
+    if v.media && v.began == std.u64.MAX { return }
+    let ctl = voice_control(m, d, j)
+    if !ctl.active || !v.active { return }
+    meter_acc_block(mut m.meters.inputs[j], block)
+    m.meters.last_gains[j] = ctl.gain
+}
+
+// Accumulate one post-bus-filter (including any limiter) and post-stinger
+// 128-frame quantum of the main program mix.
+priv fn meter_record_program(mut m: Mixer, d: Demand, block: audiograph.Block) {
+    meter_sync(mut m, d)
+    meter_acc_block(mut m.meters.program, block)
+}
+
+// Publish AGM1 shared-memory meters without ever stamping a pre-cut snapshot
+// with a newer privacy epoch (e.g. when a tick processed zero quanta).
+priv fn publish_meter_shm(mut m: Mixer, mut shm: ipc.Region, epoch: u64)
+    needs { ipc.Shm } fails { Fault } {
+    let snap = m.graph.snapshot()
+    let n = if snap.epoch == epoch {
+        audiograph.encode_shm_frame(snap, mut m.bytes) ?? fail fault("meter encoding")
+    } else {
+        audiograph.encode_silent_shm_frame(snap.inputs(), snap.buses(), epoch, snap.sequence, mut m.bytes)
+            ?? fail fault("meter encoding")
+    }
+    ipc.Shm.publish(mut shm, epoch, m.bytes[0..n]) ?? fail fault("meter publish")
+}
+
+priv fn clear_port_meters(mut ports: Vec<Endpoint>) {
+    for p in mut ports {
+        if p.pcm.take() is .Some(pcm) {
+            pcm.program.meter = MeterAcc {}
+            pcm.program.last_level = Level {}
+            pcm.program.peak = 0.0
+            pcm.program.rms = 0.0
+            p.pcm = .Some(pcm)
+        }
+    }
+}
+
+priv fn take_port_level(name: str, covered: bool, allow_fallback: bool, mut ports: Vec<Endpoint>) -> Level {
+    let out = Level {}
+    for p in mut ports {
+        if p.spec.id != name { continue }
+        if p.pcm.take() is .Some(pcm) {
+            if !covered && p.state == 1 {
+                let fresh = meter_acc_take(mut pcm.program.meter)
+                if fresh.present {
+                    pcm.program.last_level = fresh
+                    out = fresh
+                } else if allow_fallback && pcm.program.last_level.present {
+                    // One-shot fallback for the first publish after a setup edit.
+                    out = pcm.program.last_level
+                    pcm.program.last_level = Level {}
+                } else {
+                    pcm.program.last_level = Level {}
+                    out = Level { present: true }
+                }
+            } else {
+                // Never retain captured levels across Cover or a stopped port.
+                pcm.program.meter = MeterAcc {}
+                pcm.program.last_level = Level {}
+            }
+            pcm.program.peak = 0.0
+            pcm.program.rms = 0.0
+            p.pcm = .Some(pcm)
+        }
+    }
+    out
+}
+
+priv fn take_levels(mut m: Mixer, d: Demand, mut ports: Vec<Endpoint>) -> ([Level; 32], Level) {
+    if m.meters.epoch != 0 && m.meters.epoch != d.epoch {
+        clear_port_meters(mut ports)
+    }
+    meter_sync(mut m, d)
+    let allow_fallback = m.meters.fallback_armed
+    m.meters.fallback_armed = false
+    let outputs = [Level {}; 32]
+    let n = std.num.min(m.voices.len(), 32u64)
+    for j in 0..n {
+        // Live meters precede mute; the Program silence detector uses the
+        // actual post-fader bus. Never expose captured levels in Cover.
+        if m.voices[j].live && m.voices[j].external >= EXT_NONE {
+            outputs[j] = take_port_level(m.voices[j].name, d.covered, allow_fallback, mut ports)
+            m.meters.inputs[j] = MeterAcc {}
+            m.meters.last_inputs[j] = Level {}
+            continue
+        }
+        let ctl = voice_control(m, d, j)
+        if !ctl.active || !m.voices[j].active || (m.voices[j].media && m.voices[j].began == std.u64.MAX) {
+            m.meters.inputs[j] = MeterAcc {}
+            m.meters.last_inputs[j] = Level {}
+            m.meters.last_gains[j] = 0.0f32
+            continue
+        }
+        let fresh = meter_acc_take(mut m.meters.inputs[j])
+        if fresh.present {
+            m.meters.last_inputs[j] = fresh
+            m.meters.last_gains[j] = ctl.gain
+            outputs[j] = fresh
+        } else if allow_fallback && m.meters.last_inputs[j].present {
+            if ctl.gain == 0.0f32 {
+                outputs[j] = Level { present: true }
+            } else if ctl.gain == m.meters.last_gains[j] {
+                outputs[j] = m.meters.last_inputs[j]
+            }
+            m.meters.last_inputs[j] = Level {}
+            m.meters.last_gains[j] = 0.0f32
+        } else {
+            m.meters.last_inputs[j] = Level {}
+            m.meters.last_gains[j] = 0.0f32
+        }
+    }
+    let program = meter_acc_take(mut m.meters.program)
+    (outputs, program)
+}
 
 priv fn levels(m: Mixer, d: Demand, mut ports: Vec<Endpoint>) -> [Level; 32] {
     let outputs = [Level {}; 32]
-    let snap = m.graph.snapshot()
-    for j in 0..m.voices.len() {
-        // Live meters precede mute; the Program silence detector below
-        // uses the actual post-fader bus. Never expose captured levels in Cover.
+    let same = m.meters.epoch == d.epoch && m.meters.version == d.version
+    let n = std.num.min(m.voices.len(), 32u64)
+    for j in 0..n {
         if m.voices[j].live && m.voices[j].external >= EXT_NONE {
-            if !d.covered {
-                for p in mut ports {
-                    if p.spec.id == m.voices[j].name && p.state == 1 && p.pcm.take() is .Some(pcm) {
-                        outputs[j] = Level { present: true, peak: pcm.program.peak, rms: pcm.program.rms }
-                        pcm.program.peak = 0.0
-                        pcm.program.rms = 0.0
-                        p.pcm = .Some(pcm)
-                    }
-                }
-            }
+            outputs[j] = take_port_level(m.voices[j].name, d.covered, false, mut ports)
             continue
         }
-        if !voice_control(m, d, j).active || !m.voices[j].active { continue }
-        let row = snap.meters()[j]
-        outputs[j] = Level { present: true, peak: std.num.max(row.peak_l, row.peak_r), rms: std.num.max(row.rms_l, row.rms_r) }
+        if !same || !voice_control(m, d, j).active || !m.voices[j].active { continue }
+        outputs[j] = meter_acc_peek(m.meters.inputs[j])
     }
     outputs
 }
 
-priv fn db(value: f32) -> f64 { if value <= 1e-6 { -120.0 } else { 20.0*std.f64.log10(value.to_f64()) } }
+// Per-source left and right linear peaks from the latest meter interval, kept
+// inside the engine for the advisor (e.g. mono-left-only detection).
+priv fn source_channel_peaks(s: Server, id: str) -> Option<(f32, f32)> {
+    let slots = isocast.proto.audio_slot_indices(s.ctl.setup)
+    for j in 0..slots.len() {
+        if j >= s.levels.len() { break }
+        if s.ctl.setup.sources[slots[j]].id == id {
+            let m = s.levels[j]
+            return if m.present { .Some((m.peak_l, m.peak_r)) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn db(value: f32) -> f64 {
+    if !value.is_finite() || value <= 1e-6f32 { MIN_METER_DB }
+    else { (20.0 * std.f64.log10(value.to_f64())).clamp(MIN_METER_DB, MAX_METER_DB) }
+}
+
+// Lightweight idle-preview meter mixer. Runs only in full_mode (never for
+// SNAP_ONLY) when neither recording nor a live stream bus is stepping. Strips
+// VST, Wasm, and noise-suppressor inserts so idle preview stays cheap and
+// never spawns plugin helpers or taints output privacy state.
+priv struct IdleMeter {
+    mix: Option<Mixer> = .None,
+    graph_gen: u64 = 0,
+    needs_remix: bool = false,
+    disabled: bool = false,
+    silent_version: u64 = std.u64.MAX,
+    silent_epoch: u64 = 0,
+    active: bool = false,
+    was_silent: bool = false,
+    last_clip: [Option<u32>; 32] = [.None; 32],
+    last_began: [u64; 32] = [0u64; 32],
+}
+
+// mixer_with inserts a single unnamed dummy Voice when a setup has no audio sources.
+priv fn mixer_has_no_sources(m: Mixer) -> bool {
+    m.voices.is_empty() || (m.voices.len() == 1 && m.voices[0].name.is_empty())
+}
+
+priv fn idle_layout_matches(im: Mixer, ref_mix: Mixer) -> bool {
+    if im.graph_gen != ref_mix.graph_gen || im.voices.len() != ref_mix.voices.len() { return false }
+    for j in 0..im.voices.len() {
+        if im.voices[j].name != ref_mix.voices[j].name || im.voices[j].live != ref_mix.voices[j].live || im.voices[j].external != ref_mix.voices[j].external {
+            return false
+        }
+    }
+    true
+}
+
+// Refresh the idle mixer's mute timeline without ever touching b.wasm so it
+// cannot advance Wasm's seen mute revision with stripped guest lists.
+priv fn idle_mute_sync(b: Bridge, mut m: Mixer, d: Demand) {
+    if m.mute.last_epoch != d.epoch {
+        m.mute.fades.clear()
+        m.mute.last_epoch = d.epoch
+    }
+    if mute_gate_refresh(b, mut m.mute.rev, mut m.mute.timeline) {
+        mute_gate_prune_fades_incarnation(mut m.mute)
+    }
+}
+
+// True only when a media voice is anchored at a shared position in clip_anchors
+// (so reading Host.clip_pcm cannot fight a real mixer or evict pos 0 before a
+// restart_on_activate clip begins). Host does not expose native loop_ready, so
+// unanchored clips are skipped rather than guessing cache residency.
+priv fn idle_clip_readable(v: Voice, anchors: Vec<ClipAnchor>) -> bool {
+    if !v.media { return true }
+    if v.clip.is_none() || v.began == std.u64.MAX { return false }
+    let .Some(i) = clip_anchor_index(anchors, v) else { return false }
+    let a = anchors[i]
+    if a.playlist && v.clip != .Some(a.native_slot) { return false }
+    !a.opening && a.began != std.u64.MAX && a.latched && (!a.restart || a.active)
+}
+
+priv fn strip_idle_inserts(mut m: Mixer) {
+    m.wasm_role = 3
+    m.filtered = false
+    for j in 0..m.voices.len() {
+        let old = std.mem.replace(mut m.voices[j].inserts, [])
+        let kept: Vec<Insert> = []
+        for ins in old {
+            if ins is .Gain(_) | .Builtin { .. } { kept.push(ins.clone()) }
+        }
+        m.voices[j].inserts = kept
+        m.voices[j].guests.clear()
+        m.voices[j].suppressors.clear()
+        m.voices[j].private_suppressors.clear()
+        m.voices[j].private_fx.clear()
+        m.voices[j].latency = 0
+        m.voices[j].comp_latency = 0
+        m.voices[j].pub_align = LatencyAlign {}
+        m.voices[j].iso_align = LatencyAlign {}
+        m.voices[j].raw_delay = RawDelay {}
+    }
+}
+
+priv fn sync_idle_clips(mut idle: IdleMeter, mut im: Mixer, ref_mix: Mixer) {
+    let n = std.num.min(std.num.min(im.voices.len(), ref_mix.voices.len()), 32u64)
+    for j in 0..n {
+        let rv = ref_mix.voices[j]
+        if !im.voices[j].media || im.voices[j].name != rv.name {
+            idle.last_clip[j] = .None
+            idle.last_began[j] = 0
+            continue
+        }
+        let changed = rv.clip != idle.last_clip[j] || rv.began != idle.last_began[j]
+        im.voices[j].clip = rv.clip
+        im.voices[j].prev_clip = rv.prev_clip
+        im.voices[j].prev_began = rv.prev_began
+        im.voices[j].handoff_at = rv.handoff_at
+        im.voices[j].restart = rv.restart
+        if changed {
+            im.voices[j].began = rv.began
+            im.voices[j].latched = rv.latched
+            idle.last_clip[j] = rv.clip
+            idle.last_began[j] = rv.began
+        }
+    }
+}
+
+priv fn idle_filter_voice(mut m: Mixer, j: u64, d: Demand) {
+    if m.voices[j].processed { return }
+    m.voices[j].processed = true
+    for i in 0..m.voices[j].keys.len() {
+        let k = m.voices[j].keys[i]
+        if public_key(m, d, k) { idle_filter_voice(mut m, k, d) }
+    }
+    if m.voices[j].inserts.is_empty() { return }
+    let block = m.voices[j].raw.clone()
+    for n in 0..m.voices[j].inserts.len() {
+        match m.voices[j].inserts[n] {
+            .Gain(gain) => { for i in 0u64..256 { block.samples[i] *= gain } },
+            .Builtin { index, key } => {
+                let detector = block.clone()
+                let unavailable = false
+                if key is .Some(k) {
+                    unavailable = !public_key(m, d, k)
+                    detector = if unavailable { audiograph.Block.silence() } else { m.voices[k].raw.clone() }
+                }
+                if unavailable { m.voices[j].effects[index].reset() }
+                m.voices[j].effects[index].process(d.epoch, mut block, detector)
+            },
+            _ => {},
+        }
+    }
+    m.voices[j].raw = block
+}
+
+priv fn idle_mix_block(mut m: Mixer, j: u64, d: Demand) -> audiograph.Block {
+    let ctl = voice_control(m, d, j)
+    let route_ok = ctl.active && m.voices[j].audible
+    let voice_cov = cover_blocks_voice(d, m.voices[j])
+    if !route_ok || ctl.gain == 0.0 {
+        return mute_gate_muted_block(mut m.mute, m.voices[j], voice_cov, route_ok, 0)
+    }
+    idle_filter_voice(mut m, j, d)
+    let block = m.voices[j].raw.clone()
+    fader(mut block, ctl)
+    mute_gate_unmuted_block(mut m.mute, m.voices[j], voice_cov, 0, mut block)
+    block
+}
+
+priv fn reset_all_meters(mut mix: Mixer, mut air: Mixer, mut idle: IdleMeter,
+    mut ports: Vec<Endpoint>, epoch: u64, version: u64) {
+    meter_reset(mut mix, epoch, version)
+    meter_reset(mut air, epoch, version)
+    clear_port_meters(mut ports)
+    if idle.mix.take() is .Some(im) {
+        meter_reset(mut im, epoch, version)
+        idle.mix = .Some(im)
+    }
+    idle.was_silent = false
+}
+
+priv fn clear_idle_meters(mut idle: IdleMeter, d: Demand, floor_frame: i64) {
+    idle.active = false
+    idle.was_silent = false
+    if idle.mix.take() is .Some(im) {
+        sync_mixer_capture_floors(mut im, d, false, floor_frame)
+        meter_reset(mut im, d.epoch, d.version)
+        idle.mix = .Some(im)
+    }
+}
+
+priv fn disable_idle_meter(b: Bridge, mut idle: IdleMeter, why: str) needs { reactor.Reactor } {
+    idle.mix = .None
+    idle.active = false
+    idle.was_silent = false
+    if !idle.disabled {
+        idle.disabled = true
+        notice(b, warn_notice("Idle audio metering disabled: $why"))
+    }
+}
+
+priv fn publish_levels_if_due(b: Bridge, mut m: Mixer, d: Demand,
+    retained: Vec<Option<u64>>, mut ports: Vec<Endpoint>, publish: bool)
+    needs { reactor.Reactor } {
+    if !publish { return }
+    let (raw_rows, program) = take_levels(mut m, d, mut ports)
+    let rows = controller_levels(retained, raw_rows)
+    notice(b, .Levels { rows, program, version: d.version, epoch: d.epoch })
+}
+
+priv fn ensure_idle_mixer(mut idle: IdleMeter, setup: isocast.proto.Setup, clips: Vec<Clip>,
+    ref_mix: Mixer, can_remix: bool) -> bool {
+    if idle.disabled { return false }
+    if idle.mix.is_none() {
+        if !can_remix { return false }
+        let .Ok(im) = (try mixer_with(setup, clips, 0, [])) else { return false }
+        strip_idle_inserts(mut im)
+        if !idle_layout_matches(im, ref_mix) { return false }
+        idle.graph_gen = im.graph_gen
+        idle.needs_remix = false
+        idle.last_clip = [.None; 32]
+        idle.last_began = [0u64; 32]
+        idle.was_silent = false
+        idle.mix = .Some(im)
+        return true
+    }
+    if can_remix && (idle.needs_remix || idle.graph_gen != ref_mix.graph_gen) {
+        if idle.mix.take() is .Some(im) {
+            let old_meta: Vec<(str, bool, str)> = [(v.name.clone(), v.live, v.source_sig.clone()) for v in im.voices]
+            let old_clip = idle.last_clip
+            let old_began = idle.last_began
+            if (try remix_with(mut im, setup, clips, [])).is_ok() {
+                strip_idle_inserts(mut im)
+                let next_clip = [Option<u32>.None; 32]
+                let next_began = [0u64; 32]
+                for ni in 0..std.num.min(im.voices.len(), 32u64) {
+                    let nv = im.voices[ni]
+                    if (old_meta.find_index { row => row.0 == nv.name && row.1 == nv.live && row.2 == nv.source_sig }) is .Some(oi) {
+                        if oi < 32 {
+                            next_clip[ni] = old_clip[oi]
+                            next_began[ni] = old_began[oi]
+                        }
+                    }
+                }
+                idle.last_clip = next_clip
+                idle.last_began = next_began
+                idle.graph_gen = im.graph_gen
+                idle.needs_remix = false
+                idle.was_silent = false
+            }
+            idle.mix = .Some(im)
+        }
+    }
+    idle.mix is .Some(im) && (!can_remix || !idle.needs_remix) && idle_layout_matches(im, ref_mix)
+}
+
+priv fn step_idle_mixer(b: Bridge, mut idle: IdleMeter, mut im: Mixer, ref_mix: Mixer,
+    anchors: Vec<ClipAnchor>, d: Demand, origin: i64, end: u64, floor_frame: i64, fps: u32,
+    ports: Vec<Endpoint>, mut shm: ipc.Region)
+    needs { Host, ipc.Shm } fails { Fault } {
+    sync_idle_clips(mut idle, mut im, ref_mix)
+    apply_clip_anchors(mut im, anchors)
+    im.origin = 0
+    im.tone_base = 0
+    im.floor = if d.edge > origin { (d.edge - origin) / 2940 } else { -480000i64 }
+    let epoch_changed = im.epoch != d.epoch
+    if epoch_changed {
+        if im.epoch != 0 { im.public_from = end + 2048 }
+        im.epoch = d.epoch
+        im.tail = 0.0
+        im.mute.fades.clear()
+        for v in mut im.voices {
+            for fx in mut v.effects { fx.reset() }
+        }
+        meter_reset(mut im, d.epoch, d.version)
+        idle.was_silent = false
+    }
+    let any_active = for j in 0..im.voices.len() {
+        let ctl = voice_control(im, d, j)
+        if ctl.assigned && ctl.active { break true }
+    } else { false }
+    if !any_active {
+        sync_mixer_capture_floors(mut im, d, false, floor_frame)
+        im.cursor = end
+        for v in mut im.voices { v.active = false }
+        // Keep program consistently present at -120 dBFS across publish ticks
+        // without re-publishing identical silent AGM1 frames every tick.
+        if im.meters.program.frames == 0 || im.meters.version != d.version || im.meters.epoch != d.epoch {
+            meter_record_program(mut im, d, audiograph.Block.silence())
+        }
+        if !idle.was_silent || idle.silent_version != d.version || idle.silent_epoch != d.epoch {
+            let snap = im.graph.snapshot()
+            let n = audiograph.encode_silent_shm_frame(snap.inputs(), snap.buses(), d.epoch, snap.sequence, mut im.bytes)
+                ?? fail fault("meter encoding")
+            ipc.Shm.publish(mut shm, d.epoch, im.bytes[0..n]) ?? fail fault("meter publish")
+            idle.was_silent = true
+            idle.silent_version = d.version
+            idle.silent_epoch = d.epoch
+        }
+        idle.active = true
+        return
+    }
+    idle.was_silent = false
+    sync_mixer_capture_floors(mut im, d, true, floor_frame)
+    let readable = [true; 32]
+    for j in 0..std.num.min(im.voices.len(), 32u64) {
+        readable[j] = idle_clip_readable(im.voices[j], anchors)
+    }
+    let one_frame = samples(1, fps)
+    if !idle.active || epoch_changed || im.cursor + 8192 < end || im.cursor > end + 8192 {
+        im.cursor = end.saturating_sub(one_frame)
+    }
+    idle.active = true
+    idle_mute_sync(b, mut im, d)
+    let stepped = false
+    while im.cursor < end {
+        for j in 0..im.voices.len() {
+            if j < 32 && !readable[j] {
+                im.voices[j].raw = audiograph.Block.silence()
+                im.voices[j].audible = false
+                im.voices[j].processed = true
+                im.voices[j].active = false
+            } else {
+                source_voice_block(mut im, j, d, ports, true, false, false, false, .None)?
+            }
+        }
+        for j in 0..im.voices.len() {
+            let block = idle_mix_block(mut im, j, d)
+            meter_record_voice(mut im, d, j, block)
+            im.graph.push_input(j.to_u16(), d.epoch, im.cursor.to_f64(), block.samples) ?? fail fault("idle meter input")
+        }
+        im.graph.process(d.epoch, 0)
+        let mixed = im.graph.bus(0) ?? fail fault("idle meter bus")
+        limit_program_block(mut im, d.epoch, mut mixed)
+        meter_record_program(mut im, d, mixed)
+        im.cursor += 128
+        stepped = true
+    }
+    if stepped || epoch_changed {
+        publish_meter_shm(mut im, mut shm, d.epoch)?
+    }
+}
+
+priv fn step_and_publish_levels(b: Bridge, mut idle: IdleMeter, setup: isocast.proto.Setup,
+    clips: Vec<Clip>, anchors: Vec<ClipAnchor>, mut mix: Mixer, mut air: Mixer, d: Demand,
+    retained: Vec<Option<u64>>, mut ports: Vec<Endpoint>, mut shm: ipc.Region,
+    full_mode: bool, disk: bool, live_bus: bool, paused: bool, remixed: bool,
+    publish: bool, origin: i64, monitor_end: u64, floor_frame: i64, fps: u32)
+    needs { Host, reactor.Reactor, ipc.Shm } {
+    if remixed { idle.needs_remix = true }
+    if disk {
+        meter_reset(mut air, d.epoch, d.version)
+        clear_idle_meters(mut idle, d, floor_frame)
+        publish_levels_if_due(b, mut mix, d, retained, mut ports, publish)
+        return
+    }
+    meter_reset(mut mix, d.epoch, d.version)
+    if live_bus {
+        clear_idle_meters(mut idle, d, floor_frame)
+        publish_levels_if_due(b, mut air, d, retained, mut ports, publish)
+        return
+    }
+    meter_reset(mut air, d.epoch, d.version)
+    // Snapshot-only workers never allocate or step an audio mixer.
+    if !full_mode || (d.watching & SNAP_ONLY) != 0 {
+        clear_idle_meters(mut idle, d, floor_frame)
+        return
+    }
+    // While a recording is paused (or idle metering was disabled after a fault),
+    // never step the idle mixer so paused clip decoders stay untouched.
+    if paused || idle.disabled {
+        clear_idle_meters(mut idle, d, floor_frame)
+        publish_levels_if_due(b, mut air, d, retained, mut ports, publish)
+        return
+    }
+    if mixer_has_no_sources(air) {
+        idle.active = false
+        idle.mix = .None
+        if !idle.was_silent || idle.silent_version != d.version || idle.silent_epoch != d.epoch {
+            let pub_res = try {
+                let n = audiograph.encode_silent_shm_frame(0, 1, d.epoch, 0, mut air.bytes) ?? fail fault("meter encoding")
+                ipc.Shm.publish(mut shm, d.epoch, air.bytes[0..n]) ?? fail fault("meter publish")
+            }
+            if pub_res is .Err(e) {
+                disable_idle_meter(b, mut idle, e.message)
+                return
+            }
+            idle.was_silent = true
+            idle.silent_version = d.version
+            idle.silent_epoch = d.epoch
+        }
+        if publish {
+            notice(b, .Levels { rows: [Level {}; 32], program: Level { present: true }, version: d.version, epoch: d.epoch })
+        }
+        return
+    }
+    if !ensure_idle_mixer(mut idle, setup, clips, air, retained.is_empty()) {
+        clear_idle_meters(mut idle, d, floor_frame)
+        publish_levels_if_due(b, mut air, d, retained, mut ports, publish)
+        return
+    }
+    if idle.mix.take() is .Some(im) {
+        match try step_idle_mixer(b, mut idle, mut im, air, anchors, d, origin, monitor_end, floor_frame, fps, ports, mut shm) {
+            .Ok(_) => {
+                publish_levels_if_due(b, mut im, d, retained, mut ports, publish)
+                idle.mix = .Some(im)
+            },
+            .Err(e) => {
+                disable_idle_meter(b, mut idle, e.message)
+                publish_levels_if_due(b, mut air, d, retained, mut ports, publish)
+            },
+        }
+    }
+}
 
 priv fn readings(s: Server, all: bool) -> std.json.Value {
     let rows: Vec<std.json.Value> = []
@@ -114,6 +746,324 @@ priv fn remix_with(mut m: Mixer, setup: isocast.proto.Setup, clips: Vec<Clip>, v
     m.graph_gen = next.graph_gen
     mute_gate_prune_fades(mut m.mute, m.voices, next.voices)
     carry_audio_privacy(mut m, next)
+    let next_last = [Level {}; 32]
+    let next_gains = [0.0f32; 32]
+    for ni in 0..std.num.min(next.voices.len(), 32u64) {
+        let nv = next.voices[ni]
+        if (m.voices.find_index { row => row.name == nv.name }) is .Some(oi) {
+            if oi < 32 && nv.live == m.voices[oi].live && nv.source_sig == m.voices[oi].source_sig {
+                next_last[ni] = if m.meters.inputs[oi].frames > 0 {
+                    meter_acc_peek(m.meters.inputs[oi])
+                } else {
+                    m.meters.last_inputs[oi]
+                }
+                next_gains[ni] = m.meters.last_gains[oi]
+            }
+        }
+    }
     m.graph = next.graph
     m.voices = next.voices
+    m.meters = MixerMeters { last_inputs: next_last, last_gains: next_gains, epoch: m.meters.epoch, version: m.meters.version }
+}
+
+test "meter accumulator matches Rust stereo peak, RMS, non-finite handling, and clamping" {
+    let a = MeterAcc {}
+    assert !meter_acc_take(mut a).present
+
+    // Left-only 0.5 signal: peak -6.02 dB, combined RMS -9.03 dB, L (-6.02, -6.02), R (-120, -120).
+    let blk = audiograph.Block.silence()
+    for i in 0u64..128 { blk.samples[i] = if i % 2 == 0 { 0.5f32 } else { -0.5f32 } }
+    meter_acc_block(mut a, blk)
+    let lv = meter_acc_take(mut a)
+    assert lv.present && !meter_acc_take(mut a).present
+    assert (db(lv.peak) - (-6.0206)).abs() < 0.01
+    assert (db(lv.rms) - (-9.0309)).abs() < 0.01
+    assert (db(lv.peak_l) - (-6.0206)).abs() < 0.01 && (db(lv.rms_l) - (-6.0206)).abs() < 0.01
+    assert db(lv.peak_r) == -120.0 && db(lv.rms_r) == -120.0
+
+    // A single loud quantum inside 75 quanta (6 frames at 30 fps) is never missed.
+    let burst = audiograph.Block.silence()
+    for i in 0u64..256 { burst.samples[i] = 0.5f32 }
+    meter_acc_block(mut a, burst)
+    for _ in 0u64..74 { meter_acc_block(mut a, audiograph.Block.silence()) }
+    let w = meter_acc_take(mut a)
+    assert w.present && (w.peak - 0.5f32).abs() < 1e-6f32
+    let exp_rms = std.f64.sqrt(0.25 / 75.0).to_f32()
+    assert (w.rms - exp_rms).abs() < 1e-5f32
+
+    // Non-finite samples do not poison valid samples; absurd magnitudes clamp to +36 dBFS.
+    let nan = std.f32.from_bits(0x7fc00000)
+    let inf = std.f32.from_bits(0x7f800000)
+    let ninf = std.f32.from_bits(0xff800000)
+    let bad = audiograph.Block.silence()
+    bad.samples[0] = nan; bad.samples[1] = inf; bad.samples[128] = ninf
+    meter_acc_block(mut a, bad)
+    let b0 = meter_acc_take(mut a)
+    assert b0.present && db(b0.peak) == -120.0 && db(b0.rms) == -120.0
+    bad.samples[2] = 0.5f32
+    meter_acc_block(mut a, bad)
+    let b1 = meter_acc_take(mut a)
+    assert db(b1.peak).is_finite() && (db(b1.peak) - (-6.0206)).abs() < 0.01 && b1.rms > 0.0f32 && b1.rms <= b1.peak
+    let huge = audiograph.Block.silence()
+    huge.samples[0] = 1.0e30f32; huge.samples[128] = -1.0e30f32
+    meter_acc_block(mut a, huge)
+    let bh = meter_acc_take(mut a)
+    assert db(bh.peak).is_finite() && db(bh.peak) <= 36.0 && db(bh.peak) > 35.999 && db(bh.rms).is_finite() && db(bh.rms) <= 36.0
+    assert db(nan) == -120.0 && db(inf) == -120.0
+}
+
+test "build_live_levels emits real post-limiter stereo program channels and keeps source L/R peaks internal" {
+    let raw = r##"{"version":1,"name":"M","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"l","kind":"tone","audio":{"balance":-1.0},"audio_filters":[{"kind":"limiter","threshold_db":-12}]},{"id":"r","kind":"tone","audio":{"balance":1.0,"gain_db":-6}}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/t","program":{"encoder":{"codec":"h264"},"audio":["l","r"]}}}"##
+    let s = cover_test_server(raw)?
+    let m = mixer(s.ctl.setup, [], 0)?
+    let d = Demand { version: 1, epoch: 1 }
+    canvas_sound_controls(mut d, s.ctl, [])
+    // Push two distinct blocks through the real graph: l limited to -12 dBFS (0.251), r at 0.25.
+    let bl = audiograph.Block.silence()
+    let br = audiograph.Block.silence()
+    for i in 0u64..128 { bl.samples[i] = 0.8f32; bl.samples[128 + i] = 0.0f32 }
+    for i in 0u64..128 { br.samples[i] = 0.25f32; br.samples[128 + i] = 0.25f32 }
+    m.voices[0].raw = bl; m.voices[0].audible = true; m.voices[0].active = true
+    m.voices[1].raw = br; m.voices[1].audible = true; m.voices[1].active = true
+    let wl = idle_mix_block(mut m, 0, d)
+    let wr = idle_mix_block(mut m, 1, d)
+    meter_record_voice(mut m, d, 0, wl)
+    meter_record_voice(mut m, d, 1, wr)
+    m.graph.push_input(0, 1, 0.0, wl.samples)?
+    m.graph.push_input(1, 1, 0.0, wr.samples)?
+    m.graph.process(1, 0)
+    let mixed = m.graph.bus(0) ?? fail fault("bus")
+    meter_record_program(mut m, d, mixed)
+
+    provide { audiograph.AudioIo.Disabled } {
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let (rows, prog) = take_levels(mut m, d, mut ports)
+        s.levels = rows
+        s.program_level = prog
+    }
+    // Internal per-source L/R peaks for the advisor (source l is left-only, limited to -12 dBFS).
+    let .Some((lp, rp)) = source_channel_peaks(s, "l") else { assert false; return }
+    assert db(lp) <= -11.9 && db(lp) >= -12.1 && rp == 0.0f32
+    assert source_channel_peaks(s, "missing").is_none()
+
+    // Public JSON: source rows omit channels; program row has real stereo channels [L, R].
+    let json_rows = build_live_levels(s)
+    assert json_rows.len() == 3
+    assert isocast.proto.text(json_rows[0], "source", "") == "l" && json_rows[0].get_view("channels").is_none()
+    assert isocast.proto.text(json_rows[1], "source", "") == "r" && json_rows[1].get_view("channels").is_none()
+    let pr = json_rows[2]
+    assert isocast.proto.text(pr, "source", "") == "program"
+    let chs = isocast.proto.items(isocast.proto.get(pr, "channels"))
+    assert chs.len() == 2
+    let ch_l = isocast.proto.get(chs[0], "peak_db").as_f64() ?? 0.0
+    let ch_r = isocast.proto.get(chs[1], "peak_db").as_f64() ?? 0.0
+    assert (ch_l - (-12.0)).abs() < 0.2
+    // r is 0.25 (-12.04 dB) scaled by -6 dB gain -> ~-18.04 dB on right channel.
+    assert (ch_r - (-18.04)).abs() < 0.2
+}
+
+test "meters clear across epoch and version cuts, hide live capture in Cover, and skip SNAP_ONLY" {
+    let raw = r##"{"version":1,"name":"C","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio_filters":[{"id":"v0","kind":"vst3","plugin":"/p.vst3","class_id":"00000000000000000000000000000001"}]},{"id":"tone","kind":"tone"}],"scenes":[{"id":"main","items":[]}],"cover":{"mute":false},"recording":{"folder":"/t","program":{"encoder":{"codec":"h264"},"audio":["mic","tone"]}}}"##
+    let setup = isocast.proto.parse_setup(raw)?
+    provide { Host.Disabled, audiograph.AudioIo.Disabled, reactor.Reactor.Disabled, ipc.Shm.Disabled } {
+        let m = mixer(setup, [], 0)?
+        let d1 = Demand { version: 1, epoch: 1 }
+        canvas_sound_controls(mut d1, isocast.control.Controller.new(setup), [])
+        let loud = audiograph.Block.silence()
+        for i in 0u64..256 { loud.samples[i] = 0.7f32 }
+        m.voices[1].active = true
+        meter_record_voice(mut m, d1, 1, loud)
+        meter_record_program(mut m, d1, loud)
+
+        // New epoch clears pre-cut voice and program accumulators.
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let pair = input_pair(48000, 1, 16384, false)?
+        capture_block(mut pair, audiograph.TimedBlock { pts: 0, audio: loud.clone() }, 0, 0, false)?
+        ports.push_linear(Endpoint { spec: SoundPort { id: "mic", kind: "microphone", query: "" }, pcm: .Some(pair), state: 1 })
+        let d_cov = Demand { version: 1, epoch: 2, covered: true, cover_mute: false }
+        let (rows_cov, prog_cov) = take_levels(mut m, d_cov, mut ports)
+        assert !rows_cov[0].present && !rows_cov[1].present && !prog_cov.present
+        // Uncovering afterwards must not see the capture block dropped during Cover (0.0 silence, not 0.7).
+        let d_after = Demand { version: 1, epoch: 3, covered: false }
+        let (rows_after, _) = take_levels(mut m, d_after, mut ports)
+        assert rows_after[0].present && rows_after[0].peak == 0.0f32 && rows_after[0].rms == 0.0f32
+
+        // Early 0-quantum publication after a same-epoch version change + remix
+        // clears stale program accumulators while still reporting continuing playing
+        // sources (including a live mic with no new callback in that frame), and
+        // zeroes a newly muted source.
+        canvas_sound_controls(mut d_after, isocast.control.Controller.new(setup), [])
+        m.voices[1].active = true
+        meter_record_voice(mut m, d_after, 1, loud)
+        meter_record_program(mut m, d_after, loud)
+        if ports[0].pcm.take() is .Some(pair2) {
+            capture_block(mut pair2, audiograph.TimedBlock { pts: 0, audio: loud.clone() }, 0, 0, false)?
+            ports[0].pcm = .Some(pair2)
+        }
+        let (r_pre, _) = take_levels(mut m, d_after, mut ports)
+        assert r_pre[0].present && r_pre[1].present && r_pre[1].peak > 0.6f32
+        let reord_raw = r##"{"version":1,"name":"C","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"tone","kind":"tone"},{"id":"mic","kind":"microphone","audio_filters":[{"id":"v0","kind":"vst3","plugin":"/p.vst3","class_id":"00000000000000000000000000000001"}]},{"id":"tone2","kind":"tone"}],"scenes":[{"id":"main","items":[]}],"cover":{"mute":false},"recording":{"folder":"/t","program":{"encoder":{"codec":"h264"},"audio":["tone","mic","tone2"]}}}"##
+        let reord = isocast.proto.parse_setup(reord_raw)?
+        remix(mut m, reord, [])?
+        let d_v2 = Demand { version: 2, epoch: 3, covered: false }
+        canvas_sound_controls(mut d_v2, isocast.control.Controller.new(reord), [])
+        let (rows_v2, prog_v2) = take_levels(mut m, d_v2, mut ports)
+        assert rows_v2[0].present && rows_v2[0].peak > 0.6f32
+        assert rows_v2[1].present && rows_v2[1].peak > 0.6f32
+        assert !rows_v2[2].present && !prog_v2.present
+        // B4: fallback is strictly one-shot; a second 0-quantum publish does not replay it.
+        let (rows_v2b, _) = take_levels(mut m, d_v2, mut ports)
+        assert !rows_v2b[0].present
+        assert rows_v2b[1].present && rows_v2b[1].peak == 0.0f32 && rows_v2b[1].rms == 0.0f32
+        // B4: newly muted voice reports 0.0 on the one-shot fallback; reduced gain drops the stale peak.
+        meter_record_voice(mut m, d_v2, 0, loud)
+        let d_v3 = Demand { version: 3, epoch: 3, covered: false }
+        canvas_sound_controls(mut d_v3, isocast.control.Controller.new(reord), [])
+        d_v3.sounds[0].gain = 0.0f32
+        let (rows_muted, _) = take_levels(mut m, d_v3, mut ports)
+        assert rows_muted[0].present && rows_muted[0].peak == 0.0f32
+        d_v3.sounds[0].gain = 1.0f32
+        meter_record_voice(mut m, d_v3, 0, loud)
+        let d_v4 = Demand { version: 4, epoch: 3, covered: false }
+        canvas_sound_controls(mut d_v4, isocast.control.Controller.new(reord), [])
+        d_v4.sounds[0].gain = 0.001f32
+        let (rows_gain, _) = take_levels(mut m, d_v4, mut ports)
+        assert !rows_gain[0].present
+        // B4: a non-Cover epoch cut (covered: false, e.g. excluded_apps) wipes both last_inputs and live port meters.
+        d_v4.sounds[0].gain = 1.0f32
+        meter_record_voice(mut m, d_v4, 0, loud)
+        if ports[0].pcm.take() is .Some(pair3) {
+            capture_block(mut pair3, audiograph.TimedBlock { pts: 128 * 2940, audio: loud.clone() }, 0, 0, false)?
+            ports[0].pcm = .Some(pair3)
+        }
+        let d_e4 = Demand { version: 5, epoch: 4, covered: false }
+        canvas_sound_controls(mut d_e4, isocast.control.Controller.new(reord), [])
+        let (rows_e4, _) = take_levels(mut m, d_e4, mut ports)
+        assert !rows_e4[0].present && rows_e4[1].present && rows_e4[1].peak == 0.0f32
+
+        // IdleMeter strips VST inserts and never allocates for SNAP_ONLY.
+        let idle = IdleMeter {}
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let shm = ipc.Region.mint(ipc.Region.Issuer.next(), 1)
+        defer ipc.Shm.close(move shm)
+        let air = mixer(setup, [], 0)?
+        let d_snap = Demand { running: true, watching: SNAP_VIEWER | SNAP_ONLY, version: 1, epoch: 1 }
+        step_and_publish_levels(b, mut idle, setup, [], [], mut m, mut air, d_snap, [], mut ports, mut shm,
+            false, false, false, false, false, true, 0, 1600, 0, 30)
+        assert idle.mix.is_none()
+        // Paused recording also never allocates or steps the idle mixer.
+        let d_paused = Demand { running: true, watching: 1, paused: true, version: 1, epoch: 1 }
+        step_and_publish_levels(b, mut idle, setup, [], [], mut m, mut air, d_paused, [], mut ports, mut shm,
+            true, false, false, true, false, true, 0, 1600, 0, 30)
+        assert idle.mix.is_none()
+        assert ensure_idle_mixer(mut idle, setup, [], air, true)
+        assert idle.mix is .Some(im) && im.voices[0].inserts.is_empty() && im.voices[0].comp_latency == 0
+    }
+}
+
+test "P102-R2: idle mixer never touches Wasm mute rev, respects clip_anchors, capture floors, layout match, and faults" {
+    let raw = r##"{"version":1,"name":"R2","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio":{"offset_ms":5000}},{"id":"bed","kind":"media","files":["/b.wav"]}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/t","program":{"encoder":{"codec":"h264"},"audio":["mic","bed"]}}}"##
+    let setup = isocast.proto.parse_setup(raw)?
+    let reord_raw = r##"{"version":1,"name":"R2","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bed","kind":"media","files":["/b.wav"]},{"id":"mic","kind":"microphone","audio":{"offset_ms":5000}}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/t","program":{"encoder":{"codec":"h264"},"audio":["bed","mic"]}}}"##
+    let reord = isocast.proto.parse_setup(reord_raw)?
+    let empty_setup = isocast.proto.parse_setup(r##"{"version":1,"name":"E","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#000000"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}]}"##)?
+
+    provide { Host.Disabled, audiograph.AudioIo.Disabled, reactor.Reactor.Disabled, ipc.Shm.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let shm = ipc.Region.mint(ipc.Region.Issuer.next(), 1)
+        defer ipc.Shm.close(move shm)
+
+        // B1: idle_mute_sync and mute_gate_sync on wasm_role == 3 never advance b.wasm's seen mute rev.
+        let im = mixer(setup, [], 0)?
+        strip_idle_inserts(mut im)
+        assert im.wasm_role == 3
+        b.wasm.has_specs.store(true, .Release)
+        b.mutes.rev.store(7, .Release)
+        let d = Demand { running: true, watching: 1, version: 1, epoch: 1 }
+        canvas_sound_controls(mut d, isocast.control.Controller.new(setup), [])
+        idle_mute_sync(b, mut im, d)
+        assert im.mute.rev == 7
+        assert b.wasm.media.with { ms => ms.mute.rev } == 0u64
+        b.mutes.rev.store(8, .Release)
+        mute_gate_sync(b, mut im, d)
+        assert im.mute.rev == 8
+        assert b.wasm.media.with { ms => ms.mute.rev } == 0u64
+
+        // B2: idle_clip_readable allows only anchored clips at matching slots (and skips inactive restart clips).
+        let mv = Voice { name: "bed", media: true, clip: .Some(3u32), began: 0, latched: true }
+        let unlatched: Vec<ClipAnchor> = [ClipAnchor { id: "bed", native_slot: 3, playlist: true, latched: false, active: false, restart: false, began: 0 }]
+        assert !idle_clip_readable(mv, unlatched)
+        let rst_off: Vec<ClipAnchor> = [ClipAnchor { id: "bed", native_slot: 3, playlist: true, latched: true, active: false, restart: true, began: 48000 }]
+        assert !idle_clip_readable(mv, rst_off)
+        let rst_on: Vec<ClipAnchor> = [ClipAnchor { id: "bed", native_slot: 3, playlist: true, latched: true, active: true, restart: true, began: 48000 }]
+        assert idle_clip_readable(mv, rst_on)
+        let wrong_slot: Vec<ClipAnchor> = [ClipAnchor { id: "bed", native_slot: 4, playlist: true, latched: true, active: true, restart: false, began: 48000 }]
+        assert !idle_clip_readable(mv, wrong_slot)
+        let cont: Vec<ClipAnchor> = [ClipAnchor { id: "bed", native_slot: 3, playlist: true, latched: true, active: false, restart: false, began: 48000 }]
+        assert idle_clip_readable(mv, cont)
+        assert !idle_clip_readable(mv, [])
+
+        // B3: capture floor blocks pre-routing delayed live audio in IdleMeter and clears when idle stops.
+        let d_off = d.clone()
+        d_off.sounds[0].active = false
+        sync_mixer_capture_floors(mut im, d_off, true, 1000)
+        assert !im.privacy.voice_was_direct[0]
+        sync_mixer_capture_floors(mut im, d, true, 240000)
+        assert im.privacy.voice_was_direct[0] && im.privacy.voice_capture_floor[0] == 240000
+        im.cursor = 240000
+        source_voice_block(mut im, 0, d, ports, true, false, false, false, .None)?
+        assert !im.voices[0].audible
+        let idle_cf = IdleMeter { mix: .Some(im), active: true }
+        clear_idle_meters(mut idle_cf, d, 250000)
+        assert idle_cf.mix is .Some(im2) && !im2.privacy.voice_was_direct[0]
+
+        // B5 + B2 remap + rebuild-only-on-audio-change:
+        let air1 = mixer(setup, [], 0)?
+        let air2 = mixer(reord, [], 0)?
+        let idle = IdleMeter {}
+        // Cannot construct a fresh idle mixer when can_remix is false (failed live_remix_with).
+        assert !ensure_idle_mixer(mut idle, reord, [], air1, false)
+        assert idle.mix.is_none()
+        assert ensure_idle_mixer(mut idle, setup, [], air1, true)
+        idle.last_clip[1] = .Some(3u32)
+        idle.last_began[1] = 12345u64
+        // Layout mismatch with can_remix == false is refused instead of returning stale v1 slots.
+        assert !ensure_idle_mixer(mut idle, reord, [], air2, false)
+        // Remixing to reord remaps last_clip/last_began for "bed" from slot 1 to slot 0.
+        idle.needs_remix = true
+        assert ensure_idle_mixer(mut idle, reord, [], air2, true)
+        assert idle.last_clip[0] == .Some(3u32) && idle.last_began[0] == 12345u64 && idle.last_clip[1].is_none()
+        assert !idle.needs_remix
+        // R2b: if remix_with fails on a same-layout edit (invalid pan_law), ensure_idle_mixer returns false.
+        let bad_pan = isocast.proto.from_setup(isocast.proto.setup_patch(reord.raw,
+            isocast.proto.parse_json(r#"{"audio":{"pan_law":"bogus"}}"#)?))?
+        idle.needs_remix = true
+        assert !ensure_idle_mixer(mut idle, bad_pan, [], air2, true)
+        assert idle.needs_remix
+
+        // Empty setup detects mixer_with's dummy Voice {} and never allocates idle.mix.
+        let empty_air = mixer(empty_setup, [], 0)?
+        assert mixer_has_no_sources(empty_air) && !mixer_has_no_sources(air1)
+
+        // Idle metering error (ipc.Shm.Disabled fails publish) disables idle metering instead of failing run_media.
+        let mix1 = mixer(setup, [], 0)?
+        let idle_err = IdleMeter {}
+        step_and_publish_levels(b, mut idle_err, setup, [], [], mut mix1, mut air1, d, [], mut ports, mut shm,
+            true, false, false, false, false, true, 0, 1600, 0, 30)
+        assert idle_err.disabled && idle_err.mix.is_none() && !idle_err.active
+    }
 }

@@ -1020,7 +1020,7 @@ priv fn extra_scene(setup: isocast.proto.Setup, selected: u64, canvas: isocast.p
     .Some(isocast.proto.scene(layout, canvas))
 }
 
-priv struct View { slot: Option<u64> = .None, pattern_slot: Option<u64> = .None, filtered: Option<bool> = .None, starts: Vec<FirstDraw> = [], watch: u64 = 0, monitor: bool = false, width: u32, height: u32, source: str = "", canvas: str = "", stream: bool = false, time_ns: i64 = 0, still: bool = false, temporal_feed: u64 = 0, no_temporal: bool = false }
+priv struct View { slot: Option<u64> = .None, pattern_slot: Option<u64> = .None, filtered: Option<bool> = .None, starts: Vec<FirstDraw> = [], watch: u64 = 0, monitor: bool = false, width: u32, height: u32, fps: u32 = 0, source: str = "", canvas: str = "", stream: bool = false, time_ns: i64 = 0, still: bool = false, temporal_feed: u64 = 0, no_temporal: bool = false }
 
 priv fn view_time(setup: isocast.proto.Setup, id: str, index: u64, view: View, live: Vec<LivePicture>) -> FilterTime {
     if view.slot is .Some(slot) { return filter_time(setup, id, slot, view.starts) }
@@ -1118,30 +1118,52 @@ priv fn layout_scene(setup: isocast.proto.Setup, d: Demand, index: u64, view: Vi
 
 // Drain completed GPU surfaces without stalling on the latest render unless
 // pipelining depth reaches 3 or a hard boundary requires synchronization.
-priv fn finish_one(mut gpu: compositor.Engine, mut enc: Encoder, drain_all: bool)
-    needs { Host, compositor.Compositor, codec.VideoEncoder, Codecs } fails { Fault } {
+priv fn finish_one(mut gpu: compositor.Engine, mut enc: Encoder, mode: FinishMode, mut wait_us: u64)
+    needs { Host, compositor.Compositor, Surfaces, codec.VideoEncoder, Codecs } fails { Fault } {
+    let aliases = if mode is .Quiesce { quiesce_pending(mut gpu, mut enc)? } else { 0u64 }
+    let dropped_here = false
     while enc.pending.front() is .Some(head) {
         let fence_id = head.fence
-        if !drain_all && enc.pending.len() < 3 {
-            let ready = compositor.Compositor.poll_fence(mut gpu, fence_id) ?? fail fault("${Host.label(.Gpu)} fence")
-            if !ready { break }
-        } else {
-            let fence = Host.mark()
-            compositor.Compositor.wait_fence(mut gpu, fence_id) ?? fail fault("${Host.label(.Gpu)} fence")
-            Host.span(10, fence)
+        if fence_id != 0 {
+            if mode is .Pipeline && enc.pending.len() < 3 {
+                let ready = compositor.Compositor.poll_fence(mut gpu, fence_id) ?? fail fault("${Host.label(.Gpu)} fence")
+                if !ready { break }
+            } else {
+                let fence = Host.mark()
+                compositor.Compositor.wait_fence(mut gpu, fence_id) ?? fail fault("${Host.label(.Gpu)} fence")
+                Host.span(10, fence)
+            }
         }
         let .Some(p) = enc.pending.pop_front() else { break }
+        let is_alias = p.token.bank() != enc.bank
+        if is_alias && aliases > 0 { aliases -= 1 }
+        if dropped_here && !bp_first_frame(enc.bp, p.epoch) {
+            drop_picture(mut enc, p.token, p.force)?
+            if can_stop_after_drop(enc, mode, aliases > 0) { break }
+            continue
+        }
         enc.destinations = p.destinations
+        let allow_queue = can_defer_picture(enc, mode, is_alias || aliases > 0)
         let submission = Host.mark()
-        submit(mut enc, p.token, p.pts, p.duration, p.epoch, p.force)?
+        let outcome = submit_live(mut enc, p.token, p.pts, p.duration, p.epoch, p.force, allow_queue, mut wait_us)?
         Host.span(4, submission)
+        if outcome is .Deferred {
+            let held = p
+            held.fence = 0
+            enc.pending.push_front(held)
+            break
+        }
+        if outcome is .Dropped {
+            dropped_here = true
+            if can_stop_after_drop(enc, mode, aliases > 0) { break }
+        }
     }
 }
 
-priv fn finish_pictures(mut gpu: compositor.Engine, mut encs: Vec<Encoder>, drain_all: bool)
-    needs { Host, compositor.Compositor, codec.VideoEncoder, Codecs } fails { Fault } {
+priv fn finish_pictures(mut gpu: compositor.Engine, mut encs: Vec<Encoder>, mode: FinishMode, mut wait_us: u64)
+    needs { Host, compositor.Compositor, Surfaces, codec.VideoEncoder, Codecs } fails { Fault } {
     for enc in mut encs {
-        finish_one(mut gpu, mut enc, drain_all)?
+        finish_one(mut gpu, mut enc, mode, mut wait_us)?
     }
 }
 
@@ -1228,11 +1250,16 @@ priv fn render_batch(b: Bridge, mut warnings: RenderWarnings, mut gpu: composito
             let pts = enc.next_pts
             enc.last_pts = pts
             enc.next_pts += duration
-            if result.fence != 0 && !force {
+            if (result.fence != 0 || !enc.pending.is_empty()) && !force {
                 enc.pending.push_back(Picture { token, pts, duration, epoch: scene.epoch, fence: result.fence, force: forced == enc.session, destinations: enc.destinations })
             } else {
+                if !enc.pending.is_empty() {
+                    let saved_dest = enc.destinations
+                    finish_one(mut gpu, mut enc, .Drain, mut warnings.bp_wait_us)?
+                    enc.destinations = saved_dest
+                }
                 let submission = Host.mark()
-                submit(mut enc, token, pts, duration, scene.epoch, force || forced == enc.session)?
+                submit_or_drop(mut enc, token, pts, duration, scene.epoch, force || forced == enc.session, mut warnings.bp_wait_us)?
                 Host.span(4, submission)
             }
         }

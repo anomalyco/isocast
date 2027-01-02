@@ -7,6 +7,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <pthread.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -18,8 +21,9 @@
 /* Flat C ABI. No pointers into a Blood call survive submission. */
 enum { INVALID = -1, DISABLED = -2, SHADER = -3, STALE = -4, FAULT = -5, FORMAT = -6 };
 enum { ENGINES = 16, DEPTH = 16, PAGE_DRAWS = 256, LAYERS = 2048, OUTPUTS = 32, MAX_AUX_SURFACES = 512, MAX_DELAY_SLOTS = 1280, CACHE_LIMIT = 64 << 20 };
-enum { STILLS = 128, STILL_LIMIT = 512 << 20 };
+enum { STILLS = 128, STILL_LIMIT = 512 << 20, POOLED = 32, POOL_LIMIT = 256 << 20 };
 enum { BGRA = 0, HALF = 2, NV12 = 3, P010 = 4 };
+enum { BLEND_VARIANTS = 8, PACK_VARIANTS = 3 };
 /* Blood schedules all dependencies and lifetimes. A pass owns exactly
  * width x height valid pixels, regardless of the backing slot capacity. */
 typedef struct {
@@ -108,7 +112,8 @@ _Static_assert(sizeof(Draw) == 124 && sizeof(Draw) <= 128 && sizeof(Pack) == 52 
     F(CreateImage) F(DestroyImage) F(GetImageMemoryRequirements) F(BindImageMemory) \
     F(CreateImageView) F(DestroyImageView) F(CreateSampler) F(DestroySampler) \
     F(CreateBuffer) F(DestroyBuffer) F(GetBufferMemoryRequirements) F(BindBufferMemory) \
-    F(AllocateMemory) F(FreeMemory) F(MapMemory) F(UnmapMemory) F(CreateShaderModule) F(DestroyShaderModule) \
+    F(AllocateMemory) F(FreeMemory) F(MapMemory) F(UnmapMemory) F(InvalidateMappedMemoryRanges) \
+    F(CreateShaderModule) F(DestroyShaderModule) \
     F(CreatePipelineCache) F(DestroyPipelineCache) F(GetPipelineCacheData) F(CreatePipelineLayout) \
     F(DestroyPipelineLayout) F(CreateGraphicsPipelines) F(CreateComputePipelines) F(DestroyPipeline) \
     F(CreateDescriptorSetLayout) F(DestroyDescriptorSetLayout) F(CreateDescriptorPool) \
@@ -151,6 +156,7 @@ typedef struct {
     VkDeviceMemory memory;
     VkDeviceSize size;
     void *host;
+    bool noncoherent;
 } Buffer;
 
 typedef struct {
@@ -174,6 +180,14 @@ typedef struct {
     unsigned users;
     uint64_t last_use;
 } Still;
+
+/* Idle, fence-retired Vulkan buffers for memfd outputs, keyed by exact
+ * requested VkBuffer size and memory mode. */
+typedef struct {
+    Buffer buffer;
+    uint64_t req_size, last_use;
+    unsigned mode;
+} Pooled;
 
 typedef struct {
     const BloodDmaSurface *lease;
@@ -221,11 +235,11 @@ typedef struct {
     VkCommandPool commands;
     VkDescriptorSetLayout sets[2];
     VkPipelineLayout layouts[2];
-    VkShaderModule vert, frag;
+    VkShaderModule vert, frag, comp;
     VkPipelineCache cache;
-    bool cache_dirty;
+    bool cache_dirty, soft_spec;
     char cache_path[PATH_MAX];
-    VkPipeline blends[2][7], pack;
+    VkPipeline blends[BLEND_VARIANTS][7], pack[PACK_VARIANTS];
     VkSampler sampler;
     Buffer dummy;
     Canvas filters[3], blank, delays[MAX_DELAY_SLOTS];
@@ -238,6 +252,8 @@ typedef struct {
     unsigned next_export;
     Still stills[STILLS];
     uint64_t still_clock;
+    Pooled pool[POOLED];
+    uint64_t pool_clock;
     Frame frames[DEPTH];
 } Engine;
 
@@ -514,12 +530,16 @@ static int pipeline_layout(Engine *e, unsigned pack) {
     return vkCreatePipelineLayout(e->device, &ci, NULL, &e->layouts[pack]) ? FAULT : 0;
 }
 
-static int ensure_blend(Engine *e, unsigned i, uint32_t resample) {
-    if (i >= 7 || resample > 1u) return FAULT;
-    if (e->blends[resample][i]) return 0;
-    VkSpecializationMapEntry spec_entry = { .constantID = 0, .offset = 0, .size = sizeof(resample) };
-    VkSpecializationInfo spec = { .mapEntryCount = 1, .pMapEntries = &spec_entry,
-        .dataSize = sizeof(resample), .pData = &resample };
+static int ensure_blend(Engine *e, unsigned i, uint32_t variant) {
+    if (i >= 7 || variant >= BLEND_VARIANTS) return FAULT;
+    if (e->blends[variant][i]) return 0;
+    /* 0: general, 1: general+resample, 2..7: CPU-only LAYER_MODE 1..6. */
+    uint32_t data[3] = { variant == 1u ? 1u : 0u, variant >= 2u ? variant - 1u : 0u, e->soft_spec ? 1u : 0u };
+    VkSpecializationMapEntry spec_entries[3] = {
+        { 0, 0, sizeof(uint32_t) }, { 1, sizeof(uint32_t), sizeof(uint32_t) }, { 2, 2 * sizeof(uint32_t), sizeof(uint32_t) }
+    };
+    VkSpecializationInfo spec = { .mapEntryCount = e->soft_spec ? 3u : 1u, .pMapEntries = spec_entries,
+        .dataSize = (e->soft_spec ? 3u : 1u) * sizeof(uint32_t), .pData = data };
     VkPipelineShaderStageCreateInfo stages[2] = {
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
           .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = e->vert, .pName = "main" },
@@ -574,33 +594,53 @@ static int ensure_blend(Engine *e, unsigned i, uint32_t resample) {
         .pNext = &rendering, .stageCount = 2, .pStages = stages, .pVertexInputState = &vertex,
         .pInputAssemblyState = &assembly, .pViewportState = &viewport, .pRasterizationState = &raster,
         .pMultisampleState = &ms, .pColorBlendState = &blend, .pDynamicState = &dyn, .layout = e->layouts[0] };
-    if (vkCreateGraphicsPipelines(e->device, e->cache, 1, &ci, NULL, &e->blends[resample][i])) return FAULT;
+    if (vkCreateGraphicsPipelines(e->device, e->cache, 1, &ci, NULL, &e->blends[variant][i])) return FAULT;
+    e->cache_dirty = true;
+    return 0;
+}
+
+static int ensure_pack(Engine *e, uint32_t mode) {
+    if (mode >= PACK_VARIANTS) return FAULT;
+    if (e->pack[mode]) return 0;
+    VkSpecializationMapEntry entry = { 0, 0, sizeof(mode) };
+    VkSpecializationInfo spec = { .mapEntryCount = 1, .pMapEntries = &entry,
+        .dataSize = sizeof(mode), .pData = &mode };
+    VkPipelineShaderStageCreateInfo stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = e->comp, .pName = "main",
+        .pSpecializationInfo = mode ? &spec : NULL };
+    VkComputePipelineCreateInfo compute = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .layout = e->layouts[1], .stage = stage };
+    if (vkCreateComputePipelines(e->device, e->cache, 1, &compute, NULL, &e->pack[mode])) return FAULT;
     e->cache_dirty = true;
     return 0;
 }
 
 static int build(Engine *e, const char *dir, const char *path) {
-    VkShaderModule comp = VK_NULL_HANDLE;
+    /* Mesa < 25 lavapipe (22.3 reports driverVersion 0.0.1) predicates dynamic
+     * branches instead of skipping them. Specialize common draws and 1:1 packs
+     * there; hardware GPUs and Mesa 25+ keep the single general shader. */
+    e->soft_spec = e->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU &&
+        e->props.vendorID == VK_VENDOR_ID_MESA &&
+        VK_API_VERSION_MAJOR(e->props.driverVersion) < 25u;
     strcpy(e->cache_path, path);
     int rc = cache_open(e, path, &e->cache);
     if (!rc) rc = shader(e, dir, "/layer.vert.spv", &e->vert);
     if (!rc) rc = shader(e, dir, "/layer.frag.spv", &e->frag);
-    if (!rc) rc = shader(e, dir, "/pack.comp.spv", &comp);
+    if (!rc) rc = shader(e, dir, "/pack.comp.spv", &e->comp);
     if (!rc && (pipeline_layout(e, 0) || pipeline_layout(e, 1))) rc = FAULT;
-    if (!rc) {
-        VkPipelineShaderStageCreateInfo stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-            .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = comp, .pName = "main" };
-        VkComputePipelineCreateInfo compute = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            .layout = e->layouts[1], .stage = stage };
-        if (vkCreateComputePipelines(e->device, e->cache, 1, &compute, NULL, &e->pack)) rc = FAULT;
-    }
+    if (!rc) rc = ensure_pack(e, e->soft_spec ? 1u : 0u);
     /* Compile only the normal blend pipeline eagerly; software drivers such
      * as lavapipe re-lower layer.frag per blend pipeline (~167 ms each, ~1.2 s
-     * for all 7). Keeping one full normal pipeline lets the engine's blank
-     * warm-up draw JIT it before recording starts; blends 1..6 build on use. */
-    if (!rc) rc = ensure_blend(e, 0, 0u);
+     * for all 7). On old Mesa lavapipe, build the five common normal-blend
+     * variants up front so the first live frame does not pay SPIR-V lowering. */
+    if (!rc) {
+        if (e->soft_spec) {
+            for (uint32_t v = 2u; v <= 6u && !rc; ++v) rc = ensure_blend(e, 0, v);
+        } else {
+            rc = ensure_blend(e, 0, 0u);
+        }
+    }
     if (!rc) { cache_save(e, e->cache_path, e->cache); e->cache_dirty = false; }
-    vkDestroyShaderModule(e->device, comp, NULL);
     return rc;
 }
 
@@ -621,14 +661,35 @@ static void buffer_drop(Engine *e, Buffer *b) {
  * importer must use identical buffer creation parameters, allocation size
  * and memory type. Both choose the first compatible device-local type.
  * PRIME instead supplies its own memory-type mask via fd properties. */
-static int buffer_make(Engine *e, Buffer *b, uint64_t size, VkExternalMemoryHandleTypeFlagBits type, int fd, bool host) {
+static bool pool_clear(Engine *e) {
+    bool freed = false;
+    for (unsigned i = 0; i < POOLED; ++i) {
+        if (!e->pool[i].buffer.buffer) continue;
+        buffer_drop(e, &e->pool[i].buffer);
+        e->pool[i] = (Pooled){0};
+        freed = true;
+    }
+    return freed;
+}
+
+static VkResult alloc_memory(Engine *e, const VkMemoryAllocateInfo *info, VkDeviceMemory *out) {
+    VkResult rc = vkAllocateMemory(e->device, info, NULL, out);
+    if (rc && pool_clear(e)) rc = vkAllocateMemory(e->device, info, NULL, out);
+    return rc;
+}
+
+enum { MEM_GPU, MEM_HOST, MEM_READBACK };
+
+static int buffer_make(Engine *e, Buffer *b, uint64_t size, VkExternalMemoryHandleTypeFlagBits type, int fd, unsigned mode) {
+    bool host = mode != MEM_GPU;
     if (!size || size > e->props.limits.maxStorageBufferRange) return FORMAT;
     VkExternalMemoryBufferCreateInfo external = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
         .handleTypes = type };
     VkBufferCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = type ? &external : NULL,
         .size = size, .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT };
     if (!type) ci.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (vkCreateBuffer(e->device, &ci, NULL, &b->buffer)) return FAULT;
+    if (vkCreateBuffer(e->device, &ci, NULL, &b->buffer) &&
+        (!pool_clear(e) || vkCreateBuffer(e->device, &ci, NULL, &b->buffer))) return FAULT;
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(e->device, b->buffer, &req);
     uint32_t mask = req.memoryTypeBits;
@@ -640,6 +701,13 @@ static int buffer_make(Engine *e, Buffer *b, uint64_t size, VkExternalMemoryHand
     VkMemoryPropertyFlags flags = !host ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT :
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     uint32_t index = memory_type(e, mask, host ? flags | VK_MEMORY_PROPERTY_HOST_CACHED_BIT : flags);
+    /* Non-LLC Intel iGPUs on i915 (MTL/ARL) expose cached memory only without
+     * HOST_COHERENT; prefer it for output readback over write-combining reads. */
+    bool noncoherent = false;
+    if (mode == MEM_READBACK && index == UINT32_MAX) {
+        index = memory_type(e, mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        noncoherent = index != UINT32_MAX;
+    }
     if (host && index == UINT32_MAX) index = memory_type(e, mask, flags);
     if (index == UINT32_MAX && type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
         index = memory_type(e, mask, 0);
@@ -658,14 +726,55 @@ static int buffer_make(Engine *e, Buffer *b, uint64_t size, VkExternalMemoryHand
     } else if (type) {
         alloc.pNext = &give;
     }
-    if (vkAllocateMemory(e->device, &alloc, NULL, &b->memory)) {
+    if (alloc_memory(e, &alloc, &b->memory)) {
         if (take.fd >= 0) close(take.fd);
         return FAULT;
     }
     b->size = alloc.allocationSize;
+    b->noncoherent = noncoherent;
     if (vkBindBufferMemory(e->device, b->buffer, b->memory, 0)) return FAULT;
-    if (host && vkMapMemory(e->device, b->memory, 0, VK_WHOLE_SIZE, 0, &b->host)) return FAULT;
+    if (host && vkMapMemory(e->device, b->memory, 0, VK_WHOLE_SIZE, 0, &b->host) &&
+        (!pool_clear(e) || vkMapMemory(e->device, b->memory, 0, VK_WHOLE_SIZE, 0, &b->host))) return FAULT;
     return 0;
+}
+
+static int pool_take(Engine *e, Buffer *b, uint64_t size, unsigned mode) {
+    for (unsigned i = 0; i < POOLED; ++i) {
+        Pooled *p = &e->pool[i];
+        if (p->buffer.buffer && p->req_size == size && p->mode == mode) {
+            *b = p->buffer;
+            *p = (Pooled){0};
+            return 0;
+        }
+    }
+    return buffer_make(e, b, size, 0, -1, mode);
+}
+
+/* pack.comp overwrites every active pixel byte and transfer_rows copies only
+ * active pixel bytes, so retired output buffers can be reused without zeroing. */
+static void pool_put(Engine *e, Buffer *b, uint64_t size, unsigned mode) {
+    if (!b->buffer) return;
+    if (!b->memory || (mode != MEM_GPU && !b->host) || b->size > POOL_LIMIT) {
+        buffer_drop(e, b);
+        return;
+    }
+    Pooled *slot = NULL;
+    for (;;) {
+        Pooled *oldest = NULL;
+        VkDeviceSize bytes = b->size;
+        for (unsigned i = 0; i < POOLED; ++i) {
+            Pooled *p = &e->pool[i];
+            bytes += p->buffer.size;
+            if (!p->buffer.buffer) slot = p;
+            else if (!oldest || p->last_use < oldest->last_use) oldest = p;
+        }
+        if (slot && bytes <= POOL_LIMIT) break;
+        if (!oldest) { buffer_drop(e, b); return; }
+        buffer_drop(e, &oldest->buffer);
+        *oldest = (Pooled){0};
+    }
+    *slot = (Pooled){ .buffer = *b, .req_size = size, .last_use = ++e->pool_clock, .mode = mode };
+    *b = (Buffer){0};
 }
 
 static uint32_t fourcc(uint32_t format) {
@@ -733,7 +842,7 @@ static int export_surface(Engine *e, uint64_t token, uint32_t w, uint32_t h, uin
     uint32_t planes = format >= NV12 ? 2 : 1;
     uint64_t bytes = (uint64_t)pitch * (h + (planes == 2 ? h / 2 : 0));
     Buffer b = {0};
-    int rc = buffer_make(e, &b, (bytes + 65535) & ~UINT64_C(65535), type, -1, false);
+    int rc = buffer_make(e, &b, (bytes + 65535) & ~UINT64_C(65535), type, -1, MEM_GPU);
     if (!rc) {
         VkMemoryGetFdInfoKHR query = { .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
             .memory = b.memory, .handleType = type };
@@ -777,7 +886,16 @@ static Buffer *transfer_buffer(Surface *s, unsigned i) {
 /* Registry-created slots are already mapped. Imported memfds may be
  * unsealed: use positioned I/O so a producer truncating one cannot SIGBUS
  * the renderer. Only active pixel bytes, never padding, cross this boundary. */
-static int transfer_rows(Surface *s) {
+static int transfer_rows(Engine *e, Surface *s) {
+    if (s->output) {
+        for (unsigned j = 0; j < 2 && s->planes[j].buffer; ++j) {
+            Buffer *tb = s->staging[j].buffer ? &s->staging[j] : &s->planes[j];
+            if (!tb->noncoherent) continue;
+            VkMappedMemoryRange range = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                .memory = tb->memory, .offset = 0, .size = VK_WHOLE_SIZE };
+            if (vkInvalidateMappedMemoryRanges(e->device, 1, &range)) return FAULT;
+        }
+    }
     const BloodDmaSurface *v = s->lease;
     const BloodDmaImport *im = &v->image;
     uint32_t row = im->width * (im->fourcc == BLOOD_DRM_NV12 ? 1 : im->fourcc == BLOOD_DRM_P010 ? 2 :
@@ -930,28 +1048,41 @@ static int acquire(Engine *e, Frame *f, uint64_t token, uint32_t w, uint32_t h, 
         int rc;
         if (memfd) {
             bool discrete = e->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-            rc = buffer_make(e, &s->planes[i], v->sizes[i], 0, -1, !discrete);
-            if (!rc && discrete) rc = buffer_make(e, &s->staging[i], v->sizes[i], 0, -1, true);
+            if (output) {
+                rc = pool_take(e, &s->planes[i], v->sizes[i], discrete ? MEM_GPU : MEM_READBACK);
+                if (!rc && discrete) rc = pool_take(e, &s->staging[i], v->sizes[i], MEM_READBACK);
+            } else {
+                rc = buffer_make(e, &s->planes[i], v->sizes[i], 0, -1, discrete ? MEM_GPU : MEM_HOST);
+                if (!rc && discrete) rc = buffer_make(e, &s->staging[i], v->sizes[i], 0, -1, MEM_HOST);
+            }
         } else {
             if (p.opaque_size ? !e->stats.opaque : !e->stats.dma) return FORMAT;
             rc = buffer_make(e, &s->planes[i], v->sizes[i], p.opaque_size ?
-                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, p.fd, false);
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, p.fd, MEM_GPU);
         }
         if (rc) return rc;
     }
     *out = s;
-    return s->software && !output ? transfer_rows(s) : 0;
+    return s->software && !output ? transfer_rows(e, s) : 0;
 }
 
 static int release_surfaces(Engine *e, Frame *f, bool publish) {
     int rc = 0;
     for (unsigned i = 0; i < f->count; ++i) {
         Surface *s = &f->surfaces[i];
-        if (publish && s->output && s->software && transfer_rows(s)) rc = FAULT;
+        bool copy_ok = true;
+        if (publish && s->output && s->software && transfer_rows(e, s)) { rc = FAULT; copy_ok = false; }
         if (s->owned) --s->owned->users;
         else if (s->cached) {
             --s->cached->users;
             if (s->staging[0].buffer) buffer_drop(e, &s->staging[0]);
+        } else if (publish && copy_ok && s->output && s->software) {
+            bool discrete = e->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+            for (unsigned j = 0; j < 2; ++j) {
+                uint64_t sz = s->lease->sizes[j];
+                pool_put(e, &s->planes[j], sz, discrete ? MEM_GPU : MEM_READBACK);
+                pool_put(e, &s->staging[j], sz, MEM_READBACK);
+            }
         } else for (unsigned j = 0; j < 2; ++j) {
             buffer_drop(e, &s->planes[j]);
             buffer_drop(e, &s->staging[j]);
@@ -1036,14 +1167,15 @@ static int resize_canvas_fmt(Engine *e, Canvas *f, uint32_t w, uint32_t h, VkFor
         .format = fmt, .extent = { w, h, 1 }, .mipLevels = 1, .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
         .usage = usage };
-    if (vkCreateImage(e->device, &ci, NULL, &f->canvas)) return FAULT;
+    if (vkCreateImage(e->device, &ci, NULL, &f->canvas) &&
+        (!pool_clear(e) || vkCreateImage(e->device, &ci, NULL, &f->canvas))) return FAULT;
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(e->device, f->canvas, &req);
     uint32_t index = memory_type(e, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
     if (index == UINT32_MAX) return FAULT;
     VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .memoryTypeIndex = index, .allocationSize = req.size };
-    if (vkAllocateMemory(e->device, &alloc, NULL, &f->memory) ||
+    if (alloc_memory(e, &alloc, &f->memory) ||
         vkBindImageMemory(e->device, f->canvas, f->memory, 0)) return FAULT;
     VkImageViewCreateInfo view = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = f->canvas,
         .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = ci.format,
@@ -1129,8 +1261,9 @@ static int open_page(Engine *e, Frame *f, DrawPage **link) {
             .maxSets = PAGE_DRAWS + OUTPUTS, .poolSizeCount = 2, .pPoolSizes = sizes };
         *link = calloc(1, sizeof(DrawPage));
         if (!*link) return FAULT;
-        if (buffer_make(e, &(*link)->effects, PAGE_DRAWS * sizeof(LayerEffects), 0, -1, true) ||
-            vkCreateDescriptorPool(e->device, &info, NULL, &(*link)->pool)) {
+        if (buffer_make(e, &(*link)->effects, PAGE_DRAWS * sizeof(LayerEffects), 0, -1, MEM_HOST) ||
+            (vkCreateDescriptorPool(e->device, &info, NULL, &(*link)->pool) &&
+             (!pool_clear(e) || vkCreateDescriptorPool(e->device, &info, NULL, &(*link)->pool)))) {
             free_pages(e, link);
             return FAULT;
         }
@@ -1147,7 +1280,7 @@ static int init_frames(Engine *e) {
     if (vkCreateCommandPool(e->device, &commands, NULL, &e->commands)) return FAULT;
     VkSamplerCreateInfo sampler = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
     if (vkCreateSampler(e->device, &sampler, NULL, &e->sampler)) return FAULT;
-    if (buffer_make(e, &e->dummy, 4, 0, -1, true)) return FAULT;
+    if (buffer_make(e, &e->dummy, 4, 0, -1, MEM_HOST)) return FAULT;
     memset(e->dummy.host, 0, 4);
     VkCommandBufferAllocateInfo cmd = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = e->commands, .commandBufferCount = 1, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY };
@@ -1238,9 +1371,16 @@ static int draw(Engine *e, Frame *f, Draw *d, const LayerEffects *fx, unsigned b
     if (d->flags & (63u | 128u | 512u | 1024u | 2048u | 4096u))
         ((LayerEffects *)f->page->effects.host)[d->fx_index] = *fx;
     if (bind_set(e, f, src, 0, input, base)) return FAULT;
-    uint32_t resample = ((d->flags & 4096u) == 0u && ((d->flags >> 14u) & 7u) != 0u) ? 1u : 0u;
-    if (ensure_blend(e, blend, resample)) return FAULT;
-    vkCmdBindPipeline(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, e->blends[resample][blend]);
+    uint32_t variant = ((d->flags & 4096u) == 0u && ((d->flags >> 14u) & 7u) != 0u) ? 1u : 0u;
+    if (e->soft_spec && !variant) {
+        if (d->flags & 4096u) variant = 7u;
+        else if ((d->flags & 3839u) == 0u && d->radius <= 0.0f) {
+            if (d->kind <= 2u) variant = 2u + d->kind;
+            else if (d->kind == 5u) variant = 5u;
+        } else if (d->kind != 5u || (d->flags & 1024u)) variant = 6u;
+    }
+    if (ensure_blend(e, blend, variant)) return FAULT;
+    vkCmdBindPipeline(f->cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, e->blends[variant][blend]);
     vkCmdPushConstants(f->cmd, e->layouts[0], DRAW_STAGES, 0, sizeof(*d), d);
     vkCmdDraw(f->cmd, 4, 1, 0, 0);
     return 0;
@@ -1256,6 +1396,22 @@ static int compose(Engine *e, Frame *f, const Header *h, const Layer *layers, si
         /* Valid unused bindings for non-filtered draws. */
         begin_canvas(f, &e->blank, 1, 1, NULL, false);
         end_canvas(f, &e->blank, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        if (e->soft_spec) {
+            /* JIT the eager normal-blend variants during the initial warm-up
+             * submit (into f->main before its CLEAR) rather than on frame 0. */
+            static const uint32_t kinds[4] = { 1u, 2u, 5u, 0u };
+            static const uint32_t flags[4] = { 0u, 0u, 0u, 4u };
+            begin_canvas(f, &f->main, 1, 1, NULL, false);
+            for (unsigned k = 0; k < 4; ++k) {
+                uint32_t dim = kinds[k] == 2u ? 2u : 1u;
+                Draw w = { .dst = { 0, 0, 1, 1 }, .crop = { 0, 0, 1, 1 }, .canvas = { 1, 1 },
+                    .kind = kinds[k], .width = dim, .height = dim };
+                LayerEffects fx = { .flags = flags[k] };
+                int rc = draw(e, f, &w, &fx, 0, NULL, &e->blank, &e->blank);
+                if (rc) return rc;
+            }
+            vkCmdEndRendering(f->cmd);
+        }
     }
     for (size_t i = 0; i < count; ++i) {
         const Layer *l = &layers[i];
@@ -1457,9 +1613,17 @@ static int record(Engine *e, Frame *f, const Header *h, const Layer *layers, siz
     rc = compose(e, f, h, layers, nl, src, masks, stages, stage_count, aux);
     free_pages(e, &f->page->next);
     if (rc) goto done;
-    vkCmdBindPipeline(f->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, e->pack);
+    uint32_t bound_pack = PACK_VARIANTS;
     for (size_t i = 0; i < no; ++i) {
         const Output *o = &outputs[i];
+        uint32_t pmode = 0u;
+        if (e->soft_spec && o->width == h->width && o->height == h->height)
+            pmode = o->format == NV12 ? 1u : o->format == BGRA ? 2u : 0u;
+        if (pmode != bound_pack) {
+            if (ensure_pack(e, pmode)) { rc = FAULT; goto done; }
+            vkCmdBindPipeline(f->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, e->pack[pmode]);
+            bound_pack = pmode;
+        }
         Pack p = { o->width, o->height, o->format, o->matrix, o->range, o->site, o->transfer,
                    o->filter, o->key, surface_layout(dst[i]) };
         if (bind_set(e, f, dst[i], 1, &f->main, &e->blank)) { rc = FAULT; goto done; }
@@ -1625,14 +1789,16 @@ static void destroy(Engine *e) {
         for (unsigned i = 0; i < MAX_DELAY_SLOTS; ++i) drop_canvas(e, &e->delays[i]);
         for (unsigned i = 0; i < OUTPUTS; ++i) drop_export(e, &e->exports[i]);
         for (unsigned i = 0; i < STILLS; ++i) drop_still(e, &e->stills[i]);
+        (void)pool_clear(e);
         buffer_drop(e, &e->dummy);
         vkDestroySampler(e->device, e->sampler, NULL);
-        vkDestroyPipeline(e->device, e->pack, NULL);
+        for (unsigned p = 0; p < PACK_VARIANTS; ++p) vkDestroyPipeline(e->device, e->pack[p], NULL);
         if (e->cache && e->cache_dirty) cache_save(e, e->cache_path, e->cache);
-        for (unsigned r = 0; r < 2; ++r)
+        for (unsigned r = 0; r < BLEND_VARIANTS; ++r)
             for (unsigned i = 0; i < 7; ++i) vkDestroyPipeline(e->device, e->blends[r][i], NULL);
         vkDestroyShaderModule(e->device, e->vert, NULL);
         vkDestroyShaderModule(e->device, e->frag, NULL);
+        vkDestroyShaderModule(e->device, e->comp, NULL);
         vkDestroyPipelineCache(e->device, e->cache, NULL);
         for (unsigned i = 0; i < 2; ++i) {
             vkDestroyPipelineLayout(e->device, e->layouts[i], NULL);
@@ -1642,6 +1808,8 @@ static void destroy(Engine *e) {
     }
     free(e);
 }
+
+static int open_engines;
 
 int32_t blood_vk_open(uint32_t depth, const uint8_t *dir, size_t nd, const uint8_t *cache, size_t nc,
                       uint32_t *id, uint32_t *gen) {
@@ -1666,6 +1834,7 @@ int32_t blood_vk_open(uint32_t depth, const uint8_t *dir, size_t nd, const uint8
             s->engine = e;
             *id = i;
             *gen = ++s->gen;
+            __atomic_add_fetch(&open_engines, 1, __ATOMIC_SEQ_CST);
             return unlock(i, 0);
         }
         unlock(i, 0);
@@ -1679,5 +1848,13 @@ int32_t blood_vk_close(uint32_t id, uint32_t gen) {
     if (!e) return STALE;
     slots[id].engine = NULL;
     destroy(e);
-    return unlock(id, 0);
+    int rc = unlock(id, 0);
+    int left = __atomic_sub_fetch(&open_engines, 1, __ATOMIC_SEQ_CST);
+    (void)left;
+#ifdef __GLIBC__
+    /* Release freed per-thread arena heaps (e.g. driver/LLVM shader buffers)
+     * so repeated engine restarts across worker-pool threads do not retain RSS. */
+    if (!left) (void)malloc_trim(0);
+#endif
+    return rc;
 }
