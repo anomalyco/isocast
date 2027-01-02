@@ -66,7 +66,7 @@ priv fn extra_config(setup: isocast.proto.Setup, view: View, rate: mediatime.Rat
 }
 
 priv fn open_outputs(setup: isocast.proto.Setup, rate: mediatime.Rate, require_hw: bool, gpu_caps: compositor.BackendCaps,
-    b: Bridge, cfg: Settings, mut route: Router, mut encs: Vec<Encoder>, mut log: str)
+    want_rec: bool, b: Bridge, cfg: Settings, mut route: Router, mut encs: Vec<Encoder>, mut log: str)
     -> (Vec<View>, codec.Capabilities) needs { Host, codec.VideoEncoder, Codecs, Surfaces, typeset.Typeset, reactor.Reactor } fails { Fault } {
     let hardware = codec.VideoEncoder.capabilities() ?? fail fault("${Host.label(.Video)} discovery")
     let software = hardware.video.is_empty() && !require_hw
@@ -74,11 +74,32 @@ priv fn open_outputs(setup: isocast.proto.Setup, rate: mediatime.Rate, require_h
     let fallback_iso = fit_iso_size(setup.canvas.width, setup.canvas.height, iso_lim)
     let program = video_config(setup, false, rate)
     let id = subscribe(mut route, program, PROGRAM)?
-    let first = encoder_at(program, id, sink_bank(PROGRAM), false, software)?
+    let first = deferred_encoder(program, id, sink_bank(PROGRAM), false, software)?
     encs.push_linear(move first)
-    if (try open_live_encoder(b, setup, video_config(setup, true, rate), id, software, mut route, mut encs, mut log)) is .Err(e) {
+    // Open PROGRAM before STREAM/replay on a cold recording start so an
+    // optional replay pre-warm cannot steal the last hardware encoder slot.
+    if want_rec && setup.recording.enabled {
+        set_windows_encoder_role(false)
+        materialize_encoder(mut encs[0])?
+    }
+    let live_log = ""
+    if (try open_live_encoder(b, setup, video_config(setup, true, rate), id, software, mut route, mut encs, mut live_log)) is .Err(e) {
         note_startup_stream_open_failed(b, 0u64, "main", e.message)
     }
+    if encs[0].deferred && route.stream == id {
+        set_windows_encoder_role(false)
+        if (try materialize_encoder(mut encs[0])) is .Err(e) {
+            let _ = route.hub.unsubscribe(STREAM)
+            route.stream = 0
+            live_log = ""
+            if setup.stream.enabled {
+                note_startup_stream_open_failed(b, 0u64, "main", e.message)
+            } else {
+                warning_notice(b, "could not prepare the live encoder before recording: ${e.message}")
+            }
+        }
+    }
+    if !live_log.is_empty() { log.push(live_log) }
     let iso = setup.recording.iso
     let ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
     let extra: Vec<View> = []
@@ -114,8 +135,14 @@ priv fn open_outputs(setup: isocast.proto.Setup, rate: mediatime.Rate, require_h
     if extra.len() >= MAX_FILES { fail fault("too many outputs") }
     for i in 0..extra.len() {
         let sink_id = EXTRA + i
-        let e = open_iso_with_fallback(b, mut route, setup, mut extra[i], fallback_iso,
-            sink_id, sink_bank(sink_id), rate, software)?
+        let e = if want_rec {
+            open_iso_with_fallback(b, mut route, setup, mut extra[i], fallback_iso,
+                sink_id, sink_bank(sink_id), rate, software)?
+        } else {
+            let ecfg = extra_config(setup, extra[i], rate)?
+            let esid = subscribe(mut route, ecfg, sink_id)?
+            deferred_encoder(ecfg, esid, sink_bank(sink_id), true, software)?
+        }
         encs.push_linear(move e)
     }
     route.canvas_count = setup.canvases.len()
@@ -450,7 +477,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let enc_caps: Option<codec.Capabilities> = .None
     if full_mode {
         let log = ""
-        let (opened_views, opened_caps) = open_outputs(setup, rate, cfg.require_hw, caps, b, cfg, mut route, mut encs, mut log)?
+        let (opened_views, opened_caps) = open_outputs(setup, rate, cfg.require_hw, caps, init_d.record, b, cfg, mut route, mut encs, mut log)?
         label_encoders(mut encs, opened_views, setup, route)
         views = opened_views
         enc_caps = .Some(opened_caps)
@@ -542,7 +569,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         put_gpu(mut gpu_slot, move gpu)
         match res { .Ok(s) => s, .Err(_) => fail fault("${Host.label(.Gpu)} stats") }
     } else { fail fault("${Host.label(.Gpu)} stats") }
-    timing.info.sessions = route.hub.sessions()
+    timing.info.sessions = open_encoder_count(encs)
     timing.info.archive = initial_stats.pso_warm_loaded != 0
     timing.info.pso_ns = initial_stats.pso_build_ns
     timing.info.priming = mix.delay
@@ -553,7 +580,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     Host.begin_times()
     let step = mediatime.rescale(1, mediatime.TICKS_PER_SEC, fps.to_u64(), .HalfUp, 0) ?? fail fault("warmup rate")
     let targets: Vec<compositor.OutputSpec> = []
-    for enc in mut encs { targets.push(target(mut enc)?) }
+    for enc in mut encs { if !enc.deferred { targets.push(target(mut enc)?) } }
     let warnings = RenderWarnings {}
     let init_variants = cap_warmup_variants(setup_variant_mask(setup), MAX_WARMUP_EXTRA_VARIANTS)
     let blank = compositor.Scene.new(setup.canvas.width, setup.canvas.height, 1)
@@ -571,6 +598,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     Host.span(3, warm)
     timing.info.warmup_us = Host.quantile(3, 100)
     Host.begin_times()
+    report(b, timing, route.lost)
     notice(b, .Ready)
     if b.ready.try_send(fps).is_err() { fail fault("deadline clock unavailable") }
     let clock = mediatime.SlotClock { origin: 0, rate }
@@ -901,13 +929,13 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         }
         if full_mode && !outputs_open {
             let open_log = ""
-            let (opened_views, opened_caps) = open_outputs(setup, rate, cfg.require_hw, caps, b, cfg, mut route, mut encs, mut open_log)?
+            let (opened_views, opened_caps) = open_outputs(setup, rate, cfg.require_hw, caps, d.record, b, cfg, mut route, mut encs, mut open_log)?
             views = opened_views
             label_encoders(mut encs, views, setup, route)
             enc_caps = .Some(opened_caps)
             outputs_open = true
             publish_encoder_parity(b, mut encs, views, route.program, active, d.live, d.portrait_live, session, take, cfg.os == "macos")
-            timing.info.sessions = route.hub.sessions()
+            timing.info.sessions = open_encoder_count(encs)
             if isocast.proto.flag(isocast.proto.get(setup.raw, "developer"), "enabled", false) {
                 b.encoder_log.with { mut text => text = open_log.clone() }
                 let _ = b.disk.try_send(.EncoderLog)
@@ -928,6 +956,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 let warm_targets: Vec<compositor.OutputSpec> = []
                 let warm_err: Option<Fault> = .None
                 for enc in mut encs {
+                    if enc.deferred { continue }
                     match try target(mut enc) {
                         .Ok(t) => warm_targets.push(t),
                         .Err(e) => { warm_err = .Some(e); break },
@@ -1104,6 +1133,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             finish_path(mut screen, b, previous, take)?
             publish_take_captures(b, setup, views, feeds, cap_base, route.program, total, done)
             if done { publish_encoder_parity(b, mut encs, views, route.program, false, d.live, d.portrait_live, session, take, cfg.os == "macos") }
+            timing.info.sessions = open_encoder_count(encs)
             report(b, timing, route.lost)
             end_take_recovery(b, mut rec_state, mut encs, take, frame_no, fps)
             if !enqueue_write(b, .End { split, frames: frame_no, iso_frames }) { fail fault("finalization queue") }
@@ -1118,18 +1148,34 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 .None => codec_iso_limits(setup),
             }
             if gpu_slot.take() is .Some(gpu) {
-                let res = try sync_iso_encoders_for_take(b, mut warnings, mut gpu, caps, iso_lim, mut route, mut encs, mut views, mut feeds,
-                    setup, rate, enc_soft, step, d.epoch)
-                if res.is_ok() {
-                    res = try sync_noncapture_iso_encoders_for_take(b, mut warnings, mut gpu, caps, iso_lim, mut route, mut encs, mut views,
-                        setup, mut clips, pic_bank, external, rate, enc_soft, step, d.epoch)
+                let res = try {
+                    sync_iso_encoders_for_take(b, mut warnings, mut gpu, caps, iso_lim, mut route, mut encs, mut views, mut feeds,
+                        setup, rate, enc_soft, step, d.epoch)?
+                    sync_noncapture_iso_encoders_for_take(b, mut warnings, mut gpu, caps, iso_lim, mut route, mut encs, mut views,
+                        setup, mut clips, pic_bank, external, rate, enc_soft, step, d.epoch)?
+                    materialize_recording_encoders(b, cfg, mut warnings, mut gpu, caps, iso_lim, mut route, mut encs, mut views,
+                        setup, rate, enc_soft, step, d.epoch)?
                 }
                 put_gpu(mut gpu_slot, move gpu)
                 if res is .Err(e) {
                     if gpu_rec.enabled && e.device_lost {
                         gpu_loss_enter(b, mut gpu_rec, mut gpu_slot, mut route, mut rec_state, mut encs, mut off, mut tap, mut blend, mut trans, mut extra_trans, mut warmed_variants, active, take, frame_no, fps, d, e.message)?
                         start = false
-                    } else { fail e }
+                    } else {
+                        let lost = windows_gpu_loss_reason(cfg)
+                        if !lost.is_empty() {
+                            win_lost = lost
+                            break
+                        }
+                        if keep_engine_on_start_failure(d) {
+                            session = d.session
+                            start = false
+                            notice(b, start_rejected_notice(e.message))
+                        } else {
+                            win_lost = windows_gpu_loss_or_fail(cfg, e)?
+                            break
+                        }
+                    }
                 }
             }
         }
@@ -1161,6 +1207,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             gpu_rec.prior_in_take = 0
             begin_take_recovery(b, mut rec_state, mut encs, views, setup, route, take, split, d)
             publish_encoder_parity(b, mut encs, views, route.program, true, d.live, d.portrait_live, session, take, cfg.os == "macos")
+            timing.info.sessions = open_encoder_count(encs)
+            report(b, timing, route.lost)
             if !split { notice(b, .Started { origin: due }) }
         }
         if active && d.paused != previous.paused {
@@ -1491,7 +1539,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         if reset_pressure || !route.disk { split_wait_us = 0 }
         let main_stride = program_shed_stride(index, lateness, budget, split_wait_us)
         let skip_program = !protect && main_stride > 1 && index%main_stride != 0
-        let has_main = has_main_output(encs, route.program, d)
+        let has_main = has_main_output(encs, route.disk && route.program, d)
         if reset_pressure || split { iso_late = 0 } else { iso_late += 1 }
         let preview_fps = preview_limit(current, pins.preview)
         let next_view = 0u64
@@ -1507,8 +1555,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             } else { .Some(frame_no) }
             let v_delta = if rec_v { view_frame_ticks(vfps, fps, duration) } else { duration }
             if stalled {
-                if !rec_v || out_slot.is_some() { enc.next_pts += v_delta }
-                if gpu_rec.lost && route.disk && !enc.rec.sink_retired &&
+                if !enc.deferred && (!rec_v || out_slot.is_some()) { enc.next_pts += v_delta }
+                if !enc.deferred && gpu_rec.lost && route.disk && !enc.rec.sink_retired &&
                     ((!enc.iso && enc.session == 1 && route.program) || (rec_v && out_slot.is_some())) {
                     route.lost += 1
                 }
@@ -1558,7 +1606,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                     extra.push(target(mut enc)?)
                 }
                 next_view += 1
-            } else if !stalled && ((enc.session == 1 && route.program && !enc.rec.sink_retired) || main_streaming(d) || main_replaying(d)) {
+            } else if !stalled && main_encoder_wants(enc, route, d) {
                 if skip_program && !enc.bp.force_next {
                     enc.next_pts += duration
                     route.lost += 1
@@ -1780,10 +1828,11 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             .Err(e) => { win_lost = windows_gpu_loss_or_fail(cfg, e)?; break },
         }
         if stats_opt is .Some(stats) {
+            let prev_bufs = timing.info.buffers
             timing.info.buffers = gpu_rec.buffers_base + stats.cmd_buffers_submitted
             gpu_rec.last_buffers = timing.info.buffers
             timing.info.frames += 1
-            Host.gpu(stats.last_gpu_ns)
+            if timing.info.buffers != prev_bufs { Host.gpu(stats.last_gpu_ns) }
         } else if stats_lost {
             tick_lost = true
             gpu_loss_enter(b, mut gpu_rec, mut gpu_slot, mut route, mut rec_state, mut encs, mut off, mut tap, mut blend, mut trans, mut extra_trans, mut warmed_variants, active, take, frame_no, fps, d, "${Host.label(.Gpu)} counters: device lost")?
@@ -1881,7 +1930,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             publish_encoder_parity(b, mut encs, views, route.program, active, d.live || main_replaying(d), d.portrait_live || extra_replaying(d), session, take, cfg.os == "macos")
         }
         Host.span(5, audio_start)
-        if slot%30 == 0 { report(b, timing, route.lost) }
+        if slot%30 == 0 { timing.info.sessions = open_encoder_count(encs); report(b, timing, route.lost) }
         previous = d
     }
     if !win_lost.is_empty() {

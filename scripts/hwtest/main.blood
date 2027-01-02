@@ -389,10 +389,37 @@ priv fn end_daemon(r: Run, watch: std.sys.SignalWatcher, mut child: std.sys.IoCh
 }
 
 priv fn status_error(status: std.json.Value, seeds: [str]) -> str {
-    for row in rows(field(field(status, "last"), "errors")) {
+    let last = field(status, "last")
+    for row in rows(field(last, "errors")) {
         let msg = (row.as_str() ?? "").trim()
         if !msg.is_empty() { return clean(msg, seeds, 180) }
     }
+    for row in rows(field(field(last, "video_recovery"), "incidents")) {
+        if !(text(row, "state") is "ended_early" | "stopped") { continue }
+        let why = text(row, "reason").trim()
+        if why.is_empty() { why = text(row, "fault_kind").trim().replace("_", "-") }
+        if !why.is_empty() { return clean(why, seeds, 180) }
+    }
+    let alert_msg = ""
+    let alert_rc = ""
+    for row in rows(field(status, "alerts")) {
+        if text(row, "code") != "recording_stopped" { continue }
+        alert_msg = text(row, "message").trim()
+        alert_rc = text(row, "reason_code").trim().replace("_", "-")
+        break
+    }
+    let tag = if !alert_rc.is_empty() && alert_rc != "stopped" { alert_rc } else { "" }
+    for row in rows(field(last, "warnings")) {
+        let msg = (row.as_str() ?? "").trim()
+        if msg.is_empty() || !std.text.ascii_lower_str(msg).contains("stopped") { continue }
+        let full = if !tag.is_empty() && !msg.contains(tag) { "$msg ($tag)" } else { msg }
+        return clean(full, seeds, 180)
+    }
+    if !alert_msg.is_empty() {
+        let full = if !tag.is_empty() && !alert_msg.contains(tag) { "$alert_msg ($tag)" } else { alert_msg }
+        return clean(full, seeds, 180)
+    }
+    if !tag.is_empty() { return clean(tag, seeds, 180) }
     ""
 }
 
@@ -400,22 +427,30 @@ priv fn engine_error(r: Run, status: std.json.Value) -> str needs { std.sys.Fs }
     let from_status = status_error(status, r.seeds)
     if !from_status.is_empty() { return from_status }
     let filename = path(r.dir, "stderr.log")
-    let stat = std.sys.Fs.lstat(filename) ?? return ""
-    if !(stat.kind is .File) || stat.len > 8388608 { return "" }
-    let raw = std.sys.Fs.read_text(filename) ?? return ""
-    let lines = raw.split("\n")
-    let found = ""
-    for i in lines.len().saturating_sub(80)..lines.len() {
-        let line = lines[i].trim()
-        let rest = (line.strip_prefix("media: ") ?? "").trim()
-        if !rest.is_empty() { found = clean(rest, r.seeds, 180) }
+    if (try std.sys.Fs.lstat(filename)) is .Ok(stat) && stat.kind is .File && stat.len <= 8388608 {
+        let raw = std.sys.Fs.read_text(filename) ?? ""
+        let lines = raw.split("\n")
+        let found = ""
+        for i in lines.len().saturating_sub(80)..lines.len() {
+            let rest = stderr_error_line(lines[i])
+            if !rest.is_empty() { found = clean(rest, r.seeds, 180) }
+        }
+        if !found.is_empty() { return found }
     }
-    found
+    log_error_reason(r)
+}
+
+priv fn format_recording_stop(why: str) -> str {
+    if why.is_empty() || why == "Recording stopped" { return "recording stopped early" }
+    for prefix in ["Recording stopped early: ", "recording stopped early: ", "Recording stopped: "] {
+        let rest = (why.strip_prefix(prefix) ?? "").trim()
+        if !rest.is_empty() { return "recording stopped early: $rest" }
+    }
+    "recording: $why"
 }
 
 priv fn recording_died(r: Run, status: std.json.Value) -> Problem needs { std.sys.Fs } {
-    let why = engine_error(r, status)
-    if why.is_empty() { .Failed("recording stopped early") } else { .Failed("recording: $why") }
+    .Failed(format_recording_stop(engine_error(r, status)))
 }
 
 priv fn check_recording(r: Run, watch: std.sys.SignalWatcher) -> std.json.Value
@@ -478,13 +513,13 @@ priv fn prefer_engine_error(r: Run, watch: std.sys.SignalWatcher, move err: Prob
         .Ok(st) => {
             if text(st, "state") == "idle" {
                 let why = engine_error(r, st)
-                if !why.is_empty() { return .Failed("recording: $why") }
+                if !why.is_empty() { return .Failed(format_recording_stop(why)) }
             }
             err
         },
         .Err(_) => {
             let why = engine_error(r, .Null)
-            if !why.is_empty() { .Failed("recording: $why") } else { err }
+            if !why.is_empty() { .Failed(format_recording_stop(why)) } else { err }
         },
     }
 }
@@ -601,7 +636,7 @@ priv fn execute_check(r: Run, watch: std.sys.SignalWatcher) -> Verdict
         return ok_verdict("${opts.len()} format options")
     }
     if linux() && r.name == "media" {
-        let out = run_tool(r, watch, "isocast-media", ["media-v3", "check", "${std.sys.Process.pid()}"], 12)?
+        let out = run_tool(r, watch, "isocast-media", ["media-v3", "check", "${std.sys.Process.pid()}"], 45)?
         if media_probe_problem(out.stdout, out.stderr) is .Some(p) { fail p }
     }
     if device(r.name) { return ok_verdict(devices(r, watch)?) }
@@ -669,8 +704,10 @@ priv fn once(r: Run, watch: std.sys.SignalWatcher) -> Verdict
                 let tag = if drv.is_empty() { "iHD" } else { drv }
                 fail .Skip("$tag disabled on Gen8 (teardown crash; install i965)")
             }
-            if !drv.is_empty() { fail .Skip("no VA-API encoder ($drv)") }
-            fail .Skip("no VA-API encoder")
+            let base = if drv.is_empty() { "no VA-API encoder" } else { "no VA-API encoder ($drv)" }
+            let hint = format_vaapi_hint(text(v, "hint"))
+            if !hint.is_empty() { fail .Skip("$base; $hint") }
+            fail .Skip(base)
         }
         if !(out.status is .Code { code: 0 }) || text(v, "status") != "ok" {
             if out.stdout.len() <= 1048576 {

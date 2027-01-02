@@ -447,6 +447,7 @@ priv struct EncRecovery {
     resume_min_epoch: u64 = 0,
     need_session_idr: bool = false,
     revive_deadline: i64 = 0,
+    paused_at: i64 = 0,
     session_recovered_at: i64 = 0,
     pending_fault: Option<PendingFault> = .None,
     last_error: str = "",
@@ -1161,9 +1162,28 @@ priv fn advance_recovery_epoch(mut encs: Vec<Encoder>, epoch: u64) {
     }
 }
 
-priv fn note_recording_resumed(mut encs: Vec<Encoder>) {
+priv fn resume_paused_recovery(mut e: Encoder, now: i64) {
+    let held = if e.rec.paused_at > 0 && now > e.rec.paused_at { now - e.rec.paused_at } else { 0i64 }
+    e.rec.paused_at = 0
+    if held > 0 && e.rec.retry.active {
+        e.rec.retry.detected = e.rec.retry.detected.saturating_add(held)
+    }
+    if e.rec.phase is .AwaitingKey {
+        let fresh = now.saturating_add(rec_attempt_ticks())
+        if e.rec.retry.active && e.rec.retry.attempts > 0 {
+            e.rec.retry.attempt_deadline = fresh
+        } else {
+            e.rec.revive_deadline = fresh
+        }
+        e.bp.force_next = true
+    }
+}
+
+priv fn note_recording_resumed(mut encs: Vec<Encoder>) needs { Host } {
+    let now = ticks()
     for enc in mut encs {
         if enc.rec.rec_needs_resume_pkt { enc.bp.force_next = true }
+        if enc.rec.paused_at != 0 { resume_paused_recovery(mut enc, now) }
     }
 }
 
@@ -1328,6 +1348,7 @@ priv fn begin_take_recovery(
         enc.rec.retired_sent = false
         enc.rec.retire_pending = 0
         enc.rec.config_mismatch = false
+        enc.rec.paused_at = 0
         enc.rec.retry.prior_in_period = 0
         let live_attached = encoder_has_live_consumer(enc, d)
         if !live_attached { enc.rec.pinned_header.clear() }
@@ -1415,7 +1436,7 @@ priv fn arm_encoder_faults(
     let status = Codecs.invalid_session_status()
     let code = if status != 0 { status } else { -2 }
     for enc in mut encs {
-        if !enc.rec.managed { continue }
+        if !enc.rec.managed || enc.deferred { continue }
         let hold = false
         for i in 0..st.faults.len() {
             if !rule_matches(st.faults[i], enc.rec) { continue }
@@ -1522,12 +1543,21 @@ priv fn step_one_encoder(
             e.rec.config_mismatch = false
         }
     }
-    if (e.rec.phase is .Healthy) || (e.rec.phase is .Dead) { return }
+    if (e.rec.phase is .Healthy) || (e.rec.phase is .Dead) { e.rec.paused_at = 0; return }
 
     // Sample the clock per encoder so a slow reopen cannot eat a sibling's deadline.
     let now = ticks()
     let has_rec = encoder_has_rec_consumer(e, active)
     let has_live = encoder_has_live_consumer(e, d)
+    // Recording-only encoders are not fed while paused; hold their retry
+    // window and AwaitingKey deadline until frames resume (or a live consumer
+    // attaches) so pausing cannot burn the retry budget.
+    let paused_rec_only = d.paused && !has_live && !take_ending && !engine_stopping
+    if paused_rec_only {
+        if e.rec.paused_at == 0 { e.rec.paused_at = std.num.max(1i64, now) }
+    } else if e.rec.paused_at != 0 {
+        resume_paused_recovery(mut e, now)
+    }
 
     // 3. Process a newly recorded fault: raise epoch floor FIRST, drain ready
     // prefix on submit faults, then abort/close and release all surfaces.
@@ -1563,7 +1593,7 @@ priv fn step_one_encoder(
     }
 
     // 4. Expire a replacement session that produced no closed IDR within 5 s.
-    if !st.gpu_lost && (e.rec.phase is .AwaitingKey) {
+    if !st.gpu_lost && !paused_rec_only && (e.rec.phase is .AwaitingKey) {
         let deadline = if e.rec.retry.active && e.rec.retry.attempts > 0 { e.rec.retry.attempt_deadline }
             else { e.rec.revive_deadline }
         if deadline > 0 && now >= deadline {
@@ -1609,6 +1639,7 @@ priv fn step_one_encoder(
             }
             return
         }
+        if paused_rec_only { return }
         let admitted = !e.rec.hold_admission && !st.gpu_lost
         match retry_begin(mut e.rec.retry, now, admitted) {
             .Ok(.Some(num)) => {
@@ -1668,7 +1699,7 @@ priv fn step_recovery(
     take_ending: bool, engine_stopping: bool, pulse: bool,
 ) needs { Host, codec.VideoEncoder, Surfaces, Codecs, reactor.Reactor } fails { Fault } {
     for enc in mut encs {
-        if !enc.rec.managed { continue }
+        if !enc.rec.managed || enc.deferred { continue }
         let out_frames = enc_slot_count(enc, frame_no, main_fps)
         enc.rec.last_frame_no = out_frames
         if d.epoch > enc.rec.current_epoch { enc.rec.current_epoch = d.epoch }
