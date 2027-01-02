@@ -186,6 +186,72 @@ priv fn fixed_sources(setup: isocast.proto.Setup, raw: std.json.Value) -> Vec<st
     rows
 }
 
+priv fn replay_canvas_dims(s: isocast.proto.Setup, id: str) -> Option<(u32, u32, u32)> {
+    for cv in s.canvases {
+        if cv.id == id { return .Some((cv.width, cv.height, if cv.fps > 0 { cv.fps } else { s.canvas.fps })) }
+    }
+    .None
+}
+
+priv fn extra_canvas_id_order(s: isocast.proto.Setup) -> Vec<str> {
+    let out: Vec<str> = []
+    for cv in s.canvases {
+        if !cv.id.is_empty() && !out.contains(cv.id) { out.push(cv.id.clone()) }
+    }
+    out
+}
+
+/// Setup edits refused while a replay buffer is running, matching Rust's
+/// `canvas_refusal` and `setup_refusal` in `record/engine.rs`, and also
+/// refusing changes to the ordered list of extra canvases (add, remove, or
+/// reorder) because the running media thread indexes extra canvases by slot.
+pub fn replay_edit_problems(c: Controller, next: isocast.proto.Setup) -> Vec<isocast.proto.Problem> {
+    let out: Vec<isocast.proto.Problem> = []
+    if c.replay_canvases.is_empty() { return out }
+    let cur = c.setup
+    let main_changed = cur.canvas.width != next.canvas.width || cur.canvas.height != next.canvas.height || cur.canvas.fps != next.canvas.fps
+    if c.replay_canvases.contains("main") && main_changed {
+        let msg = "the canvas stays ${cur.canvas.width}x${cur.canvas.height} at ${cur.canvas.fps} fps while recording, streaming or keeping a replay buffer; change it once they stop"
+        out.push(isocast.proto.Problem { path: "canvas", severity: "error", message: msg, fix: "stop the replay buffer before changing the canvas" })
+    }
+    for id in c.replay_canvases {
+        if id == "main" { continue }
+        if replay_canvas_dims(cur, id) != replay_canvas_dims(next, id) {
+            let field = if id == "vertical" && isocast.proto.get(cur.raw, "vertical").is_object() { "vertical" } else { "canvases.$id" }
+            let msg = "the canvas stays at its current size and fps while recording, streaming or keeping a replay buffer; change it once they stop"
+            out.push(isocast.proto.Problem { path: field, severity: "error", message: msg, fix: "stop the replay buffer before changing or removing this canvas" })
+        }
+    }
+    if extra_canvas_id_order(cur) != extra_canvas_id_order(next) {
+        let msg = "cannot add, remove or reorder extra canvases while keeping a replay buffer; change them once it stops"
+        out.push(isocast.proto.Problem { path: "canvases", severity: "error", message: msg, fix: "stop the replay buffer before changing the list of extra canvases" })
+    }
+    out
+}
+
+priv fn replay_edit_notes(c: Controller, changes: [isocast.proto.Difference]) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.replay_canvases.is_empty() { return out }
+    if c.replay_canvases.contains("main") && (changes.any { ch =>
+        ch.path.starts_with("recording.replay") || ch.path == "stream" || ch.path.starts_with("stream.")
+    }) {
+        out.push("the replay buffer is running: it keeps its current format and length until it stops; the changes take effect at its next start (`isocast replay stop`, then `isocast replay start`)")
+    }
+    for id in c.replay_canvases {
+        if id == "main" { continue }
+        let touched = if id == "vertical" {
+            changes.any { ch => ch.path.starts_with("recording.replay") || ch.path == "vertical.stream" || ch.path.starts_with("vertical.stream.") }
+        } else {
+            changes.any { ch => ch.path.starts_with("recording.replay") || ch.path == "canvases" || ch.path.starts_with("canvases.") || ch.path.starts_with("canvases[") }
+        }
+        if touched {
+            let label = if id == "vertical" { "the vertical replay buffer" } else { "canvas \"$id\"'s replay buffer" }
+            out.push("$label is running: it keeps its current format and length until it stops; the changes take effect at its next start (`isocast replay stop --canvas $id`, then `isocast replay start --canvas $id`)")
+        }
+    }
+    out
+}
+
 priv fn install(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, setup: isocast.proto.Setup) fails { isocast.proto.RpcError } {
     install_with(mut c, mut out, caller, setup, false, false, false)?
 }
@@ -236,6 +302,8 @@ priv fn install_with(mut c: Controller, mut out: Outcome, caller: isocast.proto.
         }
         if !isocast.proto.json_equal(allowed, setup.raw) && (c.session.is_some() || is_streaming(c)) { fail wrong("stop outputs before changing setup") }
     }
+    let replay_probs = replay_edit_problems(c, setup)
+    if !replay_probs.is_empty() { fail wrong(replay_probs[0].message) }
     if c.revision == std.u64.MAX { fail wrong("revision: exhausted") }
     // Verify the serialized setup can be read back with the strict parser
     // (size <= 4 MiB, no duplicate keys, depth/container limits) before any
@@ -329,6 +397,14 @@ priv fn configure_with(mut c: Controller, mut out: Outcome, caller: isocast.prot
     let channels = isocast.proto.get(isocast.proto.get(doc, "chat"), "channels")
     if channels.is_array() && channels.len() == 0 { doc = isocast.proto.merge_patch(doc, isocast.proto.object([("chat", .Null)])) }
     let from_patch = full.is_null() || isocast.proto.install_limits(caller).from_patch
+    let raw_unnorm: Option<isocast.proto.Setup> = .None
+    if !from_patch {
+        let norm = isocast.proto.normalize_setup_keys(doc)
+        if norm != doc {
+            raw_unnorm = .Some(isocast.proto.from_setup(doc)?)
+            doc = norm
+        }
+    }
     if !saved { doc = isocast.proto.normalize_apply_fits(c.setup, doc, from_patch) }
     let next = isocast.proto.from_setup(doc)?
     let problems = if saved {
@@ -337,6 +413,16 @@ priv fn configure_with(mut c: Controller, mut out: Outcome, caller: isocast.prot
         isocast.proto.validate_full(c.setup, next)
     } else {
         isocast.proto.validate_edit(c.setup, next)
+    }
+    for rp in replay_edit_problems(c, next) {
+        if !(problems.any { p => p.path == rp.path && p.message == rp.message }) { problems.push(rp.clone()) }
+    }
+    if !saved && from_patch {
+        isocast.proto.validate_unique_keys(mut problems, next)
+    }
+    if !saved && full.is_null() && !(apply && !problems.is_empty()) {
+        let cap = if apply { 1u64 } else { isocast.proto.MAX_MISSING_REMOVALS.saturating_sub(problems.len()) }
+        for miss in isocast.proto.missing_removals_limit(c.setup.raw, patch, cap) { problems.push(miss.clone()) }
     }
     if apply && !problems.is_empty() { fail isocast.proto.invalid(problems[0].message) }
     if !apply {
@@ -356,9 +442,16 @@ priv fn configure_with(mut c: Controller, mut out: Outcome, caller: isocast.prot
     }
     let changes = isocast.proto.diff(c.setup, next)
     let fresh_warns = if saved { [] } else { isocast.proto.warning_messages(isocast.proto.new_warnings(c.setup, next).view_of()) }
+    let rep_notes = replay_edit_notes(c, changes.view_of())
     if !apply {
-        let plan = isocast.proto.plan_result_with_notes(next, c.revision, changes, problems, fresh_warns.view_of())
+        let all_notes = fresh_warns.clone()
+        for rn in rep_notes { all_notes.push(rn.clone()) }
+        let plan = isocast.proto.plan_result_with_notes(next, c.revision, changes, problems, all_notes.view_of())
         return if kept_hk { add_hotkeys_note(plan) } else { plan }
+    }
+    if raw_unnorm is .Some(raw_next) {
+        isocast.proto.authorize_change(caller, c.setup, raw_next)?
+        isocast.proto.authorize_cover_commit(caller, c.cover.on, c.setup, raw_next)?
     }
     isocast.proto.authorize_change(caller, c.setup, next)?
     // Preserve runtime choices independently of the saved setup defaults.
@@ -369,12 +462,13 @@ priv fn configure_with(mut c: Controller, mut out: Outcome, caller: isocast.prot
     let active_take = isocast.proto.warning_messages(isocast.proto.take_warnings(c.setup).view_of())
     c.warned_take.retain { w => active_take.contains(w) }
     let done = isocast.proto.applied(c.revision, changes)
-    if !fresh_warns.is_empty() {
+    if !fresh_warns.is_empty() || !rep_notes.is_empty() {
         let notes = isocast.proto.items(isocast.proto.get(done, "notes"))
         for w in fresh_warns {
             notes.push(isocast.proto.string(w))
             emit(c, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(w))]))
         }
+        for rn in rep_notes { notes.push(isocast.proto.string(rn)) }
         done = with_field(done, "notes", isocast.proto.array(notes))
     }
     if kept_hk { add_hotkeys_note(done) } else { done }

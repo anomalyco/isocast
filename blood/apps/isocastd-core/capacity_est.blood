@@ -1,0 +1,2235 @@
+namespace isocastd_core
+
+// Capacity estimation, machine-profile validation, and tune-memory persistence,
+// matching Rust's `isocast_engine::{capacity, estimate}` and
+// `isocast_protocol::machine`.
+
+priv const PROFILE_SCHEMA: u64 = 2
+priv const MEASUREMENT_VERSION: u64 = 5
+priv const FIT_MIN_SECONDS: f64 = 0.5
+priv const PROFILE_MAX_BYTES: u64 = 262144
+priv const TUNE_MEMORY_MAX_BYTES: u64 = 524288
+priv const TUNE_MEMORY_KEPT: u64 = 64
+priv const FITS_BELOW: f64 = 0.85
+priv const CODEC_COST_HEVC: f64 = 1.0
+priv const CODEC_COST_H264: f64 = 1.9
+priv const AUDIO_BITS_PER_CHANNEL: f64 = 128000.0
+priv const EST_SUGGESTIONS: u64 = 3
+priv const EST_COST_PROGRAM_SIZE: u32 = 2
+priv const EST_COST_STREAM_SIZE: u32 = 3
+priv const EST_COST_ISO_SIZE: u32 = 4
+priv const EST_COST_ISO_CODEC: u32 = 7
+priv const EST_COST_ISO_RATE: u32 = 8
+priv const EST_COST_CANVAS_RATE: u32 = 12
+priv const EST_COST_STREAM_STOP: u32 = 15
+priv const EST_COST_ISO_OFF: u32 = 20
+priv const INHERITED_PROFILE_ENV: str = "ISOCAST_MACHINE_PROFILE"
+priv const CAPACITY_UNSUPPORTED: str = "capacity estimates are only supported on macOS so far"
+priv const SESSION_LIMIT_NOTE_PREFIX: str = "concurrent hardware session limit observed: "
+priv const ISO_THINNING_NOTE: str = "Allowing ISO frame thinning (Settings \u{203a} Advanced \u{203a} Automatic Quality, `governor.allow_iso_thinning`) is your choice, off by default: it lets automatic quality skip ISO pictures under pressure, lost from those files for good, and isn't counted as making these files fit"
+
+priv fn str_sub(s: str, from: u64, to: u64) -> str {
+    let end = std.num.min(to, s.len())
+    let start = std.num.min(from, end)
+    std.text.from_utf8_slice(std.bytes.of_str(s)[start..end]) ?? ""
+}
+
+priv fn machine_word(os: str) -> str {
+    if os == "macos" { "Mac" } else { "PC" }
+}
+
+priv fn counted_words(n: u64, noun: str) -> str {
+    if n == 1 { "1 $noun" } else { "$n ${noun}s" }
+}
+
+priv fn fmt_fixed(x: f64, digits: u8) -> str {
+    let out = ""
+    std.text.push_f64(mut out, x, digits)
+    out
+}
+
+priv fn fmt_percent(load: f64) -> str {
+    "${fmt_fixed(load * 100.0, 0)}%"
+}
+
+priv fn human_bytes(bytes: f64) -> str {
+    if bytes >= 1.0e9 { "${fmt_fixed(bytes / 1.0e9, 1)} GB" }
+    else { "${fmt_fixed(bytes / 1.0e6, 0)} MB" }
+}
+
+priv fn is_h26x_codec(codec: str) -> bool {
+    codec == "h264" || codec == "hevc"
+}
+
+priv fn is_prores_codec(codec: str) -> bool {
+    codec.starts_with("prores")
+}
+
+priv fn is_known_codec(codec: str) -> bool {
+    codec is "h264" | "hevc" | "prores422_proxy" | "prores422_lt" | "prores422" | "prores422_hq" | "prores4444"
+}
+
+priv fn codec_debug_name(codec: str) -> str {
+    match codec {
+        "h264" => "H264",
+        "hevc" => "Hevc",
+        "prores422_proxy" => "Prores422Proxy",
+        "prores422_lt" => "Prores422Lt",
+        "prores422" | "prores" => "Prores422",
+        "prores422_hq" => "Prores422Hq",
+        "prores4444" => "Prores4444",
+        _ => codec.clone(),
+    }
+}
+
+priv fn codec_ord(codec: str) -> u32 {
+    match codec {
+        "h264" => 0,
+        "hevc" => 1,
+        "prores422_proxy" => 2,
+        "prores422_lt" => 3,
+        "prores422" | "prores" => 4,
+        "prores422_hq" => 5,
+        "prores4444" => 6,
+        _ => 7,
+    }
+}
+
+priv fn capacity_debug_name(cap: str) -> str {
+    match cap {
+        "fits" => "Fits",
+        "no_margin" => "NoMargin",
+        "cannot_keep_up" => "CannotKeepUp",
+        _ => cap.clone(),
+    }
+}
+
+priv fn encoder_bytes_per_second(codec: str, quality: u64, width: u32, height: u32, fps: u32, audio_channels: u32) -> f64 {
+    let pps = width.to_f64() * height.to_f64() * fps.to_f64()
+    let prores_scale = 1.0e6 * pps / (1920.0 * 1080.0 * 29.97)
+    let q = quality.to_f64() / 100.0
+    let hevc = pps * (0.02 + 0.3 * q * q * q)
+    let video = match codec {
+        "hevc" | "av1" => hevc,
+        "h264" => hevc * 1.5,
+        "prores422_proxy" => 45.0 * prores_scale,
+        "prores422_lt" => 102.0 * prores_scale,
+        "prores422" | "prores" => 147.0 * prores_scale,
+        "prores422_hq" => 220.0 * prores_scale,
+        "prores4444" => 330.0 * prores_scale,
+        _ => hevc * 1.5,
+    }
+    (video + audio_channels.to_f64() * AUDIO_BITS_PER_CHANNEL) / 8.0
+}
+
+priv fn daemon_build_number(cfg: Settings) -> str {
+    let fields = cfg.stamp.split(":")
+    if fields.len() == 3 && !fields[1].is_empty() { fields[1].clone() } else { "unknown" }
+}
+
+priv fn setup_sidecar_path(cfg: Settings, suffix: str) -> str {
+    if !cfg.cover.is_empty() {
+        if (try cfg.cover.strip_suffix(".cover.json")) is .Ok(stem) {
+            return "$stem.$suffix"
+        }
+    }
+    if cfg.setup.is_empty() { return "" }
+    sidecar_for(cfg.os, cfg.setup, suffix) ?? ""
+}
+
+priv fn tune_memory_path(cfg: Settings) -> str {
+    setup_sidecar_path(cfg, "tune.json")
+}
+
+priv fn machine_profile_path(cfg: Settings, inherited: str) -> str {
+    if !inherited.is_empty() { return inherited.clone() }
+    setup_sidecar_path(cfg, "machine.json")
+}
+
+priv fn calibration_failure_path(os: str, profile_path: str) -> str {
+    if profile_path.is_empty() { return "" }
+    std.path.with_extension_in(path_flavor(os), profile_path, "failed-build") ?? ""
+}
+
+priv fn read_bounded_text(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let info = std.sys.Fs.stat(path) ?? return .None
+    if !(info.kind is .File) || info.len > max_bytes { return .None }
+    let text = std.sys.Fs.read_text(path) ?? return .None
+    if text.len() > max_bytes { return .None }
+    .Some(text)
+}
+
+// Machine identity matching Rust's `Platform::machine()`: macOS includes the
+// VideoToolbox hardware encoder display names; Windows and Linux leave
+// `hardware_encoders` empty in the cheap startup identity (doctor enriches it).
+priv fn profile_machine_from(os: str, info: std.json.Value) -> std.json.Value {
+    let hw: Vec<str> = if os == "macos" {
+        isocast.proto.strings(isocast.proto.get(info, "hardware_encoders"))
+    } else {
+        []
+    }
+    let chip = isocast.proto.text(info, "chip", "unknown")
+    let cores = isocast.proto.number(info, "cores", 0)
+    let mem = isocast.proto.get(info, "memory_gb").as_f64() ?? 0.0
+    let os_name = isocast.proto.text(info, "os", os)
+    isocast.proto.object([
+        ("chip", isocast.proto.string(chip)),
+        ("memory_gb", isocast.proto.value(mem)),
+        ("cores", isocast.proto.value(cores)),
+        ("os", isocast.proto.string(os_name)),
+        ("hardware_encoders", isocast.proto.value(hw)),
+    ])
+}
+
+priv fn machine_key_of(os: str, info: std.json.Value) -> str {
+    let chip = isocast.proto.text(info, "chip", "unknown")
+    let cores = isocast.proto.number(info, "cores", 0)
+    let os_name = isocast.proto.text(info, "os", os)
+    "$chip, $cores cores, $os_name"
+}
+
+priv fn same_machine_identity(a: std.json.Value, b: std.json.Value) -> bool {
+    if !a.is_object() || !b.is_object() { return false }
+    if isocast.proto.text(a, "chip", "") != isocast.proto.text(b, "chip", "") { return false }
+    if isocast.proto.text(a, "os", "") != isocast.proto.text(b, "os", "") { return false }
+    let .Some(ac) = isocast.proto.get(a, "cores").as_u64() else { return false }
+    let .Some(bc) = isocast.proto.get(b, "cores").as_u64() else { return false }
+    if ac != bc { return false }
+    let .Some(am) = isocast.proto.get(a, "memory_gb").as_f64() else { return false }
+    let .Some(bm) = isocast.proto.get(b, "memory_gb").as_f64() else { return false }
+    if !am.is_finite() || !bm.is_finite() || am != bm { return false }
+    let ah = isocast.proto.get(a, "hardware_encoders")
+    let bh = isocast.proto.get(b, "hardware_encoders")
+    if !ah.is_array() || !bh.is_array() { return false }
+    isocast.proto.strings(ah) == isocast.proto.strings(bh)
+}
+
+priv fn positive_finite(v: std.json.Value) -> Option<f64> {
+    let x = v.as_f64() ?? return .None
+    if x.is_finite() && x > 0.0 { .Some(x) } else { .None }
+}
+
+priv fn exact_u64(v: std.json.Value) -> Option<u64> {
+    if v is .Number { value } {
+        if value.text.contains(".") || value.text.contains("e") || value.text.contains("E") { return .None }
+        return v.as_u64()
+    }
+    .None
+}
+
+priv fn encoder_certifies_fit(e: std.json.Value) -> bool {
+    let ev = isocast.proto.text(e, "evidence", "")
+    let res = isocast.proto.text(e, "resource", "")
+    let rc = isocast.proto.text(e, "rate_control", "")
+    let q = exact_u64(isocast.proto.get(e, "quality")) ?? 0
+    let secs = positive_finite(isocast.proto.get(e, "seconds")) ?? 0.0
+    let frames = exact_u64(isocast.proto.get(e, "frames")) ?? 0
+    let sessions = exact_u64(isocast.proto.get(e, "sessions")) ?? 0
+    ev == "fit" && res == "recording_writer" && rc == "constant_quality" &&
+        q == 70 && secs >= FIT_MIN_SECONDS && sessions >= 1 && frames >= 8 * sessions
+}
+
+priv fn encoder_row_valid(e: std.json.Value) -> bool {
+    if !e.is_object() { return false }
+    let codec = isocast.proto.text(e, "codec", "")
+    if !is_known_codec(codec) { return false }
+    let w = exact_u64(isocast.proto.get(e, "width")) ?? return false
+    let h = exact_u64(isocast.proto.get(e, "height")) ?? return false
+    if !((w == 1920 && h == 1080) || (w == 3840 && h == 2160)) { return false }
+    let fps = exact_u64(isocast.proto.get(e, "fps")) ?? return false
+    if fps != 30 && fps != 60 { return false }
+    let bd = exact_u64(isocast.proto.get(e, "bit_depth")) ?? return false
+    if bd != 8 && bd != 10 { return false }
+    let sessions = exact_u64(isocast.proto.get(e, "sessions")) ?? return false
+    if sessions < 1 || sessions > 8 { return false }
+    let frames = exact_u64(isocast.proto.get(e, "frames")) ?? return false
+    if frames < 1 || frames > 100000 { return false }
+    let secs = positive_finite(isocast.proto.get(e, "seconds")) ?? return false
+    if secs > 30.0 { return false }
+    let rate = positive_finite(isocast.proto.get(e, "frames_per_second")) ?? return false
+    if rate > 100000.0 { return false }
+    if (frames.to_f64() / secs - rate).abs() > rate * 0.01 { return false }
+    let backend = isocast.proto.text(e, "backend", "")
+    if backend.is_empty() || backend.len() > 64 { return false }
+    let res = isocast.proto.text(e, "resource", "")
+    let rc = isocast.proto.text(e, "rate_control", "")
+    let ev = isocast.proto.text(e, "evidence", "")
+    if !(ev is "fit" | "prores_resource" | "diagnostic") { return false }
+    let qv = isocast.proto.get(e, "quality")
+    let bv = isocast.proto.get(e, "bitrate_kbps")
+    let path_ok = if res == "recording_writer" {
+        let q = exact_u64(qv) ?? 0
+        rc == "constant_quality" && q >= 1 && q <= 100 && bv.is_null()
+    } else if res == "live_encoder" {
+        let b = exact_u64(bv) ?? 0
+        codec == "h264" && sessions == 1 && (rc == "constant_bitrate" || rc == "average_bitrate") &&
+            qv.is_null() && b >= 100 && b <= 100000 && ev == "diagnostic"
+    } else { false }
+    if !path_ok { return false }
+    if ev == "fit" && !(encoder_certifies_fit(e) && codec == "hevc" && bd == 8 && sessions >= 2) {
+        return false
+    }
+    let hw = isocast.proto.get(e, "hardware_accelerated")
+    if !hw.is_null() && hw.as_bool().is_none() { return false }
+    if ev == "prores_resource" {
+        if !(res == "recording_writer" && is_prores_codec(codec) && sessions >= 2 &&
+            secs >= FIT_MIN_SECONDS && frames >= 8 * sessions && hw.as_bool().is_some()) {
+            return false
+        }
+    }
+    let dropped = isocast.proto.get(e, "dropped")
+    if !dropped.is_null() {
+        let d = exact_u64(dropped) ?? return false
+        if d > 100000 { return false }
+    }
+    for field in ["process_cpu_seconds_per_frame", "system_cpu_seconds_per_frame"] {
+        let cv = isocast.proto.get(e, field)
+        if !cv.is_null() {
+            let c = cv.as_f64() ?? return false
+            if !c.is_finite() || c < 0.0 || c > 10.0 { return false }
+        }
+    }
+    true
+}
+
+priv fn profile_valid_for(p: std.json.Value, machine: std.json.Value, app_build: str) -> bool {
+    if !p.is_object() { return false }
+    if (exact_u64(isocast.proto.get(p, "schema_version")) ?? 0) != PROFILE_SCHEMA { return false }
+    if (exact_u64(isocast.proto.get(p, "measurement_version")) ?? 0) != MEASUREMENT_VERSION { return false }
+    if isocast.proto.text(p, "app_version", "") != PRODUCT { return false }
+    if isocast.proto.text(p, "app_build", "") != app_build { return false }
+    if !isocast.proto.get(p, "measured_at").is_str() { return false }
+    if !same_machine_identity(isocast.proto.get(p, "machine"), machine) { return false }
+    let secs = positive_finite(isocast.proto.get(p, "seconds")) ?? return false
+    if secs > 30.0 { return false }
+    let enc_v = isocast.proto.get(p, "encoders")
+    if !enc_v.is_array() { return false }
+    let encs = isocast.proto.items(enc_v)
+    if encs.is_empty() || encs.len() > 128 { return false }
+    for e in encs { if !encoder_row_valid(e) { return false } }
+    let skip_v = isocast.proto.get(p, "skipped")
+    if !skip_v.is_array() { return false }
+    let skipped = isocast.proto.items(skip_v)
+    if skipped.len() > 128 { return false }
+    for s in skipped {
+        if !s.is_object() { return false }
+        let .Some(label) = isocast.proto.get(s, "label").as_str() else { return false }
+        let .Some(reason) = isocast.proto.get(s, "reason").as_str() else { return false }
+        if isocast.proto.get(s, "required").as_bool().is_none() { return false }
+        if label.len() > 256 || reason.len() > 512 { return false }
+    }
+    let .Some(complete) = isocast.proto.get(p, "complete").as_bool() else { return false }
+    if complete != skipped.is_empty() { return false }
+    let gfx_v = isocast.proto.get(p, "graphics")
+    if !gfx_v.is_array() { return false }
+    let gfx = isocast.proto.items(gfx_v)
+    if gfx.len() > 8 { return false }
+    for g in gfx {
+        if !g.is_object() { return false }
+        let gw = exact_u64(isocast.proto.get(g, "width")) ?? return false
+        let gh = exact_u64(isocast.proto.get(g, "height")) ?? return false
+        if !((gw == 1920 && gh == 1080) || (gw == 3840 && gh == 2160)) { return false }
+        let gf = exact_u64(isocast.proto.get(g, "frames")) ?? return false
+        if gf < 1 || gf > 10000 { return false }
+        if positive_finite(isocast.proto.get(g, "composite_ms")).is_none() { return false }
+        if positive_finite(isocast.proto.get(g, "conversion_ms")).is_none() { return false }
+    }
+    let notes_v = isocast.proto.get(p, "notes")
+    if !notes_v.is_array() { return false }
+    for n in isocast.proto.items(notes_v) { if !n.is_str() { return false } }
+    for field in ["memory_copy_bytes_per_second", "disk_write_bytes_per_second"] {
+        let v = isocast.proto.get(p, field)
+        if !v.is_null() && positive_finite(v).is_none() { return false }
+    }
+    let dd = isocast.proto.get(p, "disk_device")
+    if !dd.is_null() && exact_u64(dd).is_none() { return false }
+    true
+}
+
+priv fn load_machine_profile(path: str, machine: std.json.Value, app_build: str) -> std.json.Value needs { std.sys.Fs } {
+    let text = read_bounded_text(path, PROFILE_MAX_BYTES) ?? return .Null
+    let parsed = std.json.Value.parse(text) ?? return .Null
+    if profile_valid_for(parsed, machine, app_build) { parsed } else { .Null }
+}
+
+priv fn profile_summary(p: std.json.Value) -> str {
+    let encs = isocast.proto.items(isocast.proto.get(p, "encoders"))
+    let fit = 0u64
+    let prores = 0u64
+    for e in encs {
+        if encoder_certifies_fit(e) { fit += 1 }
+        if isocast.proto.text(e, "evidence", "") == "prores_resource" { prores += 1 }
+    }
+    let skipped = isocast.proto.items(isocast.proto.get(p, "skipped"))
+    let req = 0u64
+    for s in skipped { if isocast.proto.flag(s, "required", false) { req += 1 } }
+    let skip_text = if skipped.is_empty() { "" }
+        else if req == 0 { ", ${skipped.len()} diagnostic cells skipped" }
+        else { ", ${skipped.len()} cells skipped ($req required: partial coverage)" }
+    let chip = isocast.proto.text(isocast.proto.get(p, "machine"), "chip", "unknown")
+    let gfx = isocast.proto.items(isocast.proto.get(p, "graphics")).len()
+    let at = isocast.proto.text(p, "measured_at", "")
+    let secs = isocast.proto.get(p, "seconds").as_f64() ?? 0.0
+    "$chip: ${encs.len()} encoder measurements ($fit H.26x fit, $prores ProRes resource cells), $gfx graphics sizes$skip_text; calibrated $at in ${fmt_fixed(secs, 1)} s"
+}
+
+priv fn parse_leading_u32(s: str) -> Option<u32> {
+    let n = 0u64
+    let digits = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { break }
+        n = n * 10 + (b - '0').to_u64()
+        if n > 64 { return .None }
+        digits += 1
+    }
+    if digits == 0 { .None } else { .Some(n.to_u32()) }
+}
+
+// Derive advisor-facing facts from a validated MachineProfile:
+// - pixels: best single-session H.26x recording pixel rate (never aggregate * engines)
+// - uhd60: true when a measured 3840x2160 H.26x recording cell sustains >= 60 fps
+//   per session, or a certified per-engine HEVC fit holds 4K60 within the 0.85 margin
+// - max_hw_sessions: observed concurrent hardware H.26x open cap (0 when no cap was hit,
+//   so the advisor never fires a false critical session-limit warning)
+priv fn profile_advisor_facts(profile: std.json.Value, chip_name: str) -> (f64, bool, u32) {
+    if !profile.is_object() { return (0.0, false, 0u32) }
+    let best_px = 0.0
+    let uhd60 = false
+    let max_ok_hw = 0u32
+    for e in isocast.proto.items(isocast.proto.get(profile, "encoders")) {
+        if isocast.proto.text(e, "resource", "") != "recording_writer" { continue }
+        let codec = isocast.proto.text(e, "codec", "")
+        if !is_h26x_codec(codec) { continue }
+        let w = isocast.proto.number(e, "width", 0)
+        let h = isocast.proto.number(e, "height", 0)
+        let sessions = std.num.max(1u64, isocast.proto.number(e, "sessions", 1))
+        let fps = isocast.proto.get(e, "frames_per_second").as_f64() ?? 0.0
+        if !fps.is_finite() || fps <= 0.0 { continue }
+        let per_session_fps = fps / sessions.to_f64()
+        let per_session_px = w.to_f64() * h.to_f64() * per_session_fps
+        if per_session_px > best_px { best_px = per_session_px }
+        if w == 3840 && h == 2160 && per_session_fps >= 60.0 { uhd60 = true }
+        if isocast.proto.get(e, "hardware_accelerated").as_bool() != .Some(false) && sessions.to_u32() > max_ok_hw {
+            max_ok_hw = sessions.to_u32()
+        }
+    }
+    if !uhd60 && !chip_name.is_empty() {
+        let table = chip_info(chip_name)
+        if fitted_chip(table, profile) is .Some(fit) {
+            let need = 3840.0 * 2160.0 * 60.0 + 60.0 * fit.frame_overhead
+            if need <= fit.rate * FITS_BELOW { uhd60 = true }
+        }
+    }
+    let observed_cap = 0u32
+    for note in isocast.proto.strings(isocast.proto.get(profile, "notes")) {
+        if (try note.strip_prefix(SESSION_LIMIT_NOTE_PREFIX)) is .Ok(rest) {
+            if parse_leading_u32(rest) is .Some(k) && k >= 1 {
+                observed_cap = if observed_cap == 0 { k } else { std.num.min(observed_cap, k) }
+            }
+        }
+    }
+    if observed_cap > 0 && observed_cap < max_ok_hw { observed_cap = max_ok_hw }
+    (best_px, uhd60, observed_cap)
+}
+
+// --- Per-chip media engine table (mirrors crates/isocast-engine/src/media_engines.json) ---
+
+priv struct ChipSpec {
+    name: str,
+    engines: u32,
+    rate: f64,
+    frame_overhead: f64 = 0.0,
+    overload_iso_efficiency: f64 = 1.0,
+    stream_h264_cost: f64 = CODEC_COST_H264,
+    stream_frame_overhead: f64 = 0.0,
+    h264_cost: f64 = CODEC_COST_H264,
+    h264_frame_overhead: f64 = 0.0,
+    basis: str,
+}
+
+priv fn is_apple_m_gen(gen: str) -> bool {
+    if gen.len() < 2 || gen.byte(0) != 'M' { return false }
+    for i in 1..gen.len() {
+        let b = gen.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn chip_info(name: str) -> ChipSpec {
+    if name == "Apple M2" {
+        return ChipSpec {
+            name: name.clone(), engines: 1, rate: 800000000.0, frame_overhead: 250000.0,
+            overload_iso_efficiency: 0.5, stream_h264_cost: 2.4, stream_frame_overhead: 250000.0,
+            h264_cost: CODEC_COST_H264, h264_frame_overhead: 250000.0,
+            basis: "measured on two base M2s, recalibrated 2026-10-16 (#79): 4K60 + 1080p60 ISOs and a 1080p60 program fit, but five 1080p60 ISOs plus program (the same 747 Mpx/s in six rather than three sessions) do not. A 250k HEVC-equivalent-pixel overhead per submitted picture puts these at 792 and 837 Mpx/s against the 800 Mpx/s engine. Four HD ISOs plus program stay loss-free. Under overload, budget half the theoretical spare ISO throughput for native pressure pauses and slow admission recovery: 20 s takes with five/six/eight HD ISOs lost 38-55/57-62/57-67%, and eight plus a 6 Mb/s HD stream lost 73-87% (program, stream and all audio clean). This is a cautious short-take estimate, not an exact loss forecast; content, startup and recovery change the realized share. H.264 files cost 1.9x HEVC from tune. Live H.264 costs 2.4x on M2 (#96): two 6 Mb/s HD60 streams plus two HD30 HEVC ISOs fit, but HD45 ISOs shed (238 frames each in 15 s); with the measured overhead this bounds stream cost between 2.25x and 2.53x. HD60 ISOs shed 45-54% where the old 1.9x predicted no_margin. ProRes uses separate engines.",
+        }
+    }
+    if name == "Apple M4 Max" {
+        return ChipSpec {
+            name: name.clone(), engines: 2, rate: 1250000000.0,
+            basis: "measured on an M4 Max: two 4K and two 1080p HEVC sessions at 120 fps each (2488 Mpx/s) all hold real time when started apart (#41)",
+        }
+    }
+    if name == "Apple M5 Max" {
+        return ChipSpec {
+            name: name.clone(), engines: 2, rate: 1050000000.0,
+            basis: "measured on an M5 Max: sixteen 1080p60 HEVC ISO files (1990 Mpx/s) record with no drops; adding the program drops frames",
+        }
+    }
+    let rest = name.strip_prefix("Apple ") ?? name.clone()
+    let space = try rest.find(" ")
+    let gen = if space is .Ok(i) { str_sub(rest, 0, i) } else { rest.clone() }
+    let tier = if space is .Ok(i) { str_sub(rest, i + 1, rest.len()).trim() } else { "" }
+    let engines: Option<u32> = match tier {
+        "" | "Pro" => .Some(1u32),
+        "Max" => .Some(2u32),
+        "Ultra" => .Some(4u32),
+        _ => .None,
+    }
+    let gen_rate: Option<f64> = match gen {
+        "M1" | "M2" | "M3" => .Some(800000000.0),
+        "M4" => .Some(1250000000.0),
+        "M5" => .Some(1050000000.0),
+        _ => .None,
+    }
+    if gen_rate is .Some(rate) && engines is .Some(n) {
+        let tier_label = if tier.is_empty() { "base" } else { tier }
+        return ChipSpec {
+            name: name.clone(), engines: n, rate,
+            basis: "assumed: ${counted_words(n.to_u64(), "encode engine")} as on other $tier_label chips, each as fast as measured on other $gen chips; not measured on this chip",
+        }
+    }
+    if engines is .Some(n) && is_apple_m_gen(gen) {
+        return ChipSpec {
+            name: name.clone(), engines: n, rate: 1050000000.0,
+            basis: "assumed: a newer chip than any measured, taken to be as fast as the newest measured generation, with ${counted_words(n.to_u64(), "encode engine")}",
+        }
+    }
+    ChipSpec {
+        name: name.clone(), engines: 1, rate: 500000000.0,
+        basis: "assumed: a chip with no measured data, judged cautiously",
+    }
+}
+
+priv fn fit_cell_throughput(profile: std.json.Value, width: u64, fps: u64, sessions: u64) -> Option<f64> {
+    let best: Option<f64> = .None
+    for e in isocast.proto.items(isocast.proto.get(profile, "encoders")) {
+        if isocast.proto.text(e, "codec", "") != "hevc" { continue }
+        if isocast.proto.number(e, "bit_depth", 0) != 8 { continue }
+        if isocast.proto.number(e, "width", 0) != width { continue }
+        if isocast.proto.number(e, "fps", 0) != fps { continue }
+        if isocast.proto.number(e, "sessions", 0) != sessions { continue }
+        if isocast.proto.text(e, "backend", "") != "videotoolbox" { continue }
+        if !encoder_certifies_fit(e) { continue }
+        let rate = positive_finite(isocast.proto.get(e, "frames_per_second")) ?? continue
+        best = if best is .Some(cur) { .Some(std.num.min(cur, rate)) } else { .Some(rate) }
+    }
+    best
+}
+
+// Fit per-engine pixel rate plus per-picture overhead from concurrent HD and UHD
+// HEVC measurements. Aggregate throughput is divided by the engine count (never
+// multiplied), and weak/short/non-monotonic/diagnostic measurements are ignored.
+priv fn fitted_chip(table: ChipSpec, profile: std.json.Value) -> Option<ChipSpec> {
+    if !profile.is_object() { return .None }
+    let sessions = std.num.clamp(table.engines * 2, 4u32, 8u32).to_u64()
+    let hd = fit_cell_throughput(profile, 1920, 60, sessions) ?? return .None
+    let uhd = fit_cell_throughput(profile, 3840, 30, sessions) ?? return .None
+    let hd_two = fit_cell_throughput(profile, 1920, 60, 2) ?? return .None
+    if hd < hd_two { return .None }
+    let hd_px = 1920.0 * 1080.0
+    let uhd_px = 3840.0 * 2160.0
+    let per_pixel = (1.0 / uhd - 1.0 / hd) / (uhd_px - hd_px)
+    let per_picture = 1.0 / hd - per_pixel * hd_px
+    if !per_pixel.is_finite() || !per_picture.is_finite() || per_pixel <= 0.0 || per_picture < 0.0 {
+        return .None
+    }
+    let engines = std.num.max(1u32, table.engines).to_f64()
+    let rate = 1.0 / (per_pixel * engines)
+    let overhead = per_picture / per_pixel
+    if !rate.is_finite() || !overhead.is_finite() || rate < 1.0e6 || rate > 1.0e11 {
+        return .None
+    }
+    let out = table.clone()
+    let scale = rate / table.rate
+    out.stream_h264_cost = table.stream_h264_cost * scale
+    out.stream_frame_overhead = table.stream_frame_overhead * scale
+    out.h264_cost = table.h264_cost * scale
+    out.h264_frame_overhead = table.h264_frame_overhead * scale
+    out.rate = rate
+    out.frame_overhead = overhead
+    let at = isocast.proto.text(profile, "measured_at", "")
+    out.basis = "measured: local concurrent HEVC HD/UHD on $at; engine count, live H.264 and overload recovery remain table assumptions"
+    .Some(out)
+}
+
+// --- Tune memory (setup.tune.json, mirrors crates/isocast-engine/src/capacity.rs) ---
+
+@derive(std.Eq)
+priv struct VideoLoad {
+    width: u32, height: u32, fps: u32, codec: str, bit_depth: u32, quality: u32,
+}
+
+priv fn make_video_load(width: u32, height: u32, fps: u32, codec: str, bit_depth: u32, quality: u32) -> VideoLoad {
+    let prores = is_prores_codec(codec)
+    let eff_bd = if prores { 0u32 } else if codec == "h264" { 8u32 } else { bit_depth }
+    let eff_q = if prores { 0u32 } else { quality }
+    VideoLoad { width, height, fps, codec: codec.clone(), bit_depth: eff_bd, quality: eff_q }
+}
+
+priv fn video_load_pixel_rate(v: VideoLoad) -> u64 {
+    v.width.to_u64() * v.height.to_u64() * v.fps.to_u64()
+}
+
+priv fn video_load_covers(a: VideoLoad, b: VideoLoad) -> bool {
+    a.codec == b.codec && a.bit_depth >= b.bit_depth && a.quality >= b.quality &&
+        a.width.to_u64() * a.height.to_u64() >= b.width.to_u64() * b.height.to_u64() &&
+        a.fps >= b.fps
+}
+
+priv fn cmp_video_load(a: VideoLoad, b: VideoLoad) -> std.Ordering {
+    let c = a.width.cmp(b.width); if c != .Equal { return c }
+    let c = a.height.cmp(b.height); if c != .Equal { return c }
+    let c = a.fps.cmp(b.fps); if c != .Equal { return c }
+    let c = codec_ord(a.codec).cmp(codec_ord(b.codec)); if c != .Equal { return c }
+    let c = a.bit_depth.cmp(b.bit_depth); if c != .Equal { return c }
+    a.quality.cmp(b.quality)
+}
+
+priv fn video_load_json(v: VideoLoad) -> std.json.Value {
+    isocast.proto.object([
+        ("width", isocast.proto.value(v.width)),
+        ("height", isocast.proto.value(v.height)),
+        ("fps", isocast.proto.value(v.fps)),
+        ("codec", isocast.proto.string(v.codec)),
+        ("bit_depth", isocast.proto.value(v.bit_depth)),
+        ("quality", isocast.proto.value(v.quality)),
+    ])
+}
+
+priv fn parse_video_load(v: std.json.Value) -> Option<VideoLoad> {
+    if !v.is_object() { return .None }
+    let width = (exact_u64(isocast.proto.get(v, "width")) ?? return .None).to_u32()
+    let height = (exact_u64(isocast.proto.get(v, "height")) ?? return .None).to_u32()
+    let fps = (exact_u64(isocast.proto.get(v, "fps")) ?? return .None).to_u32()
+    let codec = isocast.proto.text(v, "codec", "")
+    if !is_known_codec(codec) && codec != "av1" { return .None }
+    let bit_depth = (exact_u64(isocast.proto.get(v, "bit_depth")) ?? return .None).to_u32()
+    let quality = (exact_u64(isocast.proto.get(v, "quality")) ?? return .None).to_u32()
+    .Some(VideoLoad { width, height, fps, codec, bit_depth, quality })
+}
+
+priv struct TuneMeasurement {
+    measured_at: str,
+    machine: str,
+    setup: str,
+    workload: Vec<VideoLoad>,
+    realtime_factor: f64,
+    capacity: str,
+    fix_desc: str = "",
+    fix_change: std.json.Value = .Null,
+    has_fix: bool = false,
+}
+
+priv fn workload_covers(bigger: [VideoLoad], smaller: [VideoLoad]) -> bool {
+    let used = Vec.filled(bigger.len(), false)
+    let wanted: Vec<VideoLoad> = [x.clone() for x in smaller]
+    wanted.sort_by { a, b => video_load_pixel_rate(b).cmp(video_load_pixel_rate(a)) }
+    for load in wanted {
+        let best_i: Option<u64> = .None
+        let best_rate = 0u64
+        for i in 0..bigger.len() {
+            if used[i] || !video_load_covers(bigger[i], load) { continue }
+            let r = video_load_pixel_rate(bigger[i])
+            if best_i.is_none() || r < best_rate { best_i = .Some(i); best_rate = r }
+        }
+        let .Some(idx) = best_i else { return false }
+        used[idx] = true
+    }
+    true
+}
+
+priv fn load_tune_memory(path: str) -> Vec<TuneMeasurement> needs { std.sys.Fs } {
+    let text = read_bounded_text(path, TUNE_MEMORY_MAX_BYTES) ?? return []
+    let doc = std.json.Value.parse(text) ?? return []
+    let out: Vec<TuneMeasurement> = []
+    for row in isocast.proto.items(isocast.proto.get(doc, "measurements")) {
+        if !row.is_object() { continue }
+        let at = isocast.proto.text(row, "measured_at", "")
+        let machine = isocast.proto.text(row, "machine", "")
+        let setup = isocast.proto.text(row, "setup", "")
+        let rtf = isocast.proto.get(row, "realtime_factor").as_f64() ?? continue
+        if !rtf.is_finite() || rtf < 0.0 { continue }
+        let cap = isocast.proto.text(row, "capacity", "")
+        if !(cap is "fits" | "no_margin" | "cannot_keep_up") { continue }
+        let wl: Vec<VideoLoad> = []
+        let ok = for item in isocast.proto.items(isocast.proto.get(row, "workload")) {
+            if parse_video_load(item) is .Some(vl) { wl.push(vl) } else { break false }
+        } else { true }
+        if !ok { continue }
+        wl.sort_by { a, b => cmp_video_load(a, b) }
+        let fix = isocast.proto.get(row, "fix")
+        let has_fix = fix.is_object()
+        let fix_desc = if has_fix { isocast.proto.text(fix, "description", "") } else { "" }
+        let fix_change = if has_fix { isocast.proto.get(fix, "change") } else { std.json.Value.Null }
+        out.push(TuneMeasurement { measured_at: at, machine, setup, workload: wl, realtime_factor: rtf, capacity: cap, fix_desc, fix_change, has_fix })
+    }
+    out
+}
+
+priv fn str_truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end = max_bytes
+    while end > 0 && (s.byte(end) & 0xc0) == 0x80 { end -= 1 }
+    str_sub(s, 0, end)
+}
+
+priv fn remember_in_memory(mut mem: Vec<TuneMeasurement>, entry: TuneMeasurement) {
+    let bounded = entry.clone()
+    bounded.setup = str_truncate_utf8(bounded.setup, 256)
+    bounded.fix_desc = str_truncate_utf8(bounded.fix_desc, 512)
+    mem.retain { m => m.machine != bounded.machine || m.workload != bounded.workload }
+    mem.push(bounded)
+    if mem.len() > TUNE_MEMORY_KEPT {
+        let drop_n = mem.len() - TUNE_MEMORY_KEPT
+        let kept: Vec<TuneMeasurement> = []
+        for i in drop_n..mem.len() { kept.push(mem[i].clone()) }
+        mem = kept
+    }
+}
+
+priv fn encode_tune_memory(mem: [TuneMeasurement]) -> str {
+    let rows: Vec<std.json.Value> = []
+    for m in mem {
+        let obj = std.json.object()
+        obj.push("measured_at", isocast.proto.string(m.measured_at))
+        obj.push("machine", isocast.proto.string(m.machine))
+        obj.push("setup", isocast.proto.string(m.setup))
+        obj.push("workload", isocast.proto.array([video_load_json(v) for v in m.workload]))
+        obj.push("realtime_factor", isocast.proto.value(m.realtime_factor))
+        obj.push("capacity", isocast.proto.string(m.capacity))
+        if m.has_fix {
+            let f = std.json.object()
+            f.push("description", isocast.proto.string(m.fix_desc))
+            if !m.fix_change.is_null() { f.push("change", m.fix_change) }
+            obj.push("fix", f.finish())
+        }
+        rows.push(obj.finish())
+    }
+    isocast.proto.object([("measurements", isocast.proto.array(rows))]).encode()
+}
+
+priv fn save_tune_memory(path: str, mem: [TuneMeasurement]) needs { mediaio.Storage, std.sys.Fs } fails { Fault } {
+    if path.is_empty() { fail fault("no tune memory path") }
+    let start = 0u64
+    let encoded = encode_tune_memory(mem)
+    while encoded.len() > TUNE_MEMORY_MAX_BYTES && start + 1 < mem.len() {
+        start += 1
+        encoded = encode_tune_memory(mem[start..mem.len()])
+    }
+    if encoded.len() > TUNE_MEMORY_MAX_BYTES {
+        fail fault("tune memory entry exceeds $TUNE_MEMORY_MAX_BYTES bytes")
+    }
+    let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent) ?? () }
+    atomic(path, encoded)?
+}
+
+// Returns (measurement, exact).
+priv fn judge_tune_memory(mem: [TuneMeasurement], machine: str, workload: [VideoLoad]) -> Option<(TuneMeasurement, bool)> {
+    if machine.is_empty() || mem.is_empty() { return .None }
+    let wl: Vec<VideoLoad> = [x.clone() for x in workload]
+    let i = mem.len()
+    while i > 0 {
+        i -= 1
+        if mem[i].machine == machine && mem[i].workload == wl {
+            return .Some((mem[i].clone(), true))
+        }
+    }
+    let slowest: Option<TuneMeasurement> = .None
+    for m in mem {
+        if m.machine != machine || m.capacity != "cannot_keep_up" { continue }
+        if !workload_covers(workload, m.workload.view_of()) { continue }
+        if slowest is .Some(cur) {
+            if m.realtime_factor < cur.realtime_factor { slowest = .Some(m.clone()) }
+        } else {
+            slowest = .Some(m.clone())
+        }
+    }
+    if slowest is .Some(m) { .Some((m, false)) } else { .None }
+}
+
+priv fn extra_canvas_program(setup: isocast.proto.Setup, c: isocast.proto.Canvas) -> Option<(u32, u32, u32, str, u32, u32)> {
+    if c.width < 16 || c.height < 16 { return .None }
+    if !c.recording.is_object() || !isocast.proto.flag(c.recording, "enabled", true) { return .None }
+    let w = isocast.proto.dimension(c.recording, "width", c.width)
+    let h = isocast.proto.dimension(c.recording, "height", c.height)
+    let fps = isocast.control.output_record_fps(std.num.max(1u32, c.fps), setup.canvas.fps)
+    let enc = isocast.proto.get(c.recording, "encoder")
+    let codec = if enc.is_object() { isocast.proto.text(enc, "codec", setup.recording.codec) } else { setup.recording.codec.clone() }
+    let bd = if enc.is_object() {
+        isocast.proto.effective_bit_depth(codec, enc, isocast.proto.dimension(enc, "bit_depth", 8))
+    } else { setup.recording.bit_depth }
+    let q = if enc.is_object() { isocast.proto.encoder_quality(enc).to_u32() } else { isocast.proto.encoder_quality(setup.recording.encoder).to_u32() }
+    .Some((w, h, fps, codec, bd, q))
+}
+
+priv fn iso_encoder_quality(setup: isocast.proto.Setup) -> u32 {
+    let enc = isocast.proto.get(setup.recording.iso, "encoder")
+    if enc.is_null() { return 70u32 }
+    if !isocast.proto.get(enc, "quality").is_null() { return isocast.proto.encoder_quality(enc).to_u32() }
+    70u32
+}
+
+priv fn setup_workload_for(setup: isocast.proto.Setup, devices: std.json.Value,
+    live_sizes: std.BTreeMap<str, (u32, u32)>, os: str) -> Option<Vec<VideoLoad>> {
+    let loads: Vec<VideoLoad> = []
+    let iso = setup.recording.iso
+    if isocast.proto.flag(iso, "enabled", false) {
+        let codec = isocast.proto.iso_effective_codec(setup)
+        let q = iso_encoder_quality(setup)
+        for id in isocast.proto.strings(isocast.proto.get(iso, "sources")) {
+            if (setup.sources.find_index { s => s.id == id }).is_none() { return .None }
+            let (w, h, fps, _) = est_iso_format(setup, devices, live_sizes, os, id)
+            let bd = isocast.proto.iso_source_bit_depth(setup, id)
+            loads.push(make_video_load(w, h, fps, codec, bd, q))
+        }
+    }
+    if setup.recording.enabled {
+        let q = isocast.proto.encoder_quality(setup.recording.encoder).to_u32()
+        loads.push(make_video_load(setup.recording.width, setup.recording.height, setup.canvas.fps,
+            setup.recording.codec, setup.recording.bit_depth, q))
+    }
+    for c in setup.canvases {
+        if extra_canvas_program(setup, c) is .Some((w, h, fps, codec, bd, q)) {
+            loads.push(make_video_load(w, h, fps, codec, bd, q))
+        }
+    }
+    loads.sort_by { a, b => cmp_video_load(a, b) }
+    .Some(loads)
+}
+
+priv fn tune_start_warning(mem: [TuneMeasurement], os: str, machine: str, workload: [VideoLoad]) -> Option<str> {
+    let (m, exact) = judge_tune_memory(mem, machine, workload) ?? return .None
+    if exact && m.capacity != "cannot_keep_up" { return .None }
+    let when = if m.measured_at.len() >= 16 { str_sub(m.measured_at, 0, 16).replace("T", " ") } else { m.measured_at.replace("T", " ") }
+    let short = std.num.clamp(1.0 - m.realtime_factor, 0.0, 1.0) * 100.0
+    let word = machine_word(os)
+    let rtf = fmt_fixed(m.realtime_factor, 2)
+    let text = if exact {
+        "this $word's encoders can't keep up with this recording: `isocast tune` measured ${rtf}\u{d7} real time for its files on $when, so expect about ${fmt_fixed(short, 0)}% of frames dropped"
+    } else {
+        "this recording asks more of the encoders than `isocast tune` measured on $when for \"${m.setup}\", whose files already ran at only ${rtf}\u{d7} real time, so expect dropped frames"
+    }
+    if exact && m.has_fix {
+        if !m.fix_change.is_null() {
+            text.push("; tune recommended ${m.fix_desc}: isocast plan --patch '${m.fix_change.encode()}'")
+        } else {
+            text.push("; tune recommended ${m.fix_desc}")
+        }
+    } else {
+        text.push("; run `isocast tune` for the closest change that fits")
+    }
+    .Some(text)
+}
+
+// --- Capacity estimator (mirrors crates/isocast-engine/src/estimate.rs) ---
+
+priv fn est_scaled(side: u32, to: u32, short: u32) -> u32 {
+    let denom = std.num.max(1u32, short).to_f64()
+    let half = (side.to_f64() * to.to_f64() / denom / 2.0).round().to_u32()
+    std.num.max(16u32, half * 2)
+}
+
+priv fn est_verdict(load: f64) -> str {
+    if load <= FITS_BELOW { "fits" }
+    else if load <= 1.0 { "no_margin" }
+    else { "cannot_keep_up" }
+}
+
+priv fn est_known_live_or_probed(setup: isocast.proto.Setup, src: isocast.proto.Source,
+    devices: std.json.Value, live_sizes: std.BTreeMap<str, (u32, u32)>, os: str) -> Option<(u32, u32, u32)> {
+    if live_sizes.get_cloned(src.id) is .Some((lw, lh)) && lw > 0 && lh > 0 {
+        return .Some((lw, lh, std.num.max(1u32, setup.canvas.fps)))
+    }
+    if !devices.is_object() { return .None }
+    let row = find_raw_source(setup.raw, src.id) ?? .Null
+    if src.kind == "display" || src.kind == "application" {
+        let q = if src.kind == "display" && !src.device.is_empty() { src.device.clone() } else { isocast.proto.text(row, "display", "main") }
+        let target = if src.kind == "application" && q.is_empty() { "" } else { init_device(devices, "displays", q) ?? "" }
+        for d in isocast.proto.items(isocast.proto.get(devices, "displays")) {
+            if isocast.proto.text(d, "id", "") == target {
+                let dw = isocast.proto.dimension(d, "width", 0)
+                let dh = isocast.proto.dimension(d, "height", 0)
+                if dw > 0 && dh > 0 { return .Some((dw, dh, std.num.max(1u32, setup.canvas.fps))) }
+            }
+        }
+    } else if src.kind == "camera" {
+        let has_req_fps = !isocast.proto.get(row, "fps").is_null()
+        let cands = identities_from_group(devices, "cameras")
+        let sname = isocast.proto.text(row, "device_name", "")
+        let smodel = isocast.proto.text(row, "device_model", "")
+        let matched_id = match resolve_device(.Camera, DeviceQuery { source_id: src.id.clone(), query: src.device.clone(), saved_name: sname, saved_model: smodel }, cands.view_of(), setup, []) {
+            .Matched { device_id, .. } => device_id,
+            _ => init_device(devices, "cameras", src.device) ?? "",
+        }
+        for c in isocast.proto.items(isocast.proto.get(devices, "cameras")) {
+            if isocast.proto.text(c, "id", "") == matched_id {
+                if parse_inv_camera_size(c, setup.canvas, src.width, src.height, false, src.fps, has_req_fps, os) is .Some((cw, ch)) {
+                    let cf = if has_req_fps { src.fps } else { setup.canvas.fps }
+                    return .Some((cw, ch, std.num.max(1u32, cf)))
+                }
+            }
+        }
+    } else if src.kind == "window" {
+        let app = isocast.proto.text(row, "app", "")
+        let title = isocast.proto.text(row, "title", "")
+        let windows = isocast.proto.items(isocast.proto.get(devices, "windows"))
+        if resolve_window_from_list(windows, app, title, [], os) is .Some(win) {
+            for w in windows {
+                if isocast.proto.text(w, "device", "") == win.device {
+                    let ww = isocast.proto.dimension(w, "width", 0)
+                    let wh = isocast.proto.dimension(w, "height", 0)
+                    if ww > 0 && wh > 0 { return .Some((ww, wh, std.num.max(1u32, setup.canvas.fps))) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+// Mirrors Rust `estimate::iso_format`: (width, height, fps, assumed).
+priv fn est_iso_format(setup: isocast.proto.Setup, devices: std.json.Value,
+    live_sizes: std.BTreeMap<str, (u32, u32)>, os: str, id: str) -> (u32, u32, u32, bool) {
+    let cw = setup.canvas.width
+    let ch = setup.canvas.height
+    let cf = std.num.max(1u32, setup.canvas.fps)
+    let .Some(i) = (setup.sources.find_index { s => s.id == id }) else { return (cw, ch, cf, true) }
+    let src = setup.sources[i]
+    if src.kind == "test_pattern" {
+        let w = if src.width > 0 { src.width } else { cw }
+        let h = if src.height > 0 { src.height } else { ch }
+        let f = if src.fps > 0 { src.fps } else { cf }
+        return (w, h, f, false)
+    }
+    let live = est_known_live_or_probed(setup, src, devices, live_sizes, os)
+    if src.kind == "camera" {
+        let row = find_raw_source(setup.raw, id) ?? .Null
+        let has_w = !isocast.proto.get(row, "width").is_null()
+        let has_h = !isocast.proto.get(row, "height").is_null()
+        let has_size = has_w && has_h && src.width > 0 && src.height > 0
+        let has_fps = !isocast.proto.get(row, "fps").is_null() && src.fps > 0
+        let (bw, bh, bf) = live ?? (cw, ch, cf)
+        let (w, h) = if has_size { (src.width, src.height) } else { (bw, bh) }
+        let fps = if has_fps { src.fps } else { bf }
+        return (w, h, fps, live.is_none() && (!has_size || !has_fps))
+    }
+    if live is .Some((lw, lh, lf)) { return (lw, lh, lf, false) }
+    (cw, ch, cf, true)
+}
+
+@derive(Copy, std.Eq)
+priv enum EstCoverage { Table, Hevc, Mixed }
+
+priv fn est_file_covered(codec: str, bd: u32, q: u32, w: u32, h: u32, fps: u32, assumed: bool) -> bool {
+    let eff_bd = if codec == "h264" { 8u32 } else { bd }
+    is_h26x_codec(codec) && eff_bd == 8 && q == 70 && !assumed &&
+        std.num.max(w, h) <= 3840 && w.to_u64() * h.to_u64() <= 3840u64 * 2160u64 && fps <= 60
+}
+
+priv fn est_coverage(setup: isocast.proto.Setup, devices: std.json.Value,
+    live_sizes: std.BTreeMap<str, (u32, u32)>, os: str) -> EstCoverage {
+    let has_hevc = false
+    let has_h264 = false
+    if setup.recording.enabled {
+        let c = setup.recording.codec
+        let q = isocast.proto.encoder_quality(setup.recording.encoder).to_u32()
+        if !est_file_covered(c, setup.recording.bit_depth, q, setup.recording.width, setup.recording.height, setup.canvas.fps, false) {
+            return .Table
+        }
+        if c == "hevc" { has_hevc = true } else if c == "h264" { has_h264 = true }
+    }
+    for cv in setup.canvases {
+        if extra_canvas_program(setup, cv) is .Some((w, h, fps, c, bd, q)) {
+            if !est_file_covered(c, bd, q, w, h, fps, false) { return .Table }
+            if c == "hevc" { has_hevc = true } else if c == "h264" { has_h264 = true }
+        }
+    }
+    let iso = setup.recording.iso
+    if isocast.proto.flag(iso, "enabled", false) {
+        let c = isocast.proto.iso_effective_codec(setup)
+        let q = iso_encoder_quality(setup)
+        for id in isocast.proto.strings(isocast.proto.get(iso, "sources")) {
+            if (setup.sources.find_index { s => s.id == id }).is_none() { return .Table }
+            let (w, h, fps, assumed) = est_iso_format(setup, devices, live_sizes, os, id)
+            let bd = isocast.proto.iso_source_bit_depth(setup, id)
+            if !est_file_covered(c, bd, q, w, h, fps, assumed) { return .Table }
+            if c == "hevc" { has_hevc = true } else if c == "h264" { has_h264 = true }
+        }
+    }
+    if has_hevc && !has_h264 { .Hevc }
+    else if has_hevc && has_h264 { .Mixed }
+    else { .Table }
+}
+
+priv struct EstOutput {
+    output: str, kind: str, width: u32, height: u32, fps: u32, codec: str,
+    protected: bool, pixels_per_second: f64, assumed: bool,
+}
+
+priv struct EstResource {
+    resource: str, unit: str, demand: f64, capacity: Option<f64>, load: Option<f64>, basis: str,
+}
+
+priv struct EstJudgement {
+    outputs: Vec<EstOutput>, load: f64, capacity: str, iso_drop: f64, resources: Vec<EstResource>,
+}
+
+priv struct StreamEncodeFmt {
+    first_id: str, width: u32, height: u32, vkbps: u64, rc: str, keyint: u32, akbps: u64,
+}
+
+priv fn est_stream_encodes(raw: std.json.Value, c: isocast.proto.Canvas) -> Vec<StreamEncodeFmt> {
+    if !raw.is_object() { return [] }
+    let base_v = isocast.proto.number(raw, "video_bitrate_kbps", 6000)
+    let base_a = isocast.proto.number(raw, "audio_bitrate_kbps", 160)
+    let base_rc = isocast.proto.text(raw, "rate_control", "constant")
+    let base_k = isocast.proto.dimension(raw, "keyframe_interval_seconds", isocast.proto.dimension(raw, "keyint_sec", 2))
+    let (bw, bh) = isocast.proto.stream_output_size(raw, c)
+    let out: Vec<StreamEncodeFmt> = []
+    if isocast.proto.flag(raw, "enabled", true) {
+        out.push(StreamEncodeFmt { first_id: "main", width: bw, height: bh, vkbps: base_v, rc: base_rc.clone(), keyint: base_k, akbps: base_a })
+    }
+    for d in isocast.proto.items(isocast.proto.get(raw, "destinations")) {
+        if !isocast.proto.flag(d, "enabled", true) { continue }
+        let id = isocast.proto.text(d, "id", "dest")
+        let (dw, dh) = if !isocast.proto.get(d, "width").is_null() && !isocast.proto.get(d, "height").is_null() {
+            (isocast.proto.dimension(d, "width", bw), isocast.proto.dimension(d, "height", bh))
+        } else { (bw, bh) }
+        let vk = isocast.proto.number(d, "video_bitrate_kbps", base_v)
+        let ak = isocast.proto.number(d, "audio_bitrate_kbps", base_a)
+        let rc = isocast.proto.text(d, "rate_control", base_rc)
+        let ki = isocast.proto.dimension(d, "keyframe_interval_seconds", base_k)
+        let dup = out.any { e => e.width == dw && e.height == dh && e.vkbps == vk && e.rc == rc && e.keyint == ki && e.akbps == ak }
+        if !dup {
+            out.push(StreamEncodeFmt { first_id: id, width: dw, height: dh, vkbps: vk, rc, keyint: ki, akbps: ak })
+        }
+    }
+    out
+}
+
+priv fn est_has_extra_stream(setup: isocast.proto.Setup) -> bool {
+    setup.canvases.any { c => c.stream.is_object() }
+}
+
+priv fn est_streams_main(setup: isocast.proto.Setup) -> bool {
+    let raw = isocast.proto.get(setup.raw, "stream")
+    if !raw.is_object() { return !est_has_extra_stream(setup) }
+    if isocast.proto.flag(raw, "enabled", true) { return true }
+    isocast.proto.items(isocast.proto.get(raw, "destinations")).any { d => isocast.proto.flag(d, "enabled", true) }
+}
+
+priv fn est_stream_size(raw: std.json.Value, c: isocast.proto.Canvas) -> (u32, u32) {
+    if raw.is_object() { return isocast.proto.stream_output_size(raw, c) }
+    let short = std.num.min(c.width, c.height)
+    if short <= 1080 { (c.width, c.height) }
+    else { (est_scaled(c.width, 1080, short), est_scaled(c.height, 1080, short)) }
+}
+
+priv fn push_est_output(mut outputs: Vec<EstOutput>, chip: ChipSpec, name: str, kind: str,
+    w: u32, h: u32, fps: u32, codec: str, assumed: bool) {
+    let pixels = w.to_f64() * h.to_f64() * fps.to_f64()
+    let pps = if !is_h26x_codec(codec) { 0.0 }
+        else if kind == "stream" { pixels * chip.stream_h264_cost + fps.to_f64() * chip.stream_frame_overhead }
+        else if codec == "h264" { pixels * chip.h264_cost + fps.to_f64() * chip.h264_frame_overhead }
+        else { pixels * CODEC_COST_HEVC + fps.to_f64() * chip.frame_overhead }
+    outputs.push(EstOutput {
+        output: name.clone(), kind: kind.clone(), width: w, height: h, fps,
+        codec: codec.clone(), protected: kind != "iso", pixels_per_second: pps, assumed,
+    })
+}
+
+priv fn est_judge_chip(chip: ChipSpec, setup: isocast.proto.Setup, devices: std.json.Value,
+    live_sizes: std.BTreeMap<str, (u32, u32)>, os: str, main_stream: bool, extra_stream: bool) -> EstJudgement {
+    let outputs: Vec<EstOutput> = []
+    let fps = std.num.max(1u32, setup.canvas.fps)
+    if setup.recording.enabled {
+        push_est_output(mut outputs, chip, "program", "program", setup.recording.width, setup.recording.height,
+            fps, setup.recording.codec, false)
+    }
+    if main_stream && est_streams_main(setup) {
+        let raw = isocast.proto.get(setup.raw, "stream")
+        let encs = est_stream_encodes(raw, setup.canvas)
+        if encs.len() <= 1 {
+            let (w, h) = if encs.len() == 1 { (encs[0].width, encs[0].height) } else { est_stream_size(raw, setup.canvas) }
+            push_est_output(mut outputs, chip, "stream", "stream", w, h, fps, "h264", false)
+        } else {
+            for i in 0..encs.len() {
+                let name = if i == 0 { "stream" } else { "stream:${encs[i].first_id}" }
+                push_est_output(mut outputs, chip, name, "stream", encs[i].width, encs[i].height, fps, "h264", false)
+            }
+        }
+    }
+    for c in setup.canvases {
+        if c.width < 16 || c.height < 16 { continue }
+        let cfps = std.num.max(1u32, c.fps)
+        if extra_canvas_program(setup, c) is .Some((w, h, pfps, codec, _, _)) {
+            push_est_output(mut outputs, chip, "${c.id}-program", "program", w, h, pfps, codec, false)
+        }
+        if extra_stream && c.stream.is_object() {
+            let encs = est_stream_encodes(c.stream, c)
+            for i in 0..encs.len() {
+                let name = if i == 0 { "${c.id}-stream" } else { "${c.id}-stream:${encs[i].first_id}" }
+                push_est_output(mut outputs, chip, name, "stream", encs[i].width, encs[i].height, cfps, "h264", false)
+            }
+        }
+    }
+    let iso = setup.recording.iso
+    if isocast.proto.flag(iso, "enabled", false) {
+        let codec = isocast.proto.iso_effective_codec(setup)
+        for id in isocast.proto.strings(isocast.proto.get(iso, "sources")) {
+            let (w, h, f, assumed) = est_iso_format(setup, devices, live_sizes, os, id)
+            push_est_output(mut outputs, chip, id, "iso", w, h, f, codec, assumed)
+        }
+    }
+    // Longest-processing-time placement: each encoder stays on one engine.
+    let sizes: Vec<f64> = [o.pixels_per_second for o in outputs if o.pixels_per_second > 0.0]
+    sizes.sort_by { a, b => if b < a { .Less } else if b > a { .Greater } else { .Equal } }
+    let n = std.num.max(1u32, chip.engines).to_u64()
+    let bins = Vec.filled(n, 0.0f64)
+    for sz in sizes {
+        let best = 0u64
+        for i in 1..bins.len() {
+            if bins[i] < bins[best] { best = i }
+        }
+        bins[best] += sz
+    }
+    let busiest = 0.0
+    let excess = 0.0
+    for b in bins {
+        if b > busiest { busiest = b }
+        if b > chip.rate { excess += b - chip.rate }
+    }
+    let load = busiest / chip.rate
+    let iso_px = 0.0
+    for o in outputs { if !o.protected { iso_px += o.pixels_per_second } }
+    let iso_drop = if excess <= 0.0 { 0.0 }
+        else if iso_px > 0.0 {
+            let avail = std.num.max(0.0, 1.0 - excess / iso_px)
+            (1.0 - avail * chip.overload_iso_efficiency) * 100.0
+        } else { 100.0 }
+    EstJudgement { outputs, load, capacity: est_verdict(load), iso_drop, resources: [] }
+}
+
+priv fn min_prores_cell(profile: std.json.Value, codec: str, w: u64, h: u64,
+    backend: str, want_hw: Option<bool>) -> Option<std.json.Value> {
+    if !profile.is_object() { return .None }
+    let best: Option<std.json.Value> = .None
+    let best_fps = 0.0
+    for m in isocast.proto.items(isocast.proto.get(profile, "encoders")) {
+        if isocast.proto.text(m, "codec", "") != codec { continue }
+        if isocast.proto.text(m, "backend", "") != backend { continue }
+        if isocast.proto.text(m, "resource", "") != "recording_writer" { continue }
+        if isocast.proto.text(m, "evidence", "") != "prores_resource" { continue }
+        if isocast.proto.number(m, "sessions", 0) < 2 { continue }
+        if (isocast.proto.get(m, "seconds").as_f64() ?? 0.0) < FIT_MIN_SECONDS { continue }
+        if isocast.proto.number(m, "width", 0) != w || isocast.proto.number(m, "height", 0) != h { continue }
+        let hw = isocast.proto.get(m, "hardware_accelerated").as_bool()
+        if hw.is_none() { continue }
+        if want_hw.is_some() && hw != want_hw { continue }
+        let fps = positive_finite(isocast.proto.get(m, "frames_per_second")) ?? continue
+        if best.is_none() || fps < best_fps { best = .Some(m.clone()); best_fps = fps }
+    }
+    best
+}
+
+priv fn est_prores_resources(setup: isocast.proto.Setup, outputs: [EstOutput],
+    profile: std.json.Value, folder_device: Option<u64>, recording: bool) -> Vec<EstResource> {
+    let hd: f64 = 1920.0 * 1080.0
+    let native = 0.0
+    let process_cpu = 0.0
+    let system_cpu = 0.0
+    let covered = true
+    let cpu_known = true
+    let sys_cpu_known = true
+    let hardware = 0u64
+    let software = 0u64
+    let raw_bytes = 0.0
+    // While recording without live per-file backend observations, do not assume
+    // a running ProRes session matches the calibrated hardware/software backend.
+    let usable_profile = if recording { std.json.Value.Null } else { profile.clone() }
+    for o in outputs {
+        if !is_prores_codec(o.codec) { continue }
+        let pixels = o.width.to_f64() * o.height.to_f64()
+        raw_bytes += pixels * o.fps.to_f64() * 4.0
+        let eligible = !o.assumed && o.fps <= 60 && pixels <= 3840.0 * 2160.0 && std.num.max(o.width, o.height) <= 3840
+        let cell: Option<std.json.Value> = if eligible { min_prores_cell(usable_profile, o.codec, 1920, 1080, "videotoolbox", .None) } else { .None }
+        if cell is .Some(c) {
+            let cell_fps = isocast.proto.get(c, "frames_per_second").as_f64() ?? 1.0
+            let cell_hw = isocast.proto.get(c, "hardware_accelerated").as_bool()
+            let scale = std.num.max(1.0, pixels / hd)
+            let demand = o.fps.to_f64() * scale / cell_fps
+            if pixels > hd {
+                let uhd = min_prores_cell(usable_profile, "prores422", 3840, 2160, "videotoolbox", cell_hw)
+                let ref_c = min_prores_cell(usable_profile, "prores422", 1920, 1080, "videotoolbox", cell_hw)
+                if uhd is .Some(u) && ref_c is .Some(r) {
+                    let ufps = isocast.proto.get(u, "frames_per_second").as_f64() ?? 1.0
+                    let rfps = isocast.proto.get(r, "frames_per_second").as_f64() ?? 1.0
+                    let bound = o.fps.to_f64() * (pixels / (hd * 4.0)) / ufps * rfps / cell_fps
+                    if bound > demand { demand = bound }
+                } else { covered = false }
+            }
+            native += demand
+            if cell_hw == .Some(true) { hardware += 1 } else { software += 1 }
+            if isocast.proto.get(c, "process_cpu_seconds_per_frame").as_f64() is .Some(pc) {
+                process_cpu += o.fps.to_f64() * scale * pc
+            } else { cpu_known = false }
+            if isocast.proto.get(c, "system_cpu_seconds_per_frame").as_f64() is .Some(sc) {
+                system_cpu += o.fps.to_f64() * scale * sc
+            } else { sys_cpu_known = false }
+        } else {
+            covered = false; cpu_known = false; sys_cpu_known = false
+        }
+    }
+    let disk_bytes = 0.0
+    for o in outputs {
+        if o.kind == "stream" { continue }
+        let q = if o.kind == "iso" { iso_encoder_quality(setup).to_u64() }
+            else if o.output == "program" { isocast.proto.encoder_quality(setup.recording.encoder) }
+            else {
+                let found = 70u64
+                if (try o.output.strip_suffix("-program")) is .Ok(cid) {
+                    for cv in setup.canvases {
+                        if cv.id == cid {
+                            if extra_canvas_program(setup, cv) is .Some((_, _, _, _, _, cq)) { found = cq.to_u64() }
+                        }
+                    }
+                }
+                found
+            }
+        disk_bytes += encoder_bytes_per_second(o.codec, q, o.width, o.height, o.fps, 2)
+    }
+    let disk_cap: Option<f64> = if profile.is_object() {
+        let pd = exact_u64(isocast.proto.get(profile, "disk_device"))
+        let pr = positive_finite(isocast.proto.get(profile, "disk_write_bytes_per_second"))
+        if pd is .Some(dev) && pr is .Some(rate) && folder_device == .Some(dev) { .Some(rate) } else { .None }
+    } else { .None }
+    let gpu_seconds: Option<f64> = if profile.is_object() {
+        let gfx = isocast.proto.items(isocast.proto.get(profile, "graphics"))
+        let sum = 0.0
+        let all_ok = true
+        let canvases: Vec<(u32, u32, u32)> = []
+        if setup.recording.enabled || isocast.proto.get(setup.raw, "stream").is_object() {
+            canvases.push((setup.canvas.width, setup.canvas.height, setup.canvas.fps))
+        }
+        for cv in setup.canvases {
+            if (cv.recording.is_object() && isocast.proto.flag(cv.recording, "enabled", true)) || cv.stream.is_object() {
+                canvases.push((cv.width, cv.height, cv.fps))
+            }
+        }
+        for (cw, ch, cf) in canvases {
+            let need = cw.to_u64() * ch.to_u64()
+            let best_area = 0u64
+            let best_ms: Option<f64> = .None
+            for g in gfx {
+                let area = isocast.proto.number(g, "width", 0) * isocast.proto.number(g, "height", 0)
+                if area >= need && (best_ms.is_none() || area < best_area) {
+                    best_area = area
+                    best_ms = isocast.proto.get(g, "composite_ms").as_f64()
+                }
+            }
+            if best_ms is .Some(ms) { sum += ms / 1000.0 * cf.to_f64() } else { all_ok = false }
+        }
+        if all_ok { .Some(sum) } else { .None }
+    } else { .None }
+    let cores = if profile.is_object() { isocast.proto.number(isocast.proto.get(profile, "machine"), "cores", 0) } else { 0u64 }
+    let cpu_cap: Option<f64> = if cores > 0 && sys_cpu_known && covered { .Some(cores.to_f64()) } else { .None }
+    let pr_head = if covered { "measured local ProRes service demand" } else { "unqualified or incomplete ProRes coverage" }
+    let sc_head = if sys_cpu_known && covered { "measured" } else { "partial/unknown" }
+    let pc_head = if cpu_known { "measured process-CPU observation" } else { "partial/unknown process-CPU observation" }
+    let gp_head = if gpu_seconds.is_some() { "measured" } else { "unmeasured/partial" }
+    let resources: Vec<EstResource> = [
+        EstResource {
+            resource: "prores", unit: "native resource seconds/second", demand: native,
+            capacity: if covered { .Some(1.0) } else { .None }, load: if covered { .Some(native) } else { .None },
+            basis: "$pr_head; $hardware hardware / $software software outputs identified from full concurrent native-session measurements. Additive shared-resource model; larger pictures take the worse HD-pixel scaling or measured UHD422 bound. Other variants extrapolate UHD using their HD cost ratio (assumed). Unmeasured work is not free",
+        },
+        EstResource {
+            resource: "system_cpu", unit: "CPU core seconds/second", demand: system_cpu,
+            capacity: cpu_cap, load: if cpu_cap is .Some(v) { .Some(system_cpu / v) } else { .None },
+            basis: "$sc_head whole-system busy CPU during concurrent native cells, including native services/startup/drain/outside activity; conservative additive scaling, not isolated encoder CPU. Scene/decode work is additional; live CPU pressure is authoritative",
+        },
+        EstResource {
+            resource: "process_cpu", unit: "CPU core seconds/second", demand: process_cpu,
+            capacity: .None, load: .None,
+            basis: "$pc_head; includes cell startup/drain, excludes native-service CPU and other processes. Not total CPU headroom; live OS/encoder pressure remains authoritative",
+        },
+        EstResource {
+            resource: "graphics", unit: "GPU seconds/second", demand: gpu_seconds ?? 0.0,
+            capacity: .None, load: .None,
+            basis: "$gp_head simple compositor workload only; scene filters, native ProRes conversion and concurrent GPU work are additional/unqualified",
+        },
+        EstResource {
+            resource: "frame_bandwidth", unit: "bytes/second", demand: raw_bytes,
+            capacity: .None, load: .None,
+            basis: "one BGRA-equivalent input read per ProRes output; conversion/copy passes are additional, not a certified memory-bandwidth budget",
+        },
+        EstResource {
+            resource: "recording_disk", unit: "bytes/second", demand: disk_bytes,
+            capacity: disk_cap, load: if disk_cap is .Some(v) { .Some(disk_bytes / v) } else { .None },
+            basis: if disk_cap.is_some() {
+                "published codec target-rate planning (all recording files); calibrated same-volume 64 MiB burst rate, with the normal 15% fit margin, not a sustained guarantee"
+            } else {
+                "published codec target-rate planning (all recording files); destination throughput unmeasured or on another volume, run tune there"
+            },
+        },
+    ]
+    if software > 0 && (outputs.any { o => o.kind == "iso" }) && (outputs.any { o => o.protected }) {
+        resources.push(EstResource {
+            resource: "startup_recovery", unit: "qualification", demand: 0.0, capacity: .None, load: .None,
+            basis: "software ProRes startup/recovery with protected outputs can temporarily shed ISO pictures even below the steady resource budget; zero-loss starts are not qualified by this calibration. Native safety remains authoritative",
+        })
+    }
+    resources
+}
+
+priv fn has_unqualified_resource(resources: [EstResource]) -> bool {
+    resources.any { r => (r.resource is "prores" | "recording_disk" | "startup_recovery") && r.load.is_none() }
+}
+
+priv struct EstModel {
+    table: ChipSpec,
+    fit: Option<ChipSpec>,
+    mixed: Option<ChipSpec>,
+    profile: std.json.Value,
+    memory: Vec<TuneMeasurement>,
+    machine_key: str,
+    devices: std.json.Value,
+    live_sizes: std.BTreeMap<str, (u32, u32)>,
+    folder_device: Option<u64>,
+    recording: bool,
+    os: str,
+}
+
+priv fn make_est_model(chip_name: str, profile: std.json.Value, memory: Vec<TuneMeasurement>,
+    machine_key: str, devices: std.json.Value, live_sizes: std.BTreeMap<str, (u32, u32)>,
+    folder_device: Option<u64>, recording: bool, os: str) -> EstModel {
+    let table = chip_info(chip_name)
+    let fit = fitted_chip(table, profile)
+    let mixed: Option<ChipSpec> = if fit is .Some(f) {
+        let m = f.clone()
+        let at = isocast.proto.text(profile, "measured_at", "")
+        m.basis = "mixed: measured local concurrent HEVC HD/UHD on $at for HEVC files; assumed table costs for H.264 recording files and live H.264, on the table's shared H.264/HEVC engines; engine count and overload recovery remain table assumptions"
+        .Some(m)
+    } else { .None }
+    EstModel { table, fit, mixed, profile: profile.clone(), memory: memory.clone(), machine_key: machine_key.clone(), devices: devices.clone(), live_sizes: live_sizes.clone(), folder_device, recording, os: os.clone() }
+}
+
+priv fn est_model_chip(model: EstModel, setup: isocast.proto.Setup) -> ChipSpec {
+    if model.fit.is_none() { return model.table.clone() }
+    match est_coverage(setup, model.devices, model.live_sizes, model.os) {
+        .Hevc => model.fit.clone() ?? model.table.clone(),
+        .Mixed => model.mixed.clone() ?? model.table.clone(),
+        .Table => model.table.clone(),
+    }
+}
+
+priv fn est_model_judge(model: EstModel, setup: isocast.proto.Setup, main_stream: bool, extra_stream: bool) -> EstJudgement {
+    let chip = est_model_chip(model, setup)
+    let judged = est_judge_chip(chip, setup, model.devices, model.live_sizes, model.os, main_stream, extra_stream)
+    if (judged.outputs.any { o => is_prores_codec(o.codec) }) {
+        judged.resources = est_prores_resources(setup, judged.outputs.view_of(), model.profile, model.folder_device, model.recording)
+        for r in judged.resources {
+            if r.load is .Some(l) && l > judged.load { judged.load = l }
+        }
+        judged.capacity = est_verdict(judged.load)
+        if has_unqualified_resource(judged.resources.view_of()) && judged.capacity == "fits" {
+            judged.capacity = "no_margin"
+        }
+        judged.iso_drop = 0.0
+    }
+    if !model.machine_key.is_empty() && !model.memory.is_empty() {
+        if setup_workload_for(setup, model.devices, model.live_sizes, model.os) is .Some(wl) {
+            if judge_tune_memory(model.memory.view_of(), model.machine_key, wl.view_of()) is .Some((m, _)) &&
+                m.capacity == "cannot_keep_up" {
+                judged.capacity = "cannot_keep_up"
+                if m.realtime_factor.is_finite() && m.realtime_factor > 0.0 {
+                    let inv = 1.0 / m.realtime_factor
+                    if inv > judged.load { judged.load = inv }
+                    if judged.resources.is_empty() && m.realtime_factor < 1.0 && (judged.outputs.any { o => !o.protected }) {
+                        let d = (1.0 - m.realtime_factor) * 100.0
+                        if d > judged.iso_drop { judged.iso_drop = d }
+                    }
+                }
+            }
+        }
+    }
+    judged
+}
+
+priv fn est_workload_key(outputs: [EstOutput]) -> str {
+    let parts: Vec<str> = []
+    for o in outputs {
+        let kind = match o.kind { "program" => "Program", "stream" => "Stream", _ => "Iso" }
+        parts.push("$kind:${o.width}x${o.height}@${o.fps}:${codec_debug_name(o.codec)}")
+    }
+    parts.sort()
+    let joined = std.text.join(parts, ",")
+    let hash = 0xcbf29ce484222325u64
+    for i in 0..joined.len() {
+        hash = (hash ^ joined.byte(i).to_u64()).wrapping_mul(0x0100000001b3u64)
+    }
+    let hex = "0123456789abcdef"
+    let out = Vec.with_capacity<u8>(16)
+    for k in 0..16u64 {
+        let shift = (15 - k) * 4
+        out.push(hex.byte((hash >> shift) & 15))
+    }
+    std.text.from_utf8_slice(out) ?? ""
+}
+
+priv fn est_summary(j: EstJudgement, os: str) -> str {
+    if !j.resources.is_empty() {
+        let status = if has_unqualified_resource(j.resources.view_of()) {
+            "native ProRes, destination or startup/recovery capacity is not fully qualified; do not assume this fits"
+        } else if j.capacity == "fits" {
+            "modelled encoder/bandwidth work fits with margin"
+        } else if j.capacity == "no_margin" {
+            "modelled work has no safe margin"
+        } else {
+            "modelled work exceeds a resource budget"
+        }
+        return "ProRes resource estimate: $status; largest modelled load ${fmt_percent(j.load)}; CPU/native-service, graphics and destination-disk observations are listed separately. No numeric ISO-loss forecast; content, filters and outside load require a real tune"
+    }
+    let word = machine_word(os)
+    let busiest = fmt_percent(j.load)
+    let vertical = j.outputs.any { o =>
+        o.protected && o.output != "program" && o.output != "stream" && !o.output.starts_with("stream:")
+    }
+    if j.capacity == "fits" {
+        return "this $word's encoders keep up with these files (the busiest engine at about $busiest)"
+    }
+    if j.capacity == "no_margin" {
+        return "this $word's encoders are predicted to keep up with these files with no margin (the busiest engine at about $busiest): anything else using them, like a stream or a video call, may cost frames"
+    }
+    let has_iso = j.outputs.any { o => !o.protected }
+    if has_iso {
+        let priority = if vertical {
+            "other canvases' outputs shed next to protect main, which can still drop if its own workload is too high"
+        } else {
+            "those can also drop if their own workload is too high"
+        }
+        let drop_pct = fmt_fixed(std.num.max(1.0, j.iso_drop), 0)
+        "this $word's encoders can't keep up with these files (the busiest engine at about $busiest): ISO files are shed first (estimated ${drop_pct}% frame loss) to prioritize program recordings and streams; $priority"
+    } else {
+        let priority = if vertical {
+            "other canvases' outputs shed before main; main can still drop if its own workload is too high"
+        } else {
+            "the program and stream will drop frames"
+        }
+        "this $word's encoders can't keep up with these files (the busiest engine at about $busiest): $priority"
+    }
+}
+
+priv struct EstOption {
+    description: str,
+    patch: std.json.Value = .Null,
+    method: str = "",
+    cost: u32,
+    target: str,
+    off: bool = false,
+}
+
+priv fn est_source_options(setup: isocast.proto.Setup, devices: std.json.Value,
+    live_sizes: std.BTreeMap<str, (u32, u32)>, os: str, id: str) -> Vec<EstOption> {
+    let .Some(i) = (setup.sources.find_index { s => s.id == id }) else { return [] }
+    let kind = setup.sources[i].kind
+    if kind != "camera" && kind != "test_pattern" { return [] }
+    let (w, h, fps, _) = est_iso_format(setup, devices, live_sizes, os, id)
+    let short = std.num.min(w, h)
+    let out: Vec<EstOption> = []
+    let step = 0u32
+    for side in [1440u32, 1080u32, 720u32] {
+        if side >= short || step >= 2 { continue }
+        let nw = est_scaled(w, side, short)
+        let nh = est_scaled(h, side, short)
+        let patch = isocast.proto.object([("sources", isocast.proto.array([
+            isocast.proto.object([("id", isocast.proto.string(id)), ("width", isocast.proto.value(nw)), ("height", isocast.proto.value(nh))]),
+        ]))])
+        out.push(EstOption { description: "capture $id at ${nw}\u{d7}${nh}", patch, cost: EST_COST_ISO_SIZE + step, target: id.clone() })
+        step += 1
+    }
+    if fps >= 48 {
+        let nf = fps / 2
+        let patch = isocast.proto.object([("sources", isocast.proto.array([
+            isocast.proto.object([("id", isocast.proto.string(id)), ("fps", isocast.proto.value(nf))]),
+        ]))])
+        out.push(EstOption { description: "capture $id at $nf fps", patch, cost: EST_COST_ISO_RATE, target: id.clone() })
+    }
+    out
+}
+
+priv fn est_codec_option(key: str, what: str, codec: str) -> Option<EstOption> {
+    if codec != "h264" || !(CODEC_COST_HEVC < CODEC_COST_H264) { return .None }
+    let patch = isocast.proto.object([("recording", isocast.proto.object([
+        (key.clone(), isocast.proto.object([("encoder", isocast.proto.object([("codec", isocast.proto.string("hevc"))]))])),
+    ]))])
+    .Some(EstOption { description: "record $what as HEVC", patch, cost: EST_COST_ISO_CODEC, target: "$key-codec" })
+}
+
+priv fn est_canvas_patch(setup: isocast.proto.Setup, cid: str, change: std.json.Value) -> std.json.Value {
+    if cid == "vertical" && isocast.proto.get(setup.raw, "vertical").is_object() {
+        return isocast.proto.object([("vertical", change.clone())])
+    }
+    let entry = assigned(change, "id", isocast.proto.string(cid))
+    isocast.proto.object([("canvases", isocast.proto.array([entry]))])
+}
+
+priv fn est_extra_options(setup: isocast.proto.Setup, c: isocast.proto.Canvas, streaming: bool) -> Vec<EstOption> {
+    if c.width < 16 || c.height < 16 { return [] }
+    let out: Vec<EstOption> = []
+    let is_vert = c.id == "vertical" && isocast.proto.get(setup.raw, "vertical").is_object()
+    let words = if is_vert { "the vertical" } else { "canvas \"${c.id}\"'s" }
+    let cwords = if is_vert { "the vertical canvas" } else { "canvas \"${c.id}\"" }
+    if extra_canvas_program(setup, c) is .Some((pw, ph, _, codec, _, _)) {
+        if codec == "h264" && CODEC_COST_HEVC < CODEC_COST_H264 {
+            let ch = isocast.proto.object([("recording", isocast.proto.object([("encoder", isocast.proto.object([("codec", isocast.proto.string("hevc"))]))]))])
+            out.push(EstOption { description: "record $words program as HEVC", patch: est_canvas_patch(setup, c.id, ch),
+                cost: EST_COST_ISO_CODEC, target: "${c.id}-program-codec" })
+        }
+        let short = std.num.min(c.width, c.height)
+        let pshort = std.num.min(pw, ph)
+        let step = 0u32
+        for side in [1440u32, 1080u32, 720u32] {
+            if side >= pshort || step >= 2 { continue }
+            let nw = est_scaled(c.width, side, short)
+            let nh = est_scaled(c.height, side, short)
+            let ch = isocast.proto.object([("recording", isocast.proto.object([("width", isocast.proto.value(nw)), ("height", isocast.proto.value(nh))]))])
+            out.push(EstOption { description: "record $words program at ${nw}\u{d7}${nh}", patch: est_canvas_patch(setup, c.id, ch),
+                cost: EST_COST_PROGRAM_SIZE * (step + 1), target: "${c.id}-program" })
+            step += 1
+        }
+    }
+    if streaming && c.stream.is_object() {
+        let (sw, sh) = est_stream_size(c.stream, c)
+        let short = std.num.min(sw, sh)
+        if short > 720 {
+            let nw = est_scaled(sw, 720, short)
+            let nh = est_scaled(sh, 720, short)
+            let ch = isocast.proto.object([("stream", isocast.proto.object([("width", isocast.proto.value(nw)), ("height", isocast.proto.value(nh))]))])
+            out.push(EstOption { description: "stream $cwords at ${nw}\u{d7}${nh}", patch: est_canvas_patch(setup, c.id, ch),
+                cost: EST_COST_STREAM_SIZE, target: "${c.id}-stream" })
+        }
+    }
+    let raw_cv = if is_vert { isocast.proto.get(setup.raw, "vertical") } else {
+        let found = std.json.Value.Null
+        for row in isocast.proto.items(isocast.proto.get(setup.raw, "canvases")) {
+            if isocast.proto.text(row, "id", "") == c.id { found = row.clone(); break }
+        }
+        found
+    }
+    if !isocast.proto.get(raw_cv, "fps").is_null() {
+        let own = isocast.proto.dimension(raw_cv, "fps", 0)
+        if own >= 48 && own % 2 == 0 {
+            let ch = isocast.proto.object([("fps", isocast.proto.value(own / 2))])
+            out.push(EstOption { description: "record and stream $cwords at ${own / 2} fps", patch: est_canvas_patch(setup, c.id, ch),
+                cost: EST_COST_CANVAS_RATE, target: "${c.id}-canvas" })
+        }
+    }
+    out
+}
+
+priv fn est_options(setup: isocast.proto.Setup, devices: std.json.Value,
+    live_sizes: std.BTreeMap<str, (u32, u32)>, os: str, main_stream: bool, extra_stream: bool) -> Vec<EstOption> {
+    let out: Vec<EstOption> = []
+    let iso = setup.recording.iso
+    let iso_ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
+    if isocast.proto.flag(iso, "enabled", false) && !iso_ids.is_empty() {
+        for id in iso_ids {
+            for opt in est_source_options(setup, devices, live_sizes, os, id) { out.push(opt.clone()) }
+            let rest: Vec<str> = [s.clone() for s in iso_ids if s != id]
+            let patch = isocast.proto.object([("recording", isocast.proto.object([
+                ("iso", isocast.proto.object([("sources", isocast.proto.value(rest))])),
+            ]))])
+            out.push(EstOption { description: "turn off $id's ISO file", patch, cost: EST_COST_ISO_OFF, target: id.clone(), off: true })
+        }
+        if est_codec_option("iso", "ISO files", isocast.proto.iso_effective_codec(setup)) is .Some(opt) {
+            out.push(opt)
+        }
+    }
+    if setup.recording.enabled {
+        if est_codec_option("program", "the program", setup.recording.codec) is .Some(opt) {
+            out.push(opt)
+        }
+        let cw = setup.canvas.width
+        let ch = setup.canvas.height
+        let short = std.num.min(cw, ch)
+        let pshort = std.num.min(setup.recording.width, setup.recording.height)
+        let step = 0u32
+        for side in [1440u32, 1080u32, 720u32] {
+            if side >= pshort || step >= 2 { continue }
+            let nw = est_scaled(cw, side, short)
+            let nh = est_scaled(ch, side, short)
+            let patch = isocast.proto.object([("recording", isocast.proto.object([
+                ("program", isocast.proto.object([("width", isocast.proto.value(nw)), ("height", isocast.proto.value(nh))])),
+            ]))])
+            out.push(EstOption { description: "record the program at ${nw}\u{d7}${nh}", patch,
+                cost: EST_COST_PROGRAM_SIZE * (step + 1), target: "program" })
+            step += 1
+        }
+    }
+    if main_stream && est_streams_main(setup) {
+        let raw = isocast.proto.get(setup.raw, "stream")
+        if raw.is_object() {
+            let (sw, sh) = est_stream_size(raw, setup.canvas)
+            let short = std.num.min(sw, sh)
+            if short > 720 {
+                let nw = est_scaled(sw, 720, short)
+                let nh = est_scaled(sh, 720, short)
+                let patch = isocast.proto.object([("stream", isocast.proto.object([
+                    ("width", isocast.proto.value(nw)), ("height", isocast.proto.value(nh)),
+                ]))])
+                out.push(EstOption { description: "stream at ${nw}\u{d7}${nh}", patch, cost: EST_COST_STREAM_SIZE, target: "stream" })
+            }
+        }
+        out.push(EstOption { description: "stop the stream", method: "stream_stop", cost: EST_COST_STREAM_STOP, target: "stream", off: true })
+    }
+    for c in setup.canvases {
+        for opt in est_extra_options(setup, c, extra_stream) { out.push(opt.clone()) }
+    }
+    let fps = setup.canvas.fps
+    if fps >= 48 && fps % 2 == 0 {
+        let patch = isocast.proto.object([("canvas", isocast.proto.object([("fps", isocast.proto.value(fps / 2))]))])
+        out.push(EstOption { description: "record and stream at ${fps / 2} fps", patch, cost: EST_COST_CANVAS_RATE, target: "canvas" })
+    }
+    out
+}
+
+priv fn est_patched(setup: isocast.proto.Setup, base_problems: u64, patch: std.json.Value) -> Option<isocast.proto.Setup> {
+    let merged = isocast.proto.setup_patch(setup.raw, patch)
+    let changed = isocast.proto.from_setup(merged) ?? return .None
+    if isocast.proto.validate(changed).len() <= base_problems { .Some(changed) } else { .None }
+}
+
+priv fn est_merge_option_patch(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let la = isocast.proto.get(isocast.proto.get(isocast.proto.get(a, "recording"), "iso"), "sources")
+    let lb = isocast.proto.get(isocast.proto.get(isocast.proto.get(b, "recording"), "iso"), "sources")
+    let merged = isocast.proto.setup_patch(a, b)
+    if la.is_array() && lb.is_array() {
+        let right = isocast.proto.strings(lb)
+        let both: Vec<str> = [id.clone() for id in isocast.proto.strings(la) if right.contains(id)]
+        let rec = isocast.proto.get(merged, "recording")
+        let iso = assigned(isocast.proto.get(rec, "iso"), "sources", isocast.proto.value(both))
+        return assigned(merged, "recording", assigned(rec, "iso", iso))
+    }
+    merged
+}
+
+priv struct EstTried {
+    cost: u32,
+    count: u64,
+    description: str,
+    change: std.json.Value,
+    method: str,
+    load: f64,
+    capacity: str,
+    after_take: bool,
+    targets: Vec<str>,
+}
+
+priv fn before_at(s: str) -> str {
+    if (try s.find(" at ")) is .Ok(i) { str_sub(s, 0, i) } else { s.clone() }
+}
+
+priv fn est_eval_combo(model: EstModel, setup: isocast.proto.Setup, base_problems: u64,
+    main_stream: bool, extra_stream: bool, combo: [EstOption], recording: bool) -> Option<EstTried> {
+    let patch = std.json.Value.Null
+    let method = ""
+    let cost = 0u32
+    let descs: Vec<str> = []
+    let targets: Vec<str> = []
+    for opt in combo {
+        if !opt.patch.is_null() {
+            patch = if patch.is_null() { opt.patch.clone() } else { est_merge_option_patch(patch, opt.patch) }
+        }
+        if !opt.method.is_empty() { method = opt.method.clone() }
+        cost += opt.cost
+        descs.push(opt.description.clone())
+        targets.push(opt.target.clone())
+    }
+    let changed = if !patch.is_null() {
+        est_patched(setup, base_problems, patch) ?? return .None
+    } else { setup.clone() }
+    let ms = main_stream && method != "stream_stop"
+    let j = est_model_judge(model, changed, ms, extra_stream)
+    if j.resources.is_empty() && !j.outputs.is_empty() && (j.outputs.all { o => o.pixels_per_second == 0.0 }) {
+        return .None
+    }
+    let touches_canvas = !patch.is_null() && !isocast.proto.get(patch, "canvas").is_null()
+    let vert_rate = !patch.is_null() && (
+        !isocast.proto.get(isocast.proto.get(patch, "vertical"), "fps").is_null() ||
+        !isocast.proto.get(patch, "canvases").is_null()
+    )
+    let after_take = (recording && !patch.is_null()) ||
+        (((touches_canvas && main_stream) || (vert_rate && extra_stream)) && method.is_empty())
+    .Some(EstTried {
+        cost, count: combo.len(), description: std.text.join(descs, ", "),
+        change: patch, method, load: j.load, capacity: j.capacity, after_take, targets,
+    })
+}
+
+priv fn est_try_options(model: EstModel, setup: isocast.proto.Setup, main_stream: bool, extra_stream: bool,
+    opts: [EstOption], recording: bool) -> Vec<EstTried> {
+    let base_problems = isocast.proto.validate(setup).len()
+    let tried: Vec<EstTried> = []
+    for i in 0..opts.len() {
+        if est_eval_combo(model, setup, base_problems, main_stream, extra_stream, [opts[i].clone()], recording) is .Some(t) {
+            tried.push(t)
+        }
+    }
+    for i in 0..opts.len() {
+        let a = opts[i]
+        let a_cv = !a.patch.is_null() && !isocast.proto.get(a.patch, "canvases").is_null()
+        for j in (i + 1)..opts.len() {
+            let b = opts[j]
+            let b_cv = !b.patch.is_null() && !isocast.proto.get(b.patch, "canvases").is_null()
+            let clash = !a.method.is_empty() || !b.method.is_empty() || (a_cv && b_cv) ||
+                (a.target == b.target && (a.off || b.off || a.description == b.description))
+            let same_kind = a.target == b.target && before_at(a.description) == before_at(b.description) &&
+                a.description.contains("\u{d7}") == b.description.contains("\u{d7}")
+            if !clash && !same_kind {
+                if est_eval_combo(model, setup, base_problems, main_stream, extra_stream, [a.clone(), b.clone()], recording) is .Some(t) {
+                    tried.push(t)
+                }
+            }
+        }
+    }
+    tried
+}
+
+priv fn est_suggestion_json(t: EstTried) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("description", isocast.proto.string(t.description))
+    if !t.change.is_null() { obj.push("change", t.change) }
+    if !t.method.is_empty() { obj.push("method", isocast.proto.string(t.method)) }
+    obj.push("load", isocast.proto.value(t.load))
+    obj.push("capacity", isocast.proto.string(t.capacity))
+    if t.after_take { obj.push("after_take", isocast.proto.value(true)) }
+    obj.finish()
+}
+
+priv fn est_pick(mut tried: Vec<EstTried>) -> Vec<std.json.Value> {
+    tried.sort_by { a, b =>
+        let c = a.cost.cmp(b.cost)
+        if c != .Equal { c } else { a.count.cmp(b.count) }
+    }
+    for wanted in ["fits", "no_margin"] {
+        let used: Vec<str> = []
+        let found: Vec<std.json.Value> = []
+        for t in tried {
+            if t.capacity != wanted { continue }
+            if found.len() == EST_SUGGESTIONS { break }
+            if (t.targets.any { part => used.contains(part) }) { continue }
+            for part in t.targets { used.push(part.clone()) }
+            found.push(est_suggestion_json(t))
+        }
+        if !found.is_empty() { return found }
+    }
+    tried.sort_by { a, b => if a.load < b.load { .Less } else if a.load > b.load { .Greater } else { .Equal } }
+    let out: Vec<std.json.Value> = []
+    for i in 0..std.num.min(2u64, tried.len()) { out.push(est_suggestion_json(tried[i])) }
+    out
+}
+
+priv fn est_admission_json(source: str, on: bool, as_is: bool, change: std.json.Value,
+    description: str, reason: str, dims: Option<(u32, u32, u32)>) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("source", isocast.proto.string(source))
+    obj.push("on", isocast.proto.value(on))
+    obj.push("as_is", isocast.proto.value(as_is))
+    if !change.is_null() { obj.push("change", change) }
+    obj.push("description", isocast.proto.string(description))
+    if dims is .Some((w, h, fps)) {
+        obj.push("width", isocast.proto.value(w))
+        obj.push("height", isocast.proto.value(h))
+        obj.push("fps", isocast.proto.value(fps))
+    }
+    if !reason.is_empty() { obj.push("reason", isocast.proto.string(reason)) }
+    obj.finish()
+}
+
+priv fn est_admission(model: EstModel, setup: isocast.proto.Setup, main_stream: bool, extra_stream: bool, id: str)
+    -> std.json.Value fails { isocast.proto.RpcError } {
+    let .Some(i) = (setup.sources.find_index { s => s.id == id }) else {
+        let vids = [s.id.clone() for s in setup.sources if is_video_source(s.kind)]
+        fail isocast.proto.invalid("add_iso: no source \"$id\"; video sources: ${std.text.join(vids, ", ")}")
+    }
+    if !is_video_source(setup.sources[i].kind) {
+        fail isocast.proto.invalid("add_iso: source \"$id\" has no picture to record")
+    }
+    let iso = setup.recording.iso
+    let iso_on = isocast.proto.flag(iso, "enabled", false)
+    let cur = isocast.proto.strings(isocast.proto.get(iso, "sources"))
+    if iso_on && cur.contains(id) {
+        return est_admission_json(id, true, true, .Null, "$id's ISO file is already on", "", .None)
+    }
+    let sources: Vec<str> = if iso_on { cur } else { [] }
+    if !sources.contains(id) { sources.push(id.clone()) }
+    let add = isocast.proto.object([("recording", isocast.proto.object([
+        ("iso", isocast.proto.object([("enabled", isocast.proto.value(true)), ("sources", isocast.proto.value(sources))])),
+    ]))])
+    let base_problems = isocast.proto.validate(setup).len()
+    let .Some(added) = est_patched(setup, base_problems, add) else {
+        fail isocast.proto.invalid("add_iso: turning on \"$id\"'s ISO file leaves an invalid setup")
+    }
+    let full = est_model_judge(model, added, main_stream, extra_stream)
+    if full.capacity != "cannot_keep_up" && !has_unqualified_resource(full.resources.view_of()) {
+        let (w, h, fps, _) = est_iso_format(added, model.devices, model.live_sizes, model.os, id)
+        return est_admission_json(id, true, true, add, "$id's ISO file", "", .Some((w, h, fps)))
+    }
+    let why = if !full.resources.is_empty() { est_summary(full, model.os) } else {
+        "at full size, this ${machine_word(model.os)}'s encoders can't keep up with it beside the other files (the busiest engine at about ${fmt_percent(full.load)})"
+    }
+    let opts = est_source_options(added, model.devices, model.live_sizes, model.os, id)
+    let tried = est_try_options(model, added, main_stream, extra_stream, opts.view_of(), false)
+    tried.sort_by { a, b =>
+        let c = a.cost.cmp(b.cost)
+        if c != .Equal { c } else { a.count.cmp(b.count) }
+    }
+    for t in tried {
+        if t.capacity == "fits" || (full.resources.is_empty() && t.capacity != "cannot_keep_up") {
+            let change = if t.change.is_null() { std.json.Value.Null } else { isocast.proto.setup_patch(add, t.change) }
+            let (w, h, fps) = if !change.is_null() {
+                if est_patched(setup, base_problems, change) is .Some(cs) {
+                    let (cw, ch, cf, _) = est_iso_format(cs, model.devices, model.live_sizes, model.os, id)
+                    (cw, ch, cf)
+                } else { (0u32, 0u32, 0u32) }
+            } else { (0u32, 0u32, 0u32) }
+            return est_admission_json(id, true, false, change, "$id's ISO file at ${w}\u{d7}${h}, $fps fps", why, .Some((w, h, fps)))
+        }
+    }
+    let reason = if opts.is_empty() { "$why, and a screen or window records at its own size" }
+        else { "$why, even smaller and slower" }
+    est_admission_json(id, false, false, .Null, "$id's ISO file stays off", reason, .None)
+}
+
+priv fn est_output_json(o: EstOutput) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("output", isocast.proto.string(o.output))
+    obj.push("kind", isocast.proto.string(o.kind))
+    obj.push("width", isocast.proto.value(o.width))
+    obj.push("height", isocast.proto.value(o.height))
+    obj.push("fps", isocast.proto.value(o.fps))
+    obj.push("codec", isocast.proto.string(o.codec))
+    obj.push("protected", isocast.proto.value(o.protected))
+    obj.push("pixels_per_second", isocast.proto.value(o.pixels_per_second))
+    if o.assumed { obj.push("assumed", isocast.proto.value(true)) }
+    obj.finish()
+}
+
+priv fn est_resource_json(r: EstResource) -> std.json.Value {
+    isocast.proto.object([
+        ("resource", isocast.proto.string(r.resource)),
+        ("unit", isocast.proto.string(r.unit)),
+        ("demand", isocast.proto.value(r.demand)),
+        ("capacity", if r.capacity is .Some(v) { isocast.proto.value(v) } else { .Null }),
+        ("load", if r.load is .Some(v) { isocast.proto.value(v) } else { .Null }),
+        ("basis", isocast.proto.string(r.basis)),
+    ])
+}
+
+priv fn estimate_with_model(model: EstModel, setup: isocast.proto.Setup,
+    main_stream: bool, extra_stream: bool, add_iso: Option<str>) -> std.json.Value fails { isocast.proto.RpcError } {
+    let chip = est_model_chip(model, setup)
+    let j = est_model_judge(model, setup, main_stream, extra_stream)
+    let measured = ""
+    if !model.machine_key.is_empty() && !model.memory.is_empty() {
+        if setup_workload_for(setup, model.devices, model.live_sizes, model.os) is .Some(wl) {
+            if judge_tune_memory(model.memory.view_of(), model.machine_key, wl.view_of()) is .Some((m, exact)) {
+                let when = if m.measured_at.len() >= 10 { str_sub(m.measured_at, 0, 10) } else { m.measured_at.clone() }
+                let rtf = fmt_fixed(m.realtime_factor, 2)
+                measured = if exact {
+                    "`isocast tune` measured ${rtf}\u{d7} real time for these files on hard content on $when (${capacity_debug_name(m.capacity)})"
+                } else {
+                    "`isocast tune` measured smaller files (\"${m.setup}\") at only ${rtf}\u{d7} real time on $when"
+                }
+            }
+        }
+    }
+    let suggestions: Vec<std.json.Value> = if j.capacity == "fits" { [] } else {
+        let opts = est_options(setup, model.devices, model.live_sizes, model.os, main_stream, extra_stream)
+        let tried = est_try_options(model, setup, main_stream, extra_stream, opts.view_of(), model.recording)
+        est_pick(mut tried)
+    }
+    let admission = if add_iso is .Some(id) {
+        est_admission(model, setup, main_stream, extra_stream, id)?
+    } else { std.json.Value.Null }
+    let obj = std.json.object()
+    obj.push("chip", isocast.proto.string(chip.name))
+    obj.push("encode_engines", isocast.proto.value(chip.engines))
+    obj.push("engine_pixels_per_second", isocast.proto.value(chip.rate))
+    obj.push("basis", isocast.proto.string(chip.basis))
+    obj.push("outputs", isocast.proto.array([est_output_json(o) for o in j.outputs]))
+    if !j.resources.is_empty() {
+        obj.push("resources", isocast.proto.array([est_resource_json(r) for r in j.resources]))
+    }
+    obj.push("load", isocast.proto.value(j.load))
+    obj.push("capacity", isocast.proto.string(j.capacity))
+    obj.push("streaming", isocast.proto.value(main_stream || extra_stream))
+    obj.push("iso_drop_percent", isocast.proto.value(j.iso_drop))
+    obj.push("summary", isocast.proto.string(est_summary(j, model.os)))
+    if !suggestions.is_empty() { obj.push("suggestions", isocast.proto.array(suggestions)) }
+    if !admission.is_null() { obj.push("admission", admission) }
+    if !measured.is_empty() { obj.push("measured", isocast.proto.string(measured)) }
+    obj.push("workload_key", isocast.proto.string(est_workload_key(j.outputs.view_of())))
+    obj.finish()
+}
+
+priv fn probe_folder_device(cfg: Settings, folder: str) -> Option<u64> needs { mediaio.Storage } {
+    if folder.is_empty() { return .None }
+    let expanded = if (try folder.strip_prefix("~/")) is .Ok(rest) {
+        if cfg.home.is_empty() { return .None }
+        "${cfg.home}/$rest"
+    } else { folder.clone() }
+    let cur = expanded.clone()
+    for _ in 0..8 {
+        if (try mediaio.Storage.probe_volume(cur)) is .Ok(vol) {
+            return if vol.device_id != 0 { .Some(vol.device_id) } else { .None }
+        }
+        let next = std.path.parent_in(path_flavor(cfg.os), cur) ?? return .None
+        if next.is_empty() || next == cur { return .None }
+        cur = next
+    }
+    .None
+}
+
+priv fn can_probe_estimate_folder(s: Server, caller: isocast.proto.Caller, is_live: bool, folder: str)
+    -> Option<str> needs { Host, std.sys.Fs, mediaio.Storage } {
+    if folder.is_empty() { return .None }
+    if is_live || (caller is .LocalPerson { .. }) { return .Some(folder.clone()) }
+    let roots: Vec<str> = [r.clone() for r in s.book.roots.get()]
+    let resolved = authorize_input_path(s, folder, roots, "recording.folder", "outside allowed folders") ?? return .None
+    if caller is .Plugin { .. } {
+        let ext = live_plugin(s, caller) ?? return .None
+        if ext.recordings.is_empty() && path_in_recording_roots(s, resolved, hidden_recording_roots(s)) {
+            return .None
+        }
+    }
+    .Some(resolved)
+}
+
+priv fn estimate_capacity_rpc(mut s: Server, caller: isocast.proto.Caller, setup: isocast.proto.Setup, p: std.json.Value)
+    -> std.json.Value needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let is_live = isocast.proto.get(p, "setup").is_null()
+    let extra_live = s.demand.portrait || (s.net.routes.any { r => !r.done && r.canvas != "main" })
+    let stream_arg = isocast.proto.get(p, "stream")
+    let main_stream = if stream_arg.as_bool() is .Some(b) { b }
+        else if is_live { s.demand.broadcast }
+        else { isocast.proto.get(setup.raw, "stream").is_object() }
+    let extra_stream = if stream_arg.as_bool() is .Some(b) { b }
+        else if is_live { extra_live }
+        else { est_has_extra_stream(setup) }
+    let recording = is_live && s.ctl.session.is_some()
+    let live_sizes = if is_live { s.source_sizes.clone() } else { std.BTreeMap.new<str, (u32, u32)>() }
+    let (is_sw, cached_chip) = cached_software_info(mut s)
+    if is_sw {
+        let rows = measured_outputs(setup, main_stream || extra_stream, s.ctl.snapshot.devices, live_sizes, s.cfg.os)
+        return software_capacity(setup, p, main_stream || extra_stream, recording, cached_chip, rows)?
+    }
+    if s.cfg.os != "macos" {
+        fail unavailable(CAPACITY_UNSUPPORTED)
+    }
+    let info = cached_machine_info(mut s)
+    let chip_name = isocast.proto.text(info, "chip", cached_chip)
+    let machine = profile_machine_from(s.cfg.os, info)
+    let build = daemon_build_number(s.cfg)
+    let profile = if !s.calibration.path.is_empty() {
+        load_machine_profile(s.calibration.path, machine, build)
+    } else if profile_valid_for(s.calibration.profile, machine, build) {
+        s.calibration.profile.clone()
+    } else { std.json.Value.Null }
+    let mem = load_tune_memory(tune_memory_path(s.cfg))
+    let mkey = machine_key_of(s.cfg.os, info)
+    let needs_prores = is_prores_codec(setup.recording.codec) ||
+        is_prores_codec(isocast.proto.iso_effective_codec(setup)) ||
+        (setup.canvases.any { c =>
+            if extra_canvas_program(setup, c) is .Some((_, _, _, cc, _, _)) { is_prores_codec(cc) } else { false }
+        })
+    let folder_dev: Option<u64> = if needs_prores && profile.is_object() {
+        if can_probe_estimate_folder(s, caller, is_live, setup.recording.folder) is .Some(allowed) {
+            probe_folder_device(s.cfg, allowed)
+        } else { .None }
+    } else { .None }
+    let add_iso: Option<str> = if isocast.proto.get(p, "add_iso").is_null() { .None }
+        else { .Some(isocast.proto.text(p, "add_iso", "")) }
+    let model = make_est_model(chip_name, profile, mem, mkey, s.ctl.snapshot.devices,
+        live_sizes, folder_dev, recording, s.cfg.os)
+    estimate_with_model(model, setup, main_stream, extra_stream, add_iso)?
+}
+
+priv fn make_test_fit_row(w: u32, h: u32, fps: u32, sessions: u32, frames: u64, secs: f64, evidence: str, backend: str) -> std.json.Value {
+    isocast.proto.object([
+        ("resource", isocast.proto.string("recording_writer")),
+        ("backend", isocast.proto.string(backend)),
+        ("evidence", isocast.proto.string(evidence)),
+        ("rate_control", isocast.proto.string("constant_quality")),
+        ("quality", isocast.proto.value(70u32)),
+        ("bitrate_kbps", .Null),
+        ("codec", isocast.proto.string("hevc")),
+        ("bit_depth", isocast.proto.value(8u32)),
+        ("width", isocast.proto.value(w)),
+        ("height", isocast.proto.value(h)),
+        ("fps", isocast.proto.value(fps)),
+        ("sessions", isocast.proto.value(sessions)),
+        ("frames", isocast.proto.value(frames)),
+        ("seconds", isocast.proto.value(secs)),
+        ("frames_per_second", isocast.proto.value(frames.to_f64() / secs)),
+        ("dropped", .Null),
+        ("hardware_accelerated", isocast.proto.value(true)),
+    ])
+}
+
+test "chip_info, LPT packing, workload_key, suggestions and admission match Rust" {
+    assert chip_info("Apple M2").engines == 1 && chip_info("Apple M2").rate == 800000000.0
+    assert chip_info("Apple M2").frame_overhead == 250000.0 && chip_info("Apple M2").stream_h264_cost == 2.4
+    assert chip_info("Apple M2 Max").engines == 2 && chip_info("Apple M2 Max").rate == 800000000.0
+    assert chip_info("Apple M3 Ultra").engines == 4
+    assert chip_info("Apple M4 Max").engines == 2 && chip_info("Apple M4 Max").rate == 1250000000.0
+    assert chip_info("Apple M5 Ultra").engines == 4 && chip_info("Apple M5 Ultra").rate == 1050000000.0
+    assert chip_info("Apple M9 Pro").engines == 1 && chip_info("Apple M9 Pro").basis.starts_with("assumed:")
+    assert chip_info("Intel Core i9").engines == 1 && chip_info("Intel Core i9").rate == 500000000.0
+
+    let empty = std.BTreeMap.new<str, (u32, u32)>()
+    let model = make_est_model("Apple M5 Ultra", .Null, [], "", .Null, empty, .None, false, "macos")
+    let simple = isocast.proto.parse_setup(r#"{"version":1,"name":"P121","canvas":{"width":1920,"height":1080,"fps":60},"sources":[{"id":"bars","kind":"test_pattern","width":1920,"height":1080,"fps":60},{"id":"bars2","kind":"test_pattern","width":3840,"height":2160,"fps":60},{"id":"tone","kind":"tone"}],"scenes":[{"id":"main","items":[{"source":"bars","rect":{"x":0,"y":0,"width":1920,"height":1080}}]}],"recording":{"folder":"/tmp/t","program":{"enabled":true,"encoder":{"codec":"hevc","quality":"high"}},"iso":{"enabled":false,"sources":[]}}}"#)?
+    let est = estimate_with_model(model, simple, false, false, .Some("bars2"))?
+    assert isocast.proto.text(est, "workload_key", "") == "4a3d0f32d1406b50"
+    assert isocast.proto.text(est, "capacity", "") == "fits"
+    assert ((isocast.proto.get(est, "load").as_f64() ?? 0.0) - (124416000.0 / 1050000000.0)).abs() < 1.0e-9
+    assert est.get_view("suggestions").is_none() && est.get_view("resources").is_none()
+    let adm = isocast.proto.get(est, "admission")
+    assert isocast.proto.flag(adm, "on", false) && isocast.proto.flag(adm, "as_is", false)
+    assert isocast.proto.get(adm, "change").is_object()
+    assert isocast.proto.text(adm, "description", "") == "bars2's ISO file"
+    assert (try estimate_with_model(model, simple, false, false, .Some("tone"))).is_err()
+    assert (try estimate_with_model(model, simple, false, false, .Some("missing"))).is_err()
+
+    // Heavy 1080p60 H.264 program + 8x 4K60 H.264 ISOs matches Rust M5 Ultra golden output.
+    let srcs: Vec<std.json.Value> = []
+    let ids: Vec<str> = []
+    for i in 0..10 {
+        srcs.push(isocast.proto.object([("id", isocast.proto.string("b$i")), ("kind", isocast.proto.string("test_pattern")),
+            ("width", isocast.proto.value(3840u32)), ("height", isocast.proto.value(2160u32)), ("fps", isocast.proto.value(60u32))]))
+        if i < 8 { ids.push("b$i") }
+    }
+    let heavy_doc = isocast.proto.object([
+        ("version", isocast.proto.value(1u32)), ("name", isocast.proto.string("H")),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(1920u32)), ("height", isocast.proto.value(1080u32)), ("fps", isocast.proto.value(60u32))])),
+        ("sources", isocast.proto.array(srcs)),
+        ("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("main")), ("items", isocast.proto.array([
+            isocast.proto.object([("source", isocast.proto.string("b0")), ("rect", isocast.proto.object([("x", isocast.proto.value(0u32)), ("y", isocast.proto.value(0u32)), ("width", isocast.proto.value(1920u32)), ("height", isocast.proto.value(1080u32))]))]),
+        ]))])])),
+        ("recording", isocast.proto.object([("folder", isocast.proto.string("/tmp/t")),
+            ("program", isocast.proto.object([("enabled", isocast.proto.value(true)), ("encoder", isocast.proto.object([("codec", isocast.proto.string("h264")), ("quality", isocast.proto.string("high"))]))])),
+            ("iso", isocast.proto.object([("enabled", isocast.proto.value(true)), ("sources", isocast.proto.value(ids)), ("encoder", isocast.proto.object([("codec", isocast.proto.string("h264")), ("quality", isocast.proto.string("high"))]))]))])),
+    ])
+    let heavy = isocast.proto.from_setup(heavy_doc)?
+    let he = estimate_with_model(model, heavy, false, false, .Some("b8"))?
+    assert isocast.proto.text(he, "workload_key", "") == "3b70ee64d5ab73a4"
+    assert isocast.proto.text(he, "capacity", "") == "cannot_keep_up"
+    assert ((isocast.proto.get(he, "load").as_f64() ?? 0.0) - 2.0262034285714288).abs() < 1.0e-9
+    assert ((isocast.proto.get(he, "iso_drop_percent").as_f64() ?? 0.0) - 47.60244070825211).abs() < 1.0e-6
+    let sugs = isocast.proto.items(isocast.proto.get(he, "suggestions"))
+    assert sugs.len() == 1 && isocast.proto.text(sugs[0], "description", "") == "capture b0 at 2560\u{d7}1440, record ISO files as HEVC"
+    let hadm = isocast.proto.get(he, "admission")
+    assert !isocast.proto.flag(hadm, "on", true) && isocast.proto.text(hadm, "reason", "").contains("even smaller and slower")
+
+    // M2 admission scales a 4K60 test_pattern down when full size overflows.
+    let m2 = make_est_model("Apple M2", .Null, [], "", .Null, empty, .None, false, "macos")
+    let m2_setup = isocast.proto.parse_setup(r#"{"version":1,"name":"M2","canvas":{"width":3840,"height":2160,"fps":60},"sources":[{"id":"cam","kind":"test_pattern","width":3840,"height":2160,"fps":60}],"scenes":[{"id":"main","items":[{"source":"cam","rect":{"x":0,"y":0,"width":3840,"height":2160}}]}],"recording":{"folder":"/tmp/t","program":{"enabled":true,"encoder":{"codec":"hevc","quality":"high"}},"iso":{"enabled":false,"sources":[],"encoder":{"codec":"hevc","quality":"high"}}}}"#)?
+    let m2_est = estimate_with_model(m2, m2_setup, false, false, .Some("cam"))?
+    let m2_adm = isocast.proto.get(m2_est, "admission")
+    assert isocast.proto.flag(m2_adm, "on", false) && !isocast.proto.flag(m2_adm, "as_is", true)
+    assert isocast.proto.number(m2_adm, "width", 0) == 2560 && isocast.proto.number(m2_adm, "height", 0) == 1440
+    assert isocast.proto.get(m2_adm, "change").is_object()
+}
+
+test "fitted_chip divides aggregate by engines and rejects weak or diagnostic profiles" {
+    let table = chip_info("Apple M4 Max") // 2 engines, 1250 Mpx/s each
+    let m = isocast.proto.object([("chip", isocast.proto.string("Apple M4 Max")), ("memory_gb", isocast.proto.value(64.0f64)),
+        ("cores", isocast.proto.value(16u32)), ("os", isocast.proto.string("macOS 26.0")), ("hardware_encoders", isocast.proto.array([]))])
+    // Aggregate 2000 Mpx/s with zero overhead -> HD=964.5 fps, UHD=241.1 fps -> 1000 Mpx/s PER engine (not 4000!).
+    let good = isocast.proto.object([
+        ("schema_version", isocast.proto.value(2u32)), ("measurement_version", isocast.proto.value(5u32)),
+        ("app_version", isocast.proto.string(PRODUCT)), ("app_build", isocast.proto.string("42")),
+        ("measured_at", isocast.proto.string("2027-01-02T00:00:00Z")), ("machine", m.clone()),
+        ("seconds", isocast.proto.value(5.0f64)), ("graphics", isocast.proto.array([])),
+        ("skipped", isocast.proto.array([])), ("complete", isocast.proto.value(true)),
+        ("notes", isocast.proto.array([isocast.proto.string("concurrent hardware session limit observed: 3 (session 4 failed to open)")])),
+        ("encoders", isocast.proto.array([
+            make_test_fit_row(1920, 1080, 60, 2, 600, 1.0, "fit", "videotoolbox"),
+            make_test_fit_row(1920, 1080, 60, 4, 800, 1.0, "fit", "videotoolbox"),
+            make_test_fit_row(3840, 2160, 30, 4, 220, 1.0, "fit", "videotoolbox"),
+        ])),
+    ])
+    assert profile_valid_for(good, m, "42")
+    assert !profile_valid_for(good, m, "43")
+    let fit = fitted_chip(table, good) ?? fail fault("expected fit")
+    // per_pixel = (1/220 - 1/800) / (3 * 2073600) -> aggregate ~1.888 Gpx/s -> per-engine ~944 Mpx/s
+    assert fit.engines == 2 && fit.rate > 9.0e8 && fit.rate < 1.0e9 && fit.frame_overhead > 0.0
+    // H.264 share stays normalized to the table (cost / rate unchanged).
+    assert (fit.h264_cost / fit.rate - table.h264_cost / table.rate).abs() < 1.0e-15
+    // Advisor facts: UHD60 from fit and observed cap = 4 (never below succeeded 4-session hw cell).
+    let (_, uhd_ok, cap4) = profile_advisor_facts(good, "Apple M4 Max")
+    assert uhd_ok && cap4 == 4
+    // Weak/diagnostic/short/non-monotonic/non-VT profiles cannot replace the table.
+    let diag = assigned(good, "encoders", isocast.proto.array([
+        make_test_fit_row(1920, 1080, 60, 2, 100, 1.0, "diagnostic", "videotoolbox"),
+        make_test_fit_row(1920, 1080, 60, 4, 100, 1.0, "diagnostic", "videotoolbox"),
+        make_test_fit_row(3840, 2160, 30, 4, 25, 1.0, "diagnostic", "videotoolbox"),
+    ]))
+    assert fitted_chip(table, diag).is_none()
+    let non_mono = assigned(good, "encoders", isocast.proto.array([
+        make_test_fit_row(1920, 1080, 60, 2, 800, 1.0, "fit", "videotoolbox"),
+        make_test_fit_row(1920, 1080, 60, 4, 700, 1.0, "fit", "videotoolbox"),
+        make_test_fit_row(3840, 2160, 30, 4, 200, 1.0, "fit", "videotoolbox"),
+    ]))
+    assert fitted_chip(table, non_mono).is_none()
+    let short_win = assigned(good, "encoders", isocast.proto.array([
+        make_test_fit_row(1920, 1080, 60, 2, 200, 0.3, "fit", "videotoolbox"),
+        make_test_fit_row(1920, 1080, 60, 4, 300, 0.3, "fit", "videotoolbox"),
+        make_test_fit_row(3840, 2160, 30, 4, 80, 0.3, "fit", "videotoolbox"),
+    ]))
+    assert !profile_valid_for(short_win, m, "42") && fitted_chip(table, short_win).is_none()
+    let mf = assigned(good, "encoders", isocast.proto.array([
+        make_test_fit_row(1920, 1080, 60, 2, 200, 1.0, "fit", "mediafoundation"),
+        make_test_fit_row(1920, 1080, 60, 4, 250, 1.0, "fit", "mediafoundation"),
+        make_test_fit_row(3840, 2160, 30, 4, 70, 1.0, "fit", "mediafoundation"),
+    ]))
+    assert fitted_chip(table, mf).is_none()
+    // Cap = 3 when only 2-session cell succeeded and note observed 3.
+    let capped = assigned(good, "encoders", isocast.proto.array([
+        make_test_fit_row(1920, 1080, 60, 2, 200, 1.0, "diagnostic", "mediafoundation"),
+    ]))
+    let (_, uhd_no, cap3) = profile_advisor_facts(capped, "Intel Xeon")
+    assert !uhd_no && cap3 == 3
+    // Uncapped profile yields max_hw_sessions = 0.
+    let uncapped = assigned(capped, "notes", isocast.proto.array([]))
+    let (_, _, cap0) = profile_advisor_facts(uncapped, "Intel Xeon")
+    assert cap0 == 0
+}
+
+test "tune memory keeps 64 entries, overrides estimate on exact or smaller failure, and rejects non-macOS hw capacity" {
+    let mem: Vec<TuneMeasurement> = []
+    for i in 0..70u32 {
+        remember_in_memory(mut mem, TuneMeasurement {
+            measured_at: "2027-01-02T00:00:00Z", machine: "M", setup: "s$i",
+            workload: [make_video_load(640 + i * 2, 360, 30, "hevc", 8, 70)],
+            realtime_factor: 2.0, capacity: "fits",
+        })
+    }
+    assert mem.len() == 64
+    let small: Vec<VideoLoad> = [make_video_load(1920, 1080, 30, "hevc", 8, 70)]
+    let big: Vec<VideoLoad> = [make_video_load(1920, 1080, 60, "hevc", 8, 70)]
+    remember_in_memory(mut mem, TuneMeasurement {
+        measured_at: "2027-01-02T01:02:03Z", machine: "M", setup: "Small",
+        workload: small, realtime_factor: 0.5, capacity: "cannot_keep_up",
+        fix_desc: "program at 1280\u{d7}720", has_fix: true,
+    })
+    let (got, exact) = judge_tune_memory(mem.view_of(), "M", big.view_of()) ?? fail fault("expected exceeds")
+    assert !exact && got.realtime_factor == 0.5
+    let warn = tune_start_warning(mem.view_of(), "macos", "M", big.view_of()) ?? fail fault("expected warning")
+    assert warn.contains("0.50\u{d7}") && warn.contains("Small")
+
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":1920,"height":1080,"fps":60},"sources":[{"id":"b","kind":"test_pattern","width":1920,"height":1080,"fps":60}],"scenes":[{"id":"main","items":[{"source":"b","rect":{"x":0,"y":0,"width":1920,"height":1080}}]}],"recording":{"folder":"/tmp/t","program":{"enabled":true,"encoder":{"codec":"hevc","quality":"high"}}}}"#)?
+    let model = make_est_model("Apple M5 Ultra", .Null, mem, "M", .Null, std.BTreeMap.new<str, (u32, u32)>(), .None, false, "macos")
+    let est = estimate_with_model(model, setup, false, false, .None)?
+    assert isocast.proto.text(est, "capacity", "") == "cannot_keep_up"
+    assert (isocast.proto.get(est, "load").as_f64() ?? 0.0) >= 2.0
+    assert isocast.proto.text(est, "measured", "").contains("0.50\u{d7}")
+
+    // Windows and Linux hardware GPUs return UNSUPPORTED (-32003) matching Rust and propsx_fields.
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        for os in ["windows", "linux"] {
+            let cfg = Settings { os: os.clone(), home: "/h", obs_folder: "", ring_transport: "", ring_service: "",
+                service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+                stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+                cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+            let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+            let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+            s.machine_cache = isocast.proto.parse_json(r#"{"chip":"Xeon","cores":8,"memory_gb":32.0,"os":"Windows","hardware_encoders":["NVENC (H.264)"],"encoders_probed":true,"software_renderer":false}"#)?
+            assert (try estimate_capacity_rpc(mut s, .LocalPerson { by: "app" }, setup, isocast.proto.object([("add_iso", isocast.proto.string("b"))]))) is .Err(e) &&
+                e.code == isocast.proto.UNSUPPORTED && e.message == CAPACITY_UNSUPPORTED
+        }
+    }
+}
+
+test "AV1 is distinct from ProRes, notes require strings, null hw clamps cap, tune memory bounds size, and folder probe checks roots" {
+    assert is_prores_codec("prores422") && is_prores_codec("prores4444")
+    assert !is_prores_codec("av1") && !is_prores_codec("h264") && !is_prores_codec("hevc")
+    let av1_vl = make_video_load(1920, 1080, 60, "av1", 10, 70)
+    assert av1_vl.bit_depth == 10 && av1_vl.quality == 70
+    assert parse_video_load(video_load_json(av1_vl)).is_some()
+    let av1_setup = isocast.proto.parse_setup(r#"{"version":1,"name":"A","canvas":{"width":1920,"height":1080,"fps":60},"sources":[{"id":"b","kind":"test_pattern","width":1920,"height":1080,"fps":60}],"scenes":[{"id":"main","items":[{"source":"b","rect":{"x":0,"y":0,"width":1920,"height":1080}}]}],"recording":{"folder":"/tmp/t","program":{"enabled":true,"encoder":{"codec":"av1","quality":"high"}}}}"#)?
+    let empty = std.BTreeMap.new<str, (u32, u32)>()
+    assert est_coverage(av1_setup, .Null, empty, "macos") == .Table
+    let m = make_est_model("Apple M2", .Null, [], "", .Null, empty, .None, false, "macos")
+    let aj = est_model_judge(m, av1_setup, false, false)
+    assert aj.resources.is_empty()
+
+    // Non-string notes are rejected by profile_valid_for.
+    let mach = isocast.proto.object([("chip", isocast.proto.string("Xeon")), ("memory_gb", isocast.proto.value(32.0f64)),
+        ("cores", isocast.proto.value(8u32)), ("os", isocast.proto.string("Windows")), ("hardware_encoders", isocast.proto.array([]))])
+    let row4 = assigned(make_test_fit_row(1920, 1080, 60, 4, 300, 1.0, "diagnostic", "mediafoundation"), "hardware_accelerated", .Null)
+    let prof = isocast.proto.object([
+        ("schema_version", isocast.proto.value(2u32)), ("measurement_version", isocast.proto.value(5u32)),
+        ("app_version", isocast.proto.string(PRODUCT)), ("app_build", isocast.proto.string("1")),
+        ("measured_at", isocast.proto.string("2027-01-02T00:00:00Z")), ("machine", mach.clone()),
+        ("seconds", isocast.proto.value(2.0f64)), ("graphics", isocast.proto.array([])),
+        ("skipped", isocast.proto.array([])), ("complete", isocast.proto.value(true)),
+        ("notes", isocast.proto.array([isocast.proto.string("concurrent hardware session limit observed: 2 (session 3 failed to open)")])),
+        ("encoders", isocast.proto.array([row4])),
+    ])
+    assert profile_valid_for(prof, mach, "1")
+    let bad_notes = assigned(prof, "notes", isocast.proto.array([isocast.proto.value(123u32)]))
+    assert !profile_valid_for(bad_notes, mach, "1")
+    // Null hardware_accelerated still clamps observed_cap up to the succeeded 4-session cell.
+    let (_, _, cap) = profile_advisor_facts(prof, "Xeon")
+    assert cap == 4
+
+    // Huge setup.name is truncated and save_tune_memory rejects an oversized single entry.
+    let huge = ""
+    for _ in 0..1024 { huge.push("abcdefgh") }
+    let mem: Vec<TuneMeasurement> = []
+    remember_in_memory(mut mem, TuneMeasurement {
+        measured_at: "2027-01-02T00:00:00Z", machine: "M", setup: huge,
+        workload: [av1_vl], realtime_factor: 1.5, capacity: "fits",
+    })
+    assert mem[0].setup.len() <= 256
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        std.sys.Fs.make_dir_all("/state")?
+        let big_str = ""
+        let block = ""
+        for _ in 0..1024 { block.push("x") }
+        for _ in 0..600 { big_str.push(block) }
+        let over: Vec<TuneMeasurement> = [TuneMeasurement {
+            measured_at: "2027-01-02T00:00:00Z", machine: "M", setup: "s",
+            workload: [], realtime_factor: 0.5, capacity: "cannot_keep_up",
+            fix_desc: "f", fix_change: isocast.proto.string(big_str), has_fix: true,
+        }]
+        assert (try save_tune_memory("/state/setup.tune.json", over.view_of())).is_err()
+
+        // Restricted caller passing a setup.recording.folder outside roots is not probed.
+        let cfg = Settings { os: "macos", home: "/h", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/state", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(av1_setup) }
+        assert can_probe_estimate_folder(s, .LocalMcp { client: "c" }, false, "/secret/mount").is_none()
+        assert can_probe_estimate_folder(s, .LocalPerson { by: "app" }, false, "/secret/mount").is_some()
+    }
+}

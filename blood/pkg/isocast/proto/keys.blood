@@ -1,0 +1,415 @@
+namespace isocast.proto
+
+priv const MAX_KEY_NORM_DEPTH: u64 = 64
+priv const MAX_GENERATED_ID_BASE: u64 = 112
+
+/// Builds a lowercase `[a-z0-9-]+` base for a generated `<key>-2` id so it
+/// satisfies both Blood's `filter_id` / `unique` checks and Rust's id rules.
+priv fn key_slug_base(raw: str, fallback: str) -> str {
+    let out = ""
+    let dash = true
+    for b in std.bytes.of_str(raw) {
+        if out.len() >= MAX_GENERATED_ID_BASE { break }
+        if std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) {
+            out.push_byte(b & 127u8)
+            dash = false
+        } else if std.text.is_ascii_upper(b) {
+            out.push_byte((b + 32u8) & 127u8)
+            dash = false
+        } else if !dash {
+            out.push("-")
+            dash = true
+        }
+    }
+    let n = out.len()
+    while n > 0 && out.byte(n - 1) == 45u8 { n -= 1 }
+    if n == 0 { fallback.clone() } else { out[0..n].clone() }
+}
+
+priv fn fresh_key_id(base: str, start: u64, mut taken: std.BTreeSet<str>, mut next_n: std.BTreeMap<str, u64>) -> str {
+    let n = next_n.get_cloned(base) ?? start
+    if n < start { n = start }
+    let cand = "$base-$n"
+    while taken.contains(cand) {
+        n += 1
+        cand = "$base-$n"
+    }
+    let _ = next_n.insert(base.clone(), n + 1)
+    let _ = taken.insert(cand.clone())
+    cand
+}
+
+priv fn drop_empty_id(row: std.json.Value) -> (std.json.Value, bool) {
+    let .Object { keys, values } = row else { return (row.clone(), false) }
+    if !(row.get_view("id") is .Some(iv) && iv.as_str() == .Some("")) {
+        return (row.clone(), false)
+    }
+    let out = std.json.object()
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if k != "id" { out.push(k, values.get(i)) }
+    }
+    (out.finish(), true)
+}
+
+priv fn keys_set_field(row: std.json.Value, name: str, val: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = row else { return row.clone() }
+    let out = std.json.object()
+    let placed = false
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if k == name {
+            out.push(k, val)
+            placed = true
+        } else {
+            out.push(k, values.get(i))
+        }
+    }
+    if !placed { out.push(name, val) }
+    out.finish()
+}
+
+/// Whether a scene item (or any descendant in `children`) carries an effective
+/// text data binding.
+priv fn item_has_binding(sources: [std.json.Value], row: std.json.Value, depth: u64) -> bool {
+    if !row.is_object() || depth > MAX_KEY_NORM_DEPTH { return false }
+    if !effective_item_binding(sources, row).0.is_empty() { return true }
+    let ch = get(row, "children")
+    if ch.is_array() {
+        for c in items(ch) {
+            if item_has_binding(sources, c, depth + 1) { return true }
+        }
+    }
+    false
+}
+
+priv fn normalize_keyed_list(list: std.json.Value, sources: [std.json.Value], recurse_items: bool, fallback: str, depth: u64) -> (std.json.Value, bool) {
+    if !list.is_array() { return (list.clone(), false) }
+    let raw_rows = items(list)
+    let rows: Vec<std.json.Value> = []
+    let bound: Vec<bool> = []
+    let force_rename: Vec<bool> = []
+    let taken = std.BTreeSet.new<str>()
+    let changed = false
+    for r in raw_rows {
+        if item_key_opt(r) is .Some(ok) && !ok.is_empty() { let _ = taken.insert(ok) }
+        if recurse_items && r.is_object() {
+            let lbl = text(r, "id", text(r, "source", ""))
+            if !lbl.is_empty() { let _ = taken.insert(lbl) }
+        }
+        let (cur, dropped) = drop_empty_id(r)
+        if dropped { changed = true }
+        if recurse_items && depth < MAX_KEY_NORM_DEPTH && cur.is_object() {
+            let ch = get(cur, "children")
+            if ch.is_array() {
+                let (nch, cc) = normalize_keyed_list(ch, sources, true, "item", depth + 1)
+                if cc { cur = keys_set_field(cur, "children", nch); changed = true }
+            }
+            let fl = get(cur, "filters")
+            if fl.is_array() {
+                let (nfl, fc) = normalize_keyed_list(fl, [], false, "filter", depth + 1)
+                if fc { cur = keys_set_field(cur, "filters", nfl); changed = true }
+            }
+        }
+        let is_bound = recurse_items && item_has_binding(sources, cur, 0)
+        // Dropping `id: ""` on a bound item with a non-empty `source` changes its
+        // binding slot from `#<i>` to `<source>`; force a fresh id no sibling used.
+        let slot_shifted = is_bound && dropped && !text(cur, "source", "").is_empty()
+        if item_key_opt(cur) is .Some(nk) && !nk.is_empty() { let _ = taken.insert(nk) }
+        rows.push(cur)
+        bound.push(is_bound)
+        force_rename.push(slot_shifted)
+    }
+    // When only one colliding item carries data bindings, let it keep its key
+    // (and binding slot) and rename the unbound siblings instead.
+    let first_idx = std.BTreeMap.new<str, u64>()
+    let bound_count = std.BTreeMap.new<str, u64>()
+    let bound_idx = std.BTreeMap.new<str, u64>()
+    for i in 0..rows.len() {
+        if force_rename[i] { continue }
+        if item_key_opt(rows[i]) is .Some(k) && !k.is_empty() {
+            if !first_idx.contains(k) { let _ = first_idx.insert(k.clone(), i) }
+            if bound[i] {
+                let c = (bound_count.get_cloned(k) ?? 0u64) + 1
+                let _ = bound_count.insert(k.clone(), c)
+                let _ = bound_idx.insert(k.clone(), i)
+            }
+        }
+    }
+    let next_n = std.BTreeMap.new<str, u64>()
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        if item_key_opt(r) is .Some(k) {
+            if k.is_empty() {
+                let cand = fresh_key_id(fallback, 1, mut taken, mut next_n)
+                rows[i] = keys_set_field(r, "id", string(cand))
+                changed = true
+            } else {
+                let keep_i = if (bound_count.get_cloned(k) ?? 0u64) == 1 {
+                    bound_idx.get_cloned(k) ?? i
+                } else {
+                    first_idx.get_cloned(k) ?? i
+                }
+                if force_rename[i] || i != keep_i {
+                    let base = key_slug_base(k, fallback)
+                    let cand = fresh_key_id(base, 2, mut taken, mut next_n)
+                    rows[i] = keys_set_field(r, "id", string(cand))
+                    changed = true
+                }
+            }
+        }
+    }
+    if changed { (array(rows), true) } else { (list.clone(), false) }
+}
+
+priv fn normalize_source_keys(src: std.json.Value) -> (std.json.Value, bool) {
+    if !src.is_object() { return (src.clone(), false) }
+    let cur = src.clone()
+    let changed = false
+    for field in ["filters", "audio_filters"] {
+        let v = get(cur, field)
+        if v.is_array() {
+            let (nv, c) = normalize_keyed_list(v, [], false, "filter", 0)
+            if c { cur = keys_set_field(cur, field, nv); changed = true }
+        }
+    }
+    (cur, changed)
+}
+
+priv fn normalize_scene_keys(sc: std.json.Value, sources: [std.json.Value]) -> (std.json.Value, bool) {
+    let .Object { keys, values } = sc else { return (sc.clone(), false) }
+    let out = std.json.object()
+    let changed = false
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if k == "items" && v.is_array() {
+            let (nv, c) = normalize_keyed_list(v, sources, true, "item", 0)
+            if c { changed = true }
+            out.push(k, nv)
+        } else if k == "filters" && v.is_array() {
+            let (nv, c) = normalize_keyed_list(v, [], false, "filter", 0)
+            if c { changed = true }
+            out.push(k, nv)
+        } else if k == "canvases" && v is .Object { keys: ck, values: cv } {
+            let cout = std.json.object()
+            let cc = false
+            for ci in 0..ck.len() {
+                let cid = ck.get(ci)
+                let cval = cv.get(ci)
+                let citems = get(cval, "items")
+                if cval.is_object() && citems.is_array() {
+                    let (ni, ic) = normalize_keyed_list(citems, sources, true, "item", 0)
+                    if ic { cout.push(cid, keys_set_field(cval, "items", ni)); cc = true }
+                    else { cout.push(cid, cval) }
+                } else {
+                    cout.push(cid, cval)
+                }
+            }
+            if cc { changed = true; out.push(k, cout.finish()) } else { out.push(k, v) }
+        } else if v.is_object() && get(v, "items").is_array() {
+            let (ni, ic) = normalize_keyed_list(get(v, "items"), sources, true, "item", 0)
+            if ic { changed = true; out.push(k, keys_set_field(v, "items", ni)) }
+            else { out.push(k, v) }
+        } else {
+            out.push(k, v)
+        }
+    }
+    if changed { (out.finish(), true) } else { (sc.clone(), false) }
+}
+
+/// Normalizes scene item lists (including group `children` and per-canvas
+/// layouts) and filter lists (`sources[].{filters,audio_filters}`,
+/// `scenes[].filters`, and item `filters`) so every keyed entry has a unique,
+/// non-empty key: empty `id` fields are dropped, and later duplicates receive a
+/// deterministic `<key>-2` id (never touching the first occurrence or truly
+/// anonymous items). Returns `doc` unchanged when already normalized.
+pub fn normalize_setup_keys(doc: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = doc else { return doc.clone() }
+    let doc_sources = items(get(doc, "sources"))
+    let out = std.json.object()
+    let changed = false
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if k == "sources" && v.is_array() {
+            let rows: Vec<std.json.Value> = []
+            let sc = false
+            for r in items(v) {
+                let (nr, c) = normalize_source_keys(r)
+                if c { sc = true }
+                rows.push(nr)
+            }
+            if sc { changed = true; out.push(k, array(rows)) } else { out.push(k, v) }
+        } else if k == "scenes" && v.is_array() {
+            let rows: Vec<std.json.Value> = []
+            let sc = false
+            for r in items(v) {
+                let (nr, c) = normalize_scene_keys(r, doc_sources)
+                if c { sc = true }
+                rows.push(nr)
+            }
+            if sc { changed = true; out.push(k, array(rows)) } else { out.push(k, v) }
+        } else {
+            out.push(k, v)
+        }
+    }
+    if changed { out.finish() } else { doc.clone() }
+}
+
+priv fn push_key_issue(mut out: Vec<Problem>, path: str, what: str) {
+    if out.len() >= 128 { return }
+    if (out.any { p => p.path == path }) { return }
+    issue(mut out, path, what)
+}
+
+priv fn check_list_keys(mut out: Vec<Problem>, list: std.json.Value, base: str, owner: str, recurse_items: bool, depth: u64) {
+    if !list.is_array() || out.len() >= 128 || depth > MAX_KEY_NORM_DEPTH { return }
+    let rows = items(list)
+    let seen = std.BTreeSet.new<str>()
+    for i in 0..rows.len() {
+        if out.len() >= 128 { return }
+        let r = rows[i]
+        if !r.is_object() { continue }
+        let at = "$base[$i]"
+        if r.get_view("id") is .Some(iv) && iv.as_str() == .Some("") {
+            push_key_issue(mut out, "$at.id", "expected a nonempty id; omit id or choose a unique one")
+        } else if item_key_opt(r) is .Some(k) {
+            if k.is_empty() {
+                push_key_issue(mut out, "$at.id", "expected a nonempty key; give this entry its own id")
+            } else if !seen.insert(k.clone()) {
+                let shown = std.json.encode(cap_utf8(k, 128))
+                push_key_issue(mut out, "$at.id", "another entry in $owner is already called $shown; give this one its own id")
+            }
+        }
+        if recurse_items && depth < MAX_KEY_NORM_DEPTH {
+            let ch = get(r, "children")
+            if ch.is_array() { check_list_keys(mut out, ch, "$at.children", "this group", true, depth + 1) }
+            let fl = get(r, "filters")
+            if fl.is_array() { check_list_keys(mut out, fl, "$at.filters", "this item's filters", false, depth + 1) }
+        }
+    }
+}
+
+/// Checks that every keyed entry in scene item lists (including groups and
+/// per-canvas layouts) and filter lists has a unique, non-empty key.
+pub fn validate_unique_keys_doc(mut out: Vec<Problem>, doc: std.json.Value) {
+    if !doc.is_object() { return }
+    for src in items(get(doc, "sources")) {
+        if out.len() >= 128 { return }
+        if !src.is_object() { continue }
+        let sid = cap_utf8(text(src, "id", ""), 128)
+        check_list_keys(mut out, get(src, "filters"), "sources.$sid.filters", "this source's filters", false, 0)
+        check_list_keys(mut out, get(src, "audio_filters"), "sources.$sid.audio_filters", "this source's audio filters", false, 0)
+    }
+    for sc in items(get(doc, "scenes")) {
+        if out.len() >= 128 { return }
+        let .Object { keys, values } = sc else { continue }
+        let sid = cap_utf8(text(sc, "id", ""), 128)
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let v = values.get(i)
+            if k == "items" && v.is_array() {
+                check_list_keys(mut out, v, "scenes.$sid.items", "this scene", true, 0)
+            } else if k == "filters" && v.is_array() {
+                check_list_keys(mut out, v, "scenes.$sid.filters", "this scene's filters", false, 0)
+            } else if k == "canvases" && v is .Object { keys: ck, values: cv } {
+                for ci in 0..ck.len() {
+                    let cid = cap_utf8(ck.get(ci), 128)
+                    let cval = cv.get(ci)
+                    if cval.is_object() && get(cval, "items").is_array() {
+                        check_list_keys(mut out, get(cval, "items"), "scenes.$sid.canvases.$cid.items", "this canvas layout", true, 0)
+                    }
+                }
+            } else if v.is_object() && get(v, "items").is_array() {
+                let ck = cap_utf8(k, 128)
+                check_list_keys(mut out, get(v, "items"), "scenes.$sid.$ck.items", "this canvas layout", true, 0)
+            }
+        }
+    }
+}
+
+pub fn check_unique_keys_doc(doc: std.json.Value) -> Vec<Problem> {
+    let out: Vec<Problem> = []
+    validate_unique_keys_doc(mut out, doc)
+    out
+}
+
+pub fn validate_unique_keys(mut out: Vec<Problem>, s: Setup) {
+    validate_unique_keys_doc(mut out, s.raw)
+}
+
+test "normalize_setup_keys drops empty ids, assigns deterministic unique ids, and keeps anonymous items" {
+    let raw = parse_json(r##"{
+        "version": 1,
+        "sources": [
+            {"id": "cam", "kind": "color", "filters": [
+                {"id": "", "kind": "shape_mask", "enabled": false},
+                {"kind": "shape_mask"},
+                {"id": "shape-mask-2", "kind": "shape_mask"},
+                {"kind": "sharpen"}
+            ]},
+            {"id": "mic", "kind": "tone", "audio_filters": [
+                {"kind": "noise_suppression", "enabled": false},
+                {"kind": "noise_suppression"}
+            ]}
+        ],
+        "scenes": [{
+            "id": "s1",
+            "filters": [{"kind": "sharpen"}, {"kind": "sharpen"}],
+            "items": [
+                {"id": "", "source": "cam"},
+                {"source": "cam"},
+                {"id": "", "style": {"background": "#000"}},
+                {"source": ""},
+                {"id": "g", "children": [{"source": "cam"}, {"source": "cam"}]}
+            ],
+            "vertical": {"items": [{"source": "cam"}, {"source": "cam"}]},
+            "canvases": {"sq": {"items": [{"id": "", "source": "cam"}, {"id": "", "source": "cam"}]}}
+        }]
+    }"##)?
+    assert !check_unique_keys_doc(raw).is_empty()
+    let norm = normalize_setup_keys(raw)
+    assert check_unique_keys_doc(norm).is_empty()
+    // Idempotent.
+    assert normalize_setup_keys(norm) == norm
+    let srcs = items(get(norm, "sources"))
+    let cf = items(get(srcs[0], "filters"))
+    assert cf[0].get_view("id").is_none() && text(cf[1], "id", "") == "shape-mask-3" && text(cf[2], "id", "") == "shape-mask-2"
+    let af = items(get(srcs[1], "audio_filters"))
+    assert af[0].get_view("id").is_none() && text(af[1], "id", "") == "noise-suppression-2" && filter_id("noise-suppression-2")
+    let sc = items(get(norm, "scenes"))[0]
+    let sf = items(get(sc, "filters"))
+    assert sf[0].get_view("id").is_none() && text(sf[1], "id", "") == "sharpen-2"
+    let its = items(get(sc, "items"))
+    assert its[0].get_view("id").is_none() && text(its[0], "source", "") == "cam"
+    assert text(its[1], "id", "") == "cam-2"
+    assert its[2].get_view("id").is_none() && item_key_opt(its[2]).is_none()
+    assert text(its[3], "id", "") == "item-1"
+    let kids = items(get(its[4], "children"))
+    assert kids[0].get_view("id").is_none() && text(kids[1], "id", "") == "cam-2"
+    let vi = items(get(get(sc, "vertical"), "items"))
+    assert text(vi[1], "id", "") == "cam-2"
+    let sq = items(get(get(get(sc, "canvases"), "sq"), "items"))
+    assert sq[0].get_view("id").is_none() && text(sq[1], "id", "") == "cam-2"
+    // Binding-preserving normalization: when only one colliding item carries a
+    // data binding (itself or below), rename the unbound sibling instead; a bound
+    // item with `id: ""` and a `source` gets a fresh id no sibling used before.
+    let braw = parse_json(r#"{
+        "version": 1,
+        "sources": [{"id": "txt", "kind": "text", "data": "score.home"}],
+        "scenes": [{"id": "live", "items": [
+            {"scene": "cam"},
+            {"id": "cam", "content": {"kind": "text", "data": "private.title"}},
+            {"scene": "grp"},
+            {"id": "grp", "children": [{"content": {"kind": "text", "data": "private.sub"}}]},
+            {"id": "", "source": "txt"},
+            {"source": "txt"}
+        ]}]
+    }"#)?
+    let bnorm = normalize_setup_keys(braw)
+    let bits = items(get(items(get(bnorm, "scenes"))[0], "items"))
+    assert text(bits[0], "id", "") == "cam-2" && text(bits[1], "id", "") == "cam"
+    assert text(bits[2], "id", "") == "grp-2" && text(bits[3], "id", "") == "grp"
+    assert text(bits[4], "id", "") == "txt-2" && bits[5].get_view("id").is_none() && text(bits[5], "source", "") == "txt"
+}

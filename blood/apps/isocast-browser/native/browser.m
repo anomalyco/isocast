@@ -1,5 +1,7 @@
 #import "browser.h"
+#import <Network/Network.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <signal.h>
 #include <unistd.h>
 
@@ -51,7 +53,7 @@ static NSString *script(BOOL audio) {
 }
 
 @interface Browser : NSObject <WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler>
-- (BOOL)configure:(NSString *)location file:(BOOL)file css:(NSString *)css audio:(BOOL)audio own:(BOOL)own;
+- (BOOL)configure:(NSString *)location root:(NSString *)root file:(BOOL)file css:(NSString *)css audio:(BOOL)audio own:(BOOL)own plugin:(BOOL)plugin noNetwork:(BOOL)noNetwork;
 - (void)startWidth:(uint32_t)w height:(uint32_t)h fps:(uint32_t)fps;
 - (void)control:(uint32_t)op width:(uint32_t)w height:(uint32_t)h;
 - (void)stop;
@@ -75,20 +77,65 @@ void endInput(void) {
     CaptureWindow *_window;
     dispatch_source_t _clock;
     id _activity;
-    BOOL _audio, _own, _paused, _loaded, _busy, _dirty;
+    NSString *_ruleDir;
+    BOOL _audio, _own, _plugin, _noNetwork, _paused, _loaded, _busy, _dirty;
     uint32_t _w, _h, _fps, _rate;
     uint64_t _generation, _lastBeat, _started, _paintUntil, _loadingSince;
     uint64_t _epoch, _messages, _bytes;
 }
 
-- (BOOL)configure:(NSString *)location file:(BOOL)file css:(NSString *)css audio:(BOOL)audio own:(BOOL)own {
+static WKContentRuleList *compileOfflineRules(NSString **dirOut) {
+    NSString *tmpl = [NSTemporaryDirectory() stringByAppendingPathComponent:@"isocast-br-rules-XXXXXX"];
+    const char *raw = tmpl.fileSystemRepresentation;
+    if (!raw || strlen(raw) >= PATH_MAX) return nil;
+    char buf[PATH_MAX];
+    memcpy(buf, raw, strlen(raw) + 1);
+    if (!mkdtemp(buf)) return nil;
+    NSString *dir = [NSFileManager.defaultManager stringWithFileSystemRepresentation:buf length:strlen(buf)];
+    if (!dir) return nil;
+    WKContentRuleListStore *store = [WKContentRuleListStore storeWithURL:[NSURL fileURLWithPath:dir isDirectory:YES]];
+    if (!store) { [NSFileManager.defaultManager removeItemAtPath:dir error:nil]; return nil; }
+    NSString *rules = @"["
+        "{\"trigger\":{\"url-filter\":\".*\"},\"action\":{\"type\":\"block\"}},"
+        "{\"trigger\":{\"url-filter\":\"^isocast-file://localhost/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+        "{\"trigger\":{\"url-filter\":\"^about:blank$\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+        "{\"trigger\":{\"url-filter\":\"^about:srcdoc$\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+        "{\"trigger\":{\"url-filter\":\"^data:\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+        "{\"trigger\":{\"url-filter\":\"^blob:\"},\"action\":{\"type\":\"ignore-previous-rules\"}}"
+        "]";
+    __block BOOL done = NO;
+    __block WKContentRuleList *compiled = nil;
+    [store compileContentRuleListForIdentifier:@"offline" encodedContentRuleList:rules
+        completionHandler:^(WKContentRuleList *list, NSError *err) {
+            if (!err && list) compiled = list;
+            done = YES;
+            CFRunLoopStop(CFRunLoopGetMain());
+        }];
+    uint64_t deadline = nowUS() + 5000000;
+    while (!done && nowUS() < deadline) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+    }
+    if (!compiled) {
+        [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
+        return nil;
+    }
+    *dirOut = dir;
+    return compiled;
+}
+
+- (BOOL)configure:(NSString *)location root:(NSString *)root file:(BOOL)file css:(NSString *)css audio:(BOOL)audio own:(BOOL)own plugin:(BOOL)plugin noNetwork:(BOOL)noNetwork {
+    if (own && (plugin || noNetwork)) return NO;
+    if (plugin && (!file || !root.length)) return NO;
+    if (noNetwork && !file) return NO;
     _audio = audio;
     _own = own;
+    _plugin = plugin;
+    _noNetwork = noNetwork;
     NSURLComponents *parts = nil;
     if (!file) {
         parts = [[NSURLComponents alloc] initWithString:location encodingInvalidCharacters:NO];
         if (!parts.URL) return NO;
-        if (networkURL(parts.URL) && !own) {
+        if (networkURL(parts.URL) && !own && !noNetwork) {
             // WebKit canonicalizes an empty HTTP path to "/" and drops default ports.
             if (!parts.percentEncodedPath.length) parts.percentEncodedPath = @"/";
             if (([parts.scheme.lowercaseString isEqual:@"http"] && parts.port.integerValue == 80) ||
@@ -101,20 +148,43 @@ void endInput(void) {
         } else return NO;
     }
     if (!_entry) {
-        _files = [[LocalFiles alloc] initWithPath:location suffix:parts own:own];
+        _files = [[LocalFiles alloc] initWithPath:location root:(plugin ? root : nil) suffix:parts own:own noNetwork:noNetwork];
         _entry = _files.entry;
         if (!_entry) return NO;
     }
     _config = [WKWebViewConfiguration new];
-    _config.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    WKWebsiteDataStore *store = WKWebsiteDataStore.nonPersistentDataStore;
+    if (noNetwork) {
+        // Defense in depth inside WebKit.Networking alongside WKContentRuleList,
+        // CSP and navigation-delegate checks: route any outbound socket to a
+        // closed loopback proxy with failover disabled.
+        nw_endpoint_t sink = nw_endpoint_create_host("127.0.0.1", "1");
+        nw_proxy_config_t proxy = sink ? nw_proxy_config_create_socksv5(sink) : nil;
+        if (!proxy) return NO;
+        nw_proxy_config_set_failover_allowed(proxy, false);
+        store.proxyConfigurations = @[proxy];
+    }
+    _config.websiteDataStore = store;
     _config.preferences.javaScriptCanOpenWindowsAutomatically = NO;
     _config.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
     _config.allowsAirPlayForMediaPlayback = NO;
     _config.mediaTypesRequiringUserActionForPlayback = audio ? WKAudiovisualMediaTypeNone : WKAudiovisualMediaTypeAudio;
     if (_files) [_config setURLSchemeHandler:_files forURLScheme:@"isocast-file"];
     WKUserContentController *controller = _config.userContentController;
+    if (noNetwork) {
+        NSString *rdir = nil;
+        WKContentRuleList *rules = compileOfflineRules(&rdir);
+        if (!rules) return NO;
+        _ruleDir = rdir;
+        [controller addContentRuleList:rules];
+        // Block WebRTC STUN/TURN UDP which bypasses HTTP/WS content rules.
+        NSString *noRtc = @"for(const k of ['RTCPeerConnection','webkitRTCPeerConnection','RTCDataChannel']){"
+            "try{Object.defineProperty(window,k,{value:undefined,writable:false,configurable:false});}catch(_){}}";
+        [controller addUserScript:[[WKUserScript alloc] initWithSource:noRtc
+            injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
+    }
     if (audio) [controller addScriptMessageHandler:self name:@"isocastAudio"];
-    if (own) [controller addScriptMessageHandler:self name:@"isocastPage"];
+    if (own && !plugin) [controller addScriptMessageHandler:self name:@"isocastPage"];
     [controller addUserScript:[[WKUserScript alloc] initWithSource:script(audio)
         injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO]];
     if (css.length) {
@@ -206,6 +276,10 @@ void endInput(void) {
     [_config.userContentController removeAllScriptMessageHandlers];
     [_window orderOut:nil];
     [_window close];
+    if (_ruleDir) {
+        [NSFileManager.defaultManager removeItemAtPath:_ruleDir error:nil];
+        _ruleDir = nil;
+    }
 }
 
 - (void)control:(uint32_t)op width:(uint32_t)w height:(uint32_t)h {
@@ -255,6 +329,10 @@ void endInput(void) {
     if (action.targetFrame.mainFrame) {
         // The parent owns navigation. Only the configured page may reload.
         allow &= entryURL(url, _entry);
+    } else if (_noNetwork) {
+        allow &= !_own && ([url.absoluteString isEqual:@"about:blank"] ||
+                           [url.absoluteString isEqual:@"about:srcdoc"] ||
+                           (_files && sameOrigin(url, _entry)));
     } else {
         allow &= !_own && (networkURL(url) || [url.absoluteString isEqual:@"about:blank"] ||
                            [url.absoluteString isEqual:@"about:srcdoc"] ||
@@ -268,6 +346,7 @@ void endInput(void) {
     NSURL *url = response.response.URL;
     BOOL allowed = web == _web && response.canShowMIMEType;
     if (response.forMainFrame) allowed &= entryURL(url, _entry);
+    else if (_noNetwork) allowed &= sameOrigin(url, _entry) || [url.absoluteString isEqual:@"about:blank"] || [url.absoluteString isEqual:@"about:srcdoc"];
     reply(allowed ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
 }
 
@@ -442,11 +521,14 @@ void isobr_fail(const uint8_t *reason, size_t length) {
     }
 }
 
-bool isobr_open(uint32_t w, uint32_t h, uint32_t fps, bool audio, bool own, bool file,
-                const uint8_t *bytes, size_t length, const uint8_t *css, size_t cssLen) {
+bool isobr_open(uint32_t w, uint32_t h, uint32_t fps, bool audio, bool own, bool plugin, bool noNetwork, bool file,
+                const uint8_t *rootBytes, size_t rootLen, const uint8_t *bytes, size_t length, const uint8_t *css, size_t cssLen) {
     @autoreleasepool {
         out = [Records new];
         if (!out) return false;
+        NSString *root = rootLen
+            ? [NSFileManager.defaultManager stringWithFileSystemRepresentation:(const char *)rootBytes length:rootLen]
+            : nil;
         NSString *location = file
             ? [NSFileManager.defaultManager stringWithFileSystemRepresentation:(const char *)bytes length:length]
             : [[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding];
@@ -459,7 +541,7 @@ bool isobr_open(uint32_t w, uint32_t h, uint32_t fps, bool audio, bool own, bool
         }
         [NSApp finishLaunching];
         browser = [Browser new];
-        if (![browser configure:location file:file css:style audio:audio own:own]) {
+        if (![browser configure:location root:root file:file css:style audio:audio own:own plugin:plugin noNetwork:noNetwork]) {
             [out fail:@"expected HTTP(S) or a regular local file in an allowed folder"];
             return false;
         }

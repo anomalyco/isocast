@@ -4,6 +4,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <CoreVideo/CoreVideo.h>
 #import <ImageIO/ImageIO.h>
+#import "webm.h"
 #include <math.h>
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -95,6 +96,7 @@ typedef struct {
     IsoClipFile *file;
     AVAssetReader *reader;
     AVAssetReaderTrackOutput *output;
+    id<IsoSampleSource> custom;
     CMSampleBufferRef next;
     dispatch_queue_t q;
     pthread_mutex_t mu;
@@ -115,6 +117,8 @@ typedef struct {
 - (void)request;
 - (BOOL)poll:(int64_t)ns;
 - (BOOL)isDry;
+- (BOOL)hasFailed;
+- (BOOL)hasSource;
 - (void)stop;
 @end
 
@@ -127,6 +131,7 @@ typedef struct {
     NSURL *url;
     NSString *type;
     NSString *ext;
+    BOOL isMkv;
     volatile int cancelled;
 }
 @end
@@ -191,7 +196,7 @@ typedef struct {
 }
 - (BOOL)step {
     if (next) CFRelease(next);
-    next = [output copyNextSampleBuffer];
+    next = custom ? [custom copyNextSampleBuffer] : [output copyNextSampleBuffer];
     return next != NULL;
 }
 // Keep up to CLIP_TRACK_AHEAD decoded frames queued off the media thread so
@@ -214,7 +219,7 @@ typedef struct {
             pthread_mutex_unlock(&self->mu);
 
             CMSampleBufferRef sb = NULL;
-            @autoreleasepool { sb = [self->output copyNextSampleBuffer]; }
+            @autoreleasepool { sb = self->custom ? [self->custom copyNextSampleBuffer] : [self->output copyNextSampleBuffer]; }
 
             pthread_mutex_lock(&self->mu);
             if (self->stopped) {
@@ -306,17 +311,25 @@ typedef struct {
     pthread_mutex_unlock(&mu);
     return dry;
 }
+- (BOOL)hasFailed {
+    return custom ? [custom failed] : (reader.status == AVAssetReaderStatusFailed);
+}
+- (BOOL)hasSource {
+    return track != nil || custom != nil;
+}
 - (void)stop {
     pthread_mutex_lock(&mu);
     stopped = YES;
     pthread_cond_signal(&cv);
     pthread_mutex_unlock(&mu);
+    if (custom) [custom cancel];
 }
 - (void)dealloc {
     for (unsigned k = 0; k < CLIP_TRACK_AHEAD_MAX; ++k) {
         if (ring[k]) CFRelease(ring[k]);
     }
     if (next) CFRelease(next);
+    if (custom) [custom cancel];
     [reader cancelReading];
     pthread_cond_destroy(&cv);
     pthread_mutex_destroy(&mu);
@@ -333,11 +346,14 @@ typedef struct {
     BOOL restartAudio;
     BOOL wantAudio;
     BOOL countedRestart;
+    int64_t knownLength;
+    size_t heldImageBytes;
     IsoClipFile *jobFile;
     // Outputs transferred to IsoClip on media thread once done && ok && !cancelled
     int64_t length;
     BOOL fileHasAudio;
     BOOL oom;
+    BOOL busy;
     size_t videoBytes;
     IsoTrack *video;
     IsoTrack *audio;
@@ -604,7 +620,8 @@ static IsoClipFile *openClipFile(NSString *name) {
                        @"m4v": AVFileTypeAppleM4V, @"wav": AVFileTypeWAVE,
                        @"m4a": AVFileTypeAppleM4A, @"mp3": AVFileTypeMPEGLayer3,
                        @"aif": AVFileTypeAIFF, @"aiff": AVFileTypeAIFF,
-                       @"aifc": AVFileTypeAIFC, @"caf": AVFileTypeCoreAudioFormat}[ext];
+                       @"aifc": AVFileTypeAIFC, @"caf": AVFileTypeCoreAudioFormat,
+                       @"webm": @"org.webmproject.webm", @"mkv": @"org.matroska.mkv"}[ext];
     if (!name.isAbsolutePath || !type) return nil;
     // Only the installer may resolve links. Open the checked spelling
     // atomically; never open a path obtained by following it a second time.
@@ -628,11 +645,17 @@ static IsoClipFile *openClipFile(NSString *name) {
         close(fd);
         return nil;
     }
+    BOOL isMkv = (got >= 4 && head[0] == 0x1a && head[1] == 0x45 && head[2] == 0xdf && head[3] == 0xa3);
+    if (!isMkv && ([ext isEqualToString:@"webm"] || [ext isEqualToString:@"mkv"])) {
+        close(fd);
+        return nil;
+    }
     IsoClipFile *file = [IsoClipFile new];
     file->fd = fd;
     file->size = st.st_size;
     file->type = type;
     file->ext = ext;
+    file->isMkv = isMkv;
     file->url = [NSURL URLWithString:[NSString stringWithFormat:@"isocast-clip://local/%@.%@",
         NSUUID.UUID.UUIDString, ext]];
     return file;
@@ -646,6 +669,7 @@ static IsoClipFile *openClipFile(NSString *name) {
     off_t clipSize;
     NSString *fileType;
     NSString *fileExt;
+    BOOL isMkv;
     IsoTrack *video, *audio;
     IsoClipJob *openJob, *vJob, *aJob;
     CVPixelBufferRef image;
@@ -672,7 +696,7 @@ static IsoClipFile *openClipFile(NSString *name) {
     unsigned aThSteps, aDiscSteps;
     uint64_t aThUs, aDiscUs;
     size_t aThBytes, aDiscBytes;
-    BOOL vSingleFrame, vPassIncomplete, vWrapWaiting, hasLastRawDue;
+    BOOL vSingleFrame, vPassIncomplete, vWrapWaiting, vRestartDropped, hasLastRawDue;
     int64_t lastRawDue;
     uint64_t lastSlot;
     uint32_t vPassFrames;
@@ -684,7 +708,7 @@ static IsoClipFile *openClipFile(NSString *name) {
     float *loopPcm;
     int64_t loopFilled;
     BOOL loopReady, loopDirty, audioStarted, audioFailed;
-    BOOL aResetPending;
+    BOOL aResetPending, aRestartDropped;
     int64_t aResetPos, aResetEpoch;
     uint64_t aRestartNotBeforeUs;
 }
@@ -766,6 +790,7 @@ static IsoClipFile *dupClipFile(IsoClip *c) {
     f->size = c->clipSize;
     f->type = c->fileType;
     f->ext = c->fileExt;
+    f->isMkv = c->isMkv;
     f->url = [NSURL URLWithString:[NSString stringWithFormat:@"isocast-clip://local/%@.%@",
         NSUUID.UUID.UUIDString, c->fileExt]];
     return f;
@@ -807,7 +832,69 @@ static void clipRunJob(IsoClipJob *j) {
         IsoClipFile *f = j->jobFile;
         pthread_mutex_unlock(&j->mu);
 
-        if (!cancelled && f) {
+        if (!cancelled && f && f->isMkv) {
+            IsoVideoBudget budget = { clipVideoReserve, clipVideoRelease };
+            if (j->isOpen) {
+                IsoWebmOpenResult r = isoWebmOpen(f->fd, f->size, j->wantAudio, &f->cancelled, budget);
+                j->videoBytes = r.videoBytes;
+                j->oom = r.oom;
+                if (r.ok) {
+                    if (r.video) {
+                        IsoTrack *v = [IsoTrack new];
+                        v->file = f;
+                        v->custom = r.video;
+                        v->next = r.firstVideo;
+                        v->minFrameDur = r.minFrameDur;
+                        if (!r.firstVideo) v->eof = YES;
+                        v->last = -1;
+                        j->video = v;
+                    } else if (r.firstVideo) {
+                        CFRelease(r.firstVideo);
+                    }
+                    if (r.audio) {
+                        IsoTrack *a = [IsoTrack new];
+                        a->file = f;
+                        a->custom = r.audio;
+                        a->next = r.firstAudio;
+                        if (!r.firstAudio) a->eof = YES;
+                        a->last = -1;
+                        j->audio = a;
+                    } else if (r.firstAudio) {
+                        CFRelease(r.firstAudio);
+                    }
+                    j->length = r.length;
+                    j->fileHasAudio = r.fileHasAudio;
+                    ok = YES;
+                } else {
+                    if (r.firstVideo) CFRelease(r.firstVideo);
+                    if (r.firstAudio) CFRelease(r.firstAudio);
+                }
+            } else {
+                CMSampleBufferRef firstSb = NULL;
+                int64_t minDur = 0;
+                BOOL rOom = NO, rBusy = NO;
+                id<IsoSampleSource> src = isoWebmRestart(f->fd, f->size, j->restartAudio,
+                                                         j->knownLength, j->heldImageBytes,
+                                                         &f->cancelled, budget,
+                                                         &firstSb, &minDur, &rOom, &rBusy);
+                j->oom = rOom;
+                j->busy = rBusy;
+                if (src) {
+                    IsoTrack *t = [IsoTrack new];
+                    t->file = f;
+                    t->custom = src;
+                    t->next = firstSb;
+                    t->minFrameDur = minDur;
+                    if (!firstSb) t->eof = YES;
+                    t->last = -1;
+                    if (j->restartAudio) j->audio = t;
+                    else j->video = t;
+                    ok = YES;
+                } else if (firstSb) {
+                    CFRelease(firstSb);
+                }
+            }
+        } else if (!cancelled && f) {
             AVURLAsset *asset = makeClipAsset(f);
             if (j->isOpen) {
                 CMTime dur = asset.duration;
@@ -919,6 +1006,8 @@ static IsoClipJob *clipSubmitRestart(IsoClip *c, BOOL restartAudio) {
     j->isOpen = NO;
     j->restartAudio = restartAudio;
     j->countedRestart = YES;
+    j->knownLength = c->length;
+    j->heldImageBytes = restartAudio ? 0u : c->videoBytes;
     j->jobFile = f;
     if (!clipBgEnqueue(j)) {
         pthread_mutex_lock(&gBgLock);
@@ -966,7 +1055,8 @@ static int clipPollOpen(IsoClip *c) {
 
     if (c->video) {
         if (c->loop && c->length <= CLIP_VLOOP_MAX_SAMPLES) c->vloopOk = YES;
-        c->video->aheadCap = clipAheadCap(c->speed);
+        unsigned wantAhead = clipAheadCap(c->speed);
+        c->video->aheadCap = c->video->custom ? isoWebmConfigureAhead(c->video->custom, wantAhead) : wantAhead;
         [c->video prime];
     }
     if (c->audio) {
@@ -1032,6 +1122,7 @@ bool iso_clip_open(uint32_t i, const char *path, size_t n, double speed, bool lo
         c->clipSize = f->size;
         c->fileType = f->type;
         c->fileExt = f->ext;
+        c->isMkv = f->isMkv;
         c->speed = speed;
         c->loop = loop;
         c->wantAudio = audio;
@@ -1066,9 +1157,9 @@ int32_t iso_clip_info(uint32_t i, uint32_t *flags, uint64_t *length) {
         if (openState == 0) return 0;
         if (openState < 0) return c->openOom ? -3 : -1;
         uint32_t fl = 0u;
-        if (c->video || c->vSingleFrame || c->vloopReady) fl |= 1u;
-        if (c->audio || c->loopReady) fl |= 2u;
-        if (c->fileHasAudio || c->audio || c->loopReady) fl |= 4u;
+        if (c->video || c->vRestartDropped || c->vSingleFrame || c->vloopReady) fl |= 1u;
+        if (c->audio || c->aRestartDropped || c->loopReady) fl |= 2u;
+        if (c->fileHasAudio || c->audio || c->aRestartDropped || c->loopReady) fl |= 4u;
         *flags = fl;
         *length = (c->length > 0) ? (uint64_t)c->length : 0u;
         return 1;
@@ -1093,6 +1184,7 @@ void iso_clip_hold(uint32_t i) {
         free(c->loopPcm);
         c->loopPcm = NULL;
         c->loopReady = NO;
+        c->aRestartDropped = NO;
         c->aEnded = NO;
         c->aEpochDone = NO;
         c->aWaitSinceUs = 0;
@@ -1103,11 +1195,14 @@ void iso_clip_hold(uint32_t i) {
         c->aLoadPct = 0;
         c->aHeavyStreak = 0;
         if (c->clipFd >= 0) { close(c->clipFd); c->clipFd = -1; }
-        if (!c->vSingleFrame && c->videoBytes > 1u) {
+        // MKV/WebM videoBytes already holds only the 1-frame c->image charge;
+        // the decoder/ring/reorder reservation drops when c->video deallocates.
+        if (!c->isMkv && !c->vSingleFrame && c->videoBytes > 1u) {
             size_t drop = c->videoBytes / 2u;
             clipVideoRelease(drop);
             c->videoBytes -= drop;
         }
+        c->vRestartDropped = NO;
         c->hasImagePts = NO;
         c->imagePts = 0;
         c->imageDur = 0;
@@ -1146,7 +1241,7 @@ static void clipVLoopAppend(IsoClip *c, int64_t pts, CVPixelBufferRef pb, size_t
 
 static void clipVLoopMaybeSeal(IsoClip *c) {
     IsoTrack *v = c->video;
-    if (!v || v->pending || v->next || v->reader.status == AVAssetReaderStatusFailed) return;
+    if (!v || v->pending || v->next || [v hasFailed]) return;
     if (!c->loop || !c->image || c->vPassIncomplete) return;
     if (c->vPassFrames == 1u) {
         c->vSingleFrame = YES;
@@ -1175,7 +1270,7 @@ static void clipVideoMaybePrefetch(IsoClip *c, int64_t due, bool subFrameLoop) {
 
 static int clipVideoTrySwapRestart(IsoClip *c) {
     if (!c->vJob) {
-        if (c->video && clipNowUs() >= c->vRestartNotBeforeUs) {
+        if ((c->video || c->vRestartDropped) && clipNowUs() >= c->vRestartNotBeforeUs) {
             c->vJob = clipSubmitRestart(c, NO);
         }
         return 0;
@@ -1184,6 +1279,7 @@ static int clipVideoTrySwapRestart(IsoClip *c) {
     pthread_mutex_lock(&j->mu);
     BOOL done = j->done;
     BOOL ok = j->ok;
+    BOOL oom = j->oom;
     uint64_t elapsed = j->elapsedUs;
     pthread_mutex_unlock(&j->mu);
     if (!done) return 0;
@@ -1194,6 +1290,24 @@ static int clipVideoTrySwapRestart(IsoClip *c) {
         c->vRestartNotBeforeUs = clipNowUs() + cd;
     }
     if (!ok) {
+        if (oom && c->isMkv) {
+            // Overlapping restart could not fit under the global video cap;
+            // drop the finished decoder (keeping c->image and its 1-frame
+            // charge) and restart without overlap so large loops never freeze.
+            if (c->video) {
+                [c->video stop];
+                if (c->video->file && (!c->audio || c->video->file != c->audio->file)) {
+                    __atomic_store_n(&c->video->file->cancelled, 1, __ATOMIC_RELEASE);
+                }
+                c->video = nil;
+                c->vRestartDropped = YES;
+                c->vRestartNotBeforeUs = 0;
+                c->vJob = clipSubmitRestart(c, NO);
+            } else {
+                c->vRestartNotBeforeUs = clipNowUs() + 50000u;
+            }
+            return 0;
+        }
         c->vRestartNotBeforeUs = clipNowUs() + 2000000u;
         return -1;
     }
@@ -1204,9 +1318,11 @@ static int clipVideoTrySwapRestart(IsoClip *c) {
         }
     }
     c->video = j->video;
+    c->vRestartDropped = NO;
     j->video = nil;
     if (c->video) {
-        c->video->aheadCap = clipAheadCap(c->speed);
+        unsigned wantAhead = clipAheadCap(c->speed);
+        c->video->aheadCap = c->video->custom ? isoWebmConfigureAhead(c->video->custom, wantAhead) : wantAhead;
         [c->video prime];
     }
     if (c->vloopOk && !c->vloopReady) {
@@ -1281,12 +1397,12 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
             if (openState == 0) { *w = 3u; return false; }
             if (openState < 0) { *w = 4u; return false; }
             // slot == 1 prefetches a background rewind while an outgoing clip finishes playing.
-            if (slot == 1 && c->video && c->video->track && !c->vSingleFrame && !c->vloopReady &&
+            if (slot == 1 && c->video && [c->video hasSource] && !c->vSingleFrame && !c->vloopReady &&
                 !c->vJob && c->hasLastRawDue && c->lastSlot > 0 &&
                 clipNowUs() >= c->vRestartNotBeforeUs) {
                 c->vJob = clipSubmitRestart(c, NO);
             }
-            *w = (c->video || c->vSingleFrame || c->vloopReady) ? 0u : 5u;
+            *w = (c->video || c->vRestartDropped || c->vSingleFrame || c->vloopReady) ? 0u : 5u;
             *h = 0u;
             return true;
         }
@@ -1319,15 +1435,15 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
         }
 
         IsoTrack *v = c->video;
-        if (!v || !v->track) { *w = 5u; return false; }
+        if ((!v || ![v hasSource]) && !c->vRestartDropped) { *w = 5u; return false; }
 
         // Forward loop wraps hold the last picture; explicit backward rewinds
         // drop it so a stale frame never shows while restarting or on a late pts.
-        if (rewind && (c->vWrapWaiting || due < v->last || c->vPassFrames == 0)) {
+        if (rewind && (c->vWrapWaiting || !v || due < v->last || c->vPassFrames == 0)) {
             if (c->image) { CVPixelBufferRelease(c->image); c->image = NULL; }
             c->hasImagePts = NO;
         }
-        if (c->vWrapWaiting || due < v->last) {
+        if (c->vWrapWaiting || !v || due < v->last) {
             c->vWrapWaiting = YES;
             int sr = clipVideoTrySwapRestart(c);
             if (sr <= 0) {
@@ -1345,7 +1461,7 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
             *w = 3u;
             return false;
         }
-        if (!v->pending && !v->next && v->reader.status == AVAssetReaderStatusFailed) return false;
+        if (!v->pending && !v->next && [v hasFailed]) return false;
 
         // Let ordinary advancing catch-up run via non-blocking per-track requests;
         // cap non-advancing or dense pictures and hold the current picture when hit.
@@ -1369,6 +1485,15 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
             CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(v->next);
             if (!pb) return false;
             size_t frameBytes = CVPixelBufferGetBytesPerRow(pb) * CVPixelBufferGetHeight(pb);
+            if (c->isMkv && frameBytes > c->videoBytes) {
+                size_t took = isoWebmTakeImageBytes(v->custom, frameBytes - c->videoBytes);
+                c->videoBytes += took;
+                if (frameBytes > c->videoBytes) {
+                    size_t rem = frameBytes - c->videoBytes;
+                    if (!clipVideoReserve(rem)) return false;
+                    c->videoBytes += rem;
+                }
+            }
             if (c->image) CVPixelBufferRelease(c->image);
             c->image = CVPixelBufferRetain(pb);
             if (c->vPassFrames < 2u) c->vPassFrames++;
@@ -1389,7 +1514,7 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
             [v request];
             BOOL landed = clipPollTrack(i, v, moreDue, fps);
             uint64_t t1 = clipNowUs();
-            if (landed && !v->next && v->reader.status == AVAssetReaderStatusFailed) return false;
+            if (landed && !v->next && [v hasFailed]) return false;
             if (advancing) {
                 maxPts = nextPos;
                 hasMaxPts = true;
@@ -1530,7 +1655,7 @@ static bool clipLoopRecordSample(IsoClip *c, CMSampleBufferRef sb) {
 
 static void clipLoopFinishOnEof(IsoClip *c, IsoTrack *a) {
     if (!c->loopPcm || c->loopReady || c->loopDirty || !a || a->pending || a->next || !c->aEnded) return;
-    if (a->reader.status == AVAssetReaderStatusFailed) return;
+    if ([a hasFailed]) return;
     clipLoopSeal(c);
 }
 
@@ -1547,7 +1672,7 @@ static void clipAudioMaybePrefetch(IsoClip *c, int64_t rawPos) {
 
 static int clipAudioTrySwapRestart(IsoClip *c, BOOL keepCache, int64_t newEpoch, int64_t resetPos) {
     if (!c->aJob) {
-        if (c->audio && clipNowUs() >= c->aRestartNotBeforeUs) {
+        if ((c->audio || c->aRestartDropped) && clipNowUs() >= c->aRestartNotBeforeUs) {
             c->aJob = clipSubmitRestart(c, YES);
         }
         return 0;
@@ -1556,6 +1681,7 @@ static int clipAudioTrySwapRestart(IsoClip *c, BOOL keepCache, int64_t newEpoch,
     pthread_mutex_lock(&j->mu);
     BOOL done = j->done;
     BOOL ok = j->ok;
+    BOOL busy = j->busy;
     uint64_t elapsed = j->elapsedUs;
     pthread_mutex_unlock(&j->mu);
     if (!done) return 0;
@@ -1566,6 +1692,20 @@ static int clipAudioTrySwapRestart(IsoClip *c, BOOL keepCache, int64_t newEpoch,
         c->aRestartNotBeforeUs = clipNowUs() + cd;
     }
     if (!ok) {
+        if (busy && c->isMkv) {
+            // Transient Vorbis child-cap contention: keep cached PCM, drop the
+            // old track to release its child slot, and retry without failing.
+            if (c->audio) {
+                clipDropAudioTrack(c);
+                c->aRestartDropped = YES;
+                c->aRestartNotBeforeUs = 0;
+                c->aJob = clipSubmitRestart(c, YES);
+            } else {
+                c->aRestartNotBeforeUs = clipNowUs() + 20000u;
+            }
+            return 0;
+        }
+        c->aRestartDropped = NO;
         c->audioFailed = YES;
         clipDropAudioTrack(c);
         return -1;
@@ -1590,6 +1730,7 @@ static int clipAudioTrySwapRestart(IsoClip *c, BOOL keepCache, int64_t newEpoch,
     }
     clipDropAudioTrack(c);
     c->audio = j->audio;
+    c->aRestartDropped = NO;
     j->audio = nil;
     c->aEnded = (c->audio && c->audio->next == NULL);
     c->aPendingSlow = NO;
@@ -1834,7 +1975,7 @@ static int clipAudioStepNonblock(IsoClip *c, IsoTrack *a, int64_t rawPos, bool c
     c->aWaitSinceUs = 0;
     c->aPendingSlow = NO;
     if (!a->next) {
-        if (a->reader.status == AVAssetReaderStatusFailed) return -1;
+        if ([a hasFailed]) return -1;
         c->aEnded = YES;
         return 1;
     }
@@ -1892,7 +2033,7 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
             memset(dst, 0, n * sizeof(float));
             return true;
         }
-        if (openState < 0 || c->audioFailed || (!c->audio && !c->loopReady) || (!c->cache && !c->loopReady)) {
+        if (openState < 0 || c->audioFailed || (!c->audio && !c->aRestartDropped && !c->loopReady) || (!c->cache && !c->loopReady)) {
             return false;
         }
         if (c->loopReady) {
@@ -1921,7 +2062,9 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                 continue;
             }
             if (c->aResetPending) {
+                a = nil;
                 int sr = clipAudioTrySwapRestart(c, NO, c->aResetEpoch, c->aResetPos);
+                a = c->audio;
                 if (sr < 0) return false;
                 if (sr == 0) { clipWriteStereo(dst, j, 0.0f, 0.0f); continue; }
                 a = c->audio;
@@ -1957,7 +2100,9 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                 c->aResetPending = YES;
                 c->aResetPos = rawPos;
                 c->aResetEpoch = targetEpoch;
+                a = nil;
                 int sr = clipAudioTrySwapRestart(c, NO, targetEpoch, rawPos);
+                a = c->audio;
                 if (sr < 0) return false;
                 if (sr == 0) { clipWriteStereo(dst, j, 0.0f, 0.0f); continue; }
                 a = c->audio;
@@ -1970,7 +2115,7 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
             if (rawPos > c->audioMax) c->audioMax = rawPos;
 
             if (targetEpoch > c->audioEpoch) {
-                if (c->loopPcm && !c->loopReady && !c->loopDirty) {
+                if (a && c->loopPcm && !c->loopReady && !c->loopDirty) {
                     while (!c->loopReady && !readBlocked) {
                         if (!a->next) {
                             if (c->aEnded || c->aEpochDone) break;
@@ -1999,7 +2144,9 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                     if (readBlocked) { clipWriteStereo(dst, j, 0.0f, 0.0f); continue; }
                 }
                 if (c->aThrottled && clipAudioThrottleExhausted(c)) { clipWriteStereo(dst, j, 0.0f, 0.0f); continue; }
+                a = nil;
                 int sr = clipAudioTrySwapRestart(c, YES, targetEpoch, rawPos);
+                a = c->audio;
                 if (sr < 0) return false;
                 if (sr == 0) { clipWriteStereo(dst, j, 0.0f, 0.0f); continue; }
                 a = c->audio;
@@ -2010,6 +2157,12 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                 }
             }
 
+            if (!a) {
+                int sr = clipAudioTrySwapRestart(c, YES, targetEpoch, rawPos);
+                a = c->audio;
+                if (sr < 0) return false;
+                if (sr == 0 || !a) { clipWriteStereo(dst, j, 0.0f, 0.0f); continue; }
+            }
             while (!readBlocked) {
                 if (!a->next) {
                     if (c->aEnded || c->aEpochDone) break;
@@ -2095,7 +2248,7 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                 }
                 break;
             }
-            if (!c->loopReady && c->aEnded && !a->pending && !a->next && a->reader.status == AVAssetReaderStatusFailed) {
+            if (!c->loopReady && c->aEnded && !a->pending && !a->next && [a hasFailed]) {
                 c->audioFailed = YES;
                 clipDropAudioTrack(c);
                 return false;
@@ -2677,4 +2830,302 @@ void iso_svg_close(int64_t handle) {
         svg_procs[handle].in_use = false;
     }
     pthread_mutex_unlock(&svg_proc_lock);
+}
+
+// --- Out-of-process `--machine-calibration-worker` child runner (macOS) ---
+// Single-purpose killable helper: minimal env (no secrets), stdin kept open as
+// a parent-death pipe, 28 s self-exit watchdog, 29 s parent kill+reap deadline.
+
+enum {
+    CAL_PROC_SLOTS = 2,
+    CAL_MAX_INPUT = 16384u,
+    CAL_WALL_MS = 29000ULL,
+    CAL_CHILD_MS = 28000ULL,
+};
+
+typedef struct {
+    bool in_use;
+    uint32_t gen;
+    pid_t pid;
+    int in_fd;
+    int out_fd;
+    uint8_t *in_buf;
+    size_t in_len;
+    size_t in_off;
+    uint64_t deadline_ns;
+} CalProcSlot;
+
+static pthread_mutex_t cal_proc_lock = PTHREAD_MUTEX_INITIALIZER;
+static CalProcSlot cal_procs[CAL_PROC_SLOTS];
+static uint32_t cal_next_gen = 1;
+static pthread_once_t cal_guard_once = PTHREAD_ONCE_INIT;
+static pid_t cal_orig_ppid = 0;
+
+static void *cal_watchdog_thread(void *arg) {
+    (void)arg;
+    uint64_t deadline = svg_mono_ns() + CAL_CHILD_MS * 1000000ULL;
+    for (;;) {
+        if (svg_mono_ns() >= deadline) _exit(2);
+        if (cal_orig_ppid > 1 && getppid() != cal_orig_ppid) _exit(2);
+        struct pollfd pfd;
+        pfd.fd = STDIN_FILENO;
+        pfd.events = 0;
+        pfd.revents = 0;
+        int r = poll(&pfd, 1, 200);
+        if (r > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) _exit(2);
+    }
+    return NULL;
+}
+
+static void cal_guard_start(void) {
+    (void)setpriority(PRIO_PROCESS, 0, 10);
+    cal_orig_ppid = getppid();
+    if (cal_orig_ppid <= 1) _exit(2);
+    pthread_t th;
+    if (pthread_create(&th, NULL, cal_watchdog_thread, NULL) == 0) {
+        (void)pthread_detach(th);
+    } else {
+        (void)alarm(28);
+    }
+}
+
+void iso_cal_child_guard(void) {
+    (void)pthread_once(&cal_guard_once, cal_guard_start);
+}
+
+bool iso_pid_dead(uint32_t pid) {
+    if (pid == 0 || pid > 0x7fffffffu) return false;
+    return kill((pid_t)pid, 0) != 0 && errno == ESRCH;
+}
+
+static void cal_slot_kill_reap(CalProcSlot *s) {
+    if (s->in_fd >= 0) { close(s->in_fd); s->in_fd = -1; }
+    if (s->out_fd >= 0) { close(s->out_fd); s->out_fd = -1; }
+    if (s->in_buf) { free(s->in_buf); s->in_buf = NULL; }
+    s->in_len = 0;
+    s->in_off = 0;
+    if (s->pid > 0) {
+        (void)kill(s->pid, SIGKILL);
+        int st = 0;
+        while (waitpid(s->pid, &st, 0) < 0 && errno == EINTR) {}
+        s->pid = 0;
+    }
+}
+
+static CalProcSlot *cal_lookup_locked(int64_t handle) {
+    if (handle <= 0) return NULL;
+    int idx = (int)(handle & 0xff);
+    uint32_t gen = (uint32_t)((uint64_t)handle >> 8);
+    if (idx < 0 || idx >= CAL_PROC_SLOTS || gen == 0) return NULL;
+    CalProcSlot *s = &cal_procs[idx];
+    return (s->in_use && s->gen == gen) ? s : NULL;
+}
+
+int64_t iso_cal_spawn(const uint8_t *exe, size_t exe_len, const uint8_t *data, size_t data_len) {
+    if (!exe || exe_len == 0 || exe_len >= PATH_MAX || !data || data_len == 0 || data_len > CAL_MAX_INPUT) {
+        return -1;
+    }
+    char exe_c[PATH_MAX];
+    memcpy(exe_c, exe, exe_len);
+    exe_c[exe_len] = '\0';
+    if (memchr(exe_c, '\0', exe_len) != NULL) return -1;
+
+    uint8_t *buf = (uint8_t *)malloc(8u + data_len);
+    if (!buf) return -1;
+    buf[0] = 'I'; buf[1] = 'C'; buf[2] = 'A'; buf[3] = 'L';
+    uint32_t dlen = (uint32_t)data_len;
+    buf[4] = (uint8_t)(dlen & 0xffu);
+    buf[5] = (uint8_t)((dlen >> 8) & 0xffu);
+    buf[6] = (uint8_t)((dlen >> 16) & 0xffu);
+    buf[7] = (uint8_t)((dlen >> 24) & 0xffu);
+    memcpy(buf + 8, data, data_len);
+
+    int in_p[2] = { -1, -1 };
+    int out_p[2] = { -1, -1 };
+    if (pipe(in_p) != 0 || pipe(out_p) != 0) {
+        free(buf);
+        if (in_p[0] >= 0) close(in_p[0]);
+        if (in_p[1] >= 0) close(in_p[1]);
+        if (out_p[0] >= 0) close(out_p[0]);
+        if (out_p[1] >= 0) close(out_p[1]);
+        return -1;
+    }
+    (void)fcntl(in_p[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(in_p[1], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(out_p[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(out_p[1], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(in_p[1], F_SETNOSIGPIPE, 1);
+    int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
+    if (devnull < 0) {
+        free(buf);
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        return -1;
+    }
+
+    static const char *const allow[] = {
+        "BLOOD_REQUIRE_HW_VT", "BLOOD_COMPOSITOR_METALLIB", "TMPDIR",
+    };
+    char env_store[3][PATH_MAX + 64];
+    char *envp[4] = { NULL, NULL, NULL, NULL };
+    size_t nenv = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        const char *v = getenv(allow[i]);
+        if (!v || !v[0]) continue;
+        size_t kl = strlen(allow[i]), vl = strlen(v);
+        if (kl + 1 + vl + 1 <= sizeof env_store[nenv]) {
+            memcpy(env_store[nenv], allow[i], kl);
+            env_store[nenv][kl] = '=';
+            memcpy(env_store[nenv] + kl + 1, v, vl + 1);
+            envp[nenv] = env_store[nenv];
+            nenv++;
+        }
+    }
+
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawnattr_init(&attr);
+    (void)posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+    posix_spawn_file_actions_adddup2(&fa, in_p[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, out_p[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, devnull, STDERR_FILENO);
+
+    char *argv[] = { exe_c, (char *)"--machine-calibration-worker", NULL };
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, exe_c, &fa, &attr, argv, envp);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
+    close(in_p[0]);
+    close(out_p[1]);
+    close(devnull);
+    if (rc != 0 || pid <= 0) {
+        free(buf);
+        close(in_p[1]);
+        close(out_p[0]);
+        return -1;
+    }
+    (void)fcntl(in_p[1], F_SETFL, O_NONBLOCK);
+    (void)fcntl(out_p[0], F_SETFL, O_NONBLOCK);
+
+    size_t total = 8u + data_len;
+    size_t off = 0;
+    ssize_t nw = write(in_p[1], buf, total);
+    if (nw > 0) off = (size_t)nw;
+    if (off >= total) { free(buf); buf = NULL; total = 0; off = 0; }
+
+    int64_t handle = -1;
+    pthread_mutex_lock(&cal_proc_lock);
+    for (int i = 0; i < CAL_PROC_SLOTS; ++i) {
+        if (!cal_procs[i].in_use) {
+            uint32_t gen = cal_next_gen++;
+            if (cal_next_gen == 0 || cal_next_gen > 0x007fffffu) cal_next_gen = 1;
+            cal_procs[i].in_use = true;
+            cal_procs[i].gen = gen;
+            cal_procs[i].pid = pid;
+            cal_procs[i].in_fd = in_p[1];
+            cal_procs[i].out_fd = out_p[0];
+            cal_procs[i].in_buf = buf;
+            cal_procs[i].in_len = total;
+            cal_procs[i].in_off = off;
+            cal_procs[i].deadline_ns = svg_mono_ns() + CAL_WALL_MS * 1000000ULL;
+            handle = ((int64_t)gen << 8) | (int64_t)i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&cal_proc_lock);
+    if (handle < 0) {
+        free(buf);
+        close(in_p[1]);
+        close(out_p[0]);
+        (void)kill(pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }
+    return handle;
+}
+
+int64_t iso_cal_poll(int64_t handle, uint8_t *dst, size_t cap) {
+    if (!dst || cap == 0) return -2;
+    pthread_mutex_lock(&cal_proc_lock);
+    CalProcSlot *s = cal_lookup_locked(handle);
+    if (!s || s->pid <= 0) { pthread_mutex_unlock(&cal_proc_lock); return -2; }
+    if (svg_mono_ns() >= s->deadline_ns) {
+        cal_slot_kill_reap(s);
+        pthread_mutex_unlock(&cal_proc_lock);
+        return -3;
+    }
+    if (s->in_fd >= 0 && s->in_buf && s->in_off < s->in_len) {
+        struct pollfd wf = { s->in_fd, POLLOUT, 0 };
+        if (poll(&wf, 1, 0) > 0) {
+            if (wf.revents & (POLLERR | POLLHUP)) {
+                free(s->in_buf); s->in_buf = NULL; s->in_len = 0; s->in_off = 0;
+            } else if (wf.revents & POLLOUT) {
+                ssize_t nw = write(s->in_fd, s->in_buf + s->in_off, s->in_len - s->in_off);
+                if (nw > 0) {
+                    s->in_off += (size_t)nw;
+                    if (s->in_off >= s->in_len) {
+                        // Keep in_fd open as the parent-liveness pipe.
+                        free(s->in_buf); s->in_buf = NULL; s->in_len = 0; s->in_off = 0;
+                    }
+                } else if (nw < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    cal_slot_kill_reap(s);
+                    pthread_mutex_unlock(&cal_proc_lock);
+                    return -2;
+                }
+            }
+        }
+    }
+    if (s->out_fd >= 0) {
+        struct pollfd rf = { s->out_fd, POLLIN, 0 };
+        int prc = poll(&rf, 1, 0);
+        if (prc < 0 && errno != EINTR) {
+            cal_slot_kill_reap(s);
+            pthread_mutex_unlock(&cal_proc_lock);
+            return -2;
+        }
+        if (prc > 0 && (rf.revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t nr = read(s->out_fd, dst, cap);
+            if (nr > 0) {
+                pthread_mutex_unlock(&cal_proc_lock);
+                return (int64_t)nr;
+            }
+            if (nr == 0) {
+                close(s->out_fd);
+                s->out_fd = -1;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                cal_slot_kill_reap(s);
+                pthread_mutex_unlock(&cal_proc_lock);
+                return -2;
+            }
+        }
+    }
+    if (s->out_fd < 0) {
+        int st = 0;
+        pid_t w = waitpid(s->pid, &st, WNOHANG);
+        if (w == 0) { pthread_mutex_unlock(&cal_proc_lock); return 0; }
+        if (w < 0 && errno == EINTR) { pthread_mutex_unlock(&cal_proc_lock); return 0; }
+        if (w < 0) {
+            cal_slot_kill_reap(s);
+            pthread_mutex_unlock(&cal_proc_lock);
+            return -2;
+        }
+        s->pid = 0;
+        if (s->in_fd >= 0) { close(s->in_fd); s->in_fd = -1; }
+        if (s->in_buf) { free(s->in_buf); s->in_buf = NULL; s->in_len = 0; s->in_off = 0; }
+        int64_t res = (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? -1 : -2;
+        pthread_mutex_unlock(&cal_proc_lock);
+        return res;
+    }
+    pthread_mutex_unlock(&cal_proc_lock);
+    return 0;
+}
+
+void iso_cal_close(int64_t handle) {
+    pthread_mutex_lock(&cal_proc_lock);
+    CalProcSlot *s = cal_lookup_locked(handle);
+    if (s) {
+        cal_slot_kill_reap(s);
+        s->in_use = false;
+    }
+    pthread_mutex_unlock(&cal_proc_lock);
 }
