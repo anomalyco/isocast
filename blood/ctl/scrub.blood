@@ -185,7 +185,11 @@ priv fn check_rpc_input(args: [str], tty: bool) -> Result<(), str> needs { std.s
             },
         }
         let s = scrubber_new()
-        let result = check_and_learn_json(mut s, doc.root(), call, 0)
+        let result = if call && i == 2 && args.len() >= 3 {
+            check_and_learn_call_json(mut s, args[1], doc.root())
+        } else {
+            check_and_learn_json(mut s, doc.root(), call, 0)
+        }
         scrubber_clear(mut s)
         match result {
             .Err(e) => return .Err(e.clone()),
@@ -223,12 +227,53 @@ test "refuse credential JSON before local or delegated calls" {
     }
 }
 
+/// Exact-path state for non-credential string `"key"` fields in `isocast call`:
+/// advisor finding keys (`key`) and slide song musical keys (`item.key` on
+/// `slides_edit`, `service.items[].key` on `slides_load`).
+@derive(Copy)
+priv enum KeyExempt {
+    None,
+    Here,
+    SlidesEditRoot,
+    SlidesLoadRoot,
+    SlidesService,
+    SlidesItems,
+}
+
+priv fn call_key_exempt(method: str) -> KeyExempt {
+    match method {
+        "advice_apply" | "advice_dismiss" | "advice_restore" => .Here,
+        "slides_edit" => .SlidesEditRoot,
+        "slides_load" => .SlidesLoadRoot,
+        _ => .None,
+    }
+}
+
+/// Validate and learn sensitive fields for `isocast call <method> <params>`.
+priv fn check_and_learn_call_json(
+    mut s: Scrubber,
+    method: str,
+    node: std.json.DocNode,
+) -> Result<bool, str> needs { std.sys.Random } {
+    check_and_learn_json_inner(mut s, node, true, call_key_exempt(method), 0)
+}
+
 /// Reject duplicate object keys (using `std.SecureMap`) and learn any string
 /// values under sensitive keys. Returns `.Ok(had_sensitive)` or `.Err(msg)`.
 priv fn check_and_learn_json(
     mut s: Scrubber,
     node: std.json.DocNode,
     in_stream: bool,
+    depth: u64,
+) -> Result<bool, str> needs { std.sys.Random } {
+    check_and_learn_json_inner(mut s, node, in_stream, .None, depth)
+}
+
+priv fn check_and_learn_json_inner(
+    mut s: Scrubber,
+    node: std.json.DocNode,
+    in_stream: bool,
+    exempt: KeyExempt,
     depth: u64,
 ) -> Result<bool, str> needs { std.sys.Random } {
     if depth > 64 { return .Err("JSON nesting exceeds depth 64") }
@@ -244,7 +289,8 @@ priv fn check_and_learn_json(
             }
             keys.insert(ks.clone(), 1)
             if f.value.is_null() || f.value.as_bool().is_some() { continue }
-            if is_secret_json_key(ks, in_stream) {
+            let exempt_key = exempt is .Here && ks == "key" && f.value.is_str()
+            if !exempt_key && is_secret_json_key(ks, in_stream) {
                 sens = true
                 if f.value.as_str() is .Some(sv) {
                     scrubber_learn(mut s, sv)
@@ -252,7 +298,13 @@ priv fn check_and_learn_json(
                 }
             } else if f.value.is_object() || f.value.is_array() {
                 let child_stream = in_stream || eq_ci(ks, "stream") || eq_ci(ks, "destinations")
-                match check_and_learn_json(mut s, f.value, child_stream, depth + 1) {
+                let child_exempt = match exempt {
+                    .SlidesEditRoot if ks == "item" && f.value.is_object() => KeyExempt.Here,
+                    .SlidesLoadRoot if ks == "service" && f.value.is_object() => KeyExempt.SlidesService,
+                    .SlidesService if ks == "items" && f.value.is_array() => KeyExempt.SlidesItems,
+                    _ => KeyExempt.None,
+                }
+                match check_and_learn_json_inner(mut s, f.value, child_stream, child_exempt, depth + 1) {
                     .Ok(cs) => { if cs { sens = true } },
                     .Err(e) => return .Err(e),
                 }
@@ -262,7 +314,8 @@ priv fn check_and_learn_json(
         let it = node.elems()
         while it.next(node) is .Some(el) {
             if el.is_object() || el.is_array() {
-                match check_and_learn_json(mut s, el, in_stream, depth + 1) {
+                let elem_exempt = if exempt is .SlidesItems && el.is_object() { KeyExempt.Here } else { KeyExempt.None }
+                match check_and_learn_json_inner(mut s, el, in_stream, elem_exempt, depth + 1) {
                     .Ok(cs) => { if cs { sens = true } },
                     .Err(e) => return .Err(e),
                 }
@@ -615,19 +668,205 @@ priv fn scrub_budget(raw_len: u64) -> u64 {
 
 priv fn write_scrubbed_node(s: Scrubber, node: std.json.DocNode, in_stream: bool, mut out: std.bytes.Bytes) -> bool {
     let limit = scrub_budget(node.raw_bytes().len())
-    write_response_bounded(s, node, in_stream, false, limit, mut out)
+    write_response_bounded(s, node, in_stream, "", limit, mut out)
 }
 
-priv fn write_response(s: Scrubber, node: std.json.DocNode, in_stream: bool, generated: bool, mut out: std.bytes.Bytes) -> bool {
+priv fn write_response(s: Scrubber, node: std.json.DocNode, in_stream: bool, reveal_key: str, mut out: std.bytes.Bytes) -> bool {
     let limit = scrub_budget(node.raw_bytes().len())
-    write_response_bounded(s, node, in_stream, generated, limit, mut out)
+    write_response_bounded(s, node, in_stream, reveal_key, limit, mut out)
+}
+
+/// Authorized local one-time secret-minting reply kinds for `isocast call`.
+@derive(Copy)
+priv enum MintReveal {
+    None,
+    RtmpStreamKey,
+    WhipToken,
+}
+
+priv fn is_lower_hex_32(v: str) -> bool {
+    if v.len() != 32 { return false }
+    for i in 0..32u64 {
+        let b = v.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn is_base64url_32(v: str) -> bool {
+    if v.len() != 32 { return false }
+    for i in 0..32u64 {
+        if !is_b64_b(v.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn check_no_duplicate_keys(mut s: Scrubber, node: std.json.DocNode, depth: u64) -> Result<(), str>
+    needs { std.sys.Random }
+{
+    if depth > 64 { return .Err("JSON nesting exceeds depth 64; refusing to reveal") }
+    if node.is_object() {
+        scrubber_ensure_key(mut s)
+        let keys = std.SecureMap.with_key<str, u8>(s.sip)
+        let it = node.fields()
+        while it.next(node) is .Some(f) {
+            let ks = f.key_str()
+            if keys.contains_str(ks) {
+                return .Err("duplicate JSON key in daemon response; refusing to reveal")
+            }
+            keys.insert(ks.clone(), 1)
+            if f.value.is_object() || f.value.is_array() {
+                if check_no_duplicate_keys(mut s, f.value, depth + 1) is .Err(e) { return .Err(e) }
+            }
+        }
+    } else if node.is_array() {
+        let it = node.elems()
+        while it.next(node) is .Some(el) {
+            if el.is_object() || el.is_array() {
+                if check_no_duplicate_keys(mut s, el, depth + 1) is .Err(e) { return .Err(e) }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Preserve only the `#token=<tok>` fragment matching the validated, unique
+/// top-level WHIP token on an `https://.../cam#token=...` capture URL, while
+/// running normal scrubbing on the prefix and any trailing fragment fields.
+priv fn scrub_whip_capture_url(s: Scrubber, raw: str, tok: str) -> str {
+    if tok.is_empty() || !raw.starts_with("https://") { return scrub_text(s, raw) }
+    let .Ok(pair) = (try std.text.split_once(raw, "#")) else { return scrub_text(s, raw) }
+    let before = pair.before
+    let frag = pair.after
+    if !before.ends_with("/cam") || before.contains("?") || frag.contains("#") {
+        return scrub_text(s, raw)
+    }
+    if !frag.starts_with("token=") { return scrub_text(s, raw) }
+    let rest_start = 6u64 + tok.len()
+    if frag.len() < rest_start { return scrub_text(s, raw) }
+    if frag[6..rest_start] != tok { return scrub_text(s, raw) }
+    if frag.len() > rest_start && frag.byte(rest_start) != '&' { return scrub_text(s, raw) }
+    let clean_before = scrub_text(s, before)
+    let clean_tail = if frag.len() > rest_start { scrub_text(s, frag[rest_start..frag.len()].clone()) } else { "" }
+    "$clean_before#token=$tok$clean_tail"
+}
+
+priv fn push_json_str_bounded(v: str, limit: u64, mut out: std.bytes.Bytes) -> bool {
+    if v.len() > limit || out.len() > limit - v.len() { return false }
+    std.json.push_str(mut out, v)
+    out.len() <= limit
+}
+
+/// Format a reply from an authorized local mint RPC. Rejects any duplicate
+/// object key anywhere in the reply, validates the minted 32-character value's
+/// alphabet and JSON-encodes it verbatim (so a seeded scrubber substring
+/// cannot corrupt a newly minted secret), and preserves that same token only
+/// inside matching top-level WHIP `capture_url` / `capture_urls` fragments.
+priv fn write_mint_response(
+    mut s: Scrubber,
+    node: std.json.DocNode,
+    kind: MintReveal,
+    mut out: std.bytes.Bytes,
+) -> Result<(), str> needs { std.sys.Random } {
+    out.clear()
+    if check_no_duplicate_keys(mut s, node, 0) is .Err(e) { return .Err(e) }
+    let field = match kind {
+        .None => "",
+        .RtmpStreamKey => "stream_key",
+        .WhipToken => "token",
+    }
+    let limit = scrub_budget(node.raw_bytes().len())
+    if field.is_empty() || !node.is_object() {
+        if !write_response_bounded(s, node, false, "", limit, mut out) {
+            out.zeroize()
+            return .Err("formatted output exceeds limit")
+        }
+        return .Ok(())
+    }
+    let minted = ""
+    defer std.text.zeroize(mut minted)
+    if node.get(field) is .Some(mv) && !mv.is_null() {
+        let .Some(sv) = mv.as_str() else {
+            return .Err("unexpected minted $field format; refusing to reveal")
+        }
+        let valid = match kind {
+            .RtmpStreamKey => is_lower_hex_32(sv),
+            .WhipToken => is_base64url_32(sv),
+            .None => false,
+        }
+        if !valid {
+            std.text.zeroize(mut sv)
+            return .Err("unexpected minted $field format; refusing to reveal")
+        }
+        minted = move sv
+    }
+    out.push_byte('{')
+    let first = true
+    let it = node.fields()
+    while it.next(node) is .Some(f) {
+        if !first { out.push_byte(',') }
+        first = false
+        let ks = f.key_str()
+        std.json.push_str(mut out, ks)
+        out.push_byte(':')
+        let ok = if out.len() > limit {
+            false
+        } else if !minted.is_empty() && ks == field {
+            push_json_str_bounded(minted, limit, mut out)
+        } else if kind is .WhipToken && !minted.is_empty() && ks == "capture_url" && f.value.is_str() {
+            let sv = f.value.as_str() ?? ""
+            let url = scrub_whip_capture_url(s, sv, minted)
+            let wrote = push_json_str_bounded(url, limit, mut out)
+            std.text.zeroize(mut sv)
+            std.text.zeroize(mut url)
+            wrote
+        } else if kind is .WhipToken && !minted.is_empty() && ks == "capture_urls" && f.value.is_array() {
+            out.push_byte('[')
+            let afirst = true
+            let aok = true
+            let ait = f.value.elems()
+            while ait.next(f.value) is .Some(el) {
+                if !afirst { out.push_byte(',') }
+                afirst = false
+                if el.is_str() {
+                    let sv = el.as_str() ?? ""
+                    let url = scrub_whip_capture_url(s, sv, minted)
+                    let wrote = push_json_str_bounded(url, limit, mut out)
+                    std.text.zeroize(mut sv)
+                    std.text.zeroize(mut url)
+                    if !wrote { aok = false; break }
+                } else if !write_response_bounded(s, el, false, "", limit, mut out) {
+                    aok = false
+                    break
+                }
+            }
+            if aok { out.push_byte(']') }
+            aok && out.len() <= limit
+        } else if is_secret_json_key(ks, false) && !f.value.is_null() && f.value.as_bool().is_none() {
+            out.push_str("\"[redacted]\"")
+            out.len() <= limit
+        } else {
+            let cs = eq_ci(ks, "stream") || eq_ci(ks, "destinations")
+            write_response_bounded(s, f.value, cs, "", limit, mut out)
+        }
+        if !ok {
+            out.zeroize()
+            return .Err("formatted output exceeds limit")
+        }
+    }
+    out.push_byte('}')
+    if out.len() > limit {
+        out.zeroize()
+        return .Err("formatted output exceeds limit")
+    }
+    .Ok(())
 }
 
 priv fn write_response_bounded(
     s: Scrubber,
     node: std.json.DocNode,
     in_stream: bool,
-    generated: bool,
+    reveal_key: str,
     limit: u64,
     mut out: std.bytes.Bytes,
 ) -> bool {
@@ -643,13 +882,13 @@ priv fn write_response_bounded(
             std.json.push_str(mut out, ks)
             out.push_byte(':')
             if out.len() > limit { return false }
-            let one_time = generated && ks == "generated_password" && f.value.is_str()
-            if !one_time && is_secret_json_key(ks, in_stream) && !f.value.is_null() {
+            let one_time = !reveal_key.is_empty() && ks == reveal_key && f.value.is_str()
+            if !one_time && is_secret_json_key(ks, in_stream) && !f.value.is_null() && f.value.as_bool().is_none() {
                 out.push_str("\"[redacted]\"")
                 if out.len() > limit { return false }
             } else {
                 let cs = in_stream || eq_ci(ks, "stream") || eq_ci(ks, "destinations")
-                if !write_response_bounded(s, f.value, cs, false, limit, mut out) { return false }
+                if !write_response_bounded(s, f.value, cs, "", limit, mut out) { return false }
             }
         }
         out.push_byte('}')
@@ -660,7 +899,7 @@ priv fn write_response_bounded(
         while it.next(node) is .Some(el) {
             if !first { out.push_byte(',') }
             first = false
-            if !write_response_bounded(s, el, in_stream, false, limit, mut out) { return false }
+            if !write_response_bounded(s, el, in_stream, "", limit, mut out) { return false }
         }
         out.push_byte(']')
     } else if node.is_str() {
@@ -692,9 +931,177 @@ priv fn scrub_json_into(s: Scrubber, raw: [u8], in_stream: bool, mut out: std.by
     out.clear()
     let limit = scrub_budget(raw.len())
     out.reserve(std.num.min(raw.len(), limit))
-    if !write_response_bounded(s, doc.root(), in_stream, false, limit, mut out) {
+    if !write_response_bounded(s, doc.root(), in_stream, "", limit, mut out) {
         out.clear()
         return .Err("scrubbed JSON output exceeds limit")
     }
     .Ok(true)
+}
+
+test "advice finding key is exempt only at top level for advice_apply, advice_dismiss and advice_restore" {
+    provide { std.sys.Random.Live } {
+        for m in ["advice_apply", "advice_dismiss", "advice_restore"] {
+            assert check_rpc_input(["call", m.clone(), r#"{"key":"audio.missing_limiter@program"}"#], false).is_ok()
+            assert check_rpc_input(["call", m.clone(), r#"{"key":"a@b","password":"x"}"#], false).is_err()
+            assert check_rpc_input(["call", m.clone(), r#"{"key":"a@b","stream_key":"x"}"#], false).is_err()
+            assert check_rpc_input(["call", m.clone(), r#"{"nested":{"key":"x"}}"#], false).is_err()
+            assert check_rpc_input(["call", m.clone(), r#"{"key":{"inner":"x"}}"#], false).is_err()
+            assert check_rpc_input(["call", m.clone(), r#"{"KEY":"x"}"#], false).is_err()
+            assert check_rpc_input(["call", m.clone(), r#"{"key":"a","key":"b"}"#], false).is_err()
+        }
+        assert check_rpc_input(["call", "advice_list", r#"{"key":"x"}"#], false).is_err()
+        assert check_rpc_input(["call", "advice_undo", r#"{"key":"x"}"#], false).is_err()
+        assert check_rpc_input(["call", "advice_other", r#"{"key":"x"}"#], false).is_err()
+        let sc = scrubber_new()
+        let doc = std.json.Doc.parse(r#"{"key":"audio.missing_limiter@program","option":0}"#)?
+        assert check_and_learn_call_json(mut sc, "advice_apply", doc.root()) is .Ok(false)
+        assert scrub_text(sc, "audio.missing_limiter@program") == "audio.missing_limiter@program"
+        scrubber_clear(mut sc)
+    }
+}
+
+test "write_response reveals only the requested top-level string field" {
+    let sc = scrubber_new()
+    let doc = std.json.Doc.parse(r#"{"source":"cam","stream_key":"0123456789abcdef0123456789abcdef","password":"pw","nested":{"stream_key":"inner"}}"#)?
+    let shown = std.bytes.Bytes.new()
+    assert write_response(sc, doc.root(), false, "stream_key", mut shown)
+    let shown_s = std.bytes.to_str(shown.view_of()) ?? ""
+    assert shown_s.contains(r#""stream_key":"0123456789abcdef0123456789abcdef""#)
+    assert shown_s.contains(r#""password":"[redacted]""#)
+    assert shown_s.contains(r#""nested":{"stream_key":"[redacted]"}"#)
+    shown.zeroize()
+    let hidden = std.bytes.Bytes.new()
+    assert write_response(sc, doc.root(), false, "", mut hidden)
+    let hidden_s = std.bytes.to_str(hidden.view_of()) ?? ""
+    assert !hidden_s.contains("0123456789abcdef")
+    let obj = std.json.Doc.parse(r#"{"stream_key":{"v":"secret"}}"#)?
+    let obj_out = std.bytes.Bytes.new()
+    assert write_response(sc, obj.root(), false, "stream_key", mut obj_out)
+    assert (std.bytes.to_str(obj_out.view_of()) ?? "") == r#"{"stream_key":"[redacted]"}"#
+}
+
+test "slides song key is exempt only at item.key and service.items[].key" {
+    provide { std.sys.Random.Live } {
+        assert check_rpc_input(["call", "slides_edit", r#"{"op":"add","item":{"kind":"song","title":"T","key":"Bb major"}}"#], false).is_ok()
+        assert check_rpc_input(["call", "slides_edit", r#"{"key":"G"}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_edit", r#"{"item":{"KEY":"G"}}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_edit", r#"{"item":{"key":{"v":"G"}}}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_edit", r#"{"item":{"nested":{"key":"G"}}}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_edit", r#"{"item":[{"key":"G"}]}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_edit", r#"{"other":{"key":"G"}}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_edit", r#"{"item":{"key":"G","password":"x"}}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_edit", r#"{"item":{"key":"G","key":"A"}}"#], false).is_err()
+
+        assert check_rpc_input(["call", "slides_load", r#"{"service":{"version":1,"name":"S","items":[{"kind":"song","title":"T","key":"F# minor"}]}}"#], false).is_ok()
+        assert check_rpc_input(["call", "slides_load", r#"{"key":"G"}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_load", r#"{"service":{"key":"G"}}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_load", r#"{"items":[{"key":"G"}]}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_load", r#"{"service":{"items":{"key":"G"}}}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_load", r#"{"service":{"items":[{"KEY":"G"}]}}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_load", r#"{"service":{"items":[{"key":{"v":"G"}}]}}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_load", r#"{"service":{"items":[{"nested":{"key":"G"}}]}}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_load", r#"{"service":{"items":[[{"key":"G"}]]}}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_load", r#"{"service":{"items":[{"key":"G","token":"x"}]}}"#], false).is_err()
+        assert check_rpc_input(["call", "slides_import", r#"{"item":{"key":"G"}}"#], false).is_err()
+
+        let sc = scrubber_new()
+        let d = std.json.Doc.parse(r#"{"op":"add","item":{"kind":"song","key":"F# minor"}}"#)?
+        assert check_and_learn_call_json(mut sc, "slides_edit", d.root()) is .Ok(false)
+        assert scrub_text(sc, "F# minor") == "F# minor"
+        scrubber_clear(mut sc)
+    }
+}
+
+test "write_response keeps boolean and null fields while redacting secret values" {
+    let sc = scrubber_new()
+    let doc = std.json.Doc.parse(r#"{"has_credential":true,"has_passphrase":false,"no_password":true,"token":null,"stream_key":"secret","password":123}"#)?
+    let out = std.bytes.Bytes.new()
+    assert write_response(sc, doc.root(), false, "", mut out)
+    let got = std.bytes.to_str(out.view_of()) ?? ""
+    assert got == r#"{"has_credential":true,"has_passphrase":false,"no_password":true,"token":null,"stream_key":"[redacted]","password":"[redacted]"}"#
+}
+
+test "write_mint_response prints validated RTMP key and WHIP token verbatim with seeded scrubber" {
+    provide { std.sys.Random.Live } {
+        let sc = scrubber_new()
+        scrubber_learn(mut sc, "1234")
+
+        // RTMP: existing 32-hex fixture collides with seeded "1234".
+        let rtmp = std.json.Doc.parse(r#"{"source":"cam-1234","has_credential":true,"stream_key":"0123456789abcdef0123456789abcdef","password":"pw","nested":{"stream_key":"0123456789abcdef0123456789abcdef"}}"#)?
+        let out = std.bytes.Bytes.new()
+        assert write_mint_response(mut sc, rtmp.root(), .RtmpStreamKey, mut out).is_ok()
+        let got = std.bytes.to_str(out.view_of()) ?? ""
+        assert got.contains(r#""source":"cam-[redacted]""#)
+        assert got.contains(r#""has_credential":true"#)
+        assert got.contains(r#""stream_key":"0123456789abcdef0123456789abcdef""#)
+        assert got.contains(r#""password":"[redacted]""#)
+        assert got.contains(r#""nested":{"stream_key":"[redacted]"}"#)
+        out.zeroize()
+
+        // WHIP: 32-char base64url token collides with seeded "1234"; only matching /cam#token= stays verbatim.
+        let tok = "AbCd1234_-efGH5678ijKL90mnOPqrST"
+        let whip = std.json.Doc.parse("{\"token\":\"$tok\",\"capture_url\":\"https://127.0.0.1:8443/cam#token=$tok&source=phone-1234&password=pw\",\"capture_urls\":[\"https://[::1]:8443/cam#token=$tok&source=phone\",\"https://127.0.0.1:8443/cam#token=ZZZZ1234_-efGH5678ijKL90mnOPqrST&source=phone\",\"https://127.0.0.1:8443/cam#token=${tok}extra\",\"https://127.0.0.1:8443/other#token=$tok\",\"http://127.0.0.1:8443/cam#token=$tok\",\"https://127.0.0.1:8443/cam?x=1#token=$tok\"],\"nested\":{\"token\":\"$tok\",\"capture_url\":\"https://127.0.0.1:8443/cam#token=$tok&source=phone\"}}")?
+        assert write_mint_response(mut sc, whip.root(), .WhipToken, mut out).is_ok()
+        let wg = std.bytes.to_str(out.view_of()) ?? ""
+        assert wg.contains("\"token\":\"$tok\"")
+        assert wg.contains("\"capture_url\":\"https://127.0.0.1:8443/cam#token=$tok&source=phone-[redacted]&password=[redacted]\"")
+        assert wg.contains("\"https://[::1]:8443/cam#token=$tok&source=phone\"")
+        assert !wg.contains("ZZZZ1234")
+        assert !wg.contains("${tok}extra")
+        assert wg.contains("\"https://127.0.0.1:8443/other#token=[redacted]\"")
+        assert wg.contains("\"http://127.0.0.1:8443/cam#token=[redacted]\"")
+        assert wg.contains("\"https://127.0.0.1:8443/cam?x=1#token=[redacted]\"")
+        assert wg.contains("\"nested\":{\"token\":\"[redacted]\",\"capture_url\":\"https://127.0.0.1:8443/cam#token=[redacted]&source=phone\"}")
+        out.zeroize()
+
+        // Absent/null token reveals nothing in capture_url.
+        let no_tok = std.json.Doc.parse("{\"token\":null,\"capture_url\":\"https://127.0.0.1:8443/cam#token=$tok&source=phone\"}")?
+        assert write_mint_response(mut sc, no_tok.root(), .WhipToken, mut out).is_ok()
+        assert !(std.bytes.to_str(out.view_of()) ?? "").contains(tok)
+        out.zeroize()
+
+        // Invalid minted formats are refused without output.
+        for bad in [
+            r#"{"stream_key":"0123456789ABCDEF0123456789abcdef"}"#,
+            r#"{"stream_key":"0123456789abcdef0123456789abcde"}"#,
+            r#"{"stream_key":"0123456789abcdef0123456789abcdef0"}"#,
+            r#"{"stream_key":"0123456789abcdef0123456789abcdeg"}"#,
+            r#"{"stream_key":{"v":"0123456789abcdef0123456789abcdef"}}"#,
+        ] {
+            let d = std.json.Doc.parse(bad)?
+            assert write_mint_response(mut sc, d.root(), .RtmpStreamKey, mut out).is_err()
+            assert out.is_empty()
+        }
+        for bad in [
+            r#"{"token":"AbCd1234_-efGH5678ijKL90mnOPqrS"}"#,
+            r#"{"token":"AbCd1234_-efGH5678ijKL90mnOPqrSTu"}"#,
+            r#"{"token":"AbCd1234+/efGH5678ijKL90mnOPqrST"}"#,
+            r#"{"token":"AbCd1234_-efGH5678ijKL90mnOPqrS="}"#,
+            r#"{"token":["AbCd1234_-efGH5678ijKL90mnOPqrST"]}"#,
+        ] {
+            let d = std.json.Doc.parse(bad)?
+            assert write_mint_response(mut sc, d.root(), .WhipToken, mut out).is_err()
+            assert out.is_empty()
+        }
+
+        // Duplicate keys anywhere in the reply (including escaped) are refused without output.
+        for dup in [
+            r#"{"stream_key":"0123456789abcdef0123456789abcdef","stream_key":"0123456789abcdef0123456789abcdef"}"#,
+            r#"{"source":"a","source":"b","stream_key":"0123456789abcdef0123456789abcdef"}"#,
+            r#"{"stream_key":"0123456789abcdef0123456789abcdef","nested":{"x":1,"x":2}}"#,
+        ] {
+            let d = std.json.Doc.parse(dup)?
+            assert write_mint_response(mut sc, d.root(), .RtmpStreamKey, mut out).is_err()
+            assert out.is_empty()
+        }
+        for dup in [
+            "{\"token\":\"$tok\",\"to\\u006ben\":\"$tok\"}",
+            "{\"token\":\"$tok\",\"capture_url\":\"a\",\"capture_url\":\"b\"}",
+        ] {
+            let d = std.json.Doc.parse(dup)?
+            assert write_mint_response(mut sc, d.root(), .WhipToken, mut out).is_err()
+            assert out.is_empty()
+        }
+        scrubber_clear(mut sc)
+    }
 }
