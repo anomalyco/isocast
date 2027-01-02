@@ -21,9 +21,12 @@ priv struct Login {
     deadline: u64 = 0, request: Vec<u8> = [],
 }
 
+priv const DEVICE_POLL_MAX_RETRIES: u32 = 4u32
+
 priv struct DeviceLogin {
     device_code: secrets.Secret, user_code: str, verification_uri: str,
     scopes: Vec<str>, interval_us: u64, next_poll_us: u64, expires_us: u64,
+    failures: u32 = 0,
 }
 
 priv struct Accounts {
@@ -994,6 +997,7 @@ priv fn consume_account(mut s: Server, reply: AccountReply) -> bool
         let now = micros()
         if reply.status == 400 && (reply.oauth_error == "authorization_pending" || reply.oauth_error == "slow_down") {
             if s.accounts.device.take() is .Some(d) {
+                d.failures = 0
                 if reply.oauth_error == "slow_down" {
                     d.interval_us = std.num.min(d.interval_us + 5000000, 60000000)
                 }
@@ -1004,6 +1008,20 @@ priv fn consume_account(mut s: Server, reply: AccountReply) -> bool
             s.accounts.op = ""
             s.accounts.status = "waiting"
             return true
+        }
+        let transient = reply.status == 0 || reply.status == 429 || (reply.status >= 500 && reply.status <= 599)
+        if transient && s.accounts.device.take() is .Some(d) {
+            if d.failures < DEVICE_POLL_MAX_RETRIES && now < d.expires_us {
+                d.failures += 1
+                let wait = if reply.status == 429 { std.num.min(d.interval_us + 5000000, 60000000) } else { d.interval_us }
+                d.next_poll_us = now + wait
+                s.accounts.device = .Some(d)
+                s.accounts.busy = false
+                s.accounts.op = ""
+                s.accounts.status = "waiting"
+                return true
+            }
+            s.accounts.device = .Some(d)
         }
         end_device(mut s.accounts)
         if reply.status == 400 && (reply.oauth_error == "expired_token" || reply.oauth_error == "invalid_device_code") {
@@ -1228,4 +1246,46 @@ test "test providers accept only literal IPv4 loopback origins without userinfo 
     let get_txt = std.text.from_utf8_slice(get_job.request) ?? ""
     assert !get_txt.contains("Content-Length") && !get_txt.contains("Content-Type")
     get_job.request.zeroize()
+}
+
+test "device_poll retries transient transport errors and resets on authorization_pending" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory } {
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"A","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"b","kind":"test_pattern"}],"scenes":[{"id":"m","items":[{"source":"b"}]}],"recording":{"folder":"/r","program":{"enabled":true,"encoder":{"codec":"h264"}}}}"#)?
+        let cfg = Settings { home: "/h", obs_folder: "/o", os: "macos", ring_transport: "iosurface-mach", ring_service: "r",
+            service: "s", plugins: "/p", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "/s.sock", setup: "/s.json",
+            cache: "/c", meter: "/m", shader: "", inject: "", hold: "", log: "/logs", require_hw: false }
+        let book = Book { dir: "/b", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s = Server { local: 0, book, cfg, ctl: isocast.control.Controller.new(setup), key: secrets.Secret.new([]) }
+        s.accounts.providers = [ProviderSettings { site: "twitch", client: "test-client", secret: secrets.Secret.new([]), mock: "", id: "", key: "account:twitch" }]
+        s.accounts.selected = 0
+        s.accounts.device = .Some(DeviceLogin {
+            device_code: secrets.Secret.new(b"dev-code"), user_code: "ABCD-EFGH",
+            verification_uri: "https://www.twitch.tv/activate", scopes: twitch_scopes(),
+            interval_us: 5000000, next_poll_us: 0, expires_us: 1800000000,
+        })
+        defer end_device(mut s.accounts)
+        for code in [0u16, 503u16, 429u16, 0u16] {
+            s.accounts.busy = true
+            s.accounts.op = "device_poll"
+            assert consume_account(mut s, AccountReply { serial: 1, status: code })?
+            assert s.accounts.status == "waiting" && !s.accounts.busy && s.accounts.device.is_some()
+        }
+        // authorization_pending resets the consecutive failure counter.
+        s.accounts.busy = true
+        s.accounts.op = "device_poll"
+        assert consume_account(mut s, AccountReply { serial: 2, status: 400, oauth_error: "authorization_pending" })?
+        assert s.accounts.device is .Some(d0) && d0.failures == 0
+        // 4 more transient errors survive; the 5th consecutive failure ends sign-in.
+        for _ in 0u32..DEVICE_POLL_MAX_RETRIES {
+            s.accounts.busy = true
+            s.accounts.op = "device_poll"
+            assert consume_account(mut s, AccountReply { serial: 3, status: 0 })?
+        }
+        s.accounts.busy = true
+        s.accounts.op = "device_poll"
+        let err = try consume_account(mut s, AccountReply { serial: 4, status: 0 })
+        assert err is .Err(e) && e.message == "account: could not reach provider"
+        assert s.accounts.device.is_none()
+    }
 }

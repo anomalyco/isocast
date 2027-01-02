@@ -2601,7 +2601,7 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
 
 // Scope latency-sensitive framework work to active recording / streaming.
 // Blocking encoder IPC stays off the realtime deadline thread.
-static void lift_nonui_task_role(void) {
+void iso_lift_nonui_task_role(void) {
     struct task_category_policy pol = {0};
     mach_msg_type_number_t count = TASK_CATEGORY_POLICY_COUNT;
     boolean_t get_default = 0;
@@ -2617,7 +2617,7 @@ static _Thread_local void *activity;
 void iso_activity(bool start) {
     @autoreleasepool {
         if (start && !activity) {
-            lift_nonui_task_role();
+            iso_lift_nonui_task_role();
             pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
             id token = [[NSProcessInfo processInfo]
                 beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical

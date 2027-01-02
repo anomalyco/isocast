@@ -153,6 +153,10 @@ static void load_dbus(void) {
 }
 
 static const char APP_ID[] = "dev.isocast.Isocast";
+static const char *portal_app_id(void) {
+    const char *hw = getenv("ISOCAST_HWTEST");
+    return (hw && *hw) ? "dev.isocast.hwtest" : APP_ID;
+}
 static const char DBUS_NAME[] = "org.freedesktop.DBus";
 static const char DBUS_PATH[] = "/org/freedesktop/DBus";
 static const char PORTAL_NAME[] = "org.freedesktop.portal.Desktop";
@@ -861,7 +865,7 @@ static void fill_unavailable_regs(const IsoLinuxReq *req, IsoLinuxReg *regs, con
     if (unregistered_note) {
         snprintf(msg, sizeof(msg),
             "the desktop's GlobalShortcuts portal is unavailable (this xdg-desktop-portal has no %s (added in 1.19), so it couldn't register app id %s: %.240s); use focused input",
-            REGISTRY_IFACE, APP_ID, detail);
+            REGISTRY_IFACE, portal_app_id(), detail);
     } else {
         snprintf(msg, sizeof(msg),
             "the desktop's GlobalShortcuts portal is unavailable (%.380s); use focused input",
@@ -916,7 +920,7 @@ static void run_portal_session(const IsoLinuxReq *req) {
         DBusMessage *call = db.message_new_method_call(PORTAL_NAME, PORTAL_PATH, REGISTRY_IFACE, "Register");
         if (!call) goto transport_fail;
         DBusMessageIter it, opts;
-        const char *appid = APP_ID;
+        const char *appid = portal_app_id();
         db.message_iter_init_append(call, &it);
         if (!db.message_iter_append_basic(&it, DBUS_TYPE_STRING, &appid) ||
             !db.message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &opts) ||
@@ -955,7 +959,7 @@ static void run_portal_session(const IsoLinuxReq *req) {
                 char detail[512];
                 snprintf(detail, sizeof(detail),
                     "register app id %s: install its desktop entry with packaging/linux/install.sh, or scripts/linux-dev-install.sh for a development build (%.100s: %.160s)",
-                    APP_ID, en, em);
+                    portal_app_id(), en, em);
                 fill_unavailable_regs(req, regs, detail, false);
                 publish_settled(req->turn, req->generation, true, regs, req->count);
                 goto done;
@@ -1341,7 +1345,7 @@ static void run_portal_session(const IsoLinuxReq *req) {
             r->has_warning = true;
             snprintf(r->warning, sizeof(r->warning),
                 "the desktop doesn't say which keys it uses; if none, assign them in its shortcut settings (Hyprland: bind = MODS, KEY, global, %s:%s)",
-                APP_ID, req->keys[i].binding);
+                portal_app_id(), req->keys[i].binding);
         } else {
             r->global = true;
             r->has_warning = false;
