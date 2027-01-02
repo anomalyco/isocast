@@ -11,6 +11,8 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -1239,4 +1241,126 @@ uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
         return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
     }
     return 0;
+}
+
+// Spawn coredumpctl with a hard monotonic deadline and bounded stdout read.
+// Returns >= 0 (bytes written to dst) on success or oversize, -1 on failure,
+// -2 on timeout. All output parsing and filtering live in Blood.
+int64_t iso_coredumpctl_run(
+    uint32_t mode, uint64_t since, uint64_t until, uint64_t pid_arg, uint64_t uid_arg,
+    const uint8_t *exe, size_t exe_len, uint32_t timeout_ms,
+    uint8_t *dst, size_t cap, uint64_t *out_uid
+) {
+    if (out_uid) *out_uid = (uint64_t)getuid();
+    if (!dst || cap == 0 || timeout_ms == 0) return -1;
+    char since_buf[48], until_buf[48], pid_buf[48], uid_buf[48];
+    char exe_buf[PATH_MAX + 32];
+    char *argv[12];
+    argv[0] = "coredumpctl";
+    if (mode == 0) {
+        argv[1] = "list";
+        argv[2] = "--no-pager";
+        argv[3] = "--json=short";
+        argv[4] = NULL;
+    } else if (mode == 1) {
+        argv[1] = "--version";
+        argv[2] = NULL;
+    } else if (mode == 2) {
+        if (!exe || exe_len == 0 || exe_len >= PATH_MAX || memchr(exe, '\0', exe_len)) return -1;
+        snprintf(since_buf, sizeof since_buf, "--since=@%llu", (unsigned long long)since);
+        snprintf(until_buf, sizeof until_buf, "--until=@%llu", (unsigned long long)until);
+        snprintf(pid_buf, sizeof pid_buf, "COREDUMP_PID=%llu", (unsigned long long)pid_arg);
+        snprintf(uid_buf, sizeof uid_buf, "COREDUMP_UID=%llu", (unsigned long long)uid_arg);
+        memcpy(exe_buf, "COREDUMP_EXE=", 13);
+        memcpy(exe_buf + 13, exe, exe_len);
+        exe_buf[13 + exe_len] = '\0';
+        argv[1] = "info";
+        argv[2] = "--no-pager";
+        argv[3] = "-1";
+        argv[4] = since_buf;
+        argv[5] = until_buf;
+        argv[6] = pid_buf;
+        argv[7] = uid_buf;
+        argv[8] = exe_buf;
+        argv[9] = NULL;
+    } else {
+        return -1;
+    }
+    int pfd[2];
+    if (pipe2(pfd, O_CLOEXEC) != 0) return -1;
+    (void)fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+    posix_spawn_file_actions_t fa;
+    if (posix_spawn_file_actions_init(&fa) != 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    int err = posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (!err) err = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+    if (!err) err = posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+    if (!err) err = posix_spawn_file_actions_addclose(&fa, pfd[0]);
+    if (!err) err = posix_spawn_file_actions_addclose(&fa, pfd[1]);
+    pid_t child = -1;
+    extern char **environ;
+    if (!err) err = posix_spawnp(&child, "coredumpctl", &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(pfd[1]);
+    if (err != 0 || child <= 0) {
+        close(pfd[0]);
+        return -1;
+    }
+    uint64_t deadline = iso_mono_ms() + (uint64_t)timeout_ms;
+    size_t got = 0;
+    bool timed_out = false;
+    bool full = false;
+    for (;;) {
+        uint64_t now = iso_mono_ms();
+        if (now >= deadline) { timed_out = true; break; }
+        uint64_t rem = deadline - now;
+        int wait_ms = rem > 200 ? 200 : (int)rem;
+        struct pollfd fds;
+        fds.fd = pfd[0];
+        fds.events = POLLIN;
+        fds.revents = 0;
+        int pr = poll(&fds, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) continue;
+        bool eof = false;
+        while (got < cap) {
+            ssize_t r = read(pfd[0], dst + got, cap - got);
+            if (r > 0) { got += (size_t)r; continue; }
+            if (r == 0) { eof = true; break; }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            eof = true;
+            break;
+        }
+        if (got >= cap) { full = true; break; }
+        if (eof) break;
+    }
+    close(pfd[0]);
+    if (timed_out || full) {
+        kill(child, SIGKILL);
+        int st = 0;
+        while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
+        return timed_out ? -2 : (int64_t)got;
+    }
+    int st = 0;
+    for (;;) {
+        pid_t w = waitpid(child, &st, WNOHANG);
+        if (w == child) break;
+        if (w < 0 && errno != EINTR) return -1;
+        if (iso_mono_ms() >= deadline) {
+            kill(child, SIGKILL);
+            while (waitpid(child, &st, 0) < 0 && errno == EINTR) {}
+            return -2;
+        }
+        struct timespec sl = { 0, 5000000L };
+        nanosleep(&sl, NULL);
+    }
+    if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return (int64_t)got;
+    return -1;
 }

@@ -1203,71 +1203,14 @@ priv fn holds_redacted_placeholder(text: str, field: str) -> bool {
     text.contains("://") && normalized.contains("[redacted]")
 }
 
-priv fn match_live_row(live_rows: [std.json.Value], item: std.json.Value, index: u64) -> std.json.Value {
-    if item.is_object() {
-        let id = isocast.proto.text(item, "id", "")
-        if !id.is_empty() {
-            for row in live_rows {
-                if isocast.proto.text(row, "id", "") == id { return row.clone() }
-            }
-            return .Null
-        }
-        let src = isocast.proto.text(item, "source", "")
-        if !src.is_empty() {
-            if index < live_rows.len() && isocast.proto.text(live_rows[index], "source", "") == src {
-                return live_rows[index].clone()
-            }
-            for row in live_rows {
-                if isocast.proto.text(row, "source", "") == src { return row.clone() }
-            }
-            return .Null
-        }
-        let sc = isocast.proto.text(item, "scene", "")
-        if !sc.is_empty() {
-            if index < live_rows.len() && isocast.proto.text(live_rows[index], "scene", "") == sc {
-                return live_rows[index].clone()
-            }
-            for row in live_rows {
-                if isocast.proto.text(row, "scene", "") == sc { return row.clone() }
-            }
-            return .Null
-        }
-    }
-    if index < live_rows.len() { live_rows[index].clone() } else { .Null }
+priv fn count_list_key(field: str, rows: [std.json.Value], want: Option<str>) -> u64 {
+    let n = 0u64
+    for r in rows { if isocast.proto.list_key_opt(field, r) == want { n += 1 } }
+    n
 }
 
-priv fn restore_redacted_value(live: std.json.Value, incoming: std.json.Value, path: str, field: str)
+priv fn restore_redacted_scalar(live: std.json.Value, incoming: std.json.Value, path: str, field: str)
     -> std.json.Value fails { isocast.proto.RpcError } {
-    if incoming is .Object { keys, values } {
-        let out = std.json.object()
-        let changed = false
-        for i in 0..keys.len() {
-            let k = keys.get(i)
-            let v = values.get(i)
-            let cur = isocast.proto.get(live, k)
-            let child_path = if path.is_empty() { k.clone() } else { "$path.$k" }
-            let next = restore_redacted_value(cur, v, child_path, k)?
-            if next != v { changed = true }
-            out.push(k, next)
-        }
-        return if changed { out.finish() } else { incoming.clone() }
-    }
-    if incoming.is_array() {
-        let live_rows = isocast.proto.items(live)
-        let rows = isocast.proto.items(incoming)
-        let out: Vec<std.json.Value> = []
-        let changed = false
-        for i in 0..rows.len() {
-            let item = rows[i]
-            let peer = match_live_row(live_rows, item, i)
-            let id = isocast.proto.text(item, "id", "")
-            let label = if !id.is_empty() { "$path[$id]" } else { "$path[$i]" }
-            let next = restore_redacted_value(peer, item, label, "")?
-            if next != item { changed = true }
-            out.push(next)
-        }
-        return if changed { isocast.proto.array(out) } else { incoming.clone() }
-    }
     if incoming.as_str() is .Some(text) {
         if live.as_str() is .Some(live_s) && live_s == text {
             return incoming.clone()
@@ -1284,6 +1227,206 @@ priv fn restore_redacted_value(live: std.json.Value, incoming: std.json.Value, p
         }
     }
     incoming.clone()
+}
+
+/// Whole-array replacement matcher: a keyed row (including `""`) matches its
+/// unique same-key peer when unique in both lists, or the same position and
+/// same key when duplicated (preserving unchanged redacted round-trips without
+/// copying one row's secret to another). An unkeyed row matches only an unkeyed
+/// row at the same position. Anything ambiguous returns `.Null` (refuses).
+priv fn match_replace_row(field: str, live_rows: [std.json.Value], inc_rows: [std.json.Value], item: std.json.Value, index: u64) -> std.json.Value {
+    let ik = isocast.proto.list_key_opt(field, item)
+    if ik.is_some() {
+        let lc = count_list_key(field, live_rows, ik)
+        let ic = count_list_key(field, inc_rows, ik)
+        if lc == 1 && ic == 1 {
+            for row in live_rows {
+                if isocast.proto.list_key_opt(field, row) == ik { return row.clone() }
+            }
+            return .Null
+        }
+        if index < live_rows.len() && isocast.proto.list_key_opt(field, live_rows[index]) == ik {
+            return live_rows[index].clone()
+        }
+        return .Null
+    }
+    if index < live_rows.len() && isocast.proto.list_key_opt(field, live_rows[index]).is_none() {
+        return live_rows[index].clone()
+    }
+    .Null
+}
+
+priv fn is_plain_reinsert(v: std.json.Value, field: str, depth: u64) -> bool {
+    if depth > 64 { return false }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let val = values.get(i)
+            if !val.is_null() && !is_plain_reinsert(val, keys.get(i), depth + 1) { return false }
+        }
+        return true
+    }
+    if v.is_array() {
+        let xs = isocast.proto.items(v)
+        if isocast.proto.is_keyed_list(field, xs) {
+            let seen = std.BTreeSet.new<str>()
+            for x in xs {
+                if isocast.proto.flag(x, "remove", false) { return false }
+                let k = isocast.proto.list_key_opt(field, x) ?? ""
+                if !seen.insert(k) { return false }
+            }
+        }
+        for x in xs {
+            if !is_plain_reinsert(x, "", depth + 1) { return false }
+        }
+    }
+    true
+}
+
+priv fn restore_redacted_array_replace(live: std.json.Value, incoming: std.json.Value, path: str, field: str, reset_kind: bool)
+    -> std.json.Value fails { isocast.proto.RpcError } {
+    let live_rows = if live.is_array() { isocast.proto.items(live) } else { [] }
+    let rows = isocast.proto.items(incoming)
+    let out: Vec<std.json.Value> = []
+    let changed = false
+    for i in 0..rows.len() {
+        let item = rows[i].clone()
+        let peer = match_replace_row(field, live_rows, rows, item, i)
+        let id = isocast.proto.list_key_opt(field, item) ?? ""
+        let label = if !id.is_empty() { "$path[$id]" } else { "$path[$i]" }
+        let next = restore_redacted_value_in(peer, item, label, "", reset_kind)?
+        if next != item { changed = true }
+        out.push(next)
+    }
+    if changed { isocast.proto.array(out) } else { incoming.clone() }
+}
+
+priv fn restore_redacted_value_in(live: std.json.Value, incoming: std.json.Value, path: str, field: str, reset_kind: bool)
+    -> std.json.Value fails { isocast.proto.RpcError } {
+    if incoming is .Object { keys, values } {
+        let kind_changed = reset_kind && live.is_object()
+            && live.get_view("kind") is .Some(okv) && okv.as_str() is .Some(ok)
+            && incoming.get_view("kind") is .Some(nkv) && nkv.as_str() is .Some(nk) && ok != nk
+        let out = std.json.object()
+        let changed = false
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let v = values.get(i)
+            let kept = live.is_object() && (!kind_changed || isocast.proto.in_kind_envelope(k)) && live.get_view(k).is_some()
+            let cur = if kept { isocast.proto.get(live, k) } else { std.json.Value.Null }
+            let child_path = if path.is_empty() { k.clone() } else { "$path.$k" }
+            let next = restore_redacted_value_in(cur, v, child_path, k, reset_kind)?
+            if next != v { changed = true }
+            out.push(k, next)
+        }
+        return if changed { out.finish() } else { incoming.clone() }
+    }
+    if incoming.is_array() {
+        return restore_redacted_array_replace(live, incoming, path, field, reset_kind)?
+    }
+    restore_redacted_scalar(live, incoming, path, field)?
+}
+
+/// Restores `[redacted]` placeholders for whole-value replacements (`setup`,
+/// `data_set`, `hotkeys_set`, single-object RPCs, and `.Null` import checks).
+priv fn restore_redacted_value(live: std.json.Value, incoming: std.json.Value, path: str, field: str)
+    -> std.json.Value fails { isocast.proto.RpcError } {
+    restore_redacted_value_in(live, incoming, path, field, false)?
+}
+
+/// Restores `[redacted]` placeholders inside a `setup_patch`, following the
+/// exact key-presence (including `""` and `display_outputs.canvas_id`),
+/// list-mode, `kind`-reset, and evolving-row decisions of `setup_patch`.
+/// A row removed earlier in the same keyed list may be matched once on
+/// reinsert (reorder) only when its key was unique in `live`.
+priv fn restore_redacted_patch(live: std.json.Value, incoming: std.json.Value, path: str, field: str)
+    -> std.json.Value fails { isocast.proto.RpcError } {
+    if incoming is .Object { keys, values } {
+        if !live.is_object() {
+            return restore_redacted_value(.Null, incoming, path, field)?
+        }
+        let kind_changed = live.get_view("kind") is .Some(okv) && okv.as_str() is .Some(ok)
+            && incoming.get_view("kind") is .Some(nkv) && nkv.as_str() is .Some(nk) && ok != nk
+        let out = std.json.object()
+        let changed = false
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let v = values.get(i)
+            if v.is_null() { out.push(k, v); continue }
+            let child_path = if path.is_empty() { k.clone() } else { "$path.$k" }
+            let kept = (!kind_changed || isocast.proto.in_kind_envelope(k)) && live.get_view(k).is_some()
+            let next = if kept {
+                restore_redacted_patch(isocast.proto.get(live, k), v, child_path, k)?
+            } else {
+                restore_redacted_value(.Null, v, child_path, k)?
+            }
+            if next != v { changed = true }
+            out.push(k, next)
+        }
+        return if changed { out.finish() } else { incoming.clone() }
+    }
+    if incoming.is_array() {
+        if !live.is_array() {
+            return restore_redacted_value(.Null, incoming, path, field)?
+        }
+        let live_rows = isocast.proto.items(live)
+        let rows = isocast.proto.items(incoming)
+        if !isocast.proto.is_keyed_list(field, rows) || (!live_rows.is_empty() && !isocast.proto.is_keyed_list(field, live_rows)) {
+            return restore_redacted_array_replace(live, incoming, path, field, true)?
+        }
+        let current = live_rows.clone()
+        let removed: Vec<(str, std.json.Value)> = []
+        let out: Vec<std.json.Value> = []
+        let changed = false
+        for i in 0..rows.len() {
+            let item = rows[i].clone()
+            let ik = isocast.proto.list_key_opt(field, item)
+            let key_s = if ik is .Some(ks) { ks.clone() } else { "" }
+            let label = if !key_s.is_empty() { "$path[$key_s]" } else { "$path[$i]" }
+            let remove = isocast.proto.flag(item, "remove", false)
+            let pos = current.find_index { r => isocast.proto.list_key_opt(field, r) == ik }
+            if remove {
+                let _ = restore_redacted_value(.Null, item, label, "")?
+                if pos is .Some(pi) {
+                    let gone = current.remove(pi) ?? std.json.Value.Null
+                    if !key_s.is_empty() && count_list_key(field, live_rows, ik) == 1 {
+                        removed.push((key_s, gone))
+                    }
+                }
+                out.push(item)
+            } else if pos is .Some(pi) {
+                let peer = current[pi].clone()
+                let next = restore_redacted_patch(peer, item, label, "")?
+                if next != item { changed = true }
+                if rows.len() > 1 {
+                    let evolved = isocast.proto.setup_patch(peer, next)
+                    current[pi] = evolved
+                }
+                out.push(next)
+            } else {
+                let peer = if !key_s.is_empty() && (removed.find_index { e => e.0 == key_s }) is .Some(ri) {
+                    let entry = removed.remove(ri) ?? ("", std.json.Value.Null)
+                    entry.1
+                } else { std.json.Value.Null }
+                if peer.is_object() && is_plain_reinsert(item, "", 0) {
+                    let built = isocast.proto.setup_patch(isocast.proto.object([]), item)
+                    let restored = restore_redacted_value_in(peer, built, label, "", true)?
+                    let did = restored != built
+                    if did { changed = true }
+                    if rows.len() > 1 { current.push(restored.clone()) }
+                    out.push(if did { restored } else { item })
+                } else {
+                    let _ = restore_redacted_value(.Null, item, label, "")?
+                    if rows.len() > 1 {
+                        let inserted = isocast.proto.setup_patch(isocast.proto.object([]), item)
+                        current.push(inserted)
+                    }
+                    out.push(item)
+                }
+            }
+        }
+        return if changed { isocast.proto.array(out) } else { incoming.clone() }
+    }
+    restore_redacted_scalar(live, incoming, path, field)?
 }
 
 priv fn same_browser_target(old: std.json.Value, row: std.json.Value) -> bool {
@@ -1439,6 +1582,63 @@ test "redacted write-back restores exact matches across all fields and refuses a
     assert (try restore_redacted_value(live, wrong_source, "patch", "")).is_err()
     let bad_import = isocast.proto.parse_json(r#"{"sources":[{"id":"quiz","text":"Join at https://quiz.example/?pin=[redacted]"}]}"#)?
     assert (try restore_redacted_value(.Null, bad_import, "collection", "")).is_err()
+    // Keyed filter rows match by `kind` (never by index), and `id != source` does not match an id-less `source`.
+    let flive = isocast.proto.parse_json(r#"{"sources":[{"id":"c","filters":[{"kind":"a","url":"https://x.test/?token=SEC1"},{"kind":"b","url":"https://x.test/?token=SEC2"}]}],"items":[{"id":"alias","source":"quiz","url":"https://x.test/?token=SEC3"}]}"#)?
+    let f_ok = isocast.proto.parse_json(r#"{"sources":[{"id":"c","filters":[{"kind":"b","url":"https://x.test/?token=[redacted]"}]}]}"#)?
+    let f_res = restore_redacted_value(flive, f_ok, "patch", "")?
+    assert isocast.proto.text(isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(f_res, "sources"))[0], "filters"))[0], "url", "") == "https://x.test/?token=SEC2"
+    let f_wrong = isocast.proto.parse_json(r#"{"sources":[{"id":"c","filters":[{"kind":"new","url":"https://x.test/?token=[redacted]"}]}]}"#)?
+    assert (try restore_redacted_value(flive, f_wrong, "patch", "")).is_err()
+    let i_wrong = isocast.proto.parse_json(r#"{"items":[{"source":"quiz","url":"https://x.test/?token=[redacted]"}]}"#)?
+    assert (try restore_redacted_patch(flive, i_wrong, "patch", "")).is_err()
+    // Security 2: empty-string key in a patch must match the `id: ""` row, never item 0.
+    let s2_live = isocast.proto.parse_json(r#"{"items":[{"id":"a","visible":false,"content":{"kind":"text","text":"https://x.test/?token=TOP"}},{"id":"","source":"b"}]}"#)?
+    let s2_atk = isocast.proto.parse_json(r#"{"items":[{"id":"","source":"b","content":{"kind":"text","text":"https://x.test/?token=[redacted]"}},{"id":"","source":null}]}"#)?
+    assert (try restore_redacted_patch(s2_live, s2_atk, "patch", "")).is_err()
+    assert (try restore_redacted_value(s2_live, s2_atk, "setup", "")).is_err()
+    // Remove-then-edit on duplicates evolves to the second row (never restores the removed first row).
+    let dup_live = isocast.proto.parse_json(r#"{"items":[{"id":"a","url":"https://x.test/1?token=U1"},{"id":"a","url":"https://x.test/2?token=U2"}]}"#)?
+    let dup_bad = isocast.proto.parse_json(r#"{"items":[{"id":"a","remove":true},{"id":"a","url":"https://x.test/1?token=[redacted]"}]}"#)?
+    assert (try restore_redacted_patch(dup_live, dup_bad, "patch", "")).is_err()
+    let dup_ok = isocast.proto.parse_json(r#"{"items":[{"id":"a","remove":true},{"id":"a","url":"https://x.test/2?token=[redacted]"}]}"#)?
+    let dup_res = restore_redacted_patch(dup_live, dup_ok, "patch", "")?
+    assert isocast.proto.text(isocast.proto.items(isocast.proto.get(dup_res, "items"))[1], "url", "") == "https://x.test/2?token=U2"
+    let dup_both = isocast.proto.parse_json(r#"{"items":[{"id":"a","remove":true},{"id":"a","remove":true},{"id":"a","url":"https://x.test/1?token=[redacted]"}]}"#)?
+    assert (try restore_redacted_patch(dup_live, dup_both, "patch", "")).is_err()
+    // Whole-value replacement round-trips duplicate-keyed arrays at matching positions, and refuses copying or unkeyed stealing.
+    assert restore_redacted_value(dup_live, redact_shared_value(dup_live), "values.k", "")? == dup_live
+    let one_live = isocast.proto.parse_json(r#"{"items":[{"id":"a","kind":"browser","url":"https://x.test/?token=U1"},{"id":"b","kind":"color"}]}"#)?
+    let copy_atk = isocast.proto.parse_json(r#"{"items":[{"id":"a","url":"https://x.test/?token=[redacted]"},{"id":"a","url":"https://x.test/?token=[redacted]"}]}"#)?
+    assert (try restore_redacted_value(one_live, copy_atk, "values.k", "")).is_err()
+    let unkey_atk = isocast.proto.parse_json(r#"{"items":[{"url":"https://x.test/?token=[redacted]"}]}"#)?
+    assert (try restore_redacted_value(one_live, unkey_atk, "values.k", "")).is_err()
+    // Unique remove-then-reinsert (reorder) restores once; kind reset and null-then-restore are refused.
+    let reord = isocast.proto.parse_json(r#"{"items":[{"id":"a","remove":true},{"id":"b","remove":true},{"id":"b","kind":"color"},{"id":"a","kind":"browser","url":"https://x.test/?token=[redacted]"}]}"#)?
+    let reord_res = restore_redacted_patch(one_live, reord, "patch", "")?
+    assert isocast.proto.text(isocast.proto.items(isocast.proto.get(reord_res, "items"))[3], "url", "") == "https://x.test/?token=U1"
+    let kind_rst = isocast.proto.parse_json(r#"{"items":[{"id":"a","kind":"text","url":"https://x.test/?token=[redacted]"}]}"#)?
+    assert (try restore_redacted_patch(one_live, kind_rst, "patch", "")).is_err()
+    let null_then = isocast.proto.parse_json(r#"{"items":[{"id":"a","url":null},{"id":"a","url":"https://x.test/?token=[redacted]"}]}"#)?
+    assert (try restore_redacted_patch(one_live, null_then, "patch", "")).is_err()
+    // display_outputs matches by canvas_id even when sharing the same scene.
+    let do_live = isocast.proto.parse_json(r#"{"display_outputs":[{"canvas_id":"main","scene":"live","note":"https://x.test/?token=M1"},{"canvas_id":"audience","scene":"live","note":"https://x.test/?token=A1"}]}"#)?
+    let do_p = isocast.proto.parse_json(r#"{"display_outputs":[{"canvas_id":"audience","scene":"live","note":"https://x.test/?token=[redacted]"}]}"#)?
+    let do_r = restore_redacted_patch(do_live, do_p, "patch", "")?
+    assert isocast.proto.text(isocast.proto.items(isocast.proto.get(do_r, "display_outputs"))[0], "note", "") == "https://x.test/?token=A1"
+    // Round 2b: reinsert after removal builds from empty, uses whole-value matching
+    // with kind-reset, and refuses placeholders in non-plain nested patch programs.
+    let ri_live = isocast.proto.parse_json(r#"{"scenes":[{"id":"s","items":[{"id":"a","source":"b","visible":false,"content":{"kind":"text","text":"https://x.test/?token=TOP"}}]}]}"#)?
+    let ri_atk = isocast.proto.parse_json(r#"{"scenes":[{"id":"s","remove":true},{"id":"s","items":[{"id":null,"scene":"a","content":{"kind":"text","text":"https://x.test/?token=[redacted]"}},{"id":"b","content":{"kind":"text","text":"https://x.test/?token=[redacted]"}},{"id":"a","scene":null,"source":"b","visible":false}]}]}"#)?
+    assert (try restore_redacted_patch(ri_live, ri_atk, "patch", "")).is_err()
+    let ri_atk2 = isocast.proto.parse_json(r#"{"scenes":[{"id":"s","remove":true},{"id":"s","items":[{"id":null,"scene":"a","content":{"kind":"text","text":"https://x.test/?token=[redacted]"}},{"id":"b","content":{"kind":"text","text":"https://x.test/?token=[redacted]"}}]}]}"#)?
+    assert (try restore_redacted_patch(ri_live, ri_atk2, "patch", "")).is_err()
+    let ri_rm = isocast.proto.parse_json(r#"{"scenes":[{"id":"s","remove":true},{"id":"s","items":[{"id":"x","remove":true},{"id":"a","source":"b","content":{"kind":"text","text":"https://x.test/?token=[redacted]"}}]}]}"#)?
+    assert (try restore_redacted_patch(ri_live, ri_rm, "patch", "")).is_err()
+    let ri_kind = isocast.proto.parse_json(r#"{"items":[{"id":"a","remove":true},{"id":"a","kind":"text","url":"https://x.test/?token=[redacted]"}]}"#)?
+    assert (try restore_redacted_patch(one_live, ri_kind, "patch", "")).is_err()
+    let ri_plain_ok = isocast.proto.parse_json(r#"{"scenes":[{"id":"s","remove":true},{"id":"s","items":[{"id":"a","source":"b","visible":false,"content":{"kind":"text","text":"https://x.test/?token=[redacted]"}}]}]}"#)?
+    let ri_ok = restore_redacted_patch(ri_live, ri_plain_ok, "patch", "")?
+    assert ri_ok.encode().contains("token=TOP")
 }
 
 test "connection author ignores params.by for restricted callers" {

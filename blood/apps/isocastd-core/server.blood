@@ -182,6 +182,8 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     timeout = resolved_gets_timeout(s, timeout)
     timeout = pump_stdin_owner(mut s, mut io, timeout)?
     if s.exit { return }
+    pump_diag_log(mut s, snaps.logs)
+    timeout = diag_timeout(s, timeout)
     publish_mutes_to(mutes, mut s)
     let batch = [reactor.Event.Timeout; 64]
     // A probe or an overloaded peer can vanish between accept and registration.
@@ -304,7 +306,8 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     }
     pump_remote(mut s, mut io, mut remote, mutes)
     pump_chat(mut s, snaps.outbound)
-    pump_report(mut s, snaps.outbound)
+    pump_diag_log(mut s, snaps.logs)
+    pump_report(mut s, snaps.outbound, snaps.logs)
     show_pump(mut s, mut io)
     publish_mutes_to(mutes, mut s)
     pump_hotkeys_to(mut s, mut io, mutes)?
@@ -317,6 +320,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     publish_mutes_to(mutes, mut s)
     pump_on_air(mut s)
     finish_calibration(mut s, io)
+    pump_diag_log(mut s, snaps.logs)
 }
 
 priv fn close_tls(mut tls: Vec<tlsx.Conn>) needs { tlsx.Tls } {
@@ -405,11 +409,12 @@ priv fn admit_sample(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transpo
     if !b.sent.try_push(item.token) { fail fault("stream return ring overflow") }
     if item.monitor { send_picture(mut s, item, bytes); send_video(mut s, mut io, mut slots, item, bytes); return false }
     fanout(mut s, item, bytes)
-    if item.portrait && item.config { s.portrait_header = move bytes; return false }
+    admit_replay_sample(mut s, item, bytes)
+    if item.portrait && item.config { if item.output == 1 { s.portrait_header = move bytes }; return false }
     let v_bit = canvas_bit_for(s.ctl.setup, "vertical")
     let v_kbps = effective_aac_kbps(s.cfg.os, if portrait_stream(s.ctl.setup) is .Some(ps) { ps.audio_bitrate_kbps } else { s.ctl.setup.stream.audio_bitrate_kbps })
     let portrait_audio_ok = item.audio && !item.archive && (item.audio_canvas_mask & v_bit) != 0u16 && item.audio_bitrate_kbps.to_u64() == v_kbps
-    if (item.portrait || portrait_audio_ok) && item.epoch >= s.demand.epoch {
+    if ((item.portrait && item.output == 1) || portrait_audio_ok) && item.epoch >= s.demand.epoch {
         if s.portrait.take() is .Some(u) {
             if u.close_by == 0 {
                 u.publisher.on_tick(micros())
@@ -424,12 +429,6 @@ priv fn admit_sample(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transpo
     }
     let m_kbps = effective_aac_kbps(s.cfg.os, s.ctl.setup.stream.audio_bitrate_kbps)
     let main_audio_ok = !item.audio || ((item.audio_canvas_mask & 1u16) != 0u16 && item.audio_bitrate_kbps.to_u64() == m_kbps)
-    if s.demand.replaying && main_audio_ok && item.epoch >= s.demand.epoch && !item.config && !item.archive {
-        if s.buffer.take() is .Some(buf) {
-            buffer_packet(mut buf, item, bytes, s.ctl.setup.canvas.fps)
-            s.buffer = .Some(buf)
-        }
-    }
     if item.config { s.header = move bytes; return false }
     if main_audio_ok && s.link.take() is .Some(u) {
         if admitted == 0 { u.publisher.on_tick(micros()) }
@@ -460,6 +459,7 @@ priv fn inbox(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b:
         }
     }
     while b.voices.try_recv() is .Ok(p) { if p.epoch >= s.demand.epoch { send_voice(mut io, mut slots, p) } }
+    sync_server_replay_shifts(mut s, b)
     let admitted = 0u32
     let drain_all = b.done.load(.Acquire) || !s.replay_saves.is_empty()
     while b.wire.try_recv() is .Ok(item) {
@@ -561,7 +561,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     let version = s.demand.version
     let published = version
     let published_data = s.demand.data_version
-    if s.demand.replaying { setup.stream.enabled = true }
+    if main_replaying(s.demand) || (s.demand.stream_tracks & 1u64) != 0u64 { setup.stream.enabled = true }
     let cfg = s.cfg.clone()
     let roots_rev = s.demand.roots_rev
     b.data_store.with { mut cur => cur = (s.demand.data_version, s.data.to_json()) }
@@ -583,7 +583,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     publish_wasm(b.wasm, mut s)
     cfg.initial_wasm = s.demand.wasm
     cfg.vst2_filters = enabled_vst2_specs(s)
-    stream_graph(mut setup)
+    stream_graph_for(mut setup, s.net.routes.view_of())
     let video = program_codec(setup.recording.codec)
     publish_mutes_to(b.mutes, mut s)
     sync_stream_audio_demand(mut s)
@@ -695,6 +695,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     if error is .Some(e) { fail e.clone() }
     if s.demand.watching == 0 { s.demand.monitors = [Monitor {}; 6] }
     s.net.headers.clear()
+    s.net.header_sigs.clear()
     s.portrait_header.clear()
     s.rates = Rates {}
     s.header.clear()
@@ -730,7 +731,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         std.sys.Fs.make_dir_all(dir) ?? fail fault("ISOCAST_SOCKET directory")
     }
     std.sys.Fs.make_dir_all(cfg.cache) ?? fail fault("ISOCAST_CACHE_DIR directory")
-    std.sys.Fs.make_dir_all(cfg.log) ?? ()
+    create_log_dir_if_missing(cfg.log)
     // Reserve reactor entries for the listener, signals and outgoing sockets
     // in addition to 512 concurrent control clients.
     let io = reactor.Reactor.open(reactor.Config { max_conns: 576 }) ?? fail fault("${Host.label(.Reactor)} open")
@@ -828,6 +829,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     if env_key { s.ctl.keys.push("main") }
     startup_recover_and_probe(mut s)
     begin_run(mut s)
+    diag_init(mut s)
     s.hotkeys.parent_owned = cfg.exit_on_stdin_close || (std.sys.Env.var("ISOCAST_PARENT_OWNED") ?? "") == "1"
     let snap_wake = io.waker()
     let links = RemoteNetworks {}
@@ -846,9 +848,15 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         defer { netsrc_dns.jobs.close(); ns_lookup.join_ok() }
         let dns = fork { browser_worker(snaps, snap_wake) }
         defer { snaps.lookups.close(); dns.join_ok() }
+        let log_folder = cfg.log.clone()
+        let log_launch = s.diag.launch.clone()
+        let log_pid = s.diag.pid
+        let log_w = fork { log_worker(snaps.logs, log_folder, log_launch, log_pid) }
         let chat = fork { feed_worker(snaps.outbound, snap_wake, 0) }
         let reports = fork { report_worker(snaps.outbound, snap_wake, install) }
-        defer { stop_outbound(snaps.outbound); chat.join_ok(); reports.join_ok() }
+        let report_collect = fork { report_collect_worker(snaps.outbound, snaps.logs, snap_wake) }
+        s.report_worker_active = true
+        defer { stop_outbound(snaps.outbound); chat.join_ok(); reports.join_ok(); report_collect.join_ok() }
         let inv_worker = fork { inventory_worker(snaps.inventory, snap_wake) }
         defer { snaps.inventory.jobs.close(); inv_worker.join_ok() }
         s.inv.worker_active = true
@@ -881,8 +889,10 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
                     let b = bridge(io.waker(), snaps.cover_frames)?
                     defer release_bridge(move b)
                     s.upload.media_active = true
+                    diag_emit(mut s, "info", "engine", "live engine starting", isocast.proto.object([("width", isocast.proto.value(s.ctl.setup.canvas.width)), ("height", isocast.proto.value(s.ctl.setup.canvas.height)), ("fps", isocast.proto.value(s.ctl.setup.canvas.fps))]))
                     let ran = try active(mut s, mut io, mut tls, mut slots, mut whip_http, mut remote, links, snaps, routes, netsrc_dns, b)
                     s.upload.media_active = false
+                    diag_emit(mut s, if ran.is_ok() { "info" } else { "error" }, "engine", "live engine stopped", .Null)
                     ran?
                 } else {
                     poll(mut s, mut io, mut remote, links, snaps, idle_mutes)?
@@ -902,6 +912,9 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
         pump_persist(mut s, snaps.persist)
         snaps.jobs.close()
         snap.join_ok()
+        diag_shutdown(mut s, snaps.logs, loop_err.is_none())
+        snaps.logs.jobs.close()
+        log_w.join_ok()
     }
     retry_final_manifests(mut s)
     std.sys.Fs.remove("${s.book.dir}/cues.json") ?? ()

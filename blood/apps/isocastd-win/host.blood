@@ -159,9 +159,32 @@ priv fn check_encoder_caps(source: str, caps: Hevc10Caps) -> str {
     encoder_reply(true, "")
 }
 
-// Cached capabilities only: never opens an encoder session (avoiding session-cap
-// false refusals) and never creates a D3D11 device per `start`.
-priv fn load_hevc10_caps(cache: Atomic<u32>) -> Hevc10Caps needs { std.sys.Fs, compositor.d3d11.Sys, codec.mf.Sys } {
+// Returns (hevc, ten_bit, hw_p010, cacheable, defer_to_open).
+priv fn merge_nvenc_hevc10(mf_hevc: bool, mf_ten: bool, mf_hw_p010: bool, st: ProbeState)
+    -> (bool, bool, bool, bool, bool) {
+    let hevc = mf_hevc
+    let ten_bit = mf_ten
+    let hw_p010 = mf_hw_p010
+    match st {
+        .Ready(p, _) => {
+            if p.hevc || p.hevc10 { hevc = true }
+            if p.hevc10 { ten_bit = true; hw_p010 = true }
+            if p.transient {
+                // Do not falsely refuse on a transient probe error (e.g. session
+                // cap or device reset); defer to the real open without caching.
+                return (hevc, ten_bit, hw_p010, false, !ten_bit)
+            }
+            (hevc, ten_bit, hw_p010, true, false)
+        },
+        .InUse => (hevc, ten_bit, hw_p010, false, !ten_bit),
+        .Unavailable => (hevc, ten_bit, hw_p010, true, false),
+    }
+}
+
+// Cached capabilities only: never opens an encoder session while active
+// (avoiding session-cap false refusals) and never creates a D3D11 device per `start`.
+priv fn load_hevc10_caps(cache: Atomic<u32>) -> Hevc10Caps
+    needs { std.sys.Fs, compositor.d3d11.Sys, codec.mf.Sys, codec.nvencwin.Sys, NvencState } {
     let cached = cache.load(.Acquire)
     if (cached & 1) != 0 { return unpack_hevc10_caps(cached) }
     let (hevc, ten_bit, hw_p010) = provide { codec.mf.Live } {
@@ -172,7 +195,12 @@ priv fn load_hevc10_caps(cache: Atomic<u32>) -> Hevc10Caps needs { std.sys.Fs, c
     }
     let p010 = true
     let cacheable = true
-    // Hardware Main10 already verified native DXGI_FORMAT_P010 SRV/RTV in mf.c.
+    if codec.nvencwin.has_driver() {
+        let (nh, nt, np, nc, defer_open) = merge_nvenc_hevc10(hevc, ten_bit, hw_p010, NvencState.probe_nvenc())
+        if defer_open { return Hevc10Caps { hevc: true, ten_bit: true, p010: true } }
+        hevc = nh; ten_bit = nt; hw_p010 = np; cacheable = nc
+    }
+    // Hardware Main10 already verified native DXGI_FORMAT_P010 SRV/RTV in mf.c / nvenc.cpp.
     // Only query D3D11 once for a software Main10 MFT; refuse only when confirmed false.
     if hevc && ten_bit && !hw_p010 {
         match provide { compositor.d3d11.Live } { try compositor.Compositor.capabilities() } {
@@ -185,7 +213,8 @@ priv fn load_hevc10_caps(cache: Atomic<u32>) -> Hevc10Caps needs { std.sys.Fs, c
     caps
 }
 
-priv fn check_encoder(params: str, cache: Atomic<u32>) -> str needs { std.sys.Fs, compositor.d3d11.Sys, codec.mf.Sys } {
+priv fn check_encoder(params: str, cache: Atomic<u32>) -> str
+    needs { std.sys.Fs, compositor.d3d11.Sys, codec.mf.Sys, codec.nvencwin.Sys, NvencState } {
     let doc = std.json.Value.parse(params) ?? .Null
     let items = isocast.proto.items(isocast.proto.get(doc, "outputs"))
     let first_hevc = ""
@@ -256,7 +285,17 @@ test "check_encoder uses cached capabilities and validates batched 10-bit HEVC o
     assert isocast.proto.get(vr_reg, "code").as_i64() == .Some(isocast.proto.WRONG_STATE)
     assert isocast.proto.text(vr_reg, "message", "").contains("DirectShow registration found")
 
-    provide { std.sys.MemFs, compositor.d3d11.Sys, codec.mf.Sys } {
+    // Transient or busy NVENC probes defer to the real open without caching.
+    let (h1, t1, p1, c1, d1) = merge_nvenc_hevc10(false, false, false, .Ready(empty_probe(true), ""))
+    assert !h1 && !t1 && !p1 && !c1 && d1
+    let (h2, t2, p2, c2, d2) = merge_nvenc_hevc10(true, true, true, .Ready(empty_probe(true), ""))
+    assert h2 && t2 && p2 && !c2 && !d2
+    let (h3, t3, p3, c3, d3) = merge_nvenc_hevc10(false, false, false, .InUse)
+    assert !h3 && !t3 && !p3 && !c3 && d3
+    let (h4, t4, p4, c4, d4) = merge_nvenc_hevc10(false, false, false, .Unavailable)
+    assert !h4 && !t4 && !p4 && c4 && !d4
+
+    provide { Native, audiograph.wasapi.Sys, std.sys.MemFs, compositor.d3d11.Sys, codec.mf.Sys, codec.nvencwin.Sys, NvencStateLive } {
         let ready_cache = Atomic.new(pack_hevc10_caps(Hevc10Caps { hevc: true, ten_bit: true, p010: true }))
         let ok_batch = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"program","codec":"hevc","bit_depth":10,"width":3840,"height":2160,"fps":60,"keyint":120,"mode":"vbr","kbps":80000,"max_kbps":120000},{"source":"title","codec":"hevc","bit_depth":10,"width":0,"height":0,"auto_size":true,"fps":60,"keyint":120,"mode":"quality","quality":70}]}"#, ready_cache))?
         assert isocast.proto.flag(ok_batch, "ok", false)
@@ -279,15 +318,17 @@ test "check_encoder uses cached capabilities and validates batched 10-bit HEVC o
         let zero_ki = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"program","codec":"hevc","bit_depth":10,"width":640,"height":360,"fps":30,"keyint":0}]}"#, cache))?
         assert !isocast.proto.flag(zero_ki, "ok", true) && isocast.proto.text(zero_ki, "error", "").contains("keyint_sec")
         let res = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"program","codec":"hevc","bit_depth":10,"width":640,"height":360,"fps":30,"keyint":60,"mode":"quality","quality":70}]}"#, cache))?
-        assert (cache.load(.Acquire) & 1) != 0
-        if !codec.mf.hevc10_available() {
-            assert !isocast.proto.flag(res, "ok", true)
-            assert isocast.proto.text(res, "error", "").contains("recording program.encoder.")
+        if !codec.nvencwin.has_driver() {
+            assert (cache.load(.Acquire) & 1) != 0
+            if !codec.mf.hevc10_available() {
+                assert !isocast.proto.flag(res, "ok", true)
+                assert isocast.proto.text(res, "error", "").contains("recording program.encoder.")
+            }
         }
     }
 }
 
-priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, compositor.d3d11.Sys, capture.mf.Sys, capture.wgc.Sys, audiograph.wasapi.Sys, codec.mf.Sys, codec.openh264.Sys } {
+priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, compositor.d3d11.Sys, capture.mf.Sys, capture.wgc.Sys, audiograph.wasapi.Sys, codec.nvencwin.Sys, NvencState, codec.mf.Sys, codec.openh264.Sys } {
     let hevc10_cache: Atomic<u32> = Atomic.new(0u32)
     fn inventory(cameras: bool, sound: bool, screens: bool) -> std.json.Value {
         let video: Vec<capture.DeviceInfo> = []
@@ -349,6 +390,9 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
             if !base.is_object() { return "" }
             let hw: Vec<str> = []
             let sw: Vec<str> = []
+            if codec.nvencwin.has_driver() {
+                for label in nvenc_encoder_labels(NvencState.probe_nvenc()) { hw.push(label.clone()) }
+            }
             provide { codec.mf.Live } {
                 if (try codec.VideoEncoder.capabilities()) is .Ok(caps) {
                     let is_hw = caps.engine == .H26x
@@ -378,6 +422,8 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
             return out.encode()
         }
         if method == "encoder_check" { return check_encoder(params, hevc10_cache) }
+        if method == "encoder_role" { NvencState.set_iso_role(params == "iso"); return "" }
+        if method == "encoder_error" { return NvencState.take_error() }
         if method == "process_usage" || method == "power_state" || method == "keep_awake" ||
             method == "gpu_adapter" || method == "windows_gpu" || method == "windows_gpu_inventory" {
             let key = if method == "keep_awake" {
@@ -515,7 +561,9 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
         audiograph.wasapi.set_realtime_thread(period, budget, limit)
     }
     fn read_video_packet(token: frame.Token, mut dst: [u8]) -> u64 {
-        if token.bank() == OPENH264_PACKETS { return codec.openh264.read_packet(token, mut dst) }
+        let b = token.bank()
+        if b == NVENC_PACKETS { return codec.nvencwin.read_packet(token, mut dst) }
+        if b == OPENH264_PACKETS { return codec.openh264.read_packet(token, mut dst) }
         codec.mf.read_packet(token, mut dst)
     }
     fn read_audio_packet(token: frame.Token, mut dst: [u8]) -> u64 { codec.mf.read_packet(token, mut dst) }
