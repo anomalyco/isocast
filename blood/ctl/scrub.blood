@@ -604,11 +604,29 @@ priv fn json_may_hold_secret(s: Scrubber, raw: [u8]) -> bool {
     false
 }
 
-priv fn write_scrubbed_node(s: Scrubber, node: std.json.DocNode, in_stream: bool, mut out: std.bytes.Bytes) {
-    write_response(s, node, in_stream, false, mut out)
+priv fn scrub_budget(raw_len: u64) -> u64 {
+    if raw_len > MAX_MSG_BYTES / 6 { MAX_MSG_BYTES } else { std.num.max(65536u64, raw_len * 6) }
 }
 
-priv fn write_response(s: Scrubber, node: std.json.DocNode, in_stream: bool, generated: bool, mut out: std.bytes.Bytes) {
+priv fn write_scrubbed_node(s: Scrubber, node: std.json.DocNode, in_stream: bool, mut out: std.bytes.Bytes) -> bool {
+    let limit = scrub_budget(node.raw_bytes().len())
+    write_response_bounded(s, node, in_stream, false, limit, mut out)
+}
+
+priv fn write_response(s: Scrubber, node: std.json.DocNode, in_stream: bool, generated: bool, mut out: std.bytes.Bytes) -> bool {
+    let limit = scrub_budget(node.raw_bytes().len())
+    write_response_bounded(s, node, in_stream, generated, limit, mut out)
+}
+
+priv fn write_response_bounded(
+    s: Scrubber,
+    node: std.json.DocNode,
+    in_stream: bool,
+    generated: bool,
+    limit: u64,
+    mut out: std.bytes.Bytes,
+) -> bool {
+    if out.len() > limit { return false }
     if node.is_object() {
         out.push_byte('{')
         let first = true
@@ -619,12 +637,14 @@ priv fn write_response(s: Scrubber, node: std.json.DocNode, in_stream: bool, gen
             let ks = f.key_str()
             std.json.push_str(mut out, ks)
             out.push_byte(':')
+            if out.len() > limit { return false }
             let one_time = generated && ks == "generated_password" && f.value.is_str()
             if !one_time && is_secret_json_key(ks, in_stream) && !f.value.is_null() {
                 out.push_str("\"[redacted]\"")
+                if out.len() > limit { return false }
             } else {
                 let cs = in_stream || eq_ci(ks, "stream") || eq_ci(ks, "destinations")
-                write_scrubbed_node(s, f.value, cs, mut out)
+                if !write_response_bounded(s, f.value, cs, false, limit, mut out) { return false }
             }
         }
         out.push_byte('}')
@@ -635,32 +655,41 @@ priv fn write_response(s: Scrubber, node: std.json.DocNode, in_stream: bool, gen
         while it.next(node) is .Some(el) {
             if !first { out.push_byte(',') }
             first = false
-            write_scrubbed_node(s, el, in_stream, mut out)
+            if !write_response_bounded(s, el, in_stream, false, limit, mut out) { return false }
         }
         out.push_byte(']')
     } else if node.is_str() {
         let sv = node.as_str() ?? ""
         let clean = scrub_text(s, sv)
+        if clean.len() > limit || out.len() > limit - clean.len() { return false }
         std.json.push_str(mut out, clean)
     } else {
-        out.push_bytes(node.raw_bytes())
+        let rb = node.raw_bytes()
+        if rb.len() > limit || out.len() > limit - rb.len() { return false }
+        out.push_bytes(rb)
     }
+    out.len() <= limit
 }
 
 /// If `raw` may contain a secret, writes scrubbed JSON to `out` and returns
-/// true; otherwise returns false so the caller writes `raw` with zero copy.
-priv fn scrub_json_into(s: Scrubber, raw: [u8], in_stream: bool, mut out: std.bytes.Bytes) -> bool {
-    if !json_may_hold_secret(s, raw) { return false }
+/// `.Ok(true)`; otherwise returns `.Ok(false)` so the caller writes `raw`
+/// with zero copy. Fails closed if scrubbing would exceed the expansion budget.
+priv fn scrub_json_into(s: Scrubber, raw: [u8], in_stream: bool, mut out: std.bytes.Bytes) -> Result<bool, str> {
+    if !json_may_hold_secret(s, raw) { return .Ok(false) }
     let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
     let doc = std.json.Doc.parse_bytes_with(raw, opts) catch {
         std.json.Bad { .. } => {
             out.clear()
             out.push_str("\"[redacted: unreadable response]\"")
-            return true
+            return .Ok(true)
         },
     }
     out.clear()
-    out.reserve(raw.len())
-    write_scrubbed_node(s, doc.root(), in_stream, mut out)
-    true
+    let limit = scrub_budget(raw.len())
+    out.reserve(std.num.min(raw.len(), limit))
+    if !write_response_bounded(s, doc.root(), in_stream, false, limit, mut out) {
+        out.clear()
+        return .Err("scrubbed JSON output exceeds limit")
+    }
+    .Ok(true)
 }
