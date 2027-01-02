@@ -1,0 +1,875 @@
+/// NLE timeline layout and manifest decoding for `take_export_nle`, matching
+/// `crates/isocast-daemon/src/nle.rs` and `crates/isocast-protocol/src/nle.rs`.
+/// Access checks and file-writing rules stay in `export.blood`.
+namespace isocastd_core
+
+priv const NLE_SAMPLE_RATE: u32 = 48_000
+priv const NLE_MAX_AUDIO_CHANNELS: u32 = 64
+priv const NLE_MAX_AUDIO_STREAMS: u64 = 256
+priv const NLE_MAX_XMEML_TRACKS: u64 = 256
+priv const NLE_MAX_FILES: u64 = 1024
+priv const NLE_MAX_TOTAL_TRACKS: u64 = 1024
+priv const NLE_MAX_MARKERS: u64 = isocast.proto.MAX_MANIFEST_MARKERS
+priv const NLE_MAX_NAME_BYTES: u64 = 1024
+priv const NLE_MAX_FRAMES_F64: f64 = 4611686018427387904.0
+priv const NLE_MAX_FRAMES_U64: u64 = 4611686018427387903
+priv const NLE_MARK: str = "Isocast timeline export"
+
+priv struct ExportAudio {
+    priv source: str,
+    priv channels: u32,
+}
+
+@derive(Copy)
+priv struct ExportPart {
+    priv video_duration_seconds: Option<f64>,
+}
+
+priv struct ExportFile {
+    priv path: str,
+    priv source: str,
+    priv width: u32,
+    priv height: u32,
+    priv fps: u32,
+    priv audio: Vec<ExportAudio>,
+    priv start_offset_seconds: Option<f64>,
+    priv duration_seconds: Option<f64>,
+    priv frames: Option<u64>,
+    priv dropped_frames: Option<u64>,
+    priv part: Option<ExportPart>,
+}
+
+priv struct ExportMarker {
+    priv label: str,
+    priv time_seconds: f64,
+}
+
+priv struct ExportManifest {
+    priv take_index: u64,
+    priv status: str,
+    priv files: Vec<ExportFile>,
+    priv markers: Vec<ExportMarker>,
+    priv program_ended_early: bool,
+}
+
+priv struct NleMedia {
+    priv path: str,
+    priv name: str,
+    priv source: str,
+    priv width: u32,
+    priv height: u32,
+    priv fps: u32,
+    priv frames: u64,
+    priv audio: Vec<(str, u32)>,
+}
+
+@derive(Copy)
+priv struct NleItem {
+    priv media: u64,
+    priv start: u64,
+    priv length: u64,
+    priv source_in: u64,
+    priv enabled: bool,
+    priv order: u64,
+}
+
+priv struct NleTrackModel {
+    priv source: str,
+    priv has_audio: bool,
+    priv audio_source: str,
+    priv stream_index: u64,
+    priv items: Vec<NleItem>,
+}
+
+priv struct BuiltNle {
+    priv take: str,
+    priv format: str,
+    priv app: str,
+    priv text: str,
+    priv duration_seconds: f64,
+    priv frame_rate: str,
+    priv width: u32,
+    priv height: u32,
+    priv video_tracks: Vec<std.json.Value>,
+    priv audio_tracks: Vec<std.json.Value>,
+    priv media_count: u64,
+    priv marker_count: u64,
+    priv notes: Vec<str>,
+}
+
+priv fn nle_failed(msg: str) -> isocast.proto.RpcError {
+    isocast.proto.RpcError { code: isocast.proto.FAILED, message: msg.clone() }
+}
+
+priv fn nle_wrong_state(msg: str) -> isocast.proto.RpcError {
+    isocast.proto.RpcError { code: isocast.proto.WRONG_STATE, message: msg.clone() }
+}
+
+priv fn nle_counted(n: u64, noun: str) -> str {
+    if n == 1 { "1 $noun" } else { "$n ${noun}s" }
+}
+
+priv fn nle_track_name(t: NleTrackModel) -> str {
+    if t.has_audio { "${t.source} \u{00b7} ${t.audio_source}" } else { t.source.clone() }
+}
+
+priv fn nle_push_note(mut notes: Vec<str>, mut seen: std.BTreeMap<str, bool>, text: str) {
+    if !seen.contains(text) {
+        seen.insert(text.clone(), true)
+        notes.push(text.clone())
+    }
+}
+
+priv fn nle_audio_key(source: str, audio: str) -> str {
+    "${source.len()}:$source:$audio"
+}
+
+priv fn nle_join_path(dir: str, name: str, windows: bool) -> str {
+    if windows { std.path.join_in(.Windows, dir, name) } else { std.path.join_in(.Posix, dir, name) }
+}
+
+priv fn nle_opt_f64(obj: std.json.Value, key: str) -> Option<f64> fails { isocast.proto.RpcError } {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    let .Some(x) = v.as_f64() else { fail isocast.proto.invalid("take: unreadable manifest") }
+    .Some(x)
+}
+
+priv fn nle_opt_u64(obj: std.json.Value, key: str) -> Option<u64> fails { isocast.proto.RpcError } {
+    let .Some(v) = obj.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    let .Some(x) = v.as_u64() else { fail isocast.proto.invalid("take: unreadable manifest") }
+    .Some(x)
+}
+
+priv fn nle_req_u32(obj: std.json.Value, key: str) -> u32 fails { isocast.proto.RpcError } {
+    let .Some(v) = obj.get_view(key) else { fail isocast.proto.invalid("take: unreadable manifest") }
+    let .Some(x) = v.as_u64() else { fail isocast.proto.invalid("take: unreadable manifest") }
+    if x > std.u32.MAX.to_u64() { fail isocast.proto.invalid("take: unreadable manifest") }
+    x.to_u32()
+}
+
+priv fn nle_req_str(obj: std.json.Value, key: str) -> str fails { isocast.proto.RpcError } {
+    let .Some(v) = obj.get_view(key) else { fail isocast.proto.invalid("take: unreadable manifest") }
+    let .Some(s) = v.as_str() else { fail isocast.proto.invalid("take: unreadable manifest") }
+    s.clone()
+}
+
+/// Decode both 0.0.19 Rust manifests (no `session`/`folder`/`take_index`,
+/// optional `part` and nullable `video_recovery`) and Blood manifests.
+priv fn parse_export_manifest(raw: str) -> ExportManifest fails { isocast.proto.RpcError } {
+    let root = std.json.Value.parse(raw) ?? fail isocast.proto.invalid("take: unreadable manifest")
+    if !root.is_object() { fail isocast.proto.invalid("take: unreadable manifest") }
+    let _ = nle_req_u32(root, "version")?
+    let _ = nle_req_str(root, "setup")?
+    let status = nle_req_str(root, "status")?
+    if status != "recording" && status != "complete" && status != "failed" && status != "interrupted" {
+        fail isocast.proto.invalid("take: unreadable manifest")
+    }
+    let _ = nle_req_str(root, "started_at")?
+    if isocast.proto.get(root, "host_time_ns").as_i64().is_none() {
+        fail isocast.proto.invalid("take: unreadable manifest")
+    }
+    let take_index = nle_opt_u64(root, "take_index")? ?? 1u64
+    let files_val = isocast.proto.get(root, "files")
+    if !files_val.is_array() { fail isocast.proto.invalid("take: unreadable manifest") }
+    let file_rows = isocast.proto.items(files_val)
+    if file_rows.len() > NLE_MAX_FILES {
+        fail isocast.proto.invalid("take: manifest lists too many files (at most $NLE_MAX_FILES are supported)")
+    }
+    let files: Vec<ExportFile> = []
+    for row in file_rows {
+        if !row.is_object() { fail isocast.proto.invalid("take: unreadable manifest") }
+        let path = nle_req_str(row, "path")?
+        let source = nle_req_str(row, "source")?
+        if path.len() > NLE_MAX_NAME_BYTES { fail isocast.proto.invalid("take: invalid file path") }
+        if source.len() > NLE_MAX_NAME_BYTES { fail isocast.proto.invalid("take: source name is too long") }
+        let _ = nle_req_str(row, "kind")?
+        let width = nle_req_u32(row, "width")?
+        let height = nle_req_u32(row, "height")?
+        let fps = nle_req_u32(row, "fps")?
+        let audio: Vec<ExportAudio> = []
+        if row.get_view("audio") is .Some(av) {
+            if !av.is_array() { fail isocast.proto.invalid("take: unreadable manifest") }
+            let arows = isocast.proto.items(av)
+            if arows.len() > NLE_MAX_AUDIO_STREAMS {
+                fail isocast.proto.invalid("take: file has too many audio tracks (at most $NLE_MAX_AUDIO_STREAMS are supported)")
+            }
+            for arow in arows {
+                if !arow.is_object() { fail isocast.proto.invalid("take: unreadable manifest") }
+                let asrc = nle_req_str(arow, "source")?
+                if asrc.len() > NLE_MAX_NAME_BYTES { fail isocast.proto.invalid("take: audio source name is too long") }
+                let ch = nle_req_u32(arow, "channels")?
+                audio.push(ExportAudio { source: asrc, channels: ch })
+            }
+        }
+        let start_offset_seconds = nle_opt_f64(row, "start_offset_seconds")?
+        let duration_seconds = nle_opt_f64(row, "duration_seconds")?
+        let frames = nle_opt_u64(row, "frames")?
+        let dropped_frames = nle_opt_u64(row, "dropped_frames")?
+        let part: Option<ExportPart> = if row.get_view("part") is .Some(pv) && !pv.is_null() {
+            if !pv.is_object() { fail isocast.proto.invalid("take: unreadable manifest") }
+            let _ = nle_req_u32(pv, "number")?
+            let vd = nle_opt_f64(pv, "video_duration_seconds")?
+            .Some(ExportPart { video_duration_seconds: vd })
+        } else { .None }
+        files.push(ExportFile {
+            path, source, width, height, fps, audio: move audio,
+            start_offset_seconds, duration_seconds, frames, dropped_frames, part,
+        })
+    }
+    let markers: Vec<ExportMarker> = []
+    if root.get_view("markers") is .Some(mv) && !mv.is_null() {
+        if !mv.is_array() { fail isocast.proto.invalid("take: unreadable manifest") }
+        let mrows = isocast.proto.items(mv)
+        if mrows.len() > NLE_MAX_MARKERS {
+            fail isocast.proto.invalid("take: manifest lists too many markers (at most $NLE_MAX_MARKERS are supported)")
+        }
+        for mrow in mrows {
+            if !mrow.is_object() { fail isocast.proto.invalid("take: unreadable manifest") }
+            let label = nle_req_str(mrow, "label")?
+            let .Some(ts) = isocast.proto.get(mrow, "time_seconds").as_f64() else {
+                fail isocast.proto.invalid("take: unreadable manifest")
+            }
+            markers.push(ExportMarker { label, time_seconds: ts })
+        }
+    }
+    let program_ended_early = false
+    if root.get_view("video_recovery") is .Some(rv) && !rv.is_null() {
+        if !rv.is_object() { fail isocast.proto.invalid("take: unreadable manifest") }
+        if rv.get_view("incidents") is .Some(iv) && iv.is_array() {
+            for inc in isocast.proto.items(iv) {
+                if isocast.proto.text(inc, "state", "") == "ended_early" &&
+                   isocast.proto.text(inc, "owner_id", "") == "program" {
+                    program_ended_early = true
+                }
+            }
+        }
+    }
+    ExportManifest { take_index, status, files: move files, markers: move markers, program_ended_early }
+}
+
+priv fn nle_file_end(f: ExportFile) -> Option<f64> {
+    if f.fps == 0 { return .None }
+    let .Some(duration) = f.duration_seconds else { return .None }
+    let offset = f.start_offset_seconds ?? 0.0
+    if !offset.is_finite() || !duration.is_finite() || duration <= 0.0 { return .None }
+    let end = offset + duration
+    let scaled = end * f.fps.to_f64()
+    if end.is_finite() && end > 0.0 && scaled.is_finite() && scaled <= NLE_MAX_FRAMES_F64 {
+        .Some(end)
+    } else { .None }
+}
+
+/// Whole-frame take length and anchor frame rate, matching `isocast_protocol::nle::take_length`.
+priv fn nle_take_length(m: ExportManifest) -> Option<(u64, u32)> {
+    let prog_idx: Option<u64> = .None
+    let first_idx: Option<u64> = .None
+    let max_end = 0.0
+    let has_parts = false
+    for i in 0..m.files.len() {
+        let f = m.files[i]
+        if f.part.is_some() { has_parts = true }
+        if nle_file_end(f) is .Some(end) {
+            if first_idx.is_none() { first_idx = .Some(i) }
+            if prog_idx.is_none() && f.source == "program" { prog_idx = .Some(i) }
+            if end > max_end { max_end = end }
+        }
+    }
+    let .Some(anchor_i) = (if prog_idx.is_some() { prog_idx } else { first_idx }) else { return .None }
+    let anchor_fps = m.files[anchor_i].fps
+    let seconds = if prog_idx is .Some(pi) && !has_parts && !m.program_ended_early {
+        let prog = m.files[pi]
+        let prog_end = nle_file_end(prog) ?? return .None
+        let exceeded = false
+        for f in m.files {
+            if nle_file_end(f) is .Some(end) {
+                let min_fps = std.num.min(f.fps, prog.fps).to_f64()
+                if end - prog_end > 1.0 / min_fps + 1e-6 { exceeded = true }
+            }
+        }
+        if exceeded { max_end } else { prog_end }
+    } else {
+        max_end
+    }
+    let frames = (seconds * anchor_fps.to_f64()).round()
+    if !frames.is_finite() || frames <= 0.0 || frames > NLE_MAX_FRAMES_F64 { return .None }
+    .Some((frames.to_u64(), anchor_fps))
+}
+
+priv fn nle_safe_file_name(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > NLE_MAX_NAME_BYTES || raw == "." || raw == ".." { return false }
+    for c: u32 in raw.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return false }
+    }
+    if has_separator(raw) || raw.contains("/") || raw.contains("\\") { return false }
+    if raw.len() >= 2 && raw.byte(1) == ':' {
+        let b = raw.byte(0)
+        if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') { return false }
+    }
+    true
+}
+
+priv fn nle_convert_floor(frames: u64, from_fps: u32, to_fps: u32) -> u64 {
+    if from_fps == to_fps { return frames }
+    let wide = std.u64.mul_wide(frames, to_fps.to_u64())
+    let (q, _) = std.u64.div_rem_wide(wide, from_fps.to_u64()) ?? return std.u64.MAX
+    q
+}
+
+priv fn nle_sort_and_trim(mut items: Vec<NleItem>) {
+    items.sort_by { a, b =>
+        if a.start != b.start { a.start.cmp(b.start) }
+        else if a.media != b.media { a.media.cmp(b.media) }
+        else { a.order.cmp(b.order) }
+    }
+    let kept: Vec<NleItem> = []
+    for item in items {
+        if item.length == 0 { continue }
+        if !kept.is_empty() {
+            let last = kept.len() - 1
+            if item.start == kept[last].start {
+                if item.length > kept[last].length { kept[last] = item }
+                continue
+            }
+            if kept[last].start.saturating_add(kept[last].length) > item.start {
+                kept[last].length = item.start - kept[last].start
+            }
+        }
+        kept.push(item)
+    }
+    items = move kept
+}
+
+priv fn nle_check_media_path(dir: str, media: str, windows: bool) -> bool needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    let _ = isocast.library.validate_local_path(media, windows) catch {
+        _ => fail isocast.proto.invalid("take: invalid file path")
+    }
+    match try std.sys.Fs.lstat(media) {
+        .Ok(info) => {
+            let resolved = std.sys.Fs.resolve(media) ?? fail isocast.proto.denied("take: media file escapes take folder")
+            if !isocast.library.is_inside(resolved, [dir.clone()]) {
+                fail isocast.proto.denied("take: media file escapes take folder")
+            }
+            let target = if info.kind is .Symlink {
+                std.sys.Fs.stat(media) ?? fail isocast.proto.denied("take: media file escapes take folder")
+            } else { info }
+            if !(target.kind is .File) {
+                fail isocast.proto.invalid("take: expected a regular media file")
+            }
+            true
+        },
+        .Err(e) => {
+            if e.kind is .NotFound { return false }
+            fail isocast.proto.invalid("take: missing media")
+        },
+    }
+}
+
+priv fn nle_track_json(t: NleTrackModel) -> std.json.Value {
+    let on = 0u64
+    for item in t.items { if item.enabled { on += 1 } }
+    let name = nle_track_name(t)
+    if t.has_audio {
+        isocast.proto.object([
+            ("name", isocast.proto.string(name)),
+            ("source", isocast.proto.string(t.source)),
+            ("audio", isocast.proto.string(t.audio_source)),
+            ("clips", isocast.proto.value(t.items.len())),
+            ("enabled", isocast.proto.value(on)),
+        ])
+    } else {
+        isocast.proto.object([
+            ("name", isocast.proto.string(name)),
+            ("source", isocast.proto.string(t.source)),
+            ("clips", isocast.proto.value(t.items.len())),
+            ("enabled", isocast.proto.value(on)),
+        ])
+    }
+}
+
+priv fn nle_take_id(manifest_path: str, windows: bool) -> str {
+    let fname = if windows { std.path.file_name_in(.Windows, manifest_path) ?? "" } else { std.path.file_name_in(.Posix, manifest_path) ?? "" }
+    let cur = fname.clone()
+    while (try cur.strip_suffix(".session.json")) is .Ok(stem) { cur = stem.clone() }
+    cur
+}
+
+priv fn nle_render_error(err: nle.Error) -> isocast.proto.RpcError {
+    match err {
+        .TooManyTracks => isocast.proto.invalid("take: xmeml export exceeds the $NLE_MAX_XMEML_TRACKS-track limit"),
+        .OutputTooLarge => isocast.proto.invalid("take: exported timeline exceeds the 32 MiB limit"),
+        .InvalidAudio => isocast.proto.invalid("take: unsupported audio track layout"),
+        .Overflow => isocast.proto.invalid("take: timeline duration is too long to export"),
+        .InvalidRate => isocast.proto.invalid("take: invalid frame rate"),
+        .InvalidTime => isocast.proto.invalid("take: invalid time range"),
+        .InvalidPath => isocast.proto.invalid("take: invalid file path"),
+        _ => isocast.proto.invalid("take: unsupported timeline"),
+    }
+}
+
+priv fn build_nle_export(manifest_path: str, dir: str, m: ExportManifest, fmt: str, app: str, windows: bool)
+    -> BuiltNle needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    if m.status == "recording" {
+        fail nle_wrong_state("take: $manifest_path is still being recorded (or never finished: isocastd stopped while it recorded); export it once it has finished")
+    }
+    let .Some((take_frames, take_fps)) = nle_take_length(m) else {
+        fail nle_failed("take: $manifest_path has no finished file to export")
+    }
+    if take_frames == 0 || take_frames > NLE_MAX_FRAMES_U64 {
+        fail nle_failed("take: $manifest_path has no finished file to export")
+    }
+    let take_id = nle_take_id(manifest_path, windows)
+    let rate = mediatime.Rate.new(take_fps.to_u64(), 1) ?? fail isocast.proto.invalid("take: invalid frame rate")
+    let size_i = (m.files.find_index { f => f.source == "program" }) ?? 0u64
+    let width = std.num.max(m.files[size_i].width, 2u32)
+    let height = std.num.max(m.files[size_i].height, 2u32)
+
+    // Validate paths, channel counts and track bounds upfront using O(log N) maps.
+    let iso_sources: Vec<str> = []
+    let iso_seen = std.BTreeMap.new<str, bool>()
+    let has_program = false
+    let prog_audio: Vec<(str, str)> = []
+    let iso_audio: Vec<(str, str)> = []
+    let audio_seen = std.BTreeMap.new<str, bool>()
+    let total_tracks = 0u64
+    for f in m.files {
+        if !nle_safe_file_name(f.path) {
+            fail isocast.proto.invalid("take: invalid file path")
+        }
+        let joined = nle_join_path(dir, f.path, windows)
+        let _ = isocast.library.validate_local_path(joined, windows) catch {
+            _ => fail isocast.proto.invalid("take: invalid file path")
+        }
+        if f.source == "program" {
+            if !has_program {
+                has_program = true
+                total_tracks += 1
+            }
+        } else if !iso_seen.contains(f.source) {
+            iso_seen.insert(f.source.clone(), true)
+            iso_sources.push(f.source.clone())
+            total_tracks += 1
+        }
+        if total_tracks > NLE_MAX_TOTAL_TRACKS {
+            fail isocast.proto.invalid("take: export exceeds the $NLE_MAX_TOTAL_TRACKS-track limit")
+        }
+        for a in f.audio {
+            if a.channels > NLE_MAX_AUDIO_CHANNELS {
+                fail nle_failed("take $take_id's ${f.source} audio track \"${a.source}\" has ${a.channels} channels (at most $NLE_MAX_AUDIO_CHANNELS are supported)")
+            }
+            let ak = nle_audio_key(f.source, a.source)
+            if !audio_seen.contains(ak) {
+                audio_seen.insert(ak, true)
+                total_tracks += 1
+                if total_tracks > NLE_MAX_TOTAL_TRACKS {
+                    fail isocast.proto.invalid("take: export exceeds the $NLE_MAX_TOTAL_TRACKS-track limit")
+                }
+                if f.source == "program" {
+                    prog_audio.push((f.source.clone(), a.source.clone()))
+                } else {
+                    iso_audio.push((f.source.clone(), a.source.clone()))
+                }
+            }
+        }
+    }
+    // Video bottom to top: ISOs then program. Audio: program first, then ISOs.
+    let sources = move iso_sources
+    if has_program { sources.push("program") }
+    let audio_keys = move prog_audio
+    for k in iso_audio { audio_keys.push((k.0.clone(), k.1.clone())) }
+
+    let video: Vec<NleTrackModel> = []
+    let video_by_src = std.BTreeMap.new<str, u64>()
+    for src in sources {
+        video_by_src.insert(src.clone(), video.len())
+        video.push(NleTrackModel { source: src.clone(), has_audio: false, audio_source: "", stream_index: 0, items: [] })
+    }
+    let audio: Vec<NleTrackModel> = []
+    let audio_by_key = std.BTreeMap.new<str, u64>()
+    let audio_indices: Vec<Vec<u64>> = []
+    for (src, asrc) in audio_keys {
+        audio_by_key.insert(nle_audio_key(src, asrc), audio.len())
+        audio.push(NleTrackModel { source: src.clone(), has_audio: true, audio_source: asrc.clone(), stream_index: 0, items: [] })
+        audio_indices.push([])
+    }
+
+    let on = if has_program { "program" }
+        else if !sources.is_empty() { sources[sources.len() - 1].clone() }
+        else { "" }
+
+    let media: Vec<NleMedia> = []
+    let media_by_path = std.BTreeMap.new<str, u64>()
+    let notes: Vec<str> = []
+    let notes_seen = std.BTreeMap.new<str, bool>()
+    let has_multi_audio = false
+    let seq_fps = take_fps.to_f64()
+    let out_seconds = take_frames.to_f64() / seq_fps
+    let order = 0u64
+
+    for f in m.files {
+        let path = nle_join_path(dir, f.path, windows)
+        let .Some(seconds) = f.duration_seconds else {
+            nle_push_note(mut notes, mut notes_seen, "take $take_id's ${f.source} file $path never finished (the take was interrupted); it is left out")
+            continue
+        }
+        // Crash-recovered Blood manifests populate duration_seconds while leaving
+        // start_offset_seconds null; treat a missing offset as 0.0.
+        let offset = f.start_offset_seconds ?? 0.0
+        if f.fps == 0 || !offset.is_finite() || !seconds.is_finite() || seconds <= 0.0 {
+            nle_push_note(mut notes, mut notes_seen, "take $take_id's ${f.source} file $path has no valid timing; it is left out")
+            continue
+        }
+        let raw_frames = (seconds * f.fps.to_f64()).round()
+        if !raw_frames.is_finite() || raw_frames > NLE_MAX_FRAMES_F64 {
+            nle_push_note(mut notes, mut notes_seen, "take $take_id's ${f.source} file $path has an out-of-range duration; it is left out")
+            continue
+        }
+        if !nle_check_media_path(dir, path, windows)? {
+            nle_push_note(mut notes, mut notes_seen, "take $take_id's ${f.source} file $path is missing: the editor shows it offline until it is relinked")
+        }
+        let from_duration = if raw_frames > 0.0 { raw_frames.to_u64() } else { 0u64 }
+        let file_frames_init = if f.dropped_frames.is_none() && f.part.is_none() && f.frames is .Some(stored) {
+            std.num.min(stored, NLE_MAX_FRAMES_U64)
+        } else {
+            from_duration
+        }
+        let mi = if media_by_path.get_cloned(path) is .Some(existing) {
+            existing
+        } else {
+            let streams: Vec<(str, u32)> = []
+            for a in f.audio { streams.push((a.source.clone(), std.num.max(a.channels, 1u32))) }
+            if streams.len() > 1 { has_multi_audio = true }
+            let idx = media.len()
+            media_by_path.insert(path.clone(), idx)
+            media.push(NleMedia {
+                path: path.clone(),
+                name: f.path.clone(),
+                source: f.source.clone(),
+                width: std.num.max(f.width, 2u32),
+                height: std.num.max(f.height, 2u32),
+                fps: f.fps,
+                frames: file_frames_init,
+                audio: move streams,
+            })
+            idx
+        }
+        let file_fps = media[mi].fps
+        let file_frames = media[mi].frames
+        let (lead, source_in) = if offset >= 0.0 {
+            let raw = (offset * seq_fps).round()
+            if !raw.is_finite() || raw > NLE_MAX_FRAMES_F64 { continue }
+            let l = raw.to_u64()
+            if l > 0 {
+                let ms = ""
+                std.text.push_f64(mut ms, offset * 1000.0, 1)
+                nle_push_note(mut notes, mut notes_seen, "take $take_id's ${f.source} file starts $ms ms after the take: its first frame comes ${nle_counted(l, "frame")} in")
+            }
+            (l, 0u64)
+        } else {
+            let raw = (-offset * file_fps.to_f64()).round()
+            if !raw.is_finite() || raw > NLE_MAX_FRAMES_F64 { continue }
+            (0u64, raw.to_u64())
+        }
+        let rem = take_frames.saturating_sub(lead)
+        let available = nle_convert_floor(file_frames.saturating_sub(source_in), file_fps, take_fps)
+        let item_length = std.num.min(rem, available)
+        if item_length < rem {
+            nle_push_note(mut notes, mut notes_seen, "take $take_id's ${f.source} file ends ${nle_counted(rem - item_length, "frame")} before the take does")
+        }
+        if item_length == 0 { continue }
+        order += 1
+        let item = NleItem {
+            media: mi, start: lead, length: item_length, source_in,
+            enabled: f.source == on, order,
+        }
+        if video_by_src.get_cloned(f.source) is .Some(vi) {
+            let pic = item
+            if f.part is .Some(part) && part.video_duration_seconds is .Some(vs) {
+                let vf = if vs.is_finite() && vs > 0.0 {
+                    std.num.min((vs * file_fps.to_f64()).round(), NLE_MAX_FRAMES_F64).to_u64()
+                } else { 0u64 }
+                pic.length = std.num.min(pic.length, nle_convert_floor(vf.saturating_sub(source_in), file_fps, take_fps))
+            }
+            if pic.length > 0 { video[vi].items.push(pic) }
+        }
+        for num in 0..f.audio.len() {
+            let asrc = f.audio[num].source
+            if audio_by_key.get_cloned(nle_audio_key(f.source, asrc)) is .Some(ai) {
+                audio[ai].items.push(item)
+                audio_indices[ai].push(num)
+            }
+        }
+    }
+
+    for ai in 0..audio.len() {
+        let nums = audio_indices[ai]
+        let first = if nums.is_empty() { 0u64 } else { nums[0] }
+        if (nums.any { n => n != first }) {
+            nle_push_note(mut notes, mut notes_seen, "audio track ${nle_track_name(audio[ai])}: its takes carry it as different tracks of their files; the first take's is used")
+        }
+        audio[ai].stream_index = first
+    }
+    for vi in 0..video.len() { nle_sort_and_trim(mut video[vi].items) }
+    for ai in 0..audio.len() { nle_sort_and_trim(mut audio[ai].items) }
+
+    // Build nle.Timeline using exact frame coordinates.
+    let timeline = nle.Timeline {
+        name: take_id.clone(), rate, width, height, audio_rate: NLE_SAMPLE_RATE,
+        tracks: [], markers: [], drop_frame: false,
+        duration_frames: .Some(take_frames.to_i64()),
+    }
+    for vt in video {
+        let clips: Vec<nle.Clip> = []
+        let enabled = vt.source == on
+        for it in vt.items {
+            let md = media[it.media]
+            let mrate = mediatime.Rate.new(md.fps.to_u64(), 1) ?? fail isocast.proto.invalid("take: invalid frame rate")
+            clips.push(nle.Clip {
+                id: take_id.clone(),
+                name: "$take_id ${vt.source}",
+                path: md.path.clone(),
+                start_tick: 0, duration_ticks: 0, source_in_tick: 0,
+                width: md.width, height: md.height,
+                channels: 0, sample_rate: 0,
+                has_audio: false, audio_track_index: 0,
+                rate: .Some(mrate),
+                media_name: md.name.clone(),
+                media_frames: .Some(md.frames.to_i64()),
+                link_group: it.media + 1,
+                frame_span: .Some((it.start.to_i64(), it.length.to_i64(), it.source_in.to_i64())),
+            })
+        }
+        timeline.tracks.push(nle.Track {
+            id: vt.source.clone(), name: vt.source.clone(), kind: .Video,
+            enabled, clips: move clips, source: vt.source.clone(),
+        })
+    }
+    for at in audio {
+        let clips: Vec<nle.Clip> = []
+        let enabled = at.source == on
+        let tname = nle_track_name(at)
+        for it in at.items {
+            let md = media[it.media]
+            let mrate = mediatime.Rate.new(md.fps.to_u64(), 1) ?? fail isocast.proto.invalid("take: invalid frame rate")
+            let si = at.stream_index
+            let ch = if si < md.audio.len() { md.audio[si].1 } else { 2u32 }
+            if si > std.u32.MAX.to_u64() { fail isocast.proto.invalid("take: unsupported audio track layout") }
+            clips.push(nle.Clip {
+                id: take_id.clone(),
+                name: "$take_id $tname",
+                path: md.path.clone(),
+                start_tick: 0, duration_ticks: 0, source_in_tick: 0,
+                width: md.width, height: md.height,
+                channels: ch, sample_rate: NLE_SAMPLE_RATE,
+                has_audio: true, audio_track_index: si.to_u32(),
+                rate: .Some(mrate),
+                media_name: md.name.clone(),
+                media_frames: .Some(md.frames.to_i64()),
+                link_group: it.media + 1,
+                frame_span: .Some((it.start.to_i64(), it.length.to_i64(), it.source_in.to_i64())),
+            })
+        }
+        timeline.tracks.push(nle.Track {
+            id: "${at.source}:${at.audio_source}", name: tname, kind: .Audio,
+            enabled, clips: move clips,
+            source: at.source.clone(),
+            audio_source: at.audio_source.clone(),
+            fcpxml_audio_name: "$take_id ${at.source} audio",
+            default_channels: 2,
+        })
+    }
+    for mark in m.markers {
+        if mark.time_seconds.is_finite() && mark.time_seconds >= 0.0 && mark.time_seconds < out_seconds {
+            let off = std.num.min((mark.time_seconds * seq_fps).round(), NLE_MAX_FRAMES_F64).to_u64()
+            let at = std.num.min(off, take_frames.saturating_sub(1))
+            timeline.markers.push(nle.Marker {
+                name: mark.label.clone(), note: "", tick: 0, duration_ticks: 0,
+                frame: .Some(at.to_i64()),
+            })
+        }
+    }
+
+    let opt = nle.Options.default()
+    opt.audio_metadata_key = "isocast"
+    opt.otio_clip_v2 = true
+    opt.export_mark = NLE_MARK
+    opt.event_name = "Isocast"
+    opt.single_spine_gap = true
+    opt.gap_name = take_id.clone()
+    opt.keep_empty_tracks = true
+    opt.track_always_enabled = true
+    opt.compact_fcpxml_audio = true
+    opt.use_media_names = true
+    opt.sanitize_xml_controls = true
+
+    let rendered = match fmt {
+        "fcpxml" => try nle.export_fcpxml(timeline, opt),
+        "xmeml" => try nle.export_xmeml(timeline, if app == "resolve" { .Resolve } else { .Premiere }, opt),
+        _ => try nle.export_otio(timeline, opt),
+    }
+    let text = match rendered {
+        .Ok(s) => s,
+        .Err(e) => fail nle_render_error(e),
+    }
+
+    if fmt == "fcpxml" && app == "resolve" {
+        notes.push("Resolve reads an FCPXML clip's picture and sound together (it ignores srcEnable), so the program's sound doubles; export xmeml for Resolve (`--format xmeml --app resolve`)")
+    }
+    if fmt == "fcpxml" && has_multi_audio {
+        notes.push("FCPXML has no tracks: each file's audio tracks travel together in one clip on their own lane")
+    }
+
+    let vrows: Vec<std.json.Value> = [nle_track_json(t) for t in video]
+    let arows: Vec<std.json.Value> = [nle_track_json(t) for t in audio]
+    BuiltNle {
+        take: manifest_path.clone(),
+        format: fmt.clone(),
+        app: app.clone(),
+        text,
+        duration_seconds: out_seconds,
+        frame_rate: "$take_fps",
+        width,
+        height,
+        video_tracks: move vrows,
+        audio_tracks: move arows,
+        media_count: media.len(),
+        marker_count: timeline.markers.len(),
+        notes: move notes,
+    }
+}
+
+priv fn nle_export_reply(b: BuiltNle, dest: str) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("take", isocast.proto.string(b.take)),
+        ("format", isocast.proto.string(b.format)),
+        ("app", isocast.proto.string(b.app)),
+        ("path", isocast.proto.string(dest)),
+        ("duration_seconds", isocast.proto.value(b.duration_seconds)),
+        ("frame_rate", isocast.proto.string(b.frame_rate)),
+        ("width", isocast.proto.value(b.width)),
+        ("height", isocast.proto.value(b.height)),
+        ("video_tracks", isocast.proto.array(b.video_tracks)),
+        ("audio_tracks", isocast.proto.array(b.audio_tracks)),
+        ("media", isocast.proto.value(b.media_count)),
+        ("markers", isocast.proto.value(b.marker_count)),
+    ]
+    if !b.notes.is_empty() {
+        let nrows: Vec<std.json.Value> = [isocast.proto.string(n) for n in b.notes]
+        fields.push(("notes", isocast.proto.array(nrows)))
+    }
+    isocast.proto.object(fields)
+}
+
+priv fn nle_test_manifest(files: str, extra: str) -> ExportManifest {
+    let raw = "{\"version\":1,\"setup\":\"s\",\"status\":\"complete\",\"started_at\":\"2026-11-04T12:00:00Z\",\"host_time_ns\":0,\"errors\":[],\"files\":$files$extra}"
+    parse_export_manifest(raw) ?? ExportManifest { take_index: 1, status: "failed", files: [], markers: [], program_ended_early: false }
+}
+
+test "nle_take_length handles offsets, mixed-rate tail, ended_early and invalid durations" {
+    let late = nle_test_manifest(r#"[{"path":"p.mov","source":"program","kind":"program","width":320,"height":180,"fps":30,"audio":[],"start_offset_seconds":0.5,"duration_seconds":2.0}]"#, "")
+    assert nle_take_length(late) is .Some((75, 30))
+    let zero = nle_test_manifest(r#"[{"path":"p.mov","source":"program","kind":"program","width":320,"height":180,"fps":30,"audio":[],"start_offset_seconds":0.0,"duration_seconds":0.0}]"#, "")
+    assert nle_take_length(zero).is_none()
+    let huge = nle_test_manifest(r#"[{"path":"p.mov","source":"program","kind":"program","width":320,"height":180,"fps":30,"audio":[],"start_offset_seconds":0.0,"duration_seconds":1e308}]"#, "")
+    assert nle_take_length(huge).is_none()
+    let tail_files = r#"[{"path":"p.mov","source":"program","kind":"program","width":320,"height":180,"fps":60,"audio":[],"start_offset_seconds":0.0,"duration_seconds":3.0},{"path":"c.mov","source":"cam","kind":"camera","width":320,"height":180,"fps":30,"audio":[],"start_offset_seconds":0.0,"duration_seconds":3.033333333333333}]"#
+    assert nle_take_length(nle_test_manifest(tail_files, "")) is .Some((180, 60))
+    let early = r#","video_recovery":{"incident_count":1,"history_limited":false,"incidents":[{"incident_id":1,"scope":"output","owner_id":"program","state":"ended_early","fault_kind":"writer_failed","reason":"disk","fps":60,"first_lost_slot":180,"end_slot_exclusive":182}]}"#
+    assert nle_take_length(nle_test_manifest(tail_files, early)) is .Some((182, 60))
+    let no_prog = nle_test_manifest(r#"[{"path":"a.mov","source":"a","kind":"camera","width":320,"height":180,"fps":30,"audio":[],"start_offset_seconds":0.0,"duration_seconds":2.0},{"path":"b.mov","source":"b","kind":"camera","width":320,"height":180,"fps":60,"audio":[],"start_offset_seconds":0.0,"duration_seconds":4.0}]"#, "")
+    assert nle_take_length(no_prog) is .Some((120, 30))
+}
+
+test "build_nle_export handles multi-stream audio, parts, recovered files, offsets and bounds" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t")?
+        for name in ["one.mov", "two.mov", "cam.mov", "rec.mov"] {
+            std.sys.write_text("/t/$name", "ok")?
+        }
+        let raw = r#"{"version":1,"setup":"roll","status":"interrupted","started_at":"2026-11-04T12:00:00Z","host_time_ns":0,"errors":[],"files":[{"path":"one.mov","source":"program","kind":"program","width":1280,"height":720,"fps":30,"audio":[{"source":"mix","channels":2},{"source":"mic","channels":1}],"part":{"number":1,"video_duration_seconds":2.0},"start_offset_seconds":0.0,"duration_seconds":3.0,"frames":60},{"path":"two.mov","source":"program","kind":"program","width":1280,"height":720,"fps":30,"audio":[{"source":"mix","channels":2},{"source":"mic","channels":1}],"part":{"number":2,"video_duration_seconds":2.0},"start_offset_seconds":3.0,"duration_seconds":2.0,"frames":60},{"path":"cam.mov","source":"cam","kind":"camera","width":1920,"height":1080,"fps":30,"audio":[{"source":"room","channels":2}],"start_offset_seconds":-0.2,"duration_seconds":5.0,"frames":150,"dropped_frames":0},{"path":"rec.mov","source":"rec","kind":"camera","width":1280,"height":720,"fps":30,"audio":[],"start_offset_seconds":0.0,"duration_seconds":5.0,"frames":100},{"path":"unfin.mov","source":"unfin","kind":"camera","width":1280,"height":720,"fps":30,"audio":[]}],"markers":[{"label":"end\u0007","time_seconds":4.99},{"label":"past","time_seconds":5.0}]}"#
+        let m = parse_export_manifest(raw)?
+        let fcp = build_nle_export("/t/take-1.session.json", "/t", m, "fcpxml", "resolve", false)?
+        assert fcp.video_tracks.len() == 4
+        assert fcp.audio_tracks.len() == 3
+        assert fcp.media_count == 4
+        assert fcp.marker_count == 1
+        assert fcp.text.contains("<!-- Isocast timeline export -->")
+        assert fcp.text.contains("lane=\"-1\"") && fcp.text.contains("lane=\"-2\"")
+        assert fcp.text.contains("offset=\"3s\"")
+        assert fcp.text.contains("value=\"end \"")
+        assert fcp.notes.any { n => n.contains("srcEnable") }
+        assert fcp.notes.any { n => n.contains("FCPXML has no tracks") }
+        assert fcp.notes.any { n => n.contains("never finished") }
+        assert fcp.notes.any { n => n.contains("50 frames before") }
+
+        let prem = build_nle_export("/t/take-1.session.json", "/t", m, "xmeml", "premiere", false)?
+        assert prem.text.contains("<value>66.6667</value>")
+        assert prem.text.contains("<in>6</in>")
+        assert prem.text.contains("<linkclipref>clipitem-audio-1-1</linkclipref>")
+        assert prem.text.contains("<linkclipref>clipitem-audio-2-1</linkclipref>")
+
+        let res = build_nle_export("/t/take-1.session.json", "/t", m, "xmeml", "resolve", false)?
+        assert !res.text.contains("Basic Motion")
+        assert res.text.contains("Audio Pan")
+
+        // Hostile paths and >64 channels and >256 xmeml tracks.
+        assert !nle_safe_file_name(".") && !nle_safe_file_name("..") && !nle_safe_file_name("a\\b.mov")
+        assert !nle_safe_file_name("../x.mov") && !nle_safe_file_name("/etc/passwd") && !nle_safe_file_name("C:x.mov")
+        let bad_ch = parse_export_manifest(r#"{"version":1,"setup":"s","status":"complete","started_at":"2026-11-04T12:00:00Z","host_time_ns":0,"errors":[],"files":[{"path":"one.mov","source":"program","kind":"program","width":16,"height":16,"fps":30,"audio":[{"source":"m","channels":65}],"start_offset_seconds":0.0,"duration_seconds":1.0}]}"#)?
+        assert (try build_nle_export("/t/x.session.json", "/t", bad_ch, "otio", "resolve", false)).is_err()
+        let wide = parse_export_manifest(r#"{"version":1,"setup":"s","status":"complete","started_at":"2026-11-04T12:00:00Z","host_time_ns":0,"errors":[],"files":[{"path":"one.mov","source":"program","kind":"program","width":16,"height":16,"fps":30,"audio":[{"source":"m0","channels":64},{"source":"m1","channels":64},{"source":"m2","channels":64},{"source":"m3","channels":64},{"source":"m4","channels":64}],"start_offset_seconds":0.0,"duration_seconds":1.0}]}"#)?
+        assert (try build_nle_export("/t/x.session.json", "/t", wide, "xmeml", "resolve", false)).is_err()
+        assert (try build_nle_export("/t/x.session.json", "/t", wide, "xmeml", "premiere", false)).is_ok()
+    }
+}
+
+test "build_nle_export handles null start_offset_seconds, Windows paths, non-regular targets and caps" {
+    assert nle_join_path("C:\\", "program.mov", true) == "C:\\program.mov"
+    assert nle_join_path("C:\\Takes\\t1", "program.mov", true) == "C:\\Takes\\t1\\program.mov"
+    assert nle_join_path("/", "program.mov", false) == "/program.mov"
+    assert nle_join_path("/t", "program.mov", false) == "/t/program.mov"
+    assert !nle_safe_file_name("bad\u{7}name.mov")
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t/subdir.mov")?
+        std.sys.write_text("/t/rec.mov", "ok")?
+
+        // Crash-recovered Blood manifest: start_offset_seconds is null, duration_seconds is set.
+        let rec = parse_export_manifest(r#"{"version":1,"setup":"s","status":"interrupted","started_at":"2026-12-31T12:00:00Z","host_time_ns":1,"errors":[],"files":[{"path":"rec.mov","source":"program","kind":"program","width":640,"height":360,"fps":30,"audio":[{"source":"tone","channels":2}],"start_offset_seconds":null,"duration_seconds":2.0,"frames":45,"dropped_frames":null}]}"#)?
+        assert nle_take_length(rec) is .Some((60, 30))
+        let out = build_nle_export("/t/take-1.session.json", "/t", rec, "otio", "resolve", false)?
+        assert out.media_count == 1 && out.duration_seconds == 2.0
+        assert out.notes.any { n => n.contains("15 frames before") }
+
+        // Directory masquerading as a media file is rejected.
+        let dir_m = parse_export_manifest(r#"{"version":1,"setup":"s","status":"complete","started_at":"2026-12-31T12:00:00Z","host_time_ns":1,"errors":[],"files":[{"path":"subdir.mov","source":"program","kind":"program","width":16,"height":16,"fps":30,"audio":[],"start_offset_seconds":0.0,"duration_seconds":1.0}]}"#)?
+        assert (try build_nle_export("/t/d.session.json", "/t", dir_m, "otio", "resolve", false)) is .Err(e) &&
+            e.message.contains("regular media file")
+
+        // Windows-unsafe names are rejected before lstat when windows=true.
+        for bad in [".. ", "...", "a.mov.", "program.mov:stream", ":$$DATA", "CON", "NUL", "NUL.mov", "COM1"] {
+            let wm = nle_test_manifest("[{\"path\":\"$bad\",\"source\":\"program\",\"kind\":\"program\",\"width\":16,\"height\":16,\"fps\":30,\"audio\":[],\"start_offset_seconds\":0.0,\"duration_seconds\":1.0}]", "")
+            assert (try build_nle_export("C:\\t\\x.session.json", "C:\\t", wm, "otio", "resolve", true)).is_err()
+        }
+
+        // XMEML link-amplification bomb (5 x 253 tracks = 320,045 links > 262,144) is rejected.
+        let rows = ""
+        for i in 0u64..5 {
+            if i > 0 { rows.push(",") }
+            rows.push("{\"path\":\"p$i.mov\",\"source\":\"program\",\"kind\":\"program\",\"width\":16,\"height\":16,\"fps\":30,\"audio\":[{\"source\":\"a0\",\"channels\":63},{\"source\":\"a1\",\"channels\":63},{\"source\":\"a2\",\"channels\":63},{\"source\":\"a3\",\"channels\":63}],\"start_offset_seconds\":$i.0,\"duration_seconds\":1.0,\"part\":{\"number\":${i + 1}}}")
+        }
+        let bomb = nle_test_manifest("[$rows]", "")
+        assert (try build_nle_export("/t/b.session.json", "/t", bomb, "xmeml", "resolve", false)) is .Err(be) &&
+            be.message.contains("32 MiB")
+
+        // Per-file audio stream cap (257 > 256) is rejected during manifest parsing.
+        let arows = ""
+        for i in 0u64..257 {
+            if i > 0 { arows.push(",") }
+            arows.push("{\"source\":\"a$i\",\"channels\":1}")
+        }
+        let too_many_a = "{\"version\":1,\"setup\":\"s\",\"status\":\"complete\",\"started_at\":\"2026-12-31T12:00:00Z\",\"host_time_ns\":1,\"errors\":[],\"files\":[{\"path\":\"rec.mov\",\"source\":\"program\",\"kind\":\"program\",\"width\":16,\"height\":16,\"fps\":30,\"audio\":[$arows],\"start_offset_seconds\":0.0,\"duration_seconds\":1.0}]}"
+        assert (try parse_export_manifest(too_many_a)).is_err()
+    }
+}

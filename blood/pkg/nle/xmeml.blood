@@ -3,28 +3,34 @@ namespace nle
 @derive(Copy)
 priv struct Row { priv lane: u64, priv number: u64, priv channel: u32, priv channels: u32 }
 
-priv fn rows(l: Layout, target: Target) -> Vec<Row> fails { Error } {
+priv const MAX_XMEML_TRACKS: u64 = 256
+priv const MAX_XMEML_LINKS: u64 = 262_144
+
+priv fn rows(t: Timeline, l: Layout, target: Target) -> Vec<Row> fails { Error } {
     let out: Vec<Row> = []
     let video = 0u64
     let audio = 0u64
     for i in 0..l.lanes.len() {
         let lane = l.lanes[i]
         if lane.kind is .Video {
+            if out.len() >= MAX_XMEML_TRACKS { fail .TooManyTracks }
             video += 1
             out.push(Row { lane: i, number: video, channel: 0, channels: 0 })
         } else {
-            let first = lane.cuts[0]
-            let channels = l.media[first.media].streams[first.stream].channels
-            let count = if target is .Resolve { channels } else { 1u32 }
-            for c in lane.cuts {
-                if l.media[c.media].streams[c.stream].channels != channels { fail .InvalidAudio }
+            let channels = if lane.cuts.is_empty() {
+                t.tracks[lane.track].default_channels
+            } else {
+                let first = lane.cuts[0]
+                l.media[first.media].streams[first.stream].channels
             }
+            if channels == 0 || channels > 64 { fail .InvalidAudio }
+            let count = if target is .Resolve { channels } else { 1u32 }
+            if out.len().saturating_add(count.to_u64()) > MAX_XMEML_TRACKS { fail .TooManyTracks }
             for channel in 0u32..count {
                 audio += 1
                 out.push(Row { lane: i, number: audio, channel, channels })
             }
         }
-        if out.len() > 256 { fail .TooManyTracks }
     }
     out
 }
@@ -65,18 +71,80 @@ priv fn xfile(mut out: str, m: Media, index: u64, rate: str, code: str, mut writ
 
 priv fn clip_id(row: Row, place: u64) -> str { "clipitem-${media_kind(row)}-${row.number}-$place" }
 
-priv fn links(mut out: str, l: Layout, emitted: Vec<Row>, cut: Cut) {
+priv struct LinkGroups {
+    priv index: std.BTreeMap<u64, u64>,
+    priv lists: Vec<Vec<(u64, u64)>>,
+}
+
+priv fn build_link_groups(l: Layout, emitted: Vec<Row>) -> LinkGroups fails { Error } {
+    let index = std.BTreeMap.new<u64, u64>()
+    let lists: Vec<Vec<(u64, u64)>> = []
+    for ri in 0..emitted.len() {
+        let lane = l.lanes[emitted[ri].lane]
+        for j in 0..lane.cuts.len() {
+            let g = lane.cuts[j].link_group
+            if g == 0 { continue }
+            let gi = if index.get_cloned(g) is .Some(existing) {
+                existing
+            } else {
+                let id = lists.len()
+                index.insert(g, id)
+                lists.push([])
+                id
+            }
+            if lists[gi].len() >= MAX_XMEML_TRACKS { fail .TooManyTracks }
+            lists[gi].push((ri, j + 1))
+        }
+    }
+    let total = 0u64
+    for list in lists {
+        let n = list.len()
+        total = total.saturating_add(n.saturating_mul(n))
+        if total > MAX_XMEML_LINKS { fail .OutputTooLarge }
+    }
+    LinkGroups { index, lists: move lists }
+}
+
+priv fn push_link(mut out: str, row: Row, place: u64) fails { Error } {
+    out.push("<link><linkclipref>${clip_id(row, place)}</linkclipref><mediatype>${media_kind(row)}</mediatype>")
+    out.push("<trackindex>${row.number}</trackindex><clipindex>$place</clipindex>")
+    if row.channels > 0 { out.push("<groupindex>1</groupindex>") }
+    out.push("</link>")
+    check_out(out)?
+}
+
+priv fn links(mut out: str, l: Layout, emitted: Vec<Row>, groups: LinkGroups, cut: Cut) fails { Error } {
+    if cut.link_group != 0 {
+        if groups.index.get_cloned(cut.link_group) is .Some(gi) {
+            for (ri, place) in groups.lists[gi] { push_link(mut out, emitted[ri], place)? }
+        }
+        return
+    }
     for row in emitted {
         let lane = l.lanes[row.lane]
         if cut_at(lane, cut.start) is .Some(j) {
-            if linked(cut, lane.cuts[j]) {
-                out.push("<link><linkclipref>${clip_id(row, j + 1)}</linkclipref><mediatype>${media_kind(row)}</mediatype>")
-                out.push("<trackindex>${row.number}</trackindex><clipindex>${j + 1}</clipindex>")
-                if row.channels > 0 { out.push("<groupindex>1</groupindex>") }
-                out.push("</link>")
+            if lane.cuts[j].link_group == 0 && linked(cut, lane.cuts[j]) {
+                push_link(mut out, row, j + 1)?
             }
         }
     }
+}
+
+/// Format `n * 100 / d` rounded to at most 4 decimals with no trailing zeros.
+priv fn scale_text(n: u64, d: u64) -> str {
+    let scaled = (n * 1_000_000 + d / 2) / d
+    let whole = scaled / 10_000
+    let frac = scaled % 10_000
+    if frac == 0 { return "$whole" }
+    let digits = 4u64
+    let f = frac
+    while f % 10 == 0 && digits > 0 { f /= 10; digits -= 1 }
+    let out = "$whole."
+    let s = "$f"
+    let pad = digits.saturating_sub(s.len())
+    for _ in 0..pad { out.push("0") }
+    out.push(s)
+    out
 }
 
 priv fn fit(mut out: str, t: Timeline, m: Media) {
@@ -85,10 +153,11 @@ priv fn fit(mut out: str, t: Timeline, m: Media) {
     let mw = m.width.to_u64()
     let mh = m.height.to_u64()
     let (n, d) = if w * mh < h * mw { (w, mw) } else { (h, mh) }
-    if n == d { return }
+    let diff = if n >= d { n - d } else { d - n }
+    if diff * 1_000_000 <= d { return }
     out.push("<filter><effect><name>Basic Motion</name><effectid>basic</effectid><effectcategory>motion</effectcategory>")
     out.push("<effecttype>motion</effecttype><mediatype>video</mediatype><parameter><parameterid>scale</parameterid>")
-    out.push("<name>Scale</name><valuemin>0</valuemin><valuemax>1000</valuemax><value>${decimal(n * 100, d)}</value>")
+    out.push("<name>Scale</name><valuemin>0</valuemin><valuemax>1000</valuemax><value>${scale_text(n, d)}</value>")
     out.push("</parameter><parameter><parameterid>center</parameterid><name>Center</name><value>")
     out.push("<horiz>0</horiz><vert>0</vert></value></parameter></effect></filter>")
 }
@@ -111,10 +180,12 @@ priv fn source_index(m: Media, row: Row, cut: Cut, target: Target) -> u64 {
 }
 
 priv fn xtrack(mut out: str, t: Timeline, l: Layout, row: Row, emitted: Vec<Row>,
-               target: Target, media_rates: Vec<(str, str)>, mut written: Vec<bool>) {
+               groups: LinkGroups, target: Target, options: Options,
+               media_rates: Vec<(str, str)>, mut written: Vec<bool>) fails { Error } {
     let lane = l.lanes[row.lane]
     let track = t.tracks[lane.track]
     let enabled = flag(track.enabled)
+    let track_enabled = if options.track_always_enabled { "TRUE" } else { enabled }
     let stereo = row.channels > 1 && target is .Premiere
     let label = if stereo { "Stereo" } else { "Mono" }
     if row.channels > 0 { out.push("<track premiereTrackType=\"$label\">\n") } else { out.push("<track>\n") }
@@ -124,10 +195,12 @@ priv fn xtrack(mut out: str, t: Timeline, l: Layout, row: Row, emitted: Vec<Row>
         let c = track.clips[cut.index]
         out.push("<clipitem id=\"${clip_id(row, i + 1)}\"")
         if row.channels > 0 && target is .Premiere {
-            let kind = if stereo { "stereo" } else { "mono" }
+            let ch = m.streams[cut.stream].channels
+            let kind = if ch == 1 { "mono" } else { "stereo" }
             out.push(" premiereChannelType=\"$kind\"")
         }
-        out.push("><masterclipid>masterclip-${cut.media}</masterclipid><name>${xml(c.name)}</name>")
+        let cname = if options.use_media_names { m.name.clone() } else { c.name.clone() }
+        out.push("><masterclipid>masterclip-${cut.media}</masterclipid><name>${xml(cname)}</name>")
         let (mrate, mcode) = media_rates[cut.media]
         out.push("<enabled>$enabled</enabled><duration>${m.end}</duration>$mrate<start>${cut.start}</start><end>${cut.end}</end>")
         out.push("<in>${cut.source}</in><out>${cut.source + cut.source_len}</out>")
@@ -136,16 +209,19 @@ priv fn xtrack(mut out: str, t: Timeline, l: Layout, row: Row, emitted: Vec<Row>
         out.push("<sourcetrack><mediatype>${media_kind(row)}</mediatype><trackindex>$index</trackindex></sourcetrack>")
         if row.channels == 0 && target is .Premiere { fit(mut out, t, m) }
         if row.channels == 2 && target is .Resolve { pan(mut out, row.channel) }
-        links(mut out, l, emitted, cut)
+        links(mut out, l, emitted, groups, cut)?
         out.push("</clipitem>\n")
+        check_out(out)?
     }
-    out.push("<enabled>$enabled</enabled><locked>FALSE</locked></track>\n")
+    out.push("<enabled>$track_enabled</enabled><locked>FALSE</locked></track>\n")
+    check_out(out)?
 }
 
 pub fn export_xmeml(t: Timeline, target: Target, options: Options) -> str fails { Error } {
-    let l = layout(t)?
+    let l = layout_with(t, options)?
     let rate = xrate(t.rate)?
-    let emitted = rows(l, target)?
+    let emitted = rows(t, l, target)?
+    let groups = build_link_groups(l, emitted)?
     let written = Vec.filled(l.media.len(), false)
     let version = match options.xmeml_version { .V4 => "4", .V5 => "5" }
     let zero = if t.drop_frame { "00:00:00;00" } else { "00:00:00:00" }
@@ -160,15 +236,17 @@ pub fn export_xmeml(t: Timeline, target: Target, options: Options) -> str fails 
             media_rates.push((mr, mc))
         }
     }
-    let out = "${XML_HEADER}<!DOCTYPE xmeml>\n<xmeml version=\"$version\"><sequence id=\"sequence-1\">\n"
+    let out = "${XML_HEADER}<!DOCTYPE xmeml>\n"
+    if !options.export_mark.is_empty() { out.push("<!-- ${options.export_mark} -->\n") }
+    out.push("<xmeml version=\"$version\"><sequence id=\"sequence-1\">\n")
     out.push("<name>${xml(t.name)}</name><duration>${l.end}</duration>$rate$code<media>\n")
     out.push("<video><format>${video_format(rate, t.width, t.height)}</format>\n")
     for row in emitted {
-        if row.channels == 0 { xtrack(mut out, t, l, row, emitted, target, media_rates, mut written) }
+        if row.channels == 0 { xtrack(mut out, t, l, row, emitted, groups, target, options, media_rates, mut written)? }
     }
     out.push("</video><audio><numOutputChannels>2</numOutputChannels><format>${audio_format(t.audio_rate)}</format>\n")
     for row in emitted {
-        if row.channels > 0 { xtrack(mut out, t, l, row, emitted, target, media_rates, mut written) }
+        if row.channels > 0 { xtrack(mut out, t, l, row, emitted, groups, target, options, media_rates, mut written)? }
     }
     out.push("</audio></media>\n")
     for i in 0..l.marks.len() {
@@ -176,7 +254,9 @@ pub fn export_xmeml(t: Timeline, target: Target, options: Options) -> str fails 
         let m = t.markers[i]
         let end = if a == b { -1i64 } else { b }
         out.push("<marker><comment>${xml(m.note)}</comment><name>${xml(m.name)}</name><in>$a</in><out>$end</out></marker>\n")
+        check_out(out)?
     }
     out.push("</sequence></xmeml>\n")
+    check_out(out)?
     out
 }

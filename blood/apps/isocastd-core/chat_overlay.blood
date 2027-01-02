@@ -91,7 +91,7 @@ priv fn chat_author_name(a: chat.Author) -> str {
     if a.display_name.is_empty() { chat.sanitize(a.login, 40) } else { chat.sanitize(a.display_name, 40) }
 }
 
-priv fn chat_lines_overlay(mut doc: typeset.Document, room: Room, ov: ChatOverlay, x: u32, y: u32) {
+priv fn chat_lines_overlay_with(mut doc: typeset.Document, mut pack: EmotePack, room: Room, ov: ChatOverlay, x: u32, y: u32, allow_emotes: bool) {
     if x >= doc.width || y >= doc.height { return }
     let style = ov.style
     let height = std.num.min(style.height, doc.height-y)
@@ -115,7 +115,7 @@ priv fn chat_lines_overlay(mut doc: typeset.Document, room: Room, ov: ChatOverla
             if !tag.is_empty() { spans.push(typeset.Span { text: tag, color: 0xa1a1aaffu32, weight: 600, size: tag_size }) }
         }
         spans.push(typeset.Span { text: "$name: ", color, weight: 700, size: style.size })
-        spans.push(typeset.Span { text: pm.text.clone(), size: style.size })
+        push_chat_body(mut spans, mut pack, room.emotes, pm, style.size, width.saturating_sub(pad * 2), height.saturating_sub(pad * 2), allow_emotes)
         doc.boxes.push(typeset.Paragraph {
             x, y, width, height, line_height: line, horizontal: style.align,
             max_lines: if style.pinned_only { 0u32 } else { 3u32 },
@@ -124,9 +124,15 @@ priv fn chat_lines_overlay(mut doc: typeset.Document, room: Room, ov: ChatOverla
         })
     }
     if style.pinned_only { return }
-    let page = ov.screen.newest(chat.Query { limit: count, include_events: false })
-    for i in 0..page.entries.len() {
-        let .Chat(m) = page.entries[i] else { continue }
+    let page = ov.screen.newest(chat.Query { limit: count, include_events: false, include_parts: allow_emotes })
+    // Allocate the emote slot/sprite budget newest-first (after the pinned banner)
+    // so older messages that fit_chat later drops cannot starve visible ones,
+    // then append paragraphs in oldest-first display order.
+    let rows: Vec<typeset.Paragraph> = []
+    let idx = page.entries.len()
+    while idx > 0 {
+        idx -= 1
+        let .Chat(m) = page.entries[idx] else { continue }
         let color = if style.colors { chat_color(m.author) } else { 0xffffffffu32 }
         let name = chat_author_name(m.author)
         let spans: Vec<typeset.Span> = []
@@ -135,17 +141,34 @@ priv fn chat_lines_overlay(mut doc: typeset.Document, room: Room, ov: ChatOverla
             if !tag.is_empty() { spans.push(typeset.Span { text: tag, color: 0xa1a1aaffu32, weight: 600, size: tag_size }) }
         }
         spans.push(typeset.Span { text: "$name: ", color, weight: 700, size: style.size })
-        spans.push(typeset.Span { text: m.text.clone(), size: style.size })
-        doc.boxes.push(typeset.Paragraph { x, y, width, height, line_height: line, horizontal: style.align, spans })
+        push_chat_body(mut spans, mut pack, room.emotes, m, style.size, width, height, allow_emotes)
+        rows.push(typeset.Paragraph { x, y, width, height, line_height: line, horizontal: style.align, spans })
+    }
+    let ri = rows.len()
+    while ri > 0 {
+        ri -= 1
+        if rows.try_remove(ri) is .Some(p) { doc.boxes.push(p) }
     }
 }
 
 priv fn chat_lines_for(mut doc: typeset.Document, room: Room, source: str, x: u32, y: u32) {
     if source.is_empty() { return }
+    let pack = EmotePack {}
     for ov in room.overlays {
-        if ov.id == source { chat_lines_overlay(mut doc, room, ov, x, y); return }
+        if ov.id == source { chat_lines_overlay_with(mut doc, mut pack, room, ov, x, y, false); return }
     }
 }
+
+// Match the live clip's per-overlay emote slot layout without copying or
+// drawing sprites, so snapshot_overlay text aligns and composed emotes show through.
+priv fn chat_lines_for_slots(mut doc: typeset.Document, room: Room, source: str, x: u32, y: u32) {
+    if source.is_empty() { return }
+    let pack = EmotePack { copy_pixels: false }
+    for ov in room.overlays {
+        if ov.id == source { chat_lines_overlay_with(mut doc, mut pack, room, ov, x, y, true); return }
+    }
+}
+
 
 // Chat paragraphs initially share the available rectangle and set a
 // minimum line height. Scene labels keep their own boxes (line_height 0).
@@ -205,12 +228,53 @@ priv fn fit_chat(mut doc: typeset.Document, metrics: typeset.Layout) {
 }
 
 priv fn rasterize_chat(doc: typeset.Document) -> typeset.Bitmap needs { typeset.Typeset } fails { typeset.Error } {
-    if !(doc.boxes.any { row => row.line_height != 0 }) { return typeset.Typeset.rasterize(doc)? }
-    let layout = typeset.Typeset.measure(doc)?
-    if layout.boxes.len() != doc.boxes.len() { fail .Backend }
-    let fitted = doc.clone()
-    fit_chat(mut fitted, layout)
-    typeset.Typeset.rasterize(fitted)?
+    rasterize_chat_with(doc, [])?
+}
+
+priv fn rasterize_chat_with(doc: typeset.Document, sprites: [EmoteSprite]) -> typeset.Bitmap needs { typeset.Typeset } fails { typeset.Error } {
+    let fitted = if !(doc.boxes.any { row => row.line_height != 0 }) {
+        doc.clone()
+    } else {
+        let layout = typeset.Typeset.measure(doc)?
+        if layout.boxes.len() != doc.boxes.len() { fail .Backend }
+        let copy = doc.clone()
+        fit_chat(mut copy, layout)
+        copy
+    }
+    let bitmap = if !sprites.is_empty() && doc_boxes_overlap(fitted) {
+        // Preserve paragraph draw order in combined documents so an earlier
+        // paragraph's sprite cannot paint over a later paragraph's text/banner.
+        fitted.validate()?
+        let stride = fitted.width * 4
+        let out = typeset.Bitmap {
+            width: fitted.width, height: fitted.height, stride,
+            pixels: Vec.zeroed_u8(stride.to_u64() * fitted.height.to_u64()),
+            layout: typeset.Layout {},
+        }
+        for p in fitted.boxes {
+            let bounds = p.bounds(fitted.width, fitted.height)?
+            let local = p.clone()
+            local.x = 0; local.y = 0; local.width = bounds.width; local.height = bounds.height
+            let sub = typeset.Typeset.rasterize(typeset.Document.single(bounds.width, bounds.height, move local))?
+            blit_emotes(mut sub, sprites)
+            composite_premul_bgra(mut out, sub, bounds.x, bounds.y)
+            for m in sub.layout.boxes { out.layout.boxes.push(m) }
+            for sl in sub.layout.slots {
+                out.layout.slots.push(typeset.Placement {
+                    id: sl.id,
+                    rect: typeset.Rect { x: bounds.x + sl.rect.x, y: bounds.y + sl.rect.y, width: sl.rect.width, height: sl.rect.height },
+                })
+            }
+        }
+        out
+    } else {
+        let bm = typeset.Typeset.rasterize(fitted)?
+        blit_emotes(mut bm, sprites)
+        bm
+    }
+    // Compositor Layer.surface expects straight-alpha BGRA8 (matching text_bank.blood).
+    unpremultiply_bitmap(mut bitmap)
+    bitmap
 }
 
 test "private channels do not paint; the moderated source bottom-aligns large names and pins on top" {
@@ -267,7 +331,7 @@ test "private channels do not paint; the moderated source bottom-aligns large na
 // Bounded paint queues across up to MAX_CHAT_SOURCES overlays. The control
 // task samples each moderated hub, the painter owns text shaping, and only
 // the media task ever leases or writes a surface.
-priv struct ChatDraw { slot: u64 = 0, version: u64, source: str, doc: typeset.Document }
+priv struct ChatDraw { slot: u64 = 0, version: u64, source: str, doc: typeset.Document, sprites: Vec<EmoteSprite> = [] }
 priv struct ChatPicture { slot: u64 = 0, version: u64, source: str, image: Option<typeset.Bitmap> }
 priv struct ChatPaint {
     jobs: std.sync.Channel<ChatDraw> = std.sync.Channel.new<ChatDraw>(8),
@@ -296,6 +360,7 @@ priv fn paint_floor_set(bus: ChatPaint, slot: u64, value: u64) {
     }
 }
 
+
 priv struct ChatSlot {
     source: str = "", frame: Option<frame.SurfaceDesc> = .None, generation: u32 = 0,
     slot: u16 = 0, version: u64 = 0, stale_ticks: i64 = 0,
@@ -315,7 +380,7 @@ priv fn paint_chat(bus: ChatPaint) needs { typeset.Typeset } {
     while (try bus.jobs.recv()) is .Ok(job) {
         if job.slot >= MAX_CHAT_SOURCES || job.version < paint_floor_get(bus, job.slot) { continue }
         let image: Option<typeset.Bitmap> = .None
-        if !job.doc.boxes.is_empty() && (try rasterize_chat(job.doc)) is .Ok(bitmap) {
+        if !job.doc.boxes.is_empty() && (try rasterize_chat_with(job.doc, job.sprites.view_of())) is .Ok(bitmap) {
             image = .Some(bitmap)
         }
         if job.version < paint_floor_get(bus, job.slot) { continue }
@@ -340,10 +405,11 @@ priv fn offer_chat(room: Room, bus: ChatPaint, mut last: ChatOffer) needs { Host
         let urgent = ov.paint_floor > last.sent[ov.slot]
         if !urgent && now < last.due[ov.slot] { continue }
         let doc = typeset.Document { width: ov.style.width, height: ov.style.height, boxes: [] }
+        let pack = EmotePack {}
         if doc.width.to_u64()*doc.height.to_u64() <= 4194304 {
-            chat_lines_overlay(mut doc, room, ov, 0, 0)
+            chat_lines_overlay_with(mut doc, mut pack, room, ov, 0, 0, true)
         }
-        let job = ChatDraw { slot: ov.slot, version: ov.paint, source: ov.id.clone(), doc }
+        let job = ChatDraw { slot: ov.slot, version: ov.paint, source: ov.id.clone(), doc, sprites: pack.sprites }
         if bus.jobs.try_send(job).is_ok() {
             last.sent[ov.slot] = ov.paint
             last.due[ov.slot] = now + 100000

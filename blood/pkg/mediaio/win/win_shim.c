@@ -719,6 +719,17 @@ int blood_mediaio_win_open_at(uint64_t owner, uint64_t dir_key, const uint8_t *p
     return done(child, 0);
 }
 
+/* Even with FILE_RENAME_POSIX_SEMANTICS, NTFS refuses to replace a target
+ * briefly opened without FILE_SHARE_DELETE (antivirus, search indexer, or an
+ * external reader). Retry only the rename of the already-flushed temp file for
+ * a short bounded window so callers stay responsive on real permission errors. */
+static int is_transient_rename_status(LONG st) {
+    return st == (LONG)0xC0000043L /* STATUS_SHARING_VIOLATION */
+        || st == (LONG)0xC0000054L /* STATUS_LOCK_VIOLATION */
+        || st == (LONG)0xC0000056L /* STATUS_DELETE_PENDING */
+        || st == (LONG)0xC0000022L /* STATUS_ACCESS_DENIED */;
+}
+
 static int win_atomic_at_impl(uint64_t dir_key, const uint8_t *p, size_t n,
                               const uint8_t *data, size_t size, uint32_t perm, int allow_replace) {
     if (perm > 0777) return BAD;
@@ -791,17 +802,32 @@ static int win_atomic_at_impl(uint64_t dir_key, const uint8_t *p, size_t n,
             if (!ri) {
                 rc = ERROR_NOT_ENOUGH_MEMORY;
             } else {
+                static const DWORD retry_ms[] = { 2, 4, 8, 12, 16, 20 };
                 ri->Flags = replace ? (NT_RENAME_REPLACE | NT_RENAME_POSIX) : 0;
                 ri->RootDirectory = ds->h;
                 ri->FileNameLength = (ULONG)(wlen * sizeof(WCHAR));
                 memcpy(ri->FileName, leaf, wlen * sizeof(WCHAR));
-                NT_IO_STATUS_BLOCK iosb = {0};
-                LONG st = set_fn(th, &iosb, ri, (ULONG)rbytes, NT_RENAME_CLASS_EX);
-                if (st == (LONG)0xC0000003L || st == (LONG)0xC000000DL || st == (LONG)0xC00000BBL
-                    || st == (LONG)0xC0000010L || st == (LONG)0xC0000002L) {
-                    ri->Flags = 0;
-                    ((unsigned char *)&ri->Flags)[0] = (unsigned char)(replace ? 1 : 0);
-                    st = set_fn(th, &iosb, ri, (ULONG)rbytes, NT_RENAME_CLASS_LEGACY);
+                ULONG rclass = NT_RENAME_CLASS_EX;
+                ULONGLONG t0 = 0;
+                LONG st = 0;
+                for (size_t attempt = 0; ; ++attempt) {
+                    NT_IO_STATUS_BLOCK iosb = {0};
+                    st = set_fn(th, &iosb, ri, (ULONG)rbytes, rclass);
+                    if (rclass == NT_RENAME_CLASS_EX &&
+                        (st == (LONG)0xC0000003L || st == (LONG)0xC000000DL || st == (LONG)0xC00000BBL
+                         || st == (LONG)0xC0000010L || st == (LONG)0xC0000002L)) {
+                        rclass = NT_RENAME_CLASS_LEGACY;
+                        ri->Flags = 0;
+                        ((unsigned char *)&ri->Flags)[0] = (unsigned char)(replace ? 1 : 0);
+                        iosb = (NT_IO_STATUS_BLOCK){0};
+                        st = set_fn(th, &iosb, ri, (ULONG)rbytes, rclass);
+                    }
+                    if (st >= 0 || !replace || !is_transient_rename_status(st) ||
+                        attempt >= sizeof(retry_ms) / sizeof(retry_ms[0])) break;
+                    ULONGLONG now = GetTickCount64();
+                    if (attempt == 0) t0 = now;
+                    else if (now - t0 >= 60ULL) break;
+                    Sleep(retry_ms[attempt]);
                 }
                 if (st < 0) rc = error(err_fn(st));
                 free(ri);

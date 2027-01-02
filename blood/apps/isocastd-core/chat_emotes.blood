@@ -1,0 +1,1308 @@
+namespace isocastd_core
+
+// Twitch static emote fetching, decoding, bounded caching and inline blitting
+// for the native chat overlay. All network I/O and image decoding run on
+// dedicated outbound workers; scaling and compositing run on the painter or
+// snapshot worker, never on the control or media threads.
+
+priv const TWITCH_EMOTE_HOST: str = "static-cdn.jtvnw.net"
+priv const TWITCH_EMOTE_BASE: str = "https://static-cdn.jtvnw.net"
+priv const EMOTE_MAX_ID_LEN: u64 = 100
+priv const EMOTE_MAX_BODY_BYTES: u64 = 262_144
+priv const EMOTE_MAX_DIM: u32 = 256
+priv const EMOTE_MAX_PIXELS: u64 = 65_536
+priv const EMOTE_MAX_CHUNKS: u64 = 1024
+priv const EMOTE_CONNECT_US: u64 = 3_000_000
+priv const EMOTE_TOTAL_US: u64 = 5_000_000
+priv const EMOTE_WORKERS: u64 = 4
+priv const EMOTE_MAX_CACHE_ENTRIES: u64 = 128
+priv const EMOTE_MAX_CACHE_BYTES: u64 = 4_194_304
+priv const EMOTE_MAX_FAILED: u64 = 256
+priv const EMOTE_FAIL_TTL_MS: u64 = 60_000
+priv const EMOTE_MAX_PER_MSG: u64 = 32
+priv const EMOTE_MAX_SLOTS_PER_DOC: u64 = 64
+priv const EMOTE_MAX_UNIQUE_PER_DOC: u64 = 32
+priv const EMOTE_MAX_DOC_BYTES: u64 = 2_097_152
+priv const EMOTE_DNS_TIMEOUT_MS: u64 = 3_000
+priv const EMOTE_DNS_TTL_MS: u64 = 300_000
+priv const EMOTE_DNS_FAIL_TTL_MS: u64 = 30_000
+
+@derive(Copy)
+priv struct EmoteDnsJob {
+    serial: u64, deadline_us: u64,
+}
+
+priv struct EmoteDnsReply {
+    serial: u64, addrs: Vec<str>,
+}
+
+priv struct EmoteDnsState {
+    addrs: Vec<str> = [], expires_ms: u64 = 0, fail_until_ms: u64 = 0,
+    serial: u64 = 0, seq: u64 = 0, deadline_ms: u64 = 0, inflight: bool = false,
+}
+
+priv struct EmotePipe {
+    jobs: std.sync.Channel<EmoteJob>,
+}
+
+priv struct EmoteJob {
+    slot: u64, key: str, base: str, id: str, scale: u8, allow_local: bool, addrs: Vec<str>,
+}
+
+// Tightly packed, top-down premultiplied BGRA8.
+priv struct EmoteImage {
+    width: u32, height: u32, bgra: Vec<u8>,
+}
+
+priv struct EmoteReply {
+    slot: u64, key: str, image: Option<EmoteImage>,
+}
+
+priv struct EmoteSprite {
+    id: u32, width: u32, height: u32, bgra: Vec<u8>,
+}
+
+priv struct EmotePack {
+    sprites: Vec<EmoteSprite> = [], bytes: u64 = 0, slots: u64 = 0, copy_pixels: bool = true,
+}
+
+priv struct EmoteEntry {
+    key: str, slot_id: u32, width: u32, height: u32, bgra: Vec<u8>, used: u64,
+}
+
+priv struct EmoteFail {
+    key: str, until_ms: u64,
+}
+
+priv struct EmoteCache {
+    entries: Vec<EmoteEntry> = [], bytes: u64 = 0,
+    inflight: Vec<str> = [], slot_busy: [bool; 4] = [false; 4],
+    failed: Vec<EmoteFail> = [], deferred: Vec<str> = [],
+    clock: u64 = 0, next_id: u32 = 1,
+    scanned_paint: u64 = 0, want_hash: u64 = 0, next_retry_ms: u64 = 0,
+    dns: EmoteDnsState = EmoteDnsState {},
+}
+
+// Matches Rust chat.js: /^[A-Za-z0-9_-]{1,100}$/.
+priv fn valid_twitch_emote_id(id: str) -> bool {
+    if id.is_empty() || id.len() > EMOTE_MAX_ID_LEN { return false }
+    for b in std.bytes.of_str(id) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+// Matches Rust chat.js: text_size > 36 picks 3.0, otherwise 2.0.
+priv fn emote_scale(text_size: u32) -> u8 {
+    if text_size > 36 { 3u8 } else { 2u8 }
+}
+
+priv fn emote_key(id: str, scale: u8) -> str {
+    "$scale:$id"
+}
+
+// Gated like chat_endpoint and kick_lookup_base: only a bare loopback HTTP(S)
+// origin is accepted as a test override, and an invalid override or a mocked
+// Twitch chat socket without an emote override disables fetching rather than
+// contacting the public CDN.
+priv fn twitch_emote_base(cfg: Settings) -> str {
+    if !cfg.twitch_emotes.is_empty() {
+        let t = web_target(cfg.twitch_emotes) ?? return ""
+        if !t.local || t.websocket || t.port == 0 || t.path != "/" { return "" }
+        return if t.secure { "https://${t.authority}" } else { "http://${t.authority}" }
+    }
+    if !cfg.twitch.is_empty() { return "" }
+    TWITCH_EMOTE_BASE
+}
+
+priv fn emote_url(base: str, id: str, scale: u8) -> Option<str> {
+    if base.is_empty() || !valid_twitch_emote_id(id) || (scale != 2 && scale != 3) { return .None }
+    let tag = if scale == 3 { "3.0" } else { "2.0" }
+    .Some("$base/emoticons/v2/$id/static/dark/$tag")
+}
+
+priv fn emote_target_allowed(target: WebTarget, allow_local: bool) -> bool {
+    if target.websocket || target.port == 0 { return false }
+    if target.local { return allow_local }
+    target.secure && target.host == TWITCH_EMOTE_HOST && target.port == 443
+}
+
+priv fn rgba_to_premul_bgra(src: [u8], w: u32, h: u32) -> Option<EmoteImage> {
+    if w == 0 || h == 0 || w > EMOTE_MAX_DIM || h > EMOTE_MAX_DIM { return .None }
+    let count = w.to_u64() * h.to_u64()
+    if count > EMOTE_MAX_PIXELS { return .None }
+    let need = count * 4
+    if src.len < need { return .None }
+    let bgra = Vec.zeroed_u8(need)
+    let dst = bgra.view_of_mut()
+    let i = 0u64
+    while i < need {
+        let r = src[i].to_u32()
+        let g = src[i + 1].to_u32()
+        let b = src[i + 2].to_u32()
+        let a = src[i + 3].to_u32()
+        if a == 255 {
+            dst[i] = b.to_u8()
+            dst[i + 1] = g.to_u8()
+            dst[i + 2] = r.to_u8()
+            dst[i + 3] = 255u8
+        } else if a != 0 {
+            dst[i] = ((b * a + 127) / 255).to_u8()
+            dst[i + 1] = ((g * a + 127) / 255).to_u8()
+            dst[i + 2] = ((r * a + 127) / 255).to_u8()
+            dst[i + 3] = a.to_u8()
+        }
+        i += 4
+    }
+    .Some(EmoteImage { width: w, height: h, bgra })
+}
+
+priv fn decode_emote_bytes(bytes: [u8]) -> Option<EmoteImage> {
+    if bytes.is_empty() || bytes.len > EMOTE_MAX_BODY_BYTES { return .None }
+    let caps = image.Caps { max_pixels: EMOTE_MAX_PIXELS, max_chunks: EMOTE_MAX_CHUNKS }
+    let hdr = image.inspect(bytes, caps) ?? return .None
+    if !(hdr.format is .Png | .Gif | .Webp) { return .None }
+    if hdr.w == 0 || hdr.h == 0 || hdr.w > EMOTE_MAX_DIM || hdr.h > EMOTE_MAX_DIM { return .None }
+    if hdr.w.to_u64() * hdr.h.to_u64() > EMOTE_MAX_PIXELS { return .None }
+    if hdr.format is .Gif {
+        // Animated emotes decode only their first frame.
+        let reader = image.gif_open(bytes, caps) ?? return .None
+        let step = image.gif_next(bytes, mut reader) ?? return .None
+        if step.is_none() { return .None }
+        let cur = reader.frame()
+        return rgba_to_premul_bgra(cur.pixels.view_of(), cur.w, cur.h)
+    }
+    let img = image.decode(bytes, caps) ?? return .None
+    rgba_to_premul_bgra(img.pixels.view_of(), img.w, img.h)
+}
+
+// One shared, single-slot resolver for the fixed CDN host (matching
+// publish_dns_worker) so the four emote fetch workers never call std.sys.Dns.
+// Unstarted cancelled/expired lookups are skipped before calling the OS; an
+// already-running OS lookup cannot be aborted mid-call and still finishes on join.
+priv fn emote_dns_eval(bus: Outbound, job: EmoteDnsJob, now_us: u64) -> Vec<str> needs { std.sys.Dns } {
+    if bus.emote_dns_active.load(.Acquire) != job.serial || now_us >= job.deadline_us { return [] }
+    let raw = std.sys.Dns.resolve(TWITCH_EMOTE_HOST) ?? return []
+    order_addresses(raw)
+}
+
+priv fn emote_dns_worker(bus: Outbound, wake: reactor.Waker)
+    needs { Host, std.sys.Dns, reactor.Reactor } {
+    while (try bus.emote_dns_jobs.recv()) is .Ok(job) {
+        if bus.emote_dns_jobs.is_closed() { return }
+        let addrs = emote_dns_eval(bus, job, micros())
+        if bus.emote_dns_done.try_send(EmoteDnsReply { serial: job.serial, addrs }).is_ok() {
+            reactor.Reactor.signal(wake) ?? ()
+        }
+    }
+}
+
+priv fn emote_dns_cancel(mut dns: EmoteDnsState, bus: Outbound) {
+    if dns.serial != 0 {
+        if bus.emote_dns_active.load(.Acquire) == dns.serial {
+            bus.emote_dns_active.store(0, .Release)
+        }
+        dns.serial = 0
+        dns.deadline_ms = 0
+    }
+}
+
+priv fn emote_dns_drain(mut dns: EmoteDnsState, bus: Outbound, now_ms: u64) -> bool {
+    let changed = false
+    // Enforce the 3 s lookup deadline before consuming any reply on this turn.
+    if dns.serial != 0 && now_ms >= dns.deadline_ms {
+        emote_dns_cancel(mut dns, bus)
+        dns.addrs.clear()
+        dns.expires_ms = 0
+        dns.fail_until_ms = now_ms.saturating_add(EMOTE_DNS_FAIL_TTL_MS)
+        changed = true
+    }
+    for _ in 0..4 {
+        let .Ok(reply) = bus.emote_dns_done.try_recv() else { break }
+        if dns.inflight {
+            dns.inflight = false
+            changed = true
+        }
+        if dns.serial == 0 || reply.serial != dns.serial { continue }
+        emote_dns_cancel(mut dns, bus)
+        if reply.addrs.is_empty() {
+            dns.addrs.clear()
+            dns.expires_ms = 0
+            dns.fail_until_ms = now_ms.saturating_add(EMOTE_DNS_FAIL_TTL_MS)
+        } else {
+            dns.addrs = order_addresses(reply.addrs)
+            dns.expires_ms = now_ms.saturating_add(EMOTE_DNS_TTL_MS)
+            dns.fail_until_ms = 0
+        }
+        changed = true
+    }
+    changed
+}
+
+priv fn emote_local_addrs(base: str) -> Vec<str> {
+    let t = web_target(base) ?? return []
+    if !t.local { return [] }
+    if t.host == "localhost" { ["127.0.0.1", "::1"] } else { [t.host.clone()] }
+}
+
+priv fn emote_fetch(bus: Outbound, wake: reactor.Waker, job: EmoteJob) -> Option<EmoteImage>
+    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.TlsRoots, std.sys.Fs } {
+    if job.addrs.is_empty() { return .None }
+    let url = emote_url(job.base, job.id, job.scale)?
+    let target = web_target(url) ?? return .None
+    if !emote_target_allowed(target, job.allow_local) { return .None }
+    let req = "GET ${target.path} HTTP/1.1\r\nHost: ${target.authority}\r\nAccept: image/png,image/gif,image/webp;q=0.8\r\nAccept-Encoding: identity\r\nUser-Agent: Isocast/$PRODUCT\r\nConnection: close\r\n\r\n"
+    let feed = feed_session(FeedJob {}) ?? return .None
+    let r = web_exchange_addrs(bus, wake, target, job.addrs.view_of(), req, mut feed,
+        micros(), EMOTE_CONNECT_US, EMOTE_TOTAL_US, EMOTE_MAX_BODY_BYTES) ?? return .None
+    // web_exchange_addrs stops immediately on 3xx without following Location.
+    if r.status != 200 { return .None }
+    decode_emote_bytes(r.body.view_of())
+}
+
+priv fn run_one_emote(bus: Outbound, wake: reactor.Waker, job: EmoteJob)
+    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.TlsRoots, std.sys.Fs } {
+    let slot = job.slot
+    let key = job.key.clone()
+    let image = if bus.uploads.is_closed() { Option<EmoteImage>.None } else { emote_fetch(bus, wake, job) }
+    if bus.emote_done.send(EmoteReply { slot, key, image }).is_ok() {
+        reactor.Reactor.signal(wake) ?? ()
+    }
+}
+
+// Start the next emote worker only after this slot receives its first job,
+// matching feed_worker so an idle daemon keeps a single parked receiver.
+priv fn emote_worker(bus: Outbound, wake: reactor.Waker, slot: u64)
+    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.TlsRoots, std.sys.Fs, std.tasks.Tasks } {
+    let pipes: [EmotePipe] = bus.emotes.view_of()
+    let first = pipes[slot].jobs.recv() ?? return
+    scope {
+        let next = fork { if slot + 1 < bus.emotes.len() { emote_worker(bus, wake, slot + 1) } }
+        run_one_emote(bus, wake, first)
+        while (try pipes[slot].jobs.recv()) is .Ok(job) { run_one_emote(bus, wake, job) }
+        next.join_ok()
+    }
+}
+
+priv fn emote_alloc_id(mut cache: EmoteCache) -> u32 {
+    loop {
+        let id = cache.next_id
+        cache.next_id = if id >= 4294967294u32 { 1u32 } else { id + 1 }
+        if !(cache.entries.any { e => e.slot_id == id }) { return id }
+    }
+}
+
+priv fn emote_defer(mut cache: EmoteCache, key: str) {
+    if cache.deferred.any({ k => k == key }) { return }
+    if cache.deferred.len() >= EMOTE_MAX_CACHE_ENTRIES {
+        let _ = cache.deferred.try_remove(0)
+    }
+    cache.deferred.push(key.clone())
+}
+
+priv fn emote_want_rank(want_keys: [str], key: str) -> u64 {
+    for i in 0..want_keys.len {
+        if want_keys[i] == key { return i }
+    }
+    std.u64.MAX
+}
+
+priv fn emote_want_hash(want_keys: [str]) -> u64 {
+    let h = std.hash.mix64(want_keys.len)
+    for k in want_keys {
+        h = std.hash.mix64(h ^ k.len())
+        h = std.hash.fnv1a_from(h, k)
+    }
+    h
+}
+
+priv fn emote_cache_insert(mut cache: EmoteCache, key: str, move img: EmoteImage) -> bool {
+    let empty: [str] = []
+    emote_cache_admit(mut cache, key, move img, empty)
+}
+
+// Admit `img` without ever evicting a higher-priority currently wanted entry.
+// Unwanted entries are evicted LRU-first; wanted entries are evicted only when
+// strictly lower priority (larger rank) than `key`, and are remembered in
+// `deferred` so an unchanged wanted set converges and goes idle.
+priv fn emote_cache_admit(mut cache: EmoteCache, key: str, move img: EmoteImage, want_keys: [str]) -> bool {
+    let size = img.bgra.len()
+    if img.width == 0 || img.height == 0 || size == 0 || size > EMOTE_MAX_CACHE_BYTES { return false }
+    if (cache.entries.find_index { e => e.key == key }) is .Some(old_idx) {
+        if cache.entries.try_remove(old_idx) is .Some(old) {
+            cache.bytes = cache.bytes.saturating_sub(old.bgra.len())
+        }
+    }
+    let my_rank = emote_want_rank(want_keys, key)
+    // Check atomically whether eligible victims can free enough room before evicting any.
+    let need_evict = cache.entries.len() >= EMOTE_MAX_CACHE_ENTRIES || cache.bytes + size > EMOTE_MAX_CACHE_BYTES
+    if need_evict && !want_keys.is_empty() {
+        let keep_count = 0u64
+        let keep_bytes = 0u64
+        for e in cache.entries {
+            let r = emote_want_rank(want_keys, e.key)
+            let eligible = r == std.u64.MAX || r > my_rank
+            if !eligible {
+                keep_count += 1
+                keep_bytes += e.bgra.len()
+            }
+        }
+        if keep_count >= EMOTE_MAX_CACHE_ENTRIES || keep_bytes + size > EMOTE_MAX_CACHE_BYTES {
+            if my_rank < std.u64.MAX { emote_defer(mut cache, key) }
+            return false
+        }
+    }
+    while !cache.entries.is_empty() &&
+        (cache.entries.len() >= EMOTE_MAX_CACHE_ENTRIES || cache.bytes + size > EMOTE_MAX_CACHE_BYTES) {
+        let found = false
+        let victim = 0u64
+        let v_rank = 0u64
+        let v_used = std.u64.MAX
+        for i in 0..cache.entries.len() {
+            let r = if want_keys.is_empty() { std.u64.MAX } else { emote_want_rank(want_keys, cache.entries[i].key) }
+            if !want_keys.is_empty() && r != std.u64.MAX && r <= my_rank { continue }
+            let u = cache.entries[i].used
+            let better = !found || r > v_rank || (r == v_rank && u < v_used)
+            if better { found = true; victim = i; v_rank = r; v_used = u }
+        }
+        if !found {
+            if my_rank < std.u64.MAX { emote_defer(mut cache, key) }
+            return false
+        }
+        if cache.entries.try_remove(victim) is .Some(old) {
+            cache.bytes = cache.bytes.saturating_sub(old.bgra.len())
+            if v_rank < std.u64.MAX { emote_defer(mut cache, old.key) }
+        } else { break }
+    }
+    if (cache.failed.find_index { f => f.key == key }) is .Some(fi) {
+        let _ = cache.failed.try_remove(fi)
+    }
+    if (cache.deferred.find_index { k => k == key }) is .Some(di) {
+        let _ = cache.deferred.try_remove(di)
+    }
+    cache.clock += 1
+    let slot_id = emote_alloc_id(mut cache)
+    cache.bytes += size
+    cache.entries.push(EmoteEntry { key: key.clone(), slot_id, width: img.width, height: img.height, bgra: img.bgra, used: cache.clock })
+    true
+}
+
+priv fn emote_cache_fail(mut cache: EmoteCache, key: str, now_ms: u64) {
+    let until_ms = now_ms.saturating_add(EMOTE_FAIL_TTL_MS)
+    if (cache.failed.find_index { f => f.key == key }) is .Some(i) {
+        cache.failed[i].until_ms = until_ms
+        return
+    }
+    while cache.failed.len() >= EMOTE_MAX_FAILED {
+        let victim = 0u64
+        for i in 1..cache.failed.len() {
+            if cache.failed[i].until_ms < cache.failed[victim].until_ms { victim = i }
+        }
+        let _ = cache.failed.try_remove(victim)
+    }
+    cache.failed.push(EmoteFail { key: key.clone(), until_ms })
+}
+
+priv fn emote_cache_purge_failed(mut cache: EmoteCache, now_ms: u64) {
+    let i = 0u64
+    while i < cache.failed.len() {
+        if cache.failed[i].until_ms <= now_ms {
+            let _ = cache.failed.try_remove(i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+priv fn emote_free_slot(cache: EmoteCache) -> Option<u64> {
+    for i in 0..EMOTE_WORKERS {
+        if !cache.slot_busy[i] { return .Some(i) }
+    }
+    .None
+}
+
+priv fn overlay_visible_count(ov: ChatOverlay) -> u64 {
+    let line = (ov.style.size * 132 + 99) / 100
+    if line == 0 || ov.style.width == 0 { return 0 }
+    std.num.min(ov.style.limit, (ov.style.height / line).to_u64())
+}
+
+priv struct EmoteWant {
+    id: str, scale: u8, key: str,
+}
+
+priv fn collect_msg_emotes(msg: chat.Message, scale: u8, ov_bit: u8,
+    mut want: Vec<EmoteWant>, mut want_keys: Vec<str>, mut want_mask: Vec<u8>) {
+    if !(msg.site is .Twitch) || msg.parts.is_empty() { return }
+    let seen = 0u64
+    for part in msg.parts {
+        if seen >= EMOTE_MAX_PER_MSG { return }
+        if part is .Emote { id, .. } && valid_twitch_emote_id(id) {
+            seen += 1
+            if (want.find_index { w => w.scale == scale && w.id == id }) is .Some(wi) {
+                want_mask[wi] = want_mask[wi] | ov_bit
+            } else if want.len() < EMOTE_MAX_CACHE_ENTRIES {
+                let key = emote_key(id, scale)
+                want_keys.push(key.clone())
+                want_mask.push(ov_bit)
+                want.push(EmoteWant { id: id.clone(), scale, key })
+            }
+        }
+    }
+}
+
+// Single pass over visible overlays: returns priority-ordered wanted emotes
+// (pinned first, then newest scrolling messages first) plus an overlay bitmask
+// so newly loaded emotes bump only matching overlays without re-reading hubs.
+priv fn scan_wanted_emotes(room: Room, mut want: Vec<EmoteWant>, mut want_keys: Vec<str>, mut want_mask: Vec<u8>) {
+    for oi in 0..room.overlays.len() {
+        let ov = room.overlays[oi]
+        let count = overlay_visible_count(ov)
+        if count == 0 { continue }
+        let bit = if oi < 8 { (1u8 << oi.to_u8()) } else { 0u8 }
+        let scale = emote_scale(ov.style.size)
+        if room.pinned is .Some(pm) && overlay_shows_pin(room, ov, pm) {
+            collect_msg_emotes(pm, scale, bit, mut want, mut want_keys, mut want_mask)
+        }
+        if ov.style.pinned_only { continue }
+        let page = ov.screen.newest(chat.Query { limit: count, include_events: false, include_parts: true })
+        let idx = page.entries.len()
+        while idx > 0 {
+            idx -= 1
+            if page.entries[idx] is .Chat(m) {
+                collect_msg_emotes(m, scale, bit, mut want, mut want_keys, mut want_mask)
+            }
+        }
+    }
+}
+
+priv fn min_nonzero(cur: u64, next: u64) -> u64 {
+    if next == 0 { return cur }
+    if cur == 0 || next < cur { next } else { cur }
+}
+
+priv fn pump_emotes(mut room: Room, cfg: Settings, bus: Outbound, now_ms: u64, now_us: u64) {
+    let dns_changed = emote_dns_drain(mut room.emotes.dns, bus, now_ms)
+    let replies: Vec<EmoteReply> = []
+    for _ in 0..32 {
+        let .Ok(reply) = bus.emote_done.try_recv() else { break }
+        if reply.slot < EMOTE_WORKERS { room.emotes.slot_busy[reply.slot] = false }
+        if (room.emotes.inflight.find_index { k => k == reply.key }) is .Some(i) {
+            let _ = room.emotes.inflight.try_remove(i)
+        }
+        replies.push(reply)
+    }
+    let drained = !replies.is_empty()
+    let demand_changed = room.emotes.scanned_paint != room.paint
+    let retry_due = room.emotes.next_retry_ms != 0 && now_ms >= room.emotes.next_retry_ms
+    if !demand_changed && !drained && !retry_due && !dns_changed { return }
+
+    if room.overlays.is_empty() {
+        emote_dns_cancel(mut room.emotes.dns, bus)
+        for reply in replies {
+            if reply.image.is_none() { emote_cache_fail(mut room.emotes, reply.key, now_ms) }
+        }
+        room.emotes.deferred.clear()
+        room.emotes.want_hash = 0
+        room.emotes.scanned_paint = room.paint
+        room.emotes.next_retry_ms = 0
+        return
+    }
+
+    let want: Vec<EmoteWant> = []
+    let want_keys: Vec<str> = []
+    let want_mask: Vec<u8> = []
+    scan_wanted_emotes(room, mut want, mut want_keys, mut want_mask)
+    let wh = emote_want_hash(want_keys.view_of())
+    if wh != room.emotes.want_hash {
+        room.emotes.want_hash = wh
+        room.emotes.deferred.clear()
+    }
+
+    let dirty_mask = 0u8
+    let ri = 0u64
+    while ri < replies.len() {
+        let .Some(reply) = replies.try_remove(0) else { break }
+        let key = reply.key
+        if reply.image is .Some(img) {
+            if emote_cache_admit(mut room.emotes, key, move img, want_keys.view_of()) {
+                let rank = emote_want_rank(want_keys.view_of(), key)
+                if rank < want_mask.len() { dirty_mask = dirty_mask | want_mask[rank] }
+            }
+        } else {
+            emote_cache_fail(mut room.emotes, key, now_ms)
+        }
+    }
+    if dirty_mask != 0 {
+        for oi in 0..room.overlays.len() {
+            if oi < 8 && (dirty_mask & (1u8 << oi.to_u8())) != 0 {
+                bump_overlay(mut room, oi, false)
+            }
+        }
+    }
+
+    let base = twitch_emote_base(cfg)
+    if base.is_empty() {
+        emote_dns_cancel(mut room.emotes.dns, bus)
+        room.emotes.scanned_paint = room.paint
+        room.emotes.next_retry_ms = 0
+        return
+    }
+    let allow_local = base != TWITCH_EMOTE_BASE
+    if allow_local { emote_dns_cancel(mut room.emotes.dns, bus) }
+
+    emote_cache_purge_failed(mut room.emotes, now_ms)
+    let pipes: [EmotePipe] = bus.emotes.view_of()
+    let next_retry = 0u64
+    let blocked = false
+    let higher_count = 0u64
+    let higher_bytes = 0u64
+    let addrs: Vec<str> = []
+    let addrs_checked = false
+    let need_dns = false
+    for w in want {
+        if (room.emotes.entries.find_index { e => e.key == w.key }) is .Some(ci) {
+            room.emotes.clock += 1
+            room.emotes.entries[ci].used = room.emotes.clock
+            higher_count += 1
+            higher_bytes += room.emotes.entries[ci].bgra.len()
+            continue
+        }
+        if room.emotes.inflight.any({ k => k == w.key }) { continue }
+        if room.emotes.deferred.any({ k => k == w.key }) { continue }
+        if higher_count >= EMOTE_MAX_CACHE_ENTRIES || higher_bytes >= EMOTE_MAX_CACHE_BYTES {
+            emote_defer(mut room.emotes, w.key)
+            continue
+        }
+        if (room.emotes.failed.find_index { f => f.key == w.key }) is .Some(fi) {
+            next_retry = min_nonzero(next_retry, room.emotes.failed[fi].until_ms)
+            continue
+        }
+        if !addrs_checked {
+            addrs_checked = true
+            if allow_local {
+                addrs = emote_local_addrs(base)
+            } else if !room.emotes.dns.addrs.is_empty() && now_ms < room.emotes.dns.expires_ms {
+                addrs = room.emotes.dns.addrs.clone()
+            } else {
+                need_dns = true
+            }
+        }
+        if addrs.is_empty() { continue }
+        let .Some(slot) = emote_free_slot(room.emotes) else { continue }
+        if slot >= pipes.len { break }
+        let job = EmoteJob {
+            slot, key: w.key.clone(), base: base.clone(), id: w.id.clone(),
+            scale: w.scale, allow_local, addrs: addrs.clone(),
+        }
+        match pipes[slot].jobs.try_send(job) {
+            .Ok(()) => {
+                room.emotes.slot_busy[slot] = true
+                room.emotes.inflight.push(w.key.clone())
+            },
+            .Err(.Full { .. }) => { blocked = true; break },
+            .Err(.Closed { .. }) => break,
+        }
+    }
+    if need_dns {
+        if now_ms < room.emotes.dns.fail_until_ms {
+            next_retry = min_nonzero(next_retry, room.emotes.dns.fail_until_ms)
+        } else if room.emotes.dns.serial != 0 {
+            next_retry = min_nonzero(next_retry, room.emotes.dns.deadline_ms)
+        } else if !room.emotes.dns.inflight {
+            room.emotes.dns.seq += 1
+            let serial = room.emotes.dns.seq
+            let deadline_us = now_us.saturating_add(EMOTE_CONNECT_US)
+            bus.emote_dns_active.store(serial, .Release)
+            match bus.emote_dns_jobs.try_send(EmoteDnsJob { serial, deadline_us }) {
+                .Ok(()) => {
+                    room.emotes.dns.inflight = true
+                    room.emotes.dns.serial = serial
+                    room.emotes.dns.deadline_ms = now_ms.saturating_add(EMOTE_DNS_TIMEOUT_MS)
+                    next_retry = min_nonzero(next_retry, room.emotes.dns.deadline_ms)
+                },
+                .Err(.Full { .. }) => { bus.emote_dns_active.store(0, .Release); blocked = true },
+                .Err(.Closed { .. }) => { bus.emote_dns_active.store(0, .Release) },
+            }
+        }
+    }
+    if !blocked { room.emotes.scanned_paint = room.paint }
+    room.emotes.next_retry_ms = next_retry
+}
+
+priv fn emote_slot_size(img_w: u32, img_h: u32, text_size: u32, inner_w: u32, inner_h: u32) -> (u32, u32) {
+    if img_w == 0 || img_h == 0 || text_size == 0 || inner_w == 0 || inner_h == 0 { return (0, 0) }
+    // Match Rust chat.css (height: 1.3em), keeping room for font descent on tight boxes.
+    let want_h = std.num.max(1u32, (text_size * 130 + 50) / 100)
+    let reserve = text_size / 3
+    let max_h = if inner_h > reserve { inner_h - reserve } else { inner_h }
+    let h = std.num.min(want_h, std.num.min(max_h, 512u32))
+    if h == 0 { return (0, 0) }
+    let raw_w = (img_w.to_u64() * h.to_u64() + img_h.to_u64() / 2) / img_h.to_u64()
+    let max_w = std.num.min(h.to_u64() * 4, inner_w.to_u64())
+    if max_w == 0 { return (0, 0) }
+    let w = std.num.clamp(raw_w, 1u64, max_w).to_u32()
+    (w, h)
+}
+
+priv fn emote_pack_add(mut pack: EmotePack, entry: EmoteEntry) -> bool {
+    if pack.sprites.any({ s => s.id == entry.slot_id }) { return true }
+    let size = entry.bgra.len()
+    if pack.sprites.len() >= EMOTE_MAX_UNIQUE_PER_DOC || pack.bytes + size > EMOTE_MAX_DOC_BYTES {
+        return false
+    }
+    pack.bytes += size
+    let bgra = if pack.copy_pixels { entry.bgra.clone() } else { [] }
+    pack.sprites.push(EmoteSprite {
+        id: entry.slot_id, width: entry.width, height: entry.height, bgra,
+    })
+    true
+}
+
+priv fn push_chat_body(mut spans: Vec<typeset.Span>, mut pack: EmotePack, cache: EmoteCache,
+    msg: chat.Message, size: u32, inner_w: u32, inner_h: u32, allow_emotes: bool) {
+    if !allow_emotes || !(msg.site is .Twitch) || msg.parts.is_empty() || cache.entries.is_empty() {
+        spans.push(typeset.Span { text: msg.text.clone(), size })
+        return
+    }
+    let scale = emote_scale(size)
+    let used = 0u64
+    let buf = ""
+    for part in msg.parts {
+        match part {
+            .Text(t) | .Mention(t) => buf.push(t),
+            .Emote { id, name } => {
+                let placed = false
+                if used < EMOTE_MAX_PER_MSG && pack.slots < EMOTE_MAX_SLOTS_PER_DOC && valid_twitch_emote_id(id) {
+                    let key = emote_key(id, scale)
+                    if (cache.entries.find_index { e => e.key == key }) is .Some(ci) {
+                        let entry = cache.entries[ci]
+                        let (sw, sh) = emote_slot_size(entry.width, entry.height, size, inner_w, inner_h)
+                        if sw > 0 && sh > 0 && emote_pack_add(mut pack, entry) {
+                            if !buf.is_empty() {
+                                spans.push(typeset.Span { text: buf.clone(), size })
+                                buf = ""
+                            }
+                            spans.push(typeset.Span {
+                                size, slot: .Some(typeset.Slot { id: entry.slot_id, width: sw, height: sh }),
+                            })
+                            pack.slots += 1
+                            used += 1
+                            placed = true
+                        }
+                    }
+                }
+                if !placed { buf.push(name) }
+            },
+        }
+    }
+    if !buf.is_empty() { spans.push(typeset.Span { text: buf, size }) }
+}
+
+priv fn emote_fit_rect(sw: u32, sh: u32, rw: u32, rh: u32) -> (u32, u32) {
+    if sw == 0 || sh == 0 || rw == 0 || rh == 0 { return (0, 0) }
+    let lhs = sw.to_u64() * rh.to_u64()
+    let rhs = rw.to_u64() * sh.to_u64()
+    if lhs >= rhs {
+        let h = std.num.clamp((sh.to_u64() * rw.to_u64() + sw.to_u64() / 2) / sw.to_u64(), 1u64, rh.to_u64())
+        (rw, h.to_u32())
+    } else {
+        let w = std.num.clamp((sw.to_u64() * rh.to_u64() + sh.to_u64() / 2) / sh.to_u64(), 1u64, rw.to_u64())
+        (w.to_u32(), rh)
+    }
+}
+
+priv fn sample_emote_box(src: [u8], sw: u64, sh: u64, x: u64, y: u64, dw: u64, dh: u64) -> (u32, u32, u32, u32) {
+    let x0 = (x * sw) / dw
+    let x1 = std.num.min(sw, std.num.max(x0 + 1, ((x + 1) * sw) / dw))
+    let y0 = (y * sh) / dh
+    let y1 = std.num.min(sh, std.num.max(y0 + 1, ((y + 1) * sh) / dh))
+    let sb = 0u64
+    let sg = 0u64
+    let sr = 0u64
+    let sa = 0u64
+    for sy in y0..y1 {
+        let row = sy * sw
+        for sx in x0..x1 {
+            let i = (row + sx) * 4
+            sb += src[i].to_u64()
+            sg += src[i + 1].to_u64()
+            sr += src[i + 2].to_u64()
+            sa += src[i + 3].to_u64()
+        }
+    }
+    let n = (x1 - x0) * (y1 - y0)
+    let half = n / 2
+    let a = ((sa + half) / n).to_u32()
+    (std.num.min(a, ((sb + half) / n).to_u32()),
+     std.num.min(a, ((sg + half) / n).to_u32()),
+     std.num.min(a, ((sr + half) / n).to_u32()), a)
+}
+
+priv fn sample_emote_bilinear(src: [u8], sw: u64, sh: u64, x: u64, y: u64, dw: u64, dh: u64) -> (u32, u32, u32, u32) {
+    let fx_num = (x * 2 + 1) * sw * 128
+    let fy_num = (y * 2 + 1) * sh * 128
+    let fx = if fx_num > dw * 128 { (fx_num - dw * 128) / dw } else { 0u64 }
+    let fy = if fy_num > dh * 128 { (fy_num - dh * 128) / dh } else { 0u64 }
+    let x0 = std.num.min(sw - 1, fx >> 8)
+    let y0 = std.num.min(sh - 1, fy >> 8)
+    let x1 = std.num.min(sw - 1, x0 + 1)
+    let y1 = std.num.min(sh - 1, y0 + 1)
+    let wx = if x0 == x1 { 0u64 } else { fx & 255 }
+    let wy = if y0 == y1 { 0u64 } else { fy & 255 }
+    let w00 = (256 - wx) * (256 - wy)
+    let w10 = wx * (256 - wy)
+    let w01 = (256 - wx) * wy
+    let w11 = wx * wy
+    let i00 = (y0 * sw + x0) * 4
+    let i10 = (y0 * sw + x1) * 4
+    let i01 = (y1 * sw + x0) * 4
+    let i11 = (y1 * sw + x1) * 4
+    let b = (src[i00].to_u64()*w00 + src[i10].to_u64()*w10 + src[i01].to_u64()*w01 + src[i11].to_u64()*w11 + 32768) >> 16
+    let g = (src[i00+1].to_u64()*w00 + src[i10+1].to_u64()*w10 + src[i01+1].to_u64()*w01 + src[i11+1].to_u64()*w11 + 32768) >> 16
+    let r = (src[i00+2].to_u64()*w00 + src[i10+2].to_u64()*w10 + src[i01+2].to_u64()*w01 + src[i11+2].to_u64()*w11 + 32768) >> 16
+    let a = ((src[i00+3].to_u64()*w00 + src[i10+3].to_u64()*w10 + src[i01+3].to_u64()*w01 + src[i11+3].to_u64()*w11 + 32768) >> 16).to_u32()
+    (std.num.min(a, b.to_u32()), std.num.min(a, g.to_u32()), std.num.min(a, r.to_u32()), a)
+}
+
+priv fn blit_emotes(mut bitmap: typeset.Bitmap, sprites: [EmoteSprite]) {
+    if sprites.is_empty() || bitmap.layout.slots.is_empty() { return }
+    let bw = bitmap.width.to_u64()
+    let bh = bitmap.height.to_u64()
+    let stride = bitmap.stride.to_u64()
+    if bw == 0 || bh == 0 || stride < bw * 4 || bitmap.pixels.len() < stride * bh { return }
+    let slots = bitmap.layout.slots.clone()
+    let dst = bitmap.pixels.view_of_mut()
+    for p in slots {
+        let .Some(si) = (sprites.find_index { s => s.id == p.id }) else { continue }
+        let sp = sprites[si]
+        let sw = sp.width.to_u64()
+        let sh = sp.height.to_u64()
+        if sw == 0 || sh == 0 || sp.bgra.len() < sw * sh * 4 { continue }
+        let (fw, fh) = emote_fit_rect(sp.width, sp.height, p.rect.width, p.rect.height)
+        if fw == 0 || fh == 0 { continue }
+        let dw = fw.to_u64()
+        let dh = fh.to_u64()
+        let ox = p.rect.x.to_u64() + (p.rect.width - fw).to_u64() / 2
+        let oy = p.rect.y.to_u64() + (p.rect.height - fh).to_u64() / 2
+        let exact = sw == dw && sh == dh
+        let use_box = !exact && (sw >= dw * 2 || sh >= dh * 2)
+        let src = sp.bgra.view_of()
+        for y in 0..dh {
+            let dy = oy + y
+            if dy >= bh { break }
+            let drow = dy * stride
+            for x in 0..dw {
+                let dx = ox + x
+                if dx >= bw { break }
+                let (sb, sg, sr, sa) = if exact {
+                    let i = (y * sw + x) * 4
+                    (src[i].to_u32(), src[i + 1].to_u32(), src[i + 2].to_u32(), src[i + 3].to_u32())
+                } else if use_box {
+                    sample_emote_box(src, sw, sh, x, y, dw, dh)
+                } else {
+                    sample_emote_bilinear(src, sw, sh, x, y, dw, dh)
+                }
+                if sa == 0 { continue }
+                let di = drow + dx * 4
+                if sa == 255 {
+                    dst[di] = sb.to_u8()
+                    dst[di + 1] = sg.to_u8()
+                    dst[di + 2] = sr.to_u8()
+                    dst[di + 3] = 255u8
+                } else {
+                    // Porter-Duff source-over on premultiplied BGRA8.
+                    let inv = 255u32 - sa
+                    let oa = std.num.min(255u32, sa + (dst[di + 3].to_u32() * inv + 127) / 255)
+                    dst[di] = std.num.min(oa, sb + (dst[di].to_u32() * inv + 127) / 255).to_u8()
+                    dst[di + 1] = std.num.min(oa, sg + (dst[di + 1].to_u32() * inv + 127) / 255).to_u8()
+                    dst[di + 2] = std.num.min(oa, sr + (dst[di + 2].to_u32() * inv + 127) / 255).to_u8()
+                    dst[di + 3] = oa.to_u8()
+                }
+            }
+        }
+    }
+}
+
+priv fn rects_overlap(a: typeset.Rect, b: typeset.Rect) -> bool {
+    a.x < b.x.saturating_add(b.width) && b.x < a.x.saturating_add(a.width) &&
+        a.y < b.y.saturating_add(b.height) && b.y < a.y.saturating_add(a.height)
+}
+
+priv fn doc_boxes_overlap(doc: typeset.Document) -> bool {
+    let n = doc.boxes.len()
+    if n <= 1 { return false }
+    for i in 0..n {
+        let .Ok(a) = (try doc.boxes[i].bounds(doc.width, doc.height)) else { continue }
+        for j in (i + 1)..n {
+            let .Ok(b) = (try doc.boxes[j].bounds(doc.width, doc.height)) else { continue }
+            if rects_overlap(a, b) { return true }
+        }
+    }
+    false
+}
+
+priv fn composite_premul_bgra(mut dst_bm: typeset.Bitmap, src_bm: typeset.Bitmap, ox: u32, oy: u32) {
+    let dw = dst_bm.width.to_u64()
+    let dh = dst_bm.height.to_u64()
+    let dstride = dst_bm.stride.to_u64()
+    let sw = src_bm.width.to_u64()
+    let sh = src_bm.height.to_u64()
+    let sstride = src_bm.stride.to_u64()
+    if dw == 0 || dh == 0 || sw == 0 || sh == 0 { return }
+    if dstride < dw * 4 || sstride < sw * 4 { return }
+    if dst_bm.pixels.len() < dstride * dh || src_bm.pixels.len() < sstride * sh { return }
+    let dst = dst_bm.pixels.view_of_mut()
+    let src = src_bm.pixels.view_of()
+    let x0 = ox.to_u64()
+    let y0 = oy.to_u64()
+    for y in 0..sh {
+        let dy = y0 + y
+        if dy >= dh { break }
+        let srow = y * sstride
+        let drow = dy * dstride
+        for x in 0..sw {
+            let dx = x0 + x
+            if dx >= dw { break }
+            let si = srow + x * 4
+            let sa = src[si + 3].to_u32()
+            if sa == 0 { continue }
+            let di = drow + dx * 4
+            if sa == 255 {
+                dst[di] = src[si]; dst[di + 1] = src[si + 1]; dst[di + 2] = src[si + 2]; dst[di + 3] = 255u8
+            } else {
+                let inv = 255u32 - sa
+                let oa = std.num.min(255u32, sa + (dst[di + 3].to_u32() * inv + 127) / 255)
+                dst[di] = std.num.min(oa, src[si].to_u32() + (dst[di].to_u32() * inv + 127) / 255).to_u8()
+                dst[di + 1] = std.num.min(oa, src[si + 1].to_u32() + (dst[di + 1].to_u32() * inv + 127) / 255).to_u8()
+                dst[di + 2] = std.num.min(oa, src[si + 2].to_u32() + (dst[di + 2].to_u32() * inv + 127) / 255).to_u8()
+                dst[di + 3] = oa.to_u8()
+            }
+        }
+    }
+}
+
+priv fn unpremultiply_bitmap(mut bm: typeset.Bitmap) {
+    let row = bm.width.to_u64() * 4
+    let stride = bm.stride.to_u64()
+    let h = bm.height.to_u64()
+    if row == 0 || h == 0 || stride < row || bm.pixels.len() < stride * h { return }
+    if stride == row {
+        unpremultiply_bgra(mut bm.pixels.view_of_mut())
+        return
+    }
+    let view = bm.pixels.view_of_mut()
+    for y in 0..h {
+        let off = y * stride
+        unpremultiply_bgra(mut view[off..off + row])
+    }
+}
+
+priv fn emote_test_cfg(twitch: str, twitch_emotes: str) -> Settings {
+    Settings {
+        os: "linux", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+        service: "", plugins: "", file_keys: true, report_to: "",
+        twitch: twitch.clone(), twitch_emotes: twitch_emotes.clone(), youtube: "", kick: "",
+        stalled: "", no_picture: false, gpu_fault: "", screen_script: "",
+        socket: "", setup: "", cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false,
+    }
+}
+
+test "twitch emote ids, scales, URLs and loopback override gating" {
+    assert valid_twitch_emote_id("25")
+    assert valid_twitch_emote_id("emotesv2_abc-XYZ_09")
+    let max_id = ""
+    for _ in 0..100 { max_id.push("a") }
+    assert valid_twitch_emote_id(max_id)
+    max_id.push("a")
+    assert !valid_twitch_emote_id(max_id)
+    for bad in ["", "../25", "25/../../x", "25?a=1", "25#x", "a b", "a.b", "a%2fb", "x\"y"] {
+        assert !valid_twitch_emote_id(bad)
+        assert emote_url(TWITCH_EMOTE_BASE, bad, 2).is_none()
+    }
+    assert emote_scale(8) == 2 && emote_scale(36) == 2 && emote_scale(37) == 3 && emote_scale(96) == 3
+    assert emote_url(TWITCH_EMOTE_BASE, "25", 2) == .Some("https://static-cdn.jtvnw.net/emoticons/v2/25/static/dark/2.0")
+    assert emote_url(TWITCH_EMOTE_BASE, "25", 3) == .Some("https://static-cdn.jtvnw.net/emoticons/v2/25/static/dark/3.0")
+    assert emote_url(TWITCH_EMOTE_BASE, "25", 1).is_none()
+    assert twitch_emote_base(emote_test_cfg("", "")) == TWITCH_EMOTE_BASE
+    // Mocked Twitch chat without an explicit emote override must never hit the public CDN.
+    assert twitch_emote_base(emote_test_cfg("ws://127.0.0.1:9999", "")) == ""
+    assert twitch_emote_base(emote_test_cfg("ws://127.0.0.1:9999", "http://127.0.0.1:8123")) == "http://127.0.0.1:8123"
+    assert twitch_emote_base(emote_test_cfg("", "http://[::1]:8123/")) == "http://[::1]:8123"
+    assert twitch_emote_base(emote_test_cfg("", "https://localhost:8443")) == "https://localhost:8443"
+    for bad_base in ["https://example.com", "http://127.0.0.1.evil:80", "ws://127.0.0.1:8123",
+        "http://127.0.0.1:8123/sub", "http://127.0.0.1:8123/?a=1", "http://u@127.0.0.1:8123",
+        "http://127.0.0.1:0", "not-a-url"] {
+        assert twitch_emote_base(emote_test_cfg("", bad_base)) == ""
+    }
+    assert emote_target_allowed(web_target("https://static-cdn.jtvnw.net/emoticons/v2/25/static/dark/2.0")?, false)
+    assert !emote_target_allowed(web_target("https://static-cdn.jtvnw.net:8443/emoticons/v2/25/static/dark/2.0")?, false)
+    assert !emote_target_allowed(web_target("https://other.jtvnw.net/emoticons/v2/25/static/dark/2.0")?, false)
+    assert !emote_target_allowed(web_target("http://127.0.0.1:8123/emoticons/v2/25/static/dark/2.0")?, false)
+    assert emote_target_allowed(web_target("http://127.0.0.1:8123/emoticons/v2/25/static/dark/2.0")?, true)
+}
+
+test "emote decoding premultiplies PNG, takes first GIF frame and rejects oversized or invalid inputs" {
+    let png_2x1: [u8; 74] = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0, 244, 34, 127, 138,
+        0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 56, 145, 98, 212, 192, 37, 34, 199, 0, 0, 13, 81, 2, 27, 178, 71, 35, 53,
+        0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]
+    let img = decode_emote_bytes(png_2x1) ?? fail fault("expected valid PNG")
+    assert img.width == 2 && img.height == 1 && img.bgra.len() == 8
+    // RGBA(200, 100, 50, 128) -> premul BGRA(25, 50, 100, 128); RGBA(10, 20, 30, 0) -> (0, 0, 0, 0)
+    assert img.bgra[0] == 25 && img.bgra[1] == 50 && img.bgra[2] == 100 && img.bgra[3] == 128
+    assert img.bgra[4] == 0 && img.bgra[5] == 0 && img.bgra[6] == 0 && img.bgra[7] == 0
+    let gif_2f: [u8; 66] = [
+        71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 128, 0, 0, 255, 0, 0, 0, 0, 255,
+        33, 249, 4, 0, 5, 0, 0, 0, 44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 68, 1, 0,
+        33, 249, 4, 0, 5, 0, 0, 0, 44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 76, 1, 0, 59,
+    ]
+    let g = decode_emote_bytes(gif_2f) ?? fail fault("expected valid GIF")
+    assert g.width == 1 && g.height == 1
+    // Frame 0 is red (BGRA 0, 0, 255, 255), not frame 1 blue.
+    assert g.bgra[0] == 0 && g.bgra[1] == 0 && g.bgra[2] == 255 && g.bgra[3] == 255
+    let png_257x1: [u8; 74] = [
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 1, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 222, 155, 27, 73,
+        0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 96, 24, 5, 163, 96, 20, 140, 104, 0, 0, 4, 5, 0, 1, 77, 230, 193, 241,
+        0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ]
+    assert decode_emote_bytes(png_257x1).is_none()
+    assert decode_emote_bytes([]).is_none()
+    assert decode_emote_bytes("not an image").is_none()
+    assert decode_emote_bytes("P6\n1 1\n255\n\x00\x00\x00").is_none()
+    let huge = Vec.zeroed_u8(EMOTE_MAX_BODY_BYTES + 1)
+    assert decode_emote_bytes(huge.view_of()).is_none()
+}
+
+test "emote cache bounds, fallback spans and premultiplied blitting" {
+    let cache = EmoteCache {}
+    for i in 0..(EMOTE_MAX_CACHE_ENTRIES + 10) {
+        assert emote_cache_insert(mut cache, "2:e$i", EmoteImage { width: 1, height: 1, bgra: [0, 255, 0, 255] })
+    }
+    assert cache.entries.len() == EMOTE_MAX_CACHE_ENTRIES && cache.bytes == EMOTE_MAX_CACHE_ENTRIES * 4
+    assert !(cache.entries.any { e => e.key == "2:e0" })
+    assert cache.entries.any({ e => e.key == "2:e137" })
+    // Byte cap evicts older entries when inserting 256x256 (256 KiB) images.
+    for i in 0..20 {
+        assert emote_cache_insert(mut cache, "2:big$i", EmoteImage { width: 256, height: 256, bgra: Vec.zeroed_u8(262_144) })
+    }
+    assert cache.bytes <= EMOTE_MAX_CACHE_BYTES && cache.entries.len() == 16
+    // Negative cache is bounded and expires after TTL.
+    for i in 0..(EMOTE_MAX_FAILED + 20) {
+        emote_cache_fail(mut cache, "2:f$i", 1000 + i)
+    }
+    assert cache.failed.len() == EMOTE_MAX_FAILED
+    emote_cache_purge_failed(mut cache, 1000 + EMOTE_MAX_FAILED + 20 + EMOTE_FAIL_TTL_MS)
+    assert cache.failed.is_empty()
+
+    // Fallback text when uncached, invalid id or non-Twitch; inline slot when cached.
+    let small = EmoteCache {}
+    assert emote_cache_insert(mut small, "2:25", EmoteImage { width: 2, height: 2, bgra: [
+        0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+    ] })
+    let msg = chat.Message {
+        site: .Twitch, channel: "one", id: "m1", author: chat.Author { id: "u" },
+        text: "hi Kappa Pog bad",
+        parts: [
+            .Text("hi "), .Emote { id: "25", name: "Kappa" }, .Text(" "),
+            .Emote { id: "99", name: "Pog" }, .Text(" "),
+            .Emote { id: "../x", name: "bad" },
+        ],
+    }
+    let spans: Vec<typeset.Span> = []
+    let pack = EmotePack {}
+    push_chat_body(mut spans, mut pack, small, msg, 28, 400, 200, true)
+    assert spans.len() == 3 && spans[0].text == "hi " && spans[1].slot.is_some() && spans[2].text == " Pog bad"
+    assert pack.sprites.len() == 1 && pack.slots == 1
+    let kick_msg = chat.Message { site: .Kick, ..msg.clone() }
+    let kspans: Vec<typeset.Span> = []
+    let kpack = EmotePack {}
+    push_chat_body(mut kspans, mut kpack, small, kick_msg, 28, 400, 200, true)
+    assert kspans.len() == 1 && kspans[0].text == "hi Kappa Pog bad" && kpack.sprites.is_empty()
+
+    // Source-over blit onto a semi-transparent background and clipped edge.
+    let bm = typeset.Bitmap {
+        width: 4, height: 4, stride: 16, pixels: Vec.filled(64, 0u8),
+        layout: typeset.Layout { slots: [
+            typeset.Placement { id: 7, rect: typeset.Rect { x: 1, y: 1, width: 2, height: 2 } },
+            typeset.Placement { id: 7, rect: typeset.Rect { x: 3, y: 3, width: 4, height: 4 } },
+        ] },
+    }
+    // Fill (1,1) with opaque blue BGRA(255, 0, 0, 255).
+    let p11 = (1 * 4 + 1) * 4
+    bm.pixels[p11] = 255; bm.pixels[p11 + 3] = 255
+    let sp = EmoteSprite { id: 7, width: 1, height: 1, bgra: [0, 128, 0, 128] }
+    blit_emotes(mut bm, [sp])
+    assert bm.pixels[p11] == 127 && bm.pixels[p11 + 1] == 128 && bm.pixels[p11 + 2] == 0 && bm.pixels[p11 + 3] == 255
+    let p33 = (3 * 4 + 3) * 4
+    assert bm.pixels[p33] == 0 && bm.pixels[p33 + 1] == 128 && bm.pixels[p33 + 3] == 128
+    assert bm.pixels[0] == 0 && bm.pixels[3] == 0
+}
+
+test "pump_emotes fetches only visible Twitch overlay emotes and caps concurrency" {
+    let bus = outbound()
+    defer free_outbound(move bus)
+    let room = Room {
+        overlays: [
+            ChatOverlay { id: "tw", slot: 0, style: ChatStyle { width: 400, height: 240, size: 28 },
+                targets: [ChatTarget { site: "twitch", channel: "one", eventsub: false }] },
+            ChatOverlay { id: "kk", slot: 1, style: ChatStyle { width: 400, height: 240, size: 28 },
+                targets: [ChatTarget { site: "kick", channel: "two", eventsub: false }] },
+        ],
+    }
+    let parts: Vec<chat.Part> = []
+    let body = ""
+    for i in 0..6 {
+        if i > 0 { body.push(" "); parts.push(.Text(" ")) }
+        let n = "E$i"
+        body.push(n)
+        parts.push(.Emote { id: "id$i", name: n })
+    }
+    let ev = chat.Event.Chat(chat.Message {
+        site: .Twitch, channel: "one", id: "1", text: body, parts,
+        author: chat.Author { id: "u", display_name: "ann" },
+    })
+    // Private feed message must not trigger fetches.
+    insert_chat(mut room, ChatLink { site: "twitch", channel: "one", overlay: false }, ev, 10, false)
+    let cfg = emote_test_cfg("ws://127.0.0.1:9001", "http://127.0.0.1:9002")
+    pump_emotes(mut room, cfg, bus, 10, 10_000)
+    assert room.emotes.inflight.is_empty()
+    // Overlay message with mocked chat and no emote override must not fetch.
+    insert_chat(mut room, ChatLink { site: "twitch", channel: "one", overlay: true }, ev, 11, false)
+    pump_emotes(mut room, emote_test_cfg("ws://127.0.0.1:9001", ""), bus, 11, 11_000)
+    assert room.emotes.inflight.is_empty()
+    // With loopback override, at most EMOTE_WORKERS (4) start at once.
+    bump_overlay(mut room, 0, false)
+    let tw_before = room.overlays[0].paint
+    let kk_before = room.overlays[1].paint
+    pump_emotes(mut room, cfg, bus, 12, 12_000)
+    assert room.emotes.inflight.len() == EMOTE_WORKERS
+    // Completing slot 0 bumps only the Twitch overlay and dispatches the 5th emote.
+    let pipes: [EmotePipe] = bus.emotes.view_of()
+    let .Ok(j0) = pipes[0].jobs.try_recv() else { fail fault("expected job on slot 0") }
+    assert bus.emote_done.try_send(EmoteReply {
+        slot: 0, key: j0.key, image: .Some(EmoteImage { width: 1, height: 1, bgra: [0, 255, 0, 255] }),
+    }).is_ok()
+    pump_emotes(mut room, cfg, bus, 13, 13_000)
+    assert room.overlays[0].paint > tw_before && room.overlays[1].paint == kk_before
+    assert room.emotes.entries.len() == 1 && room.emotes.inflight.len() == EMOTE_WORKERS
+}
+
+priv fn drain_fake_emotes(mut room: Room, cfg: Settings, bus: Outbound, w: u32, h: u32,
+    mut now_ms: u64, max_steps: u64) -> u64 {
+    let fetched = 0u64
+    let pipes: [EmotePipe] = bus.emotes.view_of()
+    let bytes = w.to_u64() * h.to_u64() * 4
+    for _ in 0..max_steps {
+        pump_emotes(mut room, cfg, bus, now_ms, now_ms * 1000)
+        now_ms += 1
+        let any = false
+        for slot in 0..EMOTE_WORKERS {
+            if pipes[slot].jobs.try_recv() is .Ok(j) {
+                any = true
+                fetched += 1
+                let img = EmoteImage { width: w, height: h, bgra: Vec.zeroed_u8(bytes) }
+                assert bus.emote_done.try_send(EmoteReply { slot, key: j.key, image: .Some(img) }).is_ok()
+            }
+        }
+        if !any && room.emotes.inflight.is_empty() { break }
+    }
+    fetched
+}
+
+priv fn push_emote_msg(mut room: Room, mid: str, ids: [str], now_ms: u64) {
+    let parts: Vec<chat.Part> = []
+    let body = ""
+    for i in 0..ids.len {
+        if i > 0 { body.push(" "); parts.push(.Text(" ")) }
+        let n = "E$i"
+        body.push(n)
+        parts.push(.Emote { id: ids[i].clone(), name: n })
+    }
+    let ev = chat.Event.Chat(chat.Message {
+        site: .Twitch, channel: "one", id: mid.clone(), text: body, parts,
+        author: chat.Author { id: "u", display_name: "ann" },
+    })
+    insert_chat(mut room, ChatLink { site: "twitch", channel: "one", overlay: true }, ev, now_ms, false)
+}
+
+test "over-capacity fixed emote sets converge and go idle while newer priority displaces old" {
+    let cfg = emote_test_cfg("ws://127.0.0.1:9001", "http://127.0.0.1:9002")
+    // Case A: 17 distinct 256x256 images in one message (16 fit in 4 MiB).
+    {
+        let bus = outbound()
+        defer free_outbound(move bus)
+        let room = Room { overlays: [
+            ChatOverlay { id: "tw", slot: 0, style: ChatStyle { width: 480, height: 720, size: 28 },
+                targets: [ChatTarget { site: "twitch", channel: "one", eventsub: false }] },
+        ] }
+        let ids: Vec<str> = []
+        for i in 0..17 { ids.push("b$i") }
+        push_emote_msg(mut room, "m1", ids.view_of(), 1)
+        let now = 10u64
+        let fetched = drain_fake_emotes(mut room, cfg, bus, 256, 256, mut now, 64)
+        assert fetched <= 17 && room.emotes.inflight.is_empty()
+        assert room.emotes.entries.len() == 16 && room.emotes.bytes <= EMOTE_MAX_CACHE_BYTES
+        assert room.emotes.entries.any({ e => e.key == "2:b0" })
+        assert !(room.emotes.entries.any { e => e.key == "2:b16" })
+        let paint_idle = room.paint
+        let extra = drain_fake_emotes(mut room, cfg, bus, 256, 256, mut now, 16)
+        assert extra == 0 && room.paint == paint_idle
+        // A new higher-priority message displaces the lowest-priority resident (b15) and goes idle.
+        push_emote_msg(mut room, "m2", ["fresh"], now)
+        let f2 = drain_fake_emotes(mut room, cfg, bus, 256, 256, mut now, 16)
+        assert f2 == 1 && room.emotes.inflight.is_empty()
+        assert room.emotes.entries.len() == 16 && room.emotes.bytes <= EMOTE_MAX_CACHE_BYTES
+        assert room.emotes.entries.any({ e => e.key == "2:fresh" })
+        assert !(room.emotes.entries.any { e => e.key == "2:b15" })
+        let p2 = room.paint
+        assert drain_fake_emotes(mut room, cfg, bus, 256, 256, mut now, 16) == 0 && room.paint == p2
+    }
+    // Case B: 84 distinct 112x112 images across 3 messages (83 fit in 4 MiB).
+    {
+        let bus = outbound()
+        defer free_outbound(move bus)
+        let room = Room { overlays: [
+            ChatOverlay { id: "tw", slot: 0, style: ChatStyle { width: 480, height: 720, size: 40 },
+                targets: [ChatTarget { site: "twitch", channel: "one", eventsub: false }] },
+        ] }
+        for g in 0..3 {
+            let ids: Vec<str> = []
+            for j in 0..28 { ids.push("k${g * 28 + j}") }
+            push_emote_msg(mut room, "g$g", ids.view_of(), 1 + g)
+        }
+        let now = 100u64
+        let fetched = drain_fake_emotes(mut room, cfg, bus, 112, 112, mut now, 200)
+        assert fetched <= 84 && room.emotes.inflight.is_empty()
+        assert room.emotes.entries.len() == 83 && room.emotes.bytes <= EMOTE_MAX_CACHE_BYTES
+        // Newest message (g2: k56..k83) is retained; lowest-priority (g0's last, k27) is deferred.
+        assert room.emotes.entries.any({ e => e.key == "3:k56" })
+        assert !(room.emotes.entries.any { e => e.key == "3:k27" })
+        let paint_idle = room.paint
+        assert drain_fake_emotes(mut room, cfg, bus, 112, 112, mut now, 16) == 0 && room.paint == paint_idle
+        // Unrelated plain-text message leaves wanted set identical -> still 0 refetches.
+        let plain = chat.Event.Chat(chat.Message {
+            site: .Twitch, channel: "one", id: "pt", text: "hello",
+            author: chat.Author { id: "u", display_name: "ann" },
+        })
+        insert_chat(mut room, ChatLink { site: "twitch", channel: "one", overlay: true }, plain, now, false)
+        assert drain_fake_emotes(mut room, cfg, bus, 112, 112, mut now, 8) == 0
+    }
+}
+
+test "scrolling emote slot budget allocates newest-first, draw order and unpremultiply stay exact" {
+    let room = Room { overlays: [
+        ChatOverlay { id: "tw", slot: 0, style: ChatStyle { width: 96, height: 120, size: 28 },
+            targets: [ChatTarget { site: "twitch", channel: "one", eventsub: false }] },
+    ] }
+    assert emote_cache_insert(mut room.emotes, "2:25", EmoteImage { width: 4, height: 4, bgra: Vec.filled(64, 255u8) })
+    let many: Vec<str> = []
+    for _ in 0..32 { many.push("25") }
+    push_emote_msg(mut room, "old1", many.view_of(), 1)
+    push_emote_msg(mut room, "old2", many.view_of(), 2)
+    push_emote_msg(mut room, "new", ["25"], 3)
+    let doc = typeset.Document { width: 96, height: 120, boxes: [] }
+    let pack = EmotePack {}
+    chat_lines_overlay_with(mut doc, mut pack, room, room.overlays[0], 0, 0, true)
+    assert doc.boxes.len() == 3 && pack.slots == EMOTE_MAX_SLOTS_PER_DOC
+    // Newest paragraph (index 2, display order) got its slot; oldest (index 0) lost 1 slot to text.
+    let newest_slots = doc.boxes[2].spans.count { sp => sp.slot.is_some() }
+    let mid_slots = doc.boxes[1].spans.count { sp => sp.slot.is_some() }
+    let oldest_slots = doc.boxes[0].spans.count { sp => sp.slot.is_some() }
+    assert newest_slots == 1 && mid_slots == 32 && oldest_slots == 31
+    let sdoc = typeset.Document { width: 96, height: 120, boxes: [] }
+    let spack = EmotePack { copy_pixels: false }
+    chat_lines_overlay_with(mut sdoc, mut spack, room, room.overlays[0], 0, 0, true)
+    assert sdoc.dirty_hash() == doc.dirty_hash() && spack.slots == pack.slots && spack.bytes == pack.bytes
+    assert spack.sprites.len() == 1 && spack.sprites[0].bgra.is_empty()
+
+    // Overlap detection and draw-order compositing: later opaque banner covers earlier sprite.
+    let odoc = typeset.Document { width: 10, height: 10, boxes: [
+        typeset.Paragraph { x: 0, y: 0, width: 6, height: 6, spans: [] },
+        typeset.Paragraph { x: 4, y: 4, width: 6, height: 6, spans: [] },
+    ] }
+    assert doc_boxes_overlap(odoc)
+    odoc.boxes[1].x = 6
+    assert !doc_boxes_overlap(odoc)
+    let base_bm = typeset.Bitmap { width: 2, height: 2, stride: 8, pixels: Vec.filled(16, 0u8), layout: typeset.Layout {} }
+    let first = typeset.Bitmap { width: 2, height: 2, stride: 8, pixels: [0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255], layout: typeset.Layout {} }
+    let second = typeset.Bitmap { width: 1, height: 1, stride: 4, pixels: [255, 0, 0, 255], layout: typeset.Layout {} }
+    composite_premul_bgra(mut base_bm, first, 0, 0)
+    composite_premul_bgra(mut base_bm, second, 1, 1)
+    assert base_bm.pixels[0] == 0 && base_bm.pixels[2] == 255
+    assert base_bm.pixels[12] == 255 && base_bm.pixels[14] == 0
+
+    // Half-alpha premultiplied BGRA(0, 128, 0, 128) unpremultiplies to straight BGRA(0, 255, 0, 128).
+    let half = typeset.Bitmap { width: 1, height: 1, stride: 4, pixels: [0, 128, 0, 128], layout: typeset.Layout {} }
+    unpremultiply_bitmap(mut half)
+    assert half.pixels[0] == 0 && half.pixels[1] == 255 && half.pixels[2] == 0 && half.pixels[3] == 128
+}
+
+priv layer MockEmoteDns(calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        calls.with { m => m.with { mut list => list.push(host.clone()) } }
+        ["198.51.100.10", "2001:db8::10"]
+    }
+}
+
+test "shared emote DNS runs once for the fixed host, skips cancelled/expired and drops late replies" {
+    let bus = outbound()
+    defer free_outbound(move bus)
+    let calls = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move calls)
+    let cfg = emote_test_cfg("", "")
+    let room = Room { overlays: [
+        ChatOverlay { id: "tw", slot: 0, style: ChatStyle { width: 400, height: 240, size: 28 },
+            targets: [ChatTarget { site: "twitch", channel: "one", eventsub: false }] },
+    ] }
+    push_emote_msg(mut room, "m1", ["a", "b", "c"], 1)
+    pump_emotes(mut room, cfg, bus, 1000, 1_000_000)
+    // All 3 emotes share one DNS lookup; no fetch worker is occupied yet.
+    assert room.emotes.inflight.is_empty() && room.emotes.dns.inflight
+    let .Ok(dj) = bus.emote_dns_jobs.try_recv() else { fail fault("expected DNS job") }
+    assert bus.emote_dns_jobs.try_recv().is_err()
+    // Expire at the 3 s deadline before consuming a late reply on the same turn.
+    assert bus.emote_dns_done.try_send(EmoteDnsReply { serial: dj.serial, addrs: ["198.51.100.1"] }).is_ok()
+    pump_emotes(mut room, cfg, bus, 4000, 4_000_000)
+    assert room.emotes.inflight.is_empty() && room.emotes.dns.addrs.is_empty()
+    assert room.emotes.dns.fail_until_ms == 4000 + EMOTE_DNS_FAIL_TTL_MS
+    assert bus.emote_dns_active.load(.Acquire) == 0
+    // Cancelled and expired jobs never call std.sys.Dns.resolve.
+    provide { MockEmoteDns(calls) } {
+        assert emote_dns_eval(bus, dj, 2_000_000).is_empty()
+        bus.emote_dns_active.store(77, .Release)
+        assert emote_dns_eval(bus, EmoteDnsJob { serial: 77, deadline_us: 5000 }, 5000).is_empty()
+        let ok = emote_dns_eval(bus, EmoteDnsJob { serial: 77, deadline_us: 5000 }, 4999)
+        assert ok == ["198.51.100.10", "2001:db8::10"]
+        bus.emote_dns_active.store(0, .Release)
+    }
+    assert (calls.with_mutex { mut list => list.clone() }) == [TWITCH_EMOTE_HOST]
+    // Stale reply arriving after both the 3 s deadline and the 30 s failure TTL
+    // frees the slot and retries unchanged demand without any new chat.
+    let t2 = 4000 + EMOTE_DNS_FAIL_TTL_MS
+    pump_emotes(mut room, cfg, bus, t2, t2 * 1000)
+    let .Ok(dj_stuck) = bus.emote_dns_jobs.try_recv() else { fail fault("expected retry DNS job") }
+    let t_exp = t2 + EMOTE_DNS_TIMEOUT_MS
+    pump_emotes(mut room, cfg, bus, t_exp, t_exp * 1000)
+    assert room.emotes.dns.inflight && room.emotes.dns.serial == 0
+    let t_ttl = t_exp + EMOTE_DNS_FAIL_TTL_MS
+    pump_emotes(mut room, cfg, bus, t_ttl, t_ttl * 1000)
+    assert room.emotes.dns.inflight && room.emotes.next_retry_ms == 0
+    assert bus.emote_dns_jobs.try_recv().is_err()
+    let t_late = t_ttl + 1000
+    assert bus.emote_dns_done.try_send(EmoteDnsReply { serial: dj_stuck.serial, addrs: ["198.51.100.2"] }).is_ok()
+    pump_emotes(mut room, cfg, bus, t_late, t_late * 1000)
+    assert room.emotes.dns.addrs.is_empty() && room.emotes.inflight.is_empty()
+    let .Ok(dj2) = bus.emote_dns_jobs.try_recv() else { fail fault("expected fresh DNS job after stale drain") }
+    assert dj2.serial != dj_stuck.serial
+    // Fresh lookup succeeds and feeds all 3 emote jobs with cached IPs.
+    assert bus.emote_dns_done.try_send(EmoteDnsReply { serial: dj2.serial, addrs: ["198.51.100.10"] }).is_ok()
+    pump_emotes(mut room, cfg, bus, t_late + 50, (t_late + 50) * 1000)
+    assert room.emotes.inflight.len() == 3
+    let pipes: [EmotePipe] = bus.emotes.view_of()
+    let .Ok(ej) = pipes[0].jobs.try_recv() else { fail fault("expected emote job") }
+    assert ej.addrs == ["198.51.100.10"] && !ej.allow_local
+}
