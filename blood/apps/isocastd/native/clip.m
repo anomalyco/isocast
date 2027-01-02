@@ -23,6 +23,8 @@
 #include <libproc.h>
 #include <sys/resource.h>
 #include <time.h>
+#include <mach/mach.h>
+#include <mach/task_policy.h>
 
 enum {
     // Keep a power-of-two ring larger than the trailing-reader history window
@@ -2108,10 +2110,23 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
 
 // Scope latency-sensitive framework work to active recording / streaming.
 // Blocking encoder IPC stays off the realtime deadline thread.
+static void lift_nonui_task_role(void) {
+    struct task_category_policy pol = {0};
+    mach_msg_type_number_t count = TASK_CATEGORY_POLICY_COUNT;
+    boolean_t get_default = 0;
+    kern_return_t got = task_policy_get(mach_task_self(), TASK_CATEGORY_POLICY,
+                                        (task_policy_t)&pol, &count, &get_default);
+    if (got != KERN_SUCCESS || pol.role != TASK_NONUI_APPLICATION) return;
+    pol.role = TASK_BACKGROUND_APPLICATION;
+    (void)task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY,
+                          (task_policy_t)&pol, TASK_CATEGORY_POLICY_COUNT);
+}
+
 static _Thread_local void *activity;
 void iso_activity(bool start) {
     @autoreleasepool {
         if (start && !activity) {
+            lift_nonui_task_role();
             pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
             id token = [[NSProcessInfo processInfo]
                 beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical

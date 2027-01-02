@@ -1,0 +1,936 @@
+namespace isocastd_core
+
+// Portable status/diagnostics parity helpers (Gap 19 & Gap 21).
+// All OS queries run off the media thread through Host.os_rpc.
+
+priv const ARRIVAL_CAP: u64 = 256
+priv const DISPLAY_ASLEEP: str = "is asleep or the Mac is locked; its picture comes back by itself"
+
+priv const LOAD_POLL_MS: u64 = 100
+priv const CPU_HOLD_MS: u64 = 2000
+priv const MAX_CPU_BASELINE: f64 = 75.0
+priv const SETTLE_WINDOW_MS: u64 = 5000
+priv const BASELINE_WARMUP_MS: u64 = 1000
+priv const MAX_BASELINE_FRAMES: u64 = 8
+priv const LOAD_SUSTAIN_MS: u64 = 150
+priv const LOAD_QUIET_MS: u64 = 5000
+priv const LOAD_COOLDOWN_MS: u64 = 180000
+priv const SLEEP_POLL_MS: u64 = 2000
+
+priv struct ArrivalWindow {
+    times: [u64; 256] = [0; 256],
+    head: u64 = 0,
+    len: u64 = 0,
+}
+
+priv fn record_arrival(mut w: ArrivalWindow, now: u64) {
+    if w.len < ARRIVAL_CAP {
+        let idx = (w.head + w.len) % ARRIVAL_CAP
+        w.times[idx] = now
+        w.len += 1
+    } else {
+        w.times[w.head] = now
+        w.head = (w.head + 1) % ARRIVAL_CAP
+    }
+}
+
+priv fn clear_arrivals(mut w: ArrivalWindow) {
+    w.head = 0
+    w.len = 0
+}
+
+priv fn received_fps_at(w: ArrivalWindow, now: u64) -> f64 {
+    let count = 0u64
+    let first = 0u64
+    let last = 0u64
+    for i in 0..w.len {
+        let t = w.times[(w.head + i) % ARRIVAL_CAP]
+        if now.saturating_sub(t) <= mediatime.TICKS_PER_SEC {
+            if count == 0 { first = t }
+            last = t
+            count += 1
+        }
+    }
+    if count < 2 { return 0.0 }
+    if now.saturating_sub(last) > mediatime.TICKS_PER_SEC / 2 { return 0.0 }
+    let span = last.saturating_sub(first)
+    if span < mediatime.TICKS_PER_SEC / 1000 { return 0.0 }
+    (count - 1).to_f64() * mediatime.TICKS_PER_SEC.to_f64() / span.to_f64()
+}
+
+priv struct EncRouteSnap {
+    output: str = "",
+    take: u32 = 0,
+    hw: bool = false,
+    codec: str = "",
+    provider: str = "",
+}
+
+priv struct CapRouteSnap {
+    source: str = "",
+    is_display: bool = false,
+    first_frame: bool = false,
+}
+
+priv struct MediaParity {
+    hw: Vec<(str, bool)> = [],
+    fps: Vec<(str, f64)> = [],
+    tick_fps: f64 = 0.0,
+    last_captures: Vec<(str, u64)> = [],
+    enc_routes: Vec<EncRouteSnap> = [],
+    cap_routes: Vec<CapRouteSnap> = [],
+}
+
+priv struct CaptureBaseline {
+    feeds: Vec<(str, u64)> = [],
+}
+
+@derive(Copy)
+priv struct EncHealthRow {
+    id: u64 = 0,
+    frame_ns: u64 = 0,
+    pending: u64 = 0,
+    began: u64 = 0,
+    completed: u64 = 0,
+    peak_ns: u64 = 0,
+}
+
+priv struct LoadSample {
+    clock_ns: u64 = 0,
+    thermal_state: u32 = 0,
+    failures: u64 = 0,
+    cpu_ticks: Option<[u32; 4]> = .None,
+    encoders: Vec<EncHealthRow> = [],
+}
+
+@derive(Copy)
+priv struct EncBaseline {
+    id: u64 = 0,
+    started: bool = false,
+    changed_ms: u64 = 0,
+    latency_ns: u64 = 0,
+}
+
+priv struct LoadWarning {
+    cause: str = "",
+    message: str = "",
+    encode_latency_ms: f64 = 0.0,
+    pending_frames: u64 = 0,
+    system_cpu_percent: Option<f64> = .None,
+    thermal_state: u32 = 0,
+}
+
+priv struct LoadMonitor {
+    was_active: bool = false,
+    initialized: bool = false,
+    last_poll_ms: u64 = 0,
+    encoders: Vec<EncBaseline> = [],
+    changed_ms: u64 = 0,
+    cpu_ticks: Option<[u32; 4]> = .None,
+    last_cpu: Option<(u64, f64)> = .None,
+    cpu_baseline: f64 = 0.0,
+    failures: u64 = 0,
+    threatened_since_ms: Option<u64> = .None,
+    quiet_since_ms: u64 = 0,
+    last_announced: Vec<(str, u64)> = [],
+    current: Option<LoadWarning> = .None,
+}
+
+priv struct StatusParity {
+    media: MediaParity = MediaParity {},
+    media_rev: u64 = 0,
+    load: LoadMonitor = LoadMonitor {},
+    sleeping: std.json.Value = .Null,
+    sleeping_at_ms: u64 = 0,
+}
+
+priv fn parity_codec_name(c: codec.VideoCodec) -> str {
+    match c {
+        .H264 => "h264",
+        .Hevc => "hevc",
+        .Av1 => "av1",
+        .ProRes(_) => "prores",
+        .Ffv1 => "ffv1",
+    }
+}
+
+priv fn view_output_name(v: View) -> str {
+    if !v.source.is_empty() { v.source.clone() }
+    else if !v.canvas.is_empty() { "${v.canvas}-program" }
+    else { "" }
+}
+
+priv fn snapshot_capture_baseline(feeds: Vec<VideoFeed>) -> CaptureBaseline {
+    let rows: Vec<(str, u64)> = []
+    for f in feeds {
+        if !f.spec.id.is_empty() { rows.push((f.spec.id.clone(), f.captured)) }
+    }
+    CaptureBaseline { feeds: rows }
+}
+
+priv fn is_still_video_kind(kind: str, raw_row: std.json.Value) -> bool {
+    if kind is "color" | "solid" | "image" { return true }
+    if kind == "text" { return isocast.proto.get(raw_row, "countdown_seconds").is_null() }
+    false
+}
+
+priv fn source_raw_row(setup: isocast.proto.Setup, id: str) -> std.json.Value {
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    for r in rows {
+        if isocast.proto.text(r, "id", "") == id { return r.clone() }
+    }
+    .Null
+}
+
+priv fn encoders_need_parity(encs: Vec<Encoder>) -> bool {
+    encs.any { e => e.hw_dirty }
+}
+
+priv fn bump_parity_rev(b: Bridge) {
+    let _ = b.parity_rev.fetch_add(1, .Release)
+}
+
+priv fn publish_encoder_parity(b: Bridge, mut encs: Vec<Encoder>, views: Vec<View>, has_program: bool,
+    recording: bool, live: bool, portrait_live: bool, take: u64, retry_unknown: bool) needs { Codecs } {
+    let hw: Vec<(str, bool)> = []
+    let routes: Vec<EncRouteSnap> = []
+    let take_u32 = std.num.min(take, 0xffff_ffffu64).to_u32()
+    let prog_bank = sink_bank(PROGRAM)
+    let stream_bank = sink_bank(STREAM)
+    let portrait_bank = sink_bank(PORTRAIT)
+    for enc in mut encs {
+        enc.hw_dirty = false
+        let label = ""
+        let is_rec = false
+        let is_stream = false
+        let is_portrait = false
+        if enc.bank == prog_bank {
+            label = "program"
+            is_rec = has_program
+        } else if enc.bank == stream_bank {
+            label = "stream"
+            is_stream = true
+        } else if enc.bank == portrait_bank {
+            label = "vertical-stream"
+            is_portrait = true
+        } else {
+            for i in 0..views.len() {
+                if views[i].stream { continue }
+                if enc.bank == sink_bank(EXTRA + i) {
+                    label = view_output_name(views[i])
+                    is_rec = !label.is_empty()
+                    break
+                }
+            }
+        }
+        if label.is_empty() { continue }
+        let accel = Codecs.hardware_accelerated(enc.video)
+        enc.hw_unknown = retry_unknown && accel.is_none()
+        if is_rec && accel is .Some(flag) {
+            hw.push((label.clone(), flag))
+        }
+        if (recording && is_rec) || (live && is_stream) || (portrait_live && is_portrait) {
+            let cname = parity_codec_name(enc.config.codec)
+            let is_hw = accel ?? false
+            let prov = Codecs.encoder_provider(enc.video)
+            routes.push(EncRouteSnap { output: "$label/$cname", take: take_u32, hw: is_hw, codec: cname, provider: prov })
+        }
+    }
+    b.parity.with { mut p =>
+        p.hw = hw
+        p.enc_routes = routes
+    }
+    bump_parity_rev(b)
+}
+
+priv fn publish_feed_parity(b: Bridge, feeds: Vec<VideoFeed>, now_ticks: u64, tick_fps: f64, include_caps: bool) {
+    let fps: Vec<(str, f64)> = []
+    let caps: Vec<CapRouteSnap> = []
+    for f in feeds {
+        if f.spec.id.is_empty() { continue }
+        fps.push((f.spec.id.clone(), received_fps_at(f.arrivals, now_ticks)))
+        if include_caps && f.stream.is_some() && (f.spec.kind is .Display | .Window) {
+            caps.push(CapRouteSnap {
+                source: f.spec.id.clone(),
+                is_display: f.spec.kind is .Display,
+                first_frame: f.got_frame,
+            })
+        }
+    }
+    b.parity.with { mut p =>
+        p.fps = fps
+        p.tick_fps = tick_fps
+        p.cap_routes = caps
+    }
+    bump_parity_rev(b)
+}
+
+priv fn publish_take_captures(b: Bridge, setup: isocast.proto.Setup, views: Vec<View>,
+    feeds: Vec<VideoFeed>, base: CaptureBaseline, has_program: bool, total_frames: u64,
+    clear_routes: bool) {
+    let out: Vec<(str, u64)> = []
+    for v in views {
+        if v.stream || v.source.is_empty() { continue }
+        let matched = for f in feeds {
+            if f.spec.id == v.source {
+                let before = if (base.feeds.find_index { r => r.0 == v.source }) is .Some(j) { base.feeds[j].1 } else { 0u64 }
+                out.push((v.source.clone(), f.captured.saturating_sub(before)))
+                break true
+            }
+        } else { false }
+        if !matched {
+            let kind = ""
+            if (setup.sources.find_index { s => s.id == v.source }) is .Some(k) {
+                kind = setup.sources[k].kind.clone()
+            }
+            let count = if is_still_video_kind(kind, source_raw_row(setup, v.source)) { 0u64 } else { total_frames }
+            out.push((v.source.clone(), count))
+        }
+    }
+    if has_program { out.push(("program", total_frames)) }
+    for v in views {
+        if v.stream || v.canvas.is_empty() { continue }
+        out.push(("${v.canvas}-program", total_frames))
+    }
+    b.parity.with { mut p =>
+        p.last_captures = out
+        if clear_routes { p.enc_routes = [] }
+    }
+    bump_parity_rev(b)
+}
+
+priv fn clear_live_parity(b: Bridge) {
+    b.parity.with { mut p =>
+        p.hw = []
+        p.fps = []
+        p.tick_fps = 0.0
+        p.enc_routes = []
+        p.cap_routes = []
+    }
+    bump_parity_rev(b)
+}
+
+priv fn sync_server_parity(mut s: Server, b: Bridge) {
+    let rev = b.parity_rev.load(.Acquire)
+    if rev == s.parity.media_rev { return }
+    s.parity.media = b.parity.with { p => p.clone() }
+    s.parity.media_rev = rev
+}
+
+priv fn apply_live_file_hw(parity: StatusParity, src_id: str, row: std.json.Value) -> std.json.Value {
+    if (parity.media.hw.find_index { r => r.0 == src_id }) is .Some(i) {
+        return put_field(row, "hardware_accelerated", isocast.proto.value(parity.media.hw[i].1))
+    }
+    row.clone()
+}
+
+priv fn source_received_fps(s: Server, src: isocast.proto.Source, raw_row: std.json.Value) -> Option<f64> {
+    if (s.parity.media.fps.find_index { r => r.0 == src.id }) is .Some(i) {
+        return .Some(s.parity.media.fps[i].1)
+    }
+    if src.kind == "text" || is_still_video_kind(src.kind, raw_row) { return .Some(0.0) }
+    if src.kind is "test_pattern" | "ramp10" || (src.kind == "display" && !s.cfg.screen_script.is_empty()) {
+        return .Some(s.parity.media.tick_fps)
+    }
+    .None
+}
+
+priv fn clock_row(id: str, period_ms: f64, m: Metrics, wake_pct: std.json.Value, primary: bool) -> std.json.Value {
+    isocast.proto.object([
+        ("id", isocast.proto.string(id)),
+        ("period_ms", isocast.proto.value(period_ms)),
+        ("mode", isocast.proto.string(if m.realtime { "critical" } else { "ordinary" })),
+        ("inherited_critical", isocast.proto.value(!primary && m.realtime)),
+        ("escalations", isocast.proto.value(if primary { m.rt_policy_default } else { 0u64 })),
+        ("wakes", isocast.proto.value(if m.wakes > 0 { m.wakes } else { m.frames })),
+        ("wake_lateness_us", wake_pct.clone()),
+        ("wake_max_us", isocast.proto.value(m.max_late_us.to_f64())),
+        ("late_wakes", isocast.proto.value(m.late_wakes)),
+    ])
+}
+
+priv fn build_engine_clocks(s: Server, m: Metrics, fps_cfg: u32, wake_pct: std.json.Value, vcam_on: bool) -> Vec<std.json.Value> {
+    let main_period = 1000.0 / fps_cfg.to_f64()
+    let rows: Vec<(str, std.json.Value)> = [("program", clock_row("program", main_period, m, wake_pct, true))]
+    for c in s.ctl.setup.canvases {
+        let cfps = std.num.max(1u32, c.fps)
+        let cid = "${c.id}-program"
+        rows.push((cid.clone(), clock_row(cid, 1000.0 / cfps.to_f64(), m, wake_pct, false)))
+    }
+    let needed = engine_needed_sources(s)
+    let raw = isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources"))
+    for i in 0..s.ctl.setup.sources.len() {
+        let src = s.ctl.setup.sources[i]
+        if !needed.contains(src.id) { continue }
+        let raw_row = if i < raw.len() { raw[i].clone() } else { std.json.Value.Null }
+        if !isocast.proto.flag(raw_row, "enabled", true) { continue }
+        let paced = src.kind is "slideshow" | "media" | "test_pattern" | "ramp10" ||
+            (src.kind == "display" && !s.cfg.screen_script.is_empty()) ||
+            (src.kind == "text" && !isocast.proto.get(raw_row, "countdown_seconds").is_null())
+        if !paced { continue }
+        if (s.inputs.find_index { r => r.0 == src.id }) is .Some(j) {
+            let code = s.inputs[j].1
+            if code != 1 && code != 9 && code != MEDIA_AUDIO_LIMIT { continue }
+        }
+        let cid = "source:${src.id}:video"
+        rows.push((cid.clone(), clock_row(cid, main_period, m, wake_pct, false)))
+    }
+    if s.ctl.session is .Some(session) {
+        for mf in session.manifest.files {
+            if mf.kind == "iso" {
+                let cid = "iso:${mf.source}"
+                rows.push((cid.clone(), clock_row(cid, main_period, m, wake_pct, false)))
+            }
+        }
+    }
+    if vcam_on {
+        rows.push(("virtual_camera", clock_row("virtual_camera", main_period, m, wake_pct, false)))
+    }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    [r.1.clone() for r in rows]
+}
+
+// --- macOS load_warning (matches Rust pressure.rs) ---
+
+priv fn load_cause_rank(cause: str) -> u8 {
+    match cause {
+        "thermal" => 3,
+        "system_load" => 2,
+        "encoder_contention" => 1,
+        _ => 0,
+    }
+}
+
+priv fn should_escalate_load(current: Option<LoadWarning>, next: str) -> bool {
+    match current {
+        .None => true,
+        .Some(w) => load_cause_rank(next) > load_cause_rank(w.cause),
+    }
+}
+
+priv fn record_cpu_ticks(mut mon: LoadMonitor, now_ms: u64, ticks_opt: Option<[u32; 4]>) -> Option<f64> {
+    let .Some(cur) = ticks_opt else {
+        mon.cpu_ticks = .None
+        mon.last_cpu = .None
+        return .None
+    }
+    let prev_opt = mon.cpu_ticks
+    mon.cpu_ticks = .Some(cur)
+    let .Some(prev) = prev_opt else { return .None }
+    let total = 0u64
+    let idle = 0u64
+    for i in 0..4u64 {
+        let d = (cur[i].to_u64() + 4294967296u64 - prev[i].to_u64()) & 0xffff_ffffu64
+        total += d
+        if i == 2 { idle = d }
+    }
+    if total > 0 {
+        let pct = 100.0 * (total - idle).to_f64() / total.to_f64()
+        mon.last_cpu = .Some((now_ms, pct))
+        return .Some(pct)
+    }
+    if mon.last_cpu is .Some((at_ms, pct)) && now_ms.saturating_sub(at_ms) < CPU_HOLD_MS {
+        return .Some(pct)
+    }
+    .None
+}
+
+priv fn step_load_monitor(mut mon: LoadMonitor, now_ms: u64, sample: LoadSample) -> Option<LoadWarning> {
+    if !mon.initialized {
+        mon.initialized = true
+        mon.changed_ms = now_ms
+        mon.quiet_since_ms = now_ms
+    }
+    let cpu = record_cpu_ticks(mut mon, now_ms, sample.cpu_ticks)
+    let changed = mon.encoders.len() != sample.encoders.len()
+    let next_enc: Vec<EncBaseline> = []
+    for enc in sample.encoders {
+        let started = enc.began != 0
+        if (mon.encoders.find_index { b => b.id == enc.id && b.started == started }) is .Some(i) {
+            next_enc.push(mon.encoders[i])
+        } else {
+            changed = true
+            next_enc.push(EncBaseline {
+                id: enc.id,
+                started,
+                changed_ms: now_ms,
+                latency_ns: enc.frame_ns.saturating_mul(2),
+            })
+        }
+    }
+    mon.encoders = next_enc
+    if changed {
+        mon.changed_ms = now_ms
+        mon.cpu_baseline = 0.0
+    }
+    let cpu_ready = now_ms.saturating_sub(mon.changed_ms) >= SETTLE_WINDOW_MS
+    if !cpu_ready && cpu is .Some(c) {
+        let capped = std.num.min(c, MAX_CPU_BASELINE)
+        if capped > mon.cpu_baseline { mon.cpu_baseline = capped }
+    }
+    let threatened = false
+    let latency_ns = 0u64
+    let pending = 0u64
+    let active = false
+    for i in 0..mon.encoders.len() {
+        let enc = sample.encoders[i]
+        let queued = enc.pending
+        let recent_window = std.num.max(enc.frame_ns.saturating_mul(3), 500_000_000u64)
+        if queued > 0 || (enc.completed != 0 && sample.clock_ns.saturating_sub(enc.completed) < recent_window) {
+            active = true
+        }
+        let stalled = if queued > 0 {
+            sample.clock_ns.saturating_sub(std.num.max(enc.completed, enc.began))
+        } else { 0u64 }
+        let latency = std.num.max(enc.peak_ns, stalled)
+        let settled = now_ms.saturating_sub(mon.encoders[i].changed_ms)
+        let enc_ready = settled >= SETTLE_WINDOW_MS
+        if !enc_ready && settled >= BASELINE_WARMUP_MS {
+            let cap = enc.frame_ns.saturating_mul(MAX_BASELINE_FRAMES)
+            mon.encoders[i].latency_ns = std.num.min(std.num.max(mon.encoders[i].latency_ns, latency), cap)
+        }
+        let base = mon.encoders[i].latency_ns
+        let limit = std.num.max(
+            std.num.max(base.saturating_mul(3) / 2, base.saturating_add(enc.frame_ns.saturating_mul(2))),
+            enc.frame_ns.saturating_mul(8),
+        )
+        if enc_ready && latency > limit { threatened = true }
+        if latency > latency_ns { latency_ns = latency }
+        if queued > pending { pending = queued }
+    }
+    let failed = sample.failures != mon.failures
+    mon.failures = sample.failures
+    let sustained = false
+    if threatened {
+        let since = mon.threatened_since_ms ?? now_ms
+        mon.threatened_since_ms = .Some(since)
+        sustained = now_ms.saturating_sub(since) >= LOAD_SUSTAIN_MS
+    } else {
+        mon.threatened_since_ms = .None
+    }
+    let cause = ""
+    let msg = ""
+    if active && sample.thermal_state >= 2 {
+        cause = "thermal"
+        msg = "The Mac is hot; recording and streaming may lose frames"
+    } else if active && cpu_ready && cpu is .Some(c) && c >= 90.0 && c > mon.cpu_baseline + 15.0 {
+        cause = "system_load"
+        msg = "The Mac is under heavy load; recording and streaming may lose frames"
+    } else if active && (sustained || failed) {
+        cause = "encoder_contention"
+        msg = "Video encoders slowed down; another app may be using them"
+    }
+    if !cause.is_empty() {
+        mon.quiet_since_ms = now_ms
+        if should_escalate_load(mon.current, cause) {
+            let next = LoadWarning {
+                cause: cause.clone(),
+                message: msg,
+                encode_latency_ms: latency_ns.to_f64() / 1000000.0,
+                pending_frames: pending,
+                system_cpu_percent: cpu,
+                thermal_state: sample.thermal_state,
+            }
+            mon.current = .Some(next.clone())
+            let allowed = true
+            if (mon.last_announced.find_index { r => r.0 == cause }) is .Some(k) {
+                if now_ms.saturating_sub(mon.last_announced[k].1) < LOAD_COOLDOWN_MS {
+                    allowed = false
+                } else {
+                    mon.last_announced[k] = (cause, now_ms)
+                }
+            } else {
+                mon.last_announced.push((cause, now_ms))
+            }
+            if allowed { return .Some(next) }
+        }
+        return .None
+    }
+    if !active || now_ms.saturating_sub(mon.quiet_since_ms) >= LOAD_QUIET_MS {
+        mon.current = .None
+    }
+    .None
+}
+
+priv fn parse_load_sample(raw: str) -> Option<LoadSample> {
+    if raw.is_empty() { return .None }
+    let v = std.json.Value.parse(raw) ?? return .None
+    if !v.is_object() { return .None }
+    let cpu_ticks: Option<[u32; 4]> = .None
+    let ct = isocast.proto.items(isocast.proto.get(v, "cpu_ticks"))
+    if ct.len() == 4 {
+        if ct[0].as_u64() is .Some(a) && ct[1].as_u64() is .Some(b) &&
+            ct[2].as_u64() is .Some(c) && ct[3].as_u64() is .Some(d) {
+            cpu_ticks = .Some([a.to_u32(), b.to_u32(), c.to_u32(), d.to_u32()])
+        }
+    }
+    let encs: Vec<EncHealthRow> = []
+    for row in isocast.proto.items(isocast.proto.get(v, "encoders")) {
+        encs.push(EncHealthRow {
+            id: isocast.proto.get(row, "id").as_u64() ?? 0,
+            frame_ns: isocast.proto.get(row, "frame_ns").as_u64() ?? 0,
+            pending: isocast.proto.get(row, "pending").as_u64() ?? 0,
+            began: isocast.proto.get(row, "began").as_u64() ?? 0,
+            completed: isocast.proto.get(row, "completed").as_u64() ?? 0,
+            peak_ns: isocast.proto.get(row, "peak_ns").as_u64() ?? 0,
+        })
+    }
+    .Some(LoadSample {
+        clock_ns: isocast.proto.get(v, "clock_ns").as_u64() ?? 0,
+        thermal_state: (isocast.proto.get(v, "thermal_state").as_u64() ?? 0).to_u32(),
+        failures: isocast.proto.get(v, "failures").as_u64() ?? 0,
+        cpu_ticks,
+        encoders: encs,
+    })
+}
+
+priv fn load_monitor_active(s: Server) -> bool {
+    s.ctl.session.is_some() || s.demand.record || s.demand.broadcast ||
+        s.demand.live || s.demand.portrait || s.demand.portrait_live || s.demand.replaying ||
+        active_stream_canvas_mask(s.demand, false) != 0u16 || active_stream_canvas_mask(s.demand, true) != 0u16
+}
+
+priv fn load_warning_timeout(s: Server, timeout: i32) -> i32 {
+    if s.cfg.os != "macos" || !load_monitor_active(s) { return timeout }
+    if timeout < 0 || timeout > 100 { 100 } else { timeout }
+}
+
+priv fn reset_load_monitor_idle(mut mon: LoadMonitor) {
+    if !mon.was_active { return }
+    let failures = mon.failures
+    let last_announced = mon.last_announced.clone()
+    mon = LoadMonitor { failures, last_announced }
+}
+
+priv fn poll_status_parity(mut s: Server) needs { Host } {
+    if s.cfg.os != "macos" { return }
+    let now_ms = micros() / 1000
+    // Refresh sleeping-display cache only while a display/application source is failing.
+    let has_failed_display = s.inputs.any { row =>
+        (row.1 == 3 || row.1 == APP_NOT_RUNNING) &&
+            (s.ctl.setup.sources.any { src => src.id == row.0 && (src.kind == "display" || src.kind == "application") })
+    }
+    if has_failed_display {
+        if s.parity.sleeping_at_ms == 0 || now_ms.saturating_sub(s.parity.sleeping_at_ms) >= SLEEP_POLL_MS {
+            s.parity.sleeping_at_ms = now_ms
+            let raw = Host.os_rpc("sleeping_displays", "{}")
+            s.parity.sleeping = if raw.is_empty() { .Null } else { std.json.Value.parse(raw) ?? .Null }
+        }
+    } else if !s.parity.sleeping.is_null() {
+        s.parity.sleeping = .Null
+        s.parity.sleeping_at_ms = 0
+    }
+    if !load_monitor_active(s) {
+        reset_load_monitor_idle(mut s.parity.load)
+        return
+    }
+    s.parity.load.was_active = true
+    if s.parity.load.last_poll_ms != 0 && now_ms.saturating_sub(s.parity.load.last_poll_ms) < LOAD_POLL_MS {
+        return
+    }
+    s.parity.load.last_poll_ms = now_ms
+    let .Some(sample) = parse_load_sample(Host.os_rpc("load_sample", "{}")) else { return }
+    if step_load_monitor(mut s.parity.load, now_ms, sample) is .Some(w) {
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([
+            ("message", isocast.proto.string(w.message)),
+        ]))
+        queue_events(mut s, out.events)
+    }
+}
+
+priv fn load_warning_json(mon: LoadMonitor) -> Option<std.json.Value> {
+    let .Some(w) = mon.current else { return .None }
+    let cpu_val = match w.system_cpu_percent {
+        .Some(c) => isocast.proto.value(c),
+        .None => std.json.Value.Null,
+    }
+    .Some(isocast.proto.object([
+        ("cause", isocast.proto.string(w.cause)),
+        ("message", isocast.proto.string(w.message)),
+        ("encode_latency_ms", isocast.proto.value(w.encode_latency_ms)),
+        ("pending_frames", isocast.proto.value(w.pending_frames)),
+        ("system_cpu_percent", cpu_val),
+        ("thermal_state", isocast.proto.value(w.thermal_state)),
+    ]))
+}
+
+priv fn append_load_warning_problem(mon: LoadMonitor, mut problems: Vec<std.json.Value>) {
+    if mon.current is .Some(w) {
+        problems.push(isocast.proto.object([
+            ("severity", isocast.proto.string("warning")),
+            ("where", isocast.proto.string("encoder")),
+            ("what", isocast.proto.string(w.message)),
+            ("fix", isocast.proto.string("lower encoding load (fewer ISOs, lighter preset, or close competing apps)")),
+        ]))
+    }
+}
+
+// --- macOS sleeping displays (matches Rust devices.rs & doctor.rs) ---
+
+priv fn pick_display_row(rows: Vec<std.json.Value>, query: str) -> Option<str> {
+    let q = if query.is_empty() { "main" } else { query }
+    for r in rows {
+        let id = isocast.proto.text(r, "id", "")
+        let name = isocast.proto.text(r, "name", "")
+        let is_main = isocast.proto.flag(r, "main", false)
+        if (q == "main" && is_main) || id == q || name == q { return .Some(name) }
+    }
+    let ql = std.text.ascii_lower_str(q)
+    for r in rows {
+        let name = isocast.proto.text(r, "name", "")
+        if std.text.ascii_lower_str(name) == ql { return .Some(name) }
+    }
+    .None
+}
+
+priv fn match_sleeping_display(doc: std.json.Value, query: str) -> Option<str> {
+    if !doc.is_object() { return .None }
+    let awake = isocast.proto.items(isocast.proto.get(doc, "awake"))
+    if pick_display_row(awake, query).is_some() { return .None }
+    let asleep = isocast.proto.items(isocast.proto.get(doc, "asleep"))
+    pick_display_row(asleep, query)
+}
+
+priv fn sleeping_display_error(s: Server, src: isocast.proto.Source, raw_row: std.json.Value, code: u32) -> Option<str> {
+    if s.cfg.os != "macos" { return .None }
+    if !(src.kind == "display" || src.kind == "application") { return .None }
+    if code != 3 && code != APP_NOT_RUNNING { return .None }
+    let query = isocast.proto.text(raw_row, "display", "main")
+    let .Some(name) = match_sleeping_display(s.parity.sleeping, query) else { return .None }
+    .Some("display \"$name\" $DISPLAY_ASLEEP")
+}
+
+priv fn source_required_for_recording(setup: isocast.proto.Setup, src: isocast.proto.Source) -> bool {
+    if src.iso { return true }
+    let iso = setup.recording.iso
+    isocast.proto.flag(iso, "enabled", false) &&
+        isocast.proto.strings(isocast.proto.get(iso, "sources")).contains(src.id)
+}
+
+priv fn sleeping_display_checks_from(setup: isocast.proto.Setup, doc: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if !doc.is_object() { return out }
+    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        if src.kind != "display" && src.kind != "application" { continue }
+        let raw_row = if i < raw_sources.len() { raw_sources[i].clone() } else { std.json.Value.Null }
+        if !isocast.proto.flag(raw_row, "enabled", true) { continue }
+        let query = isocast.proto.text(raw_row, "display", "main")
+        let .Some(name) = match_sleeping_display(doc, query) else { continue }
+        let required = source_required_for_recording(setup, src)
+        let status = if required { "problem" } else { "warning" }
+        let more = if required { "; the recording needs it, so it won't start until then" } else { "" }
+        out.push(make_check(CheckEntry {
+            name: "source: ${src.id}",
+            status,
+            detail: "display \"$name\" $DISPLAY_ASLEEP$more",
+            fix: "wake the display or unlock the Mac",
+        }))
+    }
+    out
+}
+
+priv fn sleeping_display_checks(s: Server, setup: isocast.proto.Setup) -> Vec<std.json.Value> needs { Host } {
+    if s.cfg.os != "macos" { return [] }
+    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let wants = raw_sources.any { r =>
+        let k = isocast.proto.text(r, "kind", "")
+        (k == "display" || k == "application") && isocast.proto.flag(r, "enabled", true)
+    }
+    if !wants { return [] }
+    let raw = Host.os_rpc("sleeping_displays", "{}")
+    if raw.is_empty() { return [] }
+    sleeping_display_checks_from(setup, std.json.Value.parse(raw) ?? .Null)
+}
+
+// --- Windows gpu_adapter & windows_gpu ---
+
+priv fn gpu_adapter_rpc(s: Server) -> std.json.Value needs { Host } {
+    if s.cfg.os != "windows" { return .Null }
+    let raw = Host.os_rpc("gpu_adapter", "{}")
+    if raw.is_empty() { return .Null }
+    let parsed = std.json.Value.parse(raw) ?? .Null
+    if parsed.is_array() { parsed } else { .Null }
+}
+
+priv fn build_windows_gpu_from(base: std.json.Value, media: MediaParity) -> Option<std.json.Value> {
+    if !base.is_object() { return .None }
+    let gfx = isocast.proto.get(base, "graphics_adapter")
+    let caps: Vec<std.json.Value> = []
+    if gfx.is_object() {
+        for c in media.cap_routes {
+            let owner = if c.is_display {
+                isocast.proto.object([("kind", isocast.proto.string("unknown"))])
+            } else { std.json.Value.Null }
+            caps.push(isocast.proto.object([
+                ("source", isocast.proto.string(c.source)),
+                ("display_owner", owner),
+                ("capture_adapter", gfx.clone()),
+                ("first_frame_received", isocast.proto.value(c.first_frame)),
+            ]))
+        }
+    }
+    let encs: Vec<std.json.Value> = []
+    for e in media.enc_routes {
+        let provider = if !e.provider.is_empty() { e.provider.clone() }
+            else if e.hw { "Media Foundation hardware encoder" }
+            else { "Media Foundation software encoder" }
+        let enc_adapter = if e.hw && gfx.is_object() { gfx.clone() } else { std.json.Value.Null }
+        encs.push(isocast.proto.object([
+            ("output", isocast.proto.string(e.output)),
+            ("take", isocast.proto.value(e.take)),
+            ("provider", isocast.proto.string(provider)),
+            ("encoder_adapter", enc_adapter),
+            ("fallback_reasons", isocast.proto.array([])),
+        ]))
+    }
+    let out = put_field(base, "captures", isocast.proto.array(caps))
+    .Some(put_field(out, "encoders", isocast.proto.array(encs)))
+}
+
+priv fn build_windows_gpu(s: Server, inventory: bool) -> Option<std.json.Value> needs { Host } {
+    if s.cfg.os != "windows" { return .None }
+    let method = if inventory { "windows_gpu_inventory" } else { "windows_gpu" }
+    let raw = Host.os_rpc(method, "{}")
+    if raw.is_empty() { return .None }
+    build_windows_gpu_from(std.json.Value.parse(raw) ?? .Null, s.parity.media)
+}
+
+// --- Inline tests ---
+
+test "arrival window matches 1s window, 500ms staleness and 1ms floor" {
+    let sec = mediatime.TICKS_PER_SEC
+    let w = ArrivalWindow {}
+    assert received_fps_at(w, sec) == 0.0
+    record_arrival(mut w, sec)
+    assert received_fps_at(w, sec) == 0.0
+    // Two arrivals at the exact same tick (< 1 ms span) report 0.
+    record_arrival(mut w, sec)
+    assert received_fps_at(w, sec) == 0.0
+    clear_arrivals(mut w)
+    // 11 arrivals spaced 100 ms apart -> 10 fps.
+    for i in 0..11u64 { record_arrival(mut w, 10*sec + i*(sec/10)) }
+    let fps = received_fps_at(w, 11*sec)
+    assert fps > 9.99 && fps < 10.01
+    // Stale after > 500 ms without a frame.
+    assert received_fps_at(w, 11*sec + sec/2 + 1000) == 0.0
+}
+
+test "load monitor matches thresholds, baseline caps, escalation, quiet clear and 180s cooldown" {
+    let mon = LoadMonitor {}
+    let frame_ns = 33_333_333u64
+    let enc_ok = EncHealthRow { id: 1, frame_ns, pending: 0, began: 1000, completed: 1_000_000_000, peak_ns: 5_000_000 }
+    // Initial sample (t=1000ms) starts settle window.
+    assert step_load_monitor(mut mon, 1000, LoadSample {
+        clock_ns: 1_000_000_000, cpu_ticks: .Some([0, 0, 0, 0]), encoders: [enc_ok],
+    }).is_none()
+    // High CPU (95%) during settle window caps cpu_baseline at 75.0 and does not warn yet.
+    assert step_load_monitor(mut mon, 2500, LoadSample {
+        clock_ns: 1_000_000_000, cpu_ticks: .Some([95, 0, 5, 0]), encoders: [enc_ok],
+    }).is_none()
+    assert mon.cpu_baseline == 75.0
+    // After 5s settle (t=6000ms), 95% CPU (> 75 + 15 and >= 90) triggers system_load.
+    let ev1 = step_load_monitor(mut mon, 6000, LoadSample {
+        clock_ns: 1_000_000_000, cpu_ticks: .Some([190, 0, 10, 0]), encoders: [enc_ok],
+    })
+    assert ev1 is .Some(w) && w.cause == "system_load"
+    // Escalates to thermal (rank 3 > 2) immediately, even with unchanged CPU ticks (held < 2s).
+    let ev2 = step_load_monitor(mut mon, 6500, LoadSample {
+        clock_ns: 1_000_000_000, thermal_state: 2, cpu_ticks: .Some([190, 0, 10, 0]), encoders: [enc_ok],
+    })
+    assert ev2 is .Some(w2) && w2.cause == "thermal" && w2.system_cpu_percent.is_some()
+    // Quiet for 4s keeps status warning; quiet for 5s clears it.
+    assert step_load_monitor(mut mon, 10500, LoadSample {
+        clock_ns: 1_000_000_000, cpu_ticks: .Some([200, 0, 100, 0]), encoders: [enc_ok],
+    }).is_none()
+    assert mon.current.is_some()
+    assert step_load_monitor(mut mon, 11500, LoadSample {
+        clock_ns: 1_000_000_000, cpu_ticks: .Some([210, 0, 190, 0]), encoders: [enc_ok],
+    }).is_none()
+    assert mon.current.is_none()
+    // Re-triggering thermal inside 180s updates status but suppresses the event.
+    assert step_load_monitor(mut mon, 12000, LoadSample {
+        clock_ns: 1_000_000_000, thermal_state: 3, cpu_ticks: .Some([220, 0, 280, 0]), encoders: [enc_ok],
+    }).is_none()
+    assert mon.current is .Some(w3) && w3.cause == "thermal" && w3.thermal_state == 3
+    // Clear via 5s quiet, then test encoder_contention 150ms sustain and -12908 failure.
+    let _ = step_load_monitor(mut mon, 18000, LoadSample {
+        clock_ns: 1_000_000_000, cpu_ticks: .Some([230, 0, 370, 0]), encoders: [enc_ok],
+    })
+    assert mon.current.is_none()
+    let enc_slow = EncHealthRow { id: 1, frame_ns, pending: 2, began: 1000, completed: 1_000_000_000, peak_ns: 400_000_000 }
+    assert step_load_monitor(mut mon, 18100, LoadSample {
+        clock_ns: 1_000_000_000, encoders: [enc_slow],
+    }).is_none()
+    assert step_load_monitor(mut mon, 18200, LoadSample {
+        clock_ns: 1_000_000_000, encoders: [enc_slow],
+    }).is_none()
+    let ev3 = step_load_monitor(mut mon, 18250, LoadSample {
+        clock_ns: 1_000_000_000, encoders: [enc_slow],
+    })
+    assert ev3 is .Some(w4) && w4.cause == "encoder_contention" && w4.pending_frames == 2
+    // Inactive clears immediately.
+    let _ = step_load_monitor(mut mon, 18300, LoadSample { clock_ns: 1_000_000_000, encoders: [] })
+    assert mon.current.is_none()
+    // After 180s cooldown, thermal announces again.
+    let ev4 = step_load_monitor(mut mon, 190000, LoadSample {
+        clock_ns: 1_000_000_000, thermal_state: 2, encoders: [enc_ok],
+    })
+    assert ev4 is .Some(w5) && w5.cause == "thermal"
+}
+
+test "load monitor flags -12908 failure delta immediately while active" {
+    let mon = LoadMonitor {}
+    let enc = EncHealthRow { id: 7, frame_ns: 16_666_666, pending: 1, began: 10, completed: 100, peak_ns: 1000 }
+    mon.was_active = true
+    let ev = step_load_monitor(mut mon, 500, LoadSample { clock_ns: 200, failures: 1, encoders: [enc] })
+    assert ev is .Some(w) && w.cause == "encoder_contention"
+    // Going idle preserves the monotonic failure count and 180s cooldown.
+    reset_load_monitor_idle(mut mon)
+    assert mon.current.is_none()
+    assert step_load_monitor(mut mon, 1000, LoadSample { clock_ns: 300, failures: 1, encoders: [enc] }).is_none()
+    assert mon.current.is_none()
+    // A new -12908 inside 180s sets status without re-emitting the event.
+    assert step_load_monitor(mut mon, 2000, LoadSample { clock_ns: 400, failures: 2, encoders: [enc] }).is_none()
+    assert mon.current is .Some(w2) && w2.cause == "encoder_contention"
+    // After 180s, a new -12908 announces again.
+    mon.was_active = true
+    reset_load_monitor_idle(mut mon)
+    let ev2 = step_load_monitor(mut mon, 190000, LoadSample { clock_ns: 500, failures: 3, encoders: [enc] })
+    assert ev2 is .Some(w3) && w3.cause == "encoder_contention"
+}
+
+test "sleeping display checks distinguish required ISO from optional and ignore awake matches" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"req","kind":"display","display":"desk"},{"id":"opt","kind":"display","display":"main"},{"id":"up","kind":"display","display":"awake-1"}],"scenes":[{"id":"s","items":[{"source":"req"},{"source":"opt"},{"source":"up"}]}],"recording":{"iso":{"enabled":true,"sources":["req"]}}}"#)?
+    let doc = std.json.Value.parse(r#"{"awake":[{"id":"awake-1","name":"Studio","main":false}],"asleep":[{"id":"d-2","name":"Desk","main":true}]}"#)?
+    let checks = sleeping_display_checks_from(setup, doc)
+    assert checks.len() == 2
+    assert isocast.proto.text(checks[0], "name", "") == "source: req"
+    assert isocast.proto.text(checks[0], "status", "") == "problem"
+    assert isocast.proto.text(checks[0], "detail", "").contains("won't start until then")
+    assert isocast.proto.text(checks[0], "fix", "") == "wake the display or unlock the Mac"
+    assert isocast.proto.text(checks[1], "name", "") == "source: opt"
+    assert isocast.proto.text(checks[1], "status", "") == "warning"
+}
+
+test "windows_gpu merges live captures and encoders onto OS snapshot" {
+    let base = std.json.Value.parse(r#"{"session_type":"service","graphics_adapter":{"luid":[123,0],"name":"Microsoft Basic Render Driver","warp":true},"render_adapter":{"luid":[123,0],"name":"Microsoft Basic Render Driver","warp":true},"shader_compiler":"fxc (precompiled)","display_devices":null,"captures":[],"encoders":[]}"#)?
+    let media = MediaParity {
+        cap_routes: [CapRouteSnap { source: "bars", is_display: false, first_frame: true }],
+        enc_routes: [
+            EncRouteSnap { output: "program/h264", take: 1, hw: false, codec: "h264", provider: "OpenH264 software encoder" },
+            EncRouteSnap { output: "stream/h264", take: 1, hw: false, codec: "h264" },
+        ],
+    }
+    let .Some(merged) = build_windows_gpu_from(base, media) else { fail fault("expected object") }
+    let caps = isocast.proto.items(isocast.proto.get(merged, "captures"))
+    let encs = isocast.proto.items(isocast.proto.get(merged, "encoders"))
+    assert caps.len() == 1 && isocast.proto.get(caps[0], "display_owner").is_null()
+    assert isocast.proto.flag(caps[0], "first_frame_received", false)
+    assert encs.len() == 2 && isocast.proto.get(encs[0], "encoder_adapter").is_null()
+    assert isocast.proto.text(encs[0], "output", "") == "program/h264"
+    assert isocast.proto.text(encs[0], "provider", "") == "OpenH264 software encoder"
+    assert isocast.proto.text(encs[1], "provider", "") == "Media Foundation software encoder"
+}

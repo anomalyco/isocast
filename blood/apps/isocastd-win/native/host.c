@@ -13,6 +13,11 @@
 #include <wchar.h>
 #include <stdio.h>
 #include <shlobj.h>
+#include <wtsapi32.h>
+#include <setupapi.h>
+
+extern uint64_t blood_dxgi_adapter_luid(void);
+extern int32_t blood_dxgi_adapter_info(uint64_t *luid, char *name, size_t cap, int32_t *warp, int32_t *opened);
 
 typedef struct { const WCHAR *name; const uint8_t *data; DWORD len; } Shader;
 #if __has_include("shaders.h")
@@ -564,6 +569,135 @@ static bool win_software_renderer(void) {
     return sw_gpu_cached;
 }
 
+static const char *win_session_type(void) {
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static ULONGLONG cached_at = 0;
+    static const char *cached = NULL;
+    ULONGLONG now = GetTickCount64();
+    AcquireSRWLockExclusive(&lock);
+    if (cached && now - cached_at < 1000ULL) {
+        const char *hit = cached;
+        ReleaseSRWLockExclusive(&lock);
+        return hit;
+    }
+    const char *kind = "unknown";
+    DWORD sid = 0;
+    if (ProcessIdToSessionId(GetCurrentProcessId(), &sid)) {
+        if (sid == 0) {
+            kind = "service";
+        } else {
+            LPWSTR buf = NULL;
+            DWORD bytes = 0;
+            if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sid, WTSClientProtocolType, &buf, &bytes)) {
+                if (buf && bytes >= sizeof(USHORT)) {
+                    USHORT proto = 0;
+                    memcpy(&proto, buf, sizeof(proto));
+                    if (proto == 0) kind = "console";
+                    else if (proto == 2) kind = "rdp";
+                }
+                if (buf) WTSFreeMemory(buf);
+            }
+        }
+    }
+    cached = kind;
+    cached_at = now;
+    ReleaseSRWLockExclusive(&lock);
+    return kind;
+}
+
+static bool win_append_display_devices(char *dst, size_t cap, size_t *pos) {
+    static const GUID k_guid_devclass_display = {0x4d36e968, 0xe325, 0x11ce, {0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18}};
+    HDEVINFO set = SetupDiGetClassDevsW(&k_guid_devclass_display, NULL, NULL, DIGCF_PRESENT);
+    if (set == INVALID_HANDLE_VALUE) {
+        if (*pos + 5 >= cap) return false;
+        memcpy(dst + *pos, "null", 4); *pos += 4; dst[*pos] = 0;
+        return true;
+    }
+    size_t start = *pos;
+    if (*pos + 2 >= cap) { SetupDiDestroyDeviceInfoList(set); return false; }
+    dst[(*pos)++] = '[';
+    bool first = true;
+    bool ok = true;
+    for (DWORD i = 0; i < 256; ++i) {
+        SP_DEVINFO_DATA data;
+        memset(&data, 0, sizeof data);
+        data.cbSize = (DWORD)sizeof data;
+        if (!SetupDiEnumDeviceInfo(set, i, &data)) {
+            if (GetLastError() != ERROR_NO_MORE_ITEMS) ok = false;
+            break;
+        }
+        WCHAR wbuf[512];
+        const DWORD props[2] = {SPDRP_FRIENDLYNAME, SPDRP_DEVICEDESC};
+        for (int p = 0; p < 2; ++p) {
+            if (SetupDiGetDeviceRegistryPropertyW(set, &data, props[p], NULL, (PBYTE)wbuf, (DWORD)sizeof(wbuf), NULL)) {
+                wbuf[511] = 0;
+                char u8[1024];
+                int un = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, u8, (int)sizeof(u8), NULL, NULL);
+                if (un > 0) {
+                    if (!first) { if (*pos + 1 >= cap) { ok = false; break; } dst[(*pos)++] = ','; }
+                    if (*pos + 2 >= cap) { ok = false; break; }
+                    dst[(*pos)++] = '"';
+                    if (!win_json_esc(dst, cap, pos, u8, (size_t)(un - 1))) { ok = false; break; }
+                    if (*pos + 2 >= cap) { ok = false; break; }
+                    dst[(*pos)++] = '"';
+                    first = false;
+                }
+                break;
+            }
+        }
+        if (!ok) break;
+    }
+    SetupDiDestroyDeviceInfoList(set);
+    if (!ok) {
+        *pos = start;
+        if (*pos + 5 >= cap) return false;
+        memcpy(dst + *pos, "null", 4); *pos += 4; dst[*pos] = 0;
+        return true;
+    }
+    if (*pos + 2 >= cap) return false;
+    dst[(*pos)++] = ']';
+    dst[*pos] = 0;
+    return true;
+}
+
+static uint64_t win_gpu_route_json(bool inventory, char *dst, size_t cap) {
+    uint64_t luid = 0;
+    char aname[256] = {0};
+    int32_t warp = 0, opened = 0;
+    int32_t has = blood_dxgi_adapter_info(&luid, aname, sizeof aname, &warp, &opened);
+    char ajson[640] = "null";
+    if (has) {
+        char esc[512] = {0};
+        size_t ep = 0;
+        if (!win_json_esc(esc, sizeof esc, &ep, aname, strlen(aname))) return 0;
+        uint32_t lo = (uint32_t)(luid & 0xffffffffULL);
+        int32_t hi = (int32_t)(uint32_t)(luid >> 32);
+        int aw = snprintf(ajson, sizeof ajson, "{\"luid\":[%u,%d],\"name\":\"%s\",\"warp\":%s}",
+                          (unsigned)lo, (int)hi, esc, warp ? "true" : "false");
+        if (aw <= 0 || (size_t)aw >= sizeof ajson) return 0;
+    }
+    const char *rjson = (has && opened) ? ajson : "null";
+    const char *scomp = (has && opened) ? "\"fxc (precompiled)\"" : "null";
+    int head = snprintf(dst, cap,
+        "{\"session_type\":\"%s\",\"graphics_adapter\":%s,\"render_adapter\":%s,\"shader_compiler\":%s,\"display_devices\":",
+        win_session_type(), ajson, rjson, scomp);
+    if (head <= 0 || (size_t)head >= cap) return 0;
+    size_t pos = (size_t)head;
+    if (inventory) {
+        if (!win_append_display_devices(dst, cap, &pos)) return 0;
+    } else {
+        if (pos + 5 >= cap) return 0;
+        memcpy(dst + pos, "null", 4); pos += 4;
+    }
+    const char *tail = ",\"captures\":[],\"encoders\":[]}";
+    size_t tlen = strlen(tail);
+    if (pos + tlen >= cap) return 0;
+    memcpy(dst + pos, tail, tlen);
+    pos += tlen;
+    dst[pos] = 0;
+    return (uint64_t)pos;
+}
+
 uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
     if (!name || !n || !dst || !cap) return 0;
     SYSTEM_INFO si;
@@ -592,6 +726,23 @@ uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
         int wrote = snprintf((char *)dst, cap, "{\"battery\":%s,\"low_power\":%s,\"throttled\":false}",
                              bat ? "true" : "false", low ? "true" : "false");
         return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    if (n == 11 && memcmp(name, "gpu_adapter", 11) == 0) {
+        uint64_t luid = 0;
+        if (!blood_dxgi_adapter_info(&luid, NULL, 0, NULL, NULL) || !luid) {
+            luid = blood_dxgi_adapter_luid();
+        }
+        if (!luid) return 0;
+        uint32_t lo = (uint32_t)(luid & 0xffffffffULL);
+        int32_t hi = (int32_t)(uint32_t)(luid >> 32);
+        int wrote = snprintf((char *)dst, cap, "[%u,%d]", (unsigned)lo, (int)hi);
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    if (n == 11 && memcmp(name, "windows_gpu", 11) == 0) {
+        return win_gpu_route_json(false, (char *)dst, cap);
+    }
+    if (n == 21 && memcmp(name, "windows_gpu_inventory", 21) == 0) {
+        return win_gpu_route_json(true, (char *)dst, cap);
     }
     if (n == 13 && memcmp(name, "process_usage", 13) == 0) {
         FILETIME cr, ex, kt, ut;
