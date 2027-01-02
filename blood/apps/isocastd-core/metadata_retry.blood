@@ -1,0 +1,212 @@
+namespace isocastd_core
+
+// Matches Rust's five-minute publication retry deadline before leaving the
+// durable `.final` sidecar for startup recovery.
+priv const FINAL_MANIFEST_DEADLINE_MS: u64 = 300000
+
+priv struct DeferredStop {
+    session: str,
+    event: isocast.control.WatchEvent,
+}
+
+priv fn metadata_pending_message(path: str) -> str {
+    "$path: final metadata publication is pending; retrying in the background; close applications holding the manifest open or restore folder write permission; keep Isocast running to allow publication retries"
+}
+
+priv fn metadata_pending_messages(pending: PendingManifests) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in pending.items {
+        if item.abandoned { continue }
+        out.push(metadata_pending_message(item.path))
+    }
+    out
+}
+
+priv fn has_active_pending_manifest(pending: PendingManifests, session: str) -> bool {
+    pending.items.any { row => !row.abandoned && row.session == session }
+}
+
+// A stopped session waiting for its final manifest, never an earlier split take
+// while a following take is active.
+priv fn metadata_finalizing(s: Server) -> bool {
+    if s.ctl.session.is_some() || !(s.ctl.rec_state is .Idle) { return false }
+    for ds in s.pending_manifests.deferred_stops {
+        if has_active_pending_manifest(s.pending_manifests, ds.session) { return true }
+    }
+    false
+}
+
+priv fn manifest_retry_expired(item: PendingManifest, now_ms: u64) -> bool {
+    now_ms.saturating_sub(item.created_ms) >= FINAL_MANIFEST_DEADLINE_MS
+}
+
+priv fn defer_pending_manifest_events(mut s: Server, mut events: Vec<isocast.control.WatchEvent>) {
+    if s.pending_manifests.items.is_empty() || events.is_empty() { return }
+    let kept: Vec<isocast.control.WatchEvent> = []
+    for ev in events {
+        if ev.kind == "take_finished" {
+            let msg = std.json.Value.parse(ev.json) ?? .Null
+            let params = isocast.proto.get(msg, "params")
+            let project = isocast.proto.text(params, "project", "")
+            let take = isocast.proto.number(params, "take", 0)
+            if (s.pending_manifests.items.find_index { row => !row.abandoned && row.session == project && row.take == take }) is .Some(i) {
+                s.pending_manifests.items[i].finished_event = .Some(ev.clone())
+                continue
+            }
+        } else if ev.kind == "stopped" {
+            let msg = std.json.Value.parse(ev.json) ?? .Null
+            let params = isocast.proto.get(msg, "params")
+            let session = isocast.proto.text(params, "session", isocast.proto.text(params, "project", ""))
+            if !session.is_empty() && has_active_pending_manifest(s.pending_manifests, session) {
+                let entry = DeferredStop { session: session.clone(), event: ev.clone() }
+                if (s.pending_manifests.deferred_stops.find_index { ds => ds.session == session }) is .Some(i) {
+                    s.pending_manifests.deferred_stops[i] = entry
+                } else {
+                    if s.pending_manifests.deferred_stops.len() >= FINAL_MANIFEST_LIMIT {
+                        if s.pending_manifests.deferred_stops.try_remove(0) is .Some(evicted) {
+                            kept.push(annotate_deferred_stop(s.pending_manifests, evicted))
+                        }
+                    }
+                    s.pending_manifests.deferred_stops.push(entry)
+                }
+                continue
+            }
+        }
+        kept.push(ev.clone())
+    }
+    events = kept
+}
+
+priv fn emit_deferred_manifest_events(mut s: Server, staged: Vec<isocast.control.WatchEvent>) needs { Host } {
+    if staged.is_empty() { return }
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    for ev in staged {
+        let msg = std.json.Value.parse(ev.json) ?? .Null
+        let params = isocast.proto.get(msg, "params")
+        if params.is_object() {
+            isocast.control.emit(s.ctl, mut out, ev.kind, params)
+        } else {
+            out.events.push(ev.clone())
+        }
+    }
+    queue_events(mut s, out.events)
+    ws_observe_events(mut s, out.events)
+}
+
+priv fn annotate_deferred_stop(pending: PendingManifests, ds: DeferredStop) -> isocast.control.WatchEvent {
+    let errs = unresolved_manifest_errors(pending, ds.session)
+    if errs.is_empty() { return ds.event.clone() }
+    let msg = std.json.Value.parse(ds.event.json) ?? return ds.event.clone()
+    let params = isocast.proto.get(msg, "params")
+    let report = isocast.proto.get(params, "report")
+    if !params.is_object() || !report.is_object() { return ds.event.clone() }
+    let merged_report = merge_manifest_errors(report, errs)
+    let next_params = isocast.proto.merge_patch(params, isocast.proto.object([("report", merged_report)]))
+    let next_msg = isocast.proto.merge_patch(msg, isocast.proto.object([("params", next_params)]))
+    let out = ds.event.clone()
+    out.json = next_msg.encode()
+    out
+}
+
+priv fn flush_ready_deferred_stops(mut s: Server) needs { Host } {
+    if s.pending_manifests.deferred_stops.is_empty() { return }
+    let old = std.mem.replace(mut s.pending_manifests.deferred_stops, [])
+    let kept: Vec<DeferredStop> = []
+    let ready: Vec<isocast.control.WatchEvent> = []
+    for ds in old {
+        if has_active_pending_manifest(s.pending_manifests, ds.session) {
+            kept.push(ds.clone())
+        } else {
+            ready.push(annotate_deferred_stop(s.pending_manifests, ds))
+        }
+    }
+    s.pending_manifests.deferred_stops = kept
+    emit_deferred_manifest_events(mut s, ready)
+}
+
+test "pending manifest retry withholds take_finished and stopped, bounds queue, and reports status/doctor" {
+    provide { Host.Disabled, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/takes/run")?
+        let s = hotkeys_test_server(r##"{"version":1,"name":"Meta","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#000000"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"##)?
+        let m1 = isocast.proto.Manifest {
+            version: 1, session: "sess-m", take_index: 1, folder: "/takes/run",
+            setup: "Meta", started_at: "2026-01-01T00:00:00.000Z", host_time_ns: 0, status: "complete",
+        }
+        provide { mediaio.Disabled } {
+            assert !save_final_manifest(mut s, m1)
+        }
+        let msgs = metadata_pending_messages(s.pending_manifests)
+        assert msgs.len() == 1 && msgs[0].contains("take-1.session.json")
+        let ev_out = isocast.control.Outcome { reply: .Immediate("") }
+        isocast.control.emit(s.ctl, mut ev_out, "take_finished", isocast.proto.object([
+            ("project", isocast.proto.string("sess-m")),
+            ("take", isocast.proto.value(1u64)),
+            ("status", isocast.proto.string("complete")),
+        ]))
+        isocast.control.emit(s.ctl, mut ev_out, "stopped", isocast.proto.object([
+            ("session", isocast.proto.string("sess-m")),
+            ("project", isocast.proto.string("sess-m")),
+        ]))
+        defer_pending_manifest_events(mut s, mut ev_out.events)
+        assert ev_out.events.is_empty()
+        assert s.pending_manifests.items[0].finished_event.is_some()
+        assert s.pending_manifests.deferred_stops.len() == 1
+        // While idle after stop, metadata_finalizing reports recording + finalizing.
+        assert metadata_finalizing(s)
+        let st = build_status_reply(s, isocast.proto.object([("state", isocast.proto.string("idle")), ("files", isocast.proto.array([]))]))
+        assert isocast.proto.text(st, "state", "") == "recording"
+        assert isocast.proto.flag(st, "finalizing", false)
+        let diag_pending = isocast.proto.strings(isocast.proto.get(isocast.proto.get(st, "diagnostics"), "metadata_pending"))
+        assert diag_pending.len() == 1 && diag_pending[0].contains("take-1.session.json")
+        provide { mediaio.Disabled, secrets.Secrets.Disabled } {
+            let doc = build_doctor_reply(mut s, isocast.proto.object([]), isocast.proto.object([("checks", isocast.proto.array([]))]))
+            let checks = isocast.proto.items(isocast.proto.get(doc, "checks"))
+            assert checks.any { c => isocast.proto.text(c, "name", "") == "recording metadata publication" && isocast.proto.text(c, "status", "") == "problem" && !isocast.proto.text(c, "fix", "").is_empty() }
+        }
+        // A following active take is never marked finalizing by an earlier pending manifest.
+        let m2 = isocast.proto.Manifest {
+            version: 1, session: "sess-m", take_index: 2, folder: "/takes/run",
+            setup: "Meta", started_at: "2026-01-01T00:00:01.000Z", host_time_ns: 0, status: "recording",
+        }
+        s.ctl.session = .Some(isocast.control.Session { number: 1, manifest: m2, origin: 0, clock: mediatime.PauseMap.new(0) })
+        assert !metadata_finalizing(s)
+        s.ctl.session = .None
+        // Publishing clears pending state and releases deferred stop.
+        provide { mediaio.Sim } {
+            retry_one_final_manifest(mut s)
+        }
+        assert s.pending_manifests.items.is_empty()
+        assert s.pending_manifests.deferred_stops.is_empty()
+        assert !metadata_finalizing(s)
+        assert metadata_pending_messages(s.pending_manifests).is_empty()
+        // Queue stays bounded at FINAL_MANIFEST_LIMIT.
+        for i in 0..(FINAL_MANIFEST_LIMIT + 10) {
+            remember_final_manifest(mut s.pending_manifests, "/takes/run/take-$i.session.json", "{}", "s-$i", i + 1, 0, false, false)
+        }
+        assert s.pending_manifests.items.len() == FINAL_MANIFEST_LIMIT
+        // Deadline check.
+        assert !manifest_retry_expired(s.pending_manifests.items[0], FINAL_MANIFEST_DEADLINE_MS - 1)
+        assert manifest_retry_expired(s.pending_manifests.items[0], FINAL_MANIFEST_DEADLINE_MS)
+        // Abandoned/expired deferred stop carries the unresolved manifest error.
+        let p_exp = PendingManifests {}
+        remember_final_manifest(mut p_exp, "/takes/run/take-9.session.json", "{}", "s-exp", 9, 0, true, true)
+        p_exp.items[0].expired = true
+        let stop_out = isocast.control.Outcome { reply: .Immediate("") }
+        isocast.control.emit(s.ctl, mut stop_out, "stopped", isocast.proto.object([
+            ("session", isocast.proto.string("s-exp")),
+            ("report", isocast.proto.object([("errors", isocast.proto.array([]))])),
+        ]))
+        let ann = annotate_deferred_stop(p_exp, DeferredStop { session: "s-exp", event: stop_out.events[0].clone() })
+        assert ann.json.contains("retry limit reached")
+        // Same-path update with changed JSON resets sidecar_saved when the new sidecar write fails.
+        remember_final_manifest(mut p_exp, "/takes/run/take-9.session.json", "{\"v\":2}", "s-exp", 9, 10, false, false)
+        assert !p_exp.items[0].sidecar_saved
+        // Fallible recording root approval fails when persistence fails (B1).
+        provide { mediaio.Disabled } {
+            assert !try_approve_recording_root(mut s, "/takes/run")
+        }
+        provide { mediaio.Sim } {
+            assert try_approve_recording_root(mut s, "/takes/run")
+        }
+    }
+}
