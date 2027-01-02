@@ -1,7 +1,7 @@
 namespace isocastd_core
 
 priv fn live_output(s: Server) -> bool {
-    s.pinned || s.ctl.session.is_some() || s.demand.broadcast || s.demand.portrait || s.demand.replaying || s.demand.watching != 0
+    s.pinned || s.ctl.session.is_some() || s.demand.broadcast || s.demand.portrait || replay_active(s) || s.demand.watching != 0
 }
 
 priv fn screen_used(setup: isocast.proto.Setup, src: isocast.proto.Source) -> bool {
@@ -312,7 +312,7 @@ priv fn allowed_media(s: Server, caller: isocast.proto.Caller, path: str) -> boo
         return plugin_allows_read_fs(s, ext, valid)
     }
     if !std.path.is_abs_in(std.path.host_flavor(), path) || isocast.library.has_traversal(path) { return false }
-    if !s.book.roots.allows(path) { return false }
+    if !live_root_allows_file(s.book.roots.fs_paths(), s.cfg.os, path) { return false }
     // No component may indirectly name another file. The native reader
     // repeats this constraint atomically when it opens the descriptor.
     let resolved = std.sys.Fs.resolve(path) ?? return false
@@ -404,11 +404,15 @@ priv fn restore_request_redacted(s: Server, mut req: isocast.proto.Request) fail
     let full = isocast.proto.get(req.params, "setup")
     if full.is_object() {
         let next = restore_redacted_value(s.ctl.setup.raw, full, "setup", "")?
+        check_browser_css_target(s.ctl.setup.raw, next)?
         if next != full { req.params = assigned(req.params, "setup", next) }
     }
     let patch = isocast.proto.get(req.params, "patch")
     if patch.is_object() {
         let next = restore_redacted_patch(s.ctl.setup.raw, patch, "patch", "")?
+        if next.get_view("sources").is_some() {
+            check_browser_css_target(s.ctl.setup.raw, isocast.proto.setup_patch(s.ctl.setup.raw, next))?
+        }
         if next != patch { req.params = assigned(req.params, "patch", next) }
     }
 }
@@ -773,5 +777,91 @@ test "local media selection resolves symlinks once without leaving approved root
         assert isocast.proto.strings(isocast.proto.get(rows[0], "files")) == ["$outside/clip.mkv"]
         assert isocast.proto.strings(isocast.proto.get(rows[1], "files")) == ["$shared/in.mkv"]
         assert isocast.proto.strings(isocast.proto.get(rows[2], "files")) == ["$shared/escape-link.mkv"]
+    }
+}
+
+@target(os: "linux")
+test "shared folder grants require a live directory and media paths preserve whitespace" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.with_prefix("isocast-roots")?
+        defer d.close()?
+        let base = std.sys.Fs.resolve(d.path())?
+        let shared = "$base/shared"
+        let outside = "$base/outside"
+        let spaced_root = "$base/item.png "
+        let sibling = "$base/item.png"
+        std.sys.Fs.make_dir_all(shared)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.make_dir_all(spaced_root)?
+        std.sys.write_text(sibling, "outside")?
+        std.sys.write_text("$shared/ok.png", "ok")?
+        std.sys.write_text("$shared/ok.png ", "spaced")?
+        std.sys.write_text("$shared/page.html", "<p>ok</p>")?
+        std.sys.write_text("$outside/secret.png", "no")?
+
+        let cfg = Settings { os: "linux", home: base.clone(), setup_dir: shared.clone(), obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "$base/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+
+        // Media path helpers keep non-blank paths exact while expanding ordinary local forms.
+        assert picture_path("   ", cfg).is_empty()
+        assert picture_path("$shared/ok.png ", cfg) == "$shared/ok.png "
+        assert picture_path("~/shared/ok.png", cfg) == "$base/shared/ok.png"
+        assert picture_path("ok.png", cfg) == "$shared/ok.png"
+        assert picture_path(" ok.png", cfg) == "$shared/ ok.png"
+        assert filter_asset_path("$shared/ok.png ", cfg, false).is_empty()
+        assert filter_asset_path("$shared/ok.png", cfg, false) == "$shared/ok.png"
+        assert transition_path("$shared/ok.png ", cfg, false).is_empty()
+        assert media_path("$shared/ok.png ", cfg) == "$shared/ok.png "
+        let empty_home = Settings { home: "", ..cfg.clone() }
+        assert picture_path("~/ok.png", empty_home).is_empty()
+
+        let asset = FilterAssetRef {
+            lut: false, path: "$shared/ok.png", raw_paths: ["$shared/ok.png"],
+            token: frame.Token.new(1, 0, 1), width: 4, height: 4,
+            lut_size: 0, lut_cols: 0, domain_min: [0.0; 3], domain_max: [1.0; 3],
+        }
+        let clips: Vec<Clip> = [Clip { image: false, bank_pic: true, id: "", restart: false, audio: false, sound_only: false, filter_asset: .Some(asset.clone()) }]
+        assert find_filter_asset_in_clips(clips.view_of(), false, "$shared/ok.png").is_some()
+        assert find_filter_asset_in_clips(clips.view_of(), false, "$shared/ok.png ").is_none()
+        let spaced_filter = isocast.proto.parse_json("[{\"kind\":\"image_mask\",\"path\":\"$shared/ok.png \"}]")?
+        assert !filters_match_asset(spaced_filter, "image_mask", asset)
+
+        let book = Book { dir: base.clone(), log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        book.roots.set([shared.clone(), spaced_root.clone()])?
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},"sources":[],"scenes":[]}"#)?
+        let s = Server { local: 1, book, cfg: cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "c" }
+
+        assert allowed_media(s, mcp, "$shared/ok.png")
+        assert allowed_media(s, mcp, "$shared/ok.png ")
+        let liveness = std.BTreeMap.new<str, bool>()
+        assert cached_root_allows(s.book.roots.fs_paths(), "linux", "$shared/ok.png", true, mut liveness)
+        assert liveness.len() == 1 && liveness.get_cloned(shared) == .Some(true)
+        assert !cached_root_allows(s.book.roots.fs_paths(), "linux", shared, true, mut liveness)
+        assert cached_root_allows(s.book.roots.fs_paths(), "linux", shared, false, mut liveness)
+        assert !allowed_media(s, mcp, sibling)
+        assert !allowed_media(s, mcp, spaced_root)
+        let ok_page = isocast.proto.parse_json("{\"id\":\"p\",\"kind\":\"browser\",\"file\":\"$shared/page.html\",\"width\":320,\"height\":180,\"fps\":20}")?
+        assert (try browser_page(ok_page, s.book.roots, cfg, true, false)).is_ok()
+
+        // Replacing a granted directory with a regular file invalidates the grant.
+        std.sys.Fs.rename(spaced_root, "$base/former-dir")?
+        std.sys.write_text(spaced_root, "regular")?
+        assert !allowed_media(s, mcp, spaced_root)
+        assert !allowed_media(s, mcp, sibling)
+        let root_page = isocast.proto.parse_json("{\"id\":\"p\",\"kind\":\"browser\",\"file\":\"$spaced_root\",\"width\":320,\"height\":180,\"fps\":20}")?
+        assert (try browser_page(root_page, s.book.roots, cfg, true, false)).is_err()
+        let roots_vec: Vec<str> = [r.clone() for r in s.book.roots.get()]
+        assert (try authorize_input_path(s, spaced_root, roots_vec, "path", "denied")).is_err()
+        assert (try authorize_output_dir(s, spaced_root, roots_vec, "path", false)).is_err()
+
+        // Replacing a granted directory with a symlink also invalidates the grant.
+        std.sys.Fs.rename(shared, "$base/shared-orig")?
+        std.sys.Fs.symlink(outside, shared)?
+        assert !allowed_media(s, mcp, "$shared/secret.png")
+        assert (try authorize_input_path(s, shared, roots_vec, "path", "denied")).is_err()
+        assert (try authorize_output_dir(s, shared, roots_vec, "path", false)).is_err()
     }
 }

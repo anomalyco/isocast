@@ -5,12 +5,16 @@ priv const INGEST_METHODS: str = "ingest_status, whip_listen_enable, whip_listen
 
 priv struct IngestX {
     links: Vec<IngestLinkReport> = [],
+    meta: Vec<IngestSourceMeta> = [],
     runners: Vec<IngestFailoverRunner> = [],
     last_scene: str = "",
-    was_covered: bool = false,
-    cover_started_ms: u64 = 0,
+    was_paused: bool = false,
+    pause_started_ms: u64 = 0,
     cover_paused_ms: u64 = 0,
     cover_grace_until: u64 = 0,
+    cover_cut_gen: u64 = 0,
+    next_session: u64 = 0,
+    next_mark: u64 = 0,
     rules_version: u64 = std.u64.MAX,
     last_sample_ms: u64 = 0,
     srt_key_gen: u64 = 1,
@@ -335,7 +339,7 @@ priv fn ingest_rpc(mut s: Server, mut io: reactor.Loop, mut _out: isocast.contro
             let addrs = if person { ingest_addresses(nets) } else { [] }
             isocast.proto.object([
                 ("addresses", isocast.proto.value(addrs)),
-                ("links", ingest_links_json(s.ingest_x, now_ms)),
+                ("links", ingest_links_json(s.ingest_x, now_ms, ingest_decode_paused(s))),
                 ("failover", ingest_failover_json(s.ingest_x)),
                 ("whip_listener", whip_http_status_json(s.ingest_x.http, now_ms, person)),
                 ("srt", ingest_srt_summary(mut s, person)),
@@ -376,13 +380,69 @@ priv fn ingest_rpc(mut s: Server, mut io: reactor.Loop, mut _out: isocast.contro
     }
 }
 
+priv fn ingest_graph_active(s: Server) -> bool {
+    s.upload.media_active && s.demand.running && !s.reopen &&
+        !optimize_holding_media(s) && (s.demand.watching & SNAP_ONLY) == 0
+}
+
+priv fn ingest_decode_paused(s: Server) -> bool {
+    s.ctl.cover.on || s.demand.covered || !ingest_graph_active(s)
+}
+
+priv fn srt_listener_matches(s: Server, r: SrtInput) -> bool {
+    let next = s.ingress.bindings[0]
+    if r.binding != next { return false }
+    if !s.auto_srt { return true }
+    let wanted_bond = srt_source_bonding(s.ctl.setup, next.source_id)
+    let wanted_strat = srt_parse_bonding(wanted_bond) ?? .None
+    let wanted_enc = srt_source_encrypted(s.ctl.setup, next.source_id)
+    r.key_gen == s.ingest_x.srt_key_gen &&
+        r.pipe.bonded == wanted_strat.is_some() &&
+        (!wanted_enc || r.pipe.cipher.is_some())
+}
+
+priv fn ingest_sync_fences(mut s: Server) {
+    let wanted: Vec<(str, str, str, u64)> = []
+    for i in 0u64..4 {
+        let b = s.ingress.bindings[i]
+        if b.source_id.is_empty() { continue }
+        let sig = if i == 0 {
+            let bonded = srt_source_bonding(s.ctl.setup, b.source_id) != "none"
+            let enc = srt_source_encrypted(s.ctl.setup, b.source_id)
+            "srt:${b.collection}:${b.url}:$bonded:$enc:${s.ingest_x.srt_key_gen}"
+        } else {
+            "whip:${b.collection}:${b.url}"
+        }
+        let slot = "i:$i:${b.generation}"
+        wanted.push((b.source_id.clone(), sig, slot, s.demand.receive[i]))
+    }
+    for i in 0u64..NETSRC_SLOTS {
+        let b = s.netsrc.bindings[i]
+        if b.source_id.is_empty() { continue }
+        let sig = "ns:${b.sig}"
+        let slot = "n:$i:${b.generation}"
+        if (wanted.find_index { w => w.0 == b.source_id }) is .Some(k) {
+            wanted[k] = (b.source_id.clone(), sig, slot, s.demand.netsrc_receive[i])
+        } else {
+            wanted.push((b.source_id.clone(), sig, slot, s.demand.netsrc_receive[i]))
+        }
+    }
+    ingest_apply_fences(mut s.ingest_x, wanted)
+}
+
 priv fn ingest_refresh_srt(mut s: Server, now_ms: u64) needs { Host } {
     if s.net.listener.take() is .Some(r) {
-        let src_id = if !r.binding.source_id.is_empty() { r.binding.source_id.clone() } else { ingest_srt_source_id(s.ctl.setup, "") }
-        let report = srt_health_report(mut r, src_id, now_ms)
-        ingest_report_link(mut s.ingest_x, report, now_ms)
+        let matched = srt_listener_matches(s, r)
+        if matched {
+            let src_id = if !r.binding.source_id.is_empty() { r.binding.source_id.clone() } else { ingest_srt_source_id(s.ctl.setup, "") }
+            if r.media_clock.session == 0 { r.media_clock.session = ingest_alloc_session(mut s.ingest_x) }
+            let has_video = ingest_note_video(mut s.ingest_x, src_id, r.has_video || r.video > 0)
+            let paused = ingest_decode_paused(s)
+            let report = srt_health_report(mut r, src_id, now_ms, s.demand.receive[0], paused, s.ingest_x.cover_cut_gen, has_video)
+            ingest_report_link(mut s.ingest_x, report, now_ms)
+        }
         s.net.listener = .Some(r)
-        return
+        if matched { return }
     }
     // Keep SRT sources that have no active listener reported as offline.
     let srt_ids: Vec<str> = []
@@ -471,7 +531,7 @@ priv fn ingest_source_row(s: Server, id: str, kind: str) -> std.json.Value {
 
 priv fn ingest_apply_switch(mut s: Server, sw: IngestSwitch)
     needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
-    if s.ctl.cover.on || s.demand.covered || s.ctl.shutdown_requested { return }
+    if ingest_decode_paused(s) || s.ctl.shutdown_requested { return }
     let req = isocast.proto.Request {
         method: "switch_scene",
         params: isocast.proto.object([("scene", isocast.proto.string(sw.to))]),
@@ -494,6 +554,8 @@ priv fn ingest_apply_switch(mut s: Server, sw: IngestSwitch)
             s.ingest_x.runners[sw.runner_index].auto_scene = sw.prev_auto.clone()
             s.ingest_x.runners[sw.runner_index].return_to = sw.prev_return.clone()
             s.ingest_x.runners[sw.runner_index].in_offline = sw.prev_offline
+            s.ingest_x.runners[sw.runner_index].cut_mark = sw.prev_cut_mark
+            s.ingest_x.runners[sw.runner_index].need_baseline = sw.prev_need_baseline
         }
         return
     }
@@ -528,15 +590,16 @@ priv fn ingest_pump(mut s: Server, mut _io: reactor.Loop)
             }
         }
     }
+    let paused = ingest_decode_paused(s)
     if !s.ingest_x.links.is_empty() || s.net.listener.is_some() || ingest_has_source(s.ctl.setup) {
-        if now_ms.saturating_sub(s.ingest_x.last_sample_ms) >= 100 || s.ingest_x.last_sample_ms == 0 {
+        let pause_edge = paused != s.ingest_x.was_paused
+        if pause_edge || now_ms.saturating_sub(s.ingest_x.last_sample_ms) >= 100 || s.ingest_x.last_sample_ms == 0 {
             s.ingest_x.last_sample_ms = now_ms
             ingest_refresh_srt(mut s, now_ms)
             ingest_prune_whip(mut s, now_ms)
         }
     }
-    let covered = s.ctl.cover.on || s.demand.covered
-    if ingest_step_failover(mut s.ingest_x, s.ctl.setup, s.ctl.scene, covered, now_ms) is .Some(sw) {
+    if ingest_step_failover(mut s.ingest_x, s.ctl.setup, s.ctl.scene, paused, now_ms) is .Some(sw) {
         ingest_apply_switch(mut s, sw)?
     }
 }
@@ -564,7 +627,7 @@ priv fn ingest_status(s: Server, mut out: std.json.ObjectBuilder) needs { Host }
     }
     let now_ms = micros() / 1000
     out.push("ingest", isocast.proto.object([
-        ("links", ingest_links_json(s.ingest_x, now_ms)),
+        ("links", ingest_links_json(s.ingest_x, now_ms, ingest_decode_paused(s))),
         ("failover", ingest_failover_json(s.ingest_x)),
         ("whip_listener", whip_http_status_json(s.ingest_x.http, now_ms, false)),
         ("aac_decode", isocast.proto.value((Host.decode(10, 0, 0, [], 0) & (1u64 << 3)) != 0)),

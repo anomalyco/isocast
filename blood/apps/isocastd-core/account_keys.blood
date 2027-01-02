@@ -1,0 +1,978 @@
+namespace isocastd_core
+
+priv const ACCOUNT_KEYS_FILE: str = "account-keys.json"
+priv const ACCOUNT_KEYS_MAX_BYTES: u64 = 262144
+priv const ACCOUNT_KEYS_MAX_ROWS: u64 = 256
+priv const ACCOUNT_KEYS_MAX_FIELD: u64 = 4096
+
+// Metadata tying a provider-fetched stream key slot (in one credential backend)
+// to the provider account and (for YouTube) broadcast and bound stream that
+// supplied it, plus a salted HMAC-SHA256 fingerprint of the fetched key so a
+// binding never applies to or deletes a replaced key. Manually entered keys
+// have no entry and are never touched.
+priv struct KeyBinding {
+    backend: str,
+    slot: str,
+    account: str,
+    canvas: str = "main",
+    destination: str = "main",
+    provider: str,
+    grant_key: str,
+    account_id: str,
+    broadcast_id: str = "",
+    bound_stream_id: str = "",
+    key_salt: str = "",
+    key_fp: str = "",
+    prev_salt: str = "",
+    prev_fp: str = "",
+    pending_verify: bool = false,
+    suspended: bool = false,
+    revoked: bool = false,
+}
+
+priv fn is_managed_provider(site: str) -> bool {
+    site is "twitch" | "youtube" | "kick"
+}
+
+priv fn account_is_managed_provider(account: str) -> bool {
+    let base = account.clone()
+    if (try account.strip_prefix("canvas:")) is .Ok(rest) {
+        let view = rest.split_once(":") ?? return false
+        let row = view.after.split_once(":") ?? return false
+        base = row.after
+    } else if (try account.split_once(" [")) is .Ok(row) {
+        base = row.before
+    }
+    if is_managed_provider(base) { return true }
+    let pair = base.split_once(":") ?? return false
+    is_managed_provider(pair.before) && !pair.after.starts_with("srt://")
+}
+
+priv fn key_binding_backend(s: Server) -> str {
+    if s.cfg.file_keys { "file" } else { "host" }
+}
+
+priv fn key_binding_slot(s: Server, account: str) -> str {
+    credential_name(s.cfg.service, account)
+}
+
+priv fn binding_in_store(s: Server, b: KeyBinding) -> bool {
+    b.backend == key_binding_backend(s) && b.slot == key_binding_slot(s, b.account)
+}
+
+priv fn find_key_binding(s: Server, account: str) -> Option<u64> {
+    if account.is_empty() { return .None }
+    let backend = key_binding_backend(s)
+    let slot = key_binding_slot(s, account)
+    s.accounts.key_bindings.find_index { b => b.backend == backend && b.slot == slot }
+}
+
+priv fn key_bindings_path(s: Server) -> str {
+    "${s.book.dir}/$ACCOUNT_KEYS_FILE"
+}
+
+priv fn is_hex_64(text: str) -> bool {
+    if text.len() != 64 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn key_fingerprint(salt: str, key: [u8]) -> str {
+    let mac_key = "isocast.account-key.v1:$salt"
+    std.enc.hex_32(std.crypto.hmac_sha256(mac_key, key))
+}
+
+priv fn new_key_salt() -> Option<str> needs { Host } {
+    let raw = Vec.zeroed_u8(32)
+    defer raw.zeroize()
+    Host.random(mut raw)
+    if std.crypto.ct_eq(raw[0..16], raw[16..32]) { return .None }
+    .Some(std.enc.hex_str(raw))
+}
+
+priv fn fp_matches(salt: str, fp: str, key: [u8]) -> bool {
+    if salt.is_empty() || fp.is_empty() { return false }
+    let got = key_fingerprint(salt, key)
+    std.crypto.ct_eq(got, fp)
+}
+
+priv fn binding_matches_key(b: KeyBinding, key: [u8]) -> bool {
+    fp_matches(b.key_salt, b.key_fp, key) || fp_matches(b.prev_salt, b.prev_fp, key)
+}
+
+priv fn binding_field_str(row: std.json.Value, name: str, required: bool) -> Option<str> {
+    let v = isocast.proto.get(row, name)
+    if v.is_null() {
+        return if required { .None } else { .Some("") }
+    }
+    let text = v.as_str() ?? return .None
+    if text.len() > ACCOUNT_KEYS_MAX_FIELD { return .None }
+    if required && text.is_empty() { return .None }
+    .Some(text.clone())
+}
+
+priv fn binding_field_bool(row: std.json.Value, name: str) -> Option<bool> {
+    let v = isocast.proto.get(row, name)
+    if v.is_null() { return .Some(false) }
+    v.as_bool()
+}
+
+priv fn parse_key_bindings(text: str) -> Option<Vec<KeyBinding>> {
+    let root = std.json.Value.parse(text) ?? return .None
+    if !root.is_object() { return .None }
+    let ver = isocast.proto.get(root, "version").as_u64() ?? return .None
+    if ver != 1 { return .None }
+    let list = isocast.proto.get(root, "bindings")
+    if !list.is_array() { return .None }
+    let rows = isocast.proto.items(list)
+    if rows.len() > ACCOUNT_KEYS_MAX_ROWS { return .None }
+    let out: Vec<KeyBinding> = []
+    for row in rows {
+        if !row.is_object() { return .None }
+        let backend = binding_field_str(row, "backend", true) ?? return .None
+        let slot = binding_field_str(row, "slot", true) ?? return .None
+        let account = binding_field_str(row, "account", true) ?? return .None
+        let canvas = binding_field_str(row, "canvas", false) ?? return .None
+        let destination = binding_field_str(row, "destination", false) ?? return .None
+        let provider = binding_field_str(row, "provider", true) ?? return .None
+        let grant_key = binding_field_str(row, "grant_key", true) ?? return .None
+        let account_id = binding_field_str(row, "account_id", false) ?? return .None
+        let broadcast_id = binding_field_str(row, "broadcast_id", false) ?? return .None
+        let bound_stream_id = binding_field_str(row, "bound_stream_id", false) ?? return .None
+        let key_salt = binding_field_str(row, "key_salt", true) ?? return .None
+        let key_fp = binding_field_str(row, "key_fp", true) ?? return .None
+        let prev_salt = binding_field_str(row, "prev_salt", false) ?? return .None
+        let prev_fp = binding_field_str(row, "prev_fp", false) ?? return .None
+        let pending_verify = binding_field_bool(row, "pending_verify") ?? return .None
+        let suspended = binding_field_bool(row, "suspended") ?? return .None
+        let revoked = binding_field_bool(row, "revoked") ?? return .None
+        if !(backend is "file" | "host") { return .None }
+        if !is_managed_provider(provider) { return .None }
+        if !is_hex_64(key_salt) || !is_hex_64(key_fp) { return .None }
+        if (!prev_salt.is_empty() || !prev_fp.is_empty()) && (!is_hex_64(prev_salt) || !is_hex_64(prev_fp)) {
+            return .None
+        }
+        if !revoked && account_id.is_empty() { return .None }
+        if (out.any { b => b.backend == backend && b.slot == slot }) { return .None }
+        out.push(KeyBinding {
+            backend, slot, account,
+            canvas: if canvas.is_empty() { "main" } else { canvas },
+            destination: if destination.is_empty() { "main" } else { destination },
+            provider, grant_key, account_id, broadcast_id, bound_stream_id,
+            key_salt, key_fp, prev_salt, prev_fp,
+            pending_verify, suspended, revoked,
+        })
+    }
+    .Some(out)
+}
+
+priv fn encode_key_bindings(list: [KeyBinding]) -> str {
+    let rows: Vec<std.json.Value> = []
+    for b in list {
+        rows.push(isocast.proto.object([
+            ("backend", isocast.proto.string(b.backend)),
+            ("slot", isocast.proto.string(b.slot)),
+            ("account", isocast.proto.string(b.account)),
+            ("canvas", isocast.proto.string(b.canvas)),
+            ("destination", isocast.proto.string(b.destination)),
+            ("provider", isocast.proto.string(b.provider)),
+            ("grant_key", isocast.proto.string(b.grant_key)),
+            ("account_id", isocast.proto.string(b.account_id)),
+            ("broadcast_id", isocast.proto.string(b.broadcast_id)),
+            ("bound_stream_id", isocast.proto.string(b.bound_stream_id)),
+            ("key_salt", isocast.proto.string(b.key_salt)),
+            ("key_fp", isocast.proto.string(b.key_fp)),
+            ("prev_salt", isocast.proto.string(b.prev_salt)),
+            ("prev_fp", isocast.proto.string(b.prev_fp)),
+            ("pending_verify", isocast.proto.value(b.pending_verify)),
+            ("suspended", isocast.proto.value(b.suspended)),
+            ("revoked", isocast.proto.value(b.revoked)),
+        ]))
+    }
+    isocast.proto.object([
+        ("version", isocast.proto.value(1u64)),
+        ("bindings", isocast.proto.array(rows)),
+    ]).encode()
+}
+
+// True when active bindings for the same backend, provider and grant scope
+// disagree on the account or (for YouTube) the broadcast or bound stream.
+priv fn provider_bindings_conflict(s: Server, cfg: ProviderSettings) -> bool {
+    let seen = false
+    let first_acct = ""
+    let first_b = ""
+    let first_s = ""
+    for b in s.accounts.key_bindings {
+        if b.provider != cfg.site || b.revoked || b.pending_verify || b.suspended { continue }
+        if b.grant_key != cfg.key || !binding_in_store(s, b) { continue }
+        let cur_s = if b.broadcast_id.is_empty() { "" } else { b.bound_stream_id.clone() }
+        if !seen {
+            seen = true
+            first_acct = b.account_id.clone()
+            first_b = b.broadcast_id.clone()
+            first_s = cur_s
+        } else if b.account_id != first_acct ||
+            (cfg.site == "youtube" && (b.broadcast_id != first_b || cur_s != first_s)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn load_key_bindings(mut s: Server) needs { std.sys.Fs } {
+    s.accounts.key_bindings.clear()
+    s.accounts.bindings_broken = false
+    s.accounts.bindings_dirty = false
+    let path = key_bindings_path(s)
+    match try std.sys.Fs.exists(path) {
+        .Ok(false) => return,
+        .Err(_) => { s.accounts.bindings_broken = true; return },
+        .Ok(true) => {},
+    }
+    let .Ok(bytes) = (try std.sys.Fs.read_regular_bounded_nofollow(path, ACCOUNT_KEYS_MAX_BYTES)) else {
+        s.accounts.bindings_broken = true
+        return
+    }
+    let .Ok(text) = (try std.text.from_utf8_slice(bytes)) else {
+        s.accounts.bindings_broken = true
+        return
+    }
+    let .Some(rows) = parse_key_bindings(text) else {
+        s.accounts.bindings_broken = true
+        return
+    }
+    s.accounts.key_bindings = rows
+    // Restore the selected YouTube broadcast across restarts only when active
+    // bindings for this backend and client/origin scope agree on one target.
+    if (s.accounts.providers.find_index { p => p.site == "youtube" }) is .Some(yi) {
+        let cfg = s.accounts.providers[yi]
+        if account_configured(cfg) && cfg.broadcast_id.is_empty() && !provider_bindings_conflict(s, cfg) {
+            for b in s.accounts.key_bindings {
+                if b.provider != "youtube" || b.revoked || b.pending_verify || b.suspended { continue }
+                if b.grant_key != cfg.key || !binding_in_store(s, b) { continue }
+                if !b.broadcast_id.is_empty() {
+                    s.accounts.providers[yi].broadcast_id = b.broadcast_id.clone()
+                    s.accounts.providers[yi].bound_stream_id = b.bound_stream_id.clone()
+                }
+                break
+            }
+        }
+    }
+}
+
+priv fn save_key_bindings(mut s: Server) -> bool needs { mediaio.Storage } {
+    if s.accounts.bindings_broken { return false }
+    let ok = (try atomic(key_bindings_path(s), encode_key_bindings(s.accounts.key_bindings.view_of()))).is_ok()
+    if ok { s.accounts.bindings_dirty = false }
+    ok
+}
+
+priv fn key_bindings_sig(s: Server) -> str {
+    if !s.accounts.bindings_broken && s.accounts.key_bindings.is_empty() { return "" }
+    let state = if s.accounts.bindings_broken { "broken" } else { "ok" }
+    let parts: Vec<str> = ["$state:${key_binding_backend(s)}:${s.accounts.target_broadcast}"]
+    for p in s.accounts.providers {
+        let who = if p.identity is .Some(id) { id.id.clone() } else { "" }
+        parts.push("p:${p.site}:${p.key}:${account_configured(p)}:$who:${p.synced}:${p.broadcast_id}:${p.bound_stream_id}")
+    }
+    for b in s.accounts.key_bindings {
+        parts.push("b:${b.backend}:${b.slot}:${b.provider}:${b.grant_key}:${b.account_id}:${b.broadcast_id}:${b.bound_stream_id}:${b.key_fp}:${b.prev_fp}:${b.pending_verify}:${b.suspended}:${b.revoked}")
+    }
+    std.text.join(parts, ";")
+}
+
+priv fn invalidate_stream_keys(mut s: Server) needs { std.sys.Fs, secrets.Secrets } {
+    s.account = ""
+    s.keys_sig = ""
+    sync_key(mut s)
+}
+
+priv fn check_key_bindings_readable(s: Server, account: str) fails { Fault } {
+    if !account.is_empty() && s.accounts.bindings_broken && account_is_managed_provider(account) {
+        fail fault("cannot read stream key bindings")
+    }
+}
+
+priv fn binding_matches_broadcast(b: KeyBinding, cfg: ProviderSettings) -> bool {
+    if cfg.site != "youtube" { return true }
+    if !cfg.synced && cfg.broadcast_id.is_empty() { return true }
+    if cfg.broadcast_id != b.broadcast_id { return false }
+    b.broadcast_id.is_empty() || cfg.bound_stream_id == b.bound_stream_id
+}
+
+priv fn binding_matches_provider(s: Server, b: KeyBinding, cfg: ProviderSettings) -> bool {
+    if b.revoked || b.pending_verify || b.suspended || b.account_id.is_empty() { return false }
+    if b.provider != cfg.site || !account_configured(cfg) || b.grant_key != cfg.key { return false }
+    if b.provider == "youtube" && !s.accounts.target_broadcast.is_empty() &&
+        b.broadcast_id != s.accounts.target_broadcast {
+        return false
+    }
+    if (cfg.identity.is_none() || (cfg.site == "youtube" && !cfg.synced)) &&
+        provider_bindings_conflict(s, cfg) {
+        return false
+    }
+    if cfg.identity is .Some(who) {
+        if who.id.is_empty() || who.id != b.account_id { return false }
+    }
+    binding_matches_broadcast(b, cfg)
+}
+
+priv fn binding_currently_allowed(s: Server, b: KeyBinding) -> bool
+    needs { std.sys.Fs, secrets.Secrets } fails { Fault } {
+    let .Some(pi) = (s.accounts.providers.find_index { p => p.site == b.provider }) else { return false }
+    let cfg = s.accounts.providers[pi]
+    if !binding_matches_provider(s, b, cfg) { return false }
+    let grant = read_grant(s, cfg) ?? fail fault("cannot read account grant")
+    let .Some(tokens) = grant else { return false }
+    tokens.wipe()
+    true
+}
+
+// Enforce a binding only when it belongs to the active backend and its salted
+// fingerprint matches the stored secret; unbound or replaced keys pass through.
+priv fn filter_bound_secret(s: Server, account: str, move saved: Option<secrets.Secret>) -> Option<secrets.Secret>
+    needs { std.sys.Fs, secrets.Secrets } fails { Fault } {
+    let .Some(sec) = saved else { return .None }
+    let .Some(idx) = find_key_binding(s, account) else { return .Some(sec) }
+    let b = s.accounts.key_bindings[idx]
+    if !binding_matches_key(b, sec.expose()) { return .Some(sec) }
+    match try binding_currently_allowed(s, b) {
+        .Ok(true) => .Some(sec),
+        .Ok(false) => { sec.wipe(); .None },
+        .Err(e) => { sec.wipe(); fail fault(e.message) },
+    }
+}
+
+priv fn key_binding_blocked_reason(s: Server, target: isocast.control.StreamTarget) -> str
+    needs { std.sys.Fs, secrets.Secrets } {
+    let account = isocast.control.destination_account(target)
+    let .Some(idx) = find_key_binding(s, account) else { return "" }
+    let b = s.accounts.key_bindings[idx]
+    let .Ok(.Some(sec)) = (try stored(s, account)) else { return "" }
+    let owned = binding_matches_key(b, sec.expose())
+    sec.wipe()
+    if !owned { return "" }
+    if (try binding_currently_allowed(s, b)) is .Ok(false) {
+        return "${target.canvas} canvas, destination ${target.id} (${target.service}): saved stream key no longer matches the signed-in account or selected broadcast; set up streaming again or run isocast stream key set"
+    }
+    ""
+}
+
+priv fn key_binding_ready_for(s: Server, site: str, target: isocast.control.StreamTarget) -> bool
+    needs { std.sys.Fs, secrets.Secrets } {
+    if s.env_key || s.accounts.bindings_broken || target.service != site { return false }
+    let tag = if target.canvas == "main" { target.id.clone() } else { "${target.canvas}:${target.id}" }
+    if !s.ctl.keys.contains(tag) { return false }
+    let account = isocast.control.destination_account(target)
+    let .Some(idx) = find_key_binding(s, account) else { return false }
+    let b = s.accounts.key_bindings[idx]
+    if !((try binding_currently_allowed(s, b)) is .Ok(true)) { return false }
+    let .Ok(.Some(sec)) = (try stored(s, account)) else { return false }
+    let owned = binding_matches_key(b, sec.expose())
+    sec.wipe()
+    owned
+}
+
+priv fn persist_fetched_stream_key(mut s: Server, binding: KeyBinding, key: secrets.Secret) -> bool
+    needs { Host, std.sys.Fs, mediaio.Storage, secrets.Secrets } {
+    if s.accounts.bindings_broken || binding.account.is_empty() || binding.account_id.is_empty() { return false }
+    let .Some(salt) = new_key_salt() else { return false }
+    let fp = key_fingerprint(salt, key.expose())
+    let backend = key_binding_backend(s)
+    let slot = key_binding_slot(s, binding.account)
+    let prev = s.accounts.key_bindings.clone()
+    let idx = s.accounts.key_bindings.find_index { b => b.backend == backend && b.slot == slot }
+    if idx.is_none() && s.accounts.key_bindings.len() >= ACCOUNT_KEYS_MAX_ROWS { return false }
+    // Keep the prior fetched key's fingerprint on the fence so an ambiguous
+    // write failure blocks both the old and new fetched keys without affecting
+    // an unrelated manual key.
+    let prev_salt = ""
+    let prev_fp = ""
+    if idx is .Some(k) {
+        let old_b = s.accounts.key_bindings[k]
+        if old_b.prev_fp.is_empty() {
+            prev_salt = old_b.key_salt.clone()
+            prev_fp = old_b.key_fp.clone()
+        } else {
+            // Two fingerprints are already fenced: abort without altering the
+            // fence unless the stored secret is positively identified or absent.
+            match try stored(s, binding.account) {
+                .Err(_) => return false,
+                .Ok(.None) => {},
+                .Ok(.Some(cur)) => {
+                    defer cur.wipe()
+                    if fp_matches(old_b.key_salt, old_b.key_fp, cur.expose()) {
+                        prev_salt = old_b.key_salt.clone()
+                        prev_fp = old_b.key_fp.clone()
+                    } else if fp_matches(old_b.prev_salt, old_b.prev_fp, cur.expose()) {
+                        prev_salt = old_b.prev_salt.clone()
+                        prev_fp = old_b.prev_fp.clone()
+                    }
+                },
+            }
+        }
+    }
+    let fence = KeyBinding {
+        backend: backend.clone(), slot: slot.clone(),
+        key_salt: salt.clone(), key_fp: fp.clone(), prev_salt, prev_fp,
+        pending_verify: false, suspended: false, revoked: true,
+        ..binding.clone()
+    }
+    let pos = if idx is .Some(k) { s.accounts.key_bindings[k] = fence.clone(); k }
+        else { s.accounts.key_bindings.push(fence.clone()); s.accounts.key_bindings.len() - 1 }
+    if !save_key_bindings(mut s) {
+        s.accounts.key_bindings = prev
+        return false
+    }
+    // persist_secret can write the secret and then fail on its migration
+    // receipt; leave the durable revoked fence in place on failure.
+    if !persist_secret(s, binding.account, key, false) {
+        invalidate_stream_keys(mut s)
+        return false
+    }
+    s.accounts.key_bindings[pos] = KeyBinding {
+        backend, slot, key_salt: salt, key_fp: fp, prev_salt: "", prev_fp: "",
+        pending_verify: false, suspended: false, revoked: false,
+        ..binding.clone()
+    }
+    if !save_key_bindings(mut s) {
+        s.accounts.key_bindings[pos] = fence
+        invalidate_stream_keys(mut s)
+        return false
+    }
+    true
+}
+
+// Clear any provider binding in the active backend after a manual key write,
+// clear, or profile import.
+priv fn clear_key_binding(mut s: Server, account: str) -> bool needs { mediaio.Storage } {
+    if account.is_empty() { return true }
+    if s.accounts.bindings_broken { return !account_is_managed_provider(account) }
+    let .Some(idx) = find_key_binding(s, account) else { return true }
+    let prev = s.accounts.key_bindings.clone()
+    let _ = s.accounts.key_bindings.try_remove(idx)
+    if !save_key_bindings(mut s) {
+        s.accounts.key_bindings = prev
+        return false
+    }
+    s.account = ""
+    s.keys_sig = ""
+    true
+}
+
+priv fn restore_key_bindings(mut s: Server, prev: Vec<KeyBinding>)
+    needs { std.sys.Fs, mediaio.Storage, secrets.Secrets } {
+    s.accounts.key_bindings = prev.clone()
+    if !save_key_bindings(mut s) { s.accounts.bindings_dirty = true }
+    invalidate_stream_keys(mut s)
+}
+
+// True when the shared migration receipt (if present) selects this backend and
+// exact account, so deleting via persist_secret will not redirect another
+// backend's or alias's receipt. Returns false if the receipt cannot be checked.
+priv fn receipt_allows_purge(s: Server, account: str) -> bool needs { std.sys.Fs } {
+    if !s.cfg.service.ends_with(".stream") { return true }
+    let old = migration_account(account)
+    if old.is_empty() { return true }
+    let path = "${file_for(s, old)}.store"
+    match try exists(path) {
+        .Ok(false) => true,
+        .Err(_) => false,
+        .Ok(true) => {
+            let .Ok(receipt) = (try std.sys.Fs.read_regular_bounded_nofollow(path, 68)) else { return false }
+            std.bytes.eq(receipt, store_marker(s, account))
+        },
+    }
+}
+
+// Delete secrets for already-revoked bindings owned by the active backend and
+// matching the recorded fingerprint; never delete another backend's or a
+// replaced key, and skip deletion when the shared receipt selects another
+// backend or alias. Drop metadata rows only once confirmed gone or replaced.
+priv fn purge_revoked_bindings(mut s: Server, site: str)
+    needs { std.sys.Fs, mediaio.Storage, secrets.Secrets } {
+    let backend = key_binding_backend(s)
+    let remove_slots: Vec<str> = []
+    let snapshot = s.accounts.key_bindings.clone()
+    for b in snapshot {
+        if !b.revoked || b.provider != site || !binding_in_store(s, b) { continue }
+        match try stored(s, b.account) {
+            .Err(_) => continue,
+            .Ok(.None) => remove_slots.push(b.slot.clone()),
+            .Ok(.Some(cur)) => {
+                defer cur.wipe()
+                if !binding_matches_key(b, cur.expose()) {
+                    // The slot now holds a different key; drop only the stale binding.
+                    remove_slots.push(b.slot.clone())
+                    continue
+                }
+                if !receipt_allows_purge(s, b.account) { continue }
+                pin_credential(mut s.pins, b.account, cur.expose())
+                let empty = secrets.Secret.new([])
+                defer empty.wipe()
+                if persist_secret(s, b.account, empty, true) {
+                    remove_slots.push(b.slot.clone())
+                }
+            },
+        }
+    }
+    if !remove_slots.is_empty() {
+        s.accounts.key_bindings.retain { b => !(b.backend == backend && remove_slots.contains(b.slot)) }
+        if !save_key_bindings(mut s) { s.accounts.bindings_dirty = true }
+    }
+}
+
+// Suspend existing fetched keys before storing a brand-new OAuth grant so they
+// cannot be used until the new grant's identity (and broadcast) are verified.
+priv fn mark_provider_pending_verify(mut s: Server, site: str, grant_key: str) -> bool
+    needs { mediaio.Storage } {
+    if s.accounts.bindings_broken { return false }
+    let prev = s.accounts.key_bindings.clone()
+    let changed = false
+    for k in 0..s.accounts.key_bindings.len() {
+        let b = s.accounts.key_bindings[k]
+        if b.provider != site || b.revoked || !binding_in_store(s, b) { continue }
+        if b.grant_key != grant_key {
+            s.accounts.key_bindings[k].revoked = true
+            s.accounts.key_bindings[k].pending_verify = false
+            s.accounts.key_bindings[k].suspended = false
+            changed = true
+        } else if !b.pending_verify {
+            s.accounts.key_bindings[k].pending_verify = true
+            changed = true
+        }
+    }
+    if !changed { return true }
+    if !save_key_bindings(mut s) {
+        s.accounts.key_bindings = prev
+        return false
+    }
+    true
+}
+
+// Suspend fetched YouTube keys bound to another broadcast as soon as an
+// explicit switch is accepted, before waiting on the provider API.
+priv fn suspend_other_broadcast_bindings(mut s: Server, grant_key: str, target_broadcast: str) -> bool
+    needs { std.sys.Fs, mediaio.Storage, secrets.Secrets } {
+    if target_broadcast.is_empty() { return true }
+    if s.accounts.bindings_broken { return false }
+    let prev = s.accounts.key_bindings.clone()
+    let changed = false
+    for k in 0..s.accounts.key_bindings.len() {
+        let b = s.accounts.key_bindings[k]
+        if b.provider != "youtube" || b.revoked || b.suspended || !binding_in_store(s, b) { continue }
+        if b.grant_key != grant_key || b.broadcast_id == target_broadcast { continue }
+        s.accounts.key_bindings[k].suspended = true
+        changed = true
+    }
+    if !changed { return true }
+    if !save_key_bindings(mut s) {
+        s.accounts.key_bindings = prev
+        return false
+    }
+    invalidate_stream_keys(mut s)
+    true
+}
+
+priv fn revoke_provider_bindings(mut s: Server, site: str) -> bool
+    needs { std.sys.Fs, mediaio.Storage, secrets.Secrets } {
+    let changed = false
+    let any_revoked = false
+    for k in 0..s.accounts.key_bindings.len() {
+        let b = s.accounts.key_bindings[k]
+        if b.provider != site || !binding_in_store(s, b) { continue }
+        any_revoked = true
+        if !b.revoked || b.pending_verify || b.suspended {
+            s.accounts.key_bindings[k].revoked = true
+            s.accounts.key_bindings[k].pending_verify = false
+            s.accounts.key_bindings[k].suspended = false
+            changed = true
+        }
+    }
+    if !any_revoked {
+        if s.accounts.bindings_dirty { return save_key_bindings(mut s) }
+        return true
+    }
+    if (changed || s.accounts.bindings_dirty) && !save_key_bindings(mut s) {
+        s.accounts.bindings_dirty = true
+    }
+    purge_revoked_bindings(mut s, site)
+    invalidate_stream_keys(mut s)
+    !s.accounts.bindings_dirty
+}
+
+// Reconcile fetched bindings for provider index i against its current identity
+// and selected broadcast, retrying any prior failed metadata write. Returns
+// false when the binding state could not be durably saved. `confirmed_broadcast`
+// is non-empty only when an explicit local-person sync just confirmed that
+// broadcast with the provider.
+priv fn reconcile_provider_bindings(mut s: Server, i: u64, confirmed_broadcast: str) -> bool
+    needs { std.sys.Fs, mediaio.Storage, secrets.Secrets } {
+    if i >= s.accounts.providers.len() { return !s.accounts.bindings_dirty }
+    if s.accounts.key_bindings.is_empty() {
+        return !s.accounts.bindings_dirty || save_key_bindings(mut s)
+    }
+    let cfg = s.accounts.providers[i].clone()
+    defer wipe_provider_secrets(mut cfg)
+    if !account_configured(cfg) { return !s.accounts.bindings_dirty }
+    let changed = false
+    let revoked_any = false
+    for k in 0..s.accounts.key_bindings.len() {
+        let b = s.accounts.key_bindings[k].clone()
+        if b.provider != cfg.site || !binding_in_store(s, b) { continue }
+        if b.revoked { revoked_any = true; continue }
+        if b.grant_key != cfg.key { continue }
+        if cfg.identity is .Some(who) {
+            if who.id.is_empty() || who.id != b.account_id {
+                s.accounts.key_bindings[k].revoked = true
+                s.accounts.key_bindings[k].pending_verify = false
+                s.accounts.key_bindings[k].suspended = false
+                changed = true
+                revoked_any = true
+                continue
+            }
+        }
+        if !binding_matches_broadcast(b, cfg) {
+            s.accounts.key_bindings[k].revoked = true
+            s.accounts.key_bindings[k].pending_verify = false
+            s.accounts.key_bindings[k].suspended = false
+            changed = true
+            revoked_any = true
+            continue
+        }
+        let switching_away = cfg.site == "youtube" && !s.accounts.target_broadcast.is_empty() &&
+            b.broadcast_id != s.accounts.target_broadcast
+        if !switching_away && b.pending_verify && cfg.identity is .Some(who) && who.id == b.account_id &&
+            (cfg.site != "youtube" || cfg.synced) {
+            s.accounts.key_bindings[k].pending_verify = false
+            changed = true
+        }
+        if !switching_away && b.suspended && !confirmed_broadcast.is_empty() &&
+            b.broadcast_id == confirmed_broadcast && cfg.synced &&
+            cfg.identity is .Some(who) && who.id == b.account_id {
+            s.accounts.key_bindings[k].suspended = false
+            changed = true
+        }
+    }
+    let was_dirty = s.accounts.bindings_dirty
+    if changed || was_dirty {
+        if !save_key_bindings(mut s) { s.accounts.bindings_dirty = true }
+        if revoked_any { purge_revoked_bindings(mut s, cfg.site) }
+        invalidate_stream_keys(mut s)
+    }
+    !s.accounts.bindings_dirty
+}
+
+priv layer KeyBindingTestHost: Host needs { Host } {
+    fn random(mut dst: [u8]) {
+        for i in 0..dst.len() { dst[i] = ((i * 37 + 11) & 255).to_u8() }
+    }
+    ..
+}
+
+test "fetched stream key bindings enforce backend, fingerprint, suspension, fence, and conflict rules" {
+    provide { std.sys.Env.Test, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory, Host.Disabled } {
+        provide { KeyBindingTestHost } {
+            let cfg = Settings { os: "linux", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+                service: "dev.isocast.test.stream", plugins: "", file_keys: false, report_to: "", twitch: "", youtube: "", kick: "",
+                stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+                cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+            let book = Book { dir: "/book", private_dirs: ["/book/keys"], log: isocast.history.Journal.new(),
+                lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+            std.sys.Fs.make_dir_all("/book/keys")?
+            let setup = isocast.proto.parse_setup(r#"{"stream":{"enabled":true,"service":"youtube","server":"rtmps://a.rtmps.youtube.com/live2","destinations":[{"id":"manual","enabled":true,"service":"youtube","server":"rtmps://a.rtmps.youtube.com/live2"},{"id":"alt","enabled":true,"service":"youtube","server":"rtmps://a.rtmps.youtube.com/live2"}]}}"#)?
+            let s = Server { local: 1, book: book.clone(), cfg: cfg.clone(), key: secrets.Secret.new([]), ctl: isocast.control.Controller.new(setup) }
+            defer { s.key.wipe(); wipe_pins(mut s.pins) }
+            let yt = ProviderSettings { site: "youtube", client: "cid", secret: secrets.Secret.new(""), mock: "", id: "", key: "oauth.youtube.scope1",
+                identity: .Some(platform.Account { provider: .YouTube, id: "ch-1", login: "@one", display_name: "One" }),
+                synced: true, broadcast_id: "b-pub", bound_stream_id: "st-pub" }
+            s.accounts.providers = [yt]
+            let grant_raw: Vec<u8> = []
+            grant_raw.push_u64_be(0)
+            grant_raw.push_u32_be(3)
+            grant_raw.push_bytes(b"tok")
+            let grant = secrets.Secret.new(grant_raw)
+            defer grant.wipe()
+            assert persist_secret(s, "oauth.youtube.scope1", grant, false)
+
+            // Manual key on destination "manual" is never bound or removed.
+            let mk = secrets.Secret.new(b"manual-key")
+            defer mk.wipe()
+            assert persist_secret(s, "youtube [manual]", mk, false)
+            sync_key(mut s)
+            assert !provider_stream_ready(s, "youtube")
+            assert s.ctl.keys.contains("manual")
+
+            // Fetched key on main is bound to (host, ch-1, b-pub, st-pub) with a salted fingerprint.
+            let fk = secrets.Secret.new(b"fetched-pub")
+            defer fk.wipe()
+            let binding = KeyBinding {
+                backend: "host", slot: key_binding_slot(s, "youtube"), account: "youtube", canvas: "main", destination: "main",
+                provider: "youtube", grant_key: "oauth.youtube.scope1", account_id: "ch-1",
+                broadcast_id: "b-pub", bound_stream_id: "st-pub",
+            }
+            assert persist_fetched_stream_key(mut s, binding, fk)
+            invalidate_stream_keys(mut s)
+            assert provider_stream_ready(s, "youtube")
+            assert s.ctl.keys.contains("main") && s.ctl.keys.contains("manual")
+
+            // Across a restart (before sync), the unambiguous binding and broadcast reload.
+            sync_sim_file("/book/account-keys.json")?
+            let r = Server { local: 1, book: book.clone(), cfg: cfg.clone(), key: secrets.Secret.new([]), ctl: isocast.control.Controller.new(setup) }
+            defer { r.key.wipe(); wipe_pins(mut r.pins) }
+            r.accounts.providers = [ProviderSettings { site: "youtube", client: "cid", secret: secrets.Secret.new(""), mock: "", id: "", key: "oauth.youtube.scope1" }]
+            load_key_bindings(mut r)
+            assert !r.accounts.bindings_broken && r.accounts.providers[0].broadcast_id == "b-pub"
+            sync_key(mut r)
+            assert provider_stream_ready(r, "youtube")
+            let got = publishing_key(r, "main", "main", r.ctl.setup.stream)?
+            defer got.wipe()
+            assert std.bytes.eq(got.expose(), b"fetched-pub")
+
+            // Backend isolation: a host binding is ignored and never revoked from file mode.
+            let fcfg = Settings { file_keys: true, ..cfg.clone() }
+            let fs = Server { local: 1, book: book.clone(), cfg: fcfg, key: secrets.Secret.new([]), ctl: isocast.control.Controller.new(setup) }
+            defer { fs.key.wipe(); wipe_pins(mut fs.pins) }
+            fs.accounts.providers = [ProviderSettings { site: "youtube", client: "cid", secret: secrets.Secret.new(""), mock: "", id: "", key: "oauth.youtube.scope1" }]
+            load_key_bindings(mut fs)
+            assert fs.accounts.providers[0].broadcast_id.is_empty()
+            assert find_key_binding(fs, "youtube").is_none()
+            assert revoke_provider_bindings(mut fs, "youtube")
+            assert fs.accounts.key_bindings.len() == 1 && !fs.accounts.key_bindings[0].revoked
+            let still_host = saved_secret(r, "youtube")
+            assert still_host is .Some(sh) && std.bytes.eq(sh.expose(), b"fetched-pub")
+            if still_host is .Some(sh) { sh.wipe() }
+
+            // Explicit switch suspension blocks immediately without deleting, survives
+            // untargeted reconcile, and clears only on explicit confirmation of b-pub.
+            r.accounts.providers[0].identity = .Some(platform.Account { provider: .YouTube, id: "ch-1", login: "@one", display_name: "One" })
+            r.accounts.providers[0].synced = true
+            assert suspend_other_broadcast_bindings(mut r, "oauth.youtube.scope1", "b-priv")
+            assert !provider_stream_ready(r, "youtube")
+            assert stream_secret(r, "main", "main", r.ctl.setup.stream)?.is_none()
+            assert (try publishing_key(r, "main", "main", r.ctl.setup.stream)).is_err()
+            assert usable_stored_key(r, "youtube")?.is_none()
+            let kept = saved_secret(r, "youtube")
+            assert kept is .Some(ks) && std.bytes.eq(ks.expose(), b"fetched-pub")
+            if kept is .Some(ks) { ks.wipe() }
+            assert reconcile_provider_bindings(mut r, 0, "")
+            assert !provider_stream_ready(r, "youtube")
+            assert reconcile_provider_bindings(mut r, 0, "b-pub")
+            assert provider_stream_ready(r, "youtube")
+
+            // A new login suspends the fetched key until identity and broadcast re-verify.
+            assert mark_provider_pending_verify(mut r, "youtube", "oauth.youtube.scope1")
+            wipe_provider_meta(mut r.accounts.providers[0])
+            invalidate_stream_keys(mut r)
+            assert !provider_stream_ready(r, "youtube")
+            r.accounts.providers[0].identity = .Some(platform.Account { provider: .YouTube, id: "ch-1", login: "@one", display_name: "One" })
+            r.accounts.providers[0].synced = true
+            r.accounts.providers[0].broadcast_id = "b-pub"
+            r.accounts.providers[0].bound_stream_id = "st-pub"
+            assert reconcile_provider_bindings(mut r, 0, "")
+            assert provider_stream_ready(r, "youtube")
+
+            // Replaced-key fingerprint isolation: an externally replaced key is neither
+            // blocked nor deleted by the old binding, and does not report stream_configured.
+            let ext = secrets.Secret.new(b"external-replaced")
+            defer ext.wipe()
+            assert persist_secret(r, "youtube", ext, false)
+            invalidate_stream_keys(mut r)
+            assert !provider_stream_ready(r, "youtube")
+            r.accounts.providers[0].broadcast_id = "b-priv"
+            r.accounts.providers[0].bound_stream_id = "st-priv"
+            let ext_got = publishing_key(r, "main", "main", r.ctl.setup.stream)?
+            defer ext_got.wipe()
+            assert std.bytes.eq(ext_got.expose(), b"external-replaced")
+            assert revoke_provider_bindings(mut r, "youtube")
+            assert find_key_binding(r, "youtube").is_none()
+            let ext_after = saved_secret(r, "youtube")
+            assert ext_after is .Some(ea) && std.bytes.eq(ea.expose(), b"external-replaced")
+            if ext_after is .Some(ea) { ea.wipe() }
+
+            // If the secret store is locked during logout, the binding stays durably revoked.
+            let fk2 = secrets.Secret.new(b"fetched-priv")
+            defer fk2.wipe()
+            let b2 = KeyBinding {
+                backend: "host", slot: key_binding_slot(r, "youtube"), account: "youtube", canvas: "main", destination: "main",
+                provider: "youtube", grant_key: "oauth.youtube.scope1", account_id: "ch-1",
+                broadcast_id: "b-priv", bound_stream_id: "st-priv",
+            }
+            assert persist_fetched_stream_key(mut r, b2, fk2)
+            provide { secrets.Secrets.Disabled } {
+                assert revoke_provider_bindings(mut r, "youtube")
+            }
+            sync_sim_file("/book/account-keys.json")?
+            let r2 = Server { local: 1, book: book.clone(), cfg: cfg.clone(), key: secrets.Secret.new([]), ctl: isocast.control.Controller.new(setup) }
+            defer { r2.key.wipe(); wipe_pins(mut r2.pins) }
+            r2.accounts.providers = [ProviderSettings { site: "youtube", client: "cid", secret: secrets.Secret.new(""), mock: "", id: "", key: "oauth.youtube.scope1",
+                identity: .Some(platform.Account { provider: .YouTube, id: "ch-1", login: "@one", display_name: "One" }),
+                synced: true, broadcast_id: "b-priv", bound_stream_id: "st-priv" }]
+            load_key_bindings(mut r2)
+            sync_key(mut r2)
+            assert !provider_stream_ready(r2, "youtube")
+            assert (try publishing_key(r2, "main", "main", r2.ctl.setup.stream)).is_err()
+            assert r2.ctl.keys.contains("manual")
+
+            // Conflicting active bindings on restart block both while unsynced until resolved.
+            let b_alt = KeyBinding {
+                backend: "host", slot: key_binding_slot(r2, "youtube [alt]"), account: "youtube [alt]", canvas: "main", destination: "alt",
+                provider: "youtube", grant_key: "oauth.youtube.scope1", account_id: "ch-1",
+                broadcast_id: "b-pub", bound_stream_id: "st-pub",
+            }
+            assert persist_fetched_stream_key(mut r2, b2, fk2)
+            assert persist_fetched_stream_key(mut r2, b_alt, fk)
+            sync_sim_file("/book/account-keys.json")?
+            let rc = Server { local: 1, book: book.clone(), cfg: cfg.clone(), key: secrets.Secret.new([]), ctl: isocast.control.Controller.new(setup) }
+            defer { rc.key.wipe(); wipe_pins(mut rc.pins) }
+            rc.accounts.providers = [ProviderSettings { site: "youtube", client: "cid", secret: secrets.Secret.new(""), mock: "", id: "", key: "oauth.youtube.scope1" }]
+            load_key_bindings(mut rc)
+            assert rc.accounts.providers[0].broadcast_id.is_empty()
+            sync_key(mut rc)
+            assert !provider_stream_ready(rc, "youtube")
+            assert !rc.ctl.keys.contains("main") && !rc.ctl.keys.contains("alt") && rc.ctl.keys.contains("manual")
+            assert (try publishing_key(rc, "main", "main", rc.ctl.setup.stream)).is_err()
+            assert (try publishing_key(rc, "main", "alt", rc.ctl.setup.stream)).is_err()
+            // Resolving to b-priv revokes alt and allows main.
+            rc.accounts.providers[0].identity = .Some(platform.Account { provider: .YouTube, id: "ch-1", login: "@one", display_name: "One" })
+            rc.accounts.providers[0].synced = true
+            rc.accounts.providers[0].broadcast_id = "b-priv"
+            rc.accounts.providers[0].bound_stream_id = "st-priv"
+            assert reconcile_provider_bindings(mut rc, 0, "")
+            assert provider_stream_ready(rc, "youtube") && rc.ctl.keys.contains("main") && !rc.ctl.keys.contains("alt")
+            assert saved_secret(rc, "youtube [alt]").is_none()
+
+            // Ambiguous persist_secret failure (native write succeeds, receipt write fails)
+            // keeps the durable revoked fence so the newly written key cannot be armed as the old one.
+            let bad_book = Book { dir: "/badbook", private_dirs: [], log: isocast.history.Journal.new(),
+                lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+            std.sys.Fs.make_dir_all("/badbook")?
+            std.sys.Fs.write("/badbook/keys", b"not-a-dir")?
+            let rb = Server { local: 1, book: bad_book, cfg: cfg.clone(), key: secrets.Secret.new([]), ctl: isocast.control.Controller.new(setup) }
+            defer { rb.key.wipe(); wipe_pins(mut rb.pins) }
+            rb.accounts.providers = [ProviderSettings { site: "youtube", client: "cid", secret: secrets.Secret.new(""), mock: "", id: "", key: "oauth.youtube.scope1",
+                identity: .Some(platform.Account { provider: .YouTube, id: "ch-1", login: "@one", display_name: "One" }),
+                synced: true, broadcast_id: "b-priv", bound_stream_id: "st-priv" }]
+            rb.accounts.key_bindings = rc.accounts.key_bindings.clone()
+            let fk_new = secrets.Secret.new(b"fetched-other")
+            defer fk_new.wipe()
+            let b_other = KeyBinding { broadcast_id: "b-other", bound_stream_id: "st-other", ..b2 }
+            assert !persist_fetched_stream_key(mut rb, b_other, fk_new)
+            let leaked = saved_secret(rb, "youtube")
+            assert leaked is .Some(lk) && std.bytes.eq(lk.expose(), b"fetched-other")
+            if leaked is .Some(lk) { lk.wipe() }
+            assert !provider_stream_ready(rb, "youtube")
+            assert (try publishing_key(rb, "main", "main", rb.ctl.setup.stream)).is_err()
+            std.sys.Fs.remove("/badbook/keys")?
+            std.sys.Fs.make_dir_all("/badbook/keys")?
+            sync_sim_file("/badbook/account-keys.json")?
+            load_key_bindings(mut rb)
+            assert stream_secret(rb, "main", "main", rb.ctl.setup.stream)?.is_none()
+            assert (try publishing_key(rb, "main", "main", rb.ctl.setup.stream)).is_err()
+
+            // Manual replacement clears the binding and survives logout.
+            let mk2 = secrets.Secret.new(b"manual-main")
+            defer mk2.wipe()
+            assert persist_secret(rc, "youtube", mk2, false)
+            assert clear_key_binding(mut rc, "youtube")
+            sync_key(mut rc)
+            assert rc.ctl.keys.contains("main") && !provider_stream_ready(rc, "youtube")
+            assert revoke_provider_bindings(mut rc, "youtube")
+            let mm = publishing_key(rc, "main", "main", rc.ctl.setup.stream)?
+            defer mm.wipe()
+            assert std.bytes.eq(mm.expose(), b"manual-main")
+
+            // Authoritative broadcast GET updates bound_stream_id (including empty);
+            // partial responses without contentDetails do not.
+            let obs = ProviderSettings { site: "youtube", client: "cid", secret: secrets.Secret.new(""), mock: "", id: "", key: "k",
+                broadcast_id: "b1", bound_stream_id: "s1" }
+            let partial = b"{\"items\":[{\"id\":\"b1\",\"snippet\":{\"title\":\"T\"},\"status\":{\"lifeCycleStatus\":\"ready\",\"privacyStatus\":\"private\"}}]}"
+            let pr = platform.youtube.parse_broadcasts(200, partial)?
+            assert !observe_selected_broadcast(mut obs, pr.view_of(), partial) && obs.bound_stream_id == "s1"
+            let changed = b"{\"items\":[{\"id\":\"b1\",\"snippet\":{\"title\":\"T\"},\"status\":{\"lifeCycleStatus\":\"ready\",\"privacyStatus\":\"private\"},\"contentDetails\":{\"boundStreamId\":\"s2\"}}]}"
+            let cr = platform.youtube.parse_broadcasts(200, changed)?
+            assert observe_selected_broadcast(mut obs, cr.view_of(), changed) && obs.bound_stream_id == "s2"
+            let unbound = b"{\"items\":[{\"id\":\"b1\",\"snippet\":{\"title\":\"T\"},\"status\":{\"lifeCycleStatus\":\"ready\",\"privacyStatus\":\"private\"},\"contentDetails\":{}}]}"
+            let ur = platform.youtube.parse_broadcasts(200, unbound)?
+            assert observe_selected_broadcast(mut obs, ur.view_of(), unbound) && obs.bound_stream_id.is_empty()
+
+            // Two-fingerprint fence aborts a retry without dropping either fingerprint
+            // when the stored secret cannot be read.
+            let fk_third = secrets.Secret.new(b"fetched-third")
+            defer fk_third.wipe()
+            let fence_before = rb.accounts.key_bindings.clone()
+            assert fence_before.len() == 1 && !fence_before[0].prev_fp.is_empty()
+            provide { secrets.Secrets.Disabled } {
+                assert !persist_fetched_stream_key(mut rb, b_other, fk_third)
+            }
+            assert rb.accounts.key_bindings[0].key_fp == fence_before[0].key_fp
+            assert rb.accounts.key_bindings[0].prev_fp == fence_before[0].prev_fp
+
+            // Shared migration receipt selecting another backend skips deletion and keeps the revoked row.
+            let fk_rec = secrets.Secret.new(b"fetched-rec")
+            defer fk_rec.wipe()
+            let b_rec = KeyBinding {
+                backend: "host", slot: key_binding_slot(rc, "youtube"), account: "youtube", canvas: "main", destination: "main",
+                provider: "youtube", grant_key: "oauth.youtube.scope1", account_id: "ch-1",
+                broadcast_id: "b-priv", bound_stream_id: "st-priv",
+            }
+            assert persist_fetched_stream_key(mut rc, b_rec, fk_rec)
+            let file_marker = store_marker(fs, "youtube")
+            let rec_path = "${file_for(rc, "youtube")}.store"
+            std.sys.Fs.write(rec_path, file_marker)?
+            assert revoke_provider_bindings(mut rc, "youtube")
+            assert std.bytes.eq(std.sys.Fs.read_regular_bounded_nofollow(rec_path, 68)?, file_marker)
+            assert find_key_binding(rc, "youtube") is .Some(ri) && rc.accounts.key_bindings[ri].revoked
+            let rec_kept = saved_secret(rc, "youtube")
+            assert rec_kept is .Some(rk) && std.bytes.eq(rk.expose(), b"fetched-rec")
+            if rec_kept is .Some(rk) { rk.wipe() }
+            assert record_store(rc, "youtube", "youtube")
+            assert revoke_provider_bindings(mut rc, "youtube")
+            assert find_key_binding(rc, "youtube").is_none() && saved_secret(rc, "youtube").is_none()
+
+            // Failed revocation persistence reports false, marks dirty, and retries on next reconcile.
+            assert persist_fetched_stream_key(mut rc, b_rec, fk_rec)
+            rc.accounts.providers[0].bound_stream_id = "st-changed"
+            mediaio.SimControl.configure(.{ no_space_after: .Some(0) })
+            assert !reconcile_provider_bindings(mut rc, 0, "")
+            assert rc.accounts.bindings_dirty && !provider_stream_ready(rc, "youtube")
+            mediaio.SimControl.configure(.{})
+            assert reconcile_provider_bindings(mut rc, 0, "")
+            assert !rc.accounts.bindings_dirty
+            sync_sim_file("/book/account-keys.json")?
+            load_key_bindings(mut rc)
+            assert find_key_binding(rc, "youtube").is_none()
+
+            // Ambiguous non-refresh grant write keeps pending_verify and wipes cached identity;
+            // a verifiably unchanged prior grant restores prior bindings.
+            rc.accounts.providers[0].bound_stream_id = "st-priv"
+            assert persist_fetched_stream_key(mut rc, b_rec, fk_rec)
+            invalidate_stream_keys(mut rc)
+            assert provider_stream_ready(rc, "youtube")
+            let tok_reply = AccountReply { serial: 1, status: 200 }
+            tok_reply.body.push_bytes(r#"{"access_token":"tok-b","token_type":"Bearer","expires_in":3600}"#)
+            let rc_cfg = rc.accounts.providers[0].clone()
+            defer wipe_provider_secrets(mut rc_cfg)
+            provide { secrets.Secrets.Disabled } {
+                assert (try save_grant(mut rc, rc_cfg, tok_reply, false)).is_err()
+            }
+            assert rc.accounts.providers[0].identity.is_none()
+            assert rc.accounts.providers[0].broadcast_id.is_empty()
+            assert find_key_binding(rc, "youtube") is .Some(pi) && rc.accounts.key_bindings[pi].pending_verify
+            invalidate_stream_keys(mut rc)
+            assert !provider_stream_ready(rc, "youtube")
+
+            // Corrupt binding file fails closed for managed providers only.
+            std.sys.Fs.write("/book/account-keys.json", b"{not-json")?
+            load_key_bindings(mut rc)
+            assert rc.accounts.bindings_broken
+            assert (try check_key_bindings_readable(rc, "youtube")).is_err()
+            check_key_bindings_readable(rc, "rtmps://relay.example/live")?
+            assert !clear_key_binding(mut rc, "youtube")
+            assert clear_key_binding(mut rc, "rtmps://relay.example/live")
+        }
+    }
+}
