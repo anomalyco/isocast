@@ -169,6 +169,129 @@ priv fn source_masks_target(src: isocast.proto.Source, target_id: str) -> bool {
     false
 }
 
+/// Precomputed Cover reachability and allowlists for one setup state.
+priv struct CoverReach {
+    media_ok: bool = false,
+    media: Vec<str> = [],
+    sources: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    scenes: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    lut_paths: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    mask_paths: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    text_keys: Vec<str> = [],
+    image_keys: Vec<str> = [],
+    image_truncated: bool = false,
+}
+
+/// Cached Cover reachability keyed by every input that can alter the resolved
+/// Cover setup (`setup_gen` is bumped by the engine on every setup install;
+/// `setup_gen == 0` disables cross-call reuse for unpinned callers).
+priv struct CoverReachCache {
+    valid: bool = false,
+    setup_gen: u64 = 0,
+    version: u64 = 0,
+    roots_rev: u64 = 0,
+    epoch: u64 = 0,
+    file_ver: u64 = 0,
+    cover_scene: str = "",
+    builds: u64 = 0,
+    reach: CoverReach = CoverReach {},
+}
+
+priv fn collect_cover_filter_paths(filters: std.json.Value,
+    mut lut_paths: std.BTreeSet<str>, mut mask_paths: std.BTreeSet<str>) {
+    if !filters.is_array() { return }
+    for fi in 0..filters.len() {
+        let f = filters.at_view(fi) ?? continue
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        let kind = isocast.proto.text(f, "kind", "")
+        if kind != "lut" && kind != "image_mask" { continue }
+        let raw = isocast.proto.text(f, "path", "")
+        if raw.trim().is_empty() { continue }
+        if kind == "lut" { let _ = lut_paths.insert(raw.clone()) }
+        else { let _ = mask_paths.insert(raw.clone()) }
+    }
+}
+
+priv fn cover_reach_allows_filter(reach: CoverReach, a: FilterAssetRef) -> bool {
+    if a.path.is_empty() { return false }
+    if a.lut {
+        return reach.lut_paths.contains(a.path) || (a.raw_paths.any { p => reach.lut_paths.contains(p) })
+    }
+    reach.mask_paths.contains(a.path) || (a.raw_paths.any { p => reach.mask_paths.contains(p) })
+}
+
+priv fn build_cover_reach(setup: isocast.proto.Setup) -> CoverReach {
+    let .Ok(media) = (try isocast.proto.cover_media(setup)) else {
+        return CoverReach { media_ok: false }
+    }
+    let cover_scene = isocast.proto.text(setup.cover, "scene", "")
+    let (sources, scenes) = cover_reachable_ids(setup)
+    let lut_paths = std.BTreeSet.new<str>()
+    let mask_paths = std.BTreeSet.new<str>()
+    for src in setup.sources {
+        if sources.contains(src.id) {
+            collect_cover_filter_paths(src.filters, mut lut_paths, mut mask_paths)
+        }
+    }
+    for sc in setup.scenes {
+        if scenes.contains(sc.id) {
+            collect_cover_filter_paths(sc.filters, mut lut_paths, mut mask_paths)
+        }
+    }
+    let text_keys: Vec<str> = []
+    if !cover_scene.is_empty() {
+        let seen: Vec<str> = []
+        collect_cover_content_keys(setup, cover_scene, 0, mut seen, mut text_keys)
+    }
+    let (image_keys, image_truncated) = collect_cover_image_keys_checked(setup)
+    CoverReach {
+        media_ok: true, media, sources, scenes, lut_paths, mask_paths,
+        text_keys, image_keys, image_truncated,
+    }
+}
+
+priv fn cover_reach_matches(cache: CoverReachCache, setup_gen: u64, d: Demand,
+    file_ver: u64, cover_scene: str) -> bool {
+    cache.valid && setup_gen != 0 && cache.setup_gen == setup_gen &&
+        cache.version == d.version && cache.roots_rev == d.roots_rev &&
+        cache.epoch == d.epoch && cache.file_ver == file_ver &&
+        cache.cover_scene == cover_scene
+}
+
+priv fn sync_cover_reach(mut cache: CoverReachCache, setup_gen: u64,
+    setup: isocast.proto.Setup, d: Demand, file_ver: u64) {
+    let cover_scene = isocast.proto.text(setup.cover, "scene", "")
+    if cover_reach_matches(cache, setup_gen, d, file_ver, cover_scene) { return }
+    let builds = cache.builds.saturating_add(1)
+    let reach = build_cover_reach(setup)
+    cache = CoverReachCache {
+        valid: true, setup_gen, version: d.version, roots_rev: d.roots_rev,
+        epoch: d.epoch, file_ver, cover_scene, builds, reach,
+    }
+}
+
+/// Fail-closed clip selection for a covered composition using precomputed
+/// Cover reachability. Returns `.None` when Cover must render black.
+priv fn collect_cover_safe_clips(reach: CoverReach, clips: Vec<Clip>, epoch: u64) -> Option<Vec<Clip>> {
+    if !reach.media_ok { return .None }
+    let safe: Vec<Clip> = []
+    for id in reach.media {
+        let i = clips.find_index { clip => clip.id == id && !clip.chat && !clip.inline_image } ?? return .None
+        if clips[i].sound_only { continue }
+        if clips[i].holding_old { return .None }
+        if !(clips[i].frame is .Some(surface) && surface.epoch == epoch) { return .None }
+        safe.push(clips[i].clone())
+    }
+    for c in clips {
+        if c.filter_asset is .Some(fa) && cover_reach_allows_filter(reach, fa) {
+            safe.push(c.clone())
+        }
+    }
+    if !cover_safe_text_clips_for_keys(reach.text_keys.view_of(), clips, epoch, mut safe) { return .None }
+    if !cover_safe_image_clips_for_keys(reach.image_keys.view_of(), reach.image_truncated, clips, epoch, mut safe) { return .None }
+    .Some(safe)
+}
+
 test "solid color lookup, cover filter check and Wasm demand index avoid copying raw filter data" {
     let comma0 = ",0".repeat(1999)
     let row = "[0$comma0]"
@@ -223,4 +346,225 @@ test "solid color lookup, cover filter check and Wasm demand index avoid copying
     }
     let dm_key = wasm_demand_from_index(idx, m, d_act, true, false, false, [], 30)
     assert dm_key.pub_sources.contains("key") && !dm_key.pub_sources.contains("mon")
+}
+test "cover reachability cache reuses steady state and invalidates on every relevant change" {
+    let base_doc = r##"{
+        "version": 1, "name": "cov-cache",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "sources": [
+            {"id": "paint", "kind": "color", "color": "#2040a0",
+             "filters": [
+                 {"kind": "lut", "path": " /assets/warm.cube "},
+                 {"kind": "lut", "enabled": false, "path": "/assets/off.cube"},
+                 {"kind": "shape_mask", "enabled": false, "animations": [{"duration_ms": 1000, "frames": [{"at": 0, "x": 0.5}, {"at": 1, "x": 0.5}]}]}
+             ]},
+            {"id": "disabled_src", "kind": "color", "color": "#000000", "enabled": false},
+            {"id": "cam", "kind": "camera"}
+        ],
+        "scenes": [
+            {"id": "main", "items": [{"source": "paint"}],
+             "filters": [{"kind": "shape_mask", "enabled": false, "animations": [{"duration_ms": 1000, "frames": [{"at": 0, "x": 0.5}]}]}]},
+            {"id": "safe", "items": [
+                {"source": "paint"},
+                {"id": "img0", "content": {"kind": "image", "path": "/assets/a.png"}}
+            ], "filters": [{"kind": "image_mask", "path": "/assets/m.png"}]},
+            {"id": "safe2", "items": [{"source": "paint"}]},
+            {"id": "unsafe", "items": [{"source": "cam"}]}
+        ],
+        "cover": {"scene": "safe"}
+    }"##
+    let s1 = isocast.proto.parse_setup(base_doc)?
+    assert !has_enabled_scene_filters(s1.scenes[0].filters)
+    assert has_enabled_scene_filters(s1.scenes[1].filters)
+    assert source_enabled(s1, "paint")
+    assert !source_enabled(s1, "disabled_src")
+    assert !source_enabled(s1, "missing")
+
+    let d = Demand { version: 3, roots_rev: 1, epoch: 2, covered: true }
+    let cache = CoverReachCache {}
+    sync_cover_reach(mut cache, 1, s1, d, 10)
+    assert cache.valid && cache.builds == 1 && cache.reach.media_ok
+    assert cache.reach.image_keys.len() == 1 && !cache.reach.image_truncated
+    let k_a = cache.reach.image_keys[0].clone()
+    assert !cover_reach_allows_filter(cache.reach, FilterAssetRef { lut: true, path: "/assets/warm.cube" })
+    assert cover_reach_allows_filter(cache.reach, FilterAssetRef { lut: true, path: " /assets/warm.cube " })
+    assert cover_reach_allows_filter(cache.reach, FilterAssetRef { lut: true, path: "/real/warm.cube", raw_paths: [" /assets/warm.cube "] })
+    assert !cover_reach_allows_filter(cache.reach, FilterAssetRef { lut: true, path: "/assets/off.cube" })
+    assert cover_reach_allows_filter(cache.reach, FilterAssetRef { lut: false, path: "/assets/m.png" })
+    assert !cover_reach_allows_filter(cache.reach, FilterAssetRef { lut: false, path: "" })
+
+    // Repeated call with identical key reuses the cached result without rebuilding.
+    sync_cover_reach(mut cache, 1, s1, d, 10)
+    assert cache.builds == 1
+
+    // Each key dimension invalidates the cache.
+    let d_ver = Demand { version: 4, ..d.clone() }
+    sync_cover_reach(mut cache, 1, s1, d_ver, 10)
+    assert cache.builds == 2
+    let d_roots = Demand { roots_rev: 2, ..d_ver.clone() }
+    sync_cover_reach(mut cache, 1, s1, d_roots, 10)
+    assert cache.builds == 3
+    let d_ep = Demand { epoch: 3, ..d_roots.clone() }
+    sync_cover_reach(mut cache, 1, s1, d_ep, 10)
+    assert cache.builds == 4
+    sync_cover_reach(mut cache, 1, s1, d_ep, 11)
+    assert cache.builds == 5
+
+    // Changing cover.scene (including black_cover_setup and an unsafe scene) invalidates immediately.
+    let s_safe2 = s1.clone()
+    s_safe2.cover = isocast.proto.parse_json(r#"{"scene":"safe2"}"#)?
+    sync_cover_reach(mut cache, 1, s_safe2, d_ep, 11)
+    assert cache.builds == 6 && cache.reach.image_keys.is_empty()
+    assert !cover_reach_allows_filter(cache.reach, FilterAssetRef { lut: false, path: "/assets/m.png" })
+
+    let s_unsafe = s1.clone()
+    s_unsafe.cover = isocast.proto.parse_json(r#"{"scene":"unsafe"}"#)?
+    sync_cover_reach(mut cache, 1, s_unsafe, d_ep, 11)
+    assert cache.builds == 7 && !cache.reach.media_ok
+    assert collect_cover_safe_clips(cache.reach, [], d_ep.epoch).is_none()
+
+    let s_black = black_cover_setup(s1)
+    sync_cover_reach(mut cache, 1, s_black, d_ep, 11)
+    assert cache.builds == 8 && cache.reach.media_ok && cache.reach.sources.is_empty()
+
+    // Bumping setup_gen invalidates even when version and cover.scene stay identical.
+    let s2 = isocast.proto.from_setup(isocast.proto.setup_patch(s1.raw,
+        isocast.proto.parse_json(r#"{"scenes":[{"id":"safe","items":[{"id":"img0","content":{"kind":"image","path":"/assets/b.png"}}]}]}"#)?))?
+    sync_cover_reach(mut cache, 1, s1, d_ep, 11)
+    assert cache.reach.image_keys.len() == 1 && cache.reach.image_keys[0] == k_a
+    sync_cover_reach(mut cache, 2, s2, d_ep, 11)
+    assert cache.reach.image_keys.len() == 1 && cache.reach.image_keys[0] != k_a
+
+    // Unpinned setup_gen == 0 never reports a cache hit.
+    assert !cover_reach_matches(cache, 0, d_ep, 11, "safe")
+
+    // OffscreenPool clears cover_reach on invalidate, Cover toggle, and epoch change,
+    // and keeps isolated snapshots from polluting the shared cache.
+    let mock = std.sync.Shared.new_mutex(MockOffState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockOffSurfaces(mock), compositor.Compositor.Sim(sim), typeset.Typeset.Sim } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, 2, 16 * 1024 * 1024)
+        defer release_offscreen_pool(mut off, mut gpu)
+        let lcache = LayoutCache {}
+        let screen = StandIn {}
+        let surf = frame.SurfaceDesc {
+            width: 32, height: 32, format: .Bgra8, color: frame.ColorInfo.bt709(),
+            token: frame.Token.new(19200, 0, 2), pts: 0, duration: 1, epoch: 2,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+        }
+        let clip_a: Vec<Clip> = [Clip { image: true, bank_pic: true, inline_image: true, id: k_a.clone(),
+            restart: false, audio: false, sound_only: false, frame: .Some(surf.clone()) }]
+        let mask_clip = Clip { id: "m", restart: false, audio: false, sound_only: false,
+            filter_asset: .Some(FilterAssetRef { lut: false, path: "/assets/m.png",
+                token: frame.Token.new(19200, 1, 2), width: 32, height: 32 }),
+            frame: .Some(surf) }
+        let clips_a: Vec<Clip> = [clip_a[0].clone(), mask_clip]
+        let (s1_sol, ok1, _) = solve_cover_setup(s1)
+        let (s2_sol, ok2, _) = solve_cover_setup(s2)
+        assert ok1 && ok2
+
+        // Unpinned pool does not cache across calls with identical Demand.
+        offscreen_begin_tick(mut off, mut gpu, 2, true)
+        let u1 = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, s1_sol, d, 0,
+            View { width: 320, height: 180 }, [], clips_a.clone(), .None, mut screen, .None, false, .Live, 64)
+        let u2 = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, s2_sol, d, 1,
+            View { width: 320, height: 180 }, [], clips_a.clone(), .None, mut screen, .None, false, .Live, 64)
+        assert !u1.layers.is_empty()
+        assert u2.layers.is_empty()
+        assert !off.cover_reach.valid
+
+        // Pinned pool caches once across frames and invalidates on offscreen_invalidate_setup.
+        offscreen_invalidate_setup(mut off)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, s1_sol, d, 2,
+            View { width: 320, height: 180 }, [], clips_a.clone(), .None, mut screen, .None, false, .Live, 64)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, s1_sol, d, 3,
+            View { width: 320, height: 180 }, [], clips_a.clone(), .None, mut screen, .None, false, .Live, 64)
+        assert off.cover_reach.valid && off.cover_reach.builds == 1
+
+        // Snapshot domain does not overwrite the shared cache.
+        let snap_s2 = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, s2_sol, d, 4,
+            View { width: 320, height: 180, still: true }, [], clips_a.clone(), .None, mut screen, .None, false, .Snapshot(5), 64)
+        assert snap_s2.layers.is_empty() && off.cover_reach.builds == 1 && off.cover_reach.reach.image_keys[0] == k_a
+
+        // Setup invalidation forces rebuild and fails closed for the missing new inline image.
+        offscreen_invalidate_setup(mut off)
+        assert !off.cover_reach.valid
+        let after_inv = compose_resolved(mut gpu, caps, mut off, mut lcache, LayoutCtx {}, s2_sol, d, 5,
+            View { width: 320, height: 180 }, [], clips_a, .None, mut screen, .None, false, .Live, 64)
+        assert after_inv.layers.is_empty() && off.cover_reach.valid
+
+        // Leaving Cover or changing epoch clears the cache.
+        offscreen_begin_tick(mut off, mut gpu, 2, false)
+        assert !off.cover_reach.valid
+    }
+}
+
+test "visible source walker and ghost source metadata skip filter payloads and preserve guards" {
+    let doc = r##"{
+        "version": 1, "name": "vis-ghost",
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "canvases": [{"id": "tall", "width": 180, "height": 320}, {"id": "blocked", "width": 180, "height": 320}],
+        "sources": [
+            {"id": "mixed", "kind": "color", "color": "#ff0000", "filters": [
+                {"kind": "color_correction", "brightness": 0.1},
+                {"kind": "shape_mask", "enabled": false, "animations": [{"duration_ms": 1000, "frames": [{"at": 0, "x": 0.5}]}]},
+                {"kind": "source_mask", "mask_source": "ms_on"},
+                {"kind": "source_mask", "enabled": false, "mask_source": "ms_off"}
+            ]},
+            {"id": "plain", "kind": "color", "color": "#00ff00", "filters": [
+                {"kind": "shape_mask", "enabled": false, "animations": [{"duration_ms": 1000, "frames": [{"at": 0, "x": 0.5}]}]}
+            ]},
+            {"id": "ms_on", "kind": "color", "color": "#ffffff"},
+            {"id": "ms_off", "kind": "color", "color": "#111111"},
+            {"id": "hidden", "kind": "color", "color": "#222222"},
+            {"id": "tall_only", "kind": "color", "color": "#333333"},
+            {"id": "nested_blocked", "kind": "color", "color": "#444444"},
+            {"id": "mask_sc_src", "kind": "color", "color": "#555555"},
+            {"id": "cam", "kind": "camera"}
+        ],
+        "scenes": [
+            {"id": "main",
+             "items": [
+                 {"source": "mixed"},
+                 {"source": "hidden", "visible": false},
+                 {"id": "grp", "children": [{"source": "plain"}]}
+             ],
+             "filters": [{"kind": "source_mask", "mask_scene": "mscene"}],
+             "blocked": false,
+             "canvases": {
+                 "tall": {"items": [{"source": "tall_only"}]},
+                 "blocked": {"items": [{"source": "nested_blocked"}]}
+             }},
+            {"id": "mscene", "items": [{"source": "mask_sc_src"}]}
+        ]
+    }"##
+    let setup = isocast.proto.parse_setup(doc)?
+    let main_vis = collect_visible_sources_with(setup, [(0u64, "")], false)
+    assert main_vis.contains("mixed") && main_vis.contains("plain")
+    assert main_vis.contains("ms_on") && main_vis.contains("mask_sc_src")
+    assert !main_vis.contains("ms_off") && !main_vis.contains("hidden") && !main_vis.contains("tall_only")
+
+    let tall_vis = collect_visible_sources_with(setup, [(0u64, "tall")], false)
+    assert tall_vis.contains("tall_only") && !tall_vis.contains("mixed") && tall_vis.contains("mask_sc_src")
+
+    // Non-object direct canvas key blocks fallback to canvases.<id>, matching resolve_extra_canvas_slot.
+    let blk_vis = collect_visible_sources_with(setup, [(0u64, "blocked")], false)
+    assert blk_vis.contains("mixed") && !blk_vis.contains("nested_blocked")
+
+    // Ghost metadata always clears filters while retaining had_enabled_filters and kind.
+    let st = AnimState {}
+    record_ghost_source(mut st, setup, "mixed")
+    record_ghost_source(mut st, setup, "cam")
+    record_ghost_source(mut st, setup, "plain")
+    assert st.ghost_sources.len() == 1 && st.ghost_sources[0].src.id == "plain"
+    assert st.ghost_sources[0].src.filters.is_null() && !st.ghost_sources[0].had_enabled_filters
+
+    let gm_mixed = find_ghost_source(st, setup, "mixed") ?? { assert false; return }
+    assert gm_mixed.src.filters.is_null() && gm_mixed.had_enabled_filters && gm_mixed.src.kind == "color"
+    let gm_cam = find_ghost_source(st, setup, "cam") ?? { assert false; return }
+    assert gm_cam.src.filters.is_null() && source_is_protected_live(gm_cam.src.kind)
 }

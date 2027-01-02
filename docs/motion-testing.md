@@ -63,17 +63,28 @@ frames a second on Ryan's Mac.
 It takes about 40 seconds on a Mac with a desktop session (over ssh is fine):
 
 ```sh
-scripts/motion.sh --live --bin DIR [--out DIR]     # DIR: isocast, isocastd, isocast-rune
+scripts/motion.sh --live --bin DIR [--out DIR] [--payload rust|blood] [--allow-untimed]
 scripts/motion/live.py --selfcheck                 # its arithmetic, on known frames; no window
 ```
 
 The release binaries run as they are, in a real window, against an engine,
-setup and layout in a temporary folder. Input is replayed inside the app
-(Rune's `--window-script`), so the pointer never moves and no permission is
-needed. Rune's `--trace` says when each frame was drawn, which press it acted
-on and, where the display reports it, when it was shown. Three rounds, and
-each part is judged by its median round, so one stall on a busy Mac doesn't
-decide it.
+setup and layout in a temporary folder. `--payload` defaults to
+`ISOCAST_RELEASE_PAYLOAD` or `scripts/release-payload.sh`, and `live.py`
+checks `ui --version` so a mixed bin directory cannot pick the other UI:
+`rust` expects `isocast`, `isocastd` and `isocast-rune` (or a non-Blood
+`isocast-ui`); `blood` expects `isocast-ctl` (or `isocast`),
+`isocastd-blood` (or `isocastd`) and `isocast-ui-blood` (or a Blood
+`isocast-ui`), never `isocast-rune`. Input is replayed inside the app
+(`--window-script`), so the pointer never moves and no permission is
+needed. `--trace` says when each frame was drawn, which press it acted
+on and, where the display reports it, when it was shown. On the Blood app,
+`--size`, `--trace` and `--window-script` are opt-in and do no work or
+allocation when omitted; the dialog step opens Settings (Blood's New scene
+edits inline in the dock footer), and `--trace` also records each new
+picture or meter update when it is handed to its native layer (or uploaded
+on Linux), so missing pictures and frozen meters count directly. Three
+rounds, and each part is judged by its median round, so one stall on a busy
+Mac doesn't decide it.
 
 | Part | What happens | Drawn, of the frames due | Late | Press |
 |---|---|---|---|---|
@@ -119,9 +130,13 @@ run it on a Mac with a real monitor when there is one, best at the scaling
 people use.
 
 With previews on layers (`"preview_video_layer": true`, docs/shared-frames.md)
-a new picture draws no frame. Rune's `--trace` has the window draw one for each
-all the same, so there a pass says that the window keeps up, not that every
-picture reaches the screen: a build that showed 41 to 50 of 60 passed.
+a new picture draws no frame. On Rust, Rune's `--trace` has the window draw one
+for each all the same, so there a pass says that the window keeps up, not that
+every picture reaches the screen: a build that showed 41 to 50 of 60 passed.
+On Blood, previews and meters are traced at each new handoff to the native
+layer instead of forcing idle chrome redraws; pinned `pkg/ui` v0.0.28 and
+`CALayer` do not report display scanout `present_ms`, so Blood runs pass
+`--allow-untimed` and measure draw and layer-handoff times.
 
 Never on a hosted runner: it has a virtual display and shares its GPU, so its
 frame times mean nothing. The script refuses to run there; `--selfcheck`

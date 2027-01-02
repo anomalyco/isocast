@@ -10,9 +10,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <os/lock.h>
 #include <math.h>
 #include <servers/bootstrap.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -21,6 +23,7 @@
 #include <unistd.h>
 
 extern void *blood_mac_nswindow(uint64_t host);
+extern uint64_t blood_ui_now_ns(void);
 
 enum { KIND_VIDEO = 1, KIND_METER = 2, KIND_TIMER = 3 };
 enum { SHM_MAGIC = 0x314d4853, AGM_MAGIC = 0x314d4741, AGM_ROW = 44, AGM_ROWS = 192, SHM_HEAD = 64 };
@@ -71,6 +74,29 @@ static uint64_t g_clips[AGM_ROWS];
 static double g_clip_until[AGM_ROWS];
 
 static double ish_now(void) { return CACurrentMediaTime(); }
+
+// Opt-in native-layer handoff trace (zero allocation, lock or clock reads when off).
+enum { ISH_TRACE_CAP = 8192, ISH_TRACE_VIDEO = 1, ISH_TRACE_METER = 2, ISH_TRACE_DROPPED = 3 };
+typedef struct { uint64_t tag, t_ns; } IshTraceEv;
+static _Atomic uint32_t g_trace_on;
+static os_unfair_lock g_trace_lock = OS_UNFAIR_LOCK_INIT;
+static IshTraceEv *g_trace_buf;
+static uint32_t g_trace_head, g_trace_len, g_trace_dropped;
+
+static inline void ish_trace_push(uint32_t kind, uint32_t slot) {
+    if (__builtin_expect(!atomic_load_explicit(&g_trace_on, memory_order_relaxed), 1)) return;
+    uint64_t t_ns = blood_ui_now_ns();
+    os_unfair_lock_lock(&g_trace_lock);
+    if (g_trace_buf) {
+        if (g_trace_len >= ISH_TRACE_CAP) g_trace_dropped++;
+        else {
+            uint32_t at = (g_trace_head + g_trace_len) % ISH_TRACE_CAP;
+            g_trace_buf[at] = (IshTraceEv){ ((uint64_t)(kind & 0xffu)) | ((uint64_t)slot << 8), t_ns };
+            g_trace_len++;
+        }
+    }
+    os_unfair_lock_unlock(&g_trace_lock);
+}
 static uint64_t ish_wall_ms(void) { return (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0); }
 
 // --- Demo pictures: a 420v bar chart, an x420 ramp and a BGRA cover slate. ---
@@ -173,7 +199,7 @@ static void ish_make_surfaces(void) {
 
 // --- AGM1 meters, read straight from the daemon's shared-memory seqlock. ---
 
-static int ish_read_agm(uint8_t *dst, size_t cap, uint32_t *len) {
+static int ish_read_agm(uint8_t *dst, size_t cap, uint32_t *len, uint64_t *seq_out) {
     if (!g_shm || g_shm_size < SHM_HEAD) return 0;
     const _Atomic uint32_t *magic = (const _Atomic uint32_t *)g_shm;
     const _Atomic uint32_t *n_at = (const _Atomic uint32_t *)(g_shm + 12);
@@ -192,6 +218,7 @@ static int ish_read_agm(uint8_t *dst, size_t cap, uint32_t *len) {
         atomic_thread_fence(memory_order_acquire);
         if (a != atomic_load_explicit(seq_at, memory_order_relaxed)) continue;
         *len = n;
+        *seq_out = a;
         return 1;
     }
     return 0;
@@ -206,6 +233,7 @@ static float ish_db(float amp) { return amp > 0.000001f ? 20.0f * log10f(amp) : 
 static char g_meter_path[32];
 static double g_meter_check;
 static uint64_t g_meter_seq;
+static uint64_t g_meter_last_seq;
 static int g_meter_stopped;
 
 static uint64_t ish_meter_seq(void) { return atomic_load_explicit((const _Atomic uint64_t *)(g_shm + 16), memory_order_acquire); }
@@ -213,7 +241,7 @@ static uint64_t ish_meter_seq(void) { return atomic_load_explicit((const _Atomic
 static void ish_unmap_meters(void) {
     if (g_shm) munmap((void *)g_shm, g_shm_size);
     g_shm = NULL;
-    g_shm_size = g_meter_seq = 0;
+    g_shm_size = g_meter_seq = g_meter_last_seq = 0;
     memset(g_clips, 0, sizeof g_clips);
     memset(g_clip_until, 0, sizeof g_clip_until);
     for (int i = 0; i < AGM_ROWS; i++) for (int k = 0; k < 4; k++) g_rows[i][k] = -120.0f;
@@ -248,19 +276,20 @@ static void ish_check_meters(double t) {
     g_meter_stopped = was > 0 && g_meter_seq == was;
 }
 
-static void ish_sample_meters(double t) {
+static int ish_sample_meters(double t) {
     ish_check_meters(t);
     if (g_meter_stopped && g_shm) {
-        if (ish_meter_seq() == g_meter_seq) return;
+        if (ish_meter_seq() == g_meter_seq) return 0;
         g_meter_stopped = 0;
     }
     static uint8_t buf[32 + AGM_ROW * AGM_ROWS];
     uint32_t len = 0;
-    if (ish_read_agm(buf, sizeof buf, &len) && len >= 32) {
+    uint64_t seq = 0;
+    if (ish_read_agm(buf, sizeof buf, &len, &seq) && len >= 32) {
         uint32_t magic, inputs, buses;
         memcpy(&magic, buf, 4); memcpy(&inputs, buf + 24, 4); memcpy(&buses, buf + 28, 4);
         size_t rows = (size_t)inputs + buses;
-        if (magic != AGM_MAGIC || rows > AGM_ROWS || 32 + rows * AGM_ROW > len) return;
+        if (magic != AGM_MAGIC || rows > AGM_ROWS || 32 + rows * AGM_ROW > len) return 0;
         for (size_t i = 0; i < rows; i++) {
             const uint8_t *r = buf + 32 + i * AGM_ROW;
             for (int k = 0; k < 4; k++) g_rows[i][k] = ish_db(ish_f32(r + 4 * k));
@@ -268,15 +297,18 @@ static void ish_sample_meters(double t) {
             if (clips > g_clips[i]) g_clip_until[i] = t + 1.5;
             g_clips[i] = clips;
         }
-        return;
+        int fresh = seq != g_meter_last_seq;
+        g_meter_last_seq = seq;
+        return fresh;
     }
-    if (!g_synth) return;
+    if (!g_synth) return 0;
     static const float base[8] = { -16, -24, -30, -11, -20, -26, -18, -22 };
     for (int i = 0; i < 8; i++) {
         float rms = base[i] + 3.0f * sinf((float)t * 1.3f + i) + 2.0f * sinf((float)t * 3.7f + 2.0f * i);
         float peak = rms + 6.0f + 2.0f * fabsf(sinf((float)t * 5.1f + i));
         g_rows[i][0] = peak; g_rows[i][1] = peak - 1.0f; g_rows[i][2] = rms; g_rows[i][3] = rms - 0.8f;
     }
+    return 1;
 }
 
 static CALayer *ish_plain(uint32_t rgb, CGFloat a) {
@@ -368,15 +400,17 @@ static void ish_timer_text(IshSlot *s) {
 static void ish_tick(void) {
     g_ticks++;
     double t = ish_now();
-    ish_sample_meters(t);
+    int fresh_meter = ish_sample_meters(t);
+    int drew_meter = 0;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     for (IshSlot *s in g_slots.allValues) {
         if (s.layer.hidden) continue;
-        if (s.kind == KIND_METER) ish_meter_layout(s, t);
+        if (s.kind == KIND_METER) { ish_meter_layout(s, t); drew_meter = 1; }
         else if (s.kind == KIND_TIMER) ish_timer_text(s);
     }
     [CATransaction commit];
+    if (fresh_meter && drew_meter) ish_trace_push(ISH_TRACE_METER, 0u);
 }
 
 @implementation IshTicker
@@ -432,8 +466,9 @@ static IshSlot *ish_slot(uint32_t slot, uint32_t kind) {
 
 // --- shared_frames: the daemon's program and preview, zero-copy. ---
 // Each feed is its own socket connection and IOSurface ring, serviced by GCD
-// on the main queue, so live frames never wake the Blood event loop or make the
-// chrome draw. A displayed slot goes back to the daemon only after it has been
+// on a dedicated serial queue (g_feed_q), so live frames neither wake the Blood
+// event loop nor stall behind pkg/ui's main-thread nextDrawable waits. A
+// displayed slot goes back to the daemon only after it has been
 // replaced, that Core Animation transaction has completed and flushed, and
 // IOSurfaceIsInUse says WindowServer has let go of it.
 
@@ -466,6 +501,7 @@ typedef struct {
     IshHeld retired[RETIRED_MAX];
     uint32_t broken;
     uint64_t rx, shown, released, rings, refused, fails;
+    CALayer *layer;
     dispatch_source_t rd, timer;
 }
 @end
@@ -474,7 +510,24 @@ typedef struct {
 
 static IshFeed *g_feeds[FEED_MAX];
 static uint64_t g_tx_seq, g_done_seq;
-static dispatch_queue_t g_fetch_q;
+static dispatch_queue_t g_fetch_q, g_feed_q;
+static _Atomic uint32_t g_video_hidden[FEED_MAX + 1];
+// Per-slot Cover state persisted even when no IshFeed is open (owned by g_feed_q once created).
+static uint32_t g_slot_covered[FEED_MAX + 1];
+// Main-thread-only shadow state to skip redundant per-turn dispatch_sync(g_feed_q, ...)
+// and avoid reading g_feeds off g_feed_q in ish_video.
+static uint32_t g_main_active[FEED_MAX + 1];
+static uint32_t g_main_cover[FEED_MAX + 1];
+static char g_main_sock[FEED_MAX + 1][PATH_MAX_LEN];
+static char g_main_req[FEED_MAX + 1][PATH_MAX_LEN];
+
+static void ish_ensure_feed_q(void) {
+    if (g_feed_q) return;
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+        dispatch_queue_attr_make_with_autorelease_frequency(DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM),
+        QOS_CLASS_USER_INTERACTIVE, 0);
+    g_feed_q = dispatch_queue_create("isocast-ui.feeds", attr);
+}
 static char g_svc_name[256];
 static mach_port_t g_svc_port = MACH_PORT_NULL;
 
@@ -528,11 +581,15 @@ static void ish_tx_done(uint64_t seq);
 // transaction; returns that transaction's sequence number.
 static uint64_t feed_show(IshFeed *f, IOSurfaceRef contents) {
     uint64_t seq = ++g_tx_seq;
-    IshSlot *s = g_slots[@(f->slot)];
+    CALayer *layer = f->layer;
+    dispatch_queue_t q = g_feed_q;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
-    [CATransaction setCompletionBlock:^{ ish_tx_done(seq); }];
-    s.layer.contents = (__bridge id)contents;
+    [CATransaction setCompletionBlock:^{ if (q) dispatch_async(q, ^{ ish_tx_done(seq); }); }];
+    // Never hold CATransaction's lock across commit/flush: QuartzCore locks CA::Context first.
+    [CATransaction lock];
+    layer.contents = (__bridge id)contents;
+    [CATransaction unlock];
     [CATransaction commit];
     [CATransaction flush];
     return seq;
@@ -596,7 +653,7 @@ static void feed_disconnect(IshFeed *f) {
     f->in_len = f->out_len = 0;
     f->broken = 0;
     f->epoch++;
-    if (g_slots[@(f->slot)]) feed_clear(f);
+    if (f->layer) feed_clear(f);
     held_drop(&f->showing);
     f->has_showing = 0;
     for (uint32_t i = 0; i < f->n_retired; i++) held_drop(&f->retired[i]);
@@ -819,7 +876,7 @@ static void feed_ring(IshFeed *f, NSDictionary *r) {
     dispatch_async(g_fetch_q, ^{
         IshFetch done = job;
         int rc = ish_fetch_ring(&done);
-        dispatch_async(dispatch_get_main_queue(), ^{ feed_ring_done(f, epoch, gen, done, rc); });
+        dispatch_async(g_feed_q, ^{ feed_ring_done(f, epoch, gen, done, rc); });
     });
 }
 
@@ -844,6 +901,10 @@ static void feed_present(IshFeed *f) {
     f->staged = (IshHeld){ 0 };
     f->has_staged = 0;
     uint64_t seq = feed_show(f, next.ref);
+    if (__builtin_expect(atomic_load_explicit(&g_trace_on, memory_order_relaxed), 0)) {
+        if (f->layer && f->slot <= FEED_MAX && !atomic_load_explicit(&g_video_hidden[f->slot], memory_order_relaxed))
+            ish_trace_push(ISH_TRACE_VIDEO, f->slot);
+    }
     feed_retire_showing(f, seq);
     f->showing = next;
     f->has_showing = 1;
@@ -920,7 +981,7 @@ static void feed_connect(IshFeed *f) {
     }
     if (fd < 0) { feed_fail(f); return; }
     f->fd = fd;
-    f->rd = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, dispatch_get_main_queue());
+    f->rd = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, g_feed_q);
     __weak IshFeed *weak = f;
     dispatch_source_set_event_handler(f->rd, ^{ IshFeed *s = weak; if (s && s->fd == fd) feed_readable(s); });
     dispatch_source_set_cancel_handler(f->rd, ^{ close(fd); });
@@ -953,6 +1014,7 @@ static void feed_close(IshFeed *f) {
     feed_disconnect(f);
     f->phase = PHASE_IDLE;
     if (f->timer) { dispatch_source_cancel(f->timer); f->timer = nil; }
+    f->layer = nil;
     for (int i = 0; i < FEED_MAX; i++) if (g_feeds[i] == f) g_feeds[i] = nil;
 }
 // --- Exports for isocast_ui.MacSurfaces. ---
@@ -996,7 +1058,19 @@ uint32_t ish_attach(uint64_t host, const uint8_t *fonts, size_t fonts_len) {
 }
 
 void ish_detach(void) {
-    for (int i = 0; i < FEED_MAX; i++) if (g_feeds[i]) feed_close(g_feeds[i]);
+    if (g_feed_q) {
+        dispatch_sync(g_feed_q, ^{
+            for (int i = 0; i < FEED_MAX; i++) if (g_feeds[i]) feed_close(g_feeds[i]);
+            memset(g_slot_covered, 0, sizeof g_slot_covered);
+        });
+    } else {
+        memset(g_slot_covered, 0, sizeof g_slot_covered);
+    }
+    memset(g_main_active, 0, sizeof g_main_active);
+    memset(g_main_cover, 0, sizeof g_main_cover);
+    memset(g_main_sock, 0, sizeof g_main_sock);
+    memset(g_main_req, 0, sizeof g_main_req);
+    for (uint32_t i = 0; i <= FEED_MAX; i++) atomic_store_explicit(&g_video_hidden[i], 1u, memory_order_relaxed);
     [g_link invalidate];
     g_link = nil;
     g_ticker = nil;
@@ -1007,6 +1081,12 @@ void ish_detach(void) {
     g_slots = nil;
     g_meter_path[0] = 0;
     ish_unmap_meters();
+    atomic_store_explicit(&g_trace_on, 0u, memory_order_release);
+    os_unfair_lock_lock(&g_trace_lock);
+    free(g_trace_buf);
+    g_trace_buf = NULL;
+    g_trace_head = g_trace_len = g_trace_dropped = 0;
+    os_unfair_lock_unlock(&g_trace_lock);
     if (g_digits) CFRelease(g_digits);
     g_digits = NULL;
 }
@@ -1025,7 +1105,13 @@ uint32_t ish_meter_source(const uint8_t *name, size_t len) {
 
 void ish_video(uint32_t slot, uint32_t picture) {
     @autoreleasepool {
-        if (feed_for(slot)) return;
+        if (slot <= FEED_MAX) {
+            if (g_main_active[slot]) return;
+        } else if (g_feed_q) {
+            __block BOOL has_feed = NO;
+            dispatch_sync(g_feed_q, ^{ has_feed = feed_for(slot) != nil; });
+            if (has_feed) return;
+        }
         IshSlot *s = ish_slot(slot, KIND_VIDEO);
         if (!s || s.row == picture) return;
         s.row = picture;
@@ -1077,11 +1163,12 @@ void ish_place(uint32_t slot, float x, float y, float w, float h, float radius, 
         if (!s) return;
         s.seen = 1;
         s.visible = visible;
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
         // Grown to whole pixels, so nothing shows between a layer and the edge of its hole.
         CGFloat px = g_view.window.backingScaleFactor ?: 1, l = floor(x * px) / px, t = floor(y * px) / px;
         CGRect f = CGRectMake(l, t, ceil((x + w) * px) / px - l, ceil((y + h) * px) / px - t);
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [CATransaction lock];
         BOOL resized = !CGSizeEqualToSize(s.layer.frame.size, f.size);
         s.size = CGSizeMake(w, h);
         s.frame = f;
@@ -1094,10 +1181,12 @@ void ish_place(uint32_t slot, float x, float y, float w, float h, float radius, 
             s.layer.frame = f;
         }
         s.layer.bounds = CGRectMake(l - x, t - y, f.size.width, f.size.height);
-        if (s.kind == KIND_TIMER && resized) { g_timer_shown = UINT64_MAX; ish_timer_text(s); }
         s.layer.cornerRadius = radius;
         s.layer.masksToBounds = radius > 0;
         s.layer.hidden = !visible;
+        [CATransaction unlock];
+        if (s.kind == KIND_TIMER && resized) { g_timer_shown = UINT64_MAX; ish_timer_text(s); }
+        if (slot <= FEED_MAX) atomic_store_explicit(&g_video_hidden[slot], visible ? 0u : 1u, memory_order_relaxed);
         if (s.kind == KIND_METER && visible) ish_meter_layout(s, ish_now());
         [CATransaction commit];
     }
@@ -1107,8 +1196,10 @@ void ish_clip(uint32_t slot, float x, float y, float w, float h, uint32_t on) {
     @autoreleasepool {
         IshSlot *s = g_slots[@(slot)];
         if (!s || !s.clip) return;
+        CGFloat px = g_view.window.backingScaleFactor ?: 1;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
+        [CATransaction lock];
         if (!on) {
             s.clippedOut = 0;
             s.clip.frame = s.frame;
@@ -1118,7 +1209,6 @@ void ish_clip(uint32_t slot, float x, float y, float w, float h, uint32_t on) {
             s.clippedOut = 1;
             s.clip.hidden = YES;
         } else {
-            CGFloat px = g_view.window.backingScaleFactor ?: 1;
             CGFloat cl = floor(x * px) / px, ct = floor(y * px) / px;
             CGRect c = CGRectMake(cl, ct, ceil((x + w) * px) / px - cl, ceil((y + h) * px) / px - ct);
             CGRect inter = CGRectIntersection(s.frame, c);
@@ -1133,6 +1223,7 @@ void ish_clip(uint32_t slot, float x, float y, float w, float h, uint32_t on) {
                 s.clip.hidden = !s.visible;
             }
         }
+        [CATransaction unlock];
         [CATransaction commit];
     }
 }
@@ -1141,17 +1232,71 @@ void ish_sync_end(void) {
     @autoreleasepool {
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        for (IshSlot *s in g_slots.allValues) {
+        [CATransaction lock];
+        for (NSNumber *key in g_slots) {
+            IshSlot *s = g_slots[key];
             BOOL hide = !s.seen || !s.visible;
             s.layer.hidden = hide;
             if (s.clip) s.clip.hidden = hide || s.clippedOut;
+            uint32_t id = key.unsignedIntValue;
+            if (id <= FEED_MAX) atomic_store_explicit(&g_video_hidden[id], (hide || s.clippedOut) ? 1u : 0u, memory_order_relaxed);
         }
+        [CATransaction unlock];
         [CATransaction commit];
         ish_update_link();
     }
 }
 
 uint64_t ish_ticks(void) { return g_ticks; }
+
+void ish_trace_enable(uint32_t on) {
+    os_unfair_lock_lock(&g_trace_lock);
+    if (on) {
+        if (!g_trace_buf) g_trace_buf = calloc(ISH_TRACE_CAP, sizeof(IshTraceEv));
+        g_trace_head = g_trace_len = g_trace_dropped = 0;
+        atomic_store_explicit(&g_trace_on, g_trace_buf ? 1u : 0u, memory_order_release);
+    } else {
+        atomic_store_explicit(&g_trace_on, 0u, memory_order_release);
+        free(g_trace_buf);
+        g_trace_buf = NULL;
+        g_trace_head = g_trace_len = g_trace_dropped = 0;
+    }
+    os_unfair_lock_unlock(&g_trace_lock);
+}
+
+uint32_t ish_trace_drain(uint64_t *out, size_t out_len) {
+    if (!out || out_len < 2) return 0u;
+    size_t cap = out_len / 2;
+    uint32_t n = 0;
+    os_unfair_lock_lock(&g_trace_lock);
+    if (g_trace_buf) {
+        while (n < cap && g_trace_len > 0) {
+            IshTraceEv ev = g_trace_buf[g_trace_head];
+            g_trace_head = (g_trace_head + 1u) % ISH_TRACE_CAP;
+            g_trace_len--;
+            out[n * 2u] = ev.tag;
+            out[n * 2u + 1u] = ev.t_ns;
+            n++;
+        }
+        if (n < cap && g_trace_dropped > 0) {
+            out[n * 2u] = (uint64_t)ISH_TRACE_DROPPED | ((uint64_t)g_trace_dropped << 8);
+            out[n * 2u + 1u] = blood_ui_now_ns();
+            g_trace_dropped = 0;
+            n++;
+        }
+    }
+    os_unfair_lock_unlock(&g_trace_lock);
+    return n;
+}
+
+uint32_t ish_display_hz(void) {
+    @autoreleasepool {
+        NSScreen *sc = (g_view && g_view.window) ? g_view.window.screen : nil;
+        if (!sc) sc = NSScreen.mainScreen;
+        NSInteger fps = sc ? sc.maximumFramesPerSecond : 0;
+        return fps > 0 ? (uint32_t)fps : 60u;
+    }
+}
 
 // Shows the daemon's `shared_frames` stream in a video slot, sending
 // `request` (one JSON-RPC line) on its own connection to `socket`. Calling
@@ -1160,55 +1305,113 @@ uint64_t ish_ticks(void) { return g_ticks; }
 uint32_t ish_feed(uint32_t slot, const uint8_t *socket, size_t socket_len, const uint8_t *request, size_t request_len) {
     if (socket_len == 0 || socket_len >= PATH_MAX_LEN || request_len < 2 || request_len >= PATH_MAX_LEN) return 0;
     if (memchr(socket, 0, socket_len) || memchr(request, 0, request_len) || request[request_len - 1] != '\n') return 0;
-    IshFeed *f = feed_for(slot);
-    if (f && strlen(f->socket) == socket_len && !memcmp(f->socket, socket, socket_len) &&
-        strlen(f->request) == request_len && !memcmp(f->request, request, request_len)) return 1;
-    uint32_t covered = f ? f->covered : 0;
-    if (f) feed_close(f);
+    if (slot <= FEED_MAX && g_main_active[slot] &&
+        strlen(g_main_sock[slot]) == socket_len && !memcmp(g_main_sock[slot], socket, socket_len) &&
+        strlen(g_main_req[slot]) == request_len && !memcmp(g_main_req[slot], request, request_len)) return 1;
+    ish_ensure_feed_q();
+    if (slot > FEED_MAX) {
+        __block uint32_t same = 0;
+        dispatch_sync(g_feed_q, ^{
+            IshFeed *f = feed_for(slot);
+            if (f && strlen(f->socket) == socket_len && !memcmp(f->socket, socket, socket_len) &&
+                strlen(f->request) == request_len && !memcmp(f->request, request, request_len)) same = 1;
+        });
+        if (same) return 1;
+    }
     IshSlot *s = ish_slot(slot, KIND_VIDEO);
-    int free_at = -1;
-    for (int i = 0; i < FEED_MAX && free_at < 0; i++) if (!g_feeds[i]) free_at = i;
-    if (!s || free_at < 0) return 0;
+    if (!s) return 0;
     if (!g_fetch_q) g_fetch_q = dispatch_queue_create("isocast-ui.surfaces", DISPATCH_QUEUE_SERIAL);
     s.row = UINT32_MAX;
-    f = [IshFeed new];
-    f->slot = slot;
-    f->fd = -1;
-    f->covered = covered;
-    f->reap_ms = 33;
-    memcpy(f->socket, socket, socket_len);
-    memcpy(f->request, request, request_len);
-    f->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    __weak IshFeed *weak = f;
-    dispatch_source_set_event_handler(f->timer, ^{ IshFeed *t = weak; if (t) feed_tick(t); });
-    dispatch_source_set_timer(f->timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
-    dispatch_resume(f->timer);
-    g_feeds[free_at] = f;
-    feed_connect(f);
-    return 1;
+    CALayer *layer = s.layer;
+    if (slot <= FEED_MAX) atomic_store_explicit(&g_video_hidden[slot], (layer.hidden || s.clippedOut) ? 1u : 0u, memory_order_relaxed);
+    __block uint32_t ok = 0;
+    dispatch_sync(g_feed_q, ^{
+        IshFeed *f = feed_for(slot);
+        uint32_t covered = f ? f->covered : (slot <= FEED_MAX ? g_slot_covered[slot] : 0u);
+        if (f) feed_close(f);
+        int free_at = -1;
+        for (int i = 0; i < FEED_MAX && free_at < 0; i++) if (!g_feeds[i]) free_at = i;
+        if (free_at < 0) return;
+        f = [IshFeed new];
+        f->slot = slot;
+        f->layer = layer;
+        f->fd = -1;
+        f->covered = covered;
+        f->reap_ms = 33;
+        memcpy(f->socket, socket, socket_len);
+        memcpy(f->request, request, request_len);
+        f->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_feed_q);
+        __weak IshFeed *weak = f;
+        dispatch_source_set_event_handler(f->timer, ^{ IshFeed *t = weak; if (t) feed_tick(t); });
+        dispatch_source_set_timer(f->timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        dispatch_resume(f->timer);
+        g_feeds[free_at] = f;
+        feed_connect(f);
+        ok = 1;
+    });
+    if (slot <= FEED_MAX) {
+        g_main_active[slot] = ok;
+        if (ok) {
+            memcpy(g_main_sock[slot], socket, socket_len);
+            g_main_sock[slot][socket_len] = 0;
+            memcpy(g_main_req[slot], request, request_len);
+            g_main_req[slot][request_len] = 0;
+        } else {
+            g_main_sock[slot][0] = 0;
+            g_main_req[slot][0] = 0;
+        }
+    }
+    return ok;
 }
 
 void ish_feed_close(uint32_t slot) {
-    IshFeed *f = feed_for(slot);
-    if (f) feed_close(f);
+    if (slot <= FEED_MAX) {
+        if (!g_main_active[slot]) return;
+        g_main_active[slot] = 0;
+        g_main_sock[slot][0] = 0;
+        g_main_req[slot][0] = 0;
+    }
+    if (!g_feed_q) return;
+    dispatch_sync(g_feed_q, ^{
+        IshFeed *f = feed_for(slot);
+        if (f) feed_close(f);
+    });
 }
 
 // Cover clears the picture at once and turns every frame away unshown until
-// it lifts.
+// it lifts. Persists per-slot state even before a feed opens, and runs
+// synchronously on g_feed_q so no in-flight frame can race it.
 void ish_feed_cover(uint32_t slot, uint32_t on) {
-    IshFeed *f = feed_for(slot);
-    if (!f || f->covered == !!on) return;
-    f->covered = !!on;
-    if (on) { feed_clear(f); feed_flush(f); feed_schedule(f); }
+    uint32_t want = on ? 1u : 0u;
+    if (slot <= FEED_MAX) {
+        if (g_main_cover[slot] == want) return;
+        g_main_cover[slot] = want;
+    }
+    if (!g_feed_q) {
+        if (slot <= FEED_MAX) g_slot_covered[slot] = want;
+        return;
+    }
+    dispatch_sync(g_feed_q, ^{
+        if (slot <= FEED_MAX) g_slot_covered[slot] = want;
+        IshFeed *f = feed_for(slot);
+        if (!f || f->covered == want) return;
+        f->covered = want;
+        if (want) { feed_clear(f); feed_flush(f); feed_schedule(f); }
+    });
 }
 
 // phase, frames received, shown, released, rings, refused, failures, slots
 // held back, showing, covered, ring generation, backoff ms.
 uint32_t ish_feed_stats(uint32_t slot, uint64_t *out, size_t n) {
-    IshFeed *f = feed_for(slot);
-    if (!f || n < 12) return 0;
-    uint64_t v[12] = { f->phase, f->rx, f->shown, f->released, f->rings, f->refused, f->fails, f->n_retired,
-                       f->has_showing, f->covered, f->ring_gen, f->backoff_ms };
-    memcpy(out, v, sizeof v);
-    return 1;
+    if (!g_feed_q || n < 12) return 0;
+    __block uint32_t ok = 0;
+    dispatch_sync(g_feed_q, ^{
+        IshFeed *f = feed_for(slot);
+        if (!f) return;
+        uint64_t v[12] = { f->phase, f->rx, f->shown, f->released, f->rings, f->refused, f->fails, f->n_retired,
+                           f->has_showing, f->covered, f->ring_gen, f->backoff_ms };
+        memcpy(out, v, sizeof v);
+        ok = 1;
+    });
+    return ok;
 }

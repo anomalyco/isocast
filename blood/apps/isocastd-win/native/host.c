@@ -362,8 +362,143 @@ bool iso_signals(const char *path, size_t len) {
     return SetConsoleCtrlHandler(control, TRUE);
 }
 
+static HANDLE g_owner_file = INVALID_HANDLE_VALUE;
+static HANDLE g_sweep_lock = INVALID_HANDLE_VALUE;
+
+int32_t iso_process_started(uint32_t pid, uint64_t *created_out) {
+    if (!created_out) return -1;
+    *created_out = 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, (DWORD)pid);
+    if (!h) return GetLastError() == ERROR_INVALID_PARAMETER ? 0 : -1;
+    DWORD w = WaitForSingleObject(h, 0);
+    if (w == WAIT_OBJECT_0) { CloseHandle(h); return 0; }
+    if (w != WAIT_TIMEOUT) { CloseHandle(h); return -1; }
+    FILETIME created, exited, kernel, user;
+    BOOL ok = GetProcessTimes(h, &created, &exited, &kernel, &user);
+    CloseHandle(h);
+    if (!ok) return -1;
+    *created_out = ((uint64_t)created.dwHighDateTime << 32) | (uint64_t)created.dwLowDateTime;
+    return 1;
+}
+
+bool iso_owner_register(const char *path, size_t n, const uint8_t *data, size_t len) {
+    if (g_owner_file != INVALID_HANDLE_VALUE || !data || !len || len > 4096) return false;
+    WCHAR wpath[4096];
+    if (!wide(path, n, wpath, _countof(wpath))) return false;
+    HANDLE h = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    OVERLAPPED ov = {0};
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &ov)) {
+        CloseHandle(h);
+        DeleteFileW(wpath);
+        return false;
+    }
+    DWORD written = 0;
+    if (!WriteFile(h, data, (DWORD)len, &written, NULL) || written != (DWORD)len || !FlushFileBuffers(h)) {
+        CloseHandle(h);
+        DeleteFileW(wpath);
+        return false;
+    }
+    g_owner_file = h;
+    return true;
+}
+
+void iso_owner_unlock(void) {
+    if (g_sweep_lock != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_sweep_lock);
+        g_sweep_lock = INVALID_HANDLE_VALUE;
+    }
+}
+
+int32_t iso_owner_try_lock(const char *path, size_t n, uint8_t *out, size_t cap, uint64_t *len_out) {
+    iso_owner_unlock();
+    if (!out || !len_out || cap == 0) return -1;
+    *len_out = 0;
+    WCHAR wpath[4096];
+    if (!wide(path, n, wpath, _countof(wpath))) return -1;
+    HANDLE h = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return GetLastError() == ERROR_SHARING_VIOLATION ? 0 : -1;
+    }
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        info.nFileSizeHigh != 0 || info.nFileSizeLow > cap) {
+        CloseHandle(h);
+        return -1;
+    }
+    OVERLAPPED ov = {0};
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &ov)) {
+        DWORD err = GetLastError();
+        CloseHandle(h);
+        return (err == ERROR_LOCK_VIOLATION || err == ERROR_IO_PENDING) ? 0 : -1;
+    }
+    // Re-read metadata under the lock in case a writer finished just before LockFileEx.
+    if (!GetFileInformationByHandle(h, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+        info.nFileSizeHigh != 0 || info.nFileSizeLow > cap) {
+        CloseHandle(h);
+        return -1;
+    }
+    DWORD got = 0;
+    if (info.nFileSizeLow > 0 && (!ReadFile(h, out, info.nFileSizeLow, &got, NULL) || got != info.nFileSizeLow)) {
+        CloseHandle(h);
+        return -1;
+    }
+    *len_out = (uint64_t)got;
+    g_sweep_lock = h;
+    return 1;
+}
+
+int32_t iso_is_plain(const char *path, size_t n) {
+    WCHAR wpath[4096];
+    if (!wide(path, n, wpath, _countof(wpath))) return 0;
+    DWORD attr = GetFileAttributesW(wpath);
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
+    return (attr & FILE_ATTRIBUTE_DIRECTORY) ? 2 : 1;
+}
+
+static bool final_dir_path(const char *path, size_t n, WCHAR *dst, DWORD cap) {
+    WCHAR wpath[4096];
+    if (!wide(path, n, wpath, _countof(wpath))) return false;
+    HANDLE h = CreateFileW(wpath, FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD len = GetFinalPathNameByHandleW(h, dst, cap, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    CloseHandle(h);
+    if (!len || len >= cap) return false;
+    while (len > 7 && dst[len - 1] == L'\\') dst[--len] = 0;
+    return true;
+}
+
+bool iso_same_dir(const char *a, size_t an, const char *b, size_t bn) {
+    WCHAR fa[8192], fb[8192];
+    return final_dir_path(a, an, fa, _countof(fa)) &&
+           final_dir_path(b, bn, fb, _countof(fb)) &&
+           _wcsicmp(fa, fb) == 0;
+}
+
+uint64_t iso_temp_dir(char *out, size_t cap) {
+    WCHAR dir[4096];
+    DWORD n = GetTempPathW(_countof(dir), dir);
+    if (!n || n >= _countof(dir) || !cap || cap > INT_MAX) return 0;
+    while (n > 3 && dir[n - 1] == L'\\') dir[--n] = 0;
+    int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, dir, (int)n, out, (int)cap, NULL, NULL);
+    return len > 0 ? (uint64_t)len : 0;
+}
+
 void iso_finish(void) {
     SetConsoleCtrlHandler(control, FALSE);
+    iso_owner_unlock();
+    if (g_owner_file != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_owner_file);
+        g_owner_file = INVALID_HANDLE_VALUE;
+    }
     if (self_pipe != INVALID_HANDLE_VALUE) {
         CloseHandle(self_pipe);
         self_pipe = INVALID_HANDLE_VALUE;
