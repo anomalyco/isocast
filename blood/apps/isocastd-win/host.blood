@@ -63,6 +63,7 @@ priv shareable extern service Native {
     fn unlink(path: [u8]) = "iso_unlink"
     fn wall() -> u64 = "iso_wall"
     fn tz_offset(unix_sec: i64) -> i32 = "iso_tz_offset"
+    fn stdin_closed() -> bool = "iso_stdin_closed"
     fn pid() -> u64 = "iso_pid"
     fn random(mut dst: [u8]) = "iso_random"
     fn signals(path: [u8]) -> bool = "iso_signals"
@@ -126,7 +127,7 @@ priv fn check_encoder_item(args: std.json.Value) -> Option<str> {
     let keyint64 = isocast.proto.number(args, "keyint", 0)
     if (!auto_size && (width == 0 || height == 0 || width > 8192 || height > 8192 || ((width | height) & 1) != 0)) ||
        fps == 0 || keyint64 == 0 || keyint64 > 0xffff_ffff {
-        return .Some("recording $source.encoder: 10-bit HEVC requires even dimensions in 2..8192 and positive fps and keyint_sec")
+        return .Some("recording $source.encoder: requires even dimensions in 2..8192 and positive fps and keyint_sec")
     }
     let mode = isocast.proto.text(args, "mode", "quality")
     // Use number(), not dimension() (which zeroes values above 65535, e.g. 4K60 80000 kbps).
@@ -140,7 +141,7 @@ priv fn check_encoder_item(args: std.json.Value) -> Option<str> {
             return .Some("recording $source.encoder.bitrate_kbps: expected 1..4294967 with max_bitrate_kbps >= bitrate_kbps")
         }
     } else {
-        return .Some("recording $source.encoder.rate_control: Media Foundation 10-bit HEVC supports quality, cbr or vbr")
+        return .Some("recording $source.encoder.rate_control: Windows encoders support quality, cbr or vbr")
     }
     .None
 }
@@ -150,10 +151,10 @@ priv fn check_encoder_caps(source: str, caps: Hevc10Caps) -> str {
         return encoder_reply(false, "recording $source.encoder.codec: no Media Foundation HEVC encoder is available on this machine; choose h264")
     }
     if !caps.ten_bit {
-        return encoder_reply(false, "recording $source.encoder.bit_depth: no Media Foundation HEVC Main10 (10-bit P010) encoder is available on this machine; choose 8 or h264")
+        return encoder_reply(false, "recording $source.encoder.bit_depth: no Media Foundation HEVC Main10 (10-bit P010) encoder is available on this machine; choose bit_depth 8 (with quality other than \"incredible\", such as 100, on program or extra canvases) or h264")
     }
     if !caps.p010 {
-        return encoder_reply(false, "recording $source.encoder.bit_depth: D3D11 adapter does not support 10-bit P010 output; valid option: 8")
+        return encoder_reply(false, "recording $source.encoder.bit_depth: D3D11 adapter does not support 10-bit P010 output; choose bit_depth 8 (with quality other than \"incredible\", such as 100, on program or extra canvases) or h264")
     }
     encoder_reply(true, "")
 }
@@ -187,14 +188,30 @@ priv fn load_hevc10_caps(cache: Atomic<u32>) -> Hevc10Caps needs { std.sys.Fs, c
 priv fn check_encoder(params: str, cache: Atomic<u32>) -> str needs { std.sys.Fs, compositor.d3d11.Sys, codec.mf.Sys } {
     let doc = std.json.Value.parse(params) ?? .Null
     let items = isocast.proto.items(isocast.proto.get(doc, "outputs"))
-    let first = ""
+    let first_hevc = ""
+    let first_hevc10 = ""
     for row in items {
-        if isocast.proto.text(row, "codec", "") != "hevc" || isocast.proto.dimension(row, "bit_depth", 8) != 10 { continue }
-        if check_encoder_item(row) is .Some(err) { return encoder_reply(false, err) }
-        if first.is_empty() { first = isocast.proto.text(row, "source", "program") }
+        let source = isocast.proto.text(row, "source", "program")
+        let c = isocast.proto.text(row, "codec", "")
+        let bd = isocast.proto.dimension(row, "bit_depth", 8)
+        if c.starts_with("prores") {
+            return encoder_reply(false, "recording $source.encoder.codec: ProRes is not supported on Windows; choose h264 or hevc")
+        }
+        if c == "hevc" {
+            if check_encoder_item(row) is .Some(err) { return encoder_reply(false, err) }
+            if first_hevc.is_empty() { first_hevc = source.clone() }
+            if bd == 10 && first_hevc10.is_empty() { first_hevc10 = source }
+        } else if c == "h264" && !isocast.proto.get(row, "fps").is_null() {
+            if check_encoder_item(row) is .Some(err) { return encoder_reply(false, err) }
+        }
     }
-    if first.is_empty() { return encoder_reply(true, "") }
-    check_encoder_caps(first, load_hevc10_caps(cache))
+    if first_hevc.is_empty() { return encoder_reply(true, "") }
+    let caps = load_hevc10_caps(cache)
+    if !caps.hevc {
+        return encoder_reply(false, "recording $first_hevc.encoder.codec: no Media Foundation HEVC encoder is available on this machine; choose h264")
+    }
+    if !first_hevc10.is_empty() { return check_encoder_caps(first_hevc10, caps) }
+    encoder_reply(true, "")
 }
 
 priv fn vcam_unavailable_reason(flags: u32) -> str {
@@ -247,6 +264,14 @@ test "check_encoder uses cached capabilities and validates batched 10-bit HEVC o
         let cache = Atomic.new(0u32)
         let h264 = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"program","codec":"h264","bit_depth":8}]}"#, cache))?
         assert isocast.proto.flag(h264, "ok", false) && cache.load(.Acquire) == 0
+        let pro = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"program","codec":"prores422","bit_depth":10,"width":640,"height":360,"fps":30,"keyint":1}]}"#, cache))?
+        assert !isocast.proto.flag(pro, "ok", true) && isocast.proto.text(pro, "error", "").contains("ProRes") && cache.load(.Acquire) == 0
+        let no_hevc_cache = Atomic.new(pack_hevc10_caps(Hevc10Caps { hevc: false, ten_bit: false, p010: false }))
+        let h8_no = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"program","codec":"hevc","bit_depth":8,"width":640,"height":360,"fps":30,"keyint":60}]}"#, no_hevc_cache))?
+        assert !isocast.proto.flag(h8_no, "ok", true) && isocast.proto.text(h8_no, "error", "").contains("no Media Foundation HEVC")
+        let hevc8_cache = Atomic.new(pack_hevc10_caps(Hevc10Caps { hevc: true, ten_bit: false, p010: false }))
+        let h8_ok = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"program","codec":"hevc","bit_depth":8,"width":640,"height":360,"fps":30,"keyint":60}]}"#, hevc8_cache))?
+        assert isocast.proto.flag(h8_ok, "ok", false)
         let odd = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"program","codec":"hevc","bit_depth":10,"width":641,"height":360,"fps":30,"keyint":60}]}"#, cache))?
         assert !isocast.proto.flag(odd, "ok", true) && isocast.proto.text(odd, "error", "").contains("even dimensions")
         let qvbr = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"cam","codec":"hevc","bit_depth":10,"width":640,"height":360,"fps":30,"keyint":60,"mode":"qvbr","kbps":6000,"max_kbps":6000,"quality":70}]}"#, cache))?
@@ -278,6 +303,9 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
         isocastd_core.inventory(video, devices)
     }
     fn os_rpc(method: str, params: str) -> str {
+        if method == "stdin_closed" {
+            return if Native.stdin_closed() { "1" } else { "0" }
+        }
         if method == "tz_offset" {
             let sec = std.num.parse_i64(params) ?? 0i64
             return "${Native.tz_offset(sec)}"
@@ -350,12 +378,13 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
             return out.encode()
         }
         if method == "encoder_check" { return check_encoder(params, hevc10_cache) }
-        if method == "process_usage" || method == "power_state" || method == "keep_awake" {
+        if method == "process_usage" || method == "power_state" || method == "keep_awake" ||
+            method == "gpu_adapter" || method == "windows_gpu" || method == "windows_gpu_inventory" {
             let key = if method == "keep_awake" {
                 let args = std.json.Value.parse(params) ?? .Null
                 if isocast.proto.flag(args, "on", false) { "keep_awake_on" } else { "keep_awake_off" }
             } else { method }
-            let buf = [0u8; 4096]
+            let buf = Vec.zeroed_u8(if method == "windows_gpu_inventory" { 16384u64 } else { 4096u64 })
             let n = Native.os_info(key, mut buf)
             return if n > 0 && n <= buf.len() { std.text.from_utf8_slice(buf[0..n]) ?? "" } else { "" }
         }

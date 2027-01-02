@@ -1,0 +1,384 @@
+namespace isocastd_core
+
+// Bounded backpressure policy for video encoder submissions.
+// A failed VideoEncoder.submit transfers no surface ownership, so every
+// dropped or stalled frame releases its input lease here.
+priv const BP_FIRST_WAIT_US: u64 = 5000000
+priv const BP_STALL_US: u64 = 5000000
+priv const BP_STALL_GAP_US: u64 = 1000000
+priv const BP_TICK_WAIT_US: u64 = 16000
+priv const BP_HOLD_US: u64 = 2000
+priv const BP_MAX_QUEUED: u64 = 3
+priv const BP_STEP_TICKS: u64 = 141120 // 1 ms at 141,120,000 ticks/s
+
+@derive(Copy, std.Eq)
+priv enum SubmitOutcome { Accepted, Deferred, Dropped }
+
+@derive(Copy, std.Eq)
+priv enum FinishMode { Pipeline, Quiesce, Drain }
+
+@derive(Copy)
+priv struct Backpressure {
+    force_next: bool = false,
+    busy_since_us: u64 = 0,
+    last_busy_us: u64 = 0,
+    busy_epoch: u64 = 0,
+    dropped: u64 = 0,
+    started: bool = false,
+    epoch: u64 = 0,
+}
+
+priv fn bp_accepted(mut bp: Backpressure, epoch: u64) {
+    bp.force_next = false
+    bp.busy_since_us = 0
+    bp.last_busy_us = 0
+    bp.busy_epoch = 0
+    bp.started = true
+    if epoch > bp.epoch { bp.epoch = epoch }
+}
+
+priv fn note_bp_flush(mut e: Encoder) {
+    // Draining or reopening restarts async encoders (such as MF) on the next submit.
+    e.bp.started = false
+    e.bp.busy_since_us = 0
+    e.bp.last_busy_us = 0
+    e.bp.busy_epoch = 0
+}
+
+priv fn take_bp_drops(mut e: Encoder) -> u64 {
+    let n = e.bp.dropped
+    e.bp.dropped = 0
+    n
+}
+
+priv fn bp_first_frame(bp: Backpressure, epoch: u64) -> bool {
+    !bp.started || epoch > bp.epoch
+}
+
+priv fn bp_busy_stale(bp: Backpressure, now_us: u64, epoch: u64) -> bool {
+    bp.busy_since_us == 0 || epoch != bp.busy_epoch ||
+        now_us.saturating_sub(bp.last_busy_us) > BP_STALL_GAP_US
+}
+
+priv fn bp_budget_us(bp: Backpressure, now_us: u64, epoch: u64, force: bool,
+    allow_queue: bool, tick_wait_us: u64) -> u64 {
+    if bp_first_frame(bp, epoch) { return BP_FIRST_WAIT_US }
+    if allow_queue { return 0u64 }
+    let want = if (force || bp.force_next) && bp_busy_stale(bp, now_us, epoch) {
+        BP_TICK_WAIT_US
+    } else {
+        BP_HOLD_US
+    }
+    std.num.min(want, tick_wait_us)
+}
+
+priv fn bp_note_busy(mut bp: Backpressure, now_us: u64, epoch: u64) -> bool {
+    let stamp = std.num.max(1u64, now_us)
+    if bp_busy_stale(bp, now_us, epoch) {
+        bp.busy_since_us = stamp
+        bp.busy_epoch = epoch
+    }
+    bp.last_busy_us = stamp
+    now_us.saturating_sub(bp.busy_since_us) >= BP_STALL_US
+}
+
+priv fn release_input(mut e: Encoder, token: frame.Token) needs { Host, Surfaces } fails { Fault } {
+    if token.bank() == e.bank { Surfaces.deactivate(token) ?? fail fault("release ${Host.label(.Surface)}") }
+    else { Surfaces.unbind(token) ?? fail fault("unbind capture") }
+    let _ = e.pool.release(frame.Token.new(e.bank, token.slot(), token.gen())) ?? fail fault("release generation")
+}
+
+priv fn drop_picture(mut e: Encoder, token: frame.Token, force: bool)
+    needs { Host, Surfaces } fails { Fault } {
+    release_input(mut e, token)?
+    if force { e.bp.force_next = true }
+    e.bp.dropped += 1
+}
+
+priv fn reclaim_inputs(mut e: Encoder) needs { Host, Surfaces, Codecs } fails { Fault } {
+    while Codecs.released_surface(e.video) is .Some(token) {
+        release_input(mut e, token)?
+    }
+}
+
+priv fn submit_live(mut e: Encoder, token: frame.Token, pts: i64, duration: i64, epoch: u64,
+    force: bool, allow_queue: bool, mut tick_wait_us: u64) -> SubmitOutcome
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    let began = micros()
+    let first = bp_first_frame(e.bp, epoch)
+    if first {
+        e.bp.busy_since_us = 0
+        e.bp.last_busy_us = 0
+        e.bp.busy_epoch = 0
+    }
+    let budget = bp_budget_us(e.bp, began, epoch, force, allow_queue, tick_wait_us)
+    let flat = 0u32
+    let prev = began
+    let waited = false
+    loop {
+        if submit_once(mut e, token, pts, duration, epoch, force)? {
+            if waited && !first { tick_wait_us = tick_wait_us.saturating_sub(micros().saturating_sub(began)) }
+            return .Accepted
+        }
+        waited = true
+        // A reopen_video retry that returned Backpressure resets bp.started;
+        // grant the replacement session its full first-credit window.
+        if !first && bp_first_frame(e.bp, epoch) {
+            first = true
+            budget = BP_FIRST_WAIT_US
+        }
+        reclaim_inputs(mut e)?
+        let now = micros()
+        if bp_note_busy(mut e.bp, now, epoch) {
+            release_input(mut e, token)?
+            fail fault("${Host.label(.Video)} submit: encoder stalled")
+        }
+        if now.saturating_sub(began) >= budget { break }
+        if now == prev {
+            flat += 1
+            if flat > 64 { break }
+        } else {
+            flat = 0
+            prev = now
+        }
+        let _ = Host.sleep_until(Host.now_ticks() + BP_STEP_TICKS)
+    }
+    if !first { tick_wait_us = tick_wait_us.saturating_sub(micros().saturating_sub(began)) }
+    if bp_first_frame(e.bp, epoch) {
+        release_input(mut e, token)?
+        fail fault("${Host.label(.Video)} submit: encoder stalled")
+    }
+    if allow_queue { return .Deferred }
+    drop_picture(mut e, token, force)?
+    .Dropped
+}
+
+priv fn submit_or_drop(mut e: Encoder, token: frame.Token, pts: i64, duration: i64, epoch: u64,
+    force: bool, mut tick_wait_us: u64)
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    let _ = submit_live(mut e, token, pts, duration, epoch, force, false, mut tick_wait_us)?
+}
+
+// Wait on every pending GPU fence so live capture leases can be reused, and
+// count passthrough aliases that still reference a capture lease directly.
+priv fn quiesce_pending(mut gpu: compositor.Engine, mut enc: Encoder) -> u64
+    needs { Host, compositor.Compositor } fails { Fault } {
+    let aliases = 0u64
+    for _ in 0..enc.pending.len() {
+        if enc.pending.pop_front() is .Some(p) {
+            let q = p
+            if q.fence != 0 {
+                let fence = Host.mark()
+                compositor.Compositor.wait_fence(mut gpu, q.fence) ?? fail fault("${Host.label(.Gpu)} fence")
+                Host.span(10, fence)
+                q.fence = 0
+            }
+            if q.token.bank() != enc.bank { aliases += 1 }
+            enc.pending.push_back(q)
+        }
+    }
+    aliases
+}
+
+priv fn can_defer_picture(enc: Encoder, mode: FinishMode, has_alias: bool) -> bool {
+    if mode is .Drain || (mode is .Quiesce && has_alias) { return false }
+    enc.pending.len() + 1 < BP_MAX_QUEUED && enc.pool.live() + 1 < SURFACES
+}
+
+priv fn can_stop_after_drop(enc: Encoder, mode: FinishMode, has_alias: bool) -> bool {
+    if mode is .Drain || (mode is .Quiesce && has_alias) { return false }
+    enc.pending.len() < BP_MAX_QUEUED && enc.pool.live() + 1 < SURFACES
+}
+
+test "backpressure budgets, shared tick cap, stale stall reset and epoch reset" {
+    let bp = Backpressure {}
+    assert bp_first_frame(bp, 1)
+    assert bp_budget_us(bp, 0, 1, false, true, 0) == BP_FIRST_WAIT_US
+    assert bp_budget_us(bp, 0, 1, true, false, 0) == BP_FIRST_WAIT_US
+
+    bp_accepted(mut bp, 1)
+    assert !bp_first_frame(bp, 1)
+    assert bp_budget_us(bp, 1000, 1, false, true, BP_TICK_WAIT_US) == 0
+    assert bp_budget_us(bp, 1000, 1, false, false, BP_TICK_WAIT_US) == BP_HOLD_US
+    assert bp_budget_us(bp, 1000, 1, true, false, BP_TICK_WAIT_US) == BP_TICK_WAIT_US
+    // Shared per-tick budget caps both forced and ordinary waits.
+    assert bp_budget_us(bp, 1000, 1, true, false, 4000) == 4000
+    assert bp_budget_us(bp, 1000, 1, false, false, 500) == 500
+    assert bp_budget_us(bp, 1000, 1, true, false, 0) == 0
+    // A new Cover epoch gets the full first-credit window even when deferrable.
+    assert bp_first_frame(bp, 2)
+    assert bp_budget_us(bp, 1000, 2, true, true, 0) == BP_FIRST_WAIT_US
+
+    // Continuous busy samples within BP_STALL_GAP_US accumulate to BP_STALL_US.
+    assert !bp_note_busy(mut bp, 1000, 1)
+    assert bp.busy_since_us == 1000
+    assert bp_budget_us(bp, 2000, 1, true, false, BP_TICK_WAIT_US) == BP_HOLD_US
+    for step in 1u64..10 {
+        assert !bp_note_busy(mut bp, 1000 + step * 500000, 1)
+    }
+    assert !bp_note_busy(mut bp, 1000 + BP_STALL_US - 1, 1)
+    assert bp_note_busy(mut bp, 1000 + BP_STALL_US, 1)
+
+    // An idle/pause gap longer than BP_STALL_GAP_US restarts the stall clock.
+    let later = 1000 + BP_STALL_US + 10000000
+    assert !bp_note_busy(mut bp, later, 1)
+    assert bp.busy_since_us == later
+
+    // An epoch change (e.g. stream-only Cover cut) also restarts the stall clock.
+    assert !bp_note_busy(mut bp, later + 100000, 2)
+    assert bp.busy_since_us == later + 100000 && bp.busy_epoch == 2
+
+    // Acceptance clears stall timestamps and any latched keyframe request.
+    bp.force_next = true
+    bp_accepted(mut bp, 2)
+    assert !bp.force_next && bp.busy_since_us == 0 && bp.last_busy_us == 0 && bp.epoch == 2
+}
+
+@derive(Copy)
+priv struct BpTestState {
+    busy_left: u32 = 0,
+    accepted: u32 = 0,
+    attempts: u32 = 0,
+    last_force: bool = false,
+    deactivated: u32 = 0,
+    unbound: u32 = 0,
+}
+
+priv layer BpTestVideo(st: std.sync.Shared<std.sync.Mutex<BpTestState>>, issuer: codec.VideoSession.Issuer): codec.VideoEncoder {
+    fn capabilities() -> codec.Capabilities fails { codec.Error } { fail .Disabled }
+    fn open(_c: codec.VideoConfig) -> codec.VideoSession fails { codec.Error } { codec.VideoSession.mint(issuer, 0, 1) }
+    fn submit(mut _s: codec.VideoSession, _surface: frame.SurfaceDesc, options: codec.SubmitOptions) fails { codec.Error } {
+        let busy = st.with_mutex { mut v =>
+            v.attempts += 1
+            if v.busy_left > 0 { v.busy_left -= 1; true }
+            else { v.accepted += 1; v.last_force = options.force_keyframe; false }
+        }
+        if busy { fail .Backpressure }
+    }
+    fn poll(mut _s: codec.VideoSession) -> Option<frame.PacketDesc> fails { codec.Error } { .None }
+    fn release_packet(_t: frame.Token) {}
+    fn request_keyframe(mut _s: codec.VideoSession) fails { codec.Error } {}
+    fn set_bitrate(mut _s: codec.VideoSession, _k: u32) fails { codec.Error } {}
+    fn set_gpu_load_hint(mut _s: codec.VideoSession, _h: codec.GpuLoadHint) fails { codec.Error } {}
+    fn flush(mut _s: codec.VideoSession) fails { codec.Error } {}
+    fn close(move s: codec.VideoSession) { s.abandon() }
+}
+
+priv layer BpTestSurfaces(st: std.sync.Shared<std.sync.Mutex<BpTestState>>): Surfaces {
+    fn alloc_bank(_b: u16, _s: u16, _w: u32, _h: u32, _f: frame.PixelFormat, _c: frame.ColorInfo) fails { SurfaceError } {}
+    fn free_bank(_b: u16) fails { SurfaceError } {}
+    fn activate(_t: frame.Token) fails { SurfaceError } {}
+    fn deactivate(_t: frame.Token) fails { SurfaceError } { st.with_mutex { mut v => v.deactivated += 1 } }
+    fn unbind(_t: frame.Token) fails { SurfaceError } { st.with_mutex { mut v => v.unbound += 1 } }
+    fn alias_external(_d: frame.Token, _s: frame.Token) fails { SurfaceError } {}
+    fn stride(_t: frame.Token, _p: u32) -> u32 fails { SurfaceError } { 0 }
+    fn read_plane(_t: frame.Token, _p: u32, mut _px: [u8]) fails { SurfaceError } {}
+    fn write_plane(_t: frame.Token, _p: u32, _px: [u8], _pitch: u32) fails { SurfaceError } {}
+    fn ring_offer(_i: u32, _pid: u64, _tk: [u8], _b: u16, _s: u16) fails { Fault } {}
+    fn open_gpu(_c: str, _s: str) -> compositor.Engine fails { Fault } { fail fault("no gpu") }
+    fn stats(_g: compositor.Engine) -> GpuStats fails { compositor.Error } { fail .Disabled }
+}
+
+test "submit_live waits on first credit, defers, drops with surface release and latches keyframe" {
+    let st = std.sync.Shared.new_mutex(BpTestState { busy_left: 2 })
+    defer std.sync.Shared.release_mutex(move st)
+    let issuer = codec.VideoSession.Issuer.next()
+    provide { Host.Disabled, Codecs.Disabled, BpTestVideo(st, issuer), BpTestSurfaces(st) } {
+        let cfg = codec.VideoConfig.h264(640, 360, mediatime.Rate.new(60, 1)?)
+        let pool = frame.SlotPool.new(17001, SURFACES)?
+        let video = codec.VideoEncoder.open(cfg)?
+        let enc = Encoder { video, config: cfg, session: 1, bank: 17001, pool, iso: false, software: false }
+        defer dispose(move enc)
+        let wait_us = BP_TICK_WAIT_US
+
+        // First frame retries past 2 transient Backpressure responses.
+        let t0 = enc.pool.acquire()?
+        assert submit_live(mut enc, t0, 0, 100, 1, true, false, mut wait_us)? == .Accepted
+        assert enc.bp.started && enc.pool.live() == 1
+        assert st.with_mutex { mut v => v.accepted == 1 && v.last_force }
+
+        // Steady-state busy with allow_queue=true defers without releasing or dropping.
+        st.with_mutex { mut v => v.busy_left = 100 }
+        let t1 = enc.pool.acquire()?
+        assert submit_live(mut enc, t1, 100, 100, 1, false, true, mut wait_us)? == .Deferred
+        assert enc.pool.live() == 2 && enc.bp.dropped == 0
+
+        // Dropping a forced frame releases its surface, counts the drop and latches force_next.
+        assert submit_live(mut enc, t1, 100, 100, 1, true, false, mut wait_us)? == .Dropped
+        assert enc.pool.live() == 1 && enc.bp.force_next && take_bp_drops(mut enc) == 1
+        assert take_bp_drops(mut enc) == 0
+        assert st.with_mutex { mut v => v.deactivated == 1 && v.unbound == 0 }
+
+        // Dropping a passthrough alias unbinds instead of deactivating and frees the pool slot.
+        st.with_mutex { mut v => v.busy_left = 100 }
+        let t2 = enc.pool.acquire()?
+        let alias = frame.Token.new(17101, t2.slot(), t2.gen())
+        assert submit_live(mut enc, alias, 200, 100, 1, false, false, mut wait_us)? == .Dropped
+        assert enc.pool.live() == 1 && take_bp_drops(mut enc) == 1 && enc.bp.force_next
+        assert st.with_mutex { mut v => v.unbound == 1 }
+
+        // Next accepted frame receives the latched forced keyframe even with force=false.
+        st.with_mutex { mut v => v.busy_left = 0; v.last_force = false }
+        let t3 = enc.pool.acquire()?
+        assert submit_live(mut enc, t3, 300, 100, 1, false, false, mut wait_us)? == .Accepted
+        assert !enc.bp.force_next && enc.pool.live() == 2
+        assert st.with_mutex { mut v => v.accepted == 2 && v.last_force }
+
+        // After a flush, a permanently stalled first frame releases its surface and fails.
+        note_bp_flush(mut enc)
+        assert !enc.bp.started
+        st.with_mutex { mut v => v.busy_left = 200 }
+        let t4 = enc.pool.acquire()?
+        assert (try submit_live(mut enc, t4, 400, 100, 1, true, false, mut wait_us)).is_err()
+        assert enc.pool.live() == 2
+        assert st.with_mutex { mut v => v.deactivated == 2 }
+    }
+}
+
+test "finish_one defers composited frames under Quiesce, drains aliases, and skips re-probe after drop" {
+    let st = std.sync.Shared.new_mutex(BpTestState {})
+    defer std.sync.Shared.release_mutex(move st)
+    let issuer = codec.VideoSession.Issuer.next()
+    let opts = compositor.SimOptions.default()
+    provide { Host.Disabled, Codecs.Disabled, compositor.Compositor.Sim(opts),
+        BpTestVideo(st, issuer), BpTestSurfaces(st) } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let cfg = codec.VideoConfig.h264(640, 360, mediatime.Rate.new(60, 1)?)
+        let pool = frame.SlotPool.new(17001, SURFACES)?
+        let video = codec.VideoEncoder.open(cfg)?
+        let enc = Encoder { video, config: cfg, session: 1, bank: 17001, pool, iso: false, software: false }
+        defer dispose(move enc)
+        bp_accepted(mut enc.bp, 1)
+
+        // Quiesce defers an already-composited frame (enc.bank) when busy.
+        let c0 = enc.pool.acquire()?
+        enc.pending.push_back(Picture { token: c0, pts: 0, duration: 100, epoch: 1, fence: 0, force: false })
+        st.with_mutex { mut v => v.busy_left = 100; v.attempts = 0 }
+        let wait_us = 0u64
+        finish_one(mut gpu, mut enc, .Quiesce, mut wait_us)?
+        assert enc.pending.len() == 1 && enc.bp.dropped == 0
+        assert st.with_mutex { mut v => v.attempts == 1 }
+
+        // With 3 composited frames, dropping the oldest stops without re-probing frame 2.
+        let c1 = enc.pool.acquire()?
+        let c2 = enc.pool.acquire()?
+        enc.pending.push_back(Picture { token: c1, pts: 100, duration: 100, epoch: 1, fence: 0, force: false })
+        enc.pending.push_back(Picture { token: c2, pts: 200, duration: 100, epoch: 1, fence: 0, force: false })
+        st.with_mutex { mut v => v.busy_left = 100; v.attempts = 0 }
+        finish_one(mut gpu, mut enc, .Quiesce, mut wait_us)?
+        assert enc.pending.len() == 2 && take_bp_drops(mut enc) == 1
+        assert st.with_mutex { mut v => v.attempts == 1 && v.deactivated == 1 }
+
+        // A passthrough alias behind composited frames forces Quiesce to drain through it
+        // without re-probing after the first drop.
+        let a_slot = enc.pool.acquire()?
+        let alias = frame.Token.new(17101, a_slot.slot(), a_slot.gen())
+        enc.pending.push_back(Picture { token: alias, pts: 300, duration: 100, epoch: 1, fence: 0, force: true })
+        st.with_mutex { mut v => v.busy_left = 100; v.attempts = 0 }
+        finish_one(mut gpu, mut enc, .Quiesce, mut wait_us)?
+        assert enc.pending.is_empty() && take_bp_drops(mut enc) == 3 && enc.bp.force_next
+        assert enc.pool.live() == 0
+        assert st.with_mutex { mut v => v.attempts == 1 && v.deactivated == 3 && v.unbound == 1 }
+    }
+}

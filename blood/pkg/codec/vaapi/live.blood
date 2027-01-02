@@ -21,6 +21,7 @@ pub shareable extern service Sys {
     priv fn install(id: u64, bytes: [u8]) -> i32 = "blood_vaapi_install"
     priv fn status(id: u64) -> i32 = "blood_vaapi_status"
     priv fn diag(id: u64, mut out: RawDiag, mut nals: [u8]) -> u32 = "blood_vaapi_diag"
+    priv fn timing(id: u64, mut out: RawTiming) -> u32 = "blood_vaapi_timing"
     priv fn occupied(id: u64) -> u32 = "blood_vaapi_occupied"
     priv fn read(token: u64, mut dst: [u8]) -> u64 = "blood_vaapi_read"
     priv fn release(token: u64) = "blood_vaapi_release"
@@ -149,6 +150,41 @@ pub fn last_diagnostics(s: codec.VideoSession) -> Option<Diagnostics> needs { Sy
     .Some(decode_diag(raw, nals))
 }
 
+@repr(C)
+@derive(Copy)
+priv struct RawTiming {
+    upload_ns: u64 = 0, submit_ns: u64 = 0, wait_ns: u64 = 0,
+    submitted: u32 = 0, retired: u32 = 0, upload_mode: u32 = 0, reserved: u32 = 0,
+}
+
+/// Mean per-frame VA-API stage durations in microseconds and active upload path.
+pub struct Timing {
+    pub upload_us: u64, pub submit_us: u64, pub wait_us: u64,
+    pub submitted: u32, pub retired: u32, pub upload_path: str,
+}
+
+priv fn mean_us(ns: u64, count: u32) -> u64 {
+    if count == 0 { 0 } else { (ns / count.to_u64()).saturating_add(500) / 1000 }
+}
+
+priv fn decode_timing(raw: RawTiming) -> Timing {
+    let path = match raw.upload_mode {
+        1 => "derive", 2 => "put", 3 => "copy", 4 => "prime", _ => "none",
+    }
+    Timing {
+        upload_us: mean_us(raw.upload_ns, raw.submitted),
+        submit_us: mean_us(raw.submit_ns, raw.submitted),
+        wait_us: mean_us(raw.wait_ns, raw.retired),
+        submitted: raw.submitted, retired: raw.retired, upload_path: path,
+    }
+}
+
+pub fn last_timing(s: codec.VideoSession) -> Option<Timing> needs { Sys, Scope } {
+    let raw = RawTiming {}
+    if Sys.timing(handle(s) ?? std.u64.MAX, mut raw) == 0 { return .None }
+    .Some(decode_timing(raw))
+}
+
 /// Return exactly one token per accepted input. Only its owner may recycle it.
 pub fn released_surface(s: codec.VideoSession) -> Option<frame.Token> needs { Sys, Scope } {
     let bits = 0u64
@@ -203,10 +239,7 @@ pub fn last_config_record(s: codec.VideoSession) -> Vec<u8> needs { Sys, Scope }
     record
 }
 
-priv fn probe() -> codec.Capabilities needs { Sys } {
-    let width = 0u32
-    let height = 0u32
-    let mask = Sys.probe(mut width, mut height)
+priv fn decode_probe(mask: u32, width: u32, height: u32) -> (codec.Capabilities, bool, bool) {
     let video: Vec<codec.VideoCodec> = []
     if mask & 1 != 0 { video.push(.H264) }
     if mask & 2 != 0 { video.push(.Hevc) }
@@ -214,10 +247,25 @@ priv fn probe() -> codec.Capabilities needs { Sys } {
     let formats: Vec<frame.PixelFormat> = []
     if mask & 3 != 0 { formats.push(.Nv12) }
     if mask & 8 != 0 { formats.push(.P010) }
-    codec.Capabilities { video, audio: [], engine: .H26x,
+    let caps = codec.Capabilities { video, audio: [], engine: .H26x,
         max_width: width, max_height: height, max_fps: 0, max_sessions: if mask == 0 { 0 } else { 32 },
         ten_bit: mask & 8 != 0, yuv422: false, yuv444: false, alpha: false,
         b_frames: mask & 16 != 0, dynamic_bitrate: mask & 32 != 0, zero_copy: formats }
+    (caps, mask & 64 != 0, mask & 128 != 0)
+}
+
+/// Probe VA-API capabilities plus whether H.264 and HEVC expose CBR or VBR
+/// rate control (false means CQP-only when the codec is present).
+pub fn probe_with_bitrate() -> (codec.Capabilities, bool, bool) needs { Sys } {
+    let width = 0u32
+    let height = 0u32
+    let mask = Sys.probe(mut width, mut height)
+    decode_probe(mask, width, height)
+}
+
+priv fn probe() -> codec.Capabilities needs { Sys } {
+    let (caps, _, _) = probe_with_bitrate()
+    caps
 }
 
 priv fn flag(v: bool) -> u32 { if v { 1 } else { 0 } }
@@ -292,11 +340,22 @@ test "device discovery and invalid configuration are safe without a driver" {
             assert caps.engine == .H26x
         }
         assert !needs_restart(0)
+        let (cqp_caps, cqp_avc, cqp_hevc) = decode_probe(1, 4096, 4096)
+        assert cqp_caps.video == [.H264] && !cqp_caps.dynamic_bitrate && !cqp_avc && !cqp_hevc
+        let (mix_caps, mix_avc, mix_hevc) = decode_probe(1 | 2 | 32 | 128, 4096, 4096)
+        assert mix_caps.video == [.H264, .Hevc] && mix_caps.dynamic_bitrate && !mix_avc && mix_hevc
+        let (brc_caps, brc_avc, brc_hevc) = decode_probe(1 | 2 | 32 | 64 | 128, 8192, 8192)
+        assert brc_caps.dynamic_bitrate && brc_avc && brc_hevc
         let d = decode_diag(RawDiag { step: 6, frame: 1, entry: 8, packed: 7, ctu: 64,
             flags: 1 | 2 | 4 | 8 | 16 | 64 | 512, coded_w: 1920, coded_h: 1080,
             segments: 2, seg_status: 0x0100001a, coded_bytes: 99, nal_count: 3 }, [32u8, 33, 19, 0])
         assert d.step == "vaEndPicture" && d.entry == "EncSliceLP" && d.low_delay_b && d.has_coded
         assert d.nal_types == [32u8, 33, 19] && d.nals_truncated && !d.sao && !d.bad_segment
+        let tm = decode_timing(RawTiming { upload_ns: 4500000, submit_ns: 600000, wait_ns: 9000000,
+            submitted: 3, retired: 2, upload_mode: 3 })
+        assert tm.upload_us == 1500 && tm.submit_us == 200 && tm.wait_us == 4500 && tm.upload_path == "copy"
+        let empty = decode_timing(RawTiming {})
+        assert empty.upload_us == 0 && empty.wait_us == 0 && empty.upload_path == "none"
         let c = codec.VideoConfig.h264(321, 240, mediatime.Rate.new(30, 1)?)
         match try codec.VideoEncoder.open(c) {
             .Ok(s) => { codec.VideoEncoder.close(move s); assert false },
@@ -307,7 +366,8 @@ test "device discovery and invalid configuration are safe without a driver" {
 
 test "hardware frames, configuration, key requests, epoch and packet leases" {
     provide { Sys, Live, frame.dmabuf.Sys, frame.dmabuf.Live } {
-        let caps = codec.VideoEncoder.capabilities()?
+        let (caps, avc_brc, hevc_brc) = probe_with_bitrate()
+        assert caps.dynamic_bitrate == (avc_brc || hevc_brc)
         if !caps.video.is_empty() {
             for pass in 0u32..3 {
                 if pass == 1 || pass == 2 {
@@ -316,6 +376,14 @@ test "hardware frames, configuration, key requests, epoch and packet leases" {
                 let c = codec.VideoConfig.h264(640, 360, mediatime.Rate.new(60, 1)?)
                 if pass == 1 || pass == 2 { c.codec = .Hevc; c.profile = 0 }
                 if pass == 2 { c.format = .P010; c.load = .Constrained }
+                let brc = if pass == 0 { avc_brc } else { hevc_brc }
+                if !brc {
+                    match try codec.VideoEncoder.open(c) {
+                        .Ok(bad) => { codec.VideoEncoder.close(move bad); assert false },
+                        .Err(e) => assert e == .Disabled,
+                    }
+                    c.control = .Cqp { qp_i: 24, qp_p: 24, qp_b: 24 }
+                }
                 let bank = (4300 + pass).to_u16()
                 frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(bank, 12, c.width, c.height, c.format, c.color))?
                 defer { frame.dmabuf.Registry.free_bank(bank) ?? () }
@@ -324,7 +392,7 @@ test "hardware frames, configuration, key requests, epoch and packet leases" {
                 for i in 0i64..12 {
                     if i == 6 {
                         codec.VideoEncoder.request_keyframe(mut s)?
-                        if pass == 0 && caps.dynamic_bitrate { codec.VideoEncoder.set_bitrate(mut s, 3500)? }
+                        if pass == 0 && avc_brc { codec.VideoEncoder.set_bitrate(mut s, 3500)? }
                         codec.VideoEncoder.set_gpu_load_hint(mut s, .Constrained)?
                     }
                     let token = frame.Token.new(bank, i.to_u16(), 1)
@@ -336,6 +404,8 @@ test "hardware frames, configuration, key requests, epoch and packet leases" {
                 }
                 codec.VideoEncoder.flush(mut s)?
                 assert last_status(s) == 0
+                let .Some(tm) = last_timing(s) else { fail codec.Error.Fault }
+                assert tm.submitted == 12 && tm.retired == 12 && tm.upload_path != "none"
                 let count = 0u32
                 while released_surface(s) is .Some(t) {
                     frame.dmabuf.Registry.deactivate(t)?
@@ -380,9 +450,11 @@ test "hardware frames, configuration, key requests, epoch and packet leases" {
 
 test "backpressure preserves 64 completions and a delivered lease survives close" {
     provide { Sys, Live, frame.dmabuf.Sys, frame.dmabuf.Live } {
-        let caps = codec.VideoEncoder.capabilities()?
+        let (caps, avc_brc, _) = probe_with_bitrate()
+        assert !avc_brc || caps.dynamic_bitrate
         if !caps.video.is_empty() && caps.video.contains(.H264) {
             let c = codec.VideoConfig.h264(320, 240, mediatime.Rate.new(30, 1)?)
+            if !avc_brc { c.control = .Cqp { qp_i: 24, qp_p: 24, qp_b: 24 } }
             let bank = 4377u16
             frame.dmabuf.Registry.alloc_bank(frame.dmabuf.BankSpec.new(bank, 64, c.width, c.height, c.format, c.color))?
             defer { frame.dmabuf.Registry.free_bank(bank) ?? () }

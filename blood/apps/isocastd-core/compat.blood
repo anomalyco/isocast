@@ -1,0 +1,338 @@
+/// Small CLI, environment, and obs-websocket compatibility helpers matching
+/// Rust 0.0.19 without widening daemon authority.
+namespace isocastd_core
+
+priv const MAX_WS_PROJECTORS: u64 = 8
+priv const DEFAULT_CRASH_SAFE_INTERVAL_MS: u64 = 500
+priv const MIN_CRASH_SAFE_INTERVAL_MS: f64 = 50.0
+priv const MAX_CRASH_SAFE_INTERVAL_MS: f64 = 10000.0
+priv const MAX_CRASH_SAFE_FSYNC_SECONDS: f64 = 86400.0
+
+pub fn exit_on_stdin_close_arg() -> bool needs { std.sys.Env } {
+    std.sys.Env.arg(0) == .Some("--exit-on-stdin-close") && std.sys.Env.arg(1).is_none()
+}
+
+pub fn serving_args() -> bool needs { std.sys.Env } {
+    std.sys.Env.arg(0).is_none() || exit_on_stdin_close_arg()
+}
+
+priv fn usage_text(os: str) -> str {
+    let usage: Vec<str> = [
+        "Usage: isocastd [OPTION]",
+        "With no arguments, start the daemon.",
+        "  -h, --help",
+        "  -V, --version",
+        "  --build-identity",
+        "  --exit-on-stdin-close",
+    ]
+    if os != "windows" {
+        usage.push("  --native-log-relay")
+    }
+    if os == "macos" {
+        usage.push("  --preflight-permissions")
+        usage.push("  --install-camera-extension [--wait-for-approval]")
+        usage.push("  --uninstall-camera-extension")
+        usage.push("  --camera-extension-state")
+    }
+    std.text.join(usage, "\n")
+}
+
+priv fn help_text(os: str) -> str {
+    let env: Vec<str> = [
+        "Environment (read when it starts):",
+        "  ISOCAST_SOCKET=PATH         Listen here: an engine apart from your own",
+        "  ISOCAST_SETUP=PATH          Keep the setup here (else beside the socket)",
+        "  ISOCAST_PLUGINS=DIR         Keep plugins here (else beside the socket)",
+        "  ISOCAST_OBS_FOLDER=DIR      Import from OBS settings in this folder",
+        "  ISOCAST_STREAM_KEY=KEY      Use this stream key, for local testing",
+        "  ISOCAST_WEBSOCKET_PASSWORD=PASSWORD",
+        "                              Use this obs-websocket password, not the stored one",
+    ]
+    if os == "linux" {
+        env.push("  ISOCAST_OPENH264=PATH       Use this OpenH264 library")
+        env.push("  ISOCAST_SECRET_STORE=file   Keep keys in files, not the keyring")
+    }
+    "${usage_text(os)}\n\n${std.text.join(env, "\n")}\n"
+}
+
+priv fn run_camera_extension_flag(arg0: str, arg1: Option<str>, has_more: bool) -> Option<u8>
+    needs { Host, std.sys.Stdio } {
+    if has_more { return .None }
+    let (method, params) = if arg0 == "--install-camera-extension" && arg1.is_none() {
+        ("camera_extension_install", "{\"wait\":false}")
+    } else if arg0 == "--install-camera-extension" && arg1 == .Some("--wait-for-approval") {
+        ("camera_extension_install", "{\"wait\":true}")
+    } else if arg0 == "--uninstall-camera-extension" && arg1.is_none() {
+        ("camera_extension_uninstall", "{}")
+    } else if arg0 == "--camera-extension-state" && arg1.is_none() {
+        ("camera_extension_state", "{}")
+    } else {
+        return .None
+    }
+    let raw = Host.os_rpc(method, params)
+    let parsed = std.json.Value.parse(raw) ?? return .Some(1u8)
+    let out = isocast.proto.text(parsed, "stdout", "")
+    if !out.is_empty() {
+        std.sys.Stdio.write_out(out) ?? return .Some(1u8)
+    }
+    let err = isocast.proto.text(parsed, "stderr", "")
+    if !err.is_empty() {
+        if err.ends_with("\n") { std.sys.Stdio.eprintln(err[0..err.len() - 1].clone()) }
+        else { std.sys.Stdio.eprintln(err) }
+    }
+    let status = isocast.proto.get(parsed, "status").as_u64() ?? return .Some(1u8)
+    .Some(if status <= 255 { status.to_u8() } else { 1u8 })
+}
+
+priv fn pump_stdin_owner(mut s: Server, mut io: reactor.Loop, timeout: i32) -> i32
+    needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host,
+        std.sys.Fs, mediaio.Storage } fails { Fault } {
+    if !s.cfg.exit_on_stdin_close || s.exit || s.ctl.shutdown_requested { return timeout }
+    if Host.os_rpc("stdin_closed", "{}") == "1" {
+        let req = isocast.proto.Request { method: "shutdown", params: .Null, notification: true }
+        let _ = dispatch_request(mut s, mut io, 0, 0, 0, .LocalPerson { by: "owner" }, req, "", false, "")?
+        return 0
+    }
+    if timeout < 0 || timeout > 100 { 100 } else { timeout }
+}
+
+priv fn projector_ws_allowed(scope: u64, caller: isocast.proto.Caller, method: str) -> bool {
+    scope == 0 && (caller is .ObsWebsocket { .. }) &&
+        (method == "projector_list" || method == "projector_open")
+}
+
+priv fn projectors_ws(mut s: Server, method: str, p: std.json.Value) -> std.json.Value
+    needs { Host } fails { isocast.proto.RpcError } {
+    if method == "projector_list" {
+        return list_projectors(mut s, false)
+    }
+    if method != "projector_open" {
+        fail isocast.proto.denied("projectors: local viewer required")
+    }
+    // Mode and hidden-retention policy remain local-only so obs-websocket
+    // cannot lift a local blackout or pin the engine running while hidden.
+    if !isocast.proto.get(p, "mode").is_null() ||
+        !isocast.proto.get(p, "keep_running_when_hidden").is_null() {
+        fail isocast.proto.denied("projectors: local viewer required")
+    }
+    let open_ids: Vec<str> = [isocast.proto.text(row, "id", "") for row in s.projectors.entries]
+    s.projectors.ws_ids = [wid.clone() for wid in s.projectors.ws_ids if open_ids.contains(wid)]
+    let probe = isocast.proto.object([
+        ("view", isocast.proto.string(isocast.proto.text(p, "view", "program"))),
+        ("canvas", isocast.proto.string(isocast.proto.text(p, "canvas", "main"))),
+        ("scene", isocast.proto.get(p, "scene")),
+        ("source", isocast.proto.get(p, "source")),
+    ])
+    let probe_key = projector_view_key(probe)
+    let exists = s.projectors.entries.any { row => projector_view_key(row) == probe_key }
+    if !exists && s.projectors.ws_ids.len() >= MAX_WS_PROJECTORS {
+        fail isocast.proto.invalid("projector_open: obs-websocket maximum $MAX_WS_PROJECTORS")
+    }
+    let opened = projectors(mut s, "projector_open", p)?
+    if !exists {
+        let oid = isocast.proto.text(opened, "id", "")
+        if !oid.is_empty() && !s.projectors.ws_ids.contains(oid) {
+            s.projectors.ws_ids.push(oid)
+        }
+    }
+    opened
+}
+
+priv fn parse_finite_env(raw: Option<str>) -> Option<f64> {
+    let .Some(text) = raw else { return .None }
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let v = std.num.parse_f64(trimmed) ?? return .None
+    if v.is_finite() { .Some(v) } else { .None }
+}
+
+priv fn parse_crash_safe_interval_ms(raw: Option<str>) -> u64 {
+    let .Some(ms) = parse_finite_env(raw) else { return DEFAULT_CRASH_SAFE_INTERVAL_MS }
+    let clamped = std.num.min(MAX_CRASH_SAFE_INTERVAL_MS, std.num.max(MIN_CRASH_SAFE_INTERVAL_MS, ms))
+    clamped.to_u64()
+}
+
+priv fn parse_crash_safe_fsync_us(raw: Option<str>) -> u64 {
+    let .Some(sec) = parse_finite_env(raw) else { return 0 }
+    if sec <= 0.0 { return 0 }
+    let clamped = std.num.min(MAX_CRASH_SAFE_FSYNC_SECONDS, sec)
+    std.num.max(1u64, (clamped * 1000000.0).to_u64())
+}
+
+priv fn maybe_periodic_fsync(mut s: Sink, every_us: u64)
+    needs { mediaio.Storage, Host } fails { Fault } {
+    if every_us == 0 || s.sealed || s.file.is_none() { return }
+    let frags = if s.mux.movie is .Some(mv) { mv.fragments() } else { 0u32 }
+    if frags <= s.mux.fsync_frag { return }
+    s.mux.fsync_frag = frags
+    let now = micros()
+    if now.saturating_sub(s.mux.last_fsync_us) < every_us { return }
+    let .Some(fd) = s.file.take() else { return }
+    let result = try mediaio.Storage.sync(mut fd, .Full)
+    if std.mem.replace(mut s.file, .Some(move fd)) is .Some(old) { mediaio.Storage.close(move old) ?? () }
+    if result.is_err() { fail fault("MP4 full sync") }
+    s.mux.last_fsync_us = micros()
+}
+
+test "compat: help text lists only supported documented options and env vars" {
+    let mac = help_text("macos")
+    assert mac.contains("--exit-on-stdin-close")
+    assert mac.contains("--native-log-relay")
+    assert mac.contains("--install-camera-extension [--wait-for-approval]")
+    assert mac.contains("--uninstall-camera-extension")
+    assert mac.contains("--camera-extension-state")
+    assert mac.contains("ISOCAST_SOCKET=PATH")
+    assert mac.contains("ISOCAST_SETUP=PATH")
+    assert mac.contains("ISOCAST_PLUGINS=DIR")
+    assert mac.contains("ISOCAST_OBS_FOLDER=DIR")
+    assert mac.contains("ISOCAST_STREAM_KEY=KEY")
+    assert mac.contains("ISOCAST_WEBSOCKET_PASSWORD=PASSWORD")
+    assert !mac.contains("ISOCAST_CALIBRATION")
+    assert !mac.contains("ISOCAST_CRASH_SAFE=0")
+    assert !mac.contains("ISOCAST_OPENH264")
+    assert !mac.contains("ISOCAST_SECRET_STORE")
+
+    let lin = help_text("linux")
+    assert lin.contains("--exit-on-stdin-close")
+    assert lin.contains("--native-log-relay")
+    assert !lin.contains("camera-extension")
+    assert lin.contains("ISOCAST_OPENH264=PATH")
+    assert lin.contains("ISOCAST_SECRET_STORE=file")
+
+    let win = help_text("windows")
+    assert win.contains("--exit-on-stdin-close")
+    assert !win.contains("--native-log-relay")
+    assert !win.contains("camera-extension")
+    assert !win.contains("ISOCAST_OPENH264")
+}
+
+test "compat: crash-safe env parsing and bounds match Rust" {
+    assert parse_crash_safe_interval_ms(.None) == 500
+    assert parse_crash_safe_interval_ms(.Some("")) == 500
+    assert parse_crash_safe_interval_ms(.Some("abc")) == 500
+    assert parse_crash_safe_interval_ms(.Some("NaN")) == 500
+    assert parse_crash_safe_interval_ms(.Some("inf")) == 500
+    assert parse_crash_safe_interval_ms(.Some(" 250 ")) == 250
+    assert parse_crash_safe_interval_ms(.Some("0")) == 50
+    assert parse_crash_safe_interval_ms(.Some("-10")) == 50
+    assert parse_crash_safe_interval_ms(.Some("999999")) == 10000
+
+    assert parse_crash_safe_fsync_us(.None) == 0
+    assert parse_crash_safe_fsync_us(.Some("0")) == 0
+    assert parse_crash_safe_fsync_us(.Some("-2")) == 0
+    assert parse_crash_safe_fsync_us(.Some("NaN")) == 0
+    assert parse_crash_safe_fsync_us(.Some("inf")) == 0
+    assert parse_crash_safe_fsync_us(.Some("bad")) == 0
+    assert parse_crash_safe_fsync_us(.Some(" 2.5 ")) == 2500000
+    assert parse_crash_safe_fsync_us(.Some("0.0000001")) == 1
+    assert parse_crash_safe_fsync_us(.Some("999999")) == 86400000000
+}
+
+test "compat: obs-websocket projector access, cap, and local-only boundaries" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, Surfaces.Disabled,
+        reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }), ipc.Shm.Disabled,
+        Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        std.sys.Fs.make_dir_all("/book")?
+        let s = hotkeys_test_server(r##"{
+            "version": 1, "name": "ProjWs",
+            "canvas": {"width": 640, "height": 360, "fps": 30},
+            "recording": {"folder": "/book/rec", "program": {"enabled": true, "encoder": {"codec": "h264"}}},
+            "sources": [
+                {"id": "c0", "kind": "color", "color": "#110000"},
+                {"id": "c1", "kind": "color", "color": "#220000"},
+                {"id": "c2", "kind": "color", "color": "#330000"},
+                {"id": "c3", "kind": "color", "color": "#440000"},
+                {"id": "c4", "kind": "color", "color": "#550000"},
+                {"id": "c5", "kind": "color", "color": "#660000"},
+                {"id": "c6", "kind": "color", "color": "#770000"},
+                {"id": "c7", "kind": "color", "color": "#880000"},
+                {"id": "c8", "kind": "color", "color": "#990000"}
+            ],
+            "scenes": [{"id": "main", "items": [{"source": "c0"}]}]
+        }"##)?
+        let ws = isocast.proto.Caller.ObsWebsocket { id: "1" }
+        let remote = isocast.proto.Caller.RemotePeer { id: "r", name: "peer", can_apply: true }
+        let plugin = isocast.proto.Caller.Plugin { id: "p", scopes: ["projector_list", "projector_open"] }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "mcp" }
+        let local = isocast.proto.Caller.LocalPerson { by: "local" }
+
+        // Remote, plugin, MCP, and scoped callers stay blocked.
+        for caller in [remote, plugin, mcp] {
+            for method in ["projector_list", "projector_open", "projector_close", "shared_frames"] {
+                let req = isocast.proto.Request { id: isocast.proto.value(1u64), method: method.clone(), params: .Null }
+                let res = dispatch_request(mut s, mut io, 0, 0, 0, caller, req, "", true, "")?
+                assert res is .Failed(e) && e.code == isocast.proto.NOT_PERMITTED
+            }
+        }
+        let scoped_req = isocast.proto.Request { id: isocast.proto.value(1u64), method: "projector_list", params: .Null }
+        assert dispatch_request(mut s, mut io, 0, 0, 1, ws, scoped_req, "", true, "")? is .Failed(e) && e.code == isocast.proto.NOT_PERMITTED
+
+        // ObsWebsocket cannot call shared_frames or any other projector_* method.
+        for method in ["shared_frames", "projector_close", "projector_place", "projector_set_mode", "projector_set_policy"] {
+            let req = isocast.proto.Request { id: isocast.proto.value(1u64), method: method.clone(), params: .Null }
+            let res = dispatch_request(mut s, mut io, 0, 0, 0, ws, req, "", true, "")?
+            assert res is .Failed(e) && e.code == isocast.proto.NOT_PERMITTED
+        }
+
+        // ObsWebsocket cannot pass mode or keep_running_when_hidden in projector_open.
+        for bad in [
+            r#"{"view":"program","mode":"live"}"#,
+            r#"{"view":"program","keep_running_when_hidden":true}"#,
+        ] {
+            let req = isocast.proto.Request { id: isocast.proto.value(1u64), method: "projector_open", params: isocast.proto.parse_json(bad)? }
+            let res = dispatch_request(mut s, mut io, 0, 0, 0, ws, req, "", true, "")?
+            assert res is .Failed(e) && e.code == isocast.proto.NOT_PERMITTED
+        }
+
+        // Local blackout is preserved when ObsWebsocket reopens the same view.
+        let lp = projectors(mut s, "projector_open", isocast.proto.parse_json(r#"{"view":"program","mode":"blackout","keep_running_when_hidden":true}"#)?)?
+        let lp_id = isocast.proto.text(lp, "id", "")
+        let reopen = isocast.proto.Request { id: isocast.proto.value(1u64), method: "projector_open", params: isocast.proto.parse_json(r#"{"view":"program","fullscreen":false}"#)? }
+        assert dispatch_request(mut s, mut io, 0, 0, 0, ws, reopen, "", true, "")? is .Handled { .. }
+        assert s.projectors.ws_ids.is_empty()
+        let cur = s.projectors.entries[0]
+        assert isocast.proto.text(cur, "id", "") == lp_id
+        assert isocast.proto.text(cur, "mode", "") == "blackout"
+        assert isocast.proto.flag(cur, "keep_running_when_hidden", false)
+
+        // ObsWebsocket can list and open up to MAX_WS_PROJECTORS distinct new projectors.
+        let list_req = isocast.proto.Request { id: isocast.proto.value(1u64), method: "projector_list", params: .Null }
+        assert dispatch_request(mut s, mut io, 0, 0, 0, ws, list_req, "", true, "")? is .Handled { .. }
+        for i in 0u64..MAX_WS_PROJECTORS {
+            let p = isocast.proto.object([("view", isocast.proto.string("source")), ("source", isocast.proto.string("c$i"))])
+            let req = isocast.proto.Request { id: isocast.proto.value(1u64), method: "projector_open", params: p }
+            assert dispatch_request(mut s, mut io, 0, 0, 0, ws, req, "", true, "")? is .Handled { .. }
+        }
+        assert s.projectors.ws_ids.len() == MAX_WS_PROJECTORS
+        // Reopening an existing WS projector succeeds at the cap.
+        let again = isocast.proto.Request { id: isocast.proto.value(1u64), method: "projector_open",
+            params: isocast.proto.parse_json(r#"{"view":"source","source":"c0","fullscreen":false}"#)? }
+        assert dispatch_request(mut s, mut io, 0, 0, 0, ws, again, "", true, "")? is .Handled { .. }
+        // Opening one past the cap is refused.
+        let over = isocast.proto.Request { id: isocast.proto.value(1u64), method: "projector_open",
+            params: isocast.proto.parse_json(r#"{"view":"source","source":"c8"}"#)? }
+        assert dispatch_request(mut s, mut io, 0, 0, 0, ws, over, "", true, "")? is .Failed(_)
+        // Closing one locally frees a WS slot.
+        let drop_id = s.projectors.ws_ids[0].clone()
+        let close_req = isocast.proto.Request { id: isocast.proto.value(1u64), method: "projector_close",
+            params: isocast.proto.object([("id", isocast.proto.string(drop_id))]) }
+        assert dispatch_request(mut s, mut io, 0, 0, 0, local, close_req, "", true, "")? is .Handled { .. }
+        assert dispatch_request(mut s, mut io, 0, 0, 0, ws, over, "", true, "")? is .Handled { .. }
+        assert s.projectors.ws_ids.len() == MAX_WS_PROJECTORS
+
+        // daemon_info sets parent_owned only when exit_on_stdin_close is enabled.
+        let d0 = daemon_info(s.cfg)
+        assert isocast.proto.get(d0, "parent_owned").is_null()
+        s.cfg.exit_on_stdin_close = true
+        let d1 = daemon_info(s.cfg)
+        assert isocast.proto.flag(d1, "parent_owned", false)
+
+        // Camera extension flag parser rejects extra/unknown args.
+        assert run_camera_extension_flag("--camera-extension-state", .Some("x"), false).is_none()
+        assert run_camera_extension_flag("--install-camera-extension", .Some("--wait-for-approval"), true).is_none()
+        assert run_camera_extension_flag("--install-camera-extension", .Some("--other"), false).is_none()
+        assert run_camera_extension_flag("--unknown", .None, false).is_none()
+    }
+}

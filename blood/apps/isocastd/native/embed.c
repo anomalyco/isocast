@@ -128,6 +128,22 @@ int32_t iso_tz_offset(int64_t unix_sec) {
     return (int32_t)lt.tm_gmtoff;
 }
 uint64_t iso_pid(void) { return getpid(); }
+
+bool iso_stdin_closed(void) {
+    struct pollfd pfd = { .fd = 0, .events = POLLIN, .revents = 0 };
+    int r;
+    do r = poll(&pfd, 1, 0); while (r < 0 && errno == EINTR);
+    if (r < 0) return true;
+    if (r == 0) return false;
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
+    if (pfd.revents & POLLIN) {
+        uint8_t byte = 0;
+        ssize_t n;
+        do n = read(0, &byte, 1); while (n < 0 && errno == EINTR);
+        return n >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK);
+    }
+    return false;
+}
 void iso_random(void *dst, size_t len) { arc4random_buf(dst, len); }
 
 // Read one native stderr block or one credential datagram. Seed material

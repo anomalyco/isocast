@@ -480,6 +480,7 @@ priv struct Mixer {
     limiter_db: Option<f32> = .None,
     mute: MuteGate = MuteGate {},
     privacy: AudioPrivacy = AudioPrivacy {},
+    meters: MixerMeters = MixerMeters {},
 }
 
 priv fn pan_law(setup: isocast.proto.Setup) -> audiograph.PanLaw fails { Fault } {
@@ -687,12 +688,7 @@ priv fn audio_floor(mut m: Mixer, d: Demand, due: i64, index: u64, fps: u32) {
 
 priv fn read_clip_stereo(id: u32, pos: u64) -> audiograph.Block needs { Host } {
     let block = audiograph.Block.silence()
-    if std.os.windows() {
-        if !Host.clip_pcm(id, pos, mut block.samples) { return audiograph.Block.silence() }
-        return block
-    }
-    if !Host.clip_pcm(id, pos, mut block.samples[0..128]) { return audiograph.Block.silence() }
-    for i in 0u64..128 { block.samples[i + 128] = block.samples[i] }
+    if !Host.clip_pcm(id, pos, mut block.samples) { return audiograph.Block.silence() }
     block
 }
 
@@ -1427,14 +1423,17 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
         if dest != PROGRAM || !safe || m.cursor.to_i64() > m.floor { m.frame.silence_pending() }
         m.tail = 0.0
         m.epoch = d.epoch
+        meter_reset(mut m, d.epoch, d.version)
         clear_stinger_cues(mut m)
         retire_private_vsts(mut m, session.to_u32(), d.epoch)
     }
     let target = audio_target(m, d, ports, dest, end, drain, final)
     let end_limit: Option<u64> = if final || drain { .Some(end) } else { .None }
     while m.cursor < target {
+        let running = m.cursor < end
+        let meter_on = running && (dest == PROGRAM || dest == STREAM)
         for tr in mut m.isos { tr.block = audiograph.Block.silence() }
-        source_blocks_until(mut m, d, ports, m.cursor < end, dest == PROGRAM, false, dest == ARCHIVE, end_limit)?
+        source_blocks_until(mut m, d, ports, running, dest == PROGRAM, false, dest == ARCHIVE, end_limit)?
         for j in 0..m.voices.len() {
             if dest == PROGRAM && voice_control(m, d, j).isolated {
                 let raw = if m.filtered { inserts(b, mut m, j, d, 5) } else { m.voices[j].iso_raw.clone() }
@@ -1442,17 +1441,22 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
             }
             let block = mix_block(b, mut m, j, d, session.to_u32())
             if d.covered { m.tail = 0.0 }
-            let attack = attack_ready(m, d, j)
-            if attack || (j == 0 && m.tail != 0.0) {
+            if attack_ready(m, d, j) {
                 for i in 0u64..128 {
                     let t = (i+1).to_f32()/128.0
-                    for k in [i, i+128] {
-                        if attack { block.samples[k] *= t }
-                        if j == 0 { block.samples[k] += m.tail*(1.0-t) }
-                    }
+                    block.samples[i] *= t
+                    block.samples[i+128] *= t
                 }
-                if j == 0 { m.tail = 0.0 }
-                if attack { m.voices[j].attack = false }
+                m.voices[j].attack = false
+            }
+            if meter_on { meter_record_voice(mut m, d, j, block) }
+            if j == 0 && m.tail != 0.0 {
+                for i in 0u64..128 {
+                    let fade = m.tail*(1.0-(i+1).to_f32()/128.0)
+                    block.samples[i] += fade
+                    block.samples[i+128] += fade
+                }
+                m.tail = 0.0
             }
             m.voices[j].last = block.samples[127]
             m.graph.push_input(j.to_u16(), d.epoch, m.cursor.to_f64(), block.samples) ?? fail fault("audio input")
@@ -1463,6 +1467,7 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
             mix_stinger_cues(m, mut mixed)
         }
         limit_program_block(mut m, d.epoch, mut mixed)
+        if meter_on { meter_record_program(mut m, d, mixed) }
         if (dest == PROGRAM || dest == STREAM) && !m.audible {
             for sample in mixed.samples { if sample > 0.0001 || sample < -0.0001 { m.audible = true; break } }
         }
@@ -1475,8 +1480,7 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
         advance_stinger_cues(mut m)
     }
     if drain && !final { clear_align(mut m) }
-    let n = audiograph.encode_shm_frame(m.graph.snapshot(), mut m.bytes) ?? fail fault("meter encoding")
-    ipc.Shm.publish(mut shm, d.epoch, m.bytes[0..n]) ?? fail fault("meter publish")
+    if dest != ARCHIVE { publish_meter_shm(mut m, mut shm, d.epoch)? }
     if final {
         codec.AudioEncoder.flush(mut aac[session]) ?? fail fault("AAC drain")
         audio_out(b, mut route, mut aac[session], dest, d.epoch, m.generation)?
@@ -2713,8 +2717,8 @@ priv fn reconcile_clip_anchors(mut anchors: Vec<ClipAnchor>, clips: Vec<Clip>, s
                 anchors[s].began = estart
             } else {
                 anchors[s].restart = restart
-                // Keep video-bearing playlist clips anchored to the video timeline.
-                if !parked && !c.sound_only && c.active { anchors[s].active = true }
+                // Keep on-air playlist clips (including audio-only) anchored to the playlist timeline.
+                if !parked && c.active { anchors[s].active = true }
             }
         } else {
             if ci >= MAX_MEDIA_CLIPS { continue }
