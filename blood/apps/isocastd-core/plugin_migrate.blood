@@ -1,0 +1,1572 @@
+namespace isocastd_core
+
+// Carry Rust 0.0.19 installed plugins (install.toml + plugin/) over to Blood's
+// private layout (code/ + record.json) without touching Rust's files. Grants
+// and enabled state are preserved verbatim, never widened, and plugin code is
+// re-validated identically to a fresh install.
+
+priv const PLUGIN_WASM_TOTAL_LIMIT: u64 = 64 * 1024 * 1024
+priv const PLUGIN_MAX_AUDIO_FILTERS: u64 = 64
+priv const PLUGIN_VALIDATE_BUDGET_NS: u64 = 250_000_000
+priv const STARTUP_VALIDATE_BUDGET_NS: u64 = 1_000_000_000
+
+priv struct PluginIssue {
+    id: str,
+    name: str = "",
+    version: str = "",
+    api: u32 = 0,
+    path: str = "",
+    linked: bool = false,
+    granted: std.json.Value = isocast.proto.object([]),
+    reason: str = "",
+}
+
+priv struct RustPluginRecord {
+    name: str,
+    version: str,
+    source: str,
+    linked: bool = false,
+    enabled: bool = true,
+    disabled_reason: str = "",
+    methods: Vec<str> = [],
+    recordings: str = "",
+    data_read: Vec<str> = [],
+    data_write: Vec<str> = [],
+    network: Vec<str> = [],
+    files: Vec<str> = [],
+    vst2_sha256: str = "",
+    raw_granted: std.json.Value = isocast.proto.object([]),
+}
+
+priv struct MissingPluginFilter {
+    source: str,
+    path: str,
+    kind: str,
+    plugin_id: str,
+    filter_id: str,
+    iso: bool,
+    reason: str,
+    fix: str,
+}
+
+priv fn make_private_dir(path: str) -> bool needs { std.sys.Fs } {
+    if std.path.host_flavor() is .Windows { (try std.sys.Fs.make_dir_all(path)).is_ok() }
+    else { (try std.sys.Fs.create_dir_mode(path, 0o700)).is_ok() }
+}
+
+// Verify `path` is a real directory protected against other writers. If an
+// older install (e.g. 0.0.1-0.0.10 under umask 002 on Linux) left it 0775,
+// tighten it via fchmod on a no-follow descriptor; fchmod fails EPERM if the
+// directory is not owned by the current user.
+priv fn ensure_private_dir(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? return false
+    if !(info.kind is .Dir) { return false }
+    if std.path.host_flavor() is .Windows || (info.mode & 0o022) == 0 { return true }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return false
+    if !(st.kind is .Dir) { return false }
+    if (try std.sys.set_file_mode(fd, 0o700)).is_err() { return false }
+    let after = std.sys.Fs.stat_fd(fd) ?? return false
+    (after.mode & 0o022) == 0
+}
+
+priv fn has_rust_plugin_files(dir: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat("$dir/install.toml")).is_ok() || (try std.sys.Fs.lstat("$dir/plugin")).is_ok()
+}
+
+// Deterministic digest over Rust's install.toml (and top-level regular files
+// inside plugin/ when present) so any edit made after rolling back to 0.0.19
+// (disabling, narrowing grants, reinstalling same version with --force, or
+// switching to --link) triggers a fresh carry-over on the next upgrade.
+priv fn rust_install_fingerprint(dir: str) -> str needs { std.sys.Fs, mediaio.Storage } {
+    if (try std.sys.Fs.lstat("$dir/install.toml")).is_err() { return "" }
+    let raw = wasm_file("$dir/install.toml", 65536) ?? return "unknown"
+    let acc = "v1\ninstall:"
+    acc.push(std.enc.hex_32(std.crypto.sha256(raw)))
+    acc.push("\n")
+    let plugin_dir = "$dir/plugin"
+    if wasm_dir(plugin_dir) {
+        let entries = mediaio.Storage.list_dir(plugin_dir) ?? return "unknown"
+        let names: Vec<str> = []
+        for entry in entries {
+            if entry.kind is .File && !entry.name.starts_with(".") &&
+                entry.name != "desktop.ini" && entry.name != "Thumbs.db" { names.push(entry.name.clone()) }
+        }
+        names.sort()
+        let count = 0u64
+        let total = 0u64
+        for name in names {
+            if count >= 64 { acc.push("truncated\n"); break }
+            let info = std.sys.Fs.lstat("$plugin_dir/$name") ?? return "unknown"
+            if info.len == 0 || info.len > WASM_FILE_LIMIT {
+                acc.push("size:$name:${info.len}\n")
+                count += 1
+                continue
+            }
+            let fbytes = wasm_file("$plugin_dir/$name", WASM_FILE_LIMIT) ?? return "unknown"
+            total += fbytes.len()
+            if total > PLUGIN_WASM_TOTAL_LIMIT { acc.push("overlimit:$name\n"); break }
+            acc.push("file:$name:")
+            acc.push(std.enc.hex_32(std.crypto.sha256(fbytes)))
+            acc.push("\n")
+            count += 1
+        }
+    }
+    std.enc.hex_32(std.crypto.sha256(acc))
+}
+
+priv fn remove_dir_if_real(path: str) -> bool needs { Host, std.sys.Fs } {
+    let info = match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st,
+        .Err(_) => return true,
+    }
+    if !(info.kind is .Dir) { return false }
+    if std.os.target() is .MacOs {
+        Host.plugin_erase(path)
+        return (try std.sys.Fs.lstat(path)).is_err()
+    }
+    (try std.sys.Fs.remove_tree(path)).is_ok()
+}
+
+priv fn remove_file_if_present(path: str) needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && !(st.kind is .Dir) {
+        std.sys.Fs.remove(path) ?? ()
+    }
+}
+
+// Remove only Blood-owned paths inside a plugin directory, leaving Rust's
+// install.toml, plugin/, compiled/, pid and shared data/ untouched.
+priv fn erase_blood_only(dir: str) needs { Host, std.sys.Fs } {
+    let _ = remove_dir_if_real("$dir/.code.staging")
+    let _ = remove_dir_if_real("$dir/code")
+    remove_file_if_present("$dir/socket")
+}
+
+priv fn save_plugin_removed(base: str, id: str, rust_fp: str) needs { mediaio.Storage } fails { isocast.proto.RpcError } {
+    let fields: Vec<(str, std.json.Value)> = [("removed", isocast.proto.value(true))]
+    if !rust_fp.is_empty() { fields.push(("rust_install_sha256", isocast.proto.string(rust_fp))) }
+    let tombstone = isocast.proto.object(fields)
+    atomic("$base/$id/record.json", tombstone.encode()) ?? fail isocast.proto.invalid("plugin: cannot save removal state")
+}
+
+priv fn ensure_data_dir(dir: str) needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    let path = "$dir/data"
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                fail isocast.proto.invalid("plugins: data path is not a directory")
+            }
+        },
+        .Err(_) => {
+            if !make_private_dir(path) {
+                fail isocast.proto.invalid("plugins: cannot create data directory")
+            }
+        },
+    }
+}
+
+// Validate every declared Wasm audio filter component in `code`.
+// `startup == false` (fresh install): enforce total deadline and reject both
+// static (`GuestError.Off`) and transient (`GuestError.Failed`) faults.
+// `startup == true` (daemon startup): bound total startup time and refuse only
+// on deterministic static errors (`GuestError.Off`); transient startup timeouts
+// or traps are left to the runtime worker's bounded retry loop.
+priv fn validate_wasm_filters(code: str, ext: Extension, startup: bool, deadline_ns: u64)
+    needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    if ext.filters.is_empty() || !ext.vst2_sha256.is_empty() { return }
+    let seen: Vec<str> = []
+    let total = 0u64
+    let skipped_budget = false
+    for f in ext.filters {
+        let name = isocast.proto.text(f, "component", "")
+        if !wasm_leaf(name) { fail isocast.proto.invalid("audio_filters.component: expected a local Wasm file") }
+        if seen.contains(name) { continue }
+        let bytes = wasm_file("$code/$name", WASM_FILE_LIMIT) ??
+            fail isocast.proto.invalid("audio_filters.$name: expected a regular Wasm file up to 16 MiB")
+        total += bytes.len()
+        if total > PLUGIN_WASM_TOTAL_LIMIT {
+            fail isocast.proto.invalid("audio_filters: total Wasm size exceeds 64 MiB")
+        }
+        seen.push(name.clone())
+        if skipped_budget { continue }
+        let limit = if deadline_ns == 0 { WASM_TIME_LIMIT_NS } else {
+            let now = std.perf.now_ns()
+            if now >= deadline_ns {
+                if !startup { fail isocast.proto.invalid("audio_filters.$name: validation time budget exceeded") }
+                skipped_budget = true
+                continue
+            }
+            std.num.min(WASM_TIME_LIMIT_NS, deadline_ns - now)
+        }
+        let _ = open_wasm(bytes, limit) catch {
+            GuestError.Off(why) => fail isocast.proto.invalid("audio_filters.$name: $why"),
+            GuestError.Failed(why) => {
+                if !startup { fail isocast.proto.invalid("audio_filters.$name: $why") }
+                continue
+            },
+        }
+    }
+}
+
+priv fn check_strict_string_list(obj: std.json.Value, key: str) -> Vec<str> fails { Fault } {
+    let val = isocast.proto.get(obj, key)
+    if val.is_null() { return [] }
+    if !val.is_array() { fail fault("install.toml: granted.$key must be a list of strings") }
+    let out = isocast.proto.strings(val)
+    if out.len() != val.len() { fail fault("install.toml: granted.$key must contain only strings") }
+    out
+}
+
+priv fn safe_meta_str(raw: str, max_len: u64, fallback: str) -> str {
+    if raw.is_empty() || raw.len() > max_len { return fallback.clone() }
+    for c: u32 in raw.chars() {
+        if c < 32 || (c >= 127 && c <= 159) { return fallback.clone() }
+    }
+    raw.clone()
+}
+
+// Keep `granted` in `plugin_list` valid for typed 0.0.19 clients
+// (`Permissions` has `deny_unknown_fields`); malformed records emit `{}`.
+priv fn safe_plugin_grant(val: std.json.Value) -> std.json.Value {
+    let empty = isocast.proto.object([])
+    if !val.is_object() { return empty }
+    if val is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if !(k is "methods" | "recordings" | "data_read" | "data_write" | "network" | "files" | "vst2_sha256") {
+                return empty
+            }
+        }
+    }
+    for k in ["methods", "data_read", "data_write", "network", "files"] {
+        let v = isocast.proto.get(val, k)
+        if !v.is_null() && (!v.is_array() || isocast.proto.strings(v).len() != v.len()) { return empty }
+    }
+    let rec = isocast.proto.get(val, "recordings")
+    if !rec.is_null() {
+        let s = rec.as_str() ?? return empty
+        if s != "read" && s != "write" { return empty }
+    }
+    let vst2 = isocast.proto.get(val, "vst2_sha256")
+    if !vst2.is_null() && !vst2.is_str() { return empty }
+    val.clone()
+}
+
+priv fn rust_issue(id: str, name: str, version: str, api: u32, path: str, linked: bool,
+    granted: std.json.Value, reason: str) -> PluginIssue {
+    PluginIssue { id: id.clone(), name: safe_meta_str(name, 256, id), version: safe_meta_str(version, 128, ""), api,
+        path: safe_meta_str(path, 1024, ""), linked, granted: safe_plugin_grant(granted), reason: reason.clone() }
+}
+
+priv fn parse_rust_install_toml(dir: str, id: str) -> RustPluginRecord needs { std.sys.Fs } fails { PluginIssue } {
+    let path = "$dir/install.toml"
+    let fallback_path = "$dir/plugin"
+    let empty_grant = isocast.proto.object([])
+    let data = wasm_file(path, 65536) ?? fail rust_issue(id, id, "", 0, fallback_path, false, empty_grant,
+        "install.toml is missing, unreadable, a link, or over 64 KiB")
+    let text = std.text.from_utf8_slice(data.view_of()) ?? fail rust_issue(id, id, "", 0, fallback_path, false, empty_grant,
+        "install.toml is not valid UTF-8")
+    let parsed = toml.parse(text) ?? fail rust_issue(id, id, "", 0, fallback_path, false, empty_grant,
+        "install.toml is not valid TOML")
+    let doc = isocast.proto.parse_json(toml.encode_json(parsed, false)) catch { _ =>
+        fail rust_issue(id, id, "", 0, fallback_path, false, empty_grant, "install.toml could not be decoded")
+    }
+    if !doc.is_object() {
+        fail rust_issue(id, id, "", 0, fallback_path, false, empty_grant, "install.toml must be a table")
+    }
+    let name = isocast.proto.text(doc, "name", id)
+    let version = isocast.proto.text(doc, "version", "")
+    let source = isocast.proto.text(doc, "source", "")
+    let linked_val = isocast.proto.get(doc, "linked")
+    let linked = linked_val.as_bool() ?? false
+    let display_path = if linked && !source.is_empty() { source.clone() } else { fallback_path.clone() }
+    let granted_val = isocast.proto.get(doc, "granted")
+    let raw_granted = if granted_val.is_object() { granted_val.clone() } else { empty_grant.clone() }
+
+    if doc is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if !(k is "name" | "version" | "source" | "linked" | "enabled" | "disabled_reason" | "granted") {
+                fail rust_issue(id, name, version, 0, display_path, linked, raw_granted,
+                    "install.toml has unknown field \"$k\"")
+            }
+        }
+    }
+    if !isocast.proto.get(doc, "name").is_str() || !isocast.proto.get(doc, "version").is_str() || !isocast.proto.get(doc, "source").is_str() {
+        fail rust_issue(id, name, version, 0, display_path, linked, raw_granted,
+            "install.toml is missing required name, version, or source string")
+    }
+    if !linked_val.is_null() && linked_val.as_bool().is_none() {
+        fail rust_issue(id, name, version, 0, display_path, false, raw_granted,
+            "install.toml: linked must be true or false")
+    }
+    let enabled_val = isocast.proto.get(doc, "enabled")
+    if !enabled_val.is_null() && enabled_val.as_bool().is_none() {
+        fail rust_issue(id, name, version, 0, display_path, linked, raw_granted,
+            "install.toml: enabled must be true or false")
+    }
+    let enabled = enabled_val.as_bool() ?? true
+    let reason_val = isocast.proto.get(doc, "disabled_reason")
+    if !reason_val.is_null() && !reason_val.is_str() {
+        fail rust_issue(id, name, version, 0, display_path, linked, raw_granted,
+            "install.toml: disabled_reason must be a string")
+    }
+    let disabled_reason = reason_val.as_str() ?? ""
+    if !granted_val.is_null() && !granted_val.is_object() {
+        fail rust_issue(id, name, version, 0, display_path, linked, empty_grant,
+            "install.toml: granted must be a table")
+    }
+    if granted_val is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if !(k is "methods" | "recordings" | "data_read" | "data_write" | "network" | "files" | "vst2_sha256") {
+                fail rust_issue(id, name, version, 0, display_path, linked, empty_grant,
+                    "install.toml: granted has unknown permission \"$k\"")
+            }
+        }
+    }
+    let methods = check_strict_string_list(raw_granted, "methods") catch { err =>
+        fail rust_issue(id, name, version, 0, display_path, linked, empty_grant, err.message)
+    }
+    let data_read = check_strict_string_list(raw_granted, "data_read") catch { err =>
+        fail rust_issue(id, name, version, 0, display_path, linked, empty_grant, err.message)
+    }
+    let data_write = check_strict_string_list(raw_granted, "data_write") catch { err =>
+        fail rust_issue(id, name, version, 0, display_path, linked, empty_grant, err.message)
+    }
+    let network = check_strict_string_list(raw_granted, "network") catch { err =>
+        fail rust_issue(id, name, version, 0, display_path, linked, empty_grant, err.message)
+    }
+    let files = check_strict_string_list(raw_granted, "files") catch { err =>
+        fail rust_issue(id, name, version, 0, display_path, linked, empty_grant, err.message)
+    }
+    let rec_val = isocast.proto.get(raw_granted, "recordings")
+    let recordings = ""
+    if !rec_val.is_null() {
+        let r = rec_val.as_str() ?? fail rust_issue(id, name, version, 0, display_path, linked, empty_grant,
+            "install.toml: granted.recordings must be \"read\" or \"write\"")
+        if r != "read" && r != "write" {
+            fail rust_issue(id, name, version, 0, display_path, linked, empty_grant,
+                "install.toml: granted.recordings must be \"read\" or \"write\"")
+        }
+        recordings = r
+    }
+    let vst2_val = isocast.proto.get(raw_granted, "vst2_sha256")
+    let vst2_sha256 = ""
+    if !vst2_val.is_null() {
+        let h = vst2_val.as_str() ?? fail rust_issue(id, name, version, 0, display_path, linked, empty_grant,
+            "install.toml: granted.vst2_sha256 must be a string")
+        if h.is_empty() {
+            fail rust_issue(id, name, version, 0, display_path, linked, empty_grant,
+                "install.toml: granted.vst2_sha256 must be non-empty")
+        }
+        vst2_sha256 = h
+    }
+    RustPluginRecord { name, version, source, linked, enabled, disabled_reason,
+        methods, recordings, data_read, data_write, network, files, vst2_sha256, raw_granted }
+}
+
+// Verify that every permission requested by `ext` was explicitly granted in
+// Rust's install.toml (equal or narrower, never wider) and supported by Blood.
+priv fn check_rust_grant_covers(ext: Extension, rec: RustPluginRecord) fails { Fault } {
+    if !rec.vst2_sha256.is_empty() { fail fault("native VST2 plugins cannot be carried over") }
+    if !rec.network.is_empty() { fail fault("uses permissions.network, which this engine does not support") }
+    if !rec.files.is_empty() { fail fault("uses permissions.files, which this engine does not support") }
+    for method in ext.manifest.permissions.methods {
+        if !rec.methods.contains(method) || !isocast.library.may_call(rec.methods, method) {
+            fail fault("manifest requests method \"$method\", which was not granted before")
+        }
+    }
+    if ext.recordings == "read" {
+        if rec.recordings != "read" && rec.recordings != "write" {
+            fail fault("manifest requests recordings read access, which was not granted before")
+        }
+    } else if ext.recordings == "write" {
+        if rec.recordings != "write" {
+            fail fault("manifest requests recordings write access, which was not granted before")
+        }
+    } else if !ext.recordings.is_empty() {
+        fail fault("manifest has invalid recordings permission")
+    }
+    for prefix in ext.manifest.permissions.data_read {
+        if !rec.data_read.contains(prefix) || !isocast.library.valid_data_prefix(prefix) {
+            fail fault("manifest requests data_read prefix \"$prefix\", which was not granted before")
+        }
+    }
+    for prefix in ext.manifest.permissions.data_write {
+        if !rec.data_write.contains(prefix) || !isocast.library.valid_data_prefix(prefix) {
+            fail fault("manifest requests data_write prefix \"$prefix\", which was not granted before")
+        }
+    }
+    if (try check_grant(ext, grant_for(ext))).is_err() {
+        fail fault("manifest permissions cannot be satisfied under this engine's grant rules")
+    }
+}
+
+priv fn source_contains_dir(src: str, dir: str) -> bool needs { std.sys.Fs } {
+    let cs = std.sys.Fs.resolve(src) ?? return false
+    let cd = std.sys.Fs.resolve(dir) ?? return false
+    isocast.library.is_within(cd, [cs])
+}
+
+// Copy `src` into `$dir/.code.staging`, re-validate manifest and every Wasm
+// component on the private copy, and return `(ext, staging_path)` on success.
+// Caller must either promote or remove `staging_path`.
+priv fn stage_plugin_code(src: str, dir: str, id: str, asked: Extension, startup: bool, deadline_ns: u64) -> (Extension, str)
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    if source_contains_dir(src, dir) {
+        fail isocast.proto.invalid("path: plugin source contains the install directory")
+    }
+    let staging = "$dir/.code.staging"
+    if !remove_dir_if_real(staging) {
+        fail isocast.proto.invalid("plugins: unexpected non-directory at staging path")
+    }
+    if (try std.sys.Fs.lstat("$dir/code")) is .Ok(st) && !(st.kind is .Dir) {
+        fail isocast.proto.invalid("plugins: unexpected non-directory at code path")
+    }
+    let keep = false
+    defer { if !keep { let _ = remove_dir_if_real(staging) } }
+    if !install_code(src, staging, asked) {
+        let msg = if !(std.os.target() is .MacOs) && asked.manifest.process.is_some() {
+            "process plugins are not supported on this platform"
+        } else {
+            "path: cannot copy plugin; links or special files are not allowed"
+        }
+        fail isocast.proto.invalid(msg)
+    }
+    let ext = manifest_at(staging)?
+    if ext.manifest.id != id { fail isocast.proto.invalid("id: changed during installation") }
+    if !(std.os.target() is .MacOs) && ext.manifest.process.is_some() {
+        fail isocast.proto.invalid("process plugins are not supported on this platform")
+    }
+    let limit = if startup { deadline_ns } else { std.perf.now_ns().saturating_add(PLUGIN_VALIDATE_BUDGET_NS) }
+    validate_wasm_filters(staging, ext, startup, limit)?
+    keep = true
+    (ext, staging.clone())
+}
+
+priv fn promote_staged_code(dir: str, staging: str) needs { Host, std.sys.Fs } fails { isocast.proto.RpcError } {
+    let code = "$dir/code"
+    if !remove_dir_if_real(code) {
+        fail isocast.proto.invalid("plugins: unexpected non-directory at code path")
+    }
+    std.sys.Fs.rename(staging, code) ?? fail isocast.proto.invalid("plugins: cannot place validated plugin code")
+}
+
+priv fn carry_over_rust_plugin(mut s: Server, mut io: reactor.Loop, base: str, id: str, deadline_ns: u64)
+    needs { Host, reactor.Reactor, std.sys.Fs, mediaio.Storage } {
+    let dir = "$base/$id"
+    if !ensure_private_dir(dir) {
+        s.plugin_issues.push(rust_issue(id, id, "", 0, "$dir/plugin", false, isocast.proto.object([]),
+            "plugin directory is not a private directory"))
+        return
+    }
+    let rust_fp = rust_install_fingerprint(dir)
+    let rec = parse_rust_install_toml(dir, id) catch { issue => {
+        s.plugin_issues.push(issue)
+        return
+    } }
+    let display_path = if rec.linked && !rec.source.is_empty() { rec.source.clone() } else { "$dir/plugin" }
+    if rec.linked {
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, display_path, true, rec.raw_granted,
+            "linked plugins are not supported"))
+        return
+    }
+    if !rec.vst2_sha256.is_empty() {
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, display_path, false, rec.raw_granted,
+            "native VST2 plugins cannot be carried over"))
+        return
+    }
+    if !rec.network.is_empty() {
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, display_path, false, rec.raw_granted,
+            "uses permissions.network, which this engine does not support"))
+        return
+    }
+    if !rec.files.is_empty() {
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, display_path, false, rec.raw_granted,
+            "uses permissions.files, which this engine does not support"))
+        return
+    }
+    if s.extensions.len() >= 128 {
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, display_path, false, rec.raw_granted,
+            "plugin limit of 128 reached"))
+        return
+    }
+    let src = "$dir/plugin"
+    if !wasm_dir(src) {
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, src, false, rec.raw_granted,
+            "installed plugin files folder is missing or not a directory"))
+        return
+    }
+    let asked = manifest_at(src) catch { err => {
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, src, false, rec.raw_granted, err.message))
+        return
+    } }
+    let api = asked.manifest.api
+    if asked.manifest.id != id {
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, api, src, false, rec.raw_granted,
+            "manifest id \"${asked.manifest.id}\" does not match folder \"$id\""))
+        return
+    }
+    if !(std.os.target() is .MacOs) && asked.manifest.process.is_some() {
+        s.plugin_issues.push(rust_issue(id, asked.manifest.name, asked.manifest.version, api, src, false, rec.raw_granted,
+            "process plugins are not supported on this platform"))
+        return
+    }
+    if (try check_rust_grant_covers(asked, rec)) is .Err(err) {
+        s.plugin_issues.push(rust_issue(id, asked.manifest.name, asked.manifest.version, api, src, false, rec.raw_granted, err.message))
+        return
+    }
+    if (try ensure_data_dir(dir)) is .Err(err) {
+        s.plugin_issues.push(rust_issue(id, asked.manifest.name, asked.manifest.version, api, src, false, rec.raw_granted, err.message))
+        return
+    }
+    let staged = stage_plugin_code(src, dir, id, asked, true, deadline_ns) catch { err => {
+        s.plugin_issues.push(rust_issue(id, asked.manifest.name, asked.manifest.version, api, src, false, rec.raw_granted, err.message))
+        return
+    } }
+    let ext = staged.0
+    let staging = staged.1
+    if (try check_rust_grant_covers(ext, rec)) is .Err(err) {
+        let _ = remove_dir_if_real(staging)
+        s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, src, false, rec.raw_granted, err.message))
+        return
+    }
+    if (try promote_staged_code(dir, staging)) is .Err(err) {
+        let _ = remove_dir_if_real(staging)
+        s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, src, false, rec.raw_granted, err.message))
+        return
+    }
+    ext.enabled = rec.enabled
+    ext.rust_sha256 = rust_fp
+    ext.grant_gen = next_grant_epoch(mut s)
+    let idx = s.extensions.len()
+    s.extensions.push(ext)
+    if s.extensions[idx].enabled && s.extensions[idx].manifest.process.is_some() {
+        if (try launch_plugin(mut s, mut io, idx)) is .Err(err) {
+            let dropped = try s.extensions.pop()
+            erase_blood_only(dir)
+            let cname = if dropped is .Ok(d) { d.manifest.name } else { rec.name.clone() }
+            let cver = if dropped is .Ok(d) { d.manifest.version } else { rec.version.clone() }
+            s.plugin_issues.push(rust_issue(id, cname, cver, api, src, false, rec.raw_granted, err.message))
+            return
+        }
+    }
+    if (try save_plugin(base, s.extensions[idx])) is .Err(err) {
+        revoke(mut s, mut io, idx)
+        let _ = s.extensions.try_remove(idx)
+        erase_blood_only(dir)
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, api, src, false, rec.raw_granted, err.message))
+    }
+}
+
+// Match 0.0.19's `caller_roots()` for plugins: a plugin sees only its own
+// code/data folders, granted recordings folders (when permissions.recordings
+// is granted), and system font folders -- never the remote shared folder_roots.
+priv fn font_folders_for(os: str, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if os == "macos" {
+        out.push("/System/Library/Fonts")
+        out.push("/Library/Fonts")
+        if !home.is_empty() { out.push("$home/Library/Fonts") }
+    } else if os == "windows" {
+        out.push("C:\\Windows\\Fonts")
+        if !home.is_empty() { out.push("$home\\AppData\\Local\\Microsoft\\Windows\\Fonts") }
+    } else {
+        out.push("/usr/share/fonts")
+        if !home.is_empty() {
+            out.push("$home/.local/share/fonts")
+            out.push("$home/.fonts")
+        }
+    }
+    out
+}
+
+priv fn plugin_file_roots(s: Server, ext: Extension) -> Vec<str> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    let id = ext.manifest.id
+    if !s.cfg.plugins.is_empty() && !id.is_empty() && (try isocast.library.validate_plugin_id(id)).is_ok() {
+        if (try std.sys.Fs.resolve("${s.cfg.plugins}/$id")) is .Ok(parent) {
+            for sub in ["code", "data"] {
+                let child = "$parent/$sub"
+                if (std.sys.Fs.lstat(child) ?? continue).kind is .Dir {
+                    if !roots.contains(child) { roots.push(child) }
+                }
+            }
+        }
+    }
+    if !ext.recordings.is_empty() {
+        for r in all_recording_roots(s) {
+            if !roots.contains(r) { roots.push(r.clone()) }
+        }
+    }
+    for font_dir in font_folders_for(s.cfg.os, s.cfg.home) {
+        if (try std.sys.Fs.resolve(font_dir)) is .Ok(resolved) {
+            if (std.sys.Fs.stat(resolved) ?? continue).kind is .Dir && !roots.contains(resolved) {
+                roots.push(resolved)
+            }
+        }
+    }
+    roots
+}
+
+priv fn plugin_issue_reinstall_hint(issue: PluginIssue) -> str {
+    if issue.linked {
+        "reinstall as a private copy with `isocast plugin add FOLDER --allow`"
+    } else {
+        "reinstall with `isocast plugin add FOLDER --allow`"
+    }
+}
+
+priv fn plugin_issue_info(base: str, issue: PluginIssue) -> std.json.Value {
+    let dir = "$base/${issue.id}"
+    let name = if issue.name.is_empty() { issue.id.clone() } else { issue.name.clone() }
+    let path = if issue.path.is_empty() { "$dir/plugin" } else { issue.path.clone() }
+    let reason = "${issue.reason}; ${plugin_issue_reinstall_hint(issue)}"
+    isocast.proto.object([
+        ("id", isocast.proto.string(issue.id)),
+        ("name", isocast.proto.string(name)),
+        ("description", isocast.proto.string("")),
+        ("version", isocast.proto.string(issue.version)),
+        ("api", isocast.proto.value(issue.api)),
+        ("state", isocast.proto.string("failed")),
+        ("reason", isocast.proto.string(reason)),
+        ("path", isocast.proto.string(path)),
+        ("linked", isocast.proto.value(issue.linked)),
+        ("granted", safe_plugin_grant(issue.granted)),
+        ("log", isocast.proto.string("$dir/log")),
+    ])
+}
+
+priv fn plugin_issue_notice(issue: PluginIssue) -> str {
+    "plugin \"${issue.id}\" could not be carried over: ${issue.reason}; ${plugin_issue_reinstall_hint(issue)}"
+}
+
+priv fn plugin_diagnostics_json(s: Server) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    for issue in s.plugin_issues {
+        let name = if issue.name.is_empty() { issue.id.clone() } else { issue.name.clone() }
+        rows.push(isocast.proto.object([
+            ("id", isocast.proto.string(issue.id)),
+            ("name", isocast.proto.string(name)),
+            ("version", isocast.proto.string(issue.version)),
+            ("state", isocast.proto.string("failed")),
+            ("reason", isocast.proto.string(issue.reason)),
+            ("fix", isocast.proto.string(plugin_issue_reinstall_hint(issue))),
+        ]))
+    }
+    rows
+}
+
+// Find every enabled plugin audio filter (`plugin/filter`) in `setup` that has
+// no active installed plugin filter behind it (not installed, failed carry-over,
+// disabled, or unknown filter id on that plugin).
+priv fn missing_plugin_filters(setup: isocast.proto.Setup, extensions: Vec<Extension>,
+    issues: Vec<PluginIssue>) -> Vec<MissingPluginFilter> {
+    let out: Vec<MissingPluginFilter> = []
+    let iso = isocast.control.iso_inputs(setup)
+    let filtered = isocast.proto.flag(setup.recording.iso, "filtered", false)
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let skind = isocast.proto.text(row, "kind", "")
+        if !sound_kind(skind) || !isocast.proto.flag(row, "enabled", true) { continue }
+        let source = isocast.proto.text(row, "id", "")
+        let filters = isocast.proto.items(isocast.proto.get(row, "audio_filters"))
+        for j in 0..filters.len() {
+            let given = filters[j]
+            if !isocast.proto.flag(given, "enabled", true) { continue }
+            let kind = isocast.proto.text(given, "kind", "")
+            let pair = kind.split_once("/") ?? continue
+            let plugin_id = pair.before.clone()
+            let filter_id = pair.after.clone()
+            let path = "sources[$i].audio_filters[$j]"
+            let is_iso = filtered && iso.contains(source)
+            if (extensions.find_index { e => e.manifest.id == plugin_id }) is .Some(ei) {
+                let ext = extensions[ei]
+                if !ext.enabled {
+                    out.push(MissingPluginFilter {
+                        source: source.clone(), path, kind: kind.clone(), plugin_id: plugin_id.clone(), filter_id,
+                        iso: is_iso,
+                        reason: "plugin \"$plugin_id\" is turned off; audio passes through unprocessed",
+                        fix: "enable it with `isocast plugin enable $plugin_id` or disable this filter",
+                    })
+                } else if !(ext.filters.any { f => isocast.proto.text(f, "id", "") == filter_id }) {
+                    out.push(MissingPluginFilter {
+                        source: source.clone(), path, kind: kind.clone(), plugin_id: plugin_id.clone(), filter_id: filter_id.clone(),
+                        iso: is_iso,
+                        reason: "plugin \"$plugin_id\" has no audio filter \"$filter_id\"; audio passes through unprocessed",
+                        fix: "check installed filter kinds with `isocast plugin list` or update $path.kind",
+                    })
+                }
+            } else if (issues.find_index { it => it.id == plugin_id }) is .Some(ii) {
+                let issue = issues[ii]
+                out.push(MissingPluginFilter {
+                    source: source.clone(), path, kind: kind.clone(), plugin_id: plugin_id.clone(), filter_id,
+                    iso: is_iso,
+                    reason: "plugin \"$plugin_id\" could not be carried over (${issue.reason}); audio passes through unprocessed",
+                    fix: plugin_issue_reinstall_hint(issue),
+                })
+            } else {
+                out.push(MissingPluginFilter {
+                    source: source.clone(), path, kind: kind.clone(), plugin_id: plugin_id.clone(), filter_id,
+                    iso: is_iso,
+                    reason: "plugin \"$plugin_id\" is not installed; audio passes through unprocessed",
+                    fix: "install \"$plugin_id\" with `isocast plugin add FOLDER --allow` or remove $path",
+                })
+            }
+            if out.len() >= WASM_MAX_SPECS { return out }
+        }
+    }
+    out
+}
+
+// Use stable source id rather than list index so reordering sources never
+// repeats watch warnings or duplicates take manifest warnings.
+priv fn missing_filter_key(mf: MissingPluginFilter) -> str {
+    "${mf.source}|${mf.kind}|${mf.reason}"
+}
+
+priv fn missing_filter_warning(mf: MissingPluginFilter) -> str {
+    "sources.${mf.source} (${mf.kind}): ${mf.reason}"
+}
+
+priv fn missing_filter_note(mf: MissingPluginFilter) -> str {
+    "sources.${mf.source} (${mf.kind}): ${mf.reason} (${mf.fix})"
+}
+
+priv fn missing_filter_problem(mf: MissingPluginFilter) -> std.json.Value {
+    isocast.proto.object([
+        ("severity", isocast.proto.string("warning")),
+        ("where", isocast.proto.string("sources.${mf.source}")),
+        ("what", isocast.proto.string(missing_filter_warning(mf))),
+        ("fix", isocast.proto.string(mf.fix)),
+    ])
+}
+
+priv fn plugin_status_warnings(s: Server) -> Vec<str> {
+    let out: Vec<str> = []
+    for issue in s.plugin_issues {
+        out.push(plugin_issue_notice(issue))
+    }
+    for mf in missing_plugin_filters(s.ctl.setup, s.extensions, s.plugin_issues) {
+        out.push(missing_filter_warning(mf))
+    }
+    out
+}
+
+// Single concise summary for `watch` subscribers so desktop clients show at
+// most one warning toast per connection instead of one per plugin/filter.
+priv fn plugin_watch_summary(s: Server) -> str {
+    let issues = s.plugin_issues
+    let missing = missing_plugin_filters(s.ctl.setup, s.extensions, issues)
+    let total = issues.len() + missing.len()
+    if total == 0 { return "" }
+    if total == 1 {
+        if !issues.is_empty() { return plugin_issue_notice(issues[0]) }
+        return missing_filter_warning(missing[0])
+    }
+    let parts: Vec<str> = []
+    if !issues.is_empty() {
+        let names = [it.id.clone() for it in issues]
+        let noun = if issues.len() == 1 { "plugin" } else { "plugins" }
+        parts.push("${issues.len()} $noun could not be carried over (${std.text.join(names, ", ")})")
+    }
+    if !missing.is_empty() {
+        let kinds: Vec<str> = []
+        for mf in missing {
+            let label = "sources.${mf.source} (${mf.kind})"
+            if !kinds.contains(label) { kinds.push(label) }
+        }
+        let noun = if missing.len() == 1 { "audio filter has" } else { "audio filters have" }
+        parts.push("${missing.len()} $noun no active plugin (${std.text.join(kinds, ", ")})")
+    }
+    "${std.text.join(parts, "; ")}; check `isocast status` or `isocast plugin list`"
+}
+
+priv fn missing_filter_status_rows(s: Server) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    for mf in missing_plugin_filters(s.ctl.setup, s.extensions, s.plugin_issues) {
+        let spec = WasmSpec {
+            source: mf.source.clone(), source_sig: "", path: mf.path.clone(), kind: mf.kind.clone(),
+            id: mf.filter_id.clone(), order: 0, owner: mf.plugin_id.clone(), generation: 0,
+            grant: isocast.proto.object([]), definition: .Null, given: .Null, iso: mf.iso,
+        }
+        let has_mix = s.wasm_status.any { r =>
+            isocast.proto.text(r, "path", "") == mf.path && isocast.proto.text(r, "runs_in", "") == "mix"
+        }
+        if !has_mix {
+            rows.push(wasm_info_row(spec, "mix", "off", 0, mf.reason, WasmCost {}, 0))
+        }
+        if mf.iso {
+            let has_iso = s.wasm_status.any { r =>
+                isocast.proto.text(r, "path", "") == mf.path && isocast.proto.text(r, "runs_in", "") == "iso"
+            }
+            if !has_iso {
+                rows.push(wasm_info_row(spec, "iso", "off", 0, mf.reason, WasmCost {}, 0))
+            }
+        }
+    }
+    rows
+}
+
+priv fn seed_missing_filter_warnings(mut s: Server) {
+    s.warned_filters.clear()
+    for mf in missing_plugin_filters(s.ctl.setup, s.extensions, s.plugin_issues) {
+        let key = missing_filter_key(mf)
+        if !s.warned_filters.contains(key) { s.warned_filters.push(key) }
+    }
+}
+
+priv fn sync_missing_filter_warnings(mut s: Server) {
+    let missing = missing_plugin_filters(s.ctl.setup, s.extensions, s.plugin_issues)
+    let next_keys: Vec<str> = []
+    let newly_missing: Vec<MissingPluginFilter> = []
+    for mf in missing {
+        let key = missing_filter_key(mf)
+        if !next_keys.contains(key) { next_keys.push(key.clone()) }
+        if !s.warned_filters.contains(key) {
+            let text = missing_filter_warning(mf)
+            newly_missing.push(mf.clone())
+            if s.ctl.session.take() is .Some(current) {
+                if !current.manifest.warnings.contains(text) {
+                    current.manifest.warnings.push(text)
+                    s.dirty = true
+                }
+                s.ctl.session = .Some(current)
+            }
+        }
+    }
+    if !newly_missing.is_empty() {
+        let msg = if newly_missing.len() == 1 {
+            missing_filter_warning(newly_missing[0])
+        } else {
+            let labels: Vec<str> = []
+            for mf in newly_missing {
+                let lbl = "sources.${mf.source} (${mf.kind})"
+                if !labels.contains(lbl) { labels.push(lbl) }
+            }
+            "${newly_missing.len()} audio filters have no active plugin (${std.text.join(labels, ", ")}); audio passes through unprocessed"
+        }
+        let outcome = isocast.control.Outcome { reply: .Immediate("") }
+        isocast.control.emit(s.ctl, mut outcome, "warning", isocast.proto.object([("message", isocast.proto.string(msg))]))
+        for ev in outcome.events { for peer in ev.clients { queue(mut s, peer, ev.json) } }
+    }
+    s.warned_filters = next_keys
+}
+
+priv fn annotate_plugin_filter_reply(s: Server, method: str, params: std.json.Value, result: std.json.Value) -> std.json.Value {
+    let target_setup = if method == "plan" {
+        let planned = isocast.proto.get(result, "setup")
+        if !planned.is_object() { return result.clone() }
+        isocast.proto.from_setup(planned) ?? return result.clone()
+    } else if method == "apply_checked" && isocast.proto.flag(params, "dry_run", false) {
+        let patch = isocast.proto.get(params, "patch")
+        let full = isocast.proto.get(params, "setup")
+        let doc = if full.is_null() { isocast.proto.setup_patch(s.ctl.setup.raw, patch) } else { full.clone() }
+        isocast.proto.from_setup(doc) ?? s.ctl.setup.clone()
+    } else {
+        s.ctl.setup.clone()
+    }
+    let missing = missing_plugin_filters(target_setup, s.extensions, s.plugin_issues)
+    if missing.is_empty() { return result.clone() }
+    let notes = isocast.proto.items(isocast.proto.get(result, "notes"))
+    for mf in missing {
+        let note = missing_filter_note(mf)
+        if !(notes.any { n => n.as_str() == .Some(note.clone()) }) {
+            notes.push(isocast.proto.string(note))
+        }
+    }
+    let updated = assigned(result, "notes", isocast.proto.array(notes))
+    if method == "apply" || method == "apply_checked" {
+        let problems = isocast.proto.items(isocast.proto.get(updated, "problems"))
+        for mf in missing { problems.push(missing_filter_problem(mf)) }
+        updated = assigned(updated, "problems", isocast.proto.array(problems))
+    }
+    updated
+}
+
+// --- Inline unit tests ---
+
+priv fn test_fs_copy_tree(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(src) ?? return false
+    if !(info.kind is .Dir) { return false }
+    std.sys.Fs.create_dir_mode(dst, 0o700) ?? return false
+    let entries = std.sys.Fs.list(src) ?? return false
+    for e in entries {
+        let from = "$src/${e.name}"
+        let to = "$dst/${e.name}"
+        let st = std.sys.Fs.lstat(from) ?? return false
+        if st.kind is .Dir {
+            if !test_fs_copy_tree(from, to) { return false }
+        } else if st.kind is .File {
+            let data = std.sys.Fs.read(from) ?? return false
+            std.sys.Fs.write(to, data) ?? return false
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv layer PluginTestHost: Host needs { std.sys.Fs } {
+    fn browser_open(_i: u32, _w: u32, _h: u32, _fps: u32, _flags: u32, _page: [u8], _origin: i64, _now: i64) -> bool { false }
+    fn browser_frame(_i: u32, _op: u32, mut _pixels: [u8]) -> i64 { -1 }
+    fn browser_pcm(_i: u32, _pos: i64, mut _dst: [f32]) { () }
+    fn browser_public(_host: [u8]) -> bool { false }
+    fn decode(_kind: u32, _stream: u32, _stamp: i64, _data: [u8], _token: u64) -> u64 { 0 }
+    fn inventory(_cameras: bool, _sound: bool, _screens: bool) -> std.json.Value { .Null }
+    fn os_rpc(_method: str, _params: str) -> str { "" }
+    fn camera_frame(_generation: u64, _token: u64, _pts: i64) -> bool { false }
+    fn ring_open(_name: [u8]) -> bool { false }
+    fn ring_close() { () }
+    fn ring_receive() { () }
+    fn screen_bind(_token: u64, _config: [u8], mut _width: u32, mut _height: u32) -> bool { false }
+    fn opus(_samples: [f32], mut _data: [u8]) -> u32 { 0 }
+    fn opus_close() { () }
+    fn filter_open(_i: u32, _data: [u8], _params: [u8]) -> bool { false }
+    fn filter_guest() -> u8 { 1 }
+    fn filter_pcm(_i: u32, mut _block: [f32]) { () }
+    fn vst_pcm(_id: u32, _bus: u32, _epoch: u64, _at: u64, _config: [u8], mut _block: [f32], _side: [f32]) -> bool { false }
+    fn vst_close(_bus: u32) { () }
+    fn filters_close() { () }
+    fn plugin_copy(src: [u8], dest: [u8]) -> bool {
+        let s = std.text.from_utf8_slice(src) ?? return false
+        let d = std.text.from_utf8_slice(dest) ?? return false
+        test_fs_copy_tree(s, d)
+    }
+    fn plugin_erase(path: [u8]) {
+        let p = std.text.from_utf8_slice(path) ?? return
+        std.sys.Fs.remove_tree(p) ?? ()
+    }
+    fn plugin_alive(_child: u32) -> bool { true }
+    fn plugin_launch(_json: [u8]) -> u32 { 7777 }
+    fn plugin_stop(_pid: u32) { () }
+    fn publish(_source: [u8], _dest: [u8]) -> bool { false }
+    fn save_png(_path: [u8], _data: [u8]) -> bool { false }
+    fn png(_pixels: [u8], _w: u32, _h: u32, _jpeg: bool, mut _output: [u8]) -> u64 { 0 }
+    fn jpeg(_pixels: [u8], _w: u32, _h: u32, _quality: f32, mut _output: [u8]) -> u64 { 0 }
+    fn send_report(_endpoint: [u8], _data: [u8]) -> bool { false }
+    fn inode(_path: [u8]) -> u64 { 0 }
+    fn chat_stop() { () }
+    fn chat_begin(_endpoint: [u8]) -> bool { false }
+    fn chat_send(_data: [u8]) { () }
+    fn chat_read(mut _data: [u8]) -> i32 { -1 }
+    fn chat_paint(_pixels: [u8], _width: u32, _height: u32) { () }
+    fn chat_frame(_token: u64) -> bool { false }
+    fn clip_open(_i: u32, _path: [u8], _speed: f64, _looping: bool, _audio: bool) -> bool { false }
+    fn clip_frame(_i: u32, _token: u64, _slot: u64, _fps: u32, mut _width: u32, mut _height: u32) -> bool { false }
+    fn clip_pcm(_i: u32, _start: u64, mut _dst: [f32]) -> bool { false }
+    fn clips_close() { () }
+    fn picture_open(_path: [u8], _max_bytes: u64, mut _size: u64) -> i64 { -1 }
+    fn picture_read(_handle: i64, mut _dst: [u8]) -> i64 { -1 }
+    fn picture_close(_handle: i64) { () }
+    fn still_stage(_pixels: [u8], _width: u32, _height: u32, _cacheable: bool) -> u64 { 0 }
+    fn still_bind(_slot: u32, _still_id: u64, _token: u64, mut _width: u32, mut _height: u32) -> bool { false }
+    fn still_drop(_still_id: u64) { () }
+    fn svg_spawn(_exe: [u8], _req_w: u32, _req_h: u32, _data: [u8]) -> i64 { -1 }
+    fn svg_poll(_handle: i64, mut _dst: [u8]) -> i64 { -2 }
+    fn svg_close(_handle: i64) { () }
+    fn timer() -> i32 { -1 }
+    fn timer_close(_fd: i32) { () }
+    fn wait(_fd: i32, _due: u64) -> bool { false }
+    fn begin_times() { () }
+    fn mark() -> u64 { 0 }
+    fn span(_stage: u32, _start: u64) { () }
+    fn wake(_slot: u64, _us: u64, _slept: bool, _wait_us: u64, _media_us: u64) { () }
+    fn policy_default() -> bool { false }
+    fn activity(_start: bool) { () }
+    fn gpu(_ns: u64) { () }
+    fn quantile(_stage: u32, _percentile: u32) -> u64 { 0 }
+    fn unlink(_path: [u8]) { () }
+    fn wall() -> u64 { 1000 }
+    fn pid() -> u64 { 42 }
+    fn random(mut _dst: [u8]) { () }
+    fn relay_read(mut _dst: [u8]) -> i32 { -1 }
+    fn signals(_path: [u8]) -> bool { false }
+    fn now_ticks() -> u64 { 0 }
+    fn sleep_until(_ticks: u64) -> bool { false }
+    fn set_realtime_thread(_period: u32, _budget: u32, _limit: u32) -> bool { false }
+    fn read_video_packet(_token: frame.Token, mut _dst: [u8]) -> u64 { 0 }
+    fn read_audio_packet(_token: frame.Token, mut _dst: [u8]) -> u64 { 0 }
+    fn label(_part: Backend) -> str { "test" }
+}
+
+priv layer FsBackedStorage: mediaio.Storage needs { std.sys.Fs, mediaio.Storage } {
+    fn open(_path: str, _options: mediaio.OpenOptions) -> mediaio.File fails { mediaio.Error } { fail .InvalidArg }
+    fn size(_f: mediaio.File) -> u64 fails { mediaio.Error } { fail .InvalidArg }
+    fn read_at(_f: mediaio.File, _offset: u64, mut _dst: [u8]) -> u64 fails { mediaio.Error } { fail .InvalidArg }
+    fn write_at(mut _f: mediaio.File, _offset: u64, _data: [u8]) fails { mediaio.Error } { fail .InvalidArg }
+    fn write_at_2(mut _f: mediaio.File, _offset: u64, _a: [u8], _b: [u8]) fails { mediaio.Error } { fail .InvalidArg }
+    fn write_at_3(mut _f: mediaio.File, _offset: u64, _a: [u8], _b: [u8], _c: [u8]) fails { mediaio.Error } { fail .InvalidArg }
+    fn write_at_4(mut _f: mediaio.File, _offset: u64, _a: [u8], _b: [u8], _c: [u8], _d: [u8]) fails { mediaio.Error } { fail .InvalidArg }
+    fn sync(mut _f: mediaio.File, _level: mediaio.SyncLevel) fails { mediaio.Error } { fail .InvalidArg }
+    fn set_cache_hint(mut _f: mediaio.File, _hint: mediaio.CacheHint) fails { mediaio.Error } { fail .InvalidArg }
+    fn close(move f: mediaio.File) fails { mediaio.Error } { mediaio.Storage.close(move f)? }
+    fn write_atomic(path: str, data: [u8], _file_mode: u32) fails { mediaio.Error } {
+        std.sys.Fs.write(path, data.to_vec()) catch { _ => fail .Io { code: 5 } }
+    }
+    fn write_atomic_new(path: str, data: [u8], _file_mode: u32) fails { mediaio.Error } {
+        if (std.sys.Fs.exists(path) ?? false) { fail .AlreadyExists }
+        std.sys.Fs.write(path, data.to_vec()) catch { _ => fail .Io { code: 5 } }
+    }
+    fn probe_volume(_path: str) -> mediaio.VolumeInfo fails { mediaio.Error } { fail .InvalidArg }
+    fn list_dir(path: str) -> Vec<mediaio.DirEntry> fails { mediaio.Error } {
+        let entries = std.sys.Fs.list(path) catch { _ => fail .NotFound }
+        let out: Vec<mediaio.DirEntry> = []
+        for e in entries {
+            let st = std.sys.Fs.lstat("$path/${e.name}") ?? continue
+            let kind: mediaio.DirEntry.Kind = match st.kind {
+                .Dir => .Dir, .File => .File, .Symlink => .Symlink, _ => .Other,
+            }
+            out.push(mediaio.DirEntry { name: e.name.clone(), kind })
+        }
+        out
+    }
+    fn sync_dir(_path: str) fails { mediaio.Error } {}
+    fn open_dir(_path: str, _no_follow: bool) -> mediaio.Dir fails { mediaio.Error } { fail .InvalidArg }
+    fn open_sub_dir(_dir: mediaio.Dir, _name: str) -> mediaio.Dir fails { mediaio.Error } { fail .InvalidArg }
+    fn list_dir_at(_dir: mediaio.Dir) -> Vec<mediaio.DirEntry> fails { mediaio.Error } { fail .InvalidArg }
+    fn open_at(_dir: mediaio.Dir, _name: str, _options: mediaio.OpenOptions) -> mediaio.File fails { mediaio.Error } { fail .InvalidArg }
+    fn write_atomic_at(_dir: mediaio.Dir, _name: str, _data: [u8], _file_mode: u32) fails { mediaio.Error } { fail .InvalidArg }
+    fn sync_dir_handle(_dir: mediaio.Dir) fails { mediaio.Error } { fail .InvalidArg }
+    fn close_dir(move dir: mediaio.Dir) fails { mediaio.Error } { mediaio.Storage.close_dir(move dir)? }
+}
+
+priv fn plugin_test_server(base: str, book_dir: str, setup_json: str) -> Server fails { isocast.proto.RpcError } {
+    let cfg = Settings { os: if std.os.target() is .MacOs { "macos" } else if std.os.target() is .Windows { "windows" } else { "linux" },
+        home: base.clone(), obs_folder: "", ring_transport: "", ring_service: "",
+        service: "s", plugins: base.clone(), file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+        stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+        cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+    let book = Book { dir: book_dir.clone(), log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+    let setup = isocast.proto.parse_setup(setup_json)?
+    Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+}
+
+test "Rust plugins carry over with exact grants and enabled state, reject wider or invalid plugins, preserve Rust files, and allow reinstall" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, secrets.Secrets.Memory, mediaio.Sim, PluginTestHost, reactor.Reactor.Sim(reactor.Faults {}) } {
+        provide { FsBackedStorage } {
+            let tmp_parent = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+            let clean_tmp = tmp_parent.strip_suffix("/") ?? tmp_parent.clone()
+            let seed = std.sys.Fs.temp_seed("p59-mig")
+            let root = "$clean_tmp/isocast-p59-test-${seed.0}-${seed.1}"
+            std.sys.Fs.remove_tree(root) ?? ()
+            defer { std.sys.Fs.remove_tree(root) ?? () }
+            let base = "$root/plugins"
+            let book_dir = "$root/book"
+            std.sys.Fs.make_dir_all(base)?
+            std.sys.Fs.make_dir_all(book_dir)?
+
+            // 1. Valid enabled Wasm audio filter plugin (with preserved data/)
+            let good_wasm = test_gain_wasm(false)
+            std.sys.Fs.create_dir_mode("$base/gain", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/gain/plugin", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/gain/data", 0o700)?
+            std.sys.Fs.write("$base/gain/data/keep.txt", b"rust-data".to_vec())?
+            let gain_install = "name = \"Gain\"\nversion = \"0.1.0\"\nsource = \"/orig/gain\"\nenabled = true\n"
+            std.sys.Fs.write("$base/gain/install.toml", std.bytes.of_str(gain_install))?
+            let gain_manifest = "id = \"gain\"\nname = \"Gain\"\nversion = \"0.1.0\"\napi = 1\n[[audio_filters]]\nid = \"gain\"\ncomponent = \"gain.wasm\"\n"
+            std.sys.Fs.write("$base/gain/plugin/isocast-plugin.toml", std.bytes.of_str(gain_manifest))?
+            std.sys.Fs.write("$base/gain/plugin/gain.wasm", good_wasm)?
+
+            // 2. Valid DISABLED Wasm plugin (enabled = false must stay disabled)
+            std.sys.Fs.create_dir_mode("$base/offplug", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/offplug/plugin", 0o700)?
+            std.sys.Fs.write("$base/offplug/install.toml", std.bytes.of_str("name = \"Off\"\nversion = \"0.1.0\"\nsource = \"/orig/off\"\nenabled = false\n"))?
+            std.sys.Fs.write("$base/offplug/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"offplug\"\nname = \"Off\"\nversion = \"0.1.0\"\napi = 1\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
+            std.sys.Fs.write("$base/offplug/plugin/fx.wasm", good_wasm)?
+
+            // 3. Linked plugin (cannot carry over)
+            std.sys.Fs.create_dir_mode("$base/devlink", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/devlink/data", 0o700)?
+            std.sys.Fs.write("$base/devlink/data/state.json", b"{\"v\":1}".to_vec())?
+            let devlink_install = "name = \"Dev Link\"\nversion = \"0.2.0\"\nsource = \"/src/devlink\"\nlinked = true\nenabled = true\n"
+            std.sys.Fs.write("$base/devlink/install.toml", std.bytes.of_str(devlink_install))?
+
+            // 4. Tampered manifest requesting wider method than install.toml granted (must NEVER widen)
+            std.sys.Fs.create_dir_mode("$base/wider", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/wider/plugin", 0o700)?
+            std.sys.Fs.write("$base/wider/install.toml", std.bytes.of_str("name = \"Wider\"\nversion = \"0.1.0\"\nsource = \"/src/wider\"\nenabled = true\n[granted]\nmethods = [\"get\"]\n"))?
+            std.sys.Fs.write("$base/wider/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"wider\"\nname = \"Wider\"\nversion = \"0.1.0\"\napi = 1\n[permissions]\nmethods = [\"get\", \"start\"]\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
+            std.sys.Fs.write("$base/wider/plugin/fx.wasm", good_wasm)?
+
+            // 5. Broken Wasm binary (must fail code re-validation)
+            std.sys.Fs.create_dir_mode("$base/badwasm", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/badwasm/plugin", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/badwasm/data", 0o700)?
+            std.sys.Fs.write("$base/badwasm/data/user.dat", b"precious".to_vec())?
+            let badwasm_install = "name = \"Bad Wasm\"\nversion = \"0.1.0\"\nsource = \"/src/badwasm\"\nenabled = true\n"
+            std.sys.Fs.write("$base/badwasm/install.toml", std.bytes.of_str(badwasm_install))?
+            std.sys.Fs.write("$base/badwasm/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"badwasm\"\nname = \"Bad Wasm\"\nversion = \"0.1.0\"\napi = 1\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"bad.wasm\"\n"))?
+            std.sys.Fs.write("$base/badwasm/plugin/bad.wasm", b"not-a-valid-wasm-component".to_vec())?
+
+            // 6. Unsupported network permission (must NOT carry over)
+            std.sys.Fs.create_dir_mode("$base/netplug", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/netplug/plugin", 0o700)?
+            std.sys.Fs.write("$base/netplug/install.toml", std.bytes.of_str("name = \"Net\"\nversion = \"0.1.0\"\nsource = \"/src/net\"\nenabled = true\n[granted]\nnetwork = [\"https://example.com\"]\n"))?
+            std.sys.Fs.write("$base/netplug/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"netplug\"\nname = \"Net\"\nversion = \"0.1.0\"\napi = 1\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
+            std.sys.Fs.write("$base/netplug/plugin/fx.wasm", good_wasm)?
+
+            // 7. Unscoped legacy data_get grant (must NOT carry over)
+            std.sys.Fs.create_dir_mode("$base/unscoped", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/unscoped/plugin", 0o700)?
+            std.sys.Fs.write("$base/unscoped/install.toml", std.bytes.of_str("name = \"Unscoped\"\nversion = \"0.1.0\"\nsource = \"/src/u\"\nenabled = true\n[granted]\nmethods = [\"data_get\"]\n"))?
+            std.sys.Fs.write("$base/unscoped/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"unscoped\"\nname = \"Unscoped\"\nversion = \"0.1.0\"\napi = 1\n[permissions]\nmethods = [\"data_get\"]\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
+            std.sys.Fs.write("$base/unscoped/plugin/fx.wasm", good_wasm)?
+
+            // 8. Scoped data + recordings read (carried over with identical grants, never wider)
+            std.sys.Fs.create_dir_mode("$base/scoped", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/scoped/plugin", 0o700)?
+            std.sys.Fs.write("$base/scoped/install.toml", std.bytes.of_str("name = \"Scoped\"\nversion = \"0.1.0\"\nsource = \"/src/s\"\nenabled = true\n[granted]\nmethods = [\"data_get\", \"data_set\", \"status\"]\ndata_read = [\"score\"]\ndata_write = [\"score.home\"]\nrecordings = \"read\"\n"))?
+            std.sys.Fs.write("$base/scoped/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"scoped\"\nname = \"Scoped\"\nversion = \"0.1.0\"\napi = 1\n[permissions]\nmethods = [\"data_get\", \"data_set\"]\ndata_read = [\"score\"]\ndata_write = [\"score.home\"]\nrecordings = \"read\"\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
+            std.sys.Fs.write("$base/scoped/plugin/fx.wasm", good_wasm)?
+
+            let setup_json = r#"{"version":1,"name":"Show","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"mic","kind":"tone","audio_filters":[{"kind":"gain/gain"},{"kind":"offplug/fx"},{"kind":"badwasm/fx"},{"kind":"absent/fx"},{"kind":"absent/disabled","enabled":false}]}],"scenes":[{"id":"live","items":[]}]}"#
+            let s = plugin_test_server(base, book_dir, setup_json)?
+            let io = reactor.Reactor.open(reactor.Config {})?
+            defer reactor.Reactor.close(move io)
+            restore_plugins(mut s, mut io)
+
+            // gain (enabled), offplug (disabled), and scoped (enabled, narrowed from Rust's extra "status" grant) carried over.
+            assert s.extensions.len() == 3
+            assert s.extensions.any { e => e.manifest.id == "gain" && e.enabled }
+            assert s.extensions.any { e => e.manifest.id == "offplug" && !e.enabled }
+            assert s.extensions.any { e => e.manifest.id == "scoped" && e.enabled && e.recordings == "read" && !e.manifest.permissions.methods.contains("status") && e.manifest.permissions.data_read == ["score"] && e.manifest.permissions.data_write == ["score.home"] }
+            assert s.plugin_issues.len() == 5
+            assert s.plugin_issues.any { i => i.id == "devlink" && i.reason.contains("linked") }
+            assert s.plugin_issues.any { i => i.id == "wider" && i.reason.contains("not granted") }
+            assert s.plugin_issues.any { i => i.id == "badwasm" && i.reason.contains("bad.wasm") }
+            assert s.plugin_issues.any { i => i.id == "netplug" && i.reason.contains("network") }
+            assert s.plugin_issues.any { i => i.id == "unscoped" && i.reason.contains("data_read") }
+
+            // Watch summary collapses multiple plugin/filter issues into one toast message.
+            let summary = plugin_watch_summary(s)
+            assert summary.contains("5 plugins could not be carried over") && summary.contains("3 audio filters have no active plugin")
+
+            // Rust's files and data/ were NEVER destroyed!
+            assert (std.sys.Fs.read_text("$base/gain/install.toml")?) == gain_install
+            assert (std.sys.Fs.read_text("$base/gain/data/keep.txt")?) == "rust-data"
+            assert std.sys.Fs.exists("$base/gain/plugin/gain.wasm")?
+            assert std.sys.Fs.exists("$base/gain/code/gain.wasm")?
+            assert std.sys.Fs.exists("$base/gain/record.json")?
+            assert !(std.sys.Fs.exists("$base/badwasm/code")?)
+            assert !(std.sys.Fs.exists("$base/badwasm/record.json")?)
+
+            // Missing/inactive plugin filters warn for offplug/fx, badwasm/fx, and absent/fx (NOT gain/gain or disabled absent/disabled).
+            let missing = missing_plugin_filters(s.ctl.setup, s.extensions, s.plugin_issues)
+            assert missing.len() == 3
+            assert missing.any { m => m.kind == "offplug/fx" && m.reason.contains("turned off") }
+            assert missing.any { m => m.kind == "badwasm/fx" && m.reason.contains("could not be carried over") }
+            assert missing.any { m => m.kind == "absent/fx" && m.reason.contains("not installed") }
+
+            // plugin_list shows carried-over plugins and failed carry-overs with state=failed & reason.
+            let listed = plugin_rpc(mut s, mut io, "plugin_list", isocast.proto.object([]))?
+            let rows = isocast.proto.items(isocast.proto.get(listed, "plugins"))
+            assert rows.len() == 8
+            assert rows.any { r => isocast.proto.text(r, "id", "") == "badwasm" && isocast.proto.text(r, "state", "") == "failed" && isocast.proto.text(r, "reason", "").contains("reinstall") }
+
+            // Enabling a failed carry-over plugin fails with a clear reinstall error.
+            assert (try plugin_rpc(mut s, mut io, "plugin_enable", isocast.proto.object([("id", isocast.proto.string("badwasm"))]))) is .Err(e) && e.message.contains("reinstall")
+
+            // Status surfaces warnings even when idle, engine.audio_filters surfaces off rows when running,
+            // and doctor/overview/plan/apply surface warnings cleanly.
+            let st = build_status_reply(s, isocast.proto.object([("state", isocast.proto.string("idle")), ("files", isocast.proto.array([]))]))
+            let sw = isocast.proto.strings(isocast.proto.get(st, "warnings"))
+            assert sw.len() == 8
+            assert isocast.proto.items(isocast.proto.get(isocast.proto.get(st, "diagnostics"), "plugin_issues")).len() == 5
+            s.demand.running = true
+            let eng = build_engine_info(s, [])
+            let af = isocast.proto.items(isocast.proto.get(eng, "audio_filters"))
+            assert af.len() == 3
+            assert af.any { r => isocast.proto.text(r, "kind", "") == "absent/fx" && isocast.proto.text(r, "state", "") == "off" }
+            s.demand.running = false
+            let doc_rep = build_doctor_reply(mut s, isocast.proto.object([]), isocast.proto.object([("checks", isocast.proto.array([]))]))
+            let checks = isocast.proto.items(isocast.proto.get(doc_rep, "checks"))
+            assert checks.any { c => isocast.proto.text(c, "name", "") == "plugin: badwasm" && isocast.proto.text(c, "status", "") == "warning" }
+            assert checks.any { c => isocast.proto.text(c, "name", "").contains("absent/fx") && isocast.proto.text(c, "status", "") == "warning" }
+            let plan_res = annotate_plugin_filter_reply(s, "plan", isocast.proto.object([]), isocast.proto.object([("setup", s.ctl.setup.raw.clone()), ("notes", isocast.proto.array([]))]))
+            assert isocast.proto.strings(isocast.proto.get(plan_res, "notes")).len() == 3
+            let apply_res = annotate_plugin_filter_reply(s, "apply", isocast.proto.object([]), isocast.proto.object([("notes", isocast.proto.array([]))]))
+            assert isocast.proto.items(isocast.proto.get(apply_res, "problems")).len() == 3
+
+            // Fresh plugin_add ALSO rejects broken Wasm binary (code re-validation parity).
+            let bad_src = "$root/fresh-bad"
+            std.sys.Fs.make_dir_all(bad_src)?
+            std.sys.Fs.write("$bad_src/isocast-plugin.toml", std.bytes.of_str("id = \"freshbad\"\nname = \"Fresh Bad\"\nversion = \"0.1.0\"\napi = 1\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"bad.wasm\"\n"))?
+            std.sys.Fs.write("$bad_src/bad.wasm", b"not-wasm".to_vec())?
+            assert (try plugin_rpc(mut s, mut io, "plugin_add", isocast.proto.object([
+                ("path", isocast.proto.string(bad_src)), ("grant", isocast.proto.object([])),
+            ]))) is .Err(e) && e.message.contains("bad.wasm")
+            assert !(std.sys.Fs.exists("$base/freshbad")?)
+
+            // Reinstall badwasm from a fixed source folder: succeeds even though Rust's folder is in the way,
+            // preserves data/user.dat, leaves Rust's install.toml & plugin/ untouched, and clears its issue!
+            let fixed_src = "$root/fixed-badwasm"
+            std.sys.Fs.make_dir_all(fixed_src)?
+            std.sys.Fs.write("$fixed_src/isocast-plugin.toml", std.bytes.of_str("id = \"badwasm\"\nname = \"Bad Wasm Fixed\"\nversion = \"0.2.0\"\napi = 1\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"good.wasm\"\n"))?
+            std.sys.Fs.write("$fixed_src/good.wasm", good_wasm)?
+            let add_res = plugin_rpc(mut s, mut io, "plugin_add", isocast.proto.object([
+                ("path", isocast.proto.string(fixed_src)),
+                ("grant", isocast.proto.object([])),
+            ]))?
+            assert isocast.proto.text(add_res, "action", "") == "reinstalled"
+            assert !(s.plugin_issues.any { i => i.id == "badwasm" })
+            assert s.extensions.any { e => e.manifest.id == "badwasm" && e.enabled }
+            assert (std.sys.Fs.read_text("$base/badwasm/data/user.dat")?) == "precious"
+            assert (std.sys.Fs.read_text("$base/badwasm/install.toml")?) == badwasm_install
+            assert std.sys.Fs.exists("$base/badwasm/plugin/bad.wasm")?
+
+            // Dismissing a failed carry-over plugin (devlink) preserves Rust's files & data/ and keeps it gone on restart.
+            let _ = plugin_rpc(mut s, mut io, "plugin_remove", isocast.proto.object([("id", isocast.proto.string("devlink"))]))?
+            assert !(s.plugin_issues.any { i => i.id == "devlink" })
+            assert (std.sys.Fs.read_text("$base/devlink/install.toml")?) == devlink_install
+            assert (std.sys.Fs.read_text("$base/devlink/data/state.json")?) == "{\"v\":1}"
+
+            // Removing a carried-over plugin removes Blood's code/ and writes a tombstone,
+            // leaving Rust's install.toml, plugin/, and data/ intact, and does NOT resurrect on restart!
+            let _ = plugin_rpc(mut s, mut io, "plugin_remove", isocast.proto.object([("id", isocast.proto.string("gain"))]))?
+            assert (std.sys.Fs.read_text("$base/gain/install.toml")?) == gain_install
+            assert std.sys.Fs.exists("$base/gain/plugin/gain.wasm")?
+            assert (std.sys.Fs.read_text("$base/gain/data/keep.txt")?) == "rust-data"
+            assert !(std.sys.Fs.exists("$base/gain/code")?)
+
+            let s2 = plugin_test_server(base, book_dir, setup_json)?
+            restore_plugins(mut s2, mut io)
+            assert !(s2.extensions.any { e => e.manifest.id == "gain" })
+            assert !(s2.plugin_issues.any { i => i.id == "gain" })
+            assert !(s2.plugin_issues.any { i => i.id == "devlink" })
+            assert s2.extensions.any { e => e.manifest.id == "badwasm" && e.enabled }
+            assert s2.extensions.any { e => e.manifest.id == "offplug" && !e.enabled }
+            assert s2.extensions.any { e => e.manifest.id == "scoped" && e.enabled }
+        }
+    }
+}
+
+test "B2 rollback changes in install.toml re-sync on second upgrade, 0775 folders tighten, malformed grants stay typed, and source reorder keeps warning dedup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, secrets.Secrets.Memory, mediaio.Sim, PluginTestHost, reactor.Reactor.Sim(reactor.Faults {}) } {
+        provide { FsBackedStorage } {
+            let tmp_parent = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+            let clean_tmp = tmp_parent.strip_suffix("/") ?? tmp_parent.clone()
+            let seed = std.sys.Fs.temp_seed("p59-r2")
+            let root = "$clean_tmp/isocast-p59-r2-${seed.0}-${seed.1}"
+            std.sys.Fs.remove_tree(root) ?? ()
+            defer { std.sys.Fs.remove_tree(root) ?? () }
+            let base = "$root/plugins"
+            let book_dir = "$root/book"
+            std.sys.Fs.make_dir_all(base)?
+            std.sys.Fs.make_dir_all(book_dir)?
+            let good_wasm = test_gain_wasm(false)
+
+            // 1. Carry over enabled plugin (with group-writable 0775 dir as in 0.0.1-0.0.10 under umask 002)
+            std.sys.Fs.create_dir_mode("$base/roll", 0o775)?
+            if !(std.os.target() is .Windows) {
+                let fd = std.sys.Fs.open("$base/roll", .ReadNonBlockNoFollow)?
+                let _ = try std.sys.set_file_mode(fd, 0o775)
+                std.sys.Fs.close_quiet(move fd)
+            }
+            std.sys.Fs.create_dir_mode("$base/roll/plugin", 0o700)?
+            std.sys.Fs.write("$base/roll/install.toml", std.bytes.of_str("name = \"Roll\"\nversion = \"0.1.0\"\nsource = \"/src/r\"\nenabled = true\n[granted]\nmethods = [\"get\", \"status\"]\n"))?
+            std.sys.Fs.write("$base/roll/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"roll\"\nname = \"Roll\"\nversion = \"0.1.0\"\napi = 1\n[permissions]\nmethods = [\"get\", \"status\"]\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
+            std.sys.Fs.write("$base/roll/plugin/fx.wasm", good_wasm)?
+
+            // 2. Malformed unknown permission in install.toml -> plugin_list must emit valid empty `{}` granted!
+            std.sys.Fs.create_dir_mode("$base/badperm", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/badperm/plugin", 0o700)?
+            std.sys.Fs.write("$base/badperm/install.toml", std.bytes.of_str("name = \"BadPerm\"\nversion = \"0.1.0\"\nsource = \"/src/bp\"\nenabled = true\n[granted]\nfuture_perm = true\n"))?
+
+            // 3. Manifest exceeding PLUGIN_MAX_AUDIO_FILTERS (65 filters) -> refused cleanly!
+            std.sys.Fs.create_dir_mode("$base/many", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/many/plugin", 0o700)?
+            std.sys.Fs.write("$base/many/install.toml", std.bytes.of_str("name = \"Many\"\nversion = \"0.1.0\"\nsource = \"/src/m\"\nenabled = true\n"))?
+            let many_toml = "id = \"many\"\nname = \"Many\"\nversion = \"0.1.0\"\napi = 1\n"
+            for i in 0u64..65 {
+                many_toml.push("[[audio_filters]]\nid = \"f$i\"\ncomponent = \"fx.wasm\"\n")
+            }
+            std.sys.Fs.write("$base/many/plugin/isocast-plugin.toml", std.bytes.of_str(many_toml))?
+            std.sys.Fs.write("$base/many/plugin/fx.wasm", good_wasm)?
+
+            let setup_json = r#"{"version":1,"name":"R2","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"a","kind":"tone"},{"id":"b","kind":"tone","audio_filters":[{"kind":"absent/fx"}]}],"scenes":[{"id":"live","items":[]}]}"#
+            let io = reactor.Reactor.open(reactor.Config {})?
+            defer reactor.Reactor.close(move io)
+
+            // First upgrade: 0775 dir tightened to 0700 and carried over enabled!
+            let s1 = plugin_test_server(base, book_dir, setup_json)?
+            restore_plugins(mut s1, mut io)
+            assert s1.extensions.any { e => e.manifest.id == "roll" && e.enabled && e.manifest.permissions.methods == ["get", "status"] }
+            if !(std.os.target() is .Windows) {
+                assert (std.sys.Fs.lstat("$base/roll")?.mode & 0o022) == 0
+            }
+            // Many-filter DoS manifest refused.
+            assert s1.plugin_issues.any { i => i.id == "many" && i.reason.contains("at most 64") }
+            // Malformed granted produces empty `{}` object in plugin_list (typed 0.0.19 client safe).
+            let listed = plugin_rpc(mut s1, mut io, "plugin_list", isocast.proto.object([]))?
+            let bp_rows = [r.clone() for r in isocast.proto.items(isocast.proto.get(listed, "plugins")) if isocast.proto.text(r, "id", "") == "badperm"]
+            assert bp_rows.len() == 1 && isocast.proto.get(bp_rows[0], "granted").encode() == "{}"
+
+            // Source reorder keeps the exact same warning key (source id, not index).
+            let before_keys = s1.warned_filters.clone()
+            let reordered = r#"{"version":1,"name":"R2","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"b","kind":"tone","audio_filters":[{"kind":"absent/fx"}]},{"id":"a","kind":"tone"}],"scenes":[{"id":"live","items":[]}]}"#
+            s1.ctl = isocast.control.Controller.new(isocast.proto.parse_setup(reordered)?)
+            sync_missing_filter_warnings(mut s1)
+            assert s1.warned_filters == before_keys
+
+            // B2-1: Rollback to 0.0.19 and set enabled = false in install.toml -> second upgrade stays OFF!
+            std.sys.Fs.write("$base/roll/install.toml", std.bytes.of_str("name = \"Roll\"\nversion = \"0.1.0\"\nsource = \"/src/r\"\nenabled = false\n[granted]\nmethods = [\"get\", \"status\"]\n"))?
+            let s2 = plugin_test_server(base, book_dir, setup_json)?
+            restore_plugins(mut s2, mut io)
+            assert s2.extensions.any { e => e.manifest.id == "roll" && !e.enabled }
+
+            // B2-2: Rollback to 0.0.19 and narrow granted to ["get"] while manifest still asks ["get", "status"]
+            // -> second upgrade MUST NOT keep old wider grant; fails carry-over and removes stale Blood code/record!
+            std.sys.Fs.write("$base/roll/install.toml", std.bytes.of_str("name = \"Roll\"\nversion = \"0.1.0\"\nsource = \"/src/r\"\nenabled = true\n[granted]\nmethods = [\"get\"]\n"))?
+            let s3 = plugin_test_server(base, book_dir, setup_json)?
+            restore_plugins(mut s3, mut io)
+            assert !(s3.extensions.any { e => e.manifest.id == "roll" })
+            assert s3.plugin_issues.any { i => i.id == "roll" && i.reason.contains("not granted") }
+            assert !(std.sys.Fs.exists("$base/roll/code")?)
+            assert !(std.sys.Fs.exists("$base/roll/record.json")?)
+
+            // B2-3: Rollback to 0.0.19 and reinstall with narrower manifest matching ["get"] -> carries over with ONLY ["get"]!
+            std.sys.Fs.write("$base/roll/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"roll\"\nname = \"Roll\"\nversion = \"0.2.0\"\napi = 1\n[permissions]\nmethods = [\"get\"]\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
+            let s4 = plugin_test_server(base, book_dir, setup_json)?
+            restore_plugins(mut s4, mut io)
+            assert s4.extensions.any { e => e.manifest.id == "roll" && e.enabled && e.manifest.version == "0.2.0" && e.manifest.permissions.methods == ["get"] }
+        }
+    }
+}
+
+test "Rust carry-over rejects symlinks, recordings escalation, and unsupported sections while enforcing live warning dedup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, secrets.Secrets.Memory, mediaio.Sim, PluginTestHost, reactor.Reactor.Sim(reactor.Faults {}) } {
+        provide { FsBackedStorage } {
+            let tmp_parent = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+            let clean_tmp = tmp_parent.strip_suffix("/") ?? tmp_parent.clone()
+            let seed = std.sys.Fs.temp_seed("p59-sec")
+            let root = "$clean_tmp/isocast-p59-sec-${seed.0}-${seed.1}"
+            std.sys.Fs.remove_tree(root) ?? ()
+            defer { std.sys.Fs.remove_tree(root) ?? () }
+            let base = "$root/plugins"
+            let book_dir = "$root/book"
+            std.sys.Fs.make_dir_all(base)?
+            std.sys.Fs.make_dir_all(book_dir)?
+            let good_wasm = test_gain_wasm(false)
+
+            // 1. Recordings escalation: install.toml granted "read", tampered manifest asks "write" -> rejected!
+            std.sys.Fs.create_dir_mode("$base/escr", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/escr/plugin", 0o700)?
+            std.sys.Fs.write("$base/escr/install.toml", std.bytes.of_str("name = \"Esc\"\nversion = \"0.1.0\"\nsource = \"/src/e\"\nenabled = true\n[granted]\nrecordings = \"read\"\n"))?
+            std.sys.Fs.write("$base/escr/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"escr\"\nname = \"Esc\"\nversion = \"0.1.0\"\napi = 1\n[permissions]\nrecordings = \"write\"\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
+            std.sys.Fs.write("$base/escr/plugin/fx.wasm", good_wasm)?
+
+            // 2. Recordings narrowing: install.toml granted "write", manifest asks "read" -> allowed, narrowed to "read"!
+            std.sys.Fs.create_dir_mode("$base/narrow", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/narrow/plugin", 0o700)?
+            std.sys.Fs.write("$base/narrow/install.toml", std.bytes.of_str("name = \"Narrow\"\nversion = \"0.1.0\"\nsource = \"/src/n\"\nenabled = true\n[granted]\nrecordings = \"write\"\n"))?
+            std.sys.Fs.write("$base/narrow/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"narrow\"\nname = \"Narrow\"\nversion = \"0.1.0\"\napi = 1\n[permissions]\nrecordings = \"read\"\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
+            std.sys.Fs.write("$base/narrow/plugin/fx.wasm", good_wasm)?
+
+            // 3. Unsupported manifest section (`[[feeds]]`) -> rejected clearly!
+            std.sys.Fs.create_dir_mode("$base/feedplug", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/feedplug/plugin", 0o700)?
+            std.sys.Fs.write("$base/feedplug/install.toml", std.bytes.of_str("name = \"Feeds\"\nversion = \"0.1.0\"\nsource = \"/src/f\"\nenabled = true\n"))?
+            std.sys.Fs.write("$base/feedplug/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"feedplug\"\nname = \"Feeds\"\nversion = \"0.1.0\"\napi = 1\n[[feeds]]\nid = \"chat\"\nscript = \"chat.ts\"\n"))?
+
+            // 4. Unknown field in install.toml -> rejected fail-closed!
+            std.sys.Fs.create_dir_mode("$base/badrec", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/badrec/plugin", 0o700)?
+            std.sys.Fs.write("$base/badrec/install.toml", std.bytes.of_str("name = \"Bad\"\nversion = \"0.1.0\"\nsource = \"/src/b\"\nsurprise = true\n"))?
+
+            // 5. Symlink inside plugin/ -> rejected by code copy on POSIX!
+            if !(std.os.target() is .Windows) {
+                std.sys.Fs.create_dir_mode("$base/symplug", 0o700)?
+                std.sys.Fs.create_dir_mode("$base/symplug/plugin", 0o700)?
+                std.sys.Fs.write("$base/symplug/install.toml", std.bytes.of_str("name = \"Sym\"\nversion = \"0.1.0\"\nsource = \"/src/sym\"\nenabled = true\n"))?
+                std.sys.Fs.write("$base/symplug/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"symplug\"\nname = \"Sym\"\nversion = \"0.1.0\"\napi = 1\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
+                std.sys.Fs.write("$base/symplug/plugin/real.wasm", good_wasm)?
+                std.sys.Fs.symlink("real.wasm", "$base/symplug/plugin/fx.wasm")?
+
+                // 6. Symlink data/ -> rejected!
+                std.sys.Fs.create_dir_mode("$base/symdata", 0o700)?
+                std.sys.Fs.create_dir_mode("$base/symdata/plugin", 0o700)?
+                std.sys.Fs.write("$base/symdata/install.toml", std.bytes.of_str("name = \"SymData\"\nversion = \"0.1.0\"\nsource = \"/src/sd\"\nenabled = true\n"))?
+                std.sys.Fs.write("$base/symdata/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"symdata\"\nname = \"SymData\"\nversion = \"0.1.0\"\napi = 1\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
+                std.sys.Fs.write("$base/symdata/plugin/fx.wasm", good_wasm)?
+                std.sys.Fs.symlink(root, "$base/symdata/data")?
+            }
+
+            // 7. Process plugin (carried over on macOS with exact grants; rejected clearly on Linux/Windows)
+            std.sys.Fs.create_dir_mode("$base/procplug", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/procplug/plugin", 0o700)?
+            std.sys.Fs.write("$base/procplug/install.toml", std.bytes.of_str("name = \"Proc\"\nversion = \"0.1.0\"\nsource = \"/src/p\"\nenabled = false\n[granted]\nmethods = [\"get\", \"status\"]\n"))?
+            std.sys.Fs.write("$base/procplug/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"procplug\"\nname = \"Proc\"\nversion = \"0.1.0\"\napi = 1\n[permissions]\nmethods = [\"get\", \"status\"]\n[process]\ncommand = [\"python3\", \"bot.py\"]\nautostart = true\n"))?
+            std.sys.Fs.write("$base/procplug/plugin/bot.py", b"print('hi')\n".to_vec())?
+
+            let setup_json = r#"{"version":1,"name":"Sec","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"mic","kind":"tone","audio_filters":[{"kind":"narrow/fx"}]}],"scenes":[{"id":"live","items":[]}]}"#
+            let s = plugin_test_server(base, book_dir, setup_json)?
+            let io = reactor.Reactor.open(reactor.Config {})?
+            defer reactor.Reactor.close(move io)
+            restore_plugins(mut s, mut io)
+
+            assert s.extensions.any { e => e.manifest.id == "narrow" && e.enabled && e.recordings == "read" }
+            assert s.plugin_issues.any { i => i.id == "escr" && i.reason.contains("recordings write") }
+            assert s.plugin_issues.any { i => i.id == "feedplug" && i.reason.contains("feeds") }
+            assert s.plugin_issues.any { i => i.id == "badrec" && i.reason.contains("unknown field") }
+            if !(std.os.target() is .Windows) {
+                assert s.plugin_issues.any { i => i.id == "symplug" }
+                assert s.plugin_issues.any { i => i.id == "symdata" && i.reason.contains("data") }
+            }
+            if std.os.target() is .MacOs {
+                assert s.extensions.any { e => e.manifest.id == "procplug" && !e.enabled && e.pid == 0 && e.manifest.permissions.methods == ["get", "status"] }
+            } else {
+                assert s.plugin_issues.any { i => i.id == "procplug" && i.reason.contains("not supported on this platform") }
+            }
+
+            // Missing-filter warning seeding & dedup: disabling narrow populates warned_filters once, re-enabling clears it.
+            assert s.warned_filters.is_empty()
+            let _ = plugin_rpc(mut s, mut io, "plugin_disable", isocast.proto.object([("id", isocast.proto.string("narrow"))]))?
+            assert s.warned_filters.len() == 1 && s.warned_filters[0].contains("mic|narrow/fx")
+            let _ = plugin_rpc(mut s, mut io, "plugin_enable", isocast.proto.object([("id", isocast.proto.string("narrow"))]))?
+            assert s.warned_filters.is_empty()
+        }
+    }
+}
+
+test "B3 preserves Blood state across .DS_Store, temporary unreadable install.toml, and deleted leftover install.toml; B4 and 64-filter cap work" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, secrets.Secrets.Memory, mediaio.Sim, PluginTestHost, reactor.Reactor.Sim(reactor.Faults {}) } {
+        provide { FsBackedStorage } {
+            let tmp_parent = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+            let clean_tmp = tmp_parent.strip_suffix("/") ?? tmp_parent.clone()
+            let seed = std.sys.Fs.temp_seed("p59-r2b")
+            let root = "$clean_tmp/isocast-p59-r2b-${seed.0}-${seed.1}"
+            std.sys.Fs.remove_tree(root) ?? ()
+            defer { std.sys.Fs.remove_tree(root) ?? () }
+            let base = "$root/plugins"
+            let book_dir = "$root/book"
+            std.sys.Fs.make_dir_all(base)?
+            std.sys.Fs.make_dir_all(book_dir)?
+            let good_wasm = test_gain_wasm(false)
+
+            // Plugin A: carried over, then removed in Blood.
+            std.sys.Fs.create_dir_mode("$base/rem", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/rem/plugin", 0o700)?
+            std.sys.Fs.write("$base/rem/install.toml", std.bytes.of_str("name = \"Rem\"\nversion = \"0.1.0\"\nsource = \"/src/rem\"\nenabled = true\n"))?
+            std.sys.Fs.write("$base/rem/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"rem\"\nname = \"Rem\"\nversion = \"0.1.0\"\napi = 1\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
+            std.sys.Fs.write("$base/rem/plugin/fx.wasm", good_wasm)?
+            // Empty file (e.g. __init__.py) must be fingerprinted cleanly via size, not treated as unknown.
+            std.sys.Fs.write("$base/rem/plugin/__init__.py", [])?
+
+            // Plugin B: carried over, then turned off in Blood.
+            std.sys.Fs.create_dir_mode("$base/offb", 0o700)?
+            std.sys.Fs.create_dir_mode("$base/offb/plugin", 0o700)?
+            std.sys.Fs.write("$base/offb/install.toml", std.bytes.of_str("name = \"OffB\"\nversion = \"0.1.0\"\nsource = \"/src/offb\"\nenabled = true\n"))?
+            std.sys.Fs.write("$base/offb/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"offb\"\nname = \"OffB\"\nversion = \"0.1.0\"\napi = 1\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
+            std.sys.Fs.write("$base/offb/plugin/fx.wasm", good_wasm)?
+
+            let setup_json = r#"{"version":1,"name":"R2b","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"mic","kind":"tone"}],"scenes":[{"id":"live","items":[]}]}"#
+            let io = reactor.Reactor.open(reactor.Config {})?
+            defer reactor.Reactor.close(move io)
+
+            let s1 = plugin_test_server(base, book_dir, setup_json)?
+            restore_plugins(mut s1, mut io)
+            assert s1.extensions.any { e => e.manifest.id == "rem" && e.enabled }
+            assert s1.extensions.any { e => e.manifest.id == "offb" && e.enabled }
+
+            // Remove `rem` in Blood and disable `offb` in Blood.
+            let _ = plugin_rpc(mut s1, mut io, "plugin_remove", isocast.proto.object([("id", isocast.proto.string("rem"))]))?
+            let _ = plugin_rpc(mut s1, mut io, "plugin_disable", isocast.proto.object([("id", isocast.proto.string("offb"))]))?
+
+            // 1. Finder adds .DS_Store (and desktop.ini / Thumbs.db) to plugin/: both Blood states stay intact!
+            std.sys.Fs.write("$base/rem/plugin/.DS_Store", b"junk".to_vec())?
+            std.sys.Fs.write("$base/offb/plugin/.DS_Store", b"junk".to_vec())?
+            std.sys.Fs.write("$base/offb/plugin/desktop.ini", b"junk".to_vec())?
+            std.sys.Fs.write("$base/offb/plugin/Thumbs.db", b"junk".to_vec())?
+            let s2 = plugin_test_server(base, book_dir, setup_json)?
+            restore_plugins(mut s2, mut io)
+            assert !(s2.extensions.any { e => e.manifest.id == "rem" })
+            assert s2.extensions.any { e => e.manifest.id == "offb" && !e.enabled }
+
+            // 2. install.toml unreadable for one start (mode 000 on POSIX): both Blood states stay intact!
+            if !(std.os.target() is .Windows) {
+                let fd_rem = std.sys.Fs.open("$base/rem/install.toml", .ReadNonBlockNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd_rem)
+                let fd_offb = std.sys.Fs.open("$base/offb/install.toml", .ReadNonBlockNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd_offb)
+                std.sys.set_file_mode(fd_rem, 0o000)?
+                std.sys.set_file_mode(fd_offb, 0o000)?
+                let s3 = plugin_test_server(base, book_dir, setup_json)?
+                restore_plugins(mut s3, mut io)
+                std.sys.set_file_mode(fd_rem, 0o600)?
+                std.sys.set_file_mode(fd_offb, 0o600)?
+                assert !(s3.extensions.any { e => e.manifest.id == "rem" })
+                assert s3.extensions.any { e => e.manifest.id == "offb" && !e.enabled }
+            }
+
+            // 3. User deletes leftover install.toml: Blood plugin `offb` is kept (stays disabled, not wiped)!
+            std.sys.Fs.remove("$base/offb/install.toml")?
+            let s4 = plugin_test_server(base, book_dir, setup_json)?
+            restore_plugins(mut s4, mut io)
+            assert s4.extensions.any { e => e.manifest.id == "offb" && !e.enabled }
+
+            // 4. Filter limit raised to 64: a plugin with 20 audio filters installs cleanly.
+            let pack_src = "$root/pack20"
+            std.sys.Fs.make_dir_all(pack_src)?
+            let pack_toml = "id = \"pack20\"\nname = \"Pack 20\"\nversion = \"0.1.0\"\napi = 1\n"
+            for i in 0u64..20 {
+                pack_toml.push("[[audio_filters]]\nid = \"f$i\"\ncomponent = \"fx.wasm\"\n")
+            }
+            std.sys.Fs.write("$pack_src/isocast-plugin.toml", std.bytes.of_str(pack_toml))?
+            std.sys.Fs.write("$pack_src/fx.wasm", good_wasm)?
+            let added = plugin_rpc(mut s4, mut io, "plugin_add", isocast.proto.object([
+                ("path", isocast.proto.string(pack_src)),
+                ("grant", isocast.proto.object([])),
+            ]))?
+            assert isocast.proto.text(added, "action", "") == "added"
+            assert s4.extensions.any { e => e.manifest.id == "pack20" && e.filters.len() == 20 }
+        }
+    }
+}
+test "p58 recovered binding grants cooperate with p59 carried-over plugins across enable and disable" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let doc = r##"{"version":1,"name":"CarryBind","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#000000"}],"scenes":[{"id":"live","items":[{"source":"bg"},{"id":"plug_lbl","content":{"kind":"text","data":"score.home","size":24},"rect":{"x":0,"y":0,"width":200,"height":40}}]}]}"##
+        let setup = isocast.proto.parse_setup(doc)?
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/plugins/board/plugin")?
+        // Seed Rust 0.0.19 plugin with a valid Wasm audio filter or process + data_read=["score"], enabled=true.
+        std.sys.write_text("/plugins/board/plugin/isocast-plugin.toml",
+            "id = \"board\"\nname = \"Board\"\nversion = \"1.0.0\"\napi = 1\n[permissions]\nmethods = [\"get\", \"data_get\", \"data_set\"]\ndata_read = [\"score\"]\ndata_write = [\"score\"]\n[[audio_filters]]\nid = \"gain\"\ncomponent = \"gain.wasm\"\n")?
+        // Valid minimal component header isn't needed for a disabled test; verify disabled carry-over revokes recovered p58 binding grant
+        // while a live carried-over plugin authorizes the recovered p58 binding grant.
+        std.sys.write_text("/book/collections/default.data.json",
+            r#"{"version":1,"values":{"score.home":"CARRIED_99"},"writers":{"score.home":{"kind":"plugin","id":"board","data_read":["score"],"data_write":["score"]}},"bindings":[{"slot":"live/main/plug_lbl","key":"score.home","plugin":"board"}]}"#)?
+        std.sys.write_text("/book/data-bindings.json", "{corrupt")?
+        let book = Book { dir: "/book", collection: "default", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        load_binding_grants(mut s)
+        assert !s.binding_grants_loaded && s.binding_grants.is_empty()
+        load_collection_data(mut s)
+        assert s.binding_grants.any { g => g.collection == "default" && g.slot == "live/main/plug_lbl" && g.key == "score.home" && g.plugin == "board" }
+        // Before plugin carry-over (or when plugin failed carry-over / is disabled), binding is revoked and stripped.
+        assert binding_revoked(s, "live/main/plug_lbl", "score.home")
+        let stripped = render_setup_raw(s, .LocalPerson { by: "local" })
+        let items_off = isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(stripped, "scenes"))[0], "items"))
+        assert isocast.proto.get(isocast.proto.get(items_off[1], "content"), "data").is_null()
+        // When carried-over plugin is present and enabled with matching data_read, binding renders normally.
+        let m = isocast.library.PluginManifest.parse(r#"{"id":"board","name":"Board","version":"1.0.0","api":1,"permissions":{"methods":["get","data_get","data_set"],"data_read":["score"],"data_write":["score"]}}"#)?
+        s.extensions.push(Extension { manifest: m, recordings: "", filters: [], enabled: true })
+        let before_ver = s.demand.version
+        refresh_binding_views(mut s)
+        assert s.demand.version == before_ver + 1
+        assert !binding_revoked(s, "live/main/plug_lbl", "score.home")
+        let live_raw = render_setup_raw(s, .LocalPerson { by: "local" })
+        let items_on = isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(live_raw, "scenes"))[0], "items"))
+        assert isocast.proto.text(isocast.proto.get(items_on[1], "content"), "data", "") == "score.home"
+        // Turning the carried-over plugin off revokes the recovered p58 grant again.
+        s.extensions[0].enabled = false
+        assert binding_revoked(s, "live/main/plug_lbl", "score.home")
+    }
+}

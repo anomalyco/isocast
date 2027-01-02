@@ -157,7 +157,7 @@ static size_t image_base64(const uint8_t *data, size_t size, uint8_t *out, size_
 
 // GdkPixbuf also handles JPEG input in media.c. Keep its registered GObject
 // types resident without adding a link-time dependency on the desktop stack.
-static size_t jpeg_base64(const uint8_t *src, uint32_t w, uint32_t h, uint8_t *out, size_t cap) {
+static size_t jpeg_base64(const uint8_t *src, uint32_t w, uint32_t h, double quality, uint8_t *out, size_t cap) {
     void *lib = dlopen("libgdk_pixbuf-2.0.so.0", RTLD_NOW | RTLD_LOCAL | RTLD_NODELETE);
     if (!lib) return 0;
     void *(*create)(const uint8_t *, int, int, int, int, int, int, void (*)(uint8_t *, void *), void *) =
@@ -176,10 +176,21 @@ static size_t jpeg_base64(const uint8_t *src, uint32_t w, uint32_t h, uint8_t *o
         rgb[3*i+1] = src[4*i+1];
         rgb[3*i+2] = src[4*i];
     }
+    double clamped = (quality == quality) ? quality : 0.75;
+    if (clamped < 0.0) clamped = 0.0;
+    if (clamped > 1.0) clamped = 1.0;
+    unsigned q = (unsigned)(clamped * 100.0 + 0.5);
+    if (q > 100) q = 100;
+    char qstr[4];
+    if (q == 100) { qstr[0] = '1'; qstr[1] = '0'; qstr[2] = '0'; qstr[3] = 0; }
+    else if (q >= 10) { qstr[0] = (char)('0' + q / 10); qstr[1] = (char)('0' + q % 10); qstr[2] = 0; }
+    else { qstr[0] = (char)('0' + q); qstr[1] = 0; }
+    char *keys[] = { "quality", NULL };
+    char *vals[] = { qstr, NULL };
     void *pix = create(rgb, 0, 0, 8, (int)w, (int)h, (int)w * 3, NULL, NULL);
     if (pix) {
         char *data = NULL;
-        if (save(pix, &data, &size, "jpeg", NULL, NULL, NULL)) {
+        if (save(pix, &data, &size, "jpeg", keys, vals, NULL)) {
             used = image_base64((const uint8_t *)data, size, out, cap);
             release(data);
         }
@@ -191,12 +202,18 @@ done:
     return used;
 }
 
+uint64_t iso_jpeg(const uint8_t *src, size_t count, uint32_t w, uint32_t h,
+                  double quality, uint8_t *out, size_t cap) {
+    if (!w || !h || (uint64_t)w * h > 16777216 || count != (size_t)w * h * 4) return 0;
+    return jpeg_base64(src, w, h, quality, out, cap);
+}
+
 // PNG with Sub-filtered scanlines and fixed-Huffman DEFLATE (stored fallback when
 // incompressible). The RPC expects base64 bounded by the caller's reply budget.
 uint64_t iso_png(const uint8_t *src, size_t count, uint32_t w, uint32_t h,
                  bool jpeg, uint8_t *out, size_t cap) {
     if (!w || !h || (uint64_t)w * h > 16777216 || count != (size_t)w * h * 4) return 0;
-    if (jpeg) return jpeg_base64(src, w, h, out, cap);
+    if (jpeg) return jpeg_base64(src, w, h, 0.75, out, cap);
     size_t max_png = (cap / 4) * 3;
     if (max_png < 64) return 0;
     unsigned channels = 3;

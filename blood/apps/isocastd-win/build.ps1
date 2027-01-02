@@ -2,6 +2,8 @@
 param(
     [string]$OutDir = (Join-Path $PSScriptRoot 'out'),
     [string]$Blood = 'blood',
+    [string]$CacheDir = '',
+    [string]$OpusTarball = $env:ISOCAST_OPUS_TARBALL,
     [switch]$Check,
     [switch]$Test
 )
@@ -62,8 +64,17 @@ try {
         if (Test-Path -LiteralPath $drop) { Remove-Item -LiteralPath $drop -Recurse -Force }
     }
     Copy-Item -LiteralPath "$root\apps\isocastd-core" -Destination "$work\apps\isocastd-core" -Recurse
+    $opusStage = Join-Path $PSScriptRoot 'opus'
+    $fetchOpusArgs = @{ OutDir = $opusStage }
+    if ($CacheDir) { $fetchOpusArgs['CacheDir'] = $CacheDir }
+    if ($OpusTarball) { $fetchOpusArgs['TarballPath'] = $OpusTarball }
+    & (Join-Path $PSScriptRoot 'fetch-opus.ps1') @fetchOpusArgs
+    if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+        throw "fetch-opus.ps1 failed ($LASTEXITCODE)"
+    }
     Copy-Item -Path "$PSScriptRoot\*.blood" -Destination $app
     Copy-Item -Path "$PSScriptRoot\native\*.c" -Destination "$app\native"
+    Copy-Item -LiteralPath $opusStage -Destination "$app\opus" -Recurse
     if (Test-Path -LiteralPath "$PSScriptRoot\package.lock") {
         Copy-Item -LiteralPath "$PSScriptRoot\package.lock" -Destination $work
     }

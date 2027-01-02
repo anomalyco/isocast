@@ -574,7 +574,9 @@ try {
                         $env:BLOOD_PKG_OFFICIAL_REPO = $BloodSrc
                         $env:BLOOD_PKG_ALLOW_LOCAL = '1'
                     }
-                    & (Join-Path $dir 'build.ps1') -Blood $bloodExe -OutDir $stage -Check:$Check -Test:$Test
+                    $daemonArgs = @{ Blood = $bloodExe; OutDir = $stage; Check = $Check; Test = $Test }
+                    if ($CacheDir) { $daemonArgs['CacheDir'] = $CacheDir }
+                    & (Join-Path $dir 'build.ps1') @daemonArgs
                 } finally {
                     $env:BLOOD_PKG_OFFICIAL_REPO = $prevRepo
                     $env:BLOOD_PKG_ALLOW_LOCAL = $prevLocal

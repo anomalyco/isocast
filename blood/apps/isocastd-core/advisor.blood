@@ -148,15 +148,145 @@ priv fn measured_outputs(setup: isocast.proto.Setup, stream: bool) -> Vec<std.js
     rows
 }
 
-priv fn capacity(s: Server, setup: isocast.proto.Setup, p: std.json.Value) -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
+priv const SOFTWARE_REF_W: u32 = 320
+priv const SOFTWARE_REF_H: u32 = 180
+priv const SOFTWARE_REF_FPS: u32 = 30
+priv const SOFTWARE_REF_HOST: str = "four-vCPU hosted AMD EPYC and Intel Xeon runners, Windows Server 24H2, WARP and Media Foundation software H.264"
+
+priv fn software_within(w: u32, h: u32, fps: u32) -> bool {
+    std.num.max(w, h) <= std.num.max(SOFTWARE_REF_W, SOFTWARE_REF_H) &&
+        std.num.min(w, h) <= std.num.min(SOFTWARE_REF_W, SOFTWARE_REF_H) &&
+        fps <= SOFTWARE_REF_FPS
+}
+
+priv fn is_video_source(kind: str) -> bool {
+    !(kind is "mic" | "microphone" | "audio_input" | "system_audio" | "desktop" | "desktop_audio" | "application_audio" | "app_audio" | "tone")
+}
+
+// Advisory software graphics adapter capacity estimate, matching Rust's
+// `isocast_engine::estimate::software`. Never claims fits or measured capacity.
+priv fn software_capacity(setup: isocast.proto.Setup, p: std.json.Value, stream: bool, recording: bool, chip: str, rows: Vec<std.json.Value>)
+    -> std.json.Value fails { isocast.proto.RpcError } {
+    let reference = "${SOFTWARE_REF_W}\u{d7}${SOFTWARE_REF_H} at ${SOFTWARE_REF_FPS} fps"
+    let cw = setup.canvas.width
+    let ch = setup.canvas.height
+    let cfps = setup.canvas.fps
+    let demand = cw.to_f64() * ch.to_f64() * cfps.to_f64()
+    let above = !software_within(cw, ch, cfps)
+    let extra: Vec<str> = []
+    for row in rows {
+        let kind = isocast.proto.text(row, "kind", "")
+        let out_name = isocast.proto.text(row, "output", "")
+        if kind != "program" || out_name != "program" { extra.push(out_name) }
+    }
+    let larger: Vec<str> = []
+    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        if !is_video_source(src.kind) { continue }
+        let raw_row = if i < raw_sources.len() { raw_sources[i].clone() } else { std.json.Value.Null }
+        let explicit = !isocast.proto.get(raw_row, "width").is_null() || !isocast.proto.get(raw_row, "height").is_null() || !isocast.proto.get(raw_row, "fps").is_null()
+        if explicit && !software_within(src.width, src.height, src.fps) {
+            larger.push("${src.id} (${src.width}\u{d7}${src.height}, ${src.fps} fps)")
+        }
+    }
+    let basis = "assumed: software graphics adapter; advisory program-only reference $reference, tested on $SOFTWARE_REF_HOST with two same-sized test-pattern sources and a tone, one H.264 program recording, no ISO or stream; zero drops for 20 seconds headless and 20 seconds with two previews paused; the same controls also held 36 fps. Local capacity is unmeasured; streams, ISO files, other codecs and other canvases are not qualified"
+    let summary = if above {
+        "software graphics adapter ($chip): the ${cw}\u{d7}${ch} at ${cfps} fps canvas is above the assumed advisory reference of $reference for a program recording only, so expect dropped frames; lower the canvas and its sources to $reference or less (a smaller output encode alone doesn't reduce the compositing work)"
+    } else {
+        "software graphics adapter ($chip): compositing and preview run on the CPU; the ${cw}\u{d7}${ch} at ${cfps} fps canvas is within the assumed advisory reference of $reference for a program recording only, which is not a capacity guarantee: other load on this machine can still cost frames"
+    }
+    summary.push("; reference tested on $SOFTWARE_REF_HOST with two same-sized test-pattern sources, a tone and one H.264 program recording; local capacity is unmeasured")
+    if !extra.is_empty() {
+        summary.push("; additional outputs (${std.text.join(extra, ", ")}) are not qualified on a software adapter and may drop frames")
+    }
+    if !larger.is_empty() {
+        summary.push("; sources above the reference (${std.text.join(larger, ", ")}) are not qualified: lower them too")
+    }
+    let suggestions: Vec<std.json.Value> = []
+    if above {
+        suggestions.push(isocast.proto.object([
+            ("description", isocast.proto.string("lower the canvas and its sources to $reference or less, recording the program only")),
+            ("change", .Null), ("method", .Null), ("load", isocast.proto.value(0.0f64)),
+            ("capacity", isocast.proto.string("no_margin")), ("after_take", isocast.proto.value(recording)),
+        ]))
+    } else if !larger.is_empty() {
+        suggestions.push(isocast.proto.object([
+            ("description", isocast.proto.string("lower the sources above the reference (${std.text.join(larger, ", ")}) to $reference or less")),
+            ("change", .Null), ("method", .Null), ("load", isocast.proto.value(0.0f64)),
+            ("capacity", isocast.proto.string("no_margin")), ("after_take", isocast.proto.value(recording)),
+        ]))
+    }
+    let admission = std.json.Value.Null
+    if !isocast.proto.get(p, "add_iso").is_null() {
+        let id = isocast.proto.text(p, "add_iso", "")
+        let .Some(i) = (setup.sources.find_index { src => src.id == id && is_video_source(src.kind) }) else {
+            let vids = [src.id.clone() for src in setup.sources if is_video_source(src.kind)]
+            fail isocast.proto.invalid("add_iso: no video source '$id'; video sources: ${std.text.join(vids, ", ")}")
+        }
+        let iso_ids = isocast.proto.strings(isocast.proto.get(setup.recording.iso, "sources"))
+        let on = isocast.proto.flag(setup.recording.iso, "enabled", false) && iso_ids.contains(setup.sources[i].id)
+        let desc = if on { "$id's ISO file is already on" } else { "$id's ISO file stays off" }
+        let reason = if !on {
+            isocast.proto.string("ISO files are not qualified on a software graphics adapter; the $reference reference covers only a single H.264 program recording, and local capacity remains unmeasured")
+        } else { std.json.Value.Null }
+        admission = isocast.proto.object([
+            ("source", isocast.proto.string(id)), ("on", isocast.proto.value(on)), ("as_is", isocast.proto.value(on)),
+            ("change", .Null), ("description", isocast.proto.string(desc)), ("reason", reason),
+            ("width", .Null), ("height", .Null), ("fps", .Null),
+        ])
+    }
+    let res = isocast.proto.object([
+        ("resource", isocast.proto.string("software_renderer")),
+        ("unit", isocast.proto.string("pixels_per_second")),
+        ("demand", isocast.proto.value(demand)),
+        ("capacity", .Null),
+        ("load", .Null),
+        ("basis", isocast.proto.string(basis)),
+    ])
+    let key = std.enc.hex_32(std.crypto.sha256(isocast.proto.array(rows).encode()))
+    isocast.proto.object([
+        ("chip", isocast.proto.string(chip)), ("encode_engines", isocast.proto.value(0u64)),
+        ("engine_pixels_per_second", isocast.proto.value(0.0f64)), ("basis", isocast.proto.string(basis)),
+        ("summary", isocast.proto.string(summary)), ("workload_key", isocast.proto.string(key)),
+        ("load", isocast.proto.value(0.0f64)), ("capacity", isocast.proto.string("no_margin")),
+        ("streaming", isocast.proto.value(stream)), ("iso_drop_percent", isocast.proto.value(0.0f64)),
+        ("outputs", isocast.proto.array(rows)), ("resources", isocast.proto.array([res])),
+        ("suggestions", isocast.proto.array(suggestions)), ("admission", admission), ("measured", .Null),
+    ])
+}
+
+priv fn cached_software_info(mut s: Server) -> (bool, str) needs { Host } {
+    if s.machine_cache.is_object() {
+        let sw = isocast.proto.flag(s.machine_cache, "software_renderer", false)
+        let chip = isocast.proto.text(s.machine_cache, "chip", isocast.proto.text(s.ctl.snapshot.machine_info, "chip", "unknown"))
+        return (sw, chip)
+    }
+    if s.software_renderer is .Some(sw) {
+        let chip = if !s.software_chip.is_empty() { s.software_chip.clone() }
+            else { isocast.proto.text(s.ctl.snapshot.machine_info, "chip", "unknown") }
+        return (sw, chip)
+    }
+    let parsed = cached_machine_info(mut s)
+    let sw = s.software_renderer ?? isocast.proto.flag(parsed, "software_renderer", false)
+    let chip = if !s.software_chip.is_empty() { s.software_chip.clone() }
+        else { isocast.proto.text(parsed, "chip", isocast.proto.text(s.ctl.snapshot.machine_info, "chip", "unknown")) }
+    (sw, chip)
+}
+
+priv fn capacity(mut s: Server, setup: isocast.proto.Setup, p: std.json.Value) -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
     let stream = isocast.proto.flag(p, "stream", if isocast.proto.get(p, "setup").is_null() { s.demand.broadcast } else { setup.stream.enabled })
     let rows = measured_outputs(setup, stream)
+    let (is_sw, cached_chip) = cached_software_info(mut s)
+    if is_sw {
+        return software_capacity(setup, p, stream, s.demand.record, cached_chip, rows)?
+    }
     let total = 0.0
     for row in rows { total += isocast.proto.number(row, "pixels_per_second", 0).to_f64() }
     let measured = s.calibration.pixels > 0.0
     // Calibration already measures aggregate throughput. Only scale the fallback.
     let topology = if !measured && s.cfg.os == "macos" { os_call("encoder_topology", .Null) ?? .Null } else { std.json.Value.Null }
-    let chip = isocast.proto.text(topology, "chip", isocast.proto.text(s.ctl.snapshot.machine_info, "chip", "unknown"))
+    let chip = isocast.proto.text(topology, "chip", cached_chip)
     let (engines, per_engine, from_topo) = engine_budget(if measured { s.calibration.pixels } else { 0.0 }, topology)
     let rate = per_engine*engines.to_f64()
     let basis = if measured { "Local short encoder diagnostic; aggregate throughput, not a sustained per-chip fit" }
@@ -182,6 +312,7 @@ priv fn capacity(s: Server, setup: isocast.proto.Setup, p: std.json.Value) -> st
     isocast.proto.object([("chip", isocast.proto.string(chip)), ("encode_engines", isocast.proto.value(engines)),
         ("engine_pixels_per_second", isocast.proto.value(per_engine)), ("basis", isocast.proto.string(basis)), ("outputs", isocast.proto.array(rows)), ("streaming", isocast.proto.value(stream)),
         ("load", isocast.proto.value(load)), ("capacity", isocast.proto.string(capacity_class(load))), ("workload_key", isocast.proto.string(key)), ("admission", admission),
+        ("resources", isocast.proto.array([])), ("suggestions", isocast.proto.array([])),
         ("iso_drop_percent", isocast.proto.value(if load > 1.0 { 100.0*(1.0-1.0/load) } else { 0.0 })), ("summary", isocast.proto.string("${capacity_class(load)}: $basis"))])
 }
 
@@ -307,9 +438,9 @@ priv fn benchmark(mut s: Server, io: reactor.Loop, mut out: isocast.control.Outc
     let data = isocast.proto.get(p, "setup")
     if method == "tune" && (optimizer_busy(s) || s.calibration.start != 0) { fail wrong_state("tune: wait for the encoder diagnostic") }
     let setup = if data.is_null() { s.ctl.setup.clone() } else { isocast.proto.from_setup(data)? }
-    let problems = isocast.proto.validate(setup)
+    let problems = if data.is_null() { isocast.proto.validate_edit(setup, setup) } else { isocast.proto.validate(setup) }
     if !problems.is_empty() { fail isocast.proto.invalid(problems[0].message) }
-    if method == "estimate_capacity" { return capacity(s, setup, p)? }
+    if method == "estimate_capacity" { return capacity(mut s, setup, p)? }
     if method == "optimize" {
         if output_busy(s) { fail wrong_state("not while recording or streaming: the benchmark would compete for the encoders; stop first") }
         if s.calibration.start != 0 { fail wrong_state("optimize: wait for calibration to finish") }
@@ -341,7 +472,7 @@ priv fn benchmark(mut s: Server, io: reactor.Loop, mut out: isocast.control.Outc
             doc = isocast.proto.merge_patch(doc, isocast.proto.object([("recording", isocast.proto.object([("program", isocast.proto.object([("enabled", isocast.proto.value(true)), ("encoder", enc)]))]))]))
         }
         setup = isocast.proto.from_setup(doc)?
-        let issues = isocast.proto.validate(setup)
+        let issues = isocast.proto.validate_edit(s.ctl.setup, setup)
         if !issues.is_empty() { fail isocast.proto.invalid(issues[0].message) }
     }
     if !setup.canvases.is_empty() && (setup.canvases.any { c => c.recording.is_object() || c.stream.is_object() }) { fail unavailable("tune: cannot measure additional canvas outputs") }
@@ -457,4 +588,65 @@ test "stream optimization preserves valid custom loopback SRT servers and reject
             !e.message.contains("secret-phrase")
     }
     assert (try optimized_stream(base, "streaming", "twitch", isocast.proto.string("srt://127.0.0.1:9000"), .Some(8000), mut notes)).is_err()
+}
+
+test "software_renderer capacity estimate reports advisory resource, warnings and ISO refusal" {
+    let big = isocast.proto.parse_setup(r#"{"version":1,"name":"Big","canvas":{"width":1920,"height":1080,"fps":30},
+        "sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],
+        "recording":{"folder":"/takes","program":{"enabled":true,"encoder":{"codec":"h264"}}}}"#)?
+    let est = software_capacity(big, isocast.proto.object([]), false, false, "AMD EPYC", measured_outputs(big, false))?
+    assert isocast.proto.text(est, "capacity", "") == "no_margin"
+    assert isocast.proto.number(est, "encode_engines", 9) == 0
+    assert isocast.proto.text(est, "basis", "").starts_with("assumed:")
+    assert isocast.proto.text(est, "summary", "").contains("expect dropped frames")
+    let res = isocast.proto.items(isocast.proto.get(est, "resources"))
+    assert res.len() == 1 && isocast.proto.text(res[0], "resource", "") == "software_renderer"
+    assert isocast.proto.get(res[0], "capacity").is_null() && isocast.proto.get(res[0], "load").is_null()
+    assert isocast.proto.items(isocast.proto.get(est, "suggestions")).len() == 1
+
+    let small = isocast.proto.parse_setup(r#"{"version":1,"name":"Ref","canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],
+        "recording":{"folder":"/takes","program":{"enabled":true,"encoder":{"codec":"h264"}}}}"#)?
+    let est_ref = software_capacity(small, isocast.proto.object([("add_iso", isocast.proto.string("bars"))]), false, false, "AMD EPYC", measured_outputs(small, false))?
+    assert isocast.proto.text(est_ref, "capacity", "") == "no_margin"
+    assert isocast.proto.text(est_ref, "summary", "").contains("not a capacity guarantee")
+    assert isocast.proto.items(isocast.proto.get(est_ref, "suggestions")).is_empty()
+    let adm = isocast.proto.get(est_ref, "admission")
+    assert !isocast.proto.flag(adm, "on", true) && isocast.proto.text(adm, "reason", "").contains("not qualified")
+}
+
+@derive(Copy)
+priv struct ProbeCount { n: u64 = 0 }
+
+priv layer CountingSoftHost(calls: std.sync.Shared<std.sync.Mutex<ProbeCount>>): Host needs { Host } {
+    fn os_rpc(method: str, _params: str) -> str {
+        if method == "machine_info" {
+            calls.with_mutex { mut c => c.n += 1 }
+            return r#"{"chip":"Software CPU","cores":4,"memory_gb":16.0,"os":"Linux","hardware_encoders":[],"encoders_probed":true,"software_renderer":true}"#
+        }
+        ""
+    }
+    ..
+}
+
+test "estimate_capacity caches software_renderer separately when hardware_encoders is empty" {
+    let calls = std.sync.Shared.new_mutex(ProbeCount {})
+    defer std.sync.Shared.release_mutex(move calls)
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        provide { CountingSoftHost(calls) } {
+            let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+                service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+                stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+                cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+            let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: false }
+            let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Sw","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],"recording":{"folder":"/takes","program":{"enabled":true,"encoder":{"codec":"h264"}}}}"#)?
+            let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+            let e1 = capacity(mut s, setup, isocast.proto.object([]))?
+            let e2 = capacity(mut s, setup, isocast.proto.object([]))?
+            assert isocast.proto.text(e1, "capacity", "") == "no_margin" && isocast.proto.text(e2, "capacity", "") == "no_margin"
+            assert s.machine_cache.is_null() && s.software_renderer == .Some(true) && s.software_chip == "Software CPU"
+            let count = calls.with_mutex { c => c.n }
+            assert count == 1
+        }
+    }
 }

@@ -14,6 +14,10 @@ priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: st
     let changed: Vec<str> = []
     if method == "data_set" {
         let .Object { keys, values } = isocast.proto.get(p, "values") else { fail isocast.proto.invalid("values: expected key/value object") }
+        let persist_val = isocast.proto.get(p, "persist")
+        let persist_opt: Option<bool> = if persist_val.is_null() { .None } else {
+            .Some(persist_val.as_bool() ?? fail isocast.proto.invalid("persist: expected true or false"))
+        }
         if plugin_write is .Some(allowed) {
             if allowed.is_empty() {
                 fail isocast.proto.denied("data_write: $plugin_id has no data_write prefixes")
@@ -25,25 +29,50 @@ priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: st
                 }
             }
         }
+        let cover_keys: Vec<str> = []
+        let updates: Vec<(str, bool, DataWriter)> = []
+        let persisted_changed = false
         for i in 0..keys.len() {
             let key = keys.get(i)
+            if !valid_data_key(key) { fail isocast.proto.invalid("values[$key]: invalid data key") }
             let encoded = values.get(i).encode()
-            if store.get(key) != .Some(encoded.clone()) { changed.push(key.clone()) }
+            let prev = store.get(key)
+            let existed = prev.is_some()
+            let was_kept = existed && is_key_persisted(s.data_persist, key)
+            let keep = persist_opt ?? was_kept
+            let writer = writer_for_caller_key(s, caller, key)
+            let val_changed = prev != .Some(encoded.clone())
+            let keep_changed = existed && was_kept != keep
+            let writer_changed = existed && (key_writer(s.data_persist, key) is .Some(pw) && !same_data_writer(pw, writer))
             store.set(key, encoded) ?? fail isocast.proto.invalid("values: invalid key, value or capacity")
+            if val_changed || keep_changed {
+                if !changed.contains(key) { changed.push(key.clone()) }
+            }
+            if val_changed || keep_changed || writer_changed {
+                if !cover_keys.contains(key) { cover_keys.push(key.clone()) }
+                if keep || was_kept { persisted_changed = true }
+            }
+            updates.push((key.clone(), keep, writer))
         }
-        isocast.proto.authorize_cover_data(caller, s.ctl.cover.on, s.ctl.setup, changed)?
+        isocast.proto.authorize_cover_data(caller, s.ctl.cover.on, s.ctl.setup, cover_keys)?
         let encoded_store = store.to_json()
-        if encoded_store.len() > 245760 { fail isocast.proto.invalid("values: exceeds store limit") }
+        if encoded_store.len() > DATA_STORE_LIMIT { fail isocast.proto.invalid("values: exceeds store limit") }
+        let next_dp = s.data_persist.clone()
+        for u in updates {
+            let _ = remove_overflow_key(mut next_dp, u.0)
+            set_data_meta(mut next_dp, u.0, u.1, u.2)
+        }
+        if persisted_changed && !s.book.dir.is_empty() {
+            check_candidate_data_file_limit(store, next_dp, s.binding_grants.view_of(), s.book.collection)?
+        }
         s.data = store
+        s.data_persist = next_dp
         if !changed.is_empty() {
             s.data_writes += 1
-            s.demand.data_version += 1
-            s.demand.data_len = 0
-            if encoded_store.len() <= s.demand.values.len() {
-                for i in 0..encoded_store.len() { s.demand.values[i] = encoded_store.byte(i) }
-                s.demand.data_len = encoded_store.len()
-            }
+            sync_data_demand(mut s)
+            queue_data_event(mut s, changed.view_of())
         }
+        if persisted_changed { mark_data_dirty(mut s) }
         return isocast.proto.object([("revision", isocast.proto.value(s.demand.data_version)), ("changed", isocast.proto.value(changed))])
     }
     if method == "data_delete" {
@@ -62,21 +91,24 @@ priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: st
         }
         let seen_del = std.BTreeSet.new<str>()
         for key in keys {
+            if !valid_data_key(key) { fail isocast.proto.invalid("keys[$key]: invalid data key") }
             if !seen_del.insert(key.clone()) { continue }
-            if store.delete(key) { changed.push(key.clone()) }
+            let in_ov = s.data_persist.preserved_overflow.any { ov => ov.key == key }
+            if store.delete(key) || in_ov { changed.push(key.clone()) }
         }
         isocast.proto.authorize_cover_data(caller, s.ctl.cover.on, s.ctl.setup, changed)?
-        let encoded_store = store.to_json()
         s.data = store
+        let persisted_changed = false
+        for key in changed {
+            if delete_data_meta(mut s.data_persist, key) { persisted_changed = true }
+            if remove_overflow_key(mut s.data_persist, key) { persisted_changed = true }
+        }
         if !changed.is_empty() {
             s.data_writes += 1
-            s.demand.data_version += 1
-            s.demand.data_len = 0
-            if encoded_store.len() <= s.demand.values.len() {
-                for i in 0..encoded_store.len() { s.demand.values[i] = encoded_store.byte(i) }
-                s.demand.data_len = encoded_store.len()
-            }
+            sync_data_demand(mut s)
+            queue_data_event(mut s, changed.view_of())
         }
+        if persisted_changed { mark_data_dirty(mut s) }
         return isocast.proto.object([("revision", isocast.proto.value(s.demand.data_version)), ("changed", isocast.proto.value(changed))])
     }
     let include = isocast.proto.strings(isocast.proto.get(p, "keys"))
@@ -101,23 +133,30 @@ priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: st
         }
     }
     let include_set = std.BTreeSet.new<str>()
-    for key in include { let _ = include_set.insert(key.clone()) }
+    let missing: Vec<str> = []
+    for key in include {
+        if !valid_data_key(key) { fail isocast.proto.invalid("keys[$key]: invalid data key") }
+        if !include_set.insert(key.clone()) { continue }
+        if store.get(key).is_none() { missing.push(key.clone()) }
+    }
     let output = std.json.object()
+    let kept: Vec<str> = []
     for row in store.list() {
-        let matched = if !include_set.is_empty() {
-            include_set.contains(row.key)
-        } else if !prefix_val.is_null() {
-            if req_prefix.is_empty() { true } else { isocast.library.data_key_under(row.key, req_prefix) }
-        } else {
-            true
-        }
-        if !matched { continue }
+        let in_keys = include_set.is_empty() || include_set.contains(row.key)
+        let in_prefix = prefix_val.is_null() || req_prefix.is_empty() || isocast.library.data_key_under(row.key, req_prefix)
+        if !in_keys || !in_prefix { continue }
         if plugin_read is .Some(allowed) && !isocast.library.data_prefix_allows(allowed.view_of(), row.key) { continue }
         output.push(row.key, std.json.Value.parse(row.value_json) ?? fail isocast.proto.invalid("values: invalid stored data"))
+        if is_key_persisted(s.data_persist, row.key) { kept.push(row.key.clone()) }
     }
     let values = output.finish()
-    if values.encode().len() > 245760 { fail isocast.proto.invalid("values: exceeds reply limit") }
-    isocast.proto.object([("values", values), ("revision", isocast.proto.value(s.demand.data_version))])
+    if values.encode().len() > DATA_STORE_LIMIT { fail isocast.proto.invalid("values: exceeds reply limit") }
+    let reply = std.json.object()
+    reply.push("values", values)
+    reply.push("revision", isocast.proto.value(s.demand.data_version))
+    if !kept.is_empty() { reply.push("persisted", isocast.proto.value(kept)) }
+    if !missing.is_empty() { reply.push("missing", isocast.proto.value(missing)) }
+    reply.finish()
 }
 
 priv fn text_source(sources: [std.json.Value], item: std.json.Value) -> std.json.Value {
@@ -163,7 +202,7 @@ priv fn add_text(mut doc: typeset.Document, content: std.json.Value, rect: std.j
 // contains request metadata only, never setups, decoded frames or pixels.
 priv struct SnapRequest {
     key: u64, epoch: u64, version: u64, covered: bool, cover_sig: str,
-    scene: str, source: str, canvas: str, program: bool, jpeg: bool,
+    scene: str, source: str, canvas: str, program: bool, jpeg: bool, quality: f32 = 0.75,
     width: u32, after: u64, until: u64, settle: u64, filter_text: bool = false,
     blocked_text: Vec<str> = [], restricted_caller: bool = false,
     data_read: Vec<str> = [],
@@ -199,6 +238,8 @@ priv struct SnapBus {
     lookups: std.sync.Channel<Lookup> = std.sync.Channel.new<Lookup>(1),
     resolved: std.sync.Channel<(u64, bool)> = std.sync.Channel.new<(u64, bool)>(2),
     inventory: InventoryBus = InventoryBus {},
+    shows: ShowBus = ShowBus {},
+    persist: PersistBus = PersistBus {},
     accounts: AccountBus = account_bus(), outbound: Outbound = outbound(),
     upload: UploadBus,
     jobs: std.sync.Channel<SnapWork>,
@@ -210,10 +251,12 @@ priv fn snap_bus(wake: reactor.Waker) -> SnapBus fails { Fault } {
 }
 
 priv fn release_snaps(move bus: SnapBus) needs { Surfaces } {
-    let SnapBus { jobs, done, accounts, outbound, upload, inventory, lookups, resolved, cover_frames } = move bus
+    let SnapBus { jobs, done, accounts, outbound, upload, inventory, shows, persist, lookups, resolved, cover_frames } = move bus
     free_outbound(move outbound)
     release_uploads(move upload)
     release_inventory(move inventory)
+    release_show_bus(move shows)
+    release_persist(move persist)
     let left = cover_frames.with_mutex { mut slot => slot.ready.take() }
     if left is .Some(image) { release_snapshot(image) }
     std.sync.Shared.release_mutex(move cover_frames)
@@ -464,7 +507,7 @@ priv fn picture(s: Server, caller: isocast.proto.Caller, p: std.json.Value, jpeg
         else if vertical && !s.ctl.vertical.is_empty() { s.ctl.vertical.clone() } else { s.ctl.scene.clone() }
     let scene = if s.ctl.cover.on { on_air(s.ctl) } else { isocast.proto.text(p, "scene", selected) }
     let pixels = scene_pixels(s, caller, scene, source, width, height.to_u32(), vertical) catch { e => fail isocast.proto.invalid(e.message) }
-    encode_picture(pixels, scene, source, width, height.to_u32(), jpeg, file)?
+    encode_picture_quality(pixels, scene, source, width, height.to_u32(), jpeg, parse_frame_quality(p), file)?
 }
 
 test "cover_frames_match preserves identical cover media across collection switches and fails closed on change" {

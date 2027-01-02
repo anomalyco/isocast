@@ -1,6 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #define COBJMACROS
 #include <windows.h>
+#include <dxgi.h>
+#include <d3d11.h>
 #include <shellapi.h>
 #include <bcrypt.h>
 #include <aclapi.h>
@@ -505,6 +507,46 @@ static bool win_json_esc(char *dst, size_t cap, size_t *pos, const char *src, si
     return true;
 }
 
+static INIT_ONCE sw_gpu_once = INIT_ONCE_STATIC_INIT;
+static bool sw_gpu_cached = false;
+
+static BOOL CALLBACK probe_sw_gpu(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    bool hw = false;
+    static const GUID k_iid_dxgi_factory1 = {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
+    IDXGIFactory1 *factory = NULL;
+    if (SUCCEEDED(CreateDXGIFactory1(&k_iid_dxgi_factory1, (void **)&factory))) {
+        IDXGIAdapter1 *a = NULL;
+        for (UINT i = 0; SUCCEEDED(IDXGIFactory1_EnumAdapters1(factory, i, &a)); ++i) {
+            DXGI_ADAPTER_DESC1 d;
+            if (SUCCEEDED(IDXGIAdapter1_GetDesc1(a, &d)) &&
+                !(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) &&
+                !(d.VendorId == 0x1414 && d.DeviceId == 0x008c)) {
+                ID3D11Device *dev = NULL;
+                ID3D11DeviceContext *dev_ctx = NULL;
+                const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+                if (SUCCEEDED(D3D11CreateDevice((IDXGIAdapter *)a, D3D_DRIVER_TYPE_UNKNOWN, NULL,
+                                                D3D11_CREATE_DEVICE_BGRA_SUPPORT, &level, 1,
+                                                D3D11_SDK_VERSION, &dev, NULL, &dev_ctx))) {
+                    if (dev_ctx) ID3D11DeviceContext_Release(dev_ctx);
+                    if (dev) ID3D11Device_Release(dev);
+                    hw = true;
+                }
+            }
+            IDXGIAdapter1_Release(a);
+            if (hw) break;
+        }
+        IDXGIFactory1_Release(factory);
+    }
+    sw_gpu_cached = !hw;
+    return TRUE;
+}
+
+static bool win_software_renderer(void) {
+    InitOnceExecuteOnce(&sw_gpu_once, probe_sw_gpu, NULL, NULL);
+    return sw_gpu_cached;
+}
+
 uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
     if (!name || !n || !dst || !cap) return 0;
     SYSTEM_INFO si;
@@ -535,8 +577,8 @@ uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
         size_t cp = 0;
         if (!win_json_esc(chip_esc, sizeof chip_esc, &cp, chip, strlen(chip))) return 0;
         int wrote = snprintf((char *)dst, cap,
-            "{\"chip\":\"%s\",\"memory_gb\":%.2f,\"cores\":%u,\"os\":\"Windows\",\"hardware_encoders\":[]}",
-            chip_esc, mem_gb, (unsigned)cores);
+            "{\"chip\":\"%s\",\"memory_gb\":%.2f,\"cores\":%u,\"os\":\"Windows\",\"hardware_encoders\":[],\"software_renderer\":%s}",
+            chip_esc, mem_gb, (unsigned)cores, win_software_renderer() ? "true" : "false");
         return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
     }
     return 0;

@@ -1,0 +1,726 @@
+namespace isocastd_core
+
+// Output, replay, mono ISO, status-field and JPEG quality parity helpers.
+
+priv const NEEDS_PICK: u32 = 24
+
+priv fn needs_pick_error(id: str) -> str {
+    "source \"$id\": no screen or window chosen yet; choose one with `isocast screen pick $id` (method `screen_pick`)"
+}
+
+/// Replay video bitrate when the buffer encodes on its own (no `[stream]`):
+/// `recording.replay.video_bitrate_kbps` if set, else ~0.1 bpp clamped to
+/// 1,000..40,000 kb/s (matching Rust `ReplaySettings::bitrate_kbps`).
+priv fn replay_video_bitrate_kbps(setup: isocast.proto.Setup, width: u32, height: u32, fps: u32) -> u32 {
+    let replay = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "replay")
+    let raw = isocast.proto.get(replay, "video_bitrate_kbps")
+    if !raw.is_null() {
+        let explicit = raw.as_u64() ?? 0
+        if explicit > 0 { return std.num.clamp(explicit, 500u64, 100000u64).to_u32() }
+    }
+    let bits = width.to_f64() * height.to_f64() * fps.to_f64() * 0.1
+    let kbps = (bits / 1000.0 + 0.5).to_u64()
+    std.num.clamp(kbps, 1000u64, 40000u64).to_u32()
+}
+
+/// Effective `(width, height, video_bitrate_kbps)` for the main replay/stream
+/// H.264 encoder. When `[stream]` is present, replay shares the stream format;
+/// otherwise it encodes at the program size and `recording.replay` bitrate.
+priv fn replay_video_spec(setup: isocast.proto.Setup) -> (u32, u32, u32) {
+    if isocast.proto.get(setup.raw, "stream").is_object() {
+        return (setup.stream.width, setup.stream.height, setup.stream.video_bitrate_kbps.to_u32())
+    }
+    let w = setup.recording.width
+    let h = setup.recording.height
+    let kbps = replay_video_bitrate_kbps(setup, w, h, setup.canvas.fps)
+    (w, h, kbps)
+}
+
+priv fn replay_or_stream_kbps(setup: isocast.proto.Setup) -> u64 {
+    replay_video_spec(setup).2.to_u64()
+}
+
+/// Recording AAC bitrate matching Rust defaults per OS and channel count:
+/// 128 kb/s mono everywhere; 256 kb/s stereo on macOS; 192 kb/s stereo on
+/// Linux and Windows. Honours explicit `recording.audio_bitrate_kbps`.
+priv fn recording_audio_kbps(setup: isocast.proto.Setup, os: str, channels: u8) -> u64 {
+    let raw_rec = isocast.proto.get(setup.raw, "recording")
+    let explicit = isocast.proto.get(raw_rec, "audio_bitrate_kbps").as_u64()
+    if explicit is .Some(kbps) && kbps > 0 {
+        return if channels == 1 { std.num.min(kbps, 192u64) } else { kbps }
+    }
+    if channels == 1 { return 128u64 }
+    if os == "macos" { 256u64 } else { 192u64 }
+}
+
+/// Determine whether an ISO audio source opens as mono (1 ch) or stereo (2 ch).
+/// Only probes `AudioIo.list_devices()` for a microphone without explicit `channels`.
+priv fn iso_channel_count(setup: isocast.proto.Setup, id: str, os: str) -> u8 needs { audiograph.AudioIo } {
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        if src.id != id { continue }
+        if !mic_kind(src.kind) { return 2u8 }
+        let row = if i < rows.len() { rows[i].clone() } else { std.json.Value.Null }
+        let sel = isocast.proto.items(isocast.proto.get(row, "channels"))
+        if sel.len() == 1 { return 1u8 }
+        if sel.len() >= 2 { return 2u8 }
+        let devices = audiograph.AudioIo.list_devices() ?? return 2u8
+        let spec = SoundPort { id: src.id.clone(), kind: src.kind.clone(), query: src.device.clone() }
+        if (try audio_device(spec, os, devices)) is .Ok(cfg) && !cfg.stereo { return 1u8 }
+        return 2u8
+    }
+    2u8
+}
+
+priv fn iso_ch_for(pairs: Vec<(str, u8)>, id: str) -> Option<u8> {
+    for row in pairs {
+        if row.0 == id { return .Some(row.1) }
+    }
+    .None
+}
+
+priv fn sync_manifest_iso_channels(mut m: isocast.proto.Manifest, pairs: Vec<(str, u8)>) -> bool {
+    if pairs.is_empty() { return false }
+    let changed = false
+    for f in mut m.files {
+        if f.kind != "iso" { continue }
+        for tr in mut f.audio {
+            if iso_ch_for(pairs, tr.source) is .Some(ch) && tr.channels != ch.to_u32() {
+                tr.channels = ch.to_u32()
+                changed = true
+            }
+        }
+    }
+    changed
+}
+
+priv fn sync_server_iso_channels(mut s: Server, b: Bridge) {
+    if s.ctl.session.is_none() { return }
+    let pairs = b.iso_channels.with { v => v.clone() }
+    if pairs.is_empty() { return }
+    if s.ctl.session.take() is .Some(current) {
+        if sync_manifest_iso_channels(mut current.manifest, pairs) { s.dirty = true }
+        s.ctl.session = .Some(current)
+    }
+}
+
+priv fn audio_session_channels(kbps: u64, channels: u8) -> codec.AudioSession
+    needs { Codecs } fails { codec.Error } {
+    let ch = if channels == 1 { 1u8 } else { 2u8 }
+    let mask = if ch == 1 { 0u64 } else { 3u64 }
+    let layout = frame.AudioLayout { channels: ch, sample_rate: 48000, channel_mask: mask }
+    let cfg = codec.AudioConfig { codec: .AacLc, layout, frame_samples: 1024, format: .F32Planar, kbps: kbps.to_u32() }
+    Codecs.open_audio(cfg)?
+}
+
+/// Fingerprint each ISO audio input's selector and resolved channel count so
+/// switching a microphone device or channel count during idle preview reopens
+/// the media graph before recording.
+priv fn iso_audio_spec(setup: isocast.proto.Setup, devices: std.json.Value) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for id in isocast.control.iso_inputs(setup) {
+        let dev = ""
+        for src in setup.sources {
+            if src.id == id {
+                if mic_kind(src.kind) { dev = src.device.clone() }
+                break
+            }
+        }
+        let ch = isocast.control.iso_source_channels(setup, id, devices)
+        rows.push(isocast.proto.array([isocast.proto.string(id), isocast.proto.string(dev), isocast.proto.value(ch)]))
+    }
+    isocast.proto.array(rows)
+}
+
+priv fn live_iso_channel_count(setup: isocast.proto.Setup, id: str, os: str, ports: Vec<Endpoint>) -> u8
+    needs { audiograph.AudioIo } {
+    for p in ports {
+        if p.spec.id == id && p.stream.is_some() && mic_kind(p.spec.kind) {
+            return if p.stereo { 2u8 } else { 1u8 }
+        }
+    }
+    iso_channel_count(setup, id, os)
+}
+
+/// Re-match ISO AAC encoders to the live microphone channel count at recording
+/// start (before `.Begin` is queued for the writer). If a replacement encoder
+/// cannot open, keep the existing session; `submit_iso_audio` adapts channels
+/// without silencing the track.
+priv fn refresh_iso_encoders(b: Bridge, setup: isocast.proto.Setup, os: str, ports: Vec<Endpoint>,
+    mut mix: Mixer, mut aac: Vec<codec.AudioSession>)
+    needs { Codecs, codec.AudioEncoder, audiograph.AudioIo } {
+    if mix.isos.is_empty() { return }
+    let changed = false
+    for k in 0..mix.isos.len() {
+        if 3 + k >= aac.len() { break }
+        let want = live_iso_channel_count(setup, mix.isos[k].id, os, ports)
+        if want == mix.isos[k].channels { continue }
+        let kbps = recording_audio_kbps(setup, os, want)
+        match try audio_session_channels(kbps, want) {
+            .Ok(next) => {
+                codec.AudioEncoder.close(std.mem.replace(mut aac[3 + k], move next))
+                mix.isos[k].channels = want
+                mix.isos[k].frame.reset(0, mix.generation) ?? ()
+                changed = true
+            },
+            .Err(_) => {},
+        }
+    }
+    if changed {
+        let pairs: Vec<(str, u8)> = [(tr.id.clone(), tr.channels) for tr in mix.isos]
+        b.iso_channels.with { mut slot => slot = pairs }
+    }
+}
+
+/// Open the shared stream/replay H.264 encoder. When `[stream]` is not enabled
+/// (and replay is not actively requested), a failure to pre-warm the optional
+/// replay encoder emits a warning instead of aborting the recording.
+priv fn open_live_encoder(b: Bridge, setup: isocast.proto.Setup, stream: codec.VideoConfig,
+    program_id: u64, software: bool, mut route: Router, mut encs: Vec<Encoder>, mut log: str)
+    needs { Host, Codecs, Surfaces, reactor.Reactor } fails { Fault } {
+    let want_replay = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "replay").is_object()
+    if !setup.stream.enabled && !want_replay {
+        route.stream = 0
+        return
+    }
+    let optional = !setup.stream.enabled
+    let live = match try subscribe(mut route, stream, STREAM) {
+        .Ok(sid) => sid,
+        .Err(e) => {
+            if !optional { fail e }
+            route.stream = 0
+            warning_notice(b, "could not prepare the live encoder before recording: ${e.message}")
+            return
+        },
+    }
+    if live != 0 && live != program_id {
+        match try encoder(stream, live, false, software) {
+            .Ok(second) => encs.push_linear(move second),
+            .Err(e) => {
+                let _ = route.hub.unsubscribe(STREAM)
+                route.stream = 0
+                if !optional { fail e }
+                warning_notice(b, "could not prepare the live encoder before recording: ${e.message}")
+                return
+            },
+        }
+    }
+    route.stream = live
+    if live != 0 {
+        log.push("h264 stream session $live ${stream.width}x${stream.height} at ${replay_or_stream_kbps(setup)} kb/s\n")
+    }
+}
+
+/// Preserve identical mono planes bit-for-bit; fold mismatched stereo input to
+/// mono so a 1-channel ISO track never drops the right channel or goes silent.
+priv fn fold_iso_mono(mixed: audiograph.Block) -> audiograph.Block {
+    let out = mixed.clone()
+    for i in 0u64..128 {
+        let l = mixed.samples[i]
+        let r = mixed.samples[i + 128]
+        if l != r {
+            let m = (l + r) * 0.5
+            out.samples[i] = m
+            out.samples[i + 128] = m
+        }
+    }
+    out
+}
+priv fn submit_iso_audio(b: Bridge, mut route: Router, mut a: codec.AudioSession, mut tr: IsoAudio,
+    mixed: audiograph.Block, at: u64, generation: u64, dest: u64, epoch: u64)
+    needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor } fails { Fault } {
+    let ch = if tr.channels == 1 { 1u8 } else { 2u8 }
+    let block = if ch == 1 { fold_iso_mono(mixed) } else { mixed }
+    let chunks = tr.frame.push(generation, (at*2940).to_i64(), block) ?? fail fault("AAC framing")
+    for chunk in chunks {
+        let pcm = if ch == 1 { chunk.samples[0..1024] } else { chunk.samples[0..2048] }
+        Codecs.submit_pcm(mut a, pcm, 1024, ch, chunk.pts, generation) catch { e => fail fault("AAC submit: $e") }
+        audio_out(b, mut route, mut a, dest, epoch)?
+    }
+}
+
+/// Tracks 1-second sent video bitrate windows for the 130% / 5-second warning.
+priv struct BitrateMonitor {
+    window_at: u64 = 0,
+    window_video_bytes: u64 = 0,
+    overshoot_ms: u64 = 0,
+    warning: str = "",
+    changed: bool = false,
+}
+
+priv const BITRATE_WARNING_MSG: str = "the stream's sent video bitrate has exceeded 130% of its target for 5 s; reduce scene motion or stream resolution"
+
+priv fn bitrate_reset(mut m: BitrateMonitor) {
+    if !m.warning.is_empty() { m.changed = true }
+    m.window_at = 0
+    m.window_video_bytes = 0
+    m.overshoot_ms = 0
+    m.warning = ""
+}
+
+priv fn bitrate_sample(mut m: BitrateMonitor, now_ms: u64, video_bytes: u64, target_kbps: u64) {
+    if m.window_at == 0 || video_bytes < m.window_video_bytes || now_ms < m.window_at {
+        m.window_at = now_ms
+        m.window_video_bytes = video_bytes
+        m.overshoot_ms = 0
+        return
+    }
+    let dt = now_ms - m.window_at
+    if dt < 1000 { return }
+    let dv = video_bytes - m.window_video_bytes
+    let recent_kbps = dv.to_f64() * 8.0 / dt.to_f64()
+    if target_kbps > 0 && recent_kbps > target_kbps.to_f64() * 1.3 {
+        m.overshoot_ms += dt
+    } else {
+        m.overshoot_ms = 0
+    }
+    let had = !m.warning.is_empty()
+    if m.overshoot_ms >= 5000 {
+        if m.warning.is_empty() { m.warning = BITRATE_WARNING_MSG.clone() }
+    } else {
+        m.warning = ""
+    }
+    if had != !m.warning.is_empty() { m.changed = true }
+    m.window_at = now_ms
+    m.window_video_bytes = video_bytes
+}
+
+priv fn stream_key_problem_text(s: Server) -> str {
+    if s.cfg.os == "macos" && !s.cfg.file_keys {
+        return "The engine can't read the saved stream key. Unlock the login keychain on the engine's Mac and try again. If another build saved the key, save it again in Settings > Stream."
+    }
+    "The engine can't read the saved stream key; ${store_hint(s)}."
+}
+
+priv fn record_key_problem(mut problems: Vec<(str, str)>, tag: str, msg: str) {
+    for row in mut problems {
+        if row.0 == tag { row.1 = msg.clone(); return }
+    }
+    problems.push((tag.clone(), msg.clone()))
+}
+
+priv fn stream_key_problem_for(s: Server, canvas_id: str, dest_id: str) -> str {
+    if s.env_key { return "" }
+    let tag = if canvas_id == "main" { dest_id.clone() } else { "$canvas_id:$dest_id" }
+    for row in s.key_problems {
+        if row.0 == tag { return row.1.clone() }
+    }
+    ""
+}
+
+priv fn next_retry_fields(state: str, retry_ms: u64, retry_us: u64, now_wall: u64, now_us: u64) -> (str, Option<f64>) {
+    if state != "reconnecting" || retry_ms == 0 { return ("", .None) }
+    let at = iso_timestamp(retry_ms)
+    let wait = if retry_us > 0 {
+        retry_us.saturating_sub(now_us).to_f64() / 1000000.0
+    } else {
+        retry_ms.saturating_sub(now_wall).to_f64() / 1000.0
+    }
+    (at, .Some(wait))
+}
+
+priv fn parse_frame_quality(p: std.json.Value) -> f32 {
+    let raw = isocast.proto.get(p, "quality").as_f64() ?? 0.75
+    if raw != raw { return 0.75f32 }
+    std.num.clamp(raw, 0.0, 1.0).to_f32()
+}
+
+priv fn encode_picture_quality(pixels: [u8], scene: str, source: str, width: u32, height: u32, jpeg: bool, quality: f32, file: bool)
+    -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
+    let cap = std.num.min(SNAP_REPLY_LIMIT-16384, 65536u64+6*width.to_u64()*height.to_u64())
+    let bytes = Vec.zeroed_u8(if file { 33554432u64 } else { cap })
+    let n = if jpeg { Host.jpeg(pixels, width, height, quality, mut bytes) }
+        else { Host.png(pixels, width, height, false, mut bytes) }
+    if n == 0 { fail isocast.proto.invalid("snapshot: image exceeds reply limit") }
+    let image = std.text.from_utf8_slice(bytes[0..n]) ?? fail isocast.proto.invalid("snapshot: invalid image encoding")
+    let label_key = if source.is_empty() { "scene" } else { "source" }
+    let label_val = if source.is_empty() { scene } else { source }
+    isocast.proto.object([(if jpeg { "jpeg_base64" } else { "png_base64" }, isocast.proto.string(image)),
+        (label_key, isocast.proto.string(label_val)), ("width", isocast.proto.value(width)), ("height", isocast.proto.value(height))])
+}
+
+test "replay video spec honors explicit video_bitrate_kbps, Rust bpp default, and stream sharing" {
+    let s1080 = isocast.proto.parse_setup(r#"{"version":1,"name":"R","canvas":{"width":1920,"height":1080,"fps":60},"recording":{"folder":"/r","replay":{"seconds":10}}}"#)?
+    assert replay_video_spec(s1080) == (1920u32, 1080u32, 12442u32)
+
+    let s4k = isocast.proto.parse_setup(r#"{"version":1,"name":"R","canvas":{"width":3840,"height":2160,"fps":60},"recording":{"folder":"/r","replay":{"seconds":10}}}"#)?
+    assert replay_video_spec(s4k) == (3840u32, 2160u32, 40000u32)
+
+    let small = isocast.proto.parse_setup(r#"{"version":1,"name":"R","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/r","replay":{"seconds":10}}}"#)?
+    assert replay_video_spec(small) == (320u32, 180u32, 1000u32)
+
+    let custom = isocast.proto.parse_setup(r#"{"version":1,"name":"R","canvas":{"width":1920,"height":1080,"fps":60},"recording":{"folder":"/r","replay":{"seconds":10,"video_bitrate_kbps":18000}}}"#)?
+    assert replay_video_spec(custom) == (1920u32, 1080u32, 18000u32)
+
+    let with_stream = isocast.proto.parse_setup(r#"{"version":1,"name":"R","canvas":{"width":3840,"height":2160,"fps":60},"recording":{"folder":"/r","replay":{"seconds":10,"video_bitrate_kbps":18000}},"stream":{"service":"youtube","video_bitrate_kbps":6000}}"#)?
+    assert replay_video_spec(with_stream) == (1920u32, 1080u32, 6000u32)
+}
+
+test "recording audio bitrate matches Rust defaults per OS and channel count" {
+    let base = isocast.proto.parse_setup(r#"{"version":1,"name":"A","canvas":{"width":1280,"height":720,"fps":30},"recording":{"folder":"/r"}}"#)?
+    assert recording_audio_kbps(base, "macos", 2) == 256
+    assert recording_audio_kbps(base, "macos", 1) == 128
+    assert recording_audio_kbps(base, "linux", 2) == 192
+    assert recording_audio_kbps(base, "linux", 1) == 128
+    assert recording_audio_kbps(base, "windows", 2) == 192
+    assert recording_audio_kbps(base, "windows", 1) == 128
+
+    let explicit = isocast.proto.parse_setup(r#"{"version":1,"name":"A","canvas":{"width":1280,"height":720,"fps":30},"recording":{"folder":"/r","audio_bitrate_kbps":320}}"#)?
+    assert recording_audio_kbps(explicit, "macos", 2) == 320
+    assert recording_audio_kbps(explicit, "macos", 1) == 192
+}
+
+test "bitrate warning triggers after 5 s above 130 percent and clears on recovery or disconnect" {
+    let m = BitrateMonitor {}
+    bitrate_sample(mut m, 1000, 0, 1000)
+    assert m.warning.is_empty() && !m.changed
+    // 1400 kb/s = 175000 bytes/sec (> 1300 kb/s)
+    for sec in 1u64..5 {
+        bitrate_sample(mut m, 1000 + sec * 1000, sec * 175000, 1000)
+        assert m.warning.is_empty()
+    }
+    bitrate_sample(mut m, 6000, 5 * 175000, 1000)
+    assert m.warning == BITRATE_WARNING_MSG && m.changed
+    m.changed = false
+    // Drop to 1000 kb/s = 125000 bytes/sec -> clears warning
+    bitrate_sample(mut m, 7000, 5 * 175000 + 125000, 1000)
+    assert m.warning.is_empty() && m.changed
+    // Re-trigger then reset on disconnect
+    for sec in 1u64..6 {
+        bitrate_sample(mut m, 7000 + sec * 1000, 5 * 175000 + 125000 + sec * 175000, 1000)
+    }
+    assert !m.warning.is_empty()
+    m.changed = false
+    bitrate_reset(mut m)
+    assert m.warning.is_empty() && m.changed
+}
+
+test "next_retry_fields reports countdown only while reconnecting and frame quality clamps" {
+    let (at0, wait0) = next_retry_fields("live", 5000, 5000000, 2000, 2000000)
+    assert at0.is_empty() && wait0.is_none()
+    let (at1, wait1) = next_retry_fields("reconnecting", 5000, 4500000, 2000, 2000000)
+    assert !at1.is_empty() && wait1 == .Some(2.5)
+    let (_, wait2) = next_retry_fields("reconnecting", 5000, 0, 2000, 0)
+    assert wait2 == .Some(3.0)
+    assert parse_frame_quality(isocast.proto.parse_json("{}")?) == 0.75f32
+    assert parse_frame_quality(isocast.proto.parse_json(r#"{"quality":0.25}"#)?) == 0.25f32
+    assert parse_frame_quality(isocast.proto.parse_json(r#"{"quality":2.5}"#)?) == 1.0f32
+    assert parse_frame_quality(isocast.proto.parse_json(r#"{"quality":-0.5}"#)?) == 0.0f32
+}
+
+priv layer QualitySpy(recorded: std.sync.Shared<std.sync.Mutex<f32>>): Host needs { Host } {
+    fn jpeg(_pixels: [u8], _w: u32, _h: u32, quality: f32, mut output: [u8]) -> u64 {
+        recorded.with_mutex { mut q => q = quality }
+        let b64 = "ZmFrZQ=="
+        if b64.len() > output.len() { return 0 }
+        std.slice.copy_bytes(mut output, b64)
+    }
+    ..
+}
+
+test "encode_picture_quality forwards requested JPEG quality to Host.jpeg" {
+    let recorded = std.sync.Shared.new_mutex(-1.0f32)
+    defer std.sync.Shared.release_mutex(move recorded)
+    provide { Host.Disabled, QualitySpy(recorded) } {
+        let px = [0u8; 16]
+        let out = encode_picture_quality(px, "main", "", 2, 2, true, 0.35f32, false)?
+        assert isocast.proto.text(out, "jpeg_base64", "") == "ZmFrZQ=="
+        assert recorded.with_mutex { q => q } == 0.35f32
+    }
+}
+priv struct AudioSpyState {
+    opened_ch: Vec<u8> = [],
+    opened_kbps: Vec<u32> = [],
+    submitted_lens: Vec<u64> = [],
+    submitted_ch: Vec<u8> = [],
+}
+
+priv layer AudioSpy(st: std.sync.Shared<std.sync.Mutex<AudioSpyState>>, issuer: codec.AudioSession.Issuer): Codecs needs { Codecs } {
+    fn open_audio(config: codec.AudioConfig) -> codec.AudioSession fails { codec.Error } {
+        st.with_mutex { mut s =>
+            s.opened_ch.push(config.layout.channels)
+            s.opened_kbps.push(config.kbps)
+            codec.AudioSession.mint(issuer, s.opened_ch.len().to_u32(), 1)
+        }
+    }
+    fn submit_pcm(mut _s: codec.AudioSession, samples: [f32], _frames: u32, channels: u8, _pts: i64, _epoch: u64) fails { codec.Error } {
+        st.with_mutex { mut s =>
+            s.submitted_lens.push(samples.len())
+            s.submitted_ch.push(channels)
+        }
+    }
+    ..
+}
+
+priv layer EmptyAudioEnc: codec.AudioEncoder {
+    fn capabilities() -> codec.Capabilities {
+        codec.Capabilities { video: [], audio: [.AacLc], engine: .Software, max_width: 0, max_height: 0,
+            max_fps: 0, max_sessions: 8, ten_bit: false, yuv422: false, yuv444: false, alpha: false,
+            b_frames: false, dynamic_bitrate: false, zero_copy: [] }
+    }
+    fn open(_config: codec.AudioConfig) -> codec.AudioSession fails { codec.Error } { fail .Disabled }
+    fn submit(mut _s: codec.AudioSession, _block: frame.AudioDesc, _opts: codec.SubmitOptions) fails { codec.Error } { fail .Disabled }
+    fn poll(mut _s: codec.AudioSession) -> Option<frame.PacketDesc> fails { codec.Error } { .None }
+    fn set_bitrate(mut _s: codec.AudioSession, _kbps: u32) fails { codec.Error } { fail .Disabled }
+    fn release_packet(_token: frame.Token) { () }
+    fn flush(mut _s: codec.AudioSession) fails { codec.Error } { () }
+    fn close(move s: codec.AudioSession) { s.abandon() }
+}
+
+test "mono ISO submits 1-channel PCM and muxes mono MP4, MOV and MKV tracks" {
+    let spy = std.sync.Shared.new_mutex(AudioSpyState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    let issuer = codec.AudioSession.Issuer.next()
+    provide { Host.Disabled, reactor.Reactor.Disabled, Codecs.Disabled, AudioSpy(spy, issuer), EmptyAudioEnc } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let route = Router { hub: codec.hub.Hub.with_keyframe_interval(60), audio: Set.new() }
+        let rate = mediatime.Rate.new(48000, 1)?
+        let mono_sess = audio_session_channels(128, 1)?
+        defer codec.AudioEncoder.close(move mono_sess)
+        let stereo_sess = audio_session_channels(256, 2)?
+        defer codec.AudioEncoder.close(move stereo_sess)
+        let tr1 = IsoAudio { id: "mic", channels: 1, layout: 1, frame: audiograph.Framer.new(1024, rate, 0, 1)?, block: audiograph.Block.silence() }
+        let tr2 = IsoAudio { id: "keys", channels: 2, layout: 2, frame: audiograph.Framer.new(1024, rate, 0, 1)?, block: audiograph.Block.silence() }
+        for i in 0u64..8 {
+            submit_iso_audio(b, mut route, mut mono_sess, mut tr1, audiograph.Block.silence(), i * 128, 1, ISO_AUDIO, 1)?
+            submit_iso_audio(b, mut route, mut stereo_sess, mut tr2, audiograph.Block.silence(), i * 128, 1, ISO_AUDIO + 1, 1)?
+        }
+        let st = spy.with_mutex { v => AudioSpyState { opened_ch: v.opened_ch.clone(), opened_kbps: v.opened_kbps.clone(), submitted_lens: v.submitted_lens.clone(), submitted_ch: v.submitted_ch.clone() } }
+        assert st.opened_ch == [1u8, 2u8] && st.opened_kbps == [128u32, 256u32]
+        assert st.submitted_ch == [1u8, 2u8] && st.submitted_lens == [1024u64, 2048u64]
+    }
+    // Verify MP4, MOV and MKV muxers open mono and stereo tracks per ManifestFile.audio[].channels
+    provide { Host.Disabled, mediaio.Sim } {
+        let avcc: Vec<u8> = [1, 100, 0, 31, 255, 225, 0, 4, 103, 100, 0, 31, 1, 0, 4, 104, 238, 60, 128]
+        for ext in ["mp4", "mov", "mkv"] {
+            let fmt = isocast.proto.ManifestFile { path: "cam.$ext", source: "cam", kind: "iso", width: 640, height: 360, fps: 30,
+                audio: [isocast.proto.Audio { source: "mic", channels: 1 }, isocast.proto.Audio { source: "keys", channels: 2 }] }
+            let sk = sink("/out", fmt, 2112, avcc, .H264)
+            defer close_sink(move sk)
+            open_movie(mut sk, .H264)?
+            if ext == "mkv" {
+                assert sk.mux.matroska.is_some()
+                let blob: Vec<u8> = []
+                for op in sk.mux.ops {
+                    if op is .WriteAt(_, bytes) { for byte in bytes { blob.push(byte) } }
+                }
+                let has_mono = false
+                let has_stereo = false
+                for i in 0..blob.len().saturating_sub(1) {
+                    if blob[i] == 0x11 && blob[i + 1] == 0x88 { has_mono = true }
+                    if blob[i] == 0x11 && blob[i + 1] == 0x90 { has_stereo = true }
+                }
+                assert has_mono && has_stereo
+            } else {
+                assert sk.mux.movie.is_some()
+                let blob: Vec<u8> = []
+                for op in sk.mux.ops {
+                    if op is .WriteAt(_, bytes) { for byte in bytes { blob.push(byte) } }
+                }
+                let has_mono = false
+                let has_stereo = false
+                for i in 0..blob.len().saturating_sub(1) {
+                    if blob[i] == 0x11 && blob[i + 1] == 0x88 { has_mono = true }
+                    if blob[i] == 0x11 && blob[i + 1] == 0x90 { has_stereo = true }
+                }
+                assert has_mono && has_stereo
+            }
+        }
+    }
+}
+
+test "status, overview and doctor expose needs_pick, key_problem, bitrate_warning and next_retry_in_seconds" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory } {
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Parity","canvas":{"width":3840,"height":2160,"fps":60},"sources":[{"id":"desk","kind":"display"},{"id":"mic","kind":"microphone","channels":[1]}],"scenes":[{"id":"main","items":[{"source":"desk"}]}],"recording":{"folder":"/recs","program":{"enabled":true,"encoder":{"codec":"h264"}},"replay":{"seconds":15,"video_bitrate_kbps":15000}},"stream":{"enabled":true,"service":"twitch","server":"rtmps://ingest.global-contribute.live-video.net/app","destinations":[{"id":"backup","service":"youtube","server":"rtmp://127.0.0.1/backup","enabled":true}]}}"#)?
+        assert setup.stream.width == 1920 && setup.stream.height == 1080
+        let cfg = Settings { home: "/h", obs_folder: "/o", os: "linux", ring_transport: "memfd-unix", ring_service: "r",
+            service: "s", plugins: "/p", file_keys: false, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "/s.sock", setup: "/s.json",
+            cache: "/c", meter: "/m", shader: "", inject: "", hold: "", log: "/logs", require_hw: false }
+        let book = Book { dir: "/b", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s = Server { local: 0, book, cfg, ctl: isocast.control.Controller.new(setup), key: secrets.Secret.new([]) }
+        s.demand.running = true
+        s.pinned = true
+        s.ctl.engine_state = .Running
+        s.inputs.push(("desk", NEEDS_PICK))
+        s.inputs.push(("mic", 1))
+
+        // Disabled secret store records key_problem on offline destinations
+        provide { secrets.Secrets.Disabled } { sync_key(mut s) }
+        assert !stream_key_problem_for(s, "main", "main").is_empty()
+        assert !stream_key_problem_for(s, "main", "backup").is_empty()
+
+        // Active live backup with bitrate_warning + reconnecting main with next_retry_in_seconds
+        let main_spec = s.ctl.setup.stream.clone()
+        let backup_spec = isocast.proto.stream(isocast.proto.parse_json(r#"{"service":"youtube","server":"rtmp://127.0.0.1/backup","enabled":true,"video_bitrate_kbps":4000}"#)?, s.ctl.setup.canvas)
+        let warn_mon = BitrateMonitor { warning: BITRATE_WARNING_MSG.clone() }
+        s.net.routes.push(Publish { id: "main", canvas: "main", spec: main_spec, key: secrets.Secret.new(b"k1"), start: 1000, state: "reconnecting", retry: 5500, retry_at_us: 0, live: false, track: 0, vod: false })
+        s.net.routes.push(Publish { id: "backup", canvas: "main", spec: backup_spec, key: secrets.Secret.new(b"k2"), start: 1000, state: "live", live: true, rate: warn_mon, track: 0, vod: false })
+        defer clear_network(mut s.net)
+        s.ctl.stream_state = .Live
+
+        let base = isocast.control.status(s.ctl, 0, 1000)
+        let st = build_status_reply(s, base)
+        let sources = isocast.proto.items(isocast.proto.get(isocast.proto.get(st, "engine"), "sources"))
+        assert isocast.proto.text(sources[0], "state", "") == "waiting_for_permission"
+        assert isocast.proto.flag(sources[0], "needs_pick", false)
+        assert isocast.proto.text(sources[0], "error", "").contains("screen_pick")
+        assert isocast.proto.number(sources[1], "channels", 0) == 1
+
+        let streams = isocast.proto.items(isocast.proto.get(st, "streams"))
+        assert streams.len() == 2
+        assert isocast.proto.text(streams[0], "state", "") == "reconnecting"
+        assert isocast.proto.get(streams[0], "next_retry_in_seconds").as_f64() is .Some(w) && w >= 0.0
+        assert !isocast.proto.text(streams[0], "next_retry_at", "").is_empty()
+        assert isocast.proto.get(streams[0], "bitrate_warning").is_null()
+        assert isocast.proto.text(streams[1], "bitrate_warning", "") == BITRATE_WARNING_MSG
+        assert isocast.proto.get(streams[1], "next_retry_in_seconds").is_null()
+
+        // Overview copies needs_pick and reports problem fix
+        let ov = build_overview_reply(mut s, .LocalPerson { by: "local" })
+        let ov_srcs = isocast.proto.items(isocast.proto.get(ov, "sources"))
+        assert isocast.proto.flag(ov_srcs[0], "needs_pick", false)
+        let probs = isocast.proto.items(isocast.proto.get(ov, "problems"))
+        assert probs.any { p => isocast.proto.text(p, "where", "") == "sources.desk" && isocast.proto.text(p, "fix", "").contains("screen_pick") }
+
+        // Clear live routes so offline rows expose key_problem in status, overview and doctor
+        clear_network(mut s.net)
+        s.ctl.stream_state = .Idle
+        let st_off = build_status_reply(s, isocast.control.status(s.ctl, 0, 1000))
+        let off_streams = isocast.proto.items(isocast.proto.get(st_off, "streams"))
+        assert !isocast.proto.text(off_streams[0], "key_problem", "").is_empty()
+        assert isocast.proto.get(off_streams[0], "next_retry_in_seconds").is_null()
+        assert isocast.proto.get(off_streams[0], "bitrate_warning").is_null()
+        let ov_off = build_overview_reply(mut s, .LocalPerson { by: "local" })
+        let ov_st = isocast.proto.items(isocast.proto.get(isocast.proto.get(ov_off, "outputs"), "streams"))
+        assert !isocast.proto.text(ov_st[0], "error", "").is_empty()
+        let doc = build_doctor_reply(mut s, isocast.proto.object([]), isocast.proto.object([("checks", isocast.proto.array([]))]))
+        let checks = isocast.proto.items(isocast.proto.get(doc, "checks"))
+        assert checks.any { c => isocast.proto.text(c, "name", "") == "stream key: main" && isocast.proto.text(c, "detail", "").contains("can't read") }
+
+        // Once secrets become readable again, sync_key clears key_problem
+        sync_key(mut s)
+        assert stream_key_problem_for(s, "main", "main").is_empty()
+    }
+}
+
+priv fn read_sim_text(path: str) -> str needs { mediaio.Storage } fails { Fault } {
+    let fd = mediaio.Storage.open(path, .{ mode: .ReadOnly }) ?? fail fault("open $path")
+    defer { mediaio.Storage.close(move fd) ?? () }
+    let sz = mediaio.Storage.size(fd) ?? fail fault("size $path")
+    let buf = Vec.zeroed_u8(sz)
+    let got = if sz == 0 { 0u64 } else { mediaio.Storage.read_at(fd, 0, mut buf) ?? 0 }
+    std.text.from_utf8_slice(buf[0..got]) ?? fail fault("utf8 $path")
+}
+
+test "round 2: ISO channel mismatch never silences, refreshes at start, and updates output_spec" {
+    let s_a = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"cam","kind":"test_pattern","iso":true},{"id":"voice","kind":"microphone","device":"mic-a"},{"id":"sys","kind":"system_audio"}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}},"iso":{"audio":["voice","sys"]}}}"#)?
+    let s_b = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"cam","kind":"test_pattern","iso":true},{"id":"voice","kind":"microphone","device":"mic-b"},{"id":"sys","kind":"system_audio"}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}},"iso":{"audio":["voice","sys"]}}}"#)?
+    let devs_mono = isocast.proto.parse_json(r#"{"microphones":[{"id":"mic-a","name":"A","channels":1,"default":true}]}"#)?
+    let devs_stereo = isocast.proto.parse_json(r#"{"microphones":[{"id":"mic-a","name":"A","channels":2,"default":true}]}"#)?
+    assert output_spec_with(s_a, .Null) != output_spec_with(s_b, .Null)
+    assert output_spec_with(s_a, devs_mono) != output_spec_with(s_a, devs_stereo)
+
+    // Non-mic 1-channel source with default layout 0 pins to mono without becoming incompatible.
+    let rate = mediatime.Rate.new(48000, 1)?
+    let sys_iso = IsoAudio { id: "sys", channels: 2, frame: audiograph.Framer.new(1024, rate, 0, 1)?, block: audiograph.Block.silence() }
+    assert sys_iso.layout == 0 && pin_iso(mut sys_iso, false) && !sys_iso.incompatible
+
+    // fold_iso_mono keeps identical mono exact and averages stereo without silencing.
+    let mono_blk = audiograph.Block.silence()
+    mono_blk.samples[0] = 0.75f32
+    mono_blk.samples[128] = 0.75f32
+    assert fold_iso_mono(mono_blk).samples[0] == 0.75f32
+    let stereo_blk = audiograph.Block.silence()
+    stereo_blk.samples[0] = 0.0f32
+    stereo_blk.samples[128] = 0.8f32
+    assert (fold_iso_mono(stereo_blk).samples[0] - 0.4f32).abs() < 0.0001
+
+    // refresh_iso_encoders swaps a preview-opened stereo encoder to mono when a 1-ch mic is live,
+    // and updates b.iso_channels before .Begin.
+    let spy = std.sync.Shared.new_mutex(AudioSpyState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    let issuer = codec.AudioSession.Issuer.next()
+    let sim_setup = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"cam","kind":"test_pattern","iso":true},{"id":"voice","kind":"microphone","device":"mono"}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}},"iso":{"audio":["voice"]}}}"#)?
+    provide { Host.Disabled, reactor.Reactor.Disabled, Codecs.Disabled, AudioSpy(spy, issuer), EmptyAudioEnc,
+        audiograph.AudioIo.Sim(audiograph.Tone { hz: 1000.0, amplitude: 0.5, beep_frames: 48000, paired: true, disconnect: 8192 }) } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let aac = Vec.new_linear<codec.AudioSession>()
+        defer { Vec.drain_with(move aac) { move enc => codec.AudioEncoder.close(move enc) } }
+        for _ in 0..4 { aac.push_linear(audio_session_channels(256, 2)?) }
+        let mix = mixer(sim_setup, [], 0)?
+        mix.isos.push(IsoAudio { id: "voice", channels: 2, frame: mix.frame.clone(), block: audiograph.Block.silence() })
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        refresh_iso_encoders(b, sim_setup, "macos", ports, mut mix, mut aac)
+        assert mix.isos[0].channels == 1
+        let pairs = b.iso_channels.with { v => v.clone() }
+        assert iso_ch_for(pairs, "voice") == .Some(1u8)
+        let st = spy.with_mutex { v => (v.opened_ch.clone(), v.opened_kbps.clone()) }
+        assert st.0[st.0.len() - 1] == 1u8 && st.1[st.1.len() - 1] == 128u32
+    }
+}
+
+test "round 2: optional replay encoder failure warns instead of failing recording" {
+    let replay_only = isocast.proto.parse_setup(r#"{"version":1,"name":"R","canvas":{"width":640,"height":360,"fps":30},"sources":[],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}},"replay":{"seconds":5,"video_bitrate_kbps":90000}}}"#)?
+    let with_stream = isocast.proto.parse_setup(r#"{"version":1,"name":"R","canvas":{"width":640,"height":360,"fps":30},"sources":[],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}},"replay":{"seconds":5}},"stream":{"enabled":true,"service":"custom","server":"rtmp://127.0.0.1/live"}}"#)?
+    let rate = mediatime.Rate.new(30, 1)?
+    provide { Host.Disabled, reactor.Reactor.Disabled, Codecs.Disabled, Surfaces.Disabled, codec.VideoEncoder.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let route = Router { hub: codec.hub.Hub.with_keyframe_interval(45), audio: Set.new() }
+        let encs = Vec.new_linear<Encoder>()
+        defer close_outputs(move encs)
+        let log = ""
+        let pid = subscribe(mut route, video_config(replay_only, false, rate), PROGRAM)?
+        // Optional replay pre-warm fails to allocate/open under Disabled: must warn, not fail.
+        open_live_encoder(b, replay_only, video_config(replay_only, true, rate), pid, false, mut route, mut encs, mut log)?
+        assert route.stream == 0 && route.hub.sessions() == 1 && encs.is_empty() && log.is_empty()
+        let .Ok(.Warning { bytes, len }) = b.notes.try_recv() else { assert false; return }
+        assert std.text.from_utf8_lossy(bytes[0..len]).contains("could not prepare the live encoder before recording")
+
+        // Enabled stream remains fatal when its encoder cannot open.
+        let res = try open_live_encoder(b, with_stream, video_config(with_stream, true, rate), pid, false, mut route, mut encs, mut log)
+        assert res.is_err() && route.stream == 0 && route.hub.sessions() == 1
+    }
+}
+
+test "round 2: NLE export emits mono channel count for mono ISO files" {
+    provide { std.sys.MemFs, mediaio.Sim } {
+        std.sys.Fs.make_dir_all("/takes")?
+        let manifest = r#"{"version":1,"session":"s1","folder":"/takes","take_index":1,"setup":"MonoIso","status":"complete","started_at":"2026-01-01T00:00:00Z","host_time_ns":1,"duration_seconds":2.0,"files":[{"path":"cam.mp4","source":"cam","kind":"iso","width":640,"height":360,"fps":30,"audio":[{"source":"voice","channels":1}]}],"errors":[]}"#
+        std.sys.write_text("/takes/take-1.session.json", manifest)?
+        std.sys.write_text("/takes/cam.mp4", "mp4")?
+        let cfg = Settings { os: "linux", home: "/h", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "/p", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/b", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"MonoIso","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[],"scenes":[{"id":"main","items":[]}]}"#)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let caller = isocast.proto.Caller.LocalPerson { by: "local" }
+        let _ = export_take(s, caller, isocast.proto.object([("take", isocast.proto.string("/takes/take-1.session.json")),
+            ("path", isocast.proto.string("/takes/out.fcpxml")), ("format", isocast.proto.string("fcpxml"))]))?
+        let fcp = read_sim_text("/takes/out.fcpxml")?
+        assert fcp.contains("audioChannels=\"1\"") && !fcp.contains("audioChannels=\"2\"")
+        let _ = export_take(s, caller, isocast.proto.object([("take", isocast.proto.string("/takes/take-1.session.json")),
+            ("path", isocast.proto.string("/takes/out.xml")), ("format", isocast.proto.string("xmeml")), ("app", isocast.proto.string("resolve"))]))?
+        let xml = read_sim_text("/takes/out.xml")?
+        assert xml.contains("<channelcount>1</channelcount>") && !xml.contains("clipitem-audio-2")
+    }
+}
