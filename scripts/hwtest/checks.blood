@@ -1,0 +1,287 @@
+namespace hwprobe
+
+// This check never falls back to a user's setup. All paths in the JSON
+// (including Windows paths) pass through the JSON encoder.
+priv fn codec_check(name: str) -> bool {
+    name is "h264" | "hevc" | "hevc10" || name.starts_with("prores")
+}
+priv fn device(name: str) -> bool { name is "screen" | "camera" | "mic" }
+
+priv fn layer(id: str, x: u32, y: u32, w: u32, h: u32, scale: u32) -> str {
+    ",{\"source\":\"$id\",\"rect\":{\"x\":${x*scale},\"y\":${y*scale},\"width\":${w*scale},\"height\":${h*scale}}}"
+}
+
+priv fn setup(r: Run, port: u64) -> str {
+    let name = r.name
+    let codec = if !codec_check(name) { "h264" } else if name == "hevc10" { "hevc" } else { name.clone() }
+    let depth: u32 = if name == "hevc10" || name.starts_with("prores") { 10 } else { 8 }
+    let (w, h, fps): (u32, u32, u32) = if name == "audio" { (640, 360, 25) }
+        else if r.short { (640, 360, 30) }
+        else if name == "hevc10" { (3840, 2160, 30) }
+        else if name is "h264" | "hevc" { (1920, 1080, 60) }
+        else if name.starts_with("prores") || name == "composite" { (1920, 1080, 30) }
+        else if device(name) { (1280, 720, 30) } else { (640, 360, 30) }
+    let sources = r#"{"id":"bars","kind":"test_pattern","width":@W,"height":@H,"fps":@F},{"id":"tone","kind":"tone","frequency":440}"#
+    let scenes = r#"{"id":"main","items":[{"source":"bars","rect":{"x":0,"y":0,"width":@W,"height":@H}}]}"#
+    let audio = r#"["tone"]"#
+    let outputs = ""
+    let extra = ""
+    match name {
+        "composite" => {
+            sources.push(r##",{"id":"inset","kind":"test_pattern","width":640,"height":360,"fps":30,
+                "filters":[{"kind":"color_correction","saturation":-0.9},{"kind":"sharpen","sharpness":0.35}]},
+                {"id":"label","kind":"text","text":"Isocast","size":64,"width":400,"height":100},
+                {"id":"panel","kind":"color","color":"#13448a","width":640,"height":360}"##)
+            let scale = if r.short { 1u32 } else { 3u32 }
+            scenes.push(r#",{"id":"mix","items":[{"source":"panel","rect":{"x":0,"y":0,"width":@W,"height":@H}}"#)
+            scenes.push(layer("bars", 12, 12, 400, 225, scale))
+            scenes.push(layer("inset", 240, 48, 360, 202, scale))
+            scenes.push(layer("label", 18, 250, 400, 100, scale))
+            scenes.push("]}")
+        },
+        "iso" => {
+            sources.push(r#",{"id":"second","kind":"test_pattern","width":640,"height":360,"fps":30}"#)
+            outputs = r#","iso":{"enabled":true,"sources":["bars","second"],"encoder":{"codec":"h264"},"audio":["tone"]}"#
+        },
+        "audio" => {
+            sources.push(r#",{"id":"second","kind":"tone","frequency":880,"audio":{"gain_db":-6}}"#)
+            audio = r#"["tone","second"]"#
+        },
+        "replay" | "stream" => {
+            if name == "replay" { outputs = r#","replay":{"seconds":5}"# }
+            extra = r#","stream":{"service":"custom","server":"srt://127.0.0.1:@PORT?latency=120","width":640,"height":360,
+                "video_bitrate_kbps":2000,"audio_bitrate_kbps":160,"keyframe_interval_seconds":2}"#.replace("@PORT", "$port")
+        },
+        "media" => {
+            sources = r#"{"id":"bars","kind":"media","loop":true,"files":[@CLIP]},{"id":"tone","kind":"tone"}"#
+        },
+        "screen" | "camera" => {
+            let kind = if name == "screen" { "display" } else { "camera" }
+            sources = r#"{"id":"bars","kind":"@KIND","width":@W,"height":@H,"fps":@F}"#.replace("@KIND", kind)
+            audio = "[]"
+        },
+        "mic" => {
+            sources = r#"{"id":"bars","kind":"test_pattern","width":@W,"height":@H,"fps":@F},{"id":"tone","kind":"mic"}"#
+        },
+        _ => (),
+    }
+    let raw = r#"{"version":1,"name":"Hardware test","developer":{"enabled":true},
+        "canvas":{"width":@W,"height":@H,"fps":@F},"sources":[@SOURCES],"scenes":[@SCENES],
+        "recording":{"folder":@REC,"keep_free_gb":0.5,"program":{"enabled":true,
+        "encoder":{"codec":"@CODEC","bit_depth":@DEPTH,"container":"mov"},"audio":@AUDIO}@OUTPUTS}@EXTRA}"#
+    raw.replace("@SOURCES", sources).replace("@SCENES", scenes).replace("@OUTPUTS", outputs).replace("@EXTRA", extra)
+        .replace("@AUDIO", audio).replace("@W", "$w").replace("@H", "$h").replace("@F", "$fps")
+        .replace("@CODEC", codec).replace("@DEPTH", "$depth").replace("@REC", std.json.encode(path(r.dir, "recordings")))
+        .replace("@CLIP", std.json.encode(path(r.kit, "clip.mp4")))
+}
+
+priv fn apply_setup(r: Run, port: u64) needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let rev = field(call(r, "get")?, "revision").as_u64() ?? fail .Failed("missing setup revision")
+    let _ = rpc(r, "apply", "{\"revision\":$rev,\"setup\":${setup(r, port)}}")?
+}
+
+priv fn backend(r: Run) -> str needs { std.sys.Fs } fails { Problem } {
+    let log = std.sys.Fs.read_text(path(r.dir, "test.logs/developer-encoders.log")) ?? ""
+    for label in ["NVENC", "VA-API", "OpenH264", "VideoToolbox hardware", "VideoToolbox software allowed", "MF hardware", "MF software"] {
+        if log.contains("program encoder: $label\n") { return label.clone() }
+    }
+    fail .Failed("missing encoder diagnostic")
+}
+
+priv fn read_json(file: str) -> std.json.Value needs { std.sys.Fs } fails { Problem } {
+    std.json.Value.parse(std.sys.Fs.read_text(file) ?? "") ?? fail .Failed("unreadable manifest")
+}
+
+priv fn inspect(r: Run, file: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let out = run_tool(r, "isocast-take-qa", ["inspect", file.clone(), "--json"], 15)?
+    let v = std.json.Value.parse(out.stdout) ?? fail .Failed("inspect: missing result")
+    if !(out.status is .Code { code: 0 }) || field(v, "ok").as_bool() != .Some(true) {
+        fail .Failed("invalid movie (${num(v, "error_count")} inspector errors)")
+    }
+    let tracks = rows(field(v, "tracks"))
+    let video = false
+    let audio = false
+    for t in tracks {
+        if num(t, "sample_count") < 2 || num(t, "total_sample_bytes") == 0 { continue }
+        if text(t, "kind") == "video" {
+            let code = text(t, "codec")
+            let expected = match r.name {
+                "prores422_proxy" => "apco", "prores422_lt" => "apcs",
+                "prores422" => "apcn", "prores422_hq" => "apch", "prores4444" => "ap4h", _ => "",
+            }
+            if (!expected.is_empty() && code != expected) ||
+                (r.name is "hevc" | "hevc10" && !(code is "hvc1" | "hev1")) ||
+                (r.name == "h264" && !(code is "avc1" | "avc3")) { fail .Failed("unexpected video sample entry") }
+            if codec_check(r.name) {
+                let (w, h) = if r.short { (640u64, 360u64) }
+                    else if r.name == "hevc10" { (3840u64, 2160u64) } else { (1920u64, 1080u64) }
+                if num(t, "width") != w || num(t, "height") != h { fail .Failed("wrong encoded dimensions") }
+            }
+            video = true
+        }
+        if text(t, "kind") == "audio" && num(t, "sample_rate") == 48000 { audio = true }
+    }
+    if !video || !audio { fail .Failed("no video or 48 kHz audio samples") }
+    v
+}
+
+priv fn check_take(r: Run, manifest: str, recovered: bool) -> str needs { std.sys.Fs, std.sys.Process } fails { Problem } {
+    let m = read_json(manifest)?
+    let expected = if recovered { "interrupted" } else { "complete" }
+    if text(m, "status") != expected { fail .Failed("take was not finalized ($expected expected)") }
+    let files = rows(field(m, "files"))
+    let count = if r.name == "iso" { 3u64 } else { 1u64 }
+    if files.len() != count { fail .Failed("expected $count files; found ${files.len()}") }
+    let drops = 0u64
+    let frames = 0u64
+    let details = ""
+    let seen: Vec<str> = []
+    for f in files {
+        let leaf = text(f, "path")
+        if leaf.is_empty() || leaf.contains("/") || leaf.contains("\\") || seen.contains(leaf) { fail .Failed("invalid or repeated output path") }
+        seen.push(leaf.clone())
+        let movie = inspect(r, path(text(m, "folder"), leaf))?
+        if num(f, "frames") < 2 { fail .Failed("empty take") }
+        frames += num(f, "frames")
+        drops += num(f, "dropped_frames")
+        if r.name == "hevc10" && num(f, "bit_depth") != 10 { fail .Failed("10-bit request lost") }
+        if r.name == "audio" {
+            // check-take assumes one track per source. Here two inputs are
+            // intentionally mixed into one track. Inspect the track clocks.
+            let drift = field(movie, "av_drift")
+            let start = field(drift, "max_abs_start_drift_ms").as_f64() ?? fail .Failed("no A/V start clock")
+            let end = field(drift, "max_abs_end_drift_ms").as_f64() ?? fail .Failed("no A/V end clock")
+            if rows(field(f, "audio")).len() != 2 || rows(field(movie, "tracks")).len() != 2 || num(f, "audio_dropouts") != 0 {
+                fail .Failed("expected two inputs, one mix, no audio gaps")
+            }
+            details = "2 tones, A/V ${start.to_u64()}/${end.to_u64()} ms; "
+            if start > 80.0 || end > 80.0 { fail .Failed("${details}drift over 80 ms") }
+        }
+        if codec_check(r.name) { details = "${num(f, "width")}x${num(f, "height")}p${num(f, "fps")}; " }
+    }
+    if r.name == "iso" { details = "program + 2 ISOs; " }
+    "${details}$frames frames, $drops dropped; valid"
+}
+
+priv struct Picture { pixels: Vec<u8>, max: u8, range: u8 }
+
+priv fn snapshot(r: Run) -> Picture needs { std.sys.Process, std.sys.Fs } fails { Problem } {
+    let reply = rpc(r, "snapshot", r#"{"width":320}"#)?
+    let bytes = std.enc.base64_decode_vec(text(reply, "png_base64"), .Standard) ?? fail .Failed("invalid snapshot data")
+    let img = image.decode(bytes, image.Caps {}) ?? fail .Failed("invalid PNG")
+    if img.w != 320 || img.h == 0 { fail .Failed("snapshot size") }
+    let low = 255u8
+    let high = 0u8
+    for i in 0..img.pixels.len() {
+        if i%4 == 3 { continue }
+        high = std.num.max(high, img.pixels[i])
+        low = std.num.min(low, img.pixels[i])
+    }
+    Picture { pixels: img.pixels, max: high, range: high-low }
+}
+
+// The inset is desaturated; the white label and blue backing sit below
+// the patterns. Use interior regions so glyph hinting and edges may vary.
+priv fn check_mix(p: Picture) fails { Problem } {
+    if p.pixels.len() != 320*180*4 { fail .Failed("composite size") }
+    let white = 0u64
+    let blue = 0u64
+    let neutral = 0u64
+    for y in 0u64..180 {
+        for x in 0u64..320 {
+            let i = (y*320+x)*4
+            let r = p.pixels[i]
+            let g = p.pixels[i+1]
+            let b = p.pixels[i+2]
+            let low = std.num.min(r, std.num.min(g, b))
+            let high = std.num.max(r, std.num.max(g, b))
+            if x >= 9 && x < 209 && y >= 125 && y < 175 && low >= 155 { white += 1 }
+            if x >= 220 && x < 300 && y >= 140 && y < 170 && r < 55 && g > 35 && b > 90 && b > g { blue += 1 }
+            if x >= 210 && x < 275 && y >= 30 && y < 92 && high-low < 60 { neutral += 1 }
+        }
+    }
+    if white < 40 || blue < 2000 || neutral < 3000 { fail .Failed("missing label, panel or desaturated inset") }
+}
+priv fn scene_check(r: Run, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Signals } fails { Problem } {
+    let before = snapshot(r)?
+    if before.range < 32 { fail .Failed("flat or empty picture") }
+    if r.name == "snapshot" { return "PNG decoded, RGB range ${before.range}" }
+    if r.name == "cover" {
+        let _ = rpc(r, "cover", r#"{"on":true}"#)?
+        wait_ms(watch, 800)?
+        if snapshot(r)?.max > 8 { fail .Failed("Cover did not cut to black") }
+        let _ = rpc(r, "cover", r#"{"on":false}"#)?
+        wait_ms(watch, 900)?
+        if snapshot(r)?.range < 32 { fail .Failed("program stayed black") }
+        return "pattern to black and back"
+    }
+    if r.name == "composite" {
+        let _ = rpc(r, "switch_scene", r#"{"scene":"mix","transition":{"kind":"fade","duration_ms":800}}"#)?
+    }
+    wait_ms(watch, if r.name == "media" { 650 } else { 2000 })?
+    let after = snapshot(r)?
+    if after.range < 32 || after.pixels.len() != before.pixels.len() { fail .Failed("bad second picture") }
+    if r.name == "composite" { check_mix(after)? }
+    let changed = 0u64
+    for i in 0..after.pixels.len() {
+        let a = before.pixels[i]
+        let b = after.pixels[i]
+        if std.num.max(a, b)-std.num.min(a, b) > 5 { changed += 1 }
+    }
+    if changed < 96 { fail .Failed("no picture change") }
+    if r.name == "media" { "bundled clip advanced" } else { "4 layers, filters, text, fade" }
+}
+
+priv fn devices(r: Run, watch: std.sys.SignalWatcher) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Clock } fails { Problem } {
+    let _ = rpc(r, "engine", r#"{"running":true}"#)?
+    let key = if r.name == "mic" { "tone" } else { "bars" }
+    let began = std.sys.Clock.now()
+    for _ in 0..16 {
+        wait_ms(watch, 500)?
+        let sample = (std.sys.Fs.read_text(path(r.dir, "test.logs/developer-encoders.log")) ?? "").trim().split(" ")
+        if sample.len() == 3 && r.name == "mic" && sample[0] == "audio" {
+            let channels = std.num.parse_u32(sample[1]) ?? fail .Failed("invalid channel count")
+            let hz = std.num.parse_u32(sample[2]) ?? fail .Failed("invalid input rate")
+            return "audio arrived; $channels ch, $hz Hz"
+        }
+        if sample.len() == 4 && r.name != "mic" && sample[0] == "video" {
+            let w = std.num.parse_u32(sample[1]) ?? fail .Failed("invalid width")
+            let h = std.num.parse_u32(sample[2]) ?? fail .Failed("invalid height")
+            let hz = std.num.parse_u32(sample[3]) ?? fail .Failed("invalid input rate")
+            return "frames arrived; ${w}x$h, $hz fps"
+        }
+        let engine = field(call(r, "status")?, "engine")
+        for row in rows(field(engine, "sources")) {
+            if text(row, "source") != key { continue }
+            if text(row, "state") == "waiting_for_permission" { fail .Skip("permission unavailable") }
+            if text(row, "state") == "failed" && text(row, "error").contains("Device unavailable") { fail .Skip("device unavailable") }
+        }
+        if std.sys.Clock.now()-began > 10000000000 { break }
+    }
+    fail .Failed("no input arrived")
+}
+
+// Each generator emits 100 ms of tone per second. At 25 fps the engine's
+// six-frame meter updates walk through that cycle instead of missing the
+// same pulse on every pass. Check both inputs before inspecting the mix.
+priv fn audio_check(r: Run, watch: std.sys.SignalWatcher)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Clock } fails { Problem } {
+    let began = std.sys.Clock.now()
+    let first = false
+    let second = false
+    for _ in 0..48 {
+        wait_ms(watch, 145)?
+        let live = field(call(r, "status")?, "live")
+        for level in rows(field(live, "levels")) {
+            if (field(level, "peak_db").as_f64() ?? -120.0) <= -60.0 { continue }
+            if text(level, "source") == "tone" { first = true }
+            if text(level, "source") == "second" { second = true }
+        }
+        if first && second { break }
+        if std.sys.Clock.now()-began > 8000000000 { break }
+    }
+    if !first || !second { fail .Failed("one or both tone meters silent") }
+    wait_ms(watch, if r.short { 1300 } else { 28000 })?
+}

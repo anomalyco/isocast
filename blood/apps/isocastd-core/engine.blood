@@ -77,6 +77,11 @@ priv fn open_outputs(setup: isocast.proto.Setup, rate: mediatime.Rate, require_h
     route.stream = live
     if live != 0 { log.push("h264 stream session $live ${stream.width}x${stream.height} at ${setup.stream.video_bitrate_kbps} kb/s\n") }
     let first = encoder(program, id, false, software)?
+    if isocast.proto.flag(isocast.proto.get(setup.raw, "developer"), "enabled", false) {
+        let backend = Codecs.video_backend(first.video)
+        let fallback = if software { "software allowed" } else { "hardware" }
+        log.push("program encoder: ${if backend.is_empty() { "${Host.label(.Encoder)} $fallback" } else { backend }}\n")
+    }
     encs.push_linear(move first)
     if live != 0 && live != id {
         let second = encoder(stream, live, false, software)?
@@ -332,6 +337,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     defer release_screens(mut screen)
     let external = External {}
     defer close_external(mut external)
+    let measure_input = cfg.measure_input && isocast.proto.flag(isocast.proto.get(setup.raw, "developer"), "enabled", false)
     let feeds = Vec.new_linear<VideoFeed>()
     defer close_feeds(move feeds)
     let live_hidden = b.setup.with { cur => cur.hidden.clone() }
@@ -809,6 +815,27 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         let audio_reset = d.epoch != previous.epoch || d.paused != previous.paused
         if audio && !ports.is_empty() && (!pulled_audio || audio_reset) {
             pull_audio(b, mut ports, mut mix.isos, cfg.os, due.to_u64(), clock.origin, d, audio_reset)
+        }
+        // One numeric sample for the opt-in hardware check. Only the writer
+        // touches disk; no capture data, identifiers or device labels leave here.
+        if measure_input {
+            let sample = ""
+            for f in feeds {
+                let elapsed = Host.now_ticks().saturating_sub(f.opened)
+                if f.state == 1 && elapsed >= 2*mediatime.TICKS_PER_SEC && f.last is .Some(v) &&
+                    f.stream is .Some(s) && (try capture.Capture.health(s)) is .Ok(h) {
+                    let hz = (h.captured_frames*mediatime.TICKS_PER_SEC+elapsed/2)/elapsed
+                    sample = "video ${v.width} ${v.height} $hz"
+                }
+            }
+            for p in ports {
+                if p.state == 1 && p.spec.kind == "mic" { sample = "audio ${if p.stereo { 2u32 } else { 1u32 }} ${p.rate}" }
+            }
+            if !sample.is_empty() {
+                b.encoder_log.with { mut text => text = sample.clone() }
+                let _ = b.disk.try_send(.EncoderLog)
+                measure_input = false
+            }
         }
         let listening = false
         for p in ports { if p.spec.kind == "output" && p.stream.is_some() { listening = true } }

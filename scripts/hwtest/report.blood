@@ -1,0 +1,260 @@
+namespace hwprobe
+
+priv struct Machine { system: str, gpu: str = "GPU unknown", detail: str = "" }
+priv fn os_name() -> str { if win() { "Windows" } else if linux() { "Linux" } else { "macOS" } }
+
+// Never propagate a free-form hardware, desktop or error string. Recognize
+// public model families, version components and PCI vendor/product IDs.
+priv fn family(raw: str, names: [str], fallback: str) -> str {
+    let lower = std.text.ascii_lower_str(raw)
+    for label in names {
+        if lower.contains(std.text.ascii_lower_str(label)) { return label.clone() }
+    }
+    fallback.clone()
+}
+
+priv fn digits(s: str) -> bool {
+    let b: [u8] = s
+    b.all { c => std.text.is_ascii_digit(c) }
+}
+
+priv fn version(s: str) -> str {
+    if s.is_empty() || s.len() > 24 { return "n/a" }
+    let parts = s.split(".")
+    if parts.len() > 4 { return "n/a" }
+    for n in parts {
+        if n.is_empty() || n.len() > 6 || !digits(n) { return "n/a" }
+    }
+    s.clone()
+}
+
+priv fn model(raw: str) -> str {
+    let chip = family(raw, ["Apple M6", "Apple M5", "Apple M4", "Apple M3", "Apple M2", "Apple M1",
+        "Xeon", "Core Ultra", "Core i9", "Core i7", "Core i5", "Core i3", "Ryzen", "EPYC", "Intel", "AMD",
+        "Neoverse", "Graviton", "Ampere", "aarch64", "ARM"], "unknown")
+    if chip.starts_with("Apple") { return "$chip${family(raw, [" Ultra", " Max", " Pro"], "")}" }
+    let detail = ""
+    for candidate in raw.replace("(R)", "").split(" ") {
+        if candidate.len() < 4 || candidate.len() > 9 { continue }
+        let digits = 0u64
+        let valid = true
+        let bytes: [u8] = candidate
+        for b in bytes {
+            if std.text.is_ascii_digit(b) { digits += 1 }
+            else if !(b is 'X' | 'K' | 'U' | 'H' | 'C' | 'F' | 'G' | 'D' | 'P' | 'S' | 'i' | '-') { valid = false }
+        }
+        if valid && digits >= 3 && digits <= 6 { detail = " $candidate"; break }
+    }
+    "$chip$detail"
+}
+
+priv fn probe(r: Run, exe_path: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let out = std.sys.Process.run_status(command(r, exe_path, args, 8)) ?? return ""
+    if !(out.status is .Code { code: 0 }) { return "" }
+    out.stdout.trim()
+}
+
+priv fn attribute(data: str, key: str) -> str {
+    for line in data.split("\n") {
+        if line.starts_with("$key=") { return (line.strip_prefix("$key=") ?? "").replace("\"", "").trim() }
+    }
+    ""
+}
+
+priv fn machine(r: Run, raw: std.json.Value) -> Machine needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cpu = model(text(raw, "chip"))
+    let mem = ((field(raw, "memory_gb").as_f64() ?? 0.0)+0.5).to_u64()
+    let summary = Machine { system: os_name() }
+    let driver: str = "n/a".clone()
+    let desktop = ""
+    let release = ""
+    if linux() {
+        let distro = std.sys.Fs.read_text("/etc/os-release") ?? ""
+        let dist = family(attribute(distro, "ID"), ["Ubuntu", "Debian", "Fedora", "Arch", "Mint", "Pop", "openSUSE", "NixOS", "Manjaro", "RHEL", "Rocky", "Alpine"], "other")
+        let kernel = probe(r, "/usr/bin/uname", ["-r"]).split("-")
+        release = "$dist ${version(attribute(distro, "VERSION_ID"))}, kernel ${version(kernel[0])}"
+        let desk = family(std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "", ["GNOME", "KDE", "Plasma", "Sway", "Xfce", "Cinnamon", "Hyprland", "Mate", "LXQt", "COSMIC"], "other")
+        let session = family(std.sys.Env.var("XDG_SESSION_TYPE") ?? "", ["X11", "Wayland", "tty"], "headless/unknown")
+        desktop = "$desk/$session"
+        for i in 0..16 {
+            let data = std.sys.Fs.read_text("/sys/class/drm/card$i/device/uevent") ?? continue
+            let binding = family(attribute(data, "DRIVER"), ["nvidia", "amdgpu", "radeon", "i915", "xe", "nouveau", "virtio_gpu", "vmwgfx", "simple-framebuffer", "panfrost", "msm"], "other")
+            if binding == "simple-framebuffer" { driver = binding.clone(); summary.gpu = "virtual display"; continue }
+            let ids = attribute(data, "PCI_ID").split(":")
+            if ids.len() != 2 { continue }
+            let vendor = match ids[0] { "10DE" => "NVIDIA", "1002" => "AMD", "8086" => "Intel", "1AF4" => "Virtio", _ => "PCI" }
+            let device_id = ids[1]
+            let b: [u8] = device_id
+            if b.len() != 4 || !(b.all { c => std.text.is_ascii_digit(c) || (c >= 'A' && c <= 'F') }) { continue }
+            summary.gpu = "$vendor $device_id"
+            driver = binding.clone()
+            if binding == "nvidia" {
+                driver = "nvidia ${version((std.sys.Fs.read_text("/sys/module/nvidia/version") ?? "").trim())}"
+            }
+            break
+        }
+    } else if win() {
+        let system = std.sys.Env.var_non_empty("SystemRoot") ?? "C:\\Windows"
+        let result = probe(r, "$system\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+            r"[Environment]::OSVersion.Version.ToString(); Get-CimInstance Win32_VideoController | Select-Object -First 1 | ForEach-Object { $_.Name; $_.DriverVersion }"])
+        let lines = result.replace("\r", "").split("\n")
+        if lines.len() > 0 { release = version(lines[0]) }
+        if lines.len() > 2 {
+            summary.gpu = family(lines[1], ["Microsoft Basic Display", "GeForce RTX", "GeForce GTX", "NVIDIA RTX", "NVIDIA", "Radeon", "Intel Arc", "Intel Iris", "Intel", "Adreno", "VMware"], "other")
+            for word in lines[1].split(" ") {
+                if word.len() == 4 && digits(word) { summary.gpu.push(" $word") }
+            }
+            driver = version(lines[2])
+        }
+        desktop = "Windows desktop"
+    } else {
+        release = version(probe(r, "/usr/bin/sw_vers", ["-productVersion"]))
+        summary.gpu = cpu.clone()
+        driver = "Metal (OS $release)"
+        desktop = "Aqua"
+    }
+    summary.detail = "${summary.system} $release, $desktop; $cpu, ${num(raw, "cores")} cores, $mem GiB; ${summary.gpu}, $driver"
+    summary
+}
+
+priv fn notes(r: Run, problem: str) -> str needs { std.sys.Fs } {
+    let out = "    hwprobe: $problem\n"
+    let trace = std.sys.Fs.read_text(path(r.dir, "trace")) ?? ""
+    for row in trace.split("\n") {
+        let parts = row.split(" ")
+        if parts.len() == 2 && (parts[1] is "ok" | "failed") &&
+            (parts[0] is "hello" | "get" | "apply" | "start" | "stop" | "engine" | "status" | "shutdown" | "isocast-take-qa" | "isocast-media" | "vaapi-smoke" |
+                "doctor" | "encoder_options" | "snapshot" | "cover" | "switch_scene" | "pause" | "resume" | "split" |
+                "replay_start" | "replay_stop" | "replay_save" | "srt" | "srt_status" | "stream_start" | "stream_stop") {
+            out.push("    $row\n")
+        }
+    }
+    let log = std.sys.Fs.read_text(path(r.dir, "stderr.log")) ?? ""
+    let count = 0u64
+    for line in log.split("\n") {
+        let d = diagnostic(line)
+        if d == "unclassified" || out.contains("daemon: $d\n") { continue }
+        out.push("    daemon: $d\n")
+        count += 1
+        if count == 2 { break }
+    }
+    out
+}
+
+priv fn quote(s: str) -> str {
+    if win() { "& '${s.replace("'", "''")}'" } else { "'${s.replace("'", "'\\''")}'" }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Usage: [--keep] [--only CHECK] [--devices] [--no-cisco] [--quick] or --daemon; see scripts/hwtest/README.md")
+    2
+}
+
+priv fn report(kit: str, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
+    needs { Meter, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random } {
+    let only = ""
+    let i = 1u64
+    while i < args.len() {
+        match args[i] {
+            "--devices" | "--keep" | "--quick" | "--no-cisco" | "--daemon" => (),
+            "--only" => {
+                i += 1
+                if i >= args.len() || !only.is_empty() || args[i].is_empty() { return usage() }
+                only = args[i].clone()
+            },
+            _ => return usage(),
+        }
+        i += 1
+    }
+    let names: Vec<str> = ["doctor", "encoders", "h264", "hevc", "hevc10", "prores422_proxy", "prores422_lt",
+        "prores422", "prores422_hq", "prores4444", "composite", "iso", "audio", "controls", "replay",
+        "stream", "snapshot", "cover", "recovery", "media"]
+    if linux() { names.push("vaapi") }
+    if args.contains("--devices") { for name in ["screen", "camera", "mic"] { names.push(name.clone()) } }
+    if !only.is_empty() && !names.contains(only) { return usage() }
+    let short = args.contains("--quick")
+    if args.contains("--daemon") {
+        let r = config(kit, "daemon", false) ?? return 2
+        defer discard(r)
+        return match try once(r, watch) { .Ok(_) => 0, .Err(.Interrupted) => 130, _ => 1 }
+    }
+    let commit = (std.sys.Fs.read_text(path(kit, "COMMIT")) ?? "").trim()
+    let chars: [u8] = commit
+    if chars.len() != 40 || !(chars.all { b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }) { return 2 }
+    let info = Machine { system: os_name(), detail: "machine information unavailable" }
+    let common = config(kit, "summary", true) ?? return 2
+    defer discard(common)
+    let cisco = path(common.dir, "cisco.so")
+    let attempted = false
+    let downloaded = false
+    let summary = try once(common, watch)
+    if summary is .Err(.Interrupted) { return 130 }
+    if summary is .Ok(json) { info = machine(common, std.json.Value.parse(json) ?? .Null) }
+    let passed = 0u64
+    let failed = 0u64
+    let skipped = 0u64
+    let first = if only.is_empty() { "h264" } else { only.clone() }
+    let body = "| Check | Result | Observation |\n|---|---|---|\n"
+    let failures = ""
+    for name in names {
+        if !only.is_empty() && only != name { continue }
+        if (std.sys.Signals.try_recv(watch) ?? return 130).is_some() { return 130 }
+        std.sys.Stdio.eprintln("Checking $name...")
+        loop {
+            let r = config(kit, name, short) ?? return 2
+            defer discard(r)
+            if downloaded { r.env.push("BLOOD_OPENH264_PATH=$cisco") }
+            let result = try once(r, watch)
+            if result is .Err(.Cisco) && !attempted && !args.contains("--no-cisco") {
+                attempted = true
+                std.sys.Stdio.eprintln("No H.264 provider. Fetching OpenH264 Video Codec provided by Cisco Systems, Inc. (see CISCO_H264_LICENSE.txt).")
+                let cmd = command(common, "/bin/sh", [path(kit, "cisco.sh"), cisco.clone()], 55)
+                if (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status is .Code { code: 0 } {
+                    downloaded = true
+                    continue
+                }
+            }
+            match result {
+                .Ok(detail) => { passed += 1; body.push("| $name | PASS | $detail |\n") },
+                .Err(.Interrupted) => return 130,
+                .Err(.Skip(why)) => { skipped += 1; body.push("| $name | SKIP | $why |\n") },
+                .Err(.Cisco) => {
+                    if args.contains("--no-cisco") { skipped += 1; body.push("| $name | SKIP | no local H.264 encoder |\n") }
+                    else {
+                        if failed == 0 { first = name.clone() }
+                        failed += 1
+                        body.push("| $name | FAIL | H.264 unavailable |\n")
+                        failures.push("\n    $name\n${notes(r, "no H.264 provider; Cisco download or load failed")}")
+                    }
+                },
+                .Err(.Failed(why)) => {
+                    if failed == 0 { first = name.clone() }
+                    failed += 1
+                    body.push("| $name | FAIL | $why |\n")
+                    failures.push("\n    $name\n${notes(r, why)}")
+                },
+            }
+            break
+        }
+    }
+    let md = "$passed/${passed+failed} passed | ${info.system} | ${info.gpu} | ${commit[0..8]}\n\n"
+    md.push("${info.detail}\n\nIsocast edge `$commit`; $failed failed, $skipped skipped")
+    if short { md.push(" (quick)") }
+    md.push("\n\n$body")
+    if !failures.is_empty() { md.push("\nScrubbed diagnostics:\n$failures") }
+    // Local rerun commands contain the temporary path. Keep them on stderr,
+    // separate from the shareable report, even when writing the file fails.
+    if args.contains("--keep") {
+        let runner = quote(exe(kit, "hwprobe"))
+        let dir = if win() { "'${kit.replace("'", "''")}'" } else { quote(kit) }
+        let opt = if device(first) { " --devices" } else { "" }
+        if args.contains("--no-cisco") { opt.push(" --no-cisco") }
+        if short { opt.push(" --quick") }
+        std.sys.Stdio.eprintln("Kept private kit. Local commands (omit when posting):\n$runner $dir --daemon\n$runner $dir --only $first$opt")
+    }
+    std.sys.Stdio.write_out(md) ?? return 1
+    std.sys.Fs.write_atomic("isocast-hwtest.md", std.bytes.of_str(md).view_of()) catch {
+        _ => { std.sys.Stdio.eprintln("Could not save isocast-hwtest.md in this directory."); return 1 },
+    }
+    if failed > 0 { 1 } else { 0 }
+}
