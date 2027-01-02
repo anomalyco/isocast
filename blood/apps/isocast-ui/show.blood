@@ -20,10 +20,10 @@ pub struct Account {
     pub has_viewers: bool = false, pub synced: bool = true, pub stream_ready: bool = false,
     pub broadcasts: Vec<SocialBroadcast> = [], pub ingests: Vec<SocialIngest> = [],
 }
-pub struct Path { pub name: str, pub rtt_ms: u32, pub loss_permille: u16 }
+pub struct Path { pub name: str, pub rtt_ms: u32, pub loss_permille: u16, pub active: bool = true }
 pub struct Irl {
-    pub host: str = "192.168.1.20", pub port: u16 = 9000, pub latency: u16 = 120, pub url: str = "",
-    pub bond: srt.Strategy = .Backup, pub audio: str = "own", pub fallback: str = "", pub kbps: u64 = 0, pub paths: Vec<Path> = [],
+    pub host: str = "", pub port: u16 = 9000, pub latency: u16 = 120, pub url: str = "",
+    pub bonded: bool = false, pub bond: srt.Strategy = .Backup, pub audio: str = "own", pub fallback: str = "", pub kbps: u64 = 0, pub paths: Vec<Path> = [],
 }
 
 pub fn demo_screens() -> Vec<Screen> {
@@ -42,7 +42,7 @@ pub fn demo_accounts() -> Vec<Account> {
 }
 
 pub fn demo_irl() -> Irl {
-    let irl = Irl { fallback: "brb", kbps: 8400, paths: [Path { name: "Wi-Fi", rtt_ms: 38, loss_permille: 2 }, Path { name: "5G", rtt_ms: 61, loss_permille: 0 }] }
+    let irl = Irl { host: "192.168.1.20", bonded: true, fallback: "brb", kbps: 8400, paths: [Path { name: "Wi-Fi", rtt_ms: 38, loss_permille: 2 }, Path { name: "5G", rtt_ms: 61, loss_permille: 0, active: false }] }
     irl.url = srt_url(irl)
     irl
 }
@@ -334,18 +334,29 @@ pub fn toggle_chat(mut m: Model, mut out: Vec<Cmd>, i: u64) {
     m.accounts[i].chat = false
 }
 
-pub fn srt_url(irl: Irl) -> str { "srt://${irl.host}:${irl.port}?mode=listener&latency=${irl.latency}" }
-pub fn whip_url(irl: Irl) -> str { "https://${irl.host}:8443/whip/phone" }
+pub fn srt_url(irl: Irl) -> str {
+    let host = if irl.host.is_empty() { "127.0.0.1" } else { link_fmt_host(irl.host) }
+    "srt://$host:${irl.port}?mode=listener&latency=${irl.latency}"
+}
+pub fn whip_url(irl: Irl) -> str {
+    if irl.host.is_empty() { return "" }
+    "https://${link_fmt_host(irl.host)}:8443/whip/phone"
+}
 
-/// What `srt.parse_url` makes of the ingest URL: usable or not, and why.
+/// What `srt.parse_url` and the engine's ingest rules make of the URL.
 pub fn srt_check(url: str) -> (bool, str) {
+    if url.trim().is_empty() { return (false, "Enter an SRT URL") }
     match try srt.parse_url(url) {
         .Ok(u) => {
-            let mode = match u.mode { .Listener => "Listener", .Caller => "Caller", .Rendezvous => "Rendezvous" }
-            let said = "$mode · ${u.latency} ms"
-            let wiped = u
-            wiped.wipe()
-            (true, said)
+            defer u.wipe()
+            if !u.passphrase().is_empty() || u.pbkeylen != 0 { return (false, "Use Passphrase field") }
+            if u.mode == .Rendezvous { return (false, "Use listener or caller") }
+            if u.latency > 4000 { return (false, "Max latency 4000 ms") }
+            if !isocast.proto.ingest_ip_allowed(u.host, u.mode == .Listener) {
+                return (false, if u.mode == .Listener { "Use an IP address" } else { "Use a unicast IP" })
+            }
+            let mode = if u.mode == .Listener { "Listener" } else { "Caller" }
+            (true, "$mode \u{00b7} ${u.latency} ms")
         }
         .Err(_) => (false, "Not a valid SRT URL")
     }
@@ -369,27 +380,20 @@ pub fn cycle(choices: Vec<str>, current: str) -> str {
 }
 
 pub fn audio_choices(m: Model) -> Vec<str> {
+    let phone = link_source_id(m)
     let out: Vec<str> = ["own"]
-    for c in m.channels { if c.id != "program" { out.push(c.id.clone()) } }
+    for c in m.channels { if c.id != "program" && c.id != phone { out.push(c.id.clone()) } }
+    out.push("none")
     out
 }
 
 pub fn Model.audio_label(m: Model, id: str) -> str {
-    if (m.channels.find_index { c => c.id == id }) is .Some(i) { m.channels[i].name.clone() } else { "Own fader" }
+    if id == "none" { return "No audio" }
+    if (m.channels.find_index { c => c.id == id }) is .Some(i) { m.channels[i].name.clone() } else { "From this feed" }
 }
 
 pub fn add_phone(mut m: Model, mut out: Vec<Cmd>) {
-    let (ok, why) = srt_check(m.irl.url)
-    if !ok { m.note = why; return }
-    if m.find_source("phone").is_none() {
-        remember(mut m)
-        m.sources.push(Source { id: "phone", name: "Phone", kind: "SRT" })
-        let src = jo([("id", js("phone")), ("kind", js("srt")), ("name", js("Phone")), ("url", js(m.irl.url))])
-        let rule = jo([("source", js("phone")), ("fallback", js(m.irl.fallback))])
-        patch(mut m, mut out, merge(merge(jo([("sources", ja([src]))]), item_patch(m, "phone", jo([("visible", jn(true))]))), jo([("failover_rules", ja([rule]))])), "Add phone")
-    }
-    m.source_sel = "phone"
-    m.note = "Phone added. On drop: ${m.scene_name(m.irl.fallback)}"
+    link_save_phone(mut m, mut out, true)
 }
 
 test "cues count down, fire on time, hold, fire early and cancel" {
@@ -444,6 +448,8 @@ test "platforms connect and disconnect as stream destinations, and chat follows 
 
 test "phone ingest validates its SRT URL, picks bonded paths and adds a source" {
     let m = demo()
+    assert m.linkx.mode is .Whip && m.audio_label("own") == "From this feed"
+    let _ = update(mut m, .LinkX(.Mode(.Srt)))
     assert m.irl.url == "srt://192.168.1.20:9000?mode=listener&latency=120"
     assert srt_check(m.irl.url).1 == "Listener · 120 ms"
     let _ = update(mut m, .Latency(250))
@@ -452,7 +458,12 @@ test "phone ingest validates its SRT URL, picks bonded paths and adds a source" 
     assert !srt_check(m.irl.url).0
     let _ = update(mut m, .IrlAdd)
     assert m.note == "Not a valid SRT URL" && m.find_source("phone").is_none()
+    // Latency chips keep what the user typed instead of clobbering the host/port.
     let _ = update(mut m, .Latency(120))
+    assert m.irl.url == "srt://phone:0?mode=listener&latency=120"
+    let _ = update(mut m, .IrlUrl("srt://10.0.0.9:9100?mode=listener&latency=120"))
+    let _ = update(mut m, .Latency(500))
+    assert m.irl.url == "srt://10.0.0.9:9100?mode=listener&latency=500"
     assert active_paths(m.irl) == 1u8
     let _ = update(mut m, .Bond(.Broadcast))
     assert active_paths(m.irl) == 3u8
@@ -462,4 +473,11 @@ test "phone ingest validates its SRT URL, picks bonded paths and adds a source" 
     assert m.irl.fallback == "ending"
     let _ = update(mut m, .IrlAdd)
     assert m.find_source("phone").is_some() && m.source_sel == "phone" && m.note == "Phone added. On drop: Audio edit"
+    // Changing options after adding updates the setup immediately.
+    let _ = update(mut m, .Bond(.Backup))
+    let row = link_phone_row(m)
+    assert isocast.proto.text(row, "bonding", "") == "backup" && isocast.proto.text(row, "audio_source", "") == "mic"
+    assert isocast.proto.text(row, "url", "") == "srt://10.0.0.9:9100?mode=listener&latency=500"
+    let _ = update(mut m, .Fallback)
+    assert m.irl.fallback.is_empty() && rows_of(m.raw, "failover_rules").is_empty()
 }

@@ -1,0 +1,395 @@
+/// Device inventory matching, camera format parsing, and probed file sizes.
+/// Pure and I/O-free: the engine supplies cached JSON snapshots via Options.
+namespace isocast.obs
+
+priv struct VideoFmt {
+    priv width: u32,
+    priv height: u32,
+    priv rates: Vec<f64>,
+}
+
+priv struct DisplayDev {
+    priv id: str,
+    priv width: u32,
+    priv height: u32,
+    priv main: bool,
+}
+
+priv struct CameraDev {
+    priv id: str,
+    priv name: str,
+    priv model: str,
+    priv formats: Vec<VideoFmt>,
+}
+
+priv struct MicDev {
+    priv id: str,
+    priv name: str,
+    priv model: str,
+}
+
+priv struct WindowDev {
+    priv id: i64,
+    priv app: str,
+    priv title: str,
+}
+
+priv struct Devices {
+    priv present: bool = false,
+    priv displays: Vec<DisplayDev> = [],
+    priv cameras: Vec<CameraDev> = [],
+    priv mics: Vec<MicDev> = [],
+    priv windows: Vec<WindowDev> = [],
+}
+
+priv fn parse_devices(raw: Option<[u8]>) -> Devices {
+    let out = Devices {}
+    let .Some(bytes) = raw else { return out }
+    if bytes.is_empty() || bytes.len() > 4194304 { return out }
+    let .Ok(doc) = try std.json.Doc.parse_bytes_with(bytes, std.json.ParseOptions { max_depth: 16 }) else { return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    out.present = true
+    if root.get("displays") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(d) {
+            if out.displays.len() >= 128 { break }
+            let w = int_val(d, "width") ?? 0
+            let h = int_val(d, "height") ?? 0
+            out.displays.push(DisplayDev {
+                id: text(d, "id"),
+                width: if w > 0 && w <= 16384 { w.to_u32() } else { 0 },
+                height: if h > 0 && h <= 16384 { h.to_u32() } else { 0 },
+                main: flag(d, "main", false),
+            })
+        }
+    }
+    if root.get("cameras") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(c) {
+            if out.cameras.len() >= 256 { break }
+            let fmts: Vec<VideoFmt> = []
+            if c.get("formats") is .Some(fa) && fa.is_array() {
+                let fit = fa.elems()
+                while fit.next(fa) is .Some(f) {
+                    if fmts.len() >= 256 { break }
+                    let w = int_val(f, "width") ?? 0
+                    let h = int_val(f, "height") ?? 0
+                    if w <= 0 || h <= 0 || w > 16384 || h > 16384 { continue }
+                    let rates: Vec<f64> = []
+                    if f.get("frame_rates") is .Some(ra) && ra.is_array() {
+                        let rit = ra.elems()
+                        while rit.next(ra) is .Some(rv) {
+                            if rates.len() >= 64 { break }
+                            if rv.as_f64() is .Some(r) && r.is_finite() && r > 0.0 { rates.push(r) }
+                        }
+                    }
+                    fmts.push(VideoFmt { width: w.to_u32(), height: h.to_u32(), rates })
+                }
+            }
+            out.cameras.push(CameraDev {
+                id: text(c, "id"),
+                name: text(c, "name"),
+                model: text(c, "model"),
+                formats: fmts,
+            })
+        }
+    }
+    if root.get("microphones") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(m) {
+            if out.mics.len() >= 256 { break }
+            out.mics.push(MicDev {
+                id: text(m, "id"),
+                name: text(m, "name"),
+                model: text(m, "model"),
+            })
+        }
+    }
+    if root.get("windows") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        while it.next(arr) is .Some(w) {
+            if out.windows.len() >= 512 { break }
+            let id = int_val(w, "id") ?? 0
+            let app = text(w, "app")
+            if id != 0 && !app.is_empty() {
+                out.windows.push(WindowDev { id, app, title: text(w, "title") })
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_sizes(raw: Option<[u8]>) -> std.BTreeMap<str, (u32, u32)> {
+    let out = std.BTreeMap.new<str, (u32, u32)>()
+    let .Some(bytes) = raw else { return out }
+    if bytes.is_empty() || bytes.len() > 1048576 { return out }
+    let .Ok(doc) = try std.json.Doc.parse_bytes_with(bytes, std.json.ParseOptions { max_depth: 8 }) else { return out }
+    let root = doc.root()
+    if !root.is_object() { return out }
+    let it = root.fields()
+    let count = 0u64
+    while it.next(root) is .Some(f) {
+        if count >= 4096 { break }
+        count += 1
+        if !f.value.is_array() || f.value.len() != 2 { continue }
+        let elems = f.value.elems()
+        let .Some(wv) = elems.next(f.value) else { continue }
+        let .Some(hv) = elems.next(f.value) else { continue }
+        let w = wv.as_u64() ?? 0
+        let h = hv.as_u64() ?? 0
+        if w >= 1 && w <= 16384 && h >= 1 && h <= 16384 {
+            let _ = out.insert(f.key_str().clone(), (w.to_u32(), h.to_u32()))
+        }
+    }
+    out
+}
+
+priv fn match_display(devs: Devices, label: str, s: std.json.DocNode, mut report: ImportResult) -> str {
+    let uuid = text(s, "display_uuid")
+    if uuid.trim().is_empty() { return "main" }
+    if devs.present {
+        for d in devs.displays {
+            if std.text.eq_ignore_ascii_case(d.id, uuid) { return d.id.clone() }
+        }
+        note(mut report, "device", "$label: display $uuid isn't connected; kept its id (use \"main\" or a name from `isocast devices`)")
+    }
+    uuid
+}
+
+priv fn match_window_by_id(devs: Devices, id: i64) -> Option<(str, str)> {
+    if !devs.present || id == 0 { return .None }
+    for w in devs.windows {
+        if w.id == id { return .Some((w.app.clone(), w.title.clone())) }
+    }
+    .None
+}
+
+// Returns (device, device_name, device_model), or .None when neither id nor name is given.
+priv fn match_camera(devs: Devices, label: str, raw_id: str, raw_name: str, mut report: ImportResult) -> Option<(str, str, str)> {
+    let has_id = !raw_id.is_empty()
+    let has_name = !raw_name.is_empty()
+    let chosen = ""
+    let matched_name = ""
+    let matched_model = ""
+    if devs.present {
+        let found = false
+        if has_id {
+            for c in devs.cameras {
+                if c.id == raw_id {
+                    let same = 0u64
+                    for other in devs.cameras {
+                        if std.text.eq_ignore_ascii_case(other.name, c.name) { same += 1 }
+                    }
+                    if same == 1 && !c.name.is_empty() {
+                        chosen = c.name.clone()
+                    } else {
+                        // Keep the exact ID when multiple cameras share a name (case-insensitively).
+                        chosen = raw_id.clone()
+                        if same > 1 {
+                            note(mut report, "device", "$label: more than one camera shares this name; kept its exact id")
+                        }
+                    }
+                    matched_name = c.name.clone()
+                    matched_model = c.model.clone()
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found && has_name {
+            for c in devs.cameras {
+                if c.name == raw_name {
+                    chosen = c.name.clone()
+                    matched_name = c.name.clone()
+                    matched_model = c.model.clone()
+                    found = true
+                    break
+                }
+            }
+        }
+        if !found && (has_id || has_name) {
+            let missing = if has_name { raw_name } else { raw_id }
+            if has_id {
+                note(mut report, "device", "$label: camera \"$missing\" isn't connected now; kept its id $raw_id, so no other camera stands in for it")
+                chosen = raw_id.clone()
+            } else {
+                note(mut report, "device", "$label: camera \"$missing\" isn't connected now")
+                chosen = raw_name.clone()
+            }
+        }
+    }
+    if chosen.is_empty() {
+        if has_name { chosen = raw_name.clone() }
+        else if has_id { chosen = raw_id.clone() }
+        else { return .None }
+    }
+    let dname = if !matched_name.is_empty() { matched_name } else if has_name { raw_name.clone() } else { "" }
+    .Some((chosen, dname, matched_model))
+}
+
+// Returns (device, device_name, device_model).
+priv fn match_microphone(devs: Devices, label: str, raw_id: str, mut report: ImportResult) -> (str, str, str) {
+    if raw_id.is_empty() || raw_id == "default" { return ("default", "", "") }
+    if devs.present {
+        let hit_idx = devs.mics.len()
+        for i in 0..devs.mics.len() {
+            if devs.mics[i].id == raw_id { hit_idx = i; break }
+        }
+        if hit_idx < devs.mics.len() {
+            let mic = devs.mics[hit_idx]
+            let same = 0u64
+            for m in devs.mics { if std.text.eq_ignore_ascii_case(m.name, mic.name) { same += 1 } }
+            let chosen = if same == 1 && !mic.name.is_empty() { mic.name.clone() } else { raw_id.clone() }
+            return (chosen, mic.name.clone(), mic.model.clone())
+        }
+        note(mut report, "device", "$label: microphone $raw_id isn't connected now; kept its id")
+    }
+    (raw_id.clone(), "", "")
+}
+
+priv fn has_camera_id(devs: Devices, id: str) -> bool {
+    if !devs.present || id.is_empty() { return false }
+    devs.cameras.any { c => c.id == id }
+}
+
+
+priv fn display_size(devs: Devices, display: str) -> Option<(u32, u32)> {
+    if !devs.present { return .None }
+    for d in devs.displays {
+        if (std.text.eq_ignore_ascii_case(d.id, display) || (display == "main" && d.main)) && d.width > 0 && d.height > 0 {
+            return .Some((d.width, d.height))
+        }
+    }
+    .None
+}
+
+priv fn fmt_better(
+    ar: f64, af: bool, aa: f64, at: bool,
+    br: f64, bf: bool, ba: f64, bt: bool,
+) -> bool {
+    if ar != br { return ar > br }
+    if af != bf { return af }
+    if aa != ba { return aa > ba }
+    if at != bt { return at }
+    false
+}
+
+priv fn best_camera_size(devs: Devices, device: str, fps: u64, cw: u64, ch: u64) -> Option<(u32, u32)> {
+    if !devs.present || device.is_empty() { return .None }
+    let cap = fps.to_f64() + 0.01
+    let cmax = std.num.max(cw, ch)
+    let cmin = std.num.min(cw, ch)
+    let cwide = cw >= ch
+    for c in devs.cameras {
+        if c.name != device && c.id != device { continue }
+        let have = false
+        let bw = 0u32
+        let bh = 0u32
+        let br = 0.0
+        let bf = false
+        let ba = 0.0
+        let bt = false
+        for f in c.formats {
+            let rate = 0.0
+            for r in f.rates { if r <= cap && r > rate { rate = r } }
+            let fw = f.width.to_u64()
+            let fh = f.height.to_u64()
+            let area = fw.to_f64() * fh.to_f64()
+            let fits = std.num.max(fw, fh) <= cmax && std.num.min(fw, fh) <= cmin
+            let score = if fits { area } else { -area }
+            let turned = (fw >= fh) == cwide
+            if !have || fmt_better(rate, fits, score, turned, br, bf, ba, bt) {
+                have = true
+                bw = f.width
+                bh = f.height
+                br = rate
+                bf = fits
+                ba = score
+                bt = turned
+            }
+        }
+        return if have { .Some((bw, bh)) } else { .None }
+    }
+    .None
+}
+
+priv fn parse_size(raw: str) -> Option<(u32, u32)> {
+    let .Ok(parts) = try raw.trim().split_once("x") else { return .None }
+    let w: Option<u64> = try std.num.parse_u64(parts.before.trim())
+    let h: Option<u64> = try std.num.parse_u64(parts.after.trim())
+    let .Some(wv) = w else { return .None }
+    let .Some(hv) = h else { return .None }
+    if wv > 0 && hv > 0 && wv <= 16384 && hv <= 16384 { .Some((wv.to_u32(), hv.to_u32())) } else { .None }
+}
+
+priv fn decode_base64(raw: str) -> Option<str> {
+    if raw.len() > 4096 { return .None }
+    let bytes: Vec<u8> = []
+    let buf = 0u32
+    let bits = 0u32
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == '=' { continue }
+        let val: u32 = if c >= 'A' && c <= 'Z' { (c - 'A').to_u32() }
+            else if c >= 'a' && c <= 'z' { (c - 'a' + 26).to_u32() }
+            else if c >= '0' && c <= '9' { (c - '0' + 52).to_u32() }
+            else if c == '+' { 62u32 }
+            else if c == '/' { 63u32 }
+            else { return .None }
+        buf = (buf << 6) | val
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            bytes.push(((buf >> bits) & 255).to_u8())
+            buf = buf & ((1u32 << bits) - 1)
+        }
+    }
+    let .Ok(s) = try std.text.from_utf8_slice(bytes.view_of()) else { return .None }
+    .Some(s)
+}
+
+priv fn first_token(raw: str) -> str {
+    let t = raw.trim()
+    let end = 0u64
+    while end < t.len() {
+        let c = t.byte(end)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { break }
+        end += 1
+    }
+    t[0..end].clone()
+}
+
+priv fn camera_format(s: std.json.DocNode) -> Option<(u32, u32)> {
+    let sf = text(s, "supported_format")
+    if !sf.is_empty() {
+        if decode_base64(sf) is .Some(decoded) {
+            if parse_size(first_token(decoded)) is .Some(sz) { return .Some(sz) }
+        }
+    }
+    if opt_flag(s, "use_preset") is .Some(false) {
+        let res_str = text(s, "resolution")
+        if res_str.is_empty() || res_str.len() > 4096 { return .None }
+        let .Ok(doc) = try std.json.Doc.parse_bytes_with(std.bytes.of_str(res_str), std.json.ParseOptions { max_depth: 4 }) else { return .None }
+        let r = doc.root()
+        let w = int_val(r, "width") ?? 0
+        let h = int_val(r, "height") ?? 0
+        if w > 0 && h > 0 && w <= 16384 && h <= 16384 { return .Some((w.to_u32(), h.to_u32())) }
+        return .None
+    }
+    let preset = text(s, "preset")
+    let .Ok(rest) = try preset.strip_prefix("AVCaptureSessionPreset") else { return .None }
+    let trimmed = rest.strip_prefix("iFrame") ?? rest
+    parse_size(trimmed)
+}
+
+priv fn camera_fps(s: std.json.DocNode) -> Option<u32> {
+    let .Some(rate) = s.get("frame_rate") else { return .None }
+    let num = raw_number(rate, "numerator") ?? return .None
+    let den = raw_number(rate, "denominator") ?? return .None
+    if num > 0.0 && den > 0.0 {
+        .Some((num / den).round().clamp(1.0, 240.0).to_u32())
+    } else {
+        .None
+    }
+}
