@@ -206,13 +206,19 @@ int32_t ctl_pipe_open(const char *src, size_t n) {
     }
     if (slot < 0) return -2;
     HANDLE h = INVALID_HANDLE_VALUE;
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    ULONGLONG deadline = GetTickCount64() + 5000u;
+    for (;;) {
         h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
             FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, NULL);
         if (h != INVALID_HANDLE_VALUE) break;
         DWORD error = GetLastError();
         if (error == ERROR_FILE_NOT_FOUND) return -1;
-        if (error != ERROR_PIPE_BUSY || attempt || !WaitNamedPipeW(path, 1000)) return -2;
+        if (error != ERROR_PIPE_BUSY) return -2;
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline) return -2;
+        DWORD wait = (DWORD)(deadline - now);
+        if (wait > 250u) wait = 250u;
+        if (!WaitNamedPipeW(path, wait) && GetLastError() == ERROR_FILE_NOT_FOUND) return -1;
     }
     Identity self;
     PSID me = process_user(GetCurrentProcess(), &self);

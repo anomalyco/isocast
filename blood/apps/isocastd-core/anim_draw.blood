@@ -609,11 +609,16 @@ priv fn emit_eval_draw_layers(
     let use_h = item_h
 
     if !dr.item.scene.is_empty() {
+        if dr.is_ghost && (view.still || view.no_temporal) &&
+            scene_uses_active_temporal(setup, dr.item.scene, layout_name) {
+            return
+        }
         let (child_opt, child_st) = resolve_scene_surface(
             mut gpu, caps, mut pool, mut lcache, lctx, setup, d, index, view, live, clips,
             domain, dr.item.scene, layout_name, scene_fmt, visited_sources,
             root_scenes.view_of(), mask_depth, scene_depth, limit,
         )
+        if dr.is_ghost && child_st.incomplete { return }
         merge_status(mut status, child_st)
         if child_opt is .Some((surf, nat_size)) {
             if allow_svd && dr.item.native_fit && !dr.is_ghost {
@@ -650,17 +655,27 @@ priv fn emit_eval_draw_layers(
                 }
             }
             if !tmp.layers.is_empty() {
+                if dr.is_ghost && !ghost_source_filters_ready(src, clips.view_of(), view) {
+                    return
+                }
                 let stime = view_time(setup, src.id, index, view, live)
                 if src.filters.is_array() {
+                    let fst = ResolveStatus {}
                     for i in 0..tmp.layers.len() {
                         source_filters_resolved(
                             mut gpu, caps, mut pool, mut lcache, lctx, setup, d, index, view, live, clips,
                             domain, mut tmp.layers[i], src, stime, i, true,
-                            visited_sources, root_scenes.view_of(), mask_depth, mut status,
+                            visited_sources, root_scenes.view_of(), mask_depth, mut fst,
                         )
                     }
+                    if dr.is_ghost && fst.incomplete { return }
+                    merge_status(mut status, fst)
                 }
-                if !dr.is_ghost {
+                if dr.is_ghost {
+                    if !apply_ghost_temporal(gpu, mut tmp, 0, setup, src, dr.item, selected, layout_name, view, d.epoch) {
+                        return
+                    }
+                } else {
                     apply_item_temporal(mut tmp, 0, setup, src, dr.item, selected, layout_name, view)
                 }
                 if allow_svd && dr.item.native_fit && !dr.is_ghost {
@@ -680,7 +695,8 @@ priv fn emit_eval_draw_layers(
                 }
             }
         } else if dr.is_ghost && dr.ghost_src is .Some(gm) &&
-            !source_has_enabled_filters(gm.src) && !source_is_protected_live(gm.src.kind) {
+            !source_has_enabled_filters(gm.src) && !source_is_protected_live(gm.src.kind) &&
+            !parse_item_temporal(dr.item.temporal).3 {
             let gsrc = gm.src
             if gsrc.kind == "color" || gsrc.kind == "solid" {
                 let gl = compositor.Layer.solid(1, gm.solid_color, use_pose.box, 1)
@@ -1037,6 +1053,8 @@ priv fn draw_eval_scene_resolved(
                 clip_cache[ci] = .Some(rc.clone())
             }
             if rc.empty { continue }
+        } else if cid > 0 {
+            continue
         }
 
         let target_world = aff_after(view_xform, dr.world)
@@ -1297,6 +1315,9 @@ priv fn render_scene_items_resolved(
     // zero `Vec<TreeNode>` / `Vec<Item>` cloning for both main and non-main
     // trivial scenes, and cached `static_eval` for static grouped/clipped scenes.
     if use_live_motion {
+        if !lcache.anim.canceled_temporal.is_empty() {
+            retire_canceled_ghost_temporal(mut gpu, mut lcache.anim, setup, d, view)
+        }
         let is_active_main = use_active_motion && !is_nested && layout_name.is_empty() &&
             view.canvas.is_empty() && selected == d.scene &&
             lcache.anim.active_scene_id == sid && lcache.anim.active_version == d.version
@@ -1456,6 +1477,9 @@ priv fn render_scene_items_resolved(
             mut lcache.anim, sid, layout_name, cw, ch, sized, s_ver, s_dver, s_fver, 0,
             nodes.view_of(), setup, at_ns,
         )
+        if !lcache.anim.canceled_temporal.is_empty() {
+            retire_canceled_ghost_temporal(mut gpu, mut lcache.anim, setup, d, view)
+        }
         let no_motion = lcache.anim.scenes[midx].changes.is_empty() &&
             lcache.anim.scenes[midx].enters.is_empty() &&
             lcache.anim.scenes[midx].exits.is_empty() &&
@@ -1868,5 +1892,505 @@ test "r2b: hiding a still-present camera plays its exit while removing a camera 
             s_rem, Demand { version: 2, scene: 0, epoch: 1, running: true }, 45,
             View { width: 320, height: 180, time_ns: t_upd + 500 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
         assert mid_r.layers.is_empty()
+    }
+}
+
+test "exiting items preserve inherited clips, masks and temporal state or skip" {
+    let mock = std.sync.Shared.new_mutex(MockTransState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), compositor.Compositor.Sim(sim), typeset.Typeset.Sim } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
+        defer release_offscreen_pool(mut off, mut gpu)
+        let screen = StandIn {}
+        let t_upd = 1000 * NS_PER_MS
+        let t_mid = 1500 * NS_PER_MS
+
+        // 1. Exiting child retains its parent clip even if the parent drops overflow:hidden on hide.
+        let c_on = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"bg","kind":"color","color":"#0000ff"}],
+            "scenes":[{"id":"s","items":[
+                {"id":"win","layout":{"position":"absolute","left":0,"top":0,"width":160,"height":180,"overflow":"hidden"},
+                 "children":[{"id":"pic","source":"bg","rect":{"x":0,"y":0,"width":320,"height":180},
+                              "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}]}
+            ]}]
+        }"##)?
+        let c_off = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"bg","kind":"color","color":"#0000ff"}],
+            "scenes":[{"id":"s","items":[
+                {"id":"win","layout":{"position":"absolute","left":0,"top":0,"width":320,"height":180},
+                 "children":[{"id":"pic","source":"bg","visible":false,"rect":{"x":0,"y":0,"width":320,"height":180},
+                              "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}]}
+            ]}]
+        }"##)?
+        let lc1 = LayoutCache {}
+        lc1.anim.has_epoch = true; lc1.anim.privacy_epoch = 1; lc1.anim.shown_version = 1; lc1.anim.initialized = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lc1,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 0, anim_on_air_ns: .Some(0i64) },
+            c_on, Demand { version: 1, scene: 0, epoch: 1, running: true }, 0,
+            View { width: 320, height: 180 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        lc1.anim.prev_version = 1; lc1.anim.shown_version = 2; lc1.anim.version_changed_ns = t_upd; lc1.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let mid1 = compose_resolved(mut gpu, caps, mut off, mut lc1,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: t_mid, anim_on_air_ns: .Some(0i64) },
+            c_off, Demand { version: 2, scene: 0, epoch: 1, running: true }, 45,
+            View { width: 320, height: 180, time_ns: t_mid }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid1.layers.len() == 1
+        assert mid1.layers[0].clip.is_some()
+        assert (mid1.layers[0].opacity - 0.5).abs() < 1e-3
+
+        // 2. Exiting clipping group retains its own clip on its children.
+        let g_on = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"bg","kind":"color","color":"#0000ff"}],
+            "scenes":[{"id":"s","items":[
+                {"id":"win","layout":{"position":"absolute","left":0,"top":0,"width":160,"height":180,"overflow":"hidden"},
+                 "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"},
+                 "children":[{"id":"pic","source":"bg","rect":{"x":0,"y":0,"width":320,"height":180}}]}
+            ]}]
+        }"##)?
+        let g_off = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"bg","kind":"color","color":"#0000ff"}],
+            "scenes":[{"id":"s","items":[]}]
+        }"##)?
+        let lc2 = LayoutCache {}
+        lc2.anim.has_epoch = true; lc2.anim.privacy_epoch = 1; lc2.anim.shown_version = 1; lc2.anim.initialized = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lc2,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 0, anim_on_air_ns: .Some(0i64) },
+            g_on, Demand { version: 1, scene: 0, epoch: 1, running: true }, 0,
+            View { width: 320, height: 180 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        lc2.anim.prev_version = 1; lc2.anim.shown_version = 2; lc2.anim.version_changed_ns = t_upd; lc2.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let mid2 = compose_resolved(mut gpu, caps, mut off, mut lc2,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: t_mid, anim_on_air_ns: .Some(0i64) },
+            g_off, Demand { version: 2, scene: 0, epoch: 1, running: true }, 45,
+            View { width: 320, height: 180, time_ns: t_mid }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid2.layers.len() == 1 && mid2.layers[0].clip.is_some()
+
+        // 3. Clip chains deeper than MAX_CLIP_DEPTH skip the exit animation.
+        let leaf = isocast.proto.parse_json(
+            r##"{"id":"pic","source":"bg","rect":{"x":0,"y":0,"width":320,"height":180},"exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}"##
+        )?
+        let wrapped = leaf
+        for k in 0..(MAX_CLIP_DEPTH + 1) {
+            wrapped = isocast.proto.object([
+                ("id", isocast.proto.string("w${k}")),
+                ("layout", isocast.proto.parse_json(r#"{"position":"absolute","left":0,"top":0,"width":160,"height":180,"overflow":"hidden"}"#)?),
+                ("children", isocast.proto.array([wrapped])),
+            ])
+        }
+        let d_on = isocast.proto.from_setup(isocast.proto.object([
+            ("canvas", isocast.proto.parse_json(r#"{"width":320,"height":180,"fps":30}"#)?),
+            ("sources", isocast.proto.parse_json(r##"[{"id":"bg","kind":"color","color":"#0000ff"}]"##)?),
+            ("scenes", isocast.proto.array([isocast.proto.object([
+                ("id", isocast.proto.string("s")),
+                ("items", isocast.proto.array([wrapped])),
+            ])])),
+        ]))?
+        let lc3 = LayoutCache {}
+        lc3.anim.has_epoch = true; lc3.anim.privacy_epoch = 1; lc3.anim.shown_version = 1; lc3.anim.initialized = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lc3,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 0, anim_on_air_ns: .Some(0i64) },
+            d_on, Demand { version: 1, scene: 0, epoch: 1, running: true }, 0,
+            View { width: 320, height: 180 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        lc3.anim.prev_version = 1; lc3.anim.shown_version = 2; lc3.anim.version_changed_ns = t_upd; lc3.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let mid3 = compose_resolved(mut gpu, caps, mut off, mut lc3,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: t_mid, anim_on_air_ns: .Some(0i64) },
+            g_off, Demand { version: 2, scene: 0, epoch: 1, running: true }, 45,
+            View { width: 320, height: 180, time_ns: t_mid }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid3.layers.is_empty()
+
+        // 4. Exiting frozen item keeps its existing cursor on the same feed (even if the
+        //    hide edit clears freeze), and skips on still views, feeds without a cursor,
+        //    or when the source is removed.
+        let t_on = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"v","kind":"color","color":"#0000ff","history_frames":8}],
+            "scenes":[{"id":"s","items":[
+                {"id":"pic","source":"v","rect":{"x":0,"y":0,"width":320,"height":180},
+                 "temporal":{"freeze":true},
+                 "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}
+            ]}]
+        }"##)?
+        let t_off = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"v","kind":"color","color":"#0000ff","history_frames":8}],
+            "scenes":[{"id":"s","items":[
+                {"id":"pic","source":"v","visible":false,"rect":{"x":0,"y":0,"width":320,"height":180},
+                 "temporal":{"freeze":false},
+                 "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}
+            ]}]
+        }"##)?
+        let t_rem = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[],
+            "scenes":[{"id":"s","items":[]}]
+        }"##)?
+        let lc4 = LayoutCache {}
+        lc4.anim.has_epoch = true; lc4.anim.privacy_epoch = 2; lc4.anim.shown_version = 1; lc4.anim.initialized = true
+        offscreen_begin_tick(mut off, mut gpu, 2, false)
+        let sc4 = compose_resolved(mut gpu, caps, mut off, mut lc4,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 0, anim_on_air_ns: .Some(0i64) },
+            t_on, Demand { version: 1, scene: 0, epoch: 2, running: true }, 0,
+            View { width: 320, height: 180, slot: .Some(0u64), time_ns: 100_000_000 },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        let out_spec = compositor.OutputSpec.new(1, 320, 180, .Bgra8, frame.ColorInfo.bt709(), frame.Token.new(99, 0, 1))
+        let _ = compositor.Compositor.execute(mut gpu, compositor.plan(sc4, [out_spec], 2, .None, caps)?)?
+        let want_iid = temporal_item_id(TEMPORAL_FEED_PROG, "s:", 0, "id:pic")
+
+        lc4.anim.prev_version = 1; lc4.anim.shown_version = 2; lc4.anim.version_changed_ns = t_upd; lc4.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 2, false)
+        let mid4 = compose_resolved(mut gpu, caps, mut off, mut lc4,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: t_mid, anim_on_air_ns: .Some(0i64) },
+            t_off, Demand { version: 2, scene: 0, epoch: 2, running: true }, 45,
+            View { width: 320, height: 180, slot: .Some(0u64), time_ns: t_mid },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid4.layers.len() == 1
+        assert mid4.layers[0].pass_bindings.len() == 1
+        assert mid4.layers[0].pass_bindings[0].temporal_freeze
+        assert mid4.layers[0].pass_bindings[0].temporal_item_id == want_iid
+        assert mid4.active_temporal.contains(want_iid)
+
+        // Still view and unprimed monitor feed must skip the exiting frozen ghost.
+        let mid4_still = compose_resolved(mut gpu, caps, mut off, mut lc4,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: t_mid, anim_on_air_ns: .Some(0i64) },
+            t_off, Demand { version: 2, scene: 0, epoch: 2, running: true }, 45,
+            View { width: 320, height: 180, monitor: true, still: true, time_ns: t_mid },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid4_still.layers.is_empty()
+        let mid4_mon = compose_resolved(mut gpu, caps, mut off, mut lc4,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: t_mid, anim_on_air_ns: .Some(0i64) },
+            t_off, Demand { version: 2, scene: 0, epoch: 2, running: true }, 45,
+            View { width: 320, height: 180, monitor: true, watch: 3, time_ns: t_mid },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid4_mon.layers.is_empty()
+
+        // Removing the source while a frozen item exits skips the ghost.
+        let lc4r = LayoutCache {}
+        defer release_anim_pins(mut lc4r.anim)
+        lc4r.anim.has_epoch = true; lc4r.anim.privacy_epoch = 2; lc4r.anim.shown_version = 1; lc4r.anim.initialized = true
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lc4r,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 0, anim_on_air_ns: .Some(0i64) },
+            t_on, Demand { version: 1, scene: 0, epoch: 2, running: true }, 0,
+            View { width: 320, height: 180, slot: .Some(0u64), time_ns: 100_000_000 },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        anim_pin_exit_candidates(mut lc4r.anim, t_on, t_rem, Demand { version: 2, epoch: 2 }, t_upd, [], [], true)
+        lc4r.anim.prev_version = 1; lc4r.anim.shown_version = 2; lc4r.anim.version_changed_ns = t_upd; lc4r.anim.has_version_changed = true
+        let mid4_rem = compose_resolved(mut gpu, caps, mut off, mut lc4r,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: t_mid, anim_on_air_ns: .Some(0i64) },
+            t_rem, Demand { version: 2, scene: 0, epoch: 2, running: true }, 45,
+            View { width: 320, height: 180, slot: .Some(0u64), time_ns: t_mid },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid4_rem.layers.is_empty()
+
+        // 5. Scene-filtered scene retains active_temporal for exiting and hide_transition items.
+        let sf_on = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"v","kind":"color","color":"#0000ff","history_frames":8}],
+            "scenes":[{"id":"s","filters":[{"kind":"color_correction","brightness":0.05}],"items":[
+                {"id":"pic","source":"v","rect":{"x":0,"y":0,"width":320,"height":180},
+                 "temporal":{"freeze":true},
+                 "hide_transition":{"kind":"fade","duration_ms":1000,"easing":"linear"}}
+            ]}]
+        }"##)?
+        let sf_off = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"v","kind":"color","color":"#0000ff","history_frames":8}],
+            "scenes":[{"id":"s","filters":[{"kind":"color_correction","brightness":0.05}],"items":[
+                {"id":"pic","source":"v","visible":false,"rect":{"x":0,"y":0,"width":320,"height":180},
+                 "temporal":{"freeze":true},
+                 "hide_transition":{"kind":"fade","duration_ms":1000,"easing":"linear"}}
+            ]}]
+        }"##)?
+        let lc5 = LayoutCache {}
+        lc5.anim.has_epoch = true; lc5.anim.privacy_epoch = 2; lc5.anim.shown_version = 1; lc5.anim.initialized = true
+        offscreen_begin_tick(mut off, mut gpu, 2, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lc5,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 0, anim_on_air_ns: .Some(0i64) },
+            sf_on, Demand { version: 1, scene: 0, epoch: 2, running: true }, 0,
+            View { width: 320, height: 180, slot: .Some(0u64), time_ns: 200_000_000 },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        lc5.anim.prev_version = 1; lc5.anim.shown_version = 2; lc5.anim.version_changed_ns = t_upd; lc5.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 2, false)
+        let mid5 = compose_resolved(mut gpu, caps, mut off, mut lc5,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: t_mid, anim_on_air_ns: .Some(0i64) },
+            sf_off, Demand { version: 2, scene: 0, epoch: 2, running: true }, 45,
+            View { width: 320, height: 180, slot: .Some(0u64), time_ns: t_mid },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid5.active_temporal.contains(want_iid)
+
+        // 6. Changing a source_mask target revokes the exiting ghost; missing LUT skips it.
+        let m_on = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[
+                {"id":"mk","kind":"color","color":"#000000"},
+                {"id":"bg","kind":"color","color":"#ff0000","filters":[{"kind":"source_mask","mask_source":"mk"}]},
+                {"id":"lt","kind":"color","color":"#ff0000","filters":[{"kind":"lut","path":"/nonexistent.cube"}]}
+            ],
+            "scenes":[{"id":"s","items":[
+                {"id":"pm","source":"bg","rect":{"x":0,"y":0,"width":320,"height":180},
+                 "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}},
+                {"id":"pl","source":"lt","rect":{"x":0,"y":0,"width":320,"height":180},
+                 "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}
+            ]}]
+        }"##)?
+        let m_off = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[
+                {"id":"mk","kind":"color","color":"#ffffff"},
+                {"id":"bg","kind":"color","color":"#ff0000","filters":[{"kind":"source_mask","mask_source":"mk"}]},
+                {"id":"lt","kind":"color","color":"#ff0000","filters":[{"kind":"lut","path":"/nonexistent.cube"}]}
+            ],
+            "scenes":[{"id":"s","items":[]}]
+        }"##)?
+        let lc6 = LayoutCache {}
+        defer release_anim_pins(mut lc6.anim)
+        lc6.anim.has_epoch = true; lc6.anim.privacy_epoch = 2; lc6.anim.shown_version = 1; lc6.anim.initialized = true
+        offscreen_begin_tick(mut off, mut gpu, 2, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lc6,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 0, anim_on_air_ns: .Some(0i64) },
+            m_on, Demand { version: 1, scene: 0, epoch: 2, running: true }, 0,
+            View { width: 320, height: 180 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        anim_pin_exit_candidates(mut lc6.anim, m_on, m_off, Demand { version: 2, epoch: 2 }, t_upd, [], [], true)
+        assert lc6.anim.revoked_sources.contains("bg")
+        lc6.anim.prev_version = 1; lc6.anim.shown_version = 2; lc6.anim.version_changed_ns = t_upd; lc6.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 2, false)
+        let mid6 = compose_resolved(mut gpu, caps, mut off, mut lc6,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: t_mid, anim_on_air_ns: .Some(0i64) },
+            m_off, Demand { version: 2, scene: 0, epoch: 2, running: true }, 45,
+            View { width: 320, height: 180, time_ns: t_mid }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid6.layers.is_empty()
+    }
+}
+
+test "exiting items keep evaluated keyframe pose, retire canceled freeze and share clip ids" {
+    let mock = std.sync.Shared.new_mutex(MockTransState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), compositor.Compositor.Sim(sim), typeset.Typeset.Sim } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
+        defer release_offscreen_pool(mut off, mut gpu)
+        let screen = StandIn {}
+
+        // 1a. Keyframed translate(-160, 0) inside a 160 px clip stays at x = -160 during fade-out.
+        let p_on = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "keyframes":[{"id":"shift","frames":[{"at":0,"translate":[-160,0]},{"at":1,"translate":[-160,0]}]}],
+            "sources":[{"id":"bg","kind":"color","color":"#0000ff"}],
+            "scenes":[{"id":"s","items":[
+                {"id":"win","layout":{"position":"absolute","left":0,"top":0,"width":160,"height":180,"overflow":"hidden"},
+                 "children":[{"id":"pic","source":"bg","rect":{"x":0,"y":0,"width":320,"height":180},
+                              "animations":[{"keyframes":"shift","duration_ms":100,"fill":"forwards"}],
+                              "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}]}
+            ]}]
+        }"##)?
+        let p_off = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "keyframes":[{"id":"shift","frames":[{"at":0,"translate":[-160,0]},{"at":1,"translate":[-160,0]}]}],
+            "sources":[{"id":"bg","kind":"color","color":"#0000ff"}],
+            "scenes":[{"id":"s","items":[
+                {"id":"win","layout":{"position":"absolute","left":0,"top":0,"width":160,"height":180,"overflow":"hidden"},
+                 "children":[{"id":"pic","source":"bg","visible":false,"rect":{"x":0,"y":0,"width":320,"height":180},
+                              "animations":[{"keyframes":"shift","duration_ms":100,"fill":"forwards"}],
+                              "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}]}
+            ]}]
+        }"##)?
+        let lc1 = LayoutCache {}
+        lc1.anim.has_epoch = true; lc1.anim.privacy_epoch = 1; lc1.anim.shown_version = 1; lc1.anim.initialized = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lc1,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 200 * NS_PER_MS, anim_on_air_ns: .Some(0i64) },
+            p_on, Demand { version: 1, scene: 0, epoch: 1, running: true }, 6,
+            View { width: 320, height: 180, time_ns: 200 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
+        lc1.anim.prev_version = 1; lc1.anim.shown_version = 2; lc1.anim.version_changed_ns = 1000 * NS_PER_MS; lc1.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let mid1 = compose_resolved(mut gpu, caps, mut off, mut lc1,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 1500 * NS_PER_MS, anim_on_air_ns: .Some(0i64) },
+            p_off, Demand { version: 2, scene: 0, epoch: 1, running: true }, 45,
+            View { width: 320, height: 180, time_ns: 1500 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid1.layers.len() == 1 && mid1.layers[0].clip.is_some()
+        assert (mid1.layers[0].dst_rect.x - (-160.0)).abs() < 1e-3
+
+        // 1b. Active animate_changes on opacity does not erase evaluated keyframed crop on exit.
+        let k_v1 = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "keyframes":[{"id":"half","frames":[{"at":0,"crop":{"left":160,"top":0,"right":0,"bottom":0}},{"at":1,"crop":{"left":160,"top":0,"right":0,"bottom":0}}]}],
+            "sources":[{"id":"bg","kind":"color","color":"#0000ff","width":320,"height":180}],
+            "scenes":[{"id":"s","items":[
+                {"id":"pic","source":"bg","fit":"stretch","rect":{"x":0,"y":0,"width":320,"height":180},
+                 "style":{"opacity":1.0},
+                 "animate_changes":{"duration_ms":1000,"easing":"linear"},
+                 "animations":[{"keyframes":"half","duration_ms":100,"fill":"forwards"}],
+                 "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}
+            ]}]
+        }"##)?
+        let k_v2 = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "keyframes":[{"id":"half","frames":[{"at":0,"crop":{"left":160,"top":0,"right":0,"bottom":0}},{"at":1,"crop":{"left":160,"top":0,"right":0,"bottom":0}}]}],
+            "sources":[{"id":"bg","kind":"color","color":"#0000ff","width":320,"height":180}],
+            "scenes":[{"id":"s","items":[
+                {"id":"pic","source":"bg","fit":"stretch","rect":{"x":0,"y":0,"width":320,"height":180},
+                 "style":{"opacity":0.6},
+                 "animate_changes":{"duration_ms":1000,"easing":"linear"},
+                 "animations":[{"keyframes":"half","duration_ms":100,"fill":"forwards"}],
+                 "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}
+            ]}]
+        }"##)?
+        let k_v3 = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "keyframes":[{"id":"half","frames":[{"at":0,"crop":{"left":160,"top":0,"right":0,"bottom":0}},{"at":1,"crop":{"left":160,"top":0,"right":0,"bottom":0}}]}],
+            "sources":[{"id":"bg","kind":"color","color":"#0000ff","width":320,"height":180}],
+            "scenes":[{"id":"s","items":[]}]
+        }"##)?
+        let lc1b = LayoutCache {}
+        lc1b.anim.has_epoch = true; lc1b.anim.privacy_epoch = 1; lc1b.anim.shown_version = 1; lc1b.anim.initialized = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lc1b,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 200 * NS_PER_MS, anim_on_air_ns: .Some(0i64) },
+            k_v1, Demand { version: 1, scene: 0, epoch: 1, running: true }, 6,
+            View { width: 320, height: 180, time_ns: 200 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
+        lc1b.anim.prev_version = 1; lc1b.anim.shown_version = 2; lc1b.anim.version_changed_ns = 300 * NS_PER_MS; lc1b.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lc1b,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 400 * NS_PER_MS, anim_on_air_ns: .Some(0i64) },
+            k_v2, Demand { version: 2, scene: 0, epoch: 1, running: true }, 12,
+            View { width: 320, height: 180, time_ns: 400 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
+        lc1b.anim.prev_version = 2; lc1b.anim.shown_version = 3; lc1b.anim.version_changed_ns = 500 * NS_PER_MS; lc1b.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let mid1b = compose_resolved(mut gpu, caps, mut off, mut lc1b,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 800 * NS_PER_MS, anim_on_air_ns: .Some(0i64) },
+            k_v3, Demand { version: 3, scene: 0, epoch: 1, running: true }, 24,
+            View { width: 320, height: 180, time_ns: 800 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid1b.layers.len() == 1
+        assert (mid1b.layers[0].src_crop.x - 0.5).abs() < 1e-3
+
+        // 2. Canceling an exit by re-showing retires only the canceled item's frozen cursor.
+        let f_v1 = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"v","kind":"color","color":"#0000ff","history_frames":8}],
+            "scenes":[{"id":"s","items":[
+                {"id":"pic","source":"v","rect":{"x":0,"y":0,"width":160,"height":180},
+                 "temporal":{"freeze":true},
+                 "exit":{"keyframes":"fade-out","duration_ms":5000,"easing":"linear"}},
+                {"id":"keep","source":"v","rect":{"x":160,"y":0,"width":160,"height":180},
+                 "temporal":{"freeze":true}}
+            ]}]
+        }"##)?
+        let f_v2 = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"v","kind":"color","color":"#0000ff","history_frames":8}],
+            "scenes":[{"id":"s","items":[
+                {"id":"pic","source":"v","visible":false,"rect":{"x":0,"y":0,"width":160,"height":180},
+                 "temporal":{"freeze":false},
+                 "exit":{"keyframes":"fade-out","duration_ms":5000,"easing":"linear"}},
+                {"id":"keep","source":"v","rect":{"x":160,"y":0,"width":160,"height":180},
+                 "temporal":{"freeze":true}}
+            ]}]
+        }"##)?
+        let lc2 = LayoutCache {}
+        lc2.anim.has_epoch = true; lc2.anim.privacy_epoch = 3; lc2.anim.shown_version = 1; lc2.anim.initialized = true
+        let out_spec = compositor.OutputSpec.new(1, 320, 180, .Bgra8, frame.ColorInfo.bt709(), frame.Token.new(99, 0, 1))
+        offscreen_begin_tick(mut off, mut gpu, 3, false)
+        let sc2_1 = compose_resolved(mut gpu, caps, mut off, mut lc2,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 100 * NS_PER_MS, anim_on_air_ns: .Some(0i64) },
+            f_v1, Demand { version: 1, scene: 0, epoch: 3, running: true }, 3,
+            View { width: 320, height: 180, slot: .Some(0u64), time_ns: 100 * NS_PER_MS },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        let _ = compositor.Compositor.execute(mut gpu, compositor.plan(sc2_1, [out_spec.clone()], 3, .None, caps)?)?
+        let ring_v = temporal_ring_id(f_v1, f_v1.sources[0], 0)
+        let iid_pic = temporal_item_id(TEMPORAL_FEED_PROG, "s:", 0, "id:pic")
+        let iid_keep = temporal_item_id(TEMPORAL_FEED_PROG, "s:", 0, "id:keep")
+        assert gpu.has_temporal_cursor(3, iid_pic, ring_v, 320, 180, 0, true, 1.0)
+        assert gpu.has_temporal_cursor(3, iid_keep, ring_v, 320, 180, 0, true, 1.0)
+
+        lc2.anim.prev_version = 1; lc2.anim.shown_version = 2; lc2.anim.version_changed_ns = 200 * NS_PER_MS; lc2.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 3, false)
+        let sc2_2 = compose_resolved(mut gpu, caps, mut off, mut lc2,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 500 * NS_PER_MS, anim_on_air_ns: .Some(0i64) },
+            f_v2, Demand { version: 2, scene: 0, epoch: 3, running: true }, 15,
+            View { width: 320, height: 180, slot: .Some(0u64), time_ns: 500 * NS_PER_MS },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        let _ = compositor.Compositor.execute(mut gpu, compositor.plan(sc2_2, [out_spec.clone()], 3, .None, caps)?)?
+        assert gpu.has_temporal_cursor(3, iid_pic, ring_v, 320, 180, 0, true, 1.0)
+
+        lc2.anim.prev_version = 2; lc2.anim.shown_version = 3; lc2.anim.version_changed_ns = 800 * NS_PER_MS; lc2.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 3, false)
+        let sc2_3 = compose_resolved(mut gpu, caps, mut off, mut lc2,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 900 * NS_PER_MS, anim_on_air_ns: .Some(0i64) },
+            f_v1, Demand { version: 3, scene: 0, epoch: 3, running: true }, 27,
+            View { width: 320, height: 180, slot: .Some(0u64), time_ns: 900 * NS_PER_MS },
+            [], [], .None, mut screen, .None, false, .Live, 64)
+        // Retired before sc2_3 executes, while `keep` stays frozen.
+        assert !gpu.has_temporal_cursor(3, iid_pic, ring_v, 320, 180, 0, true, 1.0)
+        assert gpu.has_temporal_cursor(3, iid_keep, ring_v, 320, 180, 0, true, 1.0)
+        let _ = compositor.Compositor.execute(mut gpu, compositor.plan(sc2_3, [out_spec], 3, .None, caps)?)?
+        assert gpu.has_temporal_cursor(3, iid_pic, ring_v, 320, 180, 0, true, 1.0)
+
+        // 3. Nine exiting children under three overlapping rounded clips share one clip_id (2 offscreen passes).
+        let kids: Vec<std.json.Value> = []
+        for k in 0..9u64 {
+            kids.push(isocast.proto.parse_json(
+                "{\"id\":\"c${k}\",\"source\":\"bg\",\"rect\":{\"x\":0,\"y\":0,\"width\":200,\"height\":120}}"
+            )?)
+        }
+        let b_on = isocast.proto.from_setup(isocast.proto.object([
+            ("canvas", isocast.proto.parse_json(r#"{"width":320,"height":180,"fps":30}"#)?),
+            ("sources", isocast.proto.parse_json(r##"[{"id":"bg","kind":"color","color":"#00ff00"}]"##)?),
+            ("scenes", isocast.proto.array([isocast.proto.object([
+                ("id", isocast.proto.string("s")),
+                ("items", isocast.proto.array([isocast.proto.object([
+                    ("id", isocast.proto.string("r1")),
+                    ("layout", isocast.proto.parse_json(r#"{"position":"absolute","left":0,"top":0,"width":220,"height":140,"overflow":"hidden"}"#)?),
+                    ("style", isocast.proto.parse_json(r#"{"radius":20}"#)?),
+                    ("exit", isocast.proto.parse_json(r#"{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}"#)?),
+                    ("children", isocast.proto.array([isocast.proto.object([
+                        ("id", isocast.proto.string("r2")),
+                        ("layout", isocast.proto.parse_json(r#"{"position":"absolute","left":20,"top":10,"width":220,"height":140,"overflow":"hidden"}"#)?),
+                        ("style", isocast.proto.parse_json(r#"{"radius":24}"#)?),
+                        ("children", isocast.proto.array([isocast.proto.object([
+                            ("id", isocast.proto.string("r3")),
+                            ("layout", isocast.proto.parse_json(r#"{"position":"absolute","left":10,"top":10,"width":220,"height":140,"overflow":"hidden"}"#)?),
+                            ("style", isocast.proto.parse_json(r#"{"radius":28}"#)?),
+                            ("children", isocast.proto.array(kids)),
+                        ])])),
+                    ])])),
+                ])])),
+            ])])),
+        ]))?
+        let b_off = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"bg","kind":"color","color":"#00ff00"}],
+            "scenes":[{"id":"s","items":[]}]
+        }"##)?
+        let lc3 = LayoutCache {}
+        lc3.anim.has_epoch = true; lc3.anim.privacy_epoch = 3; lc3.anim.shown_version = 1; lc3.anim.initialized = true
+        offscreen_begin_tick(mut off, mut gpu, 3, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lc3,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 0, anim_on_air_ns: .Some(0i64) },
+            b_on, Demand { version: 1, scene: 0, epoch: 3, running: true }, 0,
+            View { width: 320, height: 180 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        let shown_renders = off.renders_done
+        lc3.anim.prev_version = 1; lc3.anim.shown_version = 2; lc3.anim.version_changed_ns = 1000 * NS_PER_MS; lc3.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 3, false)
+        let mid3 = compose_resolved(mut gpu, caps, mut off, mut lc3,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 1500 * NS_PER_MS, anim_on_air_ns: .Some(0i64) },
+            b_off, Demand { version: 2, scene: 0, epoch: 3, running: true }, 45,
+            View { width: 320, height: 180, time_ns: 1500 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert shown_renders == 2
+        assert off.renders_done == shown_renders
+        assert mid3.layers.len() == 1
     }
 }

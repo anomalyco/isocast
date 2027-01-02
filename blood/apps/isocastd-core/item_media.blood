@@ -879,6 +879,193 @@ priv fn set_multiview_temporal_prune(mut atlas: compositor.Scene, setup: isocast
     atlas.active_temporal = ids
 }
 
+/// Attach an exiting ghost's existing temporal cursor without creating or
+/// re-anchoring one. Returns false when the item has active temporal playback
+/// that cannot be preserved on this view and epoch.
+priv fn apply_ghost_temporal(gpu: compositor.Engine, mut scene: compositor.Scene, start: u64,
+    setup: isocast.proto.Setup, src: isocast.proto.Source, item: isocast.proto.Item,
+    selected: u64, layout_name: str, view: View, epoch: u64) -> bool {
+    let (delay_ms, freeze, speed, active) = parse_item_temporal(item.temporal)
+    if !active { return true }
+    if view.still || view.no_temporal || src.history_frames == 0 { return false }
+    let feed_id = temporal_feed_id(view)
+    let cap = std.num.clamp(src.history_frames, 1u32, compositor.MAX_TEMPORAL_HISTORY)
+    let scope = if selected < setup.scenes.len() { "${setup.scenes[selected].id}:$layout_name" } else { ":$layout_name" }
+    let ik = temporal_item_key(item.id, src.id)
+    for i in start..scene.layers.len() {
+        if !scene.layers[i].visible { continue }
+        let size = picture_size(scene.layers[i], src)
+        if size[0] == 0 || size[1] == 0 || too_large(size) { return false }
+        let sub = i - start
+        let ring_id = temporal_ring_id(setup, src, sub)
+        let iid = temporal_item_id(feed_id, scope, sub, ik)
+        if !gpu.has_temporal_cursor(epoch, iid, ring_id, size[0], size[1], delay_ms, freeze, speed) {
+            return false
+        }
+        materialize_fast_filters(mut scene.layers[i], size)
+        if scene.layers[i].passes.len() >= compositor.MAX_FILTER_PASSES { return false }
+        scene.layers[i].add_temporal(size, ring_id, cap, feed_id, iid, delay_ms, freeze, speed)
+    }
+    true
+}
+
+/// True when enabled source filters that `source_filters_resolved` would
+/// otherwise skip silently (missing LUT asset, or `render_delay` on a still
+/// view) can all be applied to an exiting ghost.
+priv fn ghost_source_filters_ready(src: isocast.proto.Source, clips: [Clip], view: View) -> bool {
+    if !src.filters.is_array() { return true }
+    for i in 0..src.filters.len() {
+        let .Some(f) = src.filters.at_view(i) else { continue }
+        if !f.is_object() { return false }
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        let kind = isocast.proto.text(f, "kind", "")
+        if kind == "lut" {
+            if find_filter_asset_in_clips(clips, true, isocast.proto.text(f, "path", "")).is_none() {
+                return false
+            }
+        } else if kind == "render_delay" && view.still {
+            if isocast.proto.dimension(f, "delay_ms", 0) > 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn nested_temporal_layout(setup: isocast.proto.Setup, raw_scenes: [std.json.Value],
+    ni: u64, layout_name: str) -> str {
+    if layout_name.is_empty() { return "" }
+    let raw_css = ni < raw_scenes.len() && scene_uses_layout(raw_scenes[ni])
+    if extra_layout_raw(setup, ni, layout_name).is_some() || raw_css {
+        layout_name.clone()
+    } else { "" }
+}
+
+priv fn scene_uses_active_temporal(setup: isocast.proto.Setup, scene_id: str, layout_name: str) -> bool {
+    if !setup_has_temporal(setup) { return false }
+    let .Some(ni) = (setup.scenes.find_index { sc => sc.id == scene_id }) else { return false }
+    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    let eff = nested_temporal_layout(setup, raw_scenes.view_of(), ni, layout_name)
+    !collect_active_temporal_for_roots(setup, TEMPORAL_FEED_AUX, [(ni, eff)]).is_empty()
+}
+
+priv fn note_motion_temporal_item(setup: isocast.proto.Setup, raw_scenes: [std.json.Value],
+    feed_id: u64, scene_id: str, layout_name: str, item: isocast.proto.Item,
+    mut ids: Vec<u64>, mut extra_roots: Vec<(u64, str)>, mut mask_srcs: Vec<(str, u32)>) {
+    if !item.scene.is_empty() {
+        if (setup.scenes.find_index { sc => sc.id == item.scene }) is .Some(ni) {
+            let eff = nested_temporal_layout(setup, raw_scenes, ni, layout_name)
+            extra_roots.push((ni, eff))
+        }
+        return
+    }
+    if item.source.is_empty() { return }
+    let .Some(si) = (setup.sources.find_index { s => s.id == item.source }) else { return }
+    let (_, _, _, active) = parse_item_temporal(item.temporal)
+    if active && setup.sources[si].history_frames > 0 {
+        let scope = "$scene_id:$layout_name"
+        let ik = temporal_item_key(item.id, item.source)
+        let id0 = temporal_item_id(feed_id, scope, 0, ik)
+        if !ids.contains(id0) { ids.push(id0) }
+        if setup.sources[si].kind == "slideshow" {
+            let id1 = temporal_item_id(feed_id, scope, 1, ik)
+            if !ids.contains(id1) { ids.push(id1) }
+        }
+    }
+    if source_has_enabled_source_mask(setup.sources[si]) {
+        mask_srcs.push((item.source.clone(), 0u32))
+    }
+}
+
+/// Keep temporal cursors alive for unexpired `exit` ghosts and hiding
+/// `hide_transition` items, including those rendered into offscreen passes
+/// (scene filters, nested scenes, multi-clip, SVD) or temporarily at 0 opacity.
+priv fn retain_motion_temporal(mut scene: compositor.Scene, setup: isocast.proto.Setup,
+    anim: AnimState, now_ns: i64) {
+    let feed_id = scene.prune_temporal_feed
+    if feed_id == 0 || anim.covered || anim.scenes.is_empty() || !setup_has_temporal(setup) { return }
+    let has_any = anim.scenes.any { sm => !sm.exits.is_empty() || !sm.vis_changes.is_empty() }
+    if !has_any { return }
+    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    let ids = std.mem.take(mut scene.active_temporal)
+    let extra_roots: Vec<(u64, str)> = []
+    let mask_srcs: Vec<(str, u32)> = []
+    for sm in anim.scenes {
+        for ex in sm.exits {
+            let elapsed = std.num.max(0i64, now_ns.saturating_sub(ex.began_ns))
+            if owned_anim_finished(ex.anim, elapsed) { continue }
+            for gd in ex.draws {
+                note_motion_temporal_item(setup, raw_scenes.view_of(), feed_id,
+                    sm.scene_id, sm.canvas_id, gd.item, mut ids, mut extra_roots, mut mask_srcs)
+            }
+        }
+        if !sm.vis_changes.is_empty() {
+            let n = sm.tree.nodes.len()
+            for (path, vc) in sm.vis_changes.entries_cloned() {
+                if vc.showing { continue }
+                let elapsed = std.num.max(0i64, now_ns.saturating_sub(vc.began_ns))
+                if elapsed >= vc.spec.duration_ns { continue }
+                let .Some(ni) = sm.tree.by_path.get_cloned(path) else { continue }
+                if ni >= n { continue }
+                let di = ni
+                while di < n {
+                    if di > ni {
+                        if !(sm.tree.nodes[di].parent is .Some(p) && p >= ni && p < di) { break }
+                        if !sm.tree.nodes[di].own_visible {
+                            di += 1
+                            continue
+                        }
+                    }
+                    note_motion_temporal_item(setup, raw_scenes.view_of(), feed_id,
+                        sm.scene_id, sm.canvas_id, sm.tree.nodes[di].item, mut ids, mut extra_roots, mut mask_srcs)
+                    di += 1
+                }
+            }
+        }
+    }
+    if !mask_srcs.is_empty() {
+        let seen_src = std.BTreeSet.new<str>()
+        let sc_q: Vec<(str, u32)> = []
+        let sqi = 0u64
+        while sqi < mask_srcs.len() && sqi < isocast.proto.MAX_LAYOUT_NODES {
+            let sid = mask_srcs[sqi].0.clone()
+            let md = mask_srcs[sqi].1
+            sqi += 1
+            if md >= isocast.proto.MAX_MASK_DEPTH || !seen_src.insert(sid.clone()) { continue }
+            if (setup.sources.find_index { s => s.id == sid }) is .Some(si) {
+                enqueue_enabled_masks(setup.sources[si].filters, md, mut mask_srcs, mut sc_q)
+            }
+        }
+        for (msc, _) in sc_q {
+            if (setup.scenes.find_index { sc => sc.id == msc }) is .Some(mi) {
+                extra_roots.push((mi, ""))
+            }
+        }
+    }
+    if !extra_roots.is_empty() {
+        let nested_ids = collect_active_temporal_for_roots(setup, feed_id, extra_roots.view_of())
+        for nid in nested_ids {
+            if !ids.contains(nid) { ids.push(nid) }
+        }
+    }
+    scene.active_temporal = ids
+}
+
+/// Retire temporal cursors retained by exit ghosts that were canceled when
+/// their placement became visible again, before the new live placement samples.
+priv fn retire_canceled_ghost_temporal(mut gpu: compositor.Engine, mut anim: AnimState,
+    setup: isocast.proto.Setup, d: Demand, view: View) {
+    let pending = std.mem.take(mut anim.canceled_temporal)
+    if pending.is_empty() || !gpu.has_delays() { return }
+    let feeds = active_temporal_feed_ids(setup, d, temporal_feed_id(view))
+    if !feeds.contains(TEMPORAL_FEED_AUX) { feeds.push(TEMPORAL_FEED_AUX) }
+    if !feeds.contains(TEMPORAL_FEED_VCAM) { feeds.push(TEMPORAL_FEED_VCAM) }
+    for c in pending {
+        for fid in feeds {
+            gpu.retire_temporal_cursor(temporal_item_id(fid, c.scope, 0, c.item_key))
+            gpu.retire_temporal_cursor(temporal_item_id(fid, c.scope, 1, c.item_key))
+        }
+    }
+}
+
 /// Immediately release all held `render_delay` and temporal GPU slots on a
 /// Cover or privacy-epoch transition, even when no output renders that tick.
 /// Cap extra `(resample, blend)` pipelines warmed up front (beyond normal +
