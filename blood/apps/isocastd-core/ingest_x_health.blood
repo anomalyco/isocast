@@ -1,0 +1,696 @@
+namespace isocastd_core
+
+// Reusable ingest link health and automatic failover for network input sources
+// (SRT, WHIP, and future RTMP/RTSP inputs). All timers use monotonic ms from
+// `micros() / 1000` so wall-clock jumps cannot shorten or stretch hold times.
+
+priv const INGEST_MAX_LINKS: u64 = 32
+priv const INGEST_RATE_WINDOW_MS: u64 = 1000
+priv const INGEST_COVER_GRACE_MS: u64 = 1000
+
+/// Rolling bitrate and packet-loss estimator over ~1 s windows.
+@derive(Copy)
+priv struct IngestRate {
+    started: bool = false,
+    win_ms: u64 = 0,
+    win_bytes: u64 = 0,
+    win_recv: u64 = 0,
+    win_lost: u64 = 0,
+    kbps: u32 = 0,
+    loss_ppm: u32 = 0,
+}
+
+priv fn ingest_rate_sample(mut r: IngestRate, now_ms: u64, bytes: u64, recv: u64, lost: u64, stale_ms: u64) {
+    if !r.started || bytes < r.win_bytes || recv < r.win_recv || lost < r.win_lost {
+        r = IngestRate { started: true, win_ms: now_ms, win_bytes: bytes, win_recv: recv, win_lost: lost }
+        return
+    }
+    let dt = now_ms.saturating_sub(r.win_ms)
+    let db = bytes - r.win_bytes
+    let dr = recv - r.win_recv
+    let dl = lost - r.win_lost
+    if dt >= INGEST_RATE_WINDOW_MS {
+        let rate = (db.saturating_mul(8)) / std.num.max(1u64, dt)
+        r.kbps = std.num.min(rate, 4000000000u64).to_u32()
+        let total = dr.saturating_add(dl)
+        r.loss_ppm = if total == 0 { 0u32 } else { std.num.min(1000000u64, dl.saturating_mul(1000000) / total).to_u32() }
+        r.win_ms = now_ms
+        r.win_bytes = bytes
+        r.win_recv = recv
+        r.win_lost = lost
+    } else if r.kbps == 0 && db > 0 && dt >= 200 {
+        // Warm up quickly during the first second of a fresh connection.
+        let rate = (db.saturating_mul(8)) / dt
+        r.kbps = std.num.min(rate, 4000000000u64).to_u32()
+        let total = dr.saturating_add(dl)
+        if total > 0 {
+            r.loss_ppm = std.num.min(1000000u64, dl.saturating_mul(1000000) / total).to_u32()
+        }
+    }
+    if stale_ms >= 1500 && db == 0 { r.kbps = 0 }
+}
+
+/// Per-path telemetry for a bonded or single-path ingest link.
+/// `name` is a safe display label (never a credential or registration ID).
+priv struct IngestPathHealth {
+    name: str,
+    active: bool = true,
+    rtt_ms: u32 = 0,
+    loss_permille: u16 = 0,
+    bitrate_kbps: u32 = 0,
+    bytes: u64 = 0,
+    packets: u64 = 0,
+    duplicates: u64 = 0,
+}
+
+/// Protocol-agnostic link health snapshot. RTMP and RTSP inputs call
+/// `ingest_report_link` on their poll tick and `ingest_remove_link` on close.
+priv struct IngestLinkReport {
+    source: str,
+    kind: str,
+    enabled: bool = true,
+    connected: bool = false,
+    health: capture.Health = capture.Health { state: .Offline },
+    bonding: str = "none",
+    encrypted: bool = false,
+    audio_ready: bool = false,
+    bytes: u64 = 0,
+    video_units: u64 = 0,
+    audio_units: u64 = 0,
+    decoded_frames: u64 = 0,
+    decoded_audio: u64 = 0,
+    paths: Vec<IngestPathHealth> = [],
+    error: str = "",
+    updated_ms: u64 = 0,
+}
+
+priv fn ingest_classify_state(connected: bool, has_media: bool, stale_ms: u64, loss_ppm: u32) -> capture.Health.State {
+    if !connected || !has_media { return .Offline }
+    if stale_ms > 5000 { return .Offline }
+    if stale_ms > 1500 || loss_ppm > 50000 { return .Degraded }
+    .Healthy
+}
+
+priv fn ingest_state_name(st: capture.Health.State) -> str {
+    match st {
+        .Healthy => "healthy",
+        .Degraded => "degraded",
+        .Offline => "offline",
+    }
+}
+
+/// Upsert a live link health snapshot keyed by `report.source`.
+priv fn ingest_report_link(mut x: IngestX, report: IngestLinkReport, now_ms: u64) {
+    if report.source.is_empty() { return }
+    let entry = report.clone()
+    entry.updated_ms = now_ms
+    if (x.links.find_index { l => l.source == entry.source }) is .Some(i) {
+        x.links[i] = move entry
+        return
+    }
+    if x.links.len() >= INGEST_MAX_LINKS { return }
+    x.links.push(move entry)
+}
+
+/// Remove a closed link's health snapshot.
+priv fn ingest_remove_link(mut x: IngestX, source: str) {
+    x.links.retain { l => l.source != source }
+}
+
+/// Read the latest `capture.Health` for `source`, advancing `stale_ms` if the
+/// producer has stopped reporting.
+priv fn ingest_link_health(x: IngestX, source: str, now_ms: u64) -> Option<capture.Health> {
+    let .Some(i) = (x.links.find_index { l => l.source == source }) else { return .None }
+    let row = x.links[i]
+    let h = row.health
+    let age = now_ms.saturating_sub(row.updated_ms)
+    if age > 0 && row.connected {
+        let stale = h.stale_ms.to_u64().saturating_add(age)
+        h.stale_ms = std.num.min(stale, std.u32.MAX.to_u64()).to_u32()
+        if stale >= 1500 { h.bitrate_kbps = 0 }
+        if stale > 5000 { h.state = .Offline }
+        else if stale > 1500 && h.state is .Healthy { h.state = .Degraded }
+    }
+    .Some(h)
+}
+
+priv fn ingest_path_json(p: IngestPathHealth) -> std.json.Value {
+    isocast.proto.object([
+        ("name", isocast.proto.string(p.name)),
+        ("active", isocast.proto.value(p.active)),
+        ("rtt_ms", isocast.proto.value(p.rtt_ms)),
+        ("loss_permille", isocast.proto.value(p.loss_permille)),
+        ("bitrate_kbps", isocast.proto.value(p.bitrate_kbps)),
+        ("bytes", isocast.proto.value(p.bytes)),
+        ("packets", isocast.proto.value(p.packets)),
+        ("duplicates", isocast.proto.value(p.duplicates)),
+    ])
+}
+
+priv fn ingest_link_json(row: IngestLinkReport, now_ms: u64) -> std.json.Value {
+    let h = row.health
+    let age = now_ms.saturating_sub(row.updated_ms)
+    if age > 0 && row.connected {
+        let stale = h.stale_ms.to_u64().saturating_add(age)
+        h.stale_ms = std.num.min(stale, std.u32.MAX.to_u64()).to_u32()
+        if stale >= 1500 { h.bitrate_kbps = 0 }
+        if stale > 5000 { h.state = .Offline }
+        else if stale > 1500 && h.state is .Healthy { h.state = .Degraded }
+    }
+    let loss_pm = std.num.min(1000u64, (h.loss_ppm.to_u64() + 500) / 1000).to_u16()
+    let b = std.json.object()
+    b.push("source", isocast.proto.string(row.source))
+    b.push("kind", isocast.proto.string(row.kind))
+    b.push("enabled", isocast.proto.value(row.enabled))
+    b.push("connected", isocast.proto.value(row.connected))
+    b.push("state", isocast.proto.string(ingest_state_name(h.state)))
+    b.push("bitrate_kbps", isocast.proto.value(h.bitrate_kbps))
+    b.push("rtt_ms", isocast.proto.value(h.rtt_ms))
+    b.push("loss_ppm", isocast.proto.value(h.loss_ppm))
+    b.push("loss_permille", isocast.proto.value(loss_pm))
+    b.push("stale_ms", isocast.proto.value(h.stale_ms))
+    b.push("buffer_ms", isocast.proto.value(h.buffer_ms))
+    b.push("dropped", isocast.proto.value(h.dropped_frames))
+    b.push("reconnects", isocast.proto.value(h.reconnections))
+    b.push("bonding", isocast.proto.string(row.bonding))
+    b.push("encrypted", isocast.proto.value(row.encrypted))
+    b.push("audio_ready", isocast.proto.value(row.audio_ready))
+    b.push("bytes", isocast.proto.value(row.bytes))
+    b.push("video_units", isocast.proto.value(row.video_units))
+    b.push("audio_units", isocast.proto.value(row.audio_units))
+    b.push("decoded_frames", isocast.proto.value(row.decoded_frames))
+    b.push("decoded_audio", isocast.proto.value(row.decoded_audio))
+    b.push("paths", isocast.proto.array([ingest_path_json(p) for p in row.paths]))
+    if !row.error.is_empty() { b.push("error", isocast.proto.string(row.error)) }
+    b.finish()
+}
+
+priv fn ingest_links_json(x: IngestX, now_ms: u64) -> std.json.Value {
+    isocast.proto.array([ingest_link_json(l, now_ms) for l in x.links])
+}
+
+@derive(std.Eq)
+priv struct IngestFailoverRule {
+    source: str,
+    enabled: bool = true,
+    live: str = "",
+    degraded: str = "",
+    fallback: str = "",
+    offline: str = "",
+    min_bitrate_kbps: u32 = 0,
+    max_stale_ms: u32 = 1500,
+    max_loss_ppm: u32 = 100000,
+    trip_hold_ms: u64 = 2000,
+    recover_hold_ms: u64 = 3000,
+    min_dwell_ms: u64 = 1000,
+    offline_hold_ms: u64 = 30000,
+    auto_return: bool = true,
+}
+
+priv struct IngestFailoverRunner {
+    rule: IngestFailoverRule,
+    machine: mediagraph.Failover,
+    seen_healthy: bool = false,
+    manual_override: bool = false,
+    auto_scene: str = "",
+    return_to: str = "",
+    in_offline: bool = false,
+    offline_since: Option<u64> = .None,
+    reason: str = "",
+    last_switch_ms: u64 = 0,
+}
+
+priv struct IngestSwitch {
+    source: str,
+    from: str,
+    to: str,
+    reason: str,
+    restored: bool,
+    runner_index: u64,
+    prev_auto: str,
+    prev_return: str,
+    prev_offline: bool,
+}
+
+priv fn ingest_make_machine(r: IngestFailoverRule) -> mediagraph.Failover {
+    let degraded: mediagraph.Failover.DegradedAction = if r.degraded.is_empty() { .KeepLive } else { .Scene(2) }
+    mediagraph.Failover.new(mediagraph.Failover.Config {
+        live_id: 1,
+        fallback_id: 3,
+        degraded,
+        min_bitrate_kbps: r.min_bitrate_kbps,
+        max_stale_ms: r.max_stale_ms,
+        max_loss_ppm: r.max_loss_ppm,
+        trip_hold_ms: r.trip_hold_ms,
+        recover_hold_ms: r.recover_hold_ms,
+        min_dwell_ms: r.min_dwell_ms,
+    })
+}
+
+priv fn ingest_parse_rules(setup: isocast.proto.Setup) -> Vec<IngestFailoverRule> {
+    let out: Vec<IngestFailoverRule> = []
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "failover_rules")) {
+        if !row.is_object() || out.len() >= 16 { continue }
+        let source = isocast.proto.text(row, "source", "")
+        if source.is_empty() || (out.any { r => r.source == source }) { continue }
+        let fallback = isocast.proto.text(row, "fallback", "")
+        let enabled = isocast.proto.flag(row, "enabled", true) && !fallback.is_empty()
+        out.push(IngestFailoverRule {
+            source,
+            enabled,
+            live: isocast.proto.text(row, "live", ""),
+            degraded: isocast.proto.text(row, "degraded", ""),
+            fallback,
+            offline: isocast.proto.text(row, "offline", ""),
+            min_bitrate_kbps: std.num.min(100000u64, isocast.proto.number(row, "min_bitrate_kbps", 0)).to_u32(),
+            max_stale_ms: std.num.clamp(isocast.proto.number(row, "max_stale_ms", 1500), 100u64, 60000u64).to_u32(),
+            max_loss_ppm: std.num.min(1000000u64, isocast.proto.number(row, "max_loss_ppm", 100000)).to_u32(),
+            trip_hold_ms: std.num.min(120000u64, isocast.proto.number(row, "trip_hold_ms", 2000)),
+            recover_hold_ms: std.num.min(300000u64, isocast.proto.number(row, "recover_hold_ms", 3000)),
+            min_dwell_ms: std.num.min(120000u64, isocast.proto.number(row, "min_dwell_ms", 1000)),
+            offline_hold_ms: std.num.min(600000u64, isocast.proto.number(row, "offline_hold_ms", 30000)),
+            auto_return: isocast.proto.flag(row, "auto_return", true),
+        })
+    }
+    out
+}
+
+priv fn ingest_sync_failover(mut x: IngestX, setup: isocast.proto.Setup) {
+    let wanted = ingest_parse_rules(setup)
+    let next: Vec<IngestFailoverRunner> = []
+    for rule in move wanted {
+        if (x.runners.find_index { r => r.rule.source == rule.source }) is .Some(i) {
+            let old = x.runners[i].clone()
+            if old.rule == rule {
+                next.push(move old)
+                continue
+            }
+            let machine = ingest_make_machine(rule)
+            let keep_auto = rule.enabled && !old.auto_scene.is_empty() &&
+                (old.auto_scene == rule.fallback || old.auto_scene == rule.degraded || old.auto_scene == rule.offline)
+            next.push(IngestFailoverRunner {
+                rule,
+                machine,
+                seen_healthy: old.seen_healthy,
+                manual_override: old.manual_override,
+                auto_scene: if keep_auto { old.auto_scene.clone() } else { "" },
+                return_to: if keep_auto { old.return_to.clone() } else { "" },
+                in_offline: keep_auto && old.in_offline,
+                reason: if keep_auto { old.reason.clone() } else { "" },
+                last_switch_ms: old.last_switch_ms,
+            })
+        } else {
+            let machine = ingest_make_machine(rule)
+            next.push(IngestFailoverRunner { rule, machine })
+        }
+    }
+    x.runners = move next
+}
+
+priv fn ingest_rule_healthy(r: IngestFailoverRule, h: capture.Health) -> bool {
+    h.state is .Healthy &&
+        h.stale_ms <= r.max_stale_ms &&
+        h.loss_ppm <= r.max_loss_ppm &&
+        h.bitrate_kbps >= r.min_bitrate_kbps
+}
+
+priv fn ingest_reason_name(r: mediagraph.Reason) -> str {
+    match r {
+        .Offline => "offline",
+        .Stale => "stale",
+        .Loss => "loss",
+        .LowBitrate => "low_bitrate",
+        .Degraded => "degraded",
+    }
+}
+
+priv fn ingest_scene_exists(setup: isocast.proto.Setup, id: str) -> bool {
+    !id.is_empty() && (setup.scenes.any { sc => sc.id == id })
+}
+
+priv fn ingest_is_live_scene(setup: isocast.proto.Setup, r: IngestFailoverRule, scene: str) -> bool {
+    if scene.is_empty() { return false }
+    if !r.live.is_empty() { return scene == r.live }
+    if scene == r.fallback || (!r.degraded.is_empty() && scene == r.degraded) || (!r.offline.is_empty() && scene == r.offline) {
+        return false
+    }
+    setup.scenes.any { sc => sc.id == scene && sc.items.any { it => it.visible && it.source == r.source } }
+}
+
+/// Record a manual (or non-failover) scene switch on the main canvas so
+/// automatic failover never overrides it.
+priv fn ingest_note_manual_switch(mut x: IngestX, scene: str) {
+    x.last_scene = scene.clone()
+    for r in mut x.runners {
+        let was_active = !r.auto_scene.is_empty() || !(r.machine.state() is .Live) || r.seen_healthy
+        r.auto_scene = ""
+        r.return_to = ""
+        r.in_offline = false
+        r.offline_since = .None
+        if was_active { r.manual_override = true }
+        r.seen_healthy = false
+        r.reason = ""
+        r.machine = ingest_make_machine(r.rule)
+    }
+}
+
+/// Pure decision step for failover. Returns at most one scene switch to perform.
+/// Callers must pass `covered = s.ctl.cover.on || s.demand.covered`.
+priv fn ingest_step_failover(mut x: IngestX, setup: isocast.proto.Setup, scene: str, covered: bool, now_ms: u64) -> Option<IngestSwitch> {
+    if x.runners.is_empty() {
+        x.last_scene = scene.clone()
+        x.was_covered = covered
+        return .None
+    }
+    if !x.last_scene.is_empty() && x.last_scene != scene {
+        ingest_note_manual_switch(mut x, scene)
+    } else if x.last_scene.is_empty() {
+        x.last_scene = scene.clone()
+    }
+    if covered {
+        if !x.was_covered {
+            x.was_covered = true
+            x.cover_started_ms = now_ms
+        }
+        return .None
+    }
+    if x.was_covered {
+        x.was_covered = false
+        let end = now_ms.saturating_add(INGEST_COVER_GRACE_MS)
+        let paused = end.saturating_sub(x.cover_started_ms)
+        x.cover_paused_ms = x.cover_paused_ms.saturating_add(paused)
+        x.cover_grace_until = end
+        let vms = end.saturating_sub(x.cover_paused_ms)
+        for r in mut x.runners {
+            if r.auto_scene.is_empty() {
+                r.machine = ingest_make_machine(r.rule)
+            } else if r.machine.state() is .Recovering {
+                // Require a full recover_hold_ms of healthy signal after uncover.
+                let _ = r.machine.observe(vms, capture.Health { state: .Offline })
+            }
+        }
+        return .None
+    }
+    if now_ms < x.cover_grace_until { return .None }
+    let vms = now_ms.saturating_sub(x.cover_paused_ms)
+
+    for i in 0..x.runners.len() {
+        if !x.runners[i].rule.enabled { continue }
+        let rule = x.runners[i].rule.clone()
+        let health = ingest_link_health(x, rule.source, now_ms) ?? capture.Health { state: .Offline }
+        let healthy = ingest_rule_healthy(rule, health)
+        if x.runners[i].auto_scene.is_empty() {
+            if !ingest_is_live_scene(setup, rule, scene) {
+                if !(x.runners[i].machine.state() is .Live) {
+                    x.runners[i].machine = ingest_make_machine(rule)
+                }
+                continue
+            }
+            if healthy {
+                x.runners[i].seen_healthy = true
+                x.runners[i].manual_override = false
+                if x.runners[i].machine.state() is .Live { x.runners[i].reason = "" }
+            }
+            if !x.runners[i].seen_healthy { continue }
+            let action = x.runners[i].machine.observe(vms, health)
+            if action is .Some(.SwitchTo { target_id, reason }) {
+                let target = if target_id == 2 { rule.degraded.clone() } else { rule.fallback.clone() }
+                if target == scene || !ingest_scene_exists(setup, target) { continue }
+                let why = ingest_reason_name(reason)
+                x.runners[i].return_to = scene.clone()
+                x.runners[i].auto_scene = target.clone()
+                x.runners[i].in_offline = false
+                x.runners[i].offline_since = if target_id == 3 && health.state is .Offline { .Some(vms) } else { .None }
+                x.runners[i].reason = why.clone()
+                x.runners[i].last_switch_ms = now_ms
+                return .Some(IngestSwitch {
+                    source: rule.source, from: scene.clone(), to: target, reason: why,
+                    restored: false, runner_index: i, prev_auto: "", prev_return: "", prev_offline: false,
+                })
+            }
+            continue
+        }
+        // Currently holding an automatic failover scene. If the rule was edited
+        // while holding, re-seed the fresh machine into Fallback on the next step.
+        if x.runners[i].machine.state() is .Live {
+            if healthy {
+                if !rule.auto_return {
+                    x.runners[i].auto_scene = ""
+                    x.runners[i].return_to = ""
+                    x.runners[i].in_offline = false
+                    x.runners[i].offline_since = .None
+                    x.runners[i].reason = "recovered"
+                    continue
+                }
+                let since = x.runners[i].offline_since ?? vms
+                x.runners[i].offline_since = .Some(since)
+                if vms.saturating_sub(since) >= rule.recover_hold_ms && ingest_scene_exists(setup, x.runners[i].return_to) {
+                    let prev_auto = x.runners[i].auto_scene.clone()
+                    let target = x.runners[i].return_to.clone()
+                    let prev_off = x.runners[i].in_offline
+                    x.runners[i].auto_scene = ""
+                    x.runners[i].return_to = ""
+                    x.runners[i].in_offline = false
+                    x.runners[i].offline_since = .None
+                    x.runners[i].reason = ""
+                    x.runners[i].last_switch_ms = now_ms
+                    return .Some(IngestSwitch {
+                        source: rule.source, from: scene.clone(), to: target.clone(), reason: "recovered",
+                        restored: true, runner_index: i, prev_auto, prev_return: target, prev_offline: prev_off,
+                    })
+                }
+            } else {
+                x.runners[i].offline_since = .None
+            }
+            continue
+        }
+        let action = x.runners[i].machine.observe(vms, health)
+        match action {
+            .Some(.SwitchTo { target_id, reason }) => {
+                let target = if target_id == 2 { rule.degraded.clone() } else { rule.fallback.clone() }
+                if target == scene || !ingest_scene_exists(setup, target) { continue }
+                let prev_auto = x.runners[i].auto_scene.clone()
+                let prev_ret = x.runners[i].return_to.clone()
+                let prev_off = x.runners[i].in_offline
+                let why = ingest_reason_name(reason)
+                x.runners[i].auto_scene = target.clone()
+                x.runners[i].in_offline = false
+                x.runners[i].offline_since = if target_id == 3 && health.state is .Offline { .Some(vms) } else { .None }
+                x.runners[i].reason = why.clone()
+                x.runners[i].last_switch_ms = now_ms
+                return .Some(IngestSwitch {
+                    source: rule.source, from: scene.clone(), to: target, reason: why,
+                    restored: false, runner_index: i, prev_auto, prev_return: prev_ret, prev_offline: prev_off,
+                })
+            },
+            .Some(.Restore { .. }) => {
+                let prev_auto = x.runners[i].auto_scene.clone()
+                let target = x.runners[i].return_to.clone()
+                let prev_off = x.runners[i].in_offline
+                x.runners[i].auto_scene = ""
+                x.runners[i].return_to = ""
+                x.runners[i].in_offline = false
+                x.runners[i].offline_since = .None
+                if !rule.auto_return || target.is_empty() || !ingest_scene_exists(setup, target) || target == scene {
+                    x.runners[i].reason = if !rule.auto_return { "recovered" } else { "" }
+                    continue
+                }
+                x.runners[i].reason = ""
+                x.runners[i].last_switch_ms = now_ms
+                return .Some(IngestSwitch {
+                    source: rule.source, from: scene.clone(), to: target.clone(), reason: "recovered",
+                    restored: true, runner_index: i, prev_auto, prev_return: target, prev_offline: prev_off,
+                })
+            },
+            _ => {
+                if x.runners[i].machine.state() is .Fallback && !x.runners[i].in_offline &&
+                    !rule.offline.is_empty() && rule.offline != x.runners[i].auto_scene &&
+                    rule.offline_hold_ms > 0 && ingest_scene_exists(setup, rule.offline) {
+                    if health.state is .Offline {
+                        let since = x.runners[i].offline_since ?? vms
+                        x.runners[i].offline_since = .Some(since)
+                        if vms.saturating_sub(since) >= rule.offline_hold_ms {
+                            let prev_auto = x.runners[i].auto_scene.clone()
+                            let prev_ret = x.runners[i].return_to.clone()
+                            let target = rule.offline.clone()
+                            x.runners[i].auto_scene = target.clone()
+                            x.runners[i].in_offline = true
+                            x.runners[i].reason = "offline"
+                            x.runners[i].last_switch_ms = now_ms
+                            return .Some(IngestSwitch {
+                                source: rule.source, from: scene.clone(), to: target, reason: "offline",
+                                restored: false, runner_index: i, prev_auto, prev_return: prev_ret, prev_offline: false,
+                            })
+                        }
+                    } else {
+                        x.runners[i].offline_since = .None
+                    }
+                }
+            },
+        }
+    }
+    .None
+}
+
+priv fn ingest_runner_state(r: IngestFailoverRunner) -> str {
+    if !r.rule.enabled { return "disabled" }
+    if r.manual_override { return "manual" }
+    if r.in_offline { return "offline" }
+    if !r.auto_scene.is_empty() {
+        return match r.machine.state() {
+            .Degraded => "degraded",
+            .Recovering => "recovering",
+            _ => "fallback",
+        }
+    }
+    if !r.seen_healthy { return "waiting" }
+    match r.machine.state() {
+        .Degraded => "degraded",
+        .Recovering => "recovering",
+        .Fallback => "fallback",
+        .Live => "live",
+    }
+}
+
+priv fn ingest_failover_json(x: IngestX) -> std.json.Value {
+    let rows: Vec<std.json.Value> = []
+    for r in x.runners {
+        rows.push(isocast.proto.object([
+            ("source", isocast.proto.string(r.rule.source)),
+            ("enabled", isocast.proto.value(r.rule.enabled)),
+            ("state", isocast.proto.string(ingest_runner_state(r))),
+            ("armed", isocast.proto.value(r.seen_healthy && r.rule.enabled)),
+            ("manual_override", isocast.proto.value(r.manual_override)),
+            ("live", isocast.proto.string(r.rule.live)),
+            ("degraded", isocast.proto.string(r.rule.degraded)),
+            ("fallback", isocast.proto.string(r.rule.fallback)),
+            ("offline", isocast.proto.string(r.rule.offline)),
+            ("active_scene", isocast.proto.string(r.auto_scene)),
+            ("return_to", isocast.proto.string(r.return_to)),
+            ("auto_return", isocast.proto.value(r.rule.auto_return)),
+            ("reason", isocast.proto.string(r.reason)),
+            ("trip_hold_ms", isocast.proto.value(r.rule.trip_hold_ms)),
+            ("recover_hold_ms", isocast.proto.value(r.rule.recover_hold_ms)),
+            ("last_switch_ms", isocast.proto.value(r.last_switch_ms)),
+        ]))
+    }
+    isocast.proto.array(rows)
+}
+
+test "failover respects hold times, degraded/offline stages, return, Cover and manual switches" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"IRL","sources":[{"id":"phone","kind":"rtmp"}],"scenes":[{"id":"live","items":[{"source":"phone"}]},{"id":"low","items":[]},{"id":"brb","items":[]},{"id":"off","items":[]},{"id":"end","items":[]}],"failover_rules":[{"source":"phone","degraded":"low","fallback":"brb","offline":"off","min_bitrate_kbps":500,"max_stale_ms":1000,"trip_hold_ms":2000,"recover_hold_ms":3000,"min_dwell_ms":500,"offline_hold_ms":5000}]}"#)?
+    let x = IngestX {}
+    ingest_sync_failover(mut x, setup)
+    let ok = IngestLinkReport { source: "phone", kind: "rtmp", connected: true, health: capture.Health { state: .Healthy, bitrate_kbps: 2000 } }
+    let down = IngestLinkReport { source: "phone", kind: "rtmp", connected: false, health: capture.Health { state: .Offline } }
+
+    // Before first healthy sample, do not yank away from live.
+    ingest_report_link(mut x, down, 0)
+    assert ingest_step_failover(mut x, setup, "live", false, 0).is_none()
+    assert ingest_step_failover(mut x, setup, "live", false, 10000).is_none()
+
+    // Arm on healthy sample (works for any kind, including rtmp/rtsp).
+    ingest_report_link(mut x, ok, 11000)
+    assert ingest_step_failover(mut x, setup, "live", false, 11000).is_none()
+    assert x.runners[0].seen_healthy
+
+    // Drop -> degraded immediately, then fallback after trip_hold_ms, then offline after offline_hold_ms.
+    ingest_report_link(mut x, down, 12000)
+    let .Some(s1) = ingest_step_failover(mut x, setup, "live", false, 12000) else { assert false; return }
+    assert s1.to == "low" && !s1.restored
+    x.last_scene = "low"
+    assert ingest_step_failover(mut x, setup, "low", false, 13999).is_none()
+    let .Some(s2) = ingest_step_failover(mut x, setup, "low", false, 14000) else { assert false; return }
+    assert s2.to == "brb" && s2.reason == "offline"
+    x.last_scene = "brb"
+    assert ingest_step_failover(mut x, setup, "brb", false, 18999).is_none()
+    let .Some(s3) = ingest_step_failover(mut x, setup, "brb", false, 19000) else { assert false; return }
+    assert s3.to == "off"
+    x.last_scene = "off"
+
+    // Recover during Cover: must NEVER switch while covered, and needs full hold after uncover + grace.
+    ingest_report_link(mut x, ok, 20000)
+    assert ingest_step_failover(mut x, setup, "off", false, 20000).is_none()
+    ingest_report_link(mut x, ok, 21000)
+    assert ingest_step_failover(mut x, setup, "off", true, 21000).is_none()
+    ingest_report_link(mut x, ok, 30000)
+    assert ingest_step_failover(mut x, setup, "off", true, 30000).is_none()
+    ingest_report_link(mut x, ok, 31000)
+    assert ingest_step_failover(mut x, setup, "off", false, 31000).is_none() // uncover -> grace until 32000
+    ingest_report_link(mut x, ok, 32000)
+    assert ingest_step_failover(mut x, setup, "off", false, 32000).is_none()
+    ingest_report_link(mut x, ok, 34999)
+    assert ingest_step_failover(mut x, setup, "off", false, 34999).is_none()
+    ingest_report_link(mut x, ok, 35000)
+    let .Some(s4) = ingest_step_failover(mut x, setup, "off", false, 35000) else { assert false; return }
+    assert s4.to == "live" && s4.restored
+    x.last_scene = "live"
+
+    // Drop again, then operator manually switches to "end": recovery must NOT override.
+    ingest_report_link(mut x, down, 36000)
+    let .Some(s5) = ingest_step_failover(mut x, setup, "live", false, 36000) else { assert false; return }
+    assert s5.to == "low"
+    x.last_scene = "low"
+    ingest_note_manual_switch(mut x, "end")
+    ingest_report_link(mut x, ok, 37000)
+    assert ingest_step_failover(mut x, setup, "end", false, 37000).is_none()
+    ingest_report_link(mut x, ok, 45000)
+    assert ingest_step_failover(mut x, setup, "end", false, 45000).is_none()
+
+    // Manual switch back to "live" while feed is down: must NOT snap back to fallback until healthy again.
+    ingest_report_link(mut x, down, 46000)
+    ingest_note_manual_switch(mut x, "live")
+    assert ingest_step_failover(mut x, setup, "live", false, 46000).is_none()
+    assert ingest_step_failover(mut x, setup, "live", false, 52000).is_none()
+    // Once healthy on live, re-arms.
+    ingest_report_link(mut x, ok, 53000)
+    assert ingest_step_failover(mut x, setup, "live", false, 53000).is_none()
+    assert x.runners[0].seen_healthy && !x.runners[0].manual_override
+    ingest_remove_link(mut x, "phone")
+    assert ingest_link_health(x, "phone", 53000).is_none()
+}
+
+test "rolling ingest rate drops to zero when traffic stops" {
+    let r = IngestRate {}
+    ingest_rate_sample(mut r, 1000, 0, 0, 0, 0)
+    ingest_rate_sample(mut r, 2000, 125000, 100, 0, 10)
+    assert r.kbps == 1000 && r.loss_ppm == 0
+    ingest_rate_sample(mut r, 3000, 250000, 195, 5, 10)
+    assert r.kbps == 1000 && r.loss_ppm == 50000
+    ingest_rate_sample(mut r, 4000, 250000, 195, 5, 1000)
+    assert r.kbps == 0
+}
+
+test "manual switch away while healthy and back to live while down does not trigger failover" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"IRL","sources":[{"id":"phone","kind":"srt"}],"scenes":[{"id":"live","items":[{"source":"phone"}]},{"id":"brb","items":[]},{"id":"end","items":[]}],"failover_rules":[{"source":"phone","fallback":"brb","max_stale_ms":500,"trip_hold_ms":1000,"recover_hold_ms":2000,"min_dwell_ms":200}]}"#)?
+    let x = IngestX {}
+    ingest_sync_failover(mut x, setup)
+    let ok = IngestLinkReport { source: "phone", kind: "srt", connected: true, health: capture.Health { state: .Healthy, bitrate_kbps: 1500 } }
+    let down = IngestLinkReport { source: "phone", kind: "srt", connected: false, health: capture.Health { state: .Offline } }
+
+    // Arm on live while healthy.
+    ingest_report_link(mut x, ok, 1000)
+    assert ingest_step_failover(mut x, setup, "live", false, 1000).is_none()
+    assert x.runners[0].seen_healthy
+
+    // Manually switch away while healthy (no automatic cut occurred).
+    ingest_note_manual_switch(mut x, "end")
+    assert !x.runners[0].seen_healthy && x.runners[0].manual_override
+
+    // Feed drops off-scene, then operator manually returns to live while still down.
+    ingest_report_link(mut x, down, 2000)
+    assert ingest_step_failover(mut x, setup, "end", false, 2000).is_none()
+    ingest_note_manual_switch(mut x, "live")
+    assert ingest_step_failover(mut x, setup, "live", false, 3000).is_none()
+    assert ingest_step_failover(mut x, setup, "live", false, 15000).is_none()
+    assert x.runners[0].manual_override && !x.runners[0].seen_healthy
+
+    // Once healthy on live, re-arms; a subsequent drop trips normally.
+    ingest_report_link(mut x, ok, 16000)
+    assert ingest_step_failover(mut x, setup, "live", false, 16000).is_none()
+    assert x.runners[0].seen_healthy && !x.runners[0].manual_override
+    ingest_report_link(mut x, down, 17000)
+    assert ingest_step_failover(mut x, setup, "live", false, 17000).is_none()
+    let .Some(sw) = ingest_step_failover(mut x, setup, "live", false, 18000) else { assert false; return }
+    assert sw.to == "brb"
+}
