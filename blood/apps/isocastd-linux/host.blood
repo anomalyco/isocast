@@ -175,6 +175,28 @@ priv shareable extern service Native {
     fn vst2_audio_wait() = "iso_vst2_audio_wait"
 }
 
+priv fn read_vaapi_hint(info: codec.vaapi.DriverInfo, vaapi_dev: str) -> str needs { std.sys.Fs } {
+    if !info.skip_reason.is_empty() { return "" }
+    let uevents: Vec<str> = []
+    if !vaapi_dev.is_empty() {
+        let leaf = vaapi_dev.strip_prefix("/dev/dri/") ?? return ""
+        if !leaf.starts_with("renderD") || leaf.contains("/") { return "" }
+        let u = std.sys.Fs.read_text("/sys/class/drm/$leaf/device/uevent") ?? ""
+        if !u.is_empty() { uevents.push(u) }
+    } else {
+        for i in 128u32..136u32 {
+            let u = std.sys.Fs.read_text("/sys/class/drm/renderD$i/device/uevent") ?? ""
+            if !u.is_empty() { uevents.push(u) }
+        }
+    }
+    if uevents.is_empty() { return "" }
+    let cpuinfo = std.sys.Fs.read_text("/proc/cpuinfo") ?? ""
+    let dmi_v = std.sys.Fs.read_text("/sys/class/dmi/id/sys_vendor") ?? ""
+    let dmi_p = std.sys.Fs.read_text("/sys/class/dmi/id/product_name") ?? ""
+    let osr = std.sys.Fs.read_text("/etc/os-release") ?? ""
+    codec.vaapi.missing_driver_hint(info, osr, uevents, codec.vaapi.is_vm_host(cpuinfo, dmi_v, dmi_p))
+}
+
 priv layer Live(encoder_pref: str, vaapi_dev: str): isocastd_core.Host needs { Native, EncCapsCache, std.sys.Fs, capture.v4l2.Sys, capture.pipewire.Sys, audiograph.pipewire.Sys, codec.nvenc.Sys, codec.vaapi.Sys, codec.openh264.Sys } {
     fn inventory(cameras: bool, sound: bool, screens: bool) -> std.json.Value {
         let video: Vec<capture.DeviceInfo> = []
@@ -232,8 +254,12 @@ priv layer Live(encoder_pref: str, vaapi_dev: str): isocastd_core.Host needs { N
                 }
             }
             let (va_caps, avc_brc, hevc_brc) = codec.vaapi.probe_with_bitrate()
+            let va_info = codec.vaapi.last_driver_info()
             EncCapsCache.record_va(va_caps)
             for label in va_encoder_labels(va_caps.video, avc_brc, hevc_brc) { hw.push(label.clone()) }
+            let enc_hint = if encoder_pref.is_empty() && hw.is_empty() && va_caps.video.is_empty() {
+                read_vaapi_hint(va_info, vaapi_dev)
+            } else { "" }
             provide { codec.openh264.Live } {
                 if (try codec.VideoEncoder.capabilities()).is_ok() { EncCapsCache.record_soft(); sw.push("OpenH264 (software)") }
             }
@@ -241,6 +267,7 @@ priv layer Live(encoder_pref: str, vaapi_dev: str): isocastd_core.Host needs { N
                 ("hardware_encoders", isocast.proto.value(hw)),
                 ("software_encoders", isocast.proto.value(sw)),
                 ("encoders_probed", isocast.proto.value(true)),
+                ("encoder_hint", isocast.proto.string(enc_hint)),
             ]))
             return out.encode()
         }

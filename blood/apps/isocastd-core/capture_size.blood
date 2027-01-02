@@ -706,8 +706,16 @@ priv fn reopen_iso_encoder(
     }
     if e_idx >= encs.len() { return }
     let sink_id = EXTRA + v_idx
+    if encs[e_idx].deferred {
+        // Leave opening (and canvas-size fallback_iso) to materialize_recording_encoders
+        // without touching trailing sibling encoders or retrying an unverified prev size.
+        resize_deferred_iso(b, mut route, mut encs[e_idx], mut views[v_idx],
+            sink_id, next_w, next_h, setup, rate)?
+        return
+    }
     let prev_w = views[v_idx].width
     let prev_h = views[v_idx].height
+    let prev_cfg = encs[e_idx].config.clone()
     finish_one(mut gpu, mut encs[e_idx], .Drain, mut warnings.bp_wait_us)?
     collect(b, mut route, mut encs[e_idx], encs[e_idx].pool.live() > 0)?
     let _ = route.hub.unsubscribe(sink_id)
@@ -718,20 +726,42 @@ priv fn reopen_iso_encoder(
     let bank = if prev_bank != 0 { prev_bank } else { sink_bank(sink_id) }
     views[v_idx].width = next_w
     views[v_idx].height = next_h
-    let next_enc = open_iso_with_fallback(b, mut route, setup, mut views[v_idx], (prev_w, prev_h),
-        sink_id, bank, rate, software)?
+    let next_enc = match try open_iso_with_fallback(b, mut route, setup, mut views[v_idx], (prev_w, prev_h),
+        sink_id, bank, rate, software) {
+        .Ok(e) => move e,
+        .Err(err) => {
+            // Keep trailing live stream/monitor encoders intact and views aligned
+            // with encs when a mid-stream recording start fails.
+            views[v_idx].width = prev_w
+            views[v_idx].height = prev_h
+            let _ = route.hub.unsubscribe(sink_id)
+            let old_sid = subscribe(mut route, prev_cfg, sink_id) ?? 0u64
+            dispatch(b, mut route) ?? ()
+            let ph = deferred_encoder(prev_cfg, old_sid, bank, true, software)?
+            ph.hw_dirty = true
+            restore_encoder_slot(mut encs, move ph, mut tail)
+            fail err
+        },
+    }
     let actual_w = views[v_idx].width
     let actual_h = views[v_idx].height
     restore_encoder_slot(mut encs, move next_enc, mut tail)
     // Warm up the replacement encoder so its config header is cached before take start.
-    let t = target(mut encs[e_idx])?
-    let blank = compositor.Scene.new(actual_w, actual_h, epoch)
-    blank.layers.push(compositor.Layer.solid(1, compositor.Rgba.black(), compositor.Rect.full(actual_w, actual_h), 1))
-    let _ = render(b, mut warnings, mut gpu, caps, blank, [t], mut encs, step, true, 0)?
-    finish_one(mut gpu, mut encs[e_idx], .Drain, mut warnings.bp_wait_us)?
-    collect(b, mut route, mut encs[e_idx], encs[e_idx].pool.live() > 0)?
-    returns(b, mut route)
-    dispatch(b, mut route)?
+    let warm_res = try {
+        let t = target(mut encs[e_idx])?
+        let blank = compositor.Scene.new(actual_w, actual_h, epoch)
+        blank.layers.push(compositor.Layer.solid(1, compositor.Rgba.black(), compositor.Rect.full(actual_w, actual_h), 1))
+        let _ = render(b, mut warnings, mut gpu, caps, blank, [t], mut encs, step, true, 0)?
+        finish_one(mut gpu, mut encs[e_idx], .Drain, mut warnings.bp_wait_us)?
+        collect(b, mut route, mut encs[e_idx], encs[e_idx].pool.live() > 0)?
+        returns(b, mut route)
+        dispatch(b, mut route)?
+    }
+    if warm_res is .Err(e) {
+        returns(b, mut route)
+        redefer_encoder(mut encs[e_idx])
+        fail e
+    }
 }
 
 /// Propagate every live capture feed's actual negotiated size to Bridge/Server
@@ -970,7 +1000,7 @@ priv fn render_aspect_safe(
         match try render_batch(b, mut warnings, mut gpu, caps, scene, matched.view_of(), mut encs, duration, force, forced) {
             .Ok(f) => if f != 0 { fence = f },
             .Err(e) => {
-                if e.device_lost { release_output_targets(mut encs, mismatched.view_of(), duration) }
+                release_output_targets(mut encs, mismatched.view_of(), duration)
                 fail e
             },
         }
@@ -981,7 +1011,7 @@ priv fn render_aspect_safe(
         match try render_batch(b, mut warnings, mut gpu, caps, fitted, [o], mut encs, duration, force, forced) {
             .Ok(f) => if f != 0 { fence = f },
             .Err(e) => {
-                if e.device_lost { release_output_targets(mut encs, mismatched[mi+1..], duration) }
+                release_output_targets(mut encs, mismatched[mi+1..], duration)
                 fail e
             },
         }
