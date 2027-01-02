@@ -24,6 +24,7 @@
 #include <sys/un.h>
 #include <sys/utsname.h>
 #include "../../isocastd-core/native/relay_spawn.h"
+#include "../../isocastd-core/native/obs_probe_posix.h"
 #include <time.h>
 #include <unistd.h>
 #include <dlfcn.h>
@@ -1104,6 +1105,13 @@ uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
         pthread_mutex_unlock(&g_oh_lock);
         int wrote = snprintf((char *)dst, cap, "{\"ok\":true}");
         return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    if (n > 15 && memcmp(name, "obs_probe_read:", 15) == 0) {
+        return iso_obs_probe_read(name + 15, n - 15, dst, cap);
+    }
+    if (n == 14 && memcmp(name, "obs_probe_stop", 14) == 0) {
+        iso_obs_probe_stop();
+        return 0;
     }
     if (n == 19 && memcmp(name, "native_relay_status", 19) == 0) {
         return (uint64_t)iso_relay_health_json((char *)dst, cap);

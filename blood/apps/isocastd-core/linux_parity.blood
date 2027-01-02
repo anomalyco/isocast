@@ -1,0 +1,322 @@
+namespace isocastd_core
+
+// Linux parity helpers for media helper FAIL reporting (#484) and Doctor
+// screen-selection checks (#496).
+
+priv const MEDIA_RUNTIME_FIX: str = "install the matching isocast-media helper, GStreamer 1.x and its base plugins"
+priv const MEDIA_ERR_MAX_BYTES: u64 = 512
+
+priv fn media_utf8_truncate(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let raw = std.bytes.of_str(text)
+    let n = max_bytes
+    while n > 0 && (raw[n] & 0xc0u8) == 0x80u8 { n -= 1 }
+    text[0..n].clone()
+}
+
+priv fn is_path_start_delim(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 40u8 || b == 91u8 || b == 123u8 ||
+        b == 34u8 || b == 39u8 || b == 58u8 || b == 61u8 || b == 44u8 ||
+        b == 59u8 || b == 60u8 || b == 96u8
+}
+
+priv fn is_dangling_tail(b: u8) -> bool {
+    is_path_start_delim(b) || b == 45u8
+}
+
+priv fn flatten_ctrl(raw: str) -> str {
+    let bytes = std.bytes.of_str(raw)
+    let out = std.bytes.Bytes.with_capacity(bytes.len())
+    for b in bytes {
+        if b < 32u8 || b == 127u8 { out.push_byte(32u8) }
+        else { out.push_byte(b) }
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+priv fn starts_with_file_uri(raw: [u8], i: u64) -> bool {
+    if raw.len() - i < 7 { return false }
+    (raw[i] == 102u8 || raw[i] == 70u8) &&
+        (raw[i + 1] == 105u8 || raw[i + 1] == 73u8) &&
+        (raw[i + 2] == 108u8 || raw[i + 2] == 76u8) &&
+        (raw[i + 3] == 101u8 || raw[i + 3] == 69u8) &&
+        raw[i + 4] == 58u8 && raw[i + 5] == 47u8 && raw[i + 6] == 47u8
+}
+
+priv fn replace_known_path(text: str, path: str) -> str {
+    if path.is_empty() { return text.clone() }
+    text.replace("$path: ", "media file: ").replace(path, "media file")
+}
+
+priv fn is_unhelpful_helper_msg(text: str) -> bool {
+    if text.is_empty() { return true }
+    let low = std.text.ascii_lower_str(text)
+    if low is "media file" | "could not read" | "could not read media file" |
+        "could not play" | "could not play media file" | "could not open" |
+        "could not open media file" | "could not open resource" |
+        "failed loading" | "failed to open" | "failed to load" |
+        "failed to read" | "error" | "see" {
+        return true
+    }
+    let alnum = 0u64
+    for b in std.bytes.of_str(low) {
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) { alnum += 1 }
+    }
+    alnum < 4
+}
+
+/// Strip control characters and filesystem paths from an isocast-media helper
+/// message so it cannot leak host paths to restricted callers on any surface.
+/// Known clip paths are replaced in media.c before truncation and again here
+/// (after flattening control bytes). Once any unknown path begins (`/...`,
+/// `~/...`, or `file://...` at a boundary), everything from there to the end
+/// of the message is dropped; empty or unhelpful remainders return `""` so the
+/// caller falls back to the generic message. MIME/caps names such as
+/// `video/x-h264` and `Debian/Ubuntu` are not at a boundary and stay intact.
+priv fn sanitize_helper_message(raw: str, resolved_path: str, raw_path: str) -> str {
+    let text = flatten_ctrl(raw).trim().clone()
+    if text.is_empty() { return "" }
+    let res_clean = flatten_ctrl(resolved_path)
+    let raw_clean = flatten_ctrl(raw_path)
+    // Replace the longer configured/resolved path first (covers paths with spaces).
+    if res_clean.len() >= raw_clean.len() {
+        text = replace_known_path(text, res_clean)
+        text = replace_known_path(text, raw_clean)
+    } else {
+        text = replace_known_path(text, raw_clean)
+        text = replace_known_path(text, res_clean)
+    }
+    let src = std.bytes.of_str(text)
+    let n = src.len()
+    let cut = n
+    let i = 0u64
+    while i < n {
+        let prev = if i == 0 { 32u8 } else { src[i - 1] }
+        let at_boundary = !((prev >= 97u8 && prev <= 122u8) || (prev >= 65u8 && prev <= 90u8) || (prev >= 48u8 && prev <= 57u8) || prev == 95u8)
+        let is_uri = at_boundary && starts_with_file_uri(src, i)
+        let is_abs = at_boundary && src[i] == 47u8 && (i + 1 == n || src[i + 1] != 32u8)
+        let is_home = at_boundary && src[i] == 126u8 && i + 1 < n && src[i + 1] == 47u8
+        if is_uri || is_abs || is_home {
+            cut = i
+            break
+        }
+        i += 1
+    }
+    while cut > 0 && is_dangling_tail(src[cut - 1]) { cut -= 1 }
+    let done = media_utf8_truncate(text[0..cut].trim(), 420)
+    if is_unhelpful_helper_msg(done) { "" } else { done }
+}
+
+/// Parse `<kind>\t<op>\t<msg>` returned by `Host.os_rpc("clip_error", slot)`
+/// and format it like `crates/isocast-platform-linux/src/media.rs`:
+/// - kind 1 (explicit helper `FAIL`): keep the explanation, skip the runtime install hint.
+/// - kind 2 (missing helper, spawn failure, crash or bad framing): include the install hint.
+/// - kind 3 (timeout): report timeout without the install hint.
+priv fn format_media_helper_error(wire: str, resolved_path: str, raw_path: str) -> str {
+    if wire.is_empty() { return "" }
+    let bytes = std.bytes.of_str(wire)
+    let t1 = std.bytes.find_byte(bytes, 0, bytes.len(), 9u8)
+    if t1 >= bytes.len() { return "" }
+    let t2 = std.bytes.find_byte(bytes, t1 + 1, bytes.len(), 9u8)
+    if t2 >= bytes.len() { return "" }
+    let kind = wire[0..t1]
+    let raw_op = wire[t1 + 1..t2]
+    let op = match raw_op {
+        "info" | "video" | "audio" | "start" => raw_op.clone(),
+        _ => "video",
+    }
+    let msg = sanitize_helper_message(wire[t2 + 1..bytes.len()], resolved_path, raw_path)
+    if kind == "1" {
+        return if msg.is_empty() { "isocast-media $op failed" }
+            else { media_utf8_truncate("isocast-media $op failed: $msg", MEDIA_ERR_MAX_BYTES) }
+    }
+    if kind == "2" {
+        if op == "start" {
+            let head = if msg.is_empty() { "starting isocast-media failed" } else { msg }
+            return media_utf8_truncate("$head; $MEDIA_RUNTIME_FIX", MEDIA_ERR_MAX_BYTES)
+        }
+        return "isocast-media $op failed; $MEDIA_RUNTIME_FIX if the runtime is missing"
+    }
+    if kind == "3" {
+        return "isocast-media $op decoder timed out"
+    }
+    ""
+}
+
+priv fn playlist_clear_error(id: str, mut pending: ImageNotices) {
+    if pending.details.contains(id) || pending.sent_details.contains(id) {
+        pending.details.insert(id.clone(), "")
+    }
+}
+
+priv fn playlist_capture_error(slot: u32, id: str, pl: PlaylistState, idx: u64, mut pending: ImageNotices)
+    needs { Host } {
+    if !pending.is_linux { return }
+    let resolved = if idx < pl.files.len() { pl.files[idx].clone() } else { "" }
+    let raw_path = if idx < pl.raw_files.len() { pl.raw_files[idx].clone() } else { "" }
+    let wire = Host.os_rpc("clip_error", "$slot")
+    let formatted = format_media_helper_error(wire, resolved, raw_path)
+    if !formatted.is_empty() || pending.details.contains(id) || pending.sent_details.contains(id) {
+        pending.details.insert(id.clone(), formatted)
+    }
+}
+
+priv fn media_error_notice(b: Bridge, id: str, detail: str) needs { reactor.Reactor } {
+    let bytes = [0u8; 256]
+    let len = std.slice.copy_bytes(mut bytes, id)
+    let clipped = media_utf8_truncate(detail, MEDIA_ERR_MAX_BYTES)
+    let data = [0u8; 512]
+    let size = std.slice.copy_bytes(mut data, clipped)
+    notice(b, .MediaError { bytes, len, data, size })
+}
+
+priv fn note_media_error(mut s: Server, id: str, detail: str) {
+    if id.is_empty() { return }
+    let clean = scrub(s, detail)
+    if clean.is_empty() { let _ = s.media_errors.remove(id) }
+    else { s.media_errors.insert(id.clone(), clean) }
+}
+
+priv fn media_helper_reason(s: Server, id: str, code: u32) -> str {
+    if code == MEDIA_OPEN_FAILED || code == MEDIA_HELPER_FAILED ||
+        code == MEDIA_DECODE_FAILED || code == MEDIA_TIMEOUT {
+        if s.media_errors.get_cloned(id) is .Some(msg) && !msg.is_empty() {
+            return msg
+        }
+    }
+    ""
+}
+
+priv fn linux_screen_doctor_check(id: str, kind: str, device: str, required: bool,
+    state: str, width: u32, height: u32, fps: u32) -> CheckEntry {
+    let name = "source: $id"
+    if state == "live" || state == "remembered" {
+        let ew = width / 2u32 * 2u32
+        let eh = height / 2u32 * 2u32
+        let detail = if ew > 0 && eh > 0 { "$device: ${ew}x${eh} @ $fps fps" } else { device.clone() }
+        return CheckEntry { name, status: "ok", detail }
+    }
+    let what = if kind == "window" { "window" } else { "screen" }
+    let status = if required { "problem" } else { "warning" }
+    let more = if required { "; the recording needs it, so it won't start" }
+        else { "; the program shows nothing in its place" }
+    CheckEntry {
+        name,
+        status,
+        detail: "no $what is chosen for it yet$more",
+        fix: "choose a $what with `isocast screen pick $id` (method `screen_pick`)",
+    }
+}
+
+priv fn append_linux_screen_doctor_checks(s: Server, setup: isocast.proto.Setup, live: bool,
+    mut checks: Vec<std.json.Value>) needs { Host } {
+    if s.cfg.os != "linux" { return }
+    let iso = setup.recording.iso
+    let iso_on = isocast.proto.flag(iso, "enabled", false)
+    let iso_ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
+    let placed = media_placed_sources(setup)
+    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        if !(src.kind is "display" | "window") { continue }
+        if src.kind == "display" && !s.cfg.screen_script.is_empty() { continue }
+        let raw_row = if i < raw_sources.len() { raw_sources[i].clone() } else { std.json.Value.Null }
+        let disp = isocast.proto.text(raw_row, "display", "main")
+        if src.kind == "display" && !disp.is_empty() {
+            let num: Option<u32> = try std.num.parse_u32(disp)
+            if num.is_some() { continue }
+        }
+        let required = src.iso || (iso_on && iso_ids.contains(src.id))
+        let shown = setup.recording.enabled && placed.contains(src.id)
+        if !required && !shown { continue }
+        let key = if src.kind == "window" { "portal:window:${src.id}" }
+            else { "portal:display:${if disp.is_empty() { "main" } else { disp }}" }
+        let device = if src.kind == "window" {
+            let app = isocast.proto.text(raw_row, "app", "")
+            if app.is_empty() { src.id.clone() } else { app }
+        } else if disp.is_empty() { "main" } else { disp }
+        let args = isocast.proto.object([
+            ("key", isocast.proto.string(key)),
+            ("state_dir", isocast.proto.string(s.cfg.cache)),
+        ])
+        let live_needs_pick = live && (s.inputs.any { r => r.0 == src.id && r.1 == NEEDS_PICK })
+        let raw = Host.os_rpc("screen_pick_status", args.encode())
+        let state = "needs_pick"
+        let w = 0u32
+        let h = 0u32
+        if raw.is_empty() {
+            if !live_needs_pick { continue }
+        } else {
+            let doc = std.json.Value.parse(raw) ?? .Null
+            state = isocast.proto.text(doc, "state", "needs_pick")
+            w = isocast.proto.dimension(doc, "width", 0)
+            h = isocast.proto.dimension(doc, "height", 0)
+            if live_needs_pick && state != "live" { state = "needs_pick" }
+        }
+        if (w == 0 || h == 0) && live && state == "live" {
+            if s.source_sizes.get_cloned(src.id) is .Some((sw, sh)) { w = sw; h = sh }
+        }
+        checks.push(make_check(linux_screen_doctor_check(src.id, src.kind, device, required, state, w, h, setup.canvas.fps)))
+    }
+}
+
+test "media helper FAIL keeps explanation, skips install hint and strips paths" {
+    let p = "/home/alice/My Secret/clip.mp4"
+    let fail_wire = "1\tinfo\t$p: no GStreamer decoder for H.264 (video/x-h264); install gstreamer1.0-libav (Debian/Ubuntu), see /proc/self/fd/9 and file:///etc/passwd or ~/priv/x.mp4"
+    let got = format_media_helper_error(fail_wire, p, "My Secret/clip.mp4")
+    assert got.starts_with("isocast-media info failed: media file: no GStreamer decoder for H.264 (video/x-h264)")
+    assert got.contains("gstreamer1.0-libav (Debian/Ubuntu)")
+    assert !got.contains("install the matching")
+    assert !got.contains("alice") && !got.contains("My Secret") && !got.contains("clip.mp4")
+    assert !got.contains("/proc/self") && !got.contains("/etc/passwd") && !got.contains("~/priv")
+
+    // Control characters inside known clip path still match after flattening.
+    let cp = "/home/alice/dir\tsecret_name.mp4"
+    let cgot = format_media_helper_error("1\tinfo\tcould not read /home/alice/dir secret_name.mp4: bad stream", cp, cp)
+    assert cgot == "isocast-media info failed: could not read media file: bad stream"
+
+    // Truncated known path, quoted path with spaces, and punctuated secondary paths
+    // drop from the unknown path to the end; unhelpful remainders fall back to generic text.
+    let trunc = format_media_helper_error("1\tinfo\tcould not read /home/alice/Client Alpha/secret", "/home/alice/Client Alpha/secret/take.mkv", "")
+    assert trunc == "isocast-media info failed"
+    let quoted = format_media_helper_error("1\tinfo\tCould not open resource \"/home/alice/Private Dir/plugin.so\" for reading.", p, p)
+    assert quoted == "isocast-media info failed"
+    let punct = format_media_helper_error("1\tinfo\tfailed loading /home/alice/Bob's/secret.so and /home/alice/dir(1)/secret.so", p, p)
+    assert punct == "isocast-media info failed"
+    let lead = format_media_helper_error("1\tinfo\t/home/alice/other/secret.mp4: bad stream", p, p)
+    assert lead == "isocast-media info failed"
+    let keep_prefix = format_media_helper_error("1\tinfo\tmedia file: no reliable stored duration; could not read /home/alice/Client Alpha/cut", p, p)
+    assert keep_prefix == "isocast-media info failed: media file: no reliable stored duration; could not read"
+    assert !keep_prefix.contains("alice") && !keep_prefix.contains("Alpha")
+
+    // Runtime crash and spawn failure keep the install hint.
+    let crash = format_media_helper_error("2\tvideo\t", p, p)
+    assert crash == "isocast-media video failed; install the matching isocast-media helper, GStreamer 1.x and its base plugins if the runtime is missing"
+    let spawn = format_media_helper_error("2\tstart\tisocast-media helper not found", p, p)
+    assert spawn.contains("install the matching isocast-media helper")
+    let timeout = format_media_helper_error("3\tvideo\t", p, p)
+    assert timeout == "isocast-media video decoder timed out"
+    assert !timeout.contains("install the matching")
+
+    // Control characters are flattened to spaces.
+    let ctrl = format_media_helper_error("1\tinfo\tbad\nline\r\x07end", "", "")
+    assert ctrl == "isocast-media info failed: bad line  end"
+}
+
+test "linux screen doctor checks match required, optional, live and remembered states" {
+    let req = linux_screen_doctor_check("desk", "display", "main", true, "needs_pick", 0, 0, 30)
+    assert req.name == "source: desk" && req.status == "problem"
+    assert req.detail == "no screen is chosen for it yet; the recording needs it, so it won't start"
+    assert req.fix == "choose a screen with `isocast screen pick desk` (method `screen_pick`)"
+
+    let opt = linux_screen_doctor_check("win", "window", "term", false, "needs_pick", 0, 0, 30)
+    assert opt.status == "warning"
+    assert opt.detail == "no window is chosen for it yet; the program shows nothing in its place"
+    assert opt.fix == "choose a window with `isocast screen pick win` (method `screen_pick`)"
+
+    let live_odd = linux_screen_doctor_check("win", "window", "term", true, "live", 801, 601, 30)
+    assert live_odd.status == "ok" && live_odd.detail == "term: 800x600 @ 30 fps"
+
+    let rem_unk = linux_screen_doctor_check("desk", "display", "main", true, "remembered", 0, 0, 60)
+    assert rem_unk.status == "ok" && rem_unk.detail == "main"
+}

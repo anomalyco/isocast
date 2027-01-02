@@ -22,6 +22,7 @@ priv struct SnapTap {
     key: u64 = 0, inputs: Option<isocast.proto.Setup> = .None,
     images: bool = false, texts: bool = false, video: bool = false, scripted: bool = false, external: bool = false,
     first_frame_us: u64 = 0,
+    deferred_since_us: u64 = 0,
     layout_cache: SnapLayoutCache = SnapLayoutCache {},
 }
 
@@ -34,6 +35,7 @@ priv fn reset_snap_tap(mut tap: SnapTap) {
     tap.scripted = false
     tap.external = false
     tap.first_frame_us = 0
+    tap.deferred_since_us = 0
 }
 
 priv fn release_snapshot(pic: SnapFrame) needs { Surfaces } {
@@ -433,7 +435,7 @@ priv fn snap_only_setup(setup: isocast.proto.Setup, d: Demand, refs: std.BTreeSe
         inputs.sources[i].iso = keep
         if i < orig_rows.len() {
             let row = orig_rows[i].clone()
-            if !keep && (inputs.sources[i].kind is "srt" | "whip" | "browser" | "camera" | "display" | "window" | "application") {
+            if !keep && (inputs.sources[i].kind is "srt" | "rtmp" | "rtsp" | "whip" | "browser" | "camera" | "display" | "window" | "application") {
                 row = assigned(row, "enabled", isocast.proto.value(false))
             }
             raw_sources.push(row)
@@ -599,7 +601,7 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
             need_scripted = true
         } else if live_capture_kind(src.kind) {
             need_video = true
-        } else if src.kind is "browser" | "srt" | "whip" {
+        } else if src.kind is "browser" | "srt" | "rtmp" | "rtsp" | "whip" {
             need_ext = true
         }
     }
@@ -630,6 +632,7 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
     if need_ext {
         let only_pages = [p.clone() for p in saved_pages if refs.contains(p.id)]
         prepare_external(mut external, only, cfg, only_pages)?
+        netsrc_snap_slots(mut external.inputs, setup)
         tap.external = true
     }
     if need_scripted {
@@ -1010,7 +1013,7 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
                 if !r.jpeg && r.source.is_empty() { notes.push("${src.id}: omitted from picture (source is turned off)") }
                 continue
             }
-            if src.kind is "camera" | "display" | "window" | "application" | "browser" | "srt" | "whip" {
+            if src.kind is "camera" | "display" | "window" | "application" | "browser" | "srt" | "rtmp" | "rtsp" | "whip" {
                 let ready_pic = (live.any { v => v.id == src.id && v.surface.epoch == d.epoch }) ||
                     (screen.screens.any { v => v.id == src.id })
                 if ready_pic {
@@ -1036,7 +1039,7 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
                     if !found { "browser source unavailable" } else { br }
                 } else { "" }
                 if reason.is_empty() {
-                    let limit = if src.kind is "srt" | "whip" && !r.jpeg {
+                    let limit = if src.kind is "srt" | "rtmp" | "rtsp" | "whip" && !r.jpeg {
                         std.num.min(r.settle, r.until.saturating_sub(6500000))
                     } else if !r.source.is_empty() { r.until.saturating_sub(250000) }
                     else { r.settle }
@@ -1500,4 +1503,46 @@ test "program_transition_active reflects compositor and move transitions and cle
     assert !program_transition_active(st, m, d, 600)
     m.active = false
     assert !program_transition_active(st, m, d, 200)
+}
+
+// Defer snapshots while recording or streaming is behind budget so outputs
+// keep priority, but stop deferring a one-shot PNG snapshot after 500 ms so
+// sustained overload (such as software rendering on few cores) cannot starve
+// it until its deadline.
+priv const SNAP_MAX_DEFER_US: u64 = 500000
+
+priv fn snapshot_admit(mut tap: SnapTap, r: SnapRequest, busy: bool, depth: u64,
+    elapsed: u64, budget: u64, now_us: u64) -> bool {
+    if !busy || (depth == 0 && elapsed < budget) {
+        tap.deferred_since_us = 0
+        return true
+    }
+    if r.jpeg { return false }
+    if tap.deferred_since_us == 0 {
+        tap.deferred_since_us = if now_us == 0 { 1u64 } else { now_us }
+        return false
+    }
+    now_us.saturating_sub(tap.deferred_since_us) >= SNAP_MAX_DEFER_US
+}
+
+test "PNG snapshot stops deferring under sustained load while JPEG frame stays deferred" {
+    let png = SnapRequest { key: 1, epoch: 0, covered: false, version: 0, cover_sig: "",
+        scene: "main", source: "", canvas: "", program: true, jpeg: false, width: 320,
+        after: 0, until: 9000000, settle: 8500000 }
+    let jpg = SnapRequest { jpeg: true, ..png.clone() }
+    let tap = SnapTap {}
+    // Idle or within budget admits immediately.
+    assert snapshot_admit(mut tap, png, false, 2, 90000, 33333, 1000000)
+    assert snapshot_admit(mut tap, png, true, 0, 10000, 33333, 1000000)
+    // Over budget: PNG defers during transient spikes, then admits after 500 ms.
+    assert !snapshot_admit(mut tap, png, true, 0, 50000, 33333, 1000000)
+    assert !snapshot_admit(mut tap, png, true, 1, 50000, 33333, 1499999)
+    assert snapshot_admit(mut tap, png, true, 1, 50000, 33333, 1500000)
+    // Returning within budget resets the deferral clock.
+    assert snapshot_admit(mut tap, png, true, 0, 1000, 33333, 1600000)
+    assert !snapshot_admit(mut tap, png, true, 0, 50000, 33333, 1700000)
+    // Continuous JPEG preview frames stay deferred under overload.
+    reset_snap_tap(mut tap)
+    assert !snapshot_admit(mut tap, jpg, true, 0, 50000, 33333, 2000000)
+    assert !snapshot_admit(mut tap, jpg, true, 0, 50000, 33333, 5000000)
 }
