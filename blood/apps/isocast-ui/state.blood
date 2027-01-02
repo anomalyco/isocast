@@ -68,8 +68,15 @@ pub struct Model {
     pub rec: Rec = .Idle
     pub rec_ms: u64 = 0
     pub rec_since_ms: u64 = 0
+    /// Silent guard deadlines preventing an accidental double click from reversing a toggle.
+    pub rec_no_stop_until: u64 = 0
+    pub rec_no_start_until: u64 = 0
     pub stream: Stream = .Offline
     pub live_since_ms: u64 = 0
+    pub stream_no_stop_until: u64 = 0
+    pub stream_no_start_until: u64 = 0
+    /// Deadline while a Go live button is armed for its confirming second click; 0 when disarmed.
+    pub stream_arm_until: u64 = 0
     /// The scene a transition is leaving, and when it started.
     pub leaving: str = ""
     pub fade_ms: u64 = 0
@@ -238,7 +245,7 @@ pub enum Msg {
     Studio, Select(str), Take, Cut, AddScene,
     Visible(str), Lock(str), PickSource(str), Opacity { id: str, value: f32, commit: bool }, AddSource, RemoveSource,
     Mute(str), Gain { id: str, db: f32, commit: bool },
-    Record, StopRecord, Pause, Split, GoLive, EndStream, Cover, Marker, Replay, ReplayToggle, Fades(bool), Undo,
+    Record, StopRecord, Pause, Split, GoLive, GoLiveClick, EndStream, Cover, Marker, Replay, ReplayToggle, Fades(bool), Undo,
     Advisor, Templates, Outputs, Connect, Slides, Close, Nop, Desk(DeskMsg), Fix { key: str, option: u64 }, Dismiss(str), UseTemplate(str),
     Chat(chat.Event), ChatRefresh, Pin(str), Unpin,
     ScreenMode { id: str, mode: display.Mode }, Projector(str), ProjectorOpen { view: str, canvas: str, layout: str }, ProjectorClose(str), KeepRunning, CueFire(str), CueHold, CueCancel(str),
@@ -580,7 +587,7 @@ priv fn set_channel(mut m: Model, mut out: Vec<Cmd>, id: str, gain: Option<f32>,
 
 /// Whether a message changes the show, which takes an engine to hear it.
 priv fn for_engine(msg: Msg) -> bool {
-    msg is .Record | .GoLive | .Select(_) | .Take | .Cut | .Cover | .Marker | .Replay | .ReplayToggle | .AddScene | .AddSource | .RemoveSource
+    msg is .Record | .GoLive | .GoLiveClick | .Select(_) | .Take | .Cut | .Cover | .Marker | .Replay | .ReplayToggle | .AddScene | .AddSource | .RemoveSource
         | .Visible(_) | .Lock(_) | .Opacity { .. } | .Mute(_) | .Set(.MuteKey { .. }) | .Set(.RecordKey(_)) | .Gain { .. } | .Fades(_) | .Fix { .. } | .Dismiss(_) | .UseTemplate(_) | .ScreenMode { .. } | .Projector(_) | .ProjectorOpen { .. } | .ProjectorClose(_)
         | .KeepRunning | .CueHold | .CueCancel(_) | .Account(_) | .AccountChat(_) | .IrlAdd | .Undo | .Redo | .Remote(_) | .Zoom(_)
 }
@@ -592,31 +599,44 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
     let was_note_ms = m.desk.note_ms
     let was_note_undo = m.desk.note_undo
     let shapes = msg is .Desk(_) | .Studio | .Advisor | .Outputs | .Desktop(_)
+    if m.stream_arm_until > 0 && !m.stream_armed() { m.stream_arm_until = 0 }
     // With nobody listening, a clock that runs for no recording is worse than a plain no.
     if !m.ready() && for_engine(msg) {
-        m.desk.ask = .None
+        m.stream_arm_until = 0
         m.note = if m.engine is .Down { "The engine is offline" } else if m.remote_engine { "Connecting to the remote engine" } else { "The engine is still starting" }
         m.desk.note_ms = std.num.max(m.now_ms, 1)
         m.desk.note_undo = false
         return []
     }
     if far_blocked(m, msg) is .Some(why) {
-        m.desk.ask = .None
+        m.stream_arm_until = 0
         m.note = why
         m.desk.note_ms = std.num.max(m.now_ms, 1)
         m.desk.note_undo = false
         return []
     }
     let out: Vec<Cmd> = []
+    // Escape disarms an armed Go live button before leaving Edit layout or clearing selection.
+    if msg is .Desk(.Escape) && m.stream_armed() && m.desk.drag.is_none() && m.desk.naming is .None && !m.desk.palette && m.desk.menu is .None {
+        m.stream_arm_until = 0
+        return out
+    }
+    let was_layout = m.desk.at
+    let was_focused = m.guidex.focused
+    let disarm = disarms_go_live(msg)
     // A drag that hasn't ended isn't an edit to go back on yet.
     if m.canvas.grip.is_some() && (msg is .Undo | .Redo) { return out }
     m.desk.note_undo = false
     // A number typed for this scene has to land before the scene changes.
-    if !m.typing.is_empty() && (msg is .Select(_) | .Take | .Cut | .Studio | .Record | .Set(.RecordKey(_)) | .GoLive | .Undo | .Redo | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .Canvas(.Nudge { .. }) | .Cover | .QuitAsk | .Hide || props_commits_before(msg)) { commit_typing(mut m, mut out) }
+    if !m.typing.is_empty() && (msg is .Select(_) | .Take | .Cut | .Studio | .Record | .Set(.RecordKey(_)) | .GoLive | .GoLiveClick | .Undo | .Redo | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .Canvas(.Nudge { .. }) | .Cover | .QuitAsk | .Hide || props_commits_before(msg)) { commit_typing(mut m, mut out) }
     if !m.ed.naming.is_empty() && (msg is .Select(_) | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .AddSource | .Record | .Set(.RecordKey(_))) { editor_update(mut m, mut out, .Named) }
     if !m.propsx.naming.is_empty() && (msg is .Select(_) | .Take | .Cut | .Studio | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .AddSource | .Record | .Set(.RecordKey(_))) { props_update(mut m, mut out, .Named) }
     if msg is .Select(_) | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .Take | .Cut | .Studio { m.ed.ask = "" }
     for x in move apply(mut m, move msg) { out.push(move x) }
+    if m.stream_arm_until > 0 && (disarm || !m.stream_armed() || m.desk.palette || !(m.desk.menu is .None)
+        || m.framex.menu.is_some() || m.desk.at != was_layout || (was_focused && !m.guidex.focused)) {
+        m.stream_arm_until = 0
+    }
     frame_sync_holds(mut m, mut out)
     if m.ed.scene != m.edited() && m.raw.is_object() {
         m.typing = [t.clone() for t in m.typing if !(t.to.starts_with("rect:") || t.to.starts_with("crop:") || t.to.starts_with("edit:scenes@") || props_scene_typed(t.to))]
@@ -712,7 +732,9 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .Mute(id) => set_channel(mut m, mut out, id, .None, true, true)
         .Gain { id, db, commit } => set_channel(mut m, mut out, id, .Some(db), false, commit)
         .Record => {
-            if !(m.rec is .Idle) { return out }
+            if !(m.rec is .Idle) || toggle_guarded(m.now_ms, m.rec_no_start_until) { return out }
+            m.rec_no_stop_until = m.now_ms.saturating_add(TOGGLE_GUARD_MS)
+            m.rec_no_start_until = 0
             m.problem = ""
             board_began(mut m, BOARD_RECORDING)
             m.rec = if m.mode is .Live { .Starting } else { .Recording }
@@ -721,8 +743,10 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             after_edits(mut m, mut out, "start")
         }
         .StopRecord => {
-            m.desk.ask = .None
             if m.rec is .Idle | .Stopping { return out }
+            if m.leaving_app is .None && toggle_guarded(m.now_ms, m.rec_no_stop_until) { return out }
+            m.rec_no_start_until = m.now_ms.saturating_add(TOGGLE_GUARD_MS)
+            m.rec_no_stop_until = 0
             // One that never went out is simply not sent.
             let unsent = m.due.contains("start")
             m.due = [d.clone() for d in m.due if d != "start"]
@@ -740,9 +764,23 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             m.rec = if held { .Recording } else { .Paused }
         }
         .Split => { if m.recording() { m.splits += 1; call(mut m, mut out, "split", no_params()) } }
+        .GoLiveClick => {
+            if m.on_air() || toggle_guarded(m.now_ms, m.stream_no_start_until) {
+                m.stream_arm_until = 0
+                return out
+            }
+            if m.stream_armed() {
+                m.stream_arm_until = 0
+                for x in move apply(mut m, .GoLive) { out.push(move x) }
+            } else {
+                m.stream_arm_until = m.now_ms.saturating_add(GO_LIVE_ARM_MS)
+            }
+        }
         .GoLive => {
-            m.desk.ask = .None
-            if m.on_air() { return out }
+            m.stream_arm_until = 0
+            if m.on_air() || toggle_guarded(m.now_ms, m.stream_no_start_until) { return out }
+            m.stream_no_stop_until = m.now_ms.saturating_add(TOGGLE_GUARD_MS)
+            m.stream_no_start_until = 0
             m.problem = ""
             board_began(mut m, BOARD_STREAMS)
             m.stream = if m.mode is .Live { .Connecting } else { .Live }
@@ -750,8 +788,11 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             after_edits(mut m, mut out, "stream_start")
         }
         .EndStream => {
-            m.desk.ask = .None
+            m.stream_arm_until = 0
             if !m.on_air() || m.stream is .Ending { return out }
+            if m.leaving_app is .None && toggle_guarded(m.now_ms, m.stream_no_stop_until) { return out }
+            m.stream_no_start_until = m.now_ms.saturating_add(TOGGLE_GUARD_MS)
+            m.stream_no_stop_until = 0
             let unsent = m.due.contains("stream_start") && board_active_canvases_known(m).is_empty()
             m.due = [d.clone() for d in m.due if d != "stream_start"]
             m.stream = if m.mode is .Live && !unsent { .Ending } else { .Offline }
@@ -894,7 +935,6 @@ priv fn ask_to_leave(mut m: Model, mut out: Vec<Cmd>) {
         m.problem = ""
         m.hidden = false
         m.desk.menu = .None
-        m.desk.ask = .None
         if m.desk.palette { desk_update(mut m, mut out, .CloseMenu) }
     } else if saving(m) {
         m.leaving_app = .Saving
@@ -904,6 +944,34 @@ priv fn ask_to_leave(mut m: Model, mut out: Vec<Cmd>) {
 
 /// Whether an edit is still on its way to the engine.
 priv fn saving(m: Model) -> bool { m.connected && (!m.edits.is_empty() || editing(m)) }
+
+/// Silent guard after toggling recording or streaming so an accidental double click
+/// does not immediately reverse it. Bounded on both sides so a backward clock jump cannot lock it.
+pub const TOGGLE_GUARD_MS: u64 = 450
+
+/// How long the first click on Go live stays armed for its confirming second click.
+pub const GO_LIVE_ARM_MS: u64 = 3000
+
+/// True while a Go live button is armed for its confirming second click.
+/// Bounded on both sides so a backward clock jump disarms immediately.
+pub fn Model.stream_armed(m: Model) -> bool {
+    m.stream_arm_until > 0 && !m.on_air() && m.ready() && far_may_operate(m)
+        && m.sheet is .None && m.leaving_app is .None && !m.hidden
+        && m.now_ms < m.stream_arm_until && m.stream_arm_until - m.now_ms <= GO_LIVE_ARM_MS
+}
+
+priv fn disarms_go_live(msg: Msg) -> bool {
+    msg is .Desk(.Escape) | .Desk(.Show(_)) | .Desk(.Open(_)) | .Desk(.Edit) | .Desk(.Palette)
+        | .Desk(.Layouts) | .Desk(.Add { .. }) | .Desk(.Remove(_)) | .Desk(.Toggle(_))
+        | .Ed(.Shut) | .Ed(.Open(_)) | .FrameX(.CloseMenu) | .FrameX(.MenuOpen(_))
+        | .BoardX(.TipClose) | .Canvas(.Stop) | .Close | .Hide | .QuitAsk
+        | .Select(_) | .Take | .Cut | .Studio | .Advisor | .Outputs | .Sample | .Unsample
+        | .Record | .StopRecord | .Cover | .GuideX(.WindowFocus(false))
+}
+
+priv fn toggle_guarded(now_ms: u64, until_ms: u64) -> bool {
+    now_ms < until_ms && until_ms - now_ms <= TOGGLE_GUARD_MS
+}
 
 /// How long quitting waits for a last edit, and how long before it offers to stop waiting for the files.
 pub const LAST_EDIT_MS: u64 = 1000
@@ -1191,6 +1259,24 @@ test "cover toggles and recording keeps time through a pause" {
     assert clock_text(m.elapsed_ms()) == "00:00:07"
     let _ = update(mut m, .StopRecord)
     assert m.rec is .Idle
+    // A backward clock jump never locks out a stop, and QuitStop bypasses the silent double-click guard.
+    let q = live_model()
+    q.now_ms = 10000
+    let _ = update(mut q, .Record)
+    q.rec = .Recording
+    q.now_ms = 10200
+    assert update(mut q, .StopRecord).is_empty() && q.rec is .Recording
+    q.now_ms = 5000
+    assert call_of(update(mut q, .StopRecord), "stop") && q.rec is .Stopping
+    let q2 = live_model()
+    q2.now_ms = 10000
+    let _ = update(mut q2, .Record)
+    let _ = update(mut q2, .GoLive)
+    q2.rec = .Recording
+    q2.stream = .Live
+    q2.now_ms = 10050
+    let qs = update(mut q2, .QuitStop)
+    assert call_of(qs, "stop") && call_of(qs, "stream_stop")
 }
 
 test "the 5K canvases rank 85.9 percent above 43.8 percent and their fixes clear the advisor" {

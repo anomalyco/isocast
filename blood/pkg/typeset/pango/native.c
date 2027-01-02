@@ -89,6 +89,7 @@ enum { SCALE = 1024, ARGB32 = 0, WORD_CHAR = 2, ITALIC = 2, END = 3 };
     F(cr, void, cairo_fill, (cairo_t *)) \
     F(cr, void, cairo_stroke, (cairo_t *)) \
     F(fc, FcConfig *, FcInitLoadConfigAndFonts, (void)) \
+    F(fc, FcConfig *, FcConfigCreate, (void)) \
     F(fc, void, FcConfigDestroy, (FcConfig *)) \
     F(fc, int, FcConfigAppFontAddFile, (FcConfig *, const unsigned char *)) \
     F(fc, FcPattern *, FcFreeTypeQuery, (const unsigned char *, unsigned, FcBlanks *, int *)) \
@@ -142,6 +143,7 @@ static int select_fonts(uint64_t owner) {
     if (map && current == owner) return 1;
     invalidate();
     FcConfig *config = api.FcInitLoadConfigAndFonts();
+    if (!config) config = api.FcConfigCreate();
     if (!config) return 0;
     for (Font *p = fonts; p; p = p->next) {
         if (p->owner == owner && !api.FcConfigAppFontAddFile(config, p->path)) {
