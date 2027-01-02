@@ -147,6 +147,16 @@ priv fn nv_can_fallback(video: codec.VideoCodec, format: frame.PixelFormat, err:
         (err is .Disabled | .InvalidConfig | .Backpressure | .Fault)
 }
 
+// Free VA-API drivers (such as Intel iHD without non-free kernels) can expose
+// H.264 with CQP only. Keep constant-quality outputs on VA-API and let only
+// bitrate-controlled NV12 H.264 outputs fall back to OpenH264 on Disabled.
+priv fn va_can_fallback(video: codec.VideoCodec, format: frame.PixelFormat,
+    control: codec.RateControl, err: codec.Error) -> bool {
+    video == .H264 && format == .Nv12 &&
+        (control is .Cbr { .. } | .Vbr { .. }) &&
+        err is .Disabled
+}
+
 priv layer Encoders(kind: Driver, audio: codec.AudioSession.Issuer): isocastd_core.Codecs
     needs { codec.VideoEncoder, codec.AudioEncoder, codec.nvenc.Sys, codec.nvenc.Scope, codec.vaapi.Sys,
         codec.vaapi.Scope, codec.openh264.Sys, codec.openh264.Scope, capture.v4l2.Sys, capture.pipewire.Sys, Native, Completions, Sessions, isocastd_core.Host } {
@@ -251,6 +261,76 @@ test "NVENC fallback applies only to NV12 H.264 and bank hint selects storage" {
     }
 }
 
+test "VA-API fallback applies only to disabled bitrate NV12 H.264 and labels CQP-only" {
+    let cbr = codec.RateControl.Cbr { kbps: 2000 }
+    let vbr = codec.RateControl.Vbr { target_kbps: 2000, max_kbps: 4000 }
+    assert va_can_fallback(.H264, .Nv12, cbr, .Disabled)
+    assert va_can_fallback(.H264, .Nv12, vbr, .Disabled)
+    assert !va_can_fallback(.H264, .Nv12, .Quality { q: 70 }, .Disabled)
+    assert !va_can_fallback(.H264, .Nv12, .Cqp { qp_i: 20, qp_p: 20, qp_b: 20 }, .Disabled)
+    assert !va_can_fallback(.H264, .Nv12, .Qvbr { quality: 70, max_kbps: 4000 }, .Disabled)
+    assert !va_can_fallback(.H264, .Nv12, .Lossless, .Disabled)
+    assert !va_can_fallback(.H264, .Nv12, cbr, .InvalidConfig)
+    assert !va_can_fallback(.H264, .Nv12, cbr, .Fault)
+    assert !va_can_fallback(.H264, .Nv12, cbr, .Backpressure)
+    assert !va_can_fallback(.H264, .Nv12, cbr, .InvalidSession)
+    assert !va_can_fallback(.H264, .Bgra8, cbr, .Disabled)
+    assert !va_can_fallback(.H264, .P010, cbr, .Disabled)
+    assert !va_can_fallback(.Hevc, .Nv12, cbr, .Disabled)
+    assert !va_can_fallback(.Av1, .Nv12, cbr, .Disabled)
+    assert va_encoder_labels([.H264], false, false) == ["VA-API (H.264, CQP only)"]
+    assert va_encoder_labels([.H264, .Hevc], false, true) == ["VA-API (H.264, CQP only)", "VA-API (HEVC)"]
+    assert va_encoder_labels([.H264, .Hevc], true, false) == ["VA-API (H.264)", "VA-API (HEVC, CQP only)"]
+    assert va_encoder_labels([.H264, .Hevc, .Av1], true, true) == ["VA-API (H.264)", "VA-API (HEVC)", "VA-API (AV1)"]
+    assert va_encoder_labels([], false, false).is_empty()
+}
+
+priv fn drop_test_slot(move s: codec.VideoSession) needs { Sessions } {
+    if (try Sessions.borrow(s)) is .Ok(entry) {
+        let Slot { session, .. } = move entry
+        session.abandon()
+    }
+    s.abandon()
+}
+
+test "mixed VA-API and software session slots keep staging banks aligned across reopen" {
+    let outer = codec.VideoSession.Issuer.next()
+    let leaf = codec.VideoSession.Issuer.next()
+    provide { codec.nvenc.Sys, codec.nvenc.Sessions, codec.vaapi.Sys, codec.vaapi.Sessions,
+        codec.openh264.Sys, codec.openh264.Sessions, Handles(outer, .Va), Returns(outer) } {
+        assert Sessions.next_bank() == 1
+        let va1 = Sessions.store(.Va, codec.VideoSession.mint(leaf, 0, 1))
+        assert Sessions.next_bank() == 2
+        let soft1 = Sessions.store(.Soft, codec.VideoSession.mint(leaf, 1, 1))
+        defer drop_test_slot(move soft1)
+        assert soft1.parts(outer) is .Some((1, _))
+        // Reopen borrows and restores the previous slot before storing the replacement.
+        if (try Sessions.borrow(va1)) is .Ok(prev) {
+            assert prev.driver is .Va
+            Sessions.restore(va1, move prev)
+        } else {
+            assert false
+        }
+        assert Sessions.next_bank() == 3
+        let va2 = Sessions.store(.Va, codec.VideoSession.mint(leaf, 2, 1))
+        defer drop_test_slot(move va2)
+        drop_test_slot(move va1)
+        // A later software session reuses slot 0 (bank 1) without colliding with soft1 (bank 2).
+        assert Sessions.next_bank() == 1
+        let soft2 = Sessions.store(.Soft, codec.VideoSession.mint(leaf, 3, 1))
+        defer drop_test_slot(move soft2)
+        assert soft2.parts(outer) is .Some((0, _))
+        let t1 = frame.Token.new(17002, 0, 1)
+        let t2 = frame.Token.new(17003, 0, 1)
+        Completions.push(soft1, t1)
+        Completions.push(soft2, t2)
+        assert Completions.take(soft2) == .Some(t2)
+        assert Completions.take(soft2).is_none()
+        assert Completions.take(soft1) == .Some(t1)
+        assert Completions.take(va2).is_none()
+    }
+}
+
 // The core requests a reusable drain fence at warmup and split boundaries.
 // The native hardware flush operation is EOS. Keep zero-reorder sessions live
 // and leave EOS to close. VA-API is asynchronous; keep its first ready packet
@@ -286,7 +366,25 @@ priv layer Video(kind: Driver, origin: codec.VideoSession.Issuer): codec.VideoEn
                     },
                 }
             },
-            .Va => open_exact(.Va, config)?,
+            .Va => {
+                match try open_exact(.Va, config) {
+                    .Ok(session) => move session,
+                    .Err(err) => {
+                        if va_can_fallback(config.codec, config.format, config.control, err) {
+                            match try open_soft(config) {
+                                .Ok(soft) => {
+                                    std.sys.Stdio.eprintln("isocastd: VA-API encoder could not open (${config.width}x${config.height}: $err); using OpenH264")
+                                    return Sessions.store(.Soft, move soft)
+                                },
+                                .Err(soft_err) => {
+                                    std.sys.Stdio.eprintln("isocastd: VA-API encoder could not open (${config.width}x${config.height}: $err); OpenH264 unavailable ($soft_err)")
+                                },
+                            }
+                        }
+                        fail err
+                    },
+                }
+            },
             .Soft => open_exact(.Soft, config)?,
         }
     }

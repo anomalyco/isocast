@@ -43,6 +43,7 @@ static void load(void) {
 }
 
 enum { RING = 4, RECON = RING + 1, PARAMS = 20 };
+enum { AVC_BRC = 64, HEVC_BRC = 128 };
 enum {
     STEP_NONE, STEP_IMPORT, STEP_UPLOAD, STEP_PARAMS, STEP_BEGIN, STEP_RENDER,
     STEP_END, STEP_QUERY, STEP_SYNC, STEP_MAP, STEP_CODED, STEP_ENQUEUE, STEP_UNMAP
@@ -148,8 +149,8 @@ static unsigned discover(Driver *d, const Settings *c, uint32_t *w, uint32_t *h)
                 if (height > *h) *h = height;
                 mask |= j < 3 ? AVC : HEVC;
                 if (j == 4) mask |= TEN_BIT;
-                if (rc & (VA_RC_CBR | VA_RC_VBR)) mask |= DYNAMIC;
-                break;
+                if (rc & (VA_RC_CBR | VA_RC_VBR)) mask |= DYNAMIC | (j < 3 ? AVC_BRC : HEVC_BRC);
+                if (c) break;
             }
         }
         free(entries);
