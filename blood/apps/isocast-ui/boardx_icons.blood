@@ -1,0 +1,606 @@
+/// Small in-place problem icons for sources, mixer channels and the Go live
+/// control, with a compact hover/click popover showing a few words and the fix.
+namespace isocast_ui
+
+pub const BOARD_ICON_W: f32 = 18.0
+
+@derive(Eq)
+pub enum BoardFix {
+    None,
+    Unmute(str),
+    OpenSource(str),
+    ScreenPick(str),
+    Locate(str),
+    Permit(str),
+    Setting(Page),
+}
+
+@derive(Eq)
+pub struct BoardIssue {
+    pub key: str,
+    pub code: str,
+    pub text: str,
+    pub action: str = "",
+    pub fix: BoardFix = .None,
+    pub grave: bool = false,
+}
+
+@derive(Eq)
+pub struct BoardTip {
+    pub key: str,
+    pub x: f32,
+    pub y: f32,
+    pub h: f32,
+    pub pinned: bool = false,
+}
+
+priv fn board_perm_for_kind(kind: str) -> str {
+    match kind {
+        "camera" => "camera",
+        "mic" | "microphone" | "audio_input" => "microphone",
+        "display" | "window" | "application" => "screen_recording",
+        "system_audio" | "application_audio" | "desktop_audio" | "desktop" | "app_audio" => "system_audio",
+        _ => "",
+    }
+}
+
+/// True only for a single-file source that really reads a file (never a
+/// multi-file media playlist or an inline/data/countdown text source).
+priv fn board_single_file_source(row: std.json.Value, kind: str) -> bool {
+    match kind {
+        "image" => true,
+        "media" => isocast.proto.strings(isocast.proto.get(row, "files")).len() <= 1,
+        "text" => !isocast.proto.get(row, "file").is_null()
+            && isocast.proto.get(row, "text").is_null()
+            && isocast.proto.get(row, "data").is_null()
+            && isocast.proto.get(row, "countdown_seconds").is_null(),
+        _ => false,
+    }
+}
+
+priv fn board_locate_fix(m: Model, id: str, kind: str, row: std.json.Value) -> (str, BoardFix) {
+    if !m.remote_engine && board_single_file_source(row, kind) {
+        return ("Locate", .Locate(id.clone()))
+    }
+    ("Settings", .OpenSource(id.clone()))
+}
+
+priv fn board_issue_from_run(m: Model, key: str, id: str, kind: str, run: std.json.Value) -> Option<BoardIssue> {
+    let state = isocast.proto.text(run, "state", "")
+    if state is "off" | "opening" | "" { return .None }
+    let code = isocast.proto.text(run, "code", "")
+    let needs_pick = isocast.proto.flag(run, "needs_pick", false) || code == "needs_pick"
+    if needs_pick {
+        let can_pick = m.can("screen_pick") && !m.remote_engine
+        return .Some(BoardIssue {
+            key: key.clone(), code: "needs_pick", text: "No screen chosen",
+            action: if can_pick { "Choose" } else { "Settings" },
+            fix: if can_pick { .ScreenPick(id.clone()) } else { .OpenSource(id.clone()) },
+        })
+    }
+    let row = look_up(m.raw, "sources@$id")
+    let eff = if !code.is_empty() { code }
+        else if state == "waiting_for_permission" { "permission_required" }
+        else if state == "failed" { "failed" }
+        else { return .None }
+    let (text, action, fix, grave): (str, str, BoardFix, bool) = match eff {
+        "permission_required" => {
+            let pk = board_perm_for_kind(kind)
+            let (_, act) = if pk.is_empty() { ("", "") } else { permission(m, pk) }
+            if !pk.is_empty() && !act.is_empty() && m.can(act) && !m.remote_engine {
+                ("Needs permission", if act == "request_permissions" { "Allow" } else { "Open Settings" }, .Permit(pk), false)
+            } else {
+                ("Needs permission", "Settings", .Setting(.General), false)
+            }
+        }
+        "disconnected" => ("Disconnected", if kind is "camera" | "mic" | "microphone" | "audio_input" { "Change" } else { "Settings" }, .OpenSource(id.clone()), true),
+        "file_missing" => {
+            if kind == "text" && isocast.proto.get(row, "file").is_null() {
+                ("Not available", "Settings", .OpenSource(id.clone()), true)
+            } else {
+                let (lbl, fx) = board_locate_fix(m, id, kind, row)
+                ("File missing", lbl, fx, true)
+            }
+        }
+        "file_unreadable" => {
+            if kind == "text" && isocast.proto.get(row, "file").is_null() {
+                ("Not available", "Settings", .OpenSource(id.clone()), true)
+            } else {
+                let (lbl, fx) = board_locate_fix(m, id, kind, row)
+                ("Can't open file", lbl, fx, true)
+            }
+        }
+        "decode_failed" => ("Playback stopped", "Settings", .OpenSource(id.clone()), true),
+        "privacy_blocked" => ("Blocked by hidden app", "Settings", .Setting(.Cover), false),
+        "unsupported_format" => ("Unsupported format", "Settings", .OpenSource(id.clone()), true),
+        "source_limit" => ("Source limit reached", "", .None, false),
+        "app_unsupported" => ("macOS only", "Settings", .OpenSource(id.clone()), true),
+        "app_not_running" => ("App not running", "Change", .OpenSource(id.clone()), false),
+        "media_limit" => ("Media limit reached", "", .None, false),
+        "media_audio_limit" => ("Audio limit reached", "", .None, false),
+        "media_memory_limit" => ("Media memory full", "", .None, false),
+        "mask_missing" => ("Mask file missing", "Filters", .OpenSource(id.clone()), true),
+        "filter_too_large" => ("Too large for filter", "Filters", .OpenSource(id.clone()), false),
+        "filter_unsupported" => ("Filter not supported", "Filters", .OpenSource(id.clone()), false),
+        "channel_layout_changed" => ("Channel layout changed", "Settings", .OpenSource(id.clone()), false),
+        "monitor_blocked" => ("Monitor off to stop echo", "Audio", .Setting(.Audio), false),
+        "chat_failed" | "chat_warning" => ("Chat not connected", "Settings", .OpenSource(id.clone()), eff == "chat_failed"),
+        _ => if state == "failed" { ("Not available", "Settings", .OpenSource(id.clone()), true) } else { return .None },
+    }
+    .Some(BoardIssue { key: key.clone(), code: eff, text, action, fix, grave })
+}
+
+priv fn board_resolve_source_id(m: Model, item_or_id: str) -> str {
+    let mapped = props_item_source(m, item_or_id)
+    if !mapped.is_empty() { return mapped }
+    item_or_id.clone()
+}
+
+/// Problem icon for a row in the Sources dock (by scene-item path or source id).
+pub fn board_source_issue(m: Model, item_or_id: str) -> Option<BoardIssue> {
+    if m.mode is .Live && !m.connected { return .None }
+    let id = board_resolve_source_id(m, item_or_id)
+    if id.is_empty() { return .None }
+    let row = look_up(m.raw, "sources@$id")
+    let kind = isocast.proto.text(row, "kind", "")
+    let key = "source:$id"
+    if (m.boardx.running.find { r => isocast.proto.text(r, "source", "") == id }) is .Some(run) {
+        if board_issue_from_run(m, key, id, kind, run) is .Some(issue) { return .Some(issue) }
+    }
+    if (kind is "color" | "solid") && !isocast.proto.text(row, "placeholder_for", "").is_empty() {
+        return .Some(BoardIssue { key, code: "placeholder", text: "Placeholder source", action: "Replace", fix: .OpenSource(id) })
+    }
+    .None
+}
+
+/// Problem icon for a channel in the Mixer dock (including the `program` bus).
+pub fn board_mixer_issue(m: Model, id: str) -> Option<BoardIssue> {
+    if m.mode is .Live && !m.connected { return .None }
+    let key = "mixer:$id"
+    for a in m.boardx.audio_alerts {
+        if a.source != id { continue }
+        match a.kind {
+            "talking_while_muted" => {
+                if !board_source_muted(m, id) { continue }
+                let can = board_can_unmute(m, id)
+                return .Some(BoardIssue {
+                    key, code: "talking_while_muted", text: "Muted while talking",
+                    action: if can { "Unmute" } else { "" },
+                    fix: if can { .Unmute(id.clone()) } else { .None },
+                })
+            }
+            "dead_mic" => {
+                return .Some(BoardIssue { key, code: "dead_mic", text: "No sound", action: "Settings", fix: .OpenSource(id.clone()) })
+            }
+            "vst3_bypassed" => {
+                let fx: BoardFix = if id == "program" { .Setting(.Audio) } else { .OpenSource(id.clone()) }
+                return .Some(BoardIssue { key, code: "vst3_bypassed", text: "Plugin bypassed", action: if id == "program" { "Audio" } else { "Filters" }, fix: fx })
+            }
+            "monitor_blocked" => {
+                return .Some(BoardIssue { key, code: "monitor_blocked", text: "Monitor off to stop echo", action: "Audio", fix: .Setting(.Audio) })
+            }
+            _ => {}
+        }
+    }
+    if id == "program" { return .None }
+    let row = look_up(m.raw, "sources@$id")
+    let kind = isocast.proto.text(row, "kind", "")
+    if (m.boardx.running.find { r => isocast.proto.text(r, "source", "") == id }) is .Some(run) {
+        return board_issue_from_run(m, key, id, kind, run)
+    }
+    .None
+}
+
+/// Problem icon for the Go live control when a configured stream cannot start
+/// or has a live VOD-track caveat.
+pub fn board_stream_issue(m: Model) -> Option<BoardIssue> {
+    if !(m.mode is .Live) || !m.connected || !m.status_raw.is_object() { return .None }
+    let pairs = board_stream_pairs(m.status_raw)
+    if m.on_air() {
+        for (_, row) in pairs {
+            if !isocast.proto.text(row, "vod_warning", "").is_empty() {
+                return .Some(BoardIssue { key: "control:stream", code: "vod_warning", text: "Excluded audio in VOD", action: "Settings", fix: .Setting(.Stream) })
+            }
+        }
+        return .None
+    }
+    let has_cfg = look_up(m.raw, "stream").is_object()
+    for (_, row) in pairs {
+        if !isocast.proto.flag(row, "enabled", false) { continue }
+        if !isocast.proto.text(row, "key_problem", "").is_empty() {
+            return .Some(BoardIssue { key: "control:stream", code: "key_problem", text: "Can't read stream key", action: "Settings", fix: .Setting(.Stream) })
+        }
+        let service = isocast.proto.text(row, "service", "custom")
+        let server = isocast.proto.text(row, "server", "")
+        if !has_cfg && server.is_empty() && service == "custom" { continue }
+        if service == "custom" && server.is_empty() {
+            return .Some(BoardIssue { key: "control:stream", code: "no_server", text: "Add a stream server", action: "Settings", fix: .Setting(.Stream) })
+        }
+        if !server.starts_with("srt://") && !isocast.proto.flag(row, "key_set", false) {
+            return .Some(BoardIssue { key: "control:stream", code: "no_key", text: "Add a stream key", action: "Settings", fix: .Setting(.Stream) })
+        }
+    }
+    .None
+}
+
+/// Whether any active stream is exceeding its target video bitrate.
+pub fn board_bitrate_high(m: Model) -> bool {
+    if !m.on_air() || !m.status_raw.is_object() { return false }
+    for (_, row) in board_stream_pairs(m.status_raw) {
+        if isocast.proto.text(row, "state", "") != "live" { continue }
+        if !isocast.proto.text(row, "bitrate_warning", "").is_empty() { return true }
+    }
+    false
+}
+
+priv fn board_lookup_issue(m: Model, key: str) -> Option<BoardIssue> {
+    if key == "control:stream" { return board_stream_issue(m) }
+    if key.starts_with("source:") { return board_source_issue(m, key[7..key.len()].clone()) }
+    if key.starts_with("mixer:") { return board_mixer_issue(m, key[6..key.len()].clone()) }
+    .None
+}
+
+priv fn board_run_fix(mut m: Model, mut out: Vec<Cmd>, move fix: BoardFix) {
+    m.boardx.tip = .None
+    match move fix {
+        .None => {}
+        .Unmute(id) => board_unmute(mut m, mut out, id),
+        .OpenSource(id) => props_open_source(mut m, mut out, id, false),
+        .ScreenPick(id) => {
+            if m.ready() && !m.remote_engine { request_screen_pick(mut m, mut out, id) }
+        }
+        .Locate(id) => {
+            if m.ready() && !m.remote_engine { out.push(.Choose { to: "boardx:locate/$id", folder: false }) }
+        }
+        .Permit(pk) => {
+            if !m.ready() || m.remote_engine { return }
+            let (_, act) = permission(m, pk)
+            if !act.is_empty() && m.can(act) {
+                call(mut m, mut out, act, jo([("permission", js(pk))]))
+            } else {
+                board_open_setting(mut m, mut out, .General, "")
+            }
+        }
+        .Setting(page) => board_open_setting(mut m, mut out, page, ""),
+    }
+}
+
+priv fn board_locate_put(mut m: Model, mut out: Vec<Cmd>, id: str, path: str) {
+    let clean = path.trim().clone()
+    if clean.is_empty() || !m.ready() || m.remote_engine { return }
+    let row = look_up(m.raw, "sources@$id")
+    if !row.is_object() { return }
+    let kind = isocast.proto.text(row, "kind", "")
+    if !board_single_file_source(row, kind) { return }
+    let fields = match kind {
+        "media" => jo([("files", ja([js(clean)]))]),
+        "image" => jo([("path", js(clean))]),
+        "text" => jo([("file", js(clean))]),
+        _ => return,
+    }
+    let name = board_source_label(m, id)
+    patch(mut m, mut out, source_patch(id, fields), "Locate $name")
+}
+
+/// Crisp 14-point warning triangle matching icons.blood's stroke weight and caps.
+priv fn board_warn_glyph(mut v: ui.View<Msg>, key: str, box: f32, c: ui.Color) {
+    let o = (box - 14.0) / 2.0
+    let st = ui.canvas.StrokeStyle { width: 1.25, ink: c, caps: ui.CAP_ROUND }
+    v.canvas_static(key, ui.Size { w: box, h: box }) { mut cv =>
+        let top = ui.canvas.Pt.new(o + 7.0, o + 2.25)
+        let right = ui.canvas.Pt.new(o + 12.0, o + 11.25)
+        let left = ui.canvas.Pt.new(o + 2.0, o + 11.25)
+        cv.line(top, right, st)
+        cv.line(right, left, st)
+        cv.line(left, top, st)
+        cv.line(ui.canvas.Pt.new(o + 7.0, o + 5.75), ui.canvas.Pt.new(o + 7.0, o + 8.0), st)
+        cv.line(ui.canvas.Pt.new(o + 6.99, o + 9.65), ui.canvas.Pt.new(o + 7.01, o + 9.65), ui.canvas.StrokeStyle { width: 1.4, ..st })
+    }
+}
+
+/// Draws a small problem icon with hover/click popover wiring and no row text.
+pub fn board_issue_icon(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, issue: BoardIssue) {
+    let g = glow(mut v, v.scope_id().child(key), "hot-$key")
+    let active = m.boardx.tip is .Some(t) && t.key == issue.key && t.pinned
+    let fill = if active { p.control_hot } else { p.control_hot.scale_alpha(g) }
+    let st = v.style(ui.Style { radius: 4.0, bg: .Some(fill) })
+    let ink = if issue.grave { p.red_ink } else { p.amber_ink }
+    v.row(key, ui.Box { w: .Fixed { pt: BOARD_ICON_W }, h: .Fixed { pt: BOARD_ICON_W }, align: .Center, justify: .Center, style: st }) { mut v =>
+        board_warn_glyph(mut v, "g", 14.0, ink)
+    }
+    let ik = issue.key.clone()
+    let shown = m.boardx.tip is .Some(t) && t.key == ik
+    let mask = ui.InputMask.of(.Down).with(.Move).with(.Leave)
+    v.on_input_masked(mask) { move e => match e.kind {
+        .Down { button, .. } => if button is .Left {
+            ui.Reply.Send(.BoardX(.TipPin { key: ik.clone(), x: e.rect.x, y: e.rect.y, h: e.rect.h }))
+        } else { .Pass }
+        .Move => if !shown {
+            ui.Reply.Send(.BoardX(.TipHover { key: ik.clone(), x: e.rect.x, y: e.rect.y, h: e.rect.h }))
+        } else { .Pass }
+        .Leave => ui.Reply.Send(.BoardX(.TipLeave(ik.clone())))
+        _ => .Pass
+    } }
+    v.describe_label(issue.text)
+}
+
+/// True when a problem-icon popover is currently visible (so Escape closes it
+/// only when something is actually on screen).
+pub fn board_tip_open(m: Model) -> bool {
+    m.sheet is .None && m.boardx.tip is .Some(t) && board_lookup_issue(m, t.key).is_some()
+}
+
+/// Draws a short plain reason inside the inline inspector when an edit was refused.
+pub fn board_inspector_note(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    if m.boardx.inspector_err.is_empty() || m.boardx.inspector_for != m.ed.open { return }
+    v.row("refused", ui.Box { pad: ui.Insets { top: 2.0, bottom: 6.0 } }) { mut v =>
+        fill_text(mut v, "t", m.boardx.inspector_err, small(), p.red_ink)
+    }
+}
+
+/// Controls-dock Go live / live-state button, placing any stream problem icon
+/// inside the button as a sibling of the clickable area.
+pub fn board_stream_button(m: Model, mut v: ui.View<Msg>, p: Pal, w: f32, tall: f32, able: bool) {
+    let issue = board_stream_issue(m)
+    if m.on_air() {
+        let .Some(it) = issue else {
+            state_button(mut v, p, "end", w, tall, if m.stream is .Live { p.red } else { p.amber }, stream_label(m), if m.stream is .Ending { "" } else { "End" }, stream_msg(m, .Pane))
+            return
+        }
+        let clock = stream_label(m)
+        let verb = if m.stream is .Ending { "" } else { "End" }
+        let inner = std.num.max(w - BOARD_ICON_W - 6.0, 24.0)
+        let both = 26.0 + GAP + v.measure_text(clock, strong()) + GAP + v.measure_text(verb, body()) <= inner
+        let g = if verb.is_empty() { 0.0 } else { glow(mut v, v.scope_id().child("end"), "hot-end") }
+        let st = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.mix_srgb(p.control, p.control_hot, g)) })
+        v.row("end", ui.Box { h: .Fixed { pt: tall }, align: .Center, gap: 4.0, pad: ui.Insets { left: 10.0, right: 6.0 }, style: st }) { mut v =>
+            v.row("hit", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: GAP }) { mut v =>
+                dot(mut v, "dot", if m.stream is .Live { p.red } else { p.amber })
+                fill_text(mut v, "clock", clock, strong(), p.ink)
+                if both && !verb.is_empty() { say(mut v, "verb", verb, body(), p.dim) }
+            }
+            v.on_click(stream_msg(m, .Pane))
+            board_issue_icon(m, mut v, p, "issue", it)
+        }
+        return
+    }
+    let .Some(it) = issue else {
+        button(mut v, p, "go", "Go live", .Plain, .Fill, tall, able, stream_msg(m, .Pane))
+        return
+    }
+    let g = if !able { 0.0 } else { glow(mut v, v.scope_id().child("go"), "hot-go") }
+    let st = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.mix_srgb(p.control, p.control_hot, g)), opacity: if able { 1.0 } else { 0.4 } })
+    let f = if tall < 24.0 { small_strong() } else { strong() }
+    v.row("go", ui.Box { w: .Fill, h: .Fixed { pt: tall }, align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: st }) { mut v =>
+        v.row("hit", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: BOARD_ICON_W } }) { mut v =>
+            say(mut v, "t", "Go live", f, p.ink)
+        }
+        v.on_click(stream_msg(m, .Pane))
+        board_issue_icon(m, mut v, p, "issue", it)
+    }
+}
+
+/// Status-bar Go live slot. Shows the stream problem icon inside the slot only
+/// when the Controls dock is not currently visible (one place at a time).
+pub fn board_stream_slot(m: Model, mut v: ui.View<Msg>, p: Pal, able: bool) -> f32 {
+    let live = m.on_air()
+    let base_w = if live { 112.0 } else { 78.0 }
+    let light = if m.stream is .Live { p.red } else if live { p.amber } else { p.faint }
+    let label = if live { stream_label(m) } else { "Go live" }
+    let issue = if m.tree().shows(.Controls) { Option<BoardIssue>.None } else { board_stream_issue(m) }
+    let .Some(it) = issue else {
+        slot(mut v, p, "stream", base_w, .Some(light), label, live, false, able, stream_msg(m, .Bar))
+        return base_w + 1.0
+    }
+    let w = base_w + BOARD_ICON_W + 4.0
+    let g = if !able { 0.0 } else { glow(mut v, v.scope_id().child("stream"), "hot-stream") }
+    let st = v.style(ui.Style { bg: .Some(p.control.scale_alpha(g)), opacity: if able { 1.0 } else { 0.5 } })
+    let (f, c) = if live { (small_strong(), p.ink) } else { (small(), p.dim) }
+    v.row("stream", ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets { left: PAD, right: 4.0 }, style: st }) { mut v =>
+        v.row("hit", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            dot(mut v, "light", light)
+            fill_text(mut v, "t", label, f, c)
+        }
+        v.on_click(stream_msg(m, .Bar))
+        board_issue_icon(m, mut v, p, "issue", it)
+    }
+    upright(mut v, "stream-edge", p.line)
+    w + 1.0
+}
+
+/// Draws the active hover/click popover for a problem icon, if any.
+pub fn board_tip_overlay(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, tall: f32) {
+    if !(m.sheet is .None) { return }
+    let .Some(t) = m.boardx.tip else { return }
+    let .Some(issue) = board_lookup_issue(m, t.key) else { return }
+    let has_act = !issue.action.is_empty() && !(issue.fix is .None)
+    let tw = v.measure_text(issue.text, small()).ceil() + 2.0
+    let bw = if has_act { v.measure_text(issue.action, small_strong()).ceil() + 18.0 } else { 0.0 }
+    let pad_x = 10.0f32
+    let want = tw + 2.0 * pad_x + 2.0 + (if has_act { bw + GAP } else { 0.0 })
+    let w = std.num.clamp(want, 80.0, std.num.max(std.num.min(320.0, wide - 16.0), 80.0))
+    let h = 30.0f32
+    let x = std.num.clamp(t.x, 8.0, std.num.max(wide - w - 8.0, 8.0))
+    let y = if t.y + t.h + 4.0 + h > tall - 8.0 { std.num.max(t.y - h - 4.0, 8.0) } else { t.y + t.h + 4.0 }
+    v.stack("board-tip-layer", ui.Box { h: .Fill }) { mut v =>
+        if t.pinned {
+            let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), overlay: true, blocks_input: true })
+            v.stack("away", ui.Box { h: .Fill, style: clear }) { mut v =>
+                block(mut v, "b", .Fill, .Fill, ui.Color.clear(), 0.0)
+                v.on_click(.BoardX(.TipClose))
+                v.decorative()
+            }
+        }
+        let st = floating(mut v, p, 1.0, t.pinned)
+        put_at(mut v, "board-tip", x, y, w, h, st) { mut v =>
+            v.row("in", ui.Box { h: .Fill, align: .Center, gap: GAP, pad: ui.Insets.xy(pad_x, 0.0) }) { mut v =>
+                let room = std.num.max(w - 2.0 * pad_x - 2.0 - (if has_act { bw + GAP } else { 0.0 }), 24.0)
+                one_line(mut v, "t", issue.text, room, small(), p.ink)
+                if has_act {
+                    button(mut v, p, "fix", issue.action, .Plain, .Fixed { pt: bw }, 20.0, m.ready(), .BoardX(.RunFix(issue.fix.clone())))
+                }
+            }
+        }
+    }
+}
+
+test "board icons: source, mixer and Go live issues, hover/pin popover and locate fix" {
+    let m = live_model()
+    m.caps = ["screen_pick", "request_permissions", "open_permission_settings"]
+    m.raw = isocast.proto.parse_json(r##"{"version":1,"name":"S","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"clip","kind":"media","name":"Intro","files":["/nope.mp4"]},{"id":"disp","kind":"display","name":"Screen"},{"id":"cam","kind":"camera","name":"Cam"},{"id":"ph","kind":"color","name":"Slot","placeholder_for":"camera"},{"id":"mic","kind":"microphone","name":"Mic"}],"scenes":[{"id":"main","items":[{"source":"clip"},{"source":"disp"},{"source":"cam"},{"source":"ph"}]}]}"##)?
+    m.boardx.running = [
+        jo([("source", js("clip")), ("state", js("failed")), ("code", js("file_missing")), ("error", js("Media file does not exist."))]),
+        jo([("source", js("disp")), ("state", js("waiting_for_permission")), ("needs_pick", jn(true))]),
+        jo([("source", js("cam")), ("state", js("failed")), ("code", js("privacy_blocked"))]),
+    ]
+    assert board_source_issue(m, "clip") is .Some(ci) && ci.text == "File missing" && ci.action == "Locate"
+    assert board_source_issue(m, "disp") is .Some(di) && di.text == "No screen chosen" && di.action == "Choose"
+    assert board_source_issue(m, "cam") is .Some(pi) && pi.text == "Blocked by hidden app" && pi.fix == .Setting(.Cover)
+    assert board_source_issue(m, "ph") is .Some(phi) && phi.code == "placeholder"
+    // Remote engine offers Settings instead of a local file picker.
+    m.remote_engine = true
+    assert board_source_issue(m, "clip") is .Some(rci) && rci.action == "Settings"
+    m.remote_engine = false
+    // Hover opens and closes on leave; pin survives leave and toggles off.
+    let _ = update(mut m, .BoardX(.TipHover { key: "source:clip", x: 100.0, y: 100.0, h: 18.0 }))
+    assert m.boardx.tip is .Some(t1) && !t1.pinned
+    let _ = update(mut m, .BoardX(.TipLeave("source:clip")))
+    assert m.boardx.tip.is_none()
+    let _ = update(mut m, .BoardX(.TipPin { key: "source:clip", x: 100.0, y: 100.0, h: 18.0 }))
+    let _ = update(mut m, .BoardX(.TipLeave("source:clip")))
+    assert m.boardx.tip is .Some(t2) && t2.pinned
+    // Locate emits Choose and closes the tip; chosen path patches media files.
+    let ch = update(mut m, .BoardX(.RunFix(.Locate("clip"))))
+    assert m.boardx.tip.is_none() && (ch.any { c => c is .Choose { to, folder } && to == "boardx:locate/clip" && !folder })
+    let out: Vec<Cmd> = []
+    board_put(mut m, mut out, "locate/clip", js("/ok/intro.mp4"))
+    assert call_of(out, "apply")
+    // Go live control icon & high bitrate tint.
+    m.status_raw = jo([("state", js("idle")), ("stream", jo([("id", js("main")), ("enabled", jn(true)), ("service", js("twitch")), ("server", js("rtmps://live.twitch.tv/app")), ("key_set", jn(false)), ("state", js("offline"))]))])
+    assert board_stream_issue(m) is .Some(si) && si.code == "no_key" && si.text == "Add a stream key"
+    m.stream = .Live
+    m.status_raw = jo([("state", js("idle")), ("stream", jo([("id", js("main")), ("enabled", jn(true)), ("service", js("twitch")), ("state", js("live")), ("target_video_kbps", jn(6000u64)), ("video_kbps", jn(9000u64)), ("bitrate_warning", js("over 130%")), ("vod_warning", js("Excluded audio IS going into the VOD"))]))])
+    assert board_bitrate_high(m)
+    assert board_stream_issue(m) is .Some(vi) && vi.code == "vod_warning"
+    // Monitor blocked shows on the program mixer channel, not as an alert strip.
+    m.boardx.audio_alerts = [BoardAudioAlert { kind: "monitor_blocked", source: "program", since: "1" }]
+    assert board_mixer_issue(m, "program") is .Some(mi) && mi.code == "monitor_blocked"
+    assert board_alert_line(m).is_none()
+}
+
+test "board alert and icon screens have zero layout findings at 1100x680" {
+    provide { std.sys.Host } {
+        let screens: Vec<(str, Model)> = []
+        board_screens(mut screens)
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+        for (name, m) in screens {
+            if !(name.starts_with("board-alert") || name == "board-icons-tip" || name == "board-reconnecting" || name == "board-inspector-err") { continue }
+            redraw(mut w, m, mut sh)
+            assert findings(w) == 0
+        }
+    }
+}
+
+test "board r2: multi-dest dismiss, stop_id persistence, locate guard, quit_card, sheet-open cover, inspector note, polish" {
+    // 1. Multi-destination: dismissing failed `b` while `a` stays live does not re-raise `b`,
+    //    and a live `a` does not wipe a failed `stream_start` alert.
+    let m = live_model()
+    let st_ab = isocast.proto.parse_json(r#"{"state":"idle","streams":[{"id":"a","service":"twitch","state":"live"},{"id":"b","service":"youtube","state":"failed","reason_code":"disconnected","stop_id":"stream:1-1:1"}],"alerts":[{"code":"stream_stopped","subject":"b","reason_code":"disconnected","stop_id":"stream:1-1:1","message":"Stream stopped"}]}"#)?
+    apply_status(mut m, st_ab)
+    assert board_alert_line(m) is .Some(bl) && bl.text == "YouTube stream stopped \u{00b7} connection lost"
+    let _ = update(mut m, .BoardX(.DismissEnded("stream:main:b")))
+    apply_status(mut m, st_ab)
+    assert board_alert_line(m).is_none()
+    // Reopen with persisted prefs.seen_stops: same stop_id is not shown again; new stop_id is.
+    let saved = write_prefs(m.prefs, "{}", .Linux)?
+    let m2 = live_model()
+    m2.prefs = read_prefs(saved)
+    apply_status(mut m2, st_ab)
+    assert board_alert_line(m2).is_none()
+    let st_new = isocast.proto.parse_json(r#"{"state":"idle","streams":[{"id":"a","service":"twitch","state":"live"},{"id":"b","service":"youtube","state":"failed","reason_code":"disconnected","stop_id":"stream:1-1:2"}],"alerts":[{"code":"stream_stopped","subject":"b","reason_code":"disconnected","stop_id":"stream:1-1:2","message":"Stream stopped"}]}"#)?
+    apply_status(mut m2, st_new)
+    assert board_alert_line(m2) is .Some(bl2) && bl2.code == "stream_stopped"
+    // Live `a` does not wipe a failed `stream_start` alert for another canvas.
+    m.pending.push(Pending { id: 50, method: "stream_start" })
+    let _ = update(mut m, .Reply(r#"{"id":50,"error":{"code":-32000,"message":"missing stream key"}}"#))
+    assert board_alert_line(m) is .Some(sf) && sf.text.contains("add a stream key")
+    apply_status(mut m, st_ab)
+    assert board_alert_line(m) is .Some(sf2) && sf2.text.contains("add a stream key")
+    // library_switch clears ended alerts.
+    m.pending.push(Pending { id: 51, method: "library_switch" })
+    let _ = update(mut m, .Reply(r#"{"id":51,"result":{"revision":2}}"#))
+    assert m.boardx.ended.is_empty()
+
+    // 2. Fast dismiss on `stopped` event with stop_id is not re-raised by next status.
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"stopped","by_itself":true,"reason_code":"disk_full","stop_id":"rec:1-1:9"}}"#))
+    assert board_alert_line(m) is .Some(rs) && rs.code == "recording_stopped"
+    let _ = update(mut m, .BoardX(.DismissEnded(BOARD_RECORDING)))
+    apply_status(mut m, isocast.proto.parse_json(r#"{"state":"idle","alerts":[{"code":"recording_stopped","subject":"recording","reason_code":"disk_full","stop_id":"rec:1-1:9","message":"Recording stopped"}]}"#)?)
+    assert board_alert_line(m).is_none()
+
+    // 3. Locate guard: multi-file media playlist and non-file text open Settings, never overwrite.
+    let l = live_model()
+    l.raw = isocast.proto.parse_json(r##"{"version":1,"name":"L","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"pl","kind":"media","files":["/a.mp4","/b.mp4"]},{"id":"one","kind":"media","files":["/a.mp4"]},{"id":"txt","kind":"text","text":"hi"},{"id":"tf","kind":"text","file":"/t.txt"},{"id":"cam","kind":"camera"},{"id":"mic","kind":"microphone"}],"scenes":[{"id":"main","items":[]}]}"##)?
+    l.boardx.running = [
+        jo([("source", js("pl")), ("state", js("failed")), ("code", js("file_missing"))]),
+        jo([("source", js("one")), ("state", js("failed")), ("code", js("file_missing"))]),
+        jo([("source", js("txt")), ("state", js("failed")), ("code", js("file_missing"))]),
+        jo([("source", js("tf")), ("state", js("failed")), ("code", js("file_missing"))]),
+        jo([("source", js("cam")), ("state", js("failed")), ("code", js("disconnected"))]),
+        jo([("source", js("mic")), ("state", js("running")), ("code", js("future_unknown")), ("warning", js("something"))]),
+    ]
+    assert board_source_issue(l, "pl") is .Some(pli) && pli.action == "Settings"
+    assert board_source_issue(l, "one") is .Some(oi) && oi.action == "Locate"
+    assert board_source_issue(l, "txt") is .Some(ti) && ti.text == "Not available" && ti.action == "Settings"
+    assert board_source_issue(l, "tf") is .Some(tfi) && tfi.text == "File missing" && tfi.action == "Locate"
+    assert board_source_issue(l, "cam") is .Some(ci) && ci.action == "Change"
+    // Unknown warning code shows no icon.
+    assert board_source_issue(l, "mic").is_none()
+    let out: Vec<Cmd> = []
+    board_put(mut l, mut out, "locate/pl", js("/x.mp4"))
+    board_put(mut l, mut out, "locate/txt", js("/x.txt"))
+    assert out.is_empty()
+    assert board_perm_for_kind("desktop_audio") == "system_audio" && board_perm_for_kind("app_audio") == "system_audio"
+    // Newer input states (p63/p68/p70) and p70 key_problem.
+    for (code, st, want) in [("app_unsupported", "failed", "macOS only"), ("app_not_running", "failed", "App not running"), ("media_limit", "failed", "Media limit reached"), ("media_audio_limit", "running", "Audio limit reached"), ("media_memory_limit", "failed", "Media memory full"), ("needs_pick", "waiting_for_permission", "No screen chosen")] {
+        l.boardx.running = [jo([("source", js("cam")), ("state", js(st)), ("code", js(code))])]
+        assert board_source_issue(l, "cam") is .Some(ni) && ni.text == want
+    }
+    l.boardx.running = [jo([("source", js("cam")), ("state", js("failed")), ("code", js("disconnected"))])]
+    l.status_raw = jo([("state", js("idle")), ("stream", jo([("id", js("main")), ("enabled", jn(true)), ("service", js("twitch")), ("key_problem", js("keychain locked")), ("state", js("offline"))]))])
+    assert board_stream_issue(l) is .Some(kpi) && kpi.code == "key_problem" && kpi.text == "Can't read stream key"
+
+    // 4. Stale m.problem cleared on QuitAsk; disk error != disk full; cover failure while Settings open still alerts.
+    let q = live_model()
+    q.rec = .Recording
+    q.problem = "Couldn't start stream"
+    let _ = update(mut q, .QuitAsk)
+    assert q.leaving_app is .Asking && q.problem.is_empty()
+    q.leaving_app = .Stopping
+    q.pending.push(Pending { id: 60, method: "stop" })
+    let _ = update(mut q, .Reply(r#"{"id":60,"error":{"code":-32000,"message":"stop: disk error"}}"#))
+    assert q.problem == "Can't stop recording \u{00b7} disk error"
+    q.leaving_app = .None
+    q.sheet = .Settings
+    q.cover = .PendingOn
+    q.cover_want = true
+    q.cover_id = 61
+    q.pending.push(Pending { id: 61, method: "cover" })
+    let _ = update(mut q, .Reply(r#"{"id":61,"error":{"code":-32000,"message":"cover: failed"}}"#))
+    assert q.boardx.cover_failed
+    // Inline inspector refused edit stores a short plain reason there, and clears on success.
+    q.sheet = .None
+    q.ed.open = "camera"
+    q.pending.push(Pending { id: 62, method: "apply" })
+    let _ = update(mut q, .Reply(r#"{"id":62,"error":{"code":-32000,"message":"apply: sources.camera.fps: expected 1..240"}}"#))
+    assert q.boardx.inspector_for == "camera" && q.boardx.inspector_err == "Value isn't valid"
+    q.pending.push(Pending { id: 63, method: "apply" })
+    let _ = update(mut q, .Reply(r#"{"id":63,"result":{"revision":9}}"#))
+    assert q.boardx.inspector_err.is_empty()
+    // Tip is hidden when a sheet is open.
+    l.boardx.tip = .Some(BoardTip { key: "source:cam", x: 10.0, y: 10.0, h: 18.0, pinned: true })
+    assert board_tip_open(l)
+    l.sheet = .Settings
+    assert !board_tip_open(l)
+}

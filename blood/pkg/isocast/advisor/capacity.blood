@@ -3,35 +3,38 @@ namespace isocast.advisor
 priv fn folder(storage: Storage, kbps: u64, minutes: u64) -> FixOption {
     let time = std.num.max(minutes, storage.planned_minutes)
     let write = scale(kbps, 10, 7).saturating_add(if kbps % 7 == 0 { 0 } else { 1 })
-    option("Choose a local recording disk", "Applies to the next recording.",
+    advice_option("Choose a local folder", "Applies to the next recording.",
+        "Choose another recording folder in Settings.",
         .ChangeRecordingFolder { min_free_bytes: kbps.saturating_mul(7500).saturating_mul(time), min_write_kbps: write })
 }
 
 priv fn storage_rules(mut r: Report, s: Storage, opts: Options, kbps: u64, complete: bool) {
-    let fat_limit = 4294967295u64
-    if s.fat32 && (s.rollover_bytes == 0 || s.rollover_bytes > fat_limit) {
-        advise(mut r, "storage.fat32_limit", "storage", .Critical, .Storage, "File can exceed FAT32",
-            "FAT32 stops at $fat_limit bytes per file.",
-            option("Roll over every 3 GiB", "Creates multiple parts.", .SetAutoRollover { bytes: 3221225472 }))
+    // Leave ~512 MiB below FAT32's 4 GiB limit for container index and in-flight frames.
+    let fat_safe = 3758096384u64
+    if s.fat32 && (s.rollover_bytes == 0 || s.rollover_bytes > fat_safe) {
+        advise(mut r, "storage.fat32_limit", "storage", .Critical, .Storage, "Drive caps files at 4 GB",
+            "Split recordings so each file stays under the drive limit.",
+            option("Split at 3 GB", "Saves long takes in multiple parts.", .SetAutoRollover { bytes: 3221225472 }))
     } else if s.rollover_bytes == 0 && s.planned_minutes > 0 && s.planned_minutes >= opts.long_take_minutes {
-        advise(mut r, "storage.no_rollover_long_take", "storage", .Suggestion, .Storage, "Long recording in one part",
-            "A ${s.planned_minutes}-minute take has no automatic rollover.",
-            option("Roll over every 16 GiB", "Creates multiple parts.", .SetAutoRollover { bytes: 17179869184 }))
+        advise(mut r, "storage.no_rollover_long_take", "storage", .Suggestion, .Storage, "Long single-file take",
+            "Splitting keeps long recordings easier to handle.",
+            option("Split at 16 GB", "Saves long takes in multiple parts.", .SetAutoRollover { bytes: 17179869184 }))
     }
     if !(s.path is .Local) {
-        advise(mut r, "storage.network_or_cloud_sync", "storage", .Warning, .Storage, "Recording path can stall",
-            "Network or sync activity competes with $kbps kbps of recording writes.", folder(s, kbps, opts.comfortable_minutes))
+        let title = if s.path is .Network { "Network folder can stall" } else { "Cloud folder can stall" }
+        advise(mut r, "storage.network_or_cloud_sync", "storage", .Warning, .Storage, title,
+            "Syncing or network delays can interrupt recording.", folder(s, kbps, opts.comfortable_minutes))
     }
     if kbps == 0 { return }
     if complete && s.free_bytes is .Some(bytes) {
-        // kb/s × 1000 × 60 / 8. Divide in two steps to avoid overflowing the denominator.
+        // kb/s * 1000 * 60 / 8. Divide in two steps to avoid overflowing the denominator.
         let minutes = bytes / 7500 / kbps
         if minutes < std.num.max(opts.comfortable_minutes, s.planned_minutes) {
             let edit = folder(s, kbps, opts.comfortable_minutes)
             edit.impact.est_minutes_remaining = .Some(minutes)
             let urgent = minutes < 5 || minutes < s.planned_minutes
             advise(mut r, "storage.low_space", "storage", if urgent { .Critical } else { .Warning }, .Storage,
-                "Recording space is low", "$bytes bytes at $kbps kbps leave $minutes full minutes across all files.", move edit)
+                "Low disk space", "About $minutes min left (${gb_label(bytes)} free).", move edit)
         }
     }
     let safe = scale(s.write_kbps, 7, 10)
@@ -39,33 +42,33 @@ priv fn storage_rules(mut r: Report, s: Storage, opts: Options, kbps: u64, compl
         let edit = folder(s, kbps, opts.comfortable_minutes)
         edit.impact = rate_change(kbps, safe, true)
         advise(mut r, "storage.bandwidth_exceeded", "storage", if kbps > s.write_kbps { .Critical } else { .Warning },
-            .Storage, "Recording exceeds safe write speed",
-            "Files need $kbps kbps. 70% of sustained ${s.write_kbps} kbps is $safe kbps.", move edit)
+            .Storage, "Disk may be too slow",
+            "This drive may not keep up with your recording.", move edit)
     }
 }
 
 priv fn network_rules(mut r: Report, n: Network, kbps: u64, live: bool) {
     let safe = scale(n.upload_kbps, 4, 5)
     if n.upload_kbps > 0 && kbps > safe {
-        let edit = option("Limit streams to $safe kbps total", "Splits available video bandwidth proportionally.",
+        let edit = option("Lower bitrate", "Fits your measured upload speed.",
             .SetUploadBudget { total_kbps: safe })
         edit.impact = rate_change(kbps, safe, false)
         advise(mut r, "net.upload_headroom", "network", if kbps > n.upload_kbps { .Critical } else { .Warning },
-            .Network, "Streams exceed upload headroom",
-            "$kbps kbps total exceeds 80% of ${n.upload_kbps} kbps measured upload ($safe kbps).", move edit)
+            .Network, "Bitrate over upload speed",
+            "Your stream uses more than your measured upload can safely hold.", move edit)
     }
     let unstable = n.jitter_ms >= 20 || n.loss_permille > 0
     if n.wifi && (unstable || live) {
         advise(mut r, "net.wifi_instability", "network", if unstable { .Warning } else { .Suggestion },
-            .Network, "Wireless delivery can vary",
-            "Wi-Fi jitter is ${n.jitter_ms} ms with ${tenths(n.loss_permille.to_u64())}% loss at $kbps kbps.",
-            option("Prefer Ethernet", "Requires a wired connection.", .PreferWired))
+            .Network, "Unstable Wi-Fi",
+            "A wired connection is steadier for streaming.",
+            advice_option("Use Ethernet", "Requires a wired connection.", "Connect an Ethernet cable instead of Wi-Fi.", .PreferWired))
     }
     if n.loss_permille > 5 || (n.baseline_ms > 0 && n.rtt_ms > n.baseline_ms.saturating_mul(3)) {
         let actions: Vec<FixOption> = []
-        if n.wifi { actions.push(option("Prefer Ethernet", "Requires a wired connection.", .PreferWired)) }
-        finding(mut r, "net.packet_loss_or_bufferbloat", "network", .Warning, .Network, "Packets are lost or delayed",
-            "${tenths(n.loss_permille.to_u64())}% loss. Round trip: ${n.rtt_ms} ms against ${n.baseline_ms} ms baseline.",
+        if n.wifi { actions.push(advice_option("Use Ethernet", "Requires a wired connection.", "Connect an Ethernet cable instead of Wi-Fi.", .PreferWired)) }
+        finding(mut r, "net.packet_loss_or_bufferbloat", "network", .Warning, .Network, "Connection dropping packets",
+            "Data is being lost or delayed on the way to the stream.",
             Impact {}, move actions)
     }
 }
@@ -89,10 +92,11 @@ test "disk minutes and 70 percent write threshold include every ISO and audio tr
 
 test "FAT32 requires a sub-4-GiB part; long takes and synced paths" {
     let s = studio_setup()
-    s.storage = Storage { fat32: true, rollover_bytes: 4294967296, path: .Synced }
+    s.storage = Storage { fat32: true, rollover_bytes: 4294967000, path: .Synced }
     assert converges(s, "storage.fat32_limit")
     assert has(analyze(s, Options {}), "storage.network_or_cloud_sync")
     s.storage = Storage { planned_minutes: 120, path: .Network }
+    assert !has(analyze(s, Options {}), "storage.no_rollover_long_take")
     assert converges(s, "storage.no_rollover_long_take")
     assert has(analyze(s, Options {}), "storage.network_or_cloud_sync")
 }

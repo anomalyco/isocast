@@ -1,20 +1,807 @@
-/// State and wiring for setup advice.
+/// State, RPC wiring, dock view and real-output rows for setup advice.
 namespace isocast_ui
 
-pub struct AdviceState { pub note: str = "" }
-pub enum AdviceMsg { Open(str) }
-
-priv fn advice_update(mut m: Model, mut _out: Vec<Cmd>, move msg: AdviceMsg) {
-    match move msg { .Open(x) => m.advicex.note = x }
+pub struct AdviceState {
+    pub api: bool = false,
+    pub loaded: bool = false,
+    pub loading: bool = false,
+    pub failed: str = "",
+    pub busy_key: str = "",
+    pub busy_option: u64 = 0,
+    pub busy_label: str = "",
+    pub busy_id: u64 = 0,
+    pub can_undo: bool = false,
+    pub undo_id: str = "",
+    pub undo_label: str = "",
+    pub dismissed_count: u64 = 0,
+    pub sleep_inhibited: bool = false,
+    pub sleep_error: str = "",
+    pub note: str = "",
 }
+
+pub enum AdviceMsg { Open(str), Refresh, Undo, Restore(str), RestoreAll }
+
+pub struct AdviceOutputRow { pub name: str, pub details: Vec<str> }
+
+priv fn advice_clear_busy(mut m: Model) {
+    m.advicex.busy_key = ""
+    m.advicex.busy_option = 0
+    m.advicex.busy_label = ""
+    m.advicex.busy_id = 0
+}
+
+priv fn advice_ask(mut m: Model, mut out: Vec<Cmd>) {
+    if !(m.mode is .Live) || !m.advicex.api || !m.ready() { return }
+    if asked(m, "advice_list") { return }
+    if !m.advicex.loaded { m.advicex.loading = true }
+    call(mut m, mut out, "advice_list", no_params())
+}
+
+priv fn advice_update(mut m: Model, mut out: Vec<Cmd>, move msg: AdviceMsg) {
+    match move msg {
+        .Open(x) => m.advicex.note = x,
+        .Refresh => {
+            m.advicex.failed = ""
+            if m.mode is .Live && m.advicex.api { advice_ask(mut m, mut out) }
+            else { refresh_advisor(mut m) }
+        },
+        .Undo => advice_undo_last(mut m, mut out),
+        .Restore(key) => {
+            if m.mode is .Live && m.advicex.api {
+                if !m.ready() || !m.advicex.busy_key.is_empty() { return }
+                m.advicex.busy_key = "restore"
+                m.advicex.failed = ""
+                let id = m.next_id
+                call(mut m, mut out, "advice_restore", jo([("key", js(key))]))
+                m.advicex.busy_id = id
+            } else {
+                m.dismissed.retain { k => k != key }
+                refresh_advisor(mut m)
+            }
+        },
+        .RestoreAll => {
+            if m.mode is .Live && m.advicex.api {
+                if !m.ready() || !m.advicex.busy_key.is_empty() { return }
+                m.advicex.busy_key = "restore"
+                m.advicex.failed = ""
+                let id = m.next_id
+                call(mut m, mut out, "advice_restore", jo([("all", jn(true))]))
+                m.advicex.busy_id = id
+            } else {
+                m.dismissed.clear()
+                refresh_advisor(mut m)
+            }
+        },
+    }
+}
+
+priv fn advice_apply_fix(mut m: Model, mut out: Vec<Cmd>, key: str, option: u64) {
+    let .Some(i) = m.findings.find_index { f => isocast.advisor.finding_key(f) == key } else { return }
+    if option >= m.findings[i].fixes.len() { return }
+    let choice = m.findings[i].fixes[option].clone()
+    if !choice.applicable {
+        let why = if choice.reason.is_empty() { "${tidy(choice.label)} needs a change outside Isocast" } else { choice.reason.clone() }
+        if m.tree().shows(.Advisor) { m.advicex.failed = why } else { board_brief_note(mut m, why) }
+        return
+    }
+    if m.mode is .Live {
+        if !m.advicex.busy_key.is_empty() { return }
+        if m.advicex.api {
+            if editing(m) { board_brief_note(mut m, "Wait for the current edit to finish"); return }
+            m.advicex.busy_key = key.clone()
+            m.advicex.busy_option = option
+            m.advicex.busy_label = choice.label.clone()
+            m.advicex.failed = ""
+            let id = m.next_id
+            call(mut m, mut out, "advice_apply", jo([
+                ("key", js(key)), ("option", jn(option)), ("revision", jn(m.revision)),
+                ("message", js("Advisor: ${choice.label}")),
+            ]))
+            m.advicex.busy_id = id
+            return
+        }
+        // Fallback for an older engine without advice_apply: only send real
+        // engine-honoured fields, and wait for the apply reply before saying Applied.
+        let .Some(p) = fix_patch(m, choice.fix) else {
+            board_brief_note(mut m, "${tidy(choice.label)} needs a newer engine or a manual change")
+            return
+        }
+        m.advicex.busy_key = key.clone()
+        m.advicex.busy_option = option
+        m.advicex.busy_label = choice.label.clone()
+        m.advicex.failed = ""
+        patch(mut m, mut out, p, "Advisor: ${choice.label}")
+        return
+    }
+    remember(mut m)
+    match isocast.advisor.apply(mut m.setup, choice.fix) {
+        .Applied => {
+            m.note = "Applied: ${tidy(choice.label)}"
+            m.advicex.can_undo = true
+            m.advicex.undo_label = choice.label.clone()
+        },
+        .NeedsControl => m.note = "${tidy(choice.label)} needs a change outside Isocast",
+        .Stale => m.note = "That fix no longer matches the setup",
+    }
+    refresh_advisor(mut m)
+}
+
+priv fn advice_dismiss_key(mut m: Model, mut out: Vec<Cmd>, key: str) {
+    if m.mode is .Live && m.advicex.api {
+        if !m.advicex.busy_key.is_empty() { return }
+        m.advicex.busy_key = "dismiss:$key"
+        m.advicex.failed = ""
+        let id = m.next_id
+        call(mut m, mut out, "advice_dismiss", jo([("key", js(key))]))
+        m.advicex.busy_id = id
+        return
+    }
+    if !m.dismissed.contains(key) { m.dismissed.push(key.clone()) }
+    refresh_advisor(mut m)
+}
+
+priv fn advice_undo_last(mut m: Model, mut out: Vec<Cmd>) {
+    if m.mode is .Demo {
+        if !m.advicex.can_undo { return }
+        undo(mut m, mut out)
+        m.advicex.can_undo = false
+        m.advicex.undo_label = ""
+        return
+    }
+    if !m.ready() || !m.advicex.api || !m.advicex.can_undo || !m.advicex.busy_key.is_empty() { return }
+    if editing(m) { board_brief_note(mut m, "Wait for the current edit to finish"); return }
+    let label = m.advicex.undo_label.clone()
+    let uid = m.advicex.undo_id.clone()
+    m.advicex.busy_key = "undo"
+    m.advicex.busy_label = label.clone()
+    m.advicex.failed = ""
+    let id = m.next_id
+    call(mut m, mut out, "advice_undo", jo([
+        ("id", js(uid)), ("revision", jn(m.revision)),
+        ("message", js("Undo advisor: $label")),
+    ]))
+    m.advicex.busy_id = id
+}
+
+priv fn advice_parse_severity(s: str) -> isocast.advisor.Severity {
+    match std.text.ascii_lower_str(s) { "critical" => .Critical, "warning" => .Warning, _ => .Suggestion }
+}
+
+priv fn advice_parse_category(s: str) -> isocast.advisor.Category {
+    match std.text.ascii_lower_str(s) {
+        "canvas" => .Canvas, "encoding" => .Encoding, "color" => .Color,
+        "pacing" => .Pacing, "audio" => .Audio, "storage" => .Storage,
+        "network" => .Network, "load" => .Load, _ => .Projection,
+    }
+}
+
+priv fn advice_parse_report(mut m: Model, result: std.json.Value) {
+    let list: Vec<isocast.advisor.Finding> = []
+    for row in isocast.proto.items(isocast.proto.get(result, "findings")) {
+        if isocast.proto.flag(row, "dismissed", false) { continue }
+        let fixes: Vec<isocast.advisor.FixOption> = []
+        for fx in isocast.proto.items(isocast.proto.get(row, "fixes")) {
+            let fix_raw = isocast.proto.get(fx, "fix").encode()
+            let fix = std.json.decode<isocast.advisor.Fix>(fix_raw) ?? isocast.advisor.Fix.PreferWired
+            let imp_raw = isocast.proto.get(fx, "impact").encode()
+            let imp = std.json.decode<isocast.advisor.Impact>(imp_raw) ?? isocast.advisor.Impact {}
+            fixes.push(isocast.advisor.FixOption {
+                label: isocast.proto.text(fx, "label", ""),
+                tradeoff: isocast.proto.text(fx, "tradeoff", ""),
+                fix, impact: imp,
+                applicable: isocast.proto.flag(fx, "applicable", false),
+                reason: isocast.proto.text(fx, "reason", ""),
+            })
+        }
+        let imp = std.json.decode<isocast.advisor.Impact>(isocast.proto.get(row, "impact").encode()) ?? isocast.advisor.Impact {}
+        list.push(isocast.advisor.Finding {
+            id: isocast.proto.text(row, "id", ""),
+            subject_id: isocast.proto.text(row, "subject_id", ""),
+            severity: advice_parse_severity(isocast.proto.text(row, "severity", "suggestion")),
+            category: advice_parse_category(isocast.proto.text(row, "category", "canvas")),
+            title: isocast.proto.text(row, "title", ""),
+            why: isocast.proto.text(row, "why", ""),
+            impact: imp, fixes,
+            score: std.num.min(isocast.proto.number(row, "score", 0), std.u32.MAX.to_u64()).to_u32(),
+        })
+    }
+    m.findings = list
+    m.dismissed = isocast.proto.strings(isocast.proto.get(result, "dismissed"))
+    m.advicex.dismissed_count = isocast.proto.number(result, "dismissed_count", 0)
+    m.advicex.can_undo = isocast.proto.flag(result, "can_undo", false)
+    let last = isocast.proto.get(result, "last_applied")
+    if m.advicex.can_undo && last.is_object() {
+        m.advicex.undo_id = isocast.proto.text(last, "id", "")
+        m.advicex.undo_label = isocast.proto.text(last, "label", "")
+    } else {
+        m.advicex.undo_id = ""
+        m.advicex.undo_label = ""
+    }
+    m.advicex.sleep_inhibited = isocast.proto.flag(result, "sleep_inhibited", false)
+    m.advicex.sleep_error = isocast.proto.text(result, "sleep_error", "")
+    m.advicex.loaded = true
+    m.advicex.loading = false
+}
+
+priv fn advice_err_text(method: str, err: std.json.Value) -> str {
+    let why = std.text.ascii_lower_str(isocast.proto.text(err, "message", ""))
+    let code = isocast.proto.get(err, "code").as_i64() ?? 0
+    if why.contains("stop outputs before") { return "Stop recording and streaming first" }
+    if why.contains("local viewer") || why.contains("local person") { return "Only available on this computer" }
+    if why.contains("no longer active") { return "Already resolved" }
+    if why.contains("setup changed") || why.contains("revision") || why.contains("conflict") { return "Setup changed. Try again." }
+    if why.contains("cover") { return "Turn off Cover first" }
+    if why.contains("monitor-only") || why.contains("monitor_only") { return "Change this source in the mixer" }
+    if code == isocast.proto.NOT_PERMITTED || why.contains("permission") || why.contains("denied") { return "Not allowed" }
+    if method == "advice_list" { return "Couldn't load suggestions" }
+    if method == "advice_undo" { return "Couldn't undo that change" }
+    "Couldn't apply that change"
+}
+
 priv fn advice_sheet(_m: Model, mut v: ui.View<Msg>, p: Pal) { tray(mut v, p, 480.0, .Hug) { mut v => sheet_head(mut v, p, "") } }
+
 /// Sees every reply first. Return true only for calls this feature owns.
-priv fn advice_reply(mut _m: Model, mut _out: Vec<Cmd>, _id: u64, _method: str, _v: std.json.Value) -> bool { false }
+priv fn advice_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, method: str, v: std.json.Value) -> bool {
+    let err = isocast.proto.get(v, "error")
+    let result = isocast.proto.get(v, "result")
+    if !m.advicex.api && method == "apply" && !m.advicex.busy_key.is_empty() && m.advicex.busy_id == 0 {
+        let label = m.advicex.busy_label.clone()
+        advice_clear_busy(mut m)
+        if err.is_null() { board_brief_note(mut m, "Applied: ${tidy(label)}") }
+        else { m.advicex.failed = advice_err_text(method, err) }
+        return false
+    }
+    if method == "advice_list" {
+        m.advicex.loading = false
+        if !err.is_null() {
+            m.advicex.loaded = true
+            m.advicex.failed = advice_err_text(method, err)
+            return true
+        }
+        advice_parse_report(mut m, result)
+        return true
+    }
+    if method == "advice_apply" || method == "advice_undo" {
+        let label = m.advicex.busy_label.clone()
+        if m.advicex.busy_id == id || m.advicex.busy_id == 0 { advice_clear_busy(mut m) }
+        if !err.is_null() {
+            let said = advice_err_text(method, err)
+            m.advicex.failed = said.clone()
+            if !m.tree().shows(.Advisor) { board_brief_note(mut m, said) }
+            ask(mut m, mut out, "get")
+            advice_ask(mut m, mut out)
+            next_edit(mut m, mut out)
+            return true
+        }
+        m.advicex.failed = ""
+        m.revision = isocast.proto.number(result, "revision", m.revision)
+        m.redo_ids.clear()
+        let shown = isocast.proto.text(result, "label", label)
+        advice_parse_report(mut m, result)
+        board_brief_note(mut m, if method == "advice_apply" { "Applied: ${tidy(shown)}" } else { "Undone: ${tidy(shown)}" })
+        next_edit(mut m, mut out)
+        if !editing(m) { ask(mut m, mut out, "get") }
+        ask(mut m, mut out, "status")
+        return true
+    }
+    if method == "advice_dismiss" || method == "advice_restore" {
+        if m.advicex.busy_id == id || m.advicex.busy_id == 0 { advice_clear_busy(mut m) }
+        if !err.is_null() {
+            let said = advice_err_text(method, err)
+            m.advicex.failed = said.clone()
+            if !m.tree().shows(.Advisor) { board_brief_note(mut m, said) }
+            return true
+        }
+        m.advicex.failed = ""
+        advice_parse_report(mut m, result)
+        return true
+    }
+    if m.advicex.api && err.is_null() && !editing(m) &&
+        (method is "get" | "apply" | "template_apply" | "history_undo" | "history_restore" |
+            "init_setup" | "optimize" | "speed_test" | "library_switch" | "library_import_obs" |
+            "projector_open" | "projector_close" | "projector_set_policy" | "projector_place") {
+        advice_ask(mut m, mut out)
+    }
+    false
+}
+
 /// Sees every event first. Return true only for events this feature owns.
-priv fn advice_event(mut _m: Model, mut _out: Vec<Cmd>, _p: std.json.Value) -> bool { false }
-priv fn advice_hello(mut _m: Model, mut _out: Vec<Cmd>) { () }
-priv fn advice_timers(_m: Model, mut _out: Vec<(str, i64, Msg)>) { () }
-priv fn advice_screens(mut _out: Vec<(str, Model)>) { () }
+priv fn advice_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) -> bool {
+    let kind = isocast.proto.text(p, "type", "")
+    if kind == "advice_changed" {
+        advice_ask(mut m, mut out)
+        return true
+    }
+    if m.advicex.api && (kind is "setup_changed" | "projectors" | "recording_started" |
+        "recording_stopped" | "stream_started" | "stream_stopped" | "audio_alert") {
+        if !(kind == "setup_changed" && m.canvas.grip.is_some()) { advice_ask(mut m, mut out) }
+    }
+    false
+}
+
+priv fn advice_hello(mut m: Model, mut out: Vec<Cmd>) {
+    m.advicex = AdviceState { api: m.can("advice_list") }
+    if m.advicex.api {
+        m.findings = []
+        advice_ask(mut m, mut out)
+    }
+}
+
+priv fn advice_timers(m: Model, mut out: Vec<(str, i64, Msg)>) {
+    if m.mode is .Live && m.advicex.api && m.ready() && !m.hidden && m.tree().shows(.Advisor) {
+        out.push(("advice", 5000, .AdviceX(.Refresh)))
+    }
+}
+
 /// Fields and chosen files addressed "advicex:...".
 priv fn advice_put(mut _m: Model, mut _out: Vec<Cmd>, _rest: str, _value: std.json.Value) { () }
 priv fn advice_choices(_m: Model, _rest: str) -> Vec<Choice> { [] }
+
+/// Draws the Advisor dock. Keeps `findings.index(i).index(j).apply` for applicable fixes.
+priv fn advice_dock(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let busy = m.advicex.busy_key
+    let idle = m.ready() && busy.is_empty()
+    let hidden = if m.mode is .Live && m.advicex.api { m.advicex.dismissed_count } else { m.dismissed.len() }
+    v.scroll("findings", ui.Box { h: .Fill }) { mut v =>
+        if !m.advicex.failed.is_empty() {
+            v.row("error", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+                fill_text(mut v, "t", m.advicex.failed, small(), p.red_ink)
+                button(mut v, p, "retry", "Retry", .Quiet, .Hug, 20.0, idle, .AdviceX(.Refresh))
+            }
+            hairline(mut v, "sep-err", p.line)
+        }
+        if m.advicex.can_undo && !m.advicex.undo_label.is_empty() {
+            let undoing = busy == "undo"
+            v.row("undo", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+                fill_text(mut v, "t", "Applied: ${tidy(m.advicex.undo_label)}", small(), p.dim)
+                button(mut v, p, "btn", if undoing { "Undoing\u{2026}" } else { "Undo" }, .Quiet, .Hug, 20.0, idle, .AdviceX(.Undo))
+            }
+            hairline(mut v, "sep-undo", p.line)
+        }
+        if m.findings.is_empty() {
+            let empty = if m.mode is .Live && !m.ready() && !m.advicex.loaded {
+                if m.engine is .Down { "The engine is offline" } else { "Checking setup\u{2026}" }
+            } else if m.mode is .Live && m.advicex.api && !m.advicex.loaded {
+                "Checking setup\u{2026}"
+            } else {
+                "Nothing to fix"
+            }
+            v.row("none", ui.Box { h: .Fixed { pt: ROW }, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                fill_text(mut v, "t", empty, body(), p.faint)
+            }
+        }
+        for i in 0..m.findings.len() {
+            let f = m.findings[i]
+            let key = m.finding_key(i)
+            if i > 0 { hairline(mut v, "sep$i", p.line) }
+            v.col_ix(i, ui.Box { gap: 4.0, pad: ui.Insets.xy(12.0, 10.0) }) { mut v =>
+                v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    fill_text(mut v, "title", tidy(f.title), strong(), p.ink)
+                    if f.impact.percent_reduction is .Some(pct) && pct > 0 {
+                        say(mut v, "impact", "\u{2212}$pct%", strong(), p.green_ink)
+                    }
+                }
+                if !f.why.is_empty() { fill_text(mut v, "why", tidy(f.why), small(), p.dim) }
+                let hiding = busy == "dismiss:$key"
+                let dismiss_label = if hiding { "Hiding\u{2026}" } else { "Dismiss" }
+                let inline_dismiss = !f.fixes.is_empty() && f.fixes[f.fixes.len() - 1].applicable
+                for j in 0..f.fixes.len() {
+                    let x = f.fixes[j]
+                    if x.applicable {
+                        let applying = busy == key && m.advicex.busy_option == j
+                        let text = if applying { "Applying\u{2026}" } else { tidy(x.label) }
+                        v.row_ix(j, ui.Box { align: .Center, gap: 6.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                            let tone: Tone = if j == 0 && idle && !applying { .Solid } else { .Plain }
+                            button(mut v, p, "apply", text, tone, .Hug, 22.0, idle, .Fix { key: key.clone(), option: j })
+                            if inline_dismiss && j + 1 == f.fixes.len() {
+                                button(mut v, p, "dismiss", dismiss_label, .Quiet, .Hug, 22.0, idle, .Dismiss(key.clone()))
+                            }
+                        }
+                    } else {
+                        let detail = if !x.reason.is_empty() { x.reason.clone() } else { x.label.clone() }
+                        v.col_ix(j, ui.Box { pad: ui.Insets { top: 2.0 } }) { mut v =>
+                            if !detail.is_empty() { fill_text(mut v, "reason", tidy(detail), small(), p.faint) }
+                        }
+                    }
+                }
+                if !inline_dismiss {
+                    v.row("foot", ui.Box { pad: ui.Insets { top: 2.0 } }) { mut v =>
+                        button(mut v, p, "dismiss", dismiss_label, .Quiet, .Hug, 20.0, idle, .Dismiss(key.clone()))
+                    }
+                }
+            }
+        }
+        if hidden > 0 {
+            hairline(mut v, "sep-dismissed", p.line)
+            v.row("dismissed", ui.Box { h: .Fixed { pt: ROW }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                fill_text(mut v, "t", "$hidden dismissed", small(), p.faint)
+                button(mut v, p, "restore", if busy == "restore" { "Restoring\u{2026}" } else { "Restore" }, .Quiet, .Hug, 20.0, idle, .AdviceX(.RestoreAll))
+            }
+        }
+    }
+}
+
+priv fn advice_service_label(service: str) -> str {
+    match service {
+        "twitch" => "Twitch", "youtube" => "YouTube",
+        "facebook" => "Facebook", "kick" => "Kick", _ => "Custom",
+    }
+}
+
+priv fn advice_stream_state(m: Model, canvas_id: str, dest_id: str) -> str {
+    let rows = if canvas_id == "main" {
+        isocast.proto.items(isocast.proto.get(m.status_raw, "streams"))
+    } else {
+        let found = isocast.proto.items(isocast.proto.get(m.status_raw, "canvases")).find { c => isocast.proto.text(c, "id", "") == canvas_id }
+        if found is .Some(c) { isocast.proto.items(isocast.proto.get(c, "streams")) } else { [] }
+    }
+    for r in rows {
+        if isocast.proto.text(r, "id", "main") == dest_id {
+            return match isocast.proto.text(r, "state", "") {
+                "live" => "Live", "connecting" => "Connecting", "reconnecting" => "Reconnecting",
+                "failed" => "Failed", "stopping" => "Stopping", _ => "",
+            }
+        }
+    }
+    ""
+}
+
+priv fn advice_stream_details(m: Model) -> Vec<str> {
+    if m.mode is .Demo { return [stream_detail(m)] }
+    let st = isocast.proto.get(m.raw, "stream")
+    if !st.is_object() { return ["Not configured"] }
+    let main_on = isocast.proto.flag(st, "enabled", true)
+    let dests = isocast.proto.items(isocast.proto.get(st, "destinations"))
+    let any_dest = dests.any { d => isocast.proto.flag(d, "enabled", true) }
+    if !main_on && !any_dest { return ["Off"] }
+    if !main_on { return ["Destinations only"] }
+    let c = isocast.proto.get(m.raw, "canvas")
+    let w = isocast.proto.dimension(st, "width", isocast.proto.dimension(c, "width", 1920))
+    let h = isocast.proto.dimension(st, "height", isocast.proto.dimension(c, "height", 1080))
+    let svc = advice_service_label(isocast.proto.text(st, "service", "custom"))
+    let server = isocast.proto.text(st, "server", "")
+    let label = if svc == "Custom" && server.starts_with("srt://") { "SRT" } else { svc }
+    let kbps = if m.on_air() && m.stats.kbps is .Some(k) { k.to_u64() } else { isocast.proto.number(st, "video_bitrate_kbps", 6000) }
+    ["$label \u{00b7} $w\u{00d7}$h \u{00b7} ${grouped(kbps)} kb/s", "$label \u{00b7} ${h}p", label]
+}
+
+priv fn advice_recording_details(m: Model) -> Vec<str> {
+    if m.mode is .Live && m.raw.is_object() {
+        let prog = isocast.proto.get(isocast.proto.get(m.raw, "recording"), "program")
+        if prog.is_object() && !isocast.proto.flag(prog, "enabled", true) { return ["Off"] }
+    }
+    let isos = if m.isos == 0 { "" } else if m.isos == 1 { "1 ISO" } else { "${m.isos} ISOs" }
+    let end = if isos.is_empty() { "" } else { " \u{00b7} $isos" }
+    let out: Vec<str> = []
+    for o in m.setup.outputs {
+        if o.kind is .Recording && o.video.width > 0 {
+            let size = "${o.video.width}\u{00d7}${o.video.height} \u{00b7} ${codec_label(o.video.codec)}"
+            let depth = if o.video.bit_depth >= 10 { " ${o.video.bit_depth}-bit" } else { "" }
+            out.push("$size$depth$end")
+            out.push("$size$end")
+            out.push("${o.video.height}p$end")
+            break
+        }
+    }
+    out.push(if isos.is_empty() { "Program recording" } else { isos })
+    out
+}
+
+priv fn advice_codec_text(name: str) -> str {
+    match name {
+        "h264" => "H.264", "hevc" => "HEVC", "av1" => "AV1",
+        _ => if name.starts_with("prores") { "ProRes" } else { name.clone() },
+    }
+}
+
+priv fn advice_extra_outputs(m: Model) -> Vec<AdviceOutputRow> {
+    if !(m.mode is .Live) || !m.raw.is_object() { return [] }
+    let out: Vec<AdviceOutputRow> = []
+    let c = isocast.proto.get(m.raw, "canvas")
+    let cw = isocast.proto.dimension(c, "width", 1920)
+    let ch = isocast.proto.dimension(c, "height", 1080)
+    let st = isocast.proto.get(m.raw, "stream")
+    if st.is_object() {
+        let base_w = isocast.proto.dimension(st, "width", cw)
+        let base_h = isocast.proto.dimension(st, "height", ch)
+        let base_k = isocast.proto.number(st, "video_bitrate_kbps", 6000)
+        let seen_names: Vec<str> = []
+        for d in isocast.proto.items(isocast.proto.get(st, "destinations")) {
+            if !isocast.proto.flag(d, "enabled", true) { continue }
+            let id = isocast.proto.text(d, "id", "")
+            if id.is_empty() { continue }
+            let svc = advice_service_label(isocast.proto.text(d, "service", isocast.proto.text(st, "service", "custom")))
+            let custom = isocast.proto.text(d, "name", "")
+            let base_name = if !custom.is_empty() { custom } else { svc }
+            let count = 1u64
+            for prev in seen_names { if prev == base_name { count += 1 } }
+            seen_names.push(base_name.clone())
+            let name = if count > 1 { "$base_name $count" } else { base_name }
+            let w = isocast.proto.dimension(d, "width", base_w)
+            let h = isocast.proto.dimension(d, "height", base_h)
+            let k = isocast.proto.number(d, "video_bitrate_kbps", base_k)
+            let state = advice_stream_state(m, "main", id)
+            let tail = if state.is_empty() { "${grouped(k)} kb/s" } else { state.clone() }
+            out.push(AdviceOutputRow {
+                name,
+                details: ["$w\u{00d7}$h \u{00b7} $tail", "${h}p \u{00b7} $tail", tail],
+            })
+        }
+    }
+    let rec = isocast.proto.get(m.raw, "recording")
+    let base_codec = isocast.proto.text(isocast.proto.get(isocast.proto.get(rec, "program"), "encoder"), "codec", "h264")
+    let extras: Vec<(str, std.json.Value)> = []
+    let vert = isocast.proto.get(m.raw, "vertical")
+    if vert.is_object() { extras.push(("vertical", vert)) }
+    for row in move isocast.proto.items(isocast.proto.get(m.raw, "canvases")) {
+        let id = isocast.proto.text(row, "id", "")
+        if !id.is_empty() { extras.push((id, move row)) }
+    }
+    for (id, row) in extras {
+        let label = isocast.proto.text(row, "name", title_case(id))
+        let ew = isocast.proto.dimension(row, "width", cw)
+        let eh = isocast.proto.dimension(row, "height", ch)
+        let er = isocast.proto.get(row, "recording")
+        if er.is_object() && isocast.proto.flag(er, "enabled", true) {
+            let rw = isocast.proto.dimension(er, "width", ew)
+            let rh = isocast.proto.dimension(er, "height", eh)
+            let codec = advice_codec_text(isocast.proto.text(isocast.proto.get(er, "encoder"), "codec", base_codec))
+            out.push(AdviceOutputRow {
+                name: "$label recording",
+                details: ["$rw\u{00d7}$rh \u{00b7} $codec", "$rw\u{00d7}$rh"],
+            })
+        }
+        let es = isocast.proto.get(row, "stream")
+        if es.is_object() && isocast.proto.flag(es, "enabled", true) {
+            let sw = isocast.proto.dimension(es, "width", ew)
+            let sh = isocast.proto.dimension(es, "height", eh)
+            let svc = advice_service_label(isocast.proto.text(es, "service", "custom"))
+            let state = advice_stream_state(m, id, "main")
+            let tail = if state.is_empty() { "$sw\u{00d7}$sh" } else { "$state \u{00b7} $sw\u{00d7}$sh" }
+            out.push(AdviceOutputRow {
+                name: "$label stream",
+                details: ["$svc \u{00b7} $tail", svc],
+            })
+        }
+    }
+    let iso = isocast.proto.get(rec, "iso")
+    let iso_on = isocast.proto.flag(iso, "enabled", false)
+    let iso_ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
+    let iso_count = 0u64
+    for src in isocast.proto.items(isocast.proto.get(m.raw, "sources")) {
+        if !isocast.proto.flag(src, "enabled", true) { continue }
+        let id = isocast.proto.text(src, "id", "")
+        if isocast.proto.flag(src, "iso", false) || (iso_on && iso_ids.contains(id)) { iso_count += 1 }
+    }
+    let prog_on = isocast.proto.flag(isocast.proto.get(rec, "program"), "enabled", true)
+    if iso_count > 0 && !prog_on {
+        let word = if iso_count == 1 { "1 source file" } else { "$iso_count source files" }
+        out.push(AdviceOutputRow { name: "ISO recording", details: [word] })
+    }
+    if m.replay_running || isocast.proto.get(rec, "replay").is_object() {
+        out.push(AdviceOutputRow { name: "Replay buffer", details: [if m.replay_running { "Running" } else { "Ready" }] })
+    }
+    let vcam = if isocast.proto.get(m.status_raw, "virtual_camera").is_object() {
+        isocast.proto.get(m.status_raw, "virtual_camera")
+    } else { m.told("virtual_camera_status") }
+    if isocast.proto.text(vcam, "state", "") == "running" {
+        out.push(AdviceOutputRow { name: "Virtual camera", details: ["Running"] })
+    }
+    out
+}
+
+priv fn advice_projector_name(m: Model, row: std.json.Value) -> str {
+    let view = isocast.proto.text(row, "view", "program")
+    if view == "scene" {
+        let sid = isocast.proto.text(row, "scene", "")
+        if m.find_scene(sid).is_none() { return "Scene Projector" }
+    } else if view == "source" {
+        let sid = isocast.proto.text(row, "source", "")
+        if m.find_source(sid).is_none() { return "Source Projector" }
+    }
+    projector_label(m, row)
+}
+
+priv fn advice_projector_detail(m: Model, row: std.json.Value) -> str {
+    let shown = isocast.proto.flag(row, "shown", false)
+    let pl = isocast.proto.get(row, "placement")
+    let full = isocast.proto.flag(pl, "fullscreen", false)
+    let disp_id = isocast.proto.text(pl, "display", "")
+    let disp_name = ""
+    if !disp_id.is_empty() {
+        for d in m.projector_displays {
+            if isocast.proto.text(d, "id", "") == disp_id {
+                disp_name = isocast.proto.text(d, "name", "")
+                break
+            }
+        }
+    }
+    let base = if !shown { "Opening\u{2026}" }
+        else if full && !disp_name.is_empty() { "Full screen \u{00b7} $disp_name" }
+        else if full { "Full screen" }
+        else { "Window" }
+    let mode = isocast.proto.text(row, "mode", "live")
+    if mode != "live" && !mode.is_empty() { "$base \u{00b7} ${title_case(mode)}" } else { base }
+}
+
+priv fn advice_sample_live() -> Model {
+    let m = after([.Advisor])
+    m.mode = .Live
+    m.connected = true
+    m.engine = .Up
+    m.caps = ["advice_list", "advice_apply", "advice_undo", "advice_dismiss", "advice_restore",
+        "projector_list", "projector_set_mode", "projector_set_policy"]
+    m.projector_api = true
+    m.advicex = AdviceState {
+        api: true, loaded: true, can_undo: true, undo_id: "advice-1",
+        undo_label: "Add limiter", dismissed_count: 1,
+    }
+    let rep = isocast.proto.parse_json(r#"{
+        "revision": 4,
+        "dismissed": ["encode.cbr_recording@program"],
+        "dismissed_count": 1,
+        "can_undo": true,
+        "last_applied": {"id": "advice-1", "key": "audio.missing_limiter@program", "label": "Add limiter", "kind": "setup", "revision": 4},
+        "findings": [
+            {
+                "key": "canvas.oversized@main", "id": "canvas.oversized", "subject_id": "main",
+                "severity": "warning", "category": "canvas",
+                "title": "Canvas larger than output",
+                "why": "Matching 1080p cuts render work by 75%.",
+                "impact": {"pixels_per_sec_saved": 373248000, "vram_bytes_saved": 24883200, "bitrate_kbps_delta": 0, "disk_mb_per_min_delta": 0, "est_minutes_remaining": null, "percent_reduction": 75},
+                "score": 2039812, "dismissed": false,
+                "fixes": [
+                    {"option": 0, "label": "Use 1080p", "tradeoff": "Resizes the canvas.", "applicable": true, "reason": "", "impact": {}, "fix": {"SetCanvasSize": {"canvas_id": "main", "width": 1920, "height": 1080}}}
+                ]
+            },
+            {
+                "key": "storage.network_or_cloud_sync@storage", "id": "storage.network_or_cloud_sync", "subject_id": "storage",
+                "severity": "warning", "category": "storage",
+                "title": "Cloud folder can stall",
+                "why": "Syncing or network delays can interrupt recording.",
+                "impact": {}, "score": 2000000, "dismissed": false,
+                "fixes": [
+                    {"option": 0, "label": "Choose a local folder", "tradeoff": "Applies to the next recording.", "applicable": false, "reason": "Choose another recording folder in Settings.", "impact": {}, "fix": "PreferWired"}
+                ]
+            }
+        ]
+    }"#) ?? std.json.Value.Null
+    advice_parse_report(mut m, rep)
+    m
+}
+
+priv fn advice_screens(mut out: Vec<(str, Model)>) {
+    let live = advice_sample_live()
+    out.push(("advice-live", live.clone()))
+    let day = live.clone()
+    day.desk.daylight = true
+    out.push(("advice-live-daylight", move day))
+    let applying = live.clone()
+    applying.advicex.busy_key = "canvas.oversized@main"
+    applying.advicex.busy_option = 0
+    applying.advicex.busy_label = "Use 1080p"
+    out.push(("advice-applying", move applying))
+    let err = live.clone()
+    err.advicex.failed = "Stop recording and streaming first"
+    out.push(("advice-error", move err))
+    let loading = advice_sample_live()
+    loading.findings = []
+    loading.advicex = AdviceState { api: true, loaded: false, loading: true }
+    out.push(("advice-loading", move loading))
+    let empty = advice_sample_live()
+    empty.findings = []
+    empty.advicex.can_undo = false
+    empty.advicex.undo_label = ""
+    empty.advicex.dismissed_count = 2
+    out.push(("advice-empty", move empty))
+    let outs = after([.Outputs])
+    outs.mode = .Live
+    outs.connected = true
+    outs.engine = .Up
+    outs.accounts = []
+    outs.projector_api = true
+    outs.caps = ["projector_list", "projector_set_mode", "projector_set_policy"]
+    let setup = isocast.proto.parse_json(r#"{
+        "version": 1, "name": "Live Show",
+        "canvas": {"width": 1920, "height": 1080, "fps": 60},
+        "vertical": {"width": 1080, "height": 1920, "fps": 60, "recording": {"enabled": true, "encoder": {"codec": "hevc"}}},
+        "recording": {"folder": "/srv/takes", "program": {"enabled": true, "encoder": {"codec": "hevc", "bit_depth": 10}}, "iso": {"enabled": true, "sources": ["cam"]}},
+        "stream": {"service": "twitch", "width": 1920, "height": 1080, "video_bitrate_kbps": 6000, "destinations": [{"id": "yt", "service": "youtube", "video_bitrate_kbps": 9000}]},
+        "display_outputs": [{"canvas_id": "ghost", "key_fill": "KeyAlpha", "confidence": true}],
+        "sources": [{"id": "cam", "kind": "camera", "name": "Camera"}],
+        "scenes": [{"id": "main", "name": "Main", "items": [{"source": "cam"}]}]
+    }"#) ?? std.json.Value.Null
+    outs.projectors = [
+        jo([("id", js("projector-1")), ("view", js("program")), ("canvas", js("main")), ("shown", jn(true)), ("mode", js("live")), ("keep_running_when_hidden", jn(true)), ("placement", jo([("fullscreen", jn(false))]))]),
+        jo([("id", js("projector-2")), ("view", js("multiview")), ("canvas", js("main")), ("layout", js("2x2")), ("shown", jn(true)), ("mode", js("live")), ("keep_running_when_hidden", jn(true)), ("placement", jo([("fullscreen", jn(true)), ("display", js("d2"))]))]),
+    ]
+    outs.projector_displays = [jo([("id", js("d2")), ("name", js("Stage Display"))])]
+    outs.advicex = AdviceState { api: true, loaded: true }
+    outs.findings = []
+    apply_setup(mut outs, setup)
+    outs.program = "main"
+    out.push(("outputs-live", outs.clone()))
+    let outs_day = outs.clone()
+    outs_day.desk.daylight = true
+    out.push(("outputs-live-daylight", move outs_day))
+    let tall_adv = advice_sample_live()
+    let _ = update(mut tall_adv, .Desk(.Add { spot: Target { pane: Dock.Program.ix(), zone: .Right }, hang: .None }))
+    let _ = update(mut tall_adv, .Desk(.Pick { dock: .Advisor, share: 0.28 }))
+    out.push(("advice-tall", move tall_adv))
+    let tall_out = outs.clone()
+    let _ = update(mut tall_out, .Desk(.Add { spot: Target { pane: Dock.Program.ix(), zone: .Right }, hang: .None }))
+    let _ = update(mut tall_out, .Desk(.Pick { dock: .Outputs, share: 0.28 }))
+    out.push(("outputs-tall", move tall_out))
+}
+
+test "live advisor waits for engine acceptance, surfaces errors, omits Apply on advice-only, and undoes" {
+    let m = advice_sample_live()
+    m.revision = 4
+    m.note = ""
+    // Advice-only fix never sends an RPC or claims Applied.
+    let no = update(mut m, .Fix { key: "storage.network_or_cloud_sync@storage", option: 0 })
+    assert no.is_empty() && !m.note.starts_with("Applied")
+    // Applicable fix sends advice_apply and waits for the reply before saying Applied.
+    let ask1 = update(mut m, .Fix { key: "canvas.oversized@main", option: 0 })
+    assert ask1.len() == 1 && m.pending[0].method == "advice_apply"
+    assert !m.note.starts_with("Applied") && m.advicex.busy_key == "canvas.oversized@main"
+    let id1 = m.pending[0].id
+    // Engine refusal never says Applied and keeps the error visible.
+    let _ = update(mut m, .Reply("{\"id\":$id1,\"error\":{\"code\":-32001,\"message\":\"advice_apply: stop outputs before changing setup\"}}"))
+    assert !m.note.starts_with("Applied") && m.advicex.busy_key.is_empty()
+    assert m.advicex.failed == "Stop recording and streaming first"
+    // Engine acceptance says Applied and enables Undo.
+    m.pending.clear()
+    let ask2 = update(mut m, .Fix { key: "canvas.oversized@main", option: 0 })
+    assert ask2.len() == 1
+    let id2 = m.pending[0].id
+    let _ = update(mut m, .Reply("{\"id\":$id2,\"result\":{\"applied\":true,\"label\":\"Set canvas to 1920x1080\",\"revision\":5,\"findings\":[],\"dismissed\":[],\"dismissed_count\":0,\"can_undo\":true,\"last_applied\":{\"id\":\"advice-2\",\"label\":\"Set canvas to 1920x1080\"}}}"))
+    assert m.note == "Applied: Set canvas to 1920x1080" && m.revision == 5 && m.findings.is_empty()
+    assert m.advicex.failed.is_empty() && m.advicex.can_undo && m.advicex.undo_id == "advice-2"
+    // Undo sends advice_undo with the returned id.
+    m.pending.clear()
+    let u = update(mut m, .AdviceX(.Undo))
+    assert u.len() == 1 && m.pending[0].method == "advice_undo"
+    let id3 = m.pending[0].id
+    let _ = update(mut m, .Reply("{\"id\":$id3,\"result\":{\"undone\":true,\"label\":\"Set canvas to 1920x1080\",\"revision\":6,\"findings\":[],\"dismissed\":[],\"dismissed_count\":0,\"can_undo\":false,\"last_applied\":null}}"))
+    assert m.note == "Undone: Set canvas to 1920x1080" && m.revision == 6 && !m.advicex.can_undo
+}
+
+test "advisor dock hides Apply on advice-only fixes and outputs dock ignores display_outputs" {
+    provide { std.sys.Host } {
+        let m = advice_sample_live()
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+        settle(mut w, m, mut sh)
+        let list = dock_id(m, .Advisor).child("findings")
+        assert w.rect_of(list.index(0).index(0).child("apply")).is_some()
+        assert w.rect_of(list.index(1).index(0).child("apply")).is_none()
+        assert w.rect_of(list.index(1).index(0).child("reason")).is_some()
+        assert w.rect_of(list.child("undo").child("btn")).is_some()
+        assert w.rect_of(list.child("dismissed").child("restore")).is_some()
+        assert findings(w) == 0
+        let screens: Vec<(str, Model)> = []
+        advice_screens(mut screens)
+        let outs = screens[6].1.clone()
+        assert !(outs.screens.any { s => s.id == "ghost" })
+        assert outs.screens.len() == 2 && outs.screens[0].id == "main" && outs.screens[1].id == "vertical"
+        assert advice_stream_details(outs)[0].contains("Twitch")
+        let ex = advice_extra_outputs(outs)
+        assert ex.len() == 2 && ex[0].name == "YouTube" && !ex[0].name.contains("yt")
+        for d in advice_recording_details(outs) { assert !d.contains("takes") }
+        // N1: poll only while the Advisor dock is visible.
+        let t_hidden: Vec<(str, i64, Msg)> = []
+        let rec_m = outs.clone()
+        rec_m.rec = .Recording
+        advice_timers(rec_m, mut t_hidden)
+        assert t_hidden.is_empty()
+        let t_shown: Vec<(str, i64, Msg)> = []
+        advice_timers(m, mut t_shown)
+        assert t_shown.len() == 1
+        for (_, sm) in screens {
+            let ws = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+            settle(mut ws, sm, mut sh)
+            assert findings(ws) == 0
+        }
+    }
+}
