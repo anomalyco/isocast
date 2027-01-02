@@ -1,7 +1,7 @@
 # Benchmarks
 
 Isocast against OBS Studio 32.2.2 (its default OpenGL renderer) on the
-same Mac with the same scene, measured on 2026-10-13 with
+same Mac with the same scene, measured on 2026-10-13 on an earlier engine with
 [scripts/obs-bench.py](../scripts/obs-bench.py).
 
 ## Conditions

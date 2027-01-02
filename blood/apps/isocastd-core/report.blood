@@ -631,42 +631,7 @@ priv fn severity(name: str) -> i32 {
     match std.text.ascii_lower_str(name) { "debug" => 0, "info" => 1, "warn" => 2, "error" => 3, _ => -1 }
 }
 
-priv fn parse_log_row(
-    raw: [u8], rs: ReportSecrets, rank: i32, component: str, plugin_id: str,
-) -> Option<(std.json.Value, u64)> {
-    let text = std.text.from_utf8_slice(raw) ?? return .None
-    if !component.is_empty() && !text.contains(component) { return .None }
-    let quick = std.json.Value.parse(text) ?? return .None
-    let qcomp = isocast.proto.text(quick, "component", "")
-    if qcomp.starts_with("chat") || severity(isocast.proto.text(quick, "level", "info")) < rank || !qcomp.contains(component) {
-        return .None
-    }
-    let row = std.json.Value.parse(scrub_with_report_secrets(rs, text)) ?? return .None
-    if !plugin_id.is_empty() {
-        row = project_log_row_for_plugin(row, plugin_id) ?? return .None
-    }
-    let raw_len = raw.len()
-    let cost = if !plugin_id.is_empty() { row.encode().len() } else { raw_len }
-    if raw_len > 4096 {
-        let req = isocast.proto.get(isocast.proto.get(row, "fields"), "request")
-        row = isocast.proto.object([
-            ("time", isocast.proto.get(row, "time")),
-            ("level", isocast.proto.get(row, "level")),
-            ("process", isocast.proto.get(row, "process")),
-            ("component", isocast.proto.get(row, "component")),
-            ("message", isocast.proto.string(take_chars(isocast.proto.text(row, "message", ""), 300))),
-            ("fields", isocast.proto.object([
-                ("method", isocast.proto.get(req, "method")),
-                ("original_bytes", isocast.proto.value(raw_len)),
-                ("detail", isocast.proto.string("large record; read the report file for full contents")),
-            ])),
-        ])
-        cost = row.encode().len()
-    }
-    .Some((row, cost))
-}
-
-priv fn read_logs(s: Server, caller: isocast.proto.Caller, p: std.json.Value) -> std.json.Value
+priv fn read_logs(mut s: Server, caller: isocast.proto.Caller, p: std.json.Value) -> std.json.Value
     needs { mediaio.Storage, std.sys.Fs } fails { isocast.proto.RpcError } {
     let limit = isocast.proto.number(p, "limit", 200)
     let rank = severity(isocast.proto.text(p, "level", "debug"))
@@ -703,9 +668,12 @@ priv fn read_logs(s: Server, caller: isocast.proto.Caller, p: std.json.Value) ->
         }
     }
     files.sort_by { a, b => a.0.cmp(b.0) }
-    let rs = ReportSecrets {}
-    defer wipe_report_secrets(mut rs)
-    collect_live_secrets(s, mut rs)
+    ensure_pins_matcher(mut s.pins)
+    let extra = ReportSecrets {}
+    defer wipe_report_secrets(mut extra)
+    collect_non_pin_live_secrets(s, mut extra)
+    prepare_report_secrets(mut extra)
+    let quota = redact.VerifyQuota.new()
     let rows: Vec<(std.json.Value, u64)> = []
     let budget = 4194304u64
     if old.is_null() {
@@ -725,6 +693,7 @@ priv fn read_logs(s: Server, caller: isocast.proto.Caller, p: std.json.Value) ->
         // so a tail read cannot begin inside a valid trailing row.
         let min_share = LOG_MAX_LINE_BYTES + 2
         let share = std.num.min(524288u64, std.num.max(min_share, budget / std.num.max(1u64, order.len())))
+        let per_file: Vec<FileLogCands> = []
         let cursor_map = std.BTreeMap.new<str, u64>()
         for name in order {
             let fd = mediaio.Storage.open_at(dir, name, .{ mode: .ReadOnly, no_follow: true }) ?? continue
@@ -747,11 +716,12 @@ priv fn read_logs(s: Server, caller: isocast.proto.Caller, p: std.json.Value) ->
                 while last_nl > 0 && data[last_nl - 1] != '\n' { last_nl -= 1 }
                 end = read_start + last_nl
                 let pos = last_nl
-                let file_hits = 0u64
+                let fi = per_file.len()
+                let fc = FileLogCands { name: name.clone() }
                 let file_scanned = 0u64
                 let saw_complete = false
                 let is_partial_head = read_start > 0
-                while pos > 0 && file_hits < limit && file_scanned < 4096 {
+                while pos > 0 && file_scanned < 4096 {
                     let line_end = pos - 1
                     let line_start = line_end
                     while line_start > 0 && data[line_start - 1] != '\n' { line_start -= 1 }
@@ -760,11 +730,17 @@ priv fn read_logs(s: Server, caller: isocast.proto.Caller, p: std.json.Value) ->
                     saw_complete = true
                     if line_end <= line_start || line_end - line_start > LOG_MAX_LINE_BYTES { continue }
                     file_scanned += 1
-                    if parse_log_row(data[line_start..line_end], rs, rank, component, plugin_id) is .Some(pair) {
-                        rows.push(pair)
-                        file_hits += 1
+                    if prefilter_log_row(data[line_start..line_end], rank, component, plugin_id) is .Some(cand) {
+                        let c = cand
+                        c.file_idx = fi
+                        c.offset = read_start + line_start
+                        if !fc.cands.is_empty() && c.time > fc.cands[fc.cands.len() - 1].time {
+                            fc.non_monotonic = true
+                        }
+                        fc.cands.push(c)
                     }
                 }
+                if !fc.cands.is_empty() { per_file.push(fc) }
                 // If a budget-truncated tail read landed inside a potentially
                 // valid <=256 KiB final row with no complete line seen, leave
                 // cursor at 0 so --follow recovers it instead of skipping it.
@@ -774,21 +750,16 @@ priv fn read_logs(s: Server, caller: isocast.proto.Caller, p: std.json.Value) ->
             }
             let _ = cursor_map.insert(name.clone(), end)
         }
-        rows.sort_by { a, b => isocast.proto.text(a.0, "time", "").cmp(isocast.proto.text(b.0, "time", "")) }
-        let keep_from = if rows.len() > limit { rows.len() - limit } else { 0u64 }
-        let kept_bytes = 0u64
-        for i in keep_from..rows.len() { kept_bytes = kept_bytes.saturating_add(rows[i].1) }
-        while kept_bytes > REPORT_LOGS_MAX_BYTES && rows.len() - keep_from > 1 {
-            kept_bytes = kept_bytes.saturating_sub(rows[keep_from].1)
-            keep_from += 1
-        }
-        let out_rows: Vec<std.json.Value> = []
-        for i in keep_from..rows.len() { out_rows.push(rows[i].0.clone()) }
+        let out_rows = select_and_scrub_tail_logs(per_file, s.pins.matcher, extra.matcher, mut quota, plugin_id, limit, mut cursor_map)
         let cursor = std.json.object()
         for row in files {
             if cursor_map.get_cloned(row.0) is .Some(off) { cursor.push(row.0, isocast.proto.value(off)) }
         }
-        return isocast.proto.object([("cursor", cursor.finish()), ("records", isocast.proto.array(out_rows))])
+        let reply = std.json.object()
+        reply.push("cursor", cursor.finish())
+        reply.push("records", isocast.proto.array(out_rows))
+        if quota.exhausted() { reply.push("truncated", isocast.proto.value(true)) }
+        return reply.finish()
     }
     let cursor = std.json.object()
     let out_bytes = 0u64
@@ -814,16 +785,27 @@ priv fn read_logs(s: Server, caller: isocast.proto.Caller, p: std.json.Value) ->
                 let begin = end - start
                 let next_end = start + i + 1
                 if i <= begin || i - begin > LOG_MAX_LINE_BYTES { end = next_end; continue }
-                if parse_log_row(data[begin..i], rs, rank, component, plugin_id) is .Some(pair) {
-                    if !rows.is_empty() && out_bytes.saturating_add(pair.1) > REPORT_LOGS_MAX_BYTES {
+                if prefilter_log_row(data[begin..i], rank, component, plugin_id) is .Some(cand) {
+                    let res = finish_log_row(cand.raw, s.pins.matcher, extra.matcher, mut quota, plugin_id)
+                    if quota.exhausted() {
+                        if rows.is_empty() { end = next_end }
                         stopped_on_budget = true
                         page_full = true
                         break
                     }
-                    out_bytes = out_bytes.saturating_add(pair.1)
-                    rows.push(pair)
-                    end = next_end
-                    if rows.len() >= limit { page_full = true; break }
+                    if res is .Some(pair) {
+                        if !rows.is_empty() && out_bytes.saturating_add(pair.1) > REPORT_LOGS_MAX_BYTES {
+                            stopped_on_budget = true
+                            page_full = true
+                            break
+                        }
+                        out_bytes = out_bytes.saturating_add(pair.1)
+                        rows.push(pair)
+                        end = next_end
+                        if rows.len() >= limit { page_full = true; break }
+                    } else {
+                        end = next_end
+                    }
                 } else {
                     end = next_end
                 }
@@ -835,7 +817,11 @@ priv fn read_logs(s: Server, caller: isocast.proto.Caller, p: std.json.Value) ->
         cursor.push(name, isocast.proto.value(end))
     }
     let out_rows = [r.0.clone() for r in rows]
-    isocast.proto.object([("cursor", cursor.finish()), ("records", isocast.proto.array(out_rows))])
+    let reply = std.json.object()
+    reply.push("cursor", cursor.finish())
+    reply.push("records", isocast.proto.array(out_rows))
+    if quota.exhausted() { reply.push("truncated", isocast.proto.value(true)) }
+    reply.finish()
 }
 
 test "collect_launch_summaries honors launches limit and allowlists process names" {

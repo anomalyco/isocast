@@ -4,7 +4,7 @@ This page covers macOS. For Linux and Windows, see
 [Getting started](getting-started.md#install) and
 [Download](../README.md#download).
 
-Isocast requires an Apple-silicon Mac and macOS 14 or later.
+Isocast requires an Apple-silicon Mac and macOS 14.4 or later.
 
 1. Open the signed Isocast DMG and drag **Isocast** onto **Applications**.
 2. Eject the DMG and open **Isocast** from Applications. macOS may ask you
@@ -15,7 +15,7 @@ Isocast requires an Apple-silicon Mac and macOS 14 or later.
    Screen-recording access may require restarting the engine (the app
    offers this; the CLI command is `isocast restart`).
 
-The engine ships inside the app. No Rust, Homebrew, developer tools, or
+The engine ships inside the app. No compiler, Homebrew, developer tools, or
 separate daemon installation is needed. Permission status and next steps
 are also available with `isocast permissions --json`. Synthetic sources
 work without capture permissions.
@@ -48,7 +48,18 @@ the virtual camera: it waits, then stops the engine and relaunches the
 app on the new version. If you quit with **Keep Recording** while an update
 is downloaded, it installs as the app closes and the engine finishes on
 the old version; the next launch restarts it once it is idle.
-`isocast status` shows which engine runs (`Engine: isocastd 0.0.3 (build …)`).
+`isocast status` shows which engine runs.
+
+## Upgrading from 0.0.19
+
+On first launch, 1.0.0 imports your 0.0.19 collections, profiles, hotkeys,
+shared folders, persisted collection data, projectors and plugins without
+changing the 0.0.19 files. It writes a one-time backup to
+`~/Library/Application Support/Isocast/setup/backups/pre-blood-<timestamp>`
+and stores 1.0.0 state in `setup/blood/`. Rolling back to 0.0.19 does not
+carry back edits, credential changes or revocations made in 1.0.0. Remote
+control starts off after the upgrade; update paired computers to the same
+1.0.0 build and pair again.
 
 ## Delete Isocast
 
@@ -86,21 +97,27 @@ existing `isocast-notary` notarytool profile. First use of the signing key
 may prompt its owner; approve it yourself, then retry if the 90-second
 signing timeout was reached. Passwords are never read or written by the script.
 
-The engine helper gets these hardened-runtime exceptions
-(`scripts/release-entitlements.plist`):
+For the shipped 1.0 engine (`isocastd-blood`), `scripts/release.sh` starts from
+`scripts/release-app-entitlements.plist` (because the built-in WebAssembly
+interpreter does not JIT-compile code and needs no
+`cs.allow-unsigned-executable-memory` exception), and
+`scripts/vcam-package.py` adds the virtual-camera app group and, for Developer
+ID builds, its provisioning-profile grants:
 
 - `device.camera`: AVFoundation camera/capture-card recording.
 - `device.audio-input`: microphone and audio-interface recording.
-- `cs.allow-unsigned-executable-memory`: Wasmtime 52's compiled plugin code
-  uses `mmap` then `mprotect(RX)`. The narrower `cs.allow-jit` applies to
-  `MAP_JIT`, which this Wasmtime version does not use. It is not sufficient
-  here, so it is not added. There is no library-validation bypass, debugger
-  entitlement, sandbox, or separate screen-capture entitlement.
 
-`isocast record` does not run the engine in-process; it launches a private
-engine instance via `IsolatedDaemon`, so the CLI itself opens no capture
-devices or Wasmtime plugins (see `scripts/release.sh` for the CLI's signing
-flags). The UI bundle (`Isocast.app`) carries only `device.camera` and
+There is no library-validation bypass, debugger entitlement, sandbox, or
+separate screen-capture entitlement on the engine or app. (Only the legacy
+Rust engine target uses `scripts/release-entitlements.plist`, which adds
+`cs.allow-unsigned-executable-memory` for Wasmtime.) The separate
+`isocast-vst3` helper carries only `cs.disable-library-validation`
+(`scripts/release-vst3-entitlements.plist`) so it can load third-party VST3
+plug-ins; the CLI and other companion helpers carry no entitlements.
+
+`isocast record` does not run the engine in-process; it talks to `isocastd`,
+so the CLI itself opens no capture devices or plugins (see
+`scripts/release.sh` for the CLI's signing flags). The UI bundle (`Isocast.app`) carries only `device.camera` and
 `device.audio-input` (`scripts/release-app-entitlements.plist`) because macOS
 attributes the bundled engine's device access to `Isocast.app`; the UI itself
 opens no devices and has no `cs.allow-unsigned-executable-memory` exception.
@@ -115,12 +132,12 @@ The engine helper carries the virtual camera's system extension; the first
 **Start Virtual Camera** asks macOS to activate it, and **Remove Virtual
 Camera…** deactivates it (see `docs/virtual-camera.md`).
 
-The native app (`isocast-rune`) is the only supported desktop app target;
-`ISOCAST_APP_TARGET` in `scripts/release.sh` and `scripts/app-dev.sh`
-rejects any other value now that the retired web UI has been removed.
-`scripts/release.sh` builds `isocast-rune` with `--no-default-features`
-(omitting the default `tooling` feature required by `--snapshot` in dev
-builds) and stages it as `isocast-ui`. The three executables
+`scripts/release-payload.sh` selects the release payload (`payload=blood`),
+setting `ISOCAST_APP_TARGET=isocast-ui-blood`,
+`ISOCAST_ENGINE_TARGET=isocastd-blood`, `ISOCAST_CLI_TARGET=isocast-ctl` and
+`ISOCAST_BLOOD_BUNDLE=1`. Run `sh scripts/release-payload.sh scripts/release.sh ...`
+for local Blood release builds; `scripts/release.sh` stages the app as
+`isocast-ui`. The three executables
 (`isocast-ui`, `isocast` and `Isocast Engine`) retain distinct names even
 on case-insensitive disks.
 

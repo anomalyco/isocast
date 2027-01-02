@@ -183,18 +183,21 @@ verify_darwin_bin() {
     exit 1
   fi
   dylibs="$(otool -L "$bin" | tail -n +2 | awk '{print $1}')"
-  if [ "$kind" = "libsystem" ] && [ "$dylibs" != "/usr/lib/libSystem.B.dylib" ]; then
-    echo "error: $(basename "$bin"): expected only libSystem.B.dylib, got: $dylibs" >&2
-    exit 1
+  if [ "$kind" = "libsystem" ]; then
+    if [ "$dylibs" != "/usr/lib/libSystem.B.dylib" ]; then
+      echo "error: $(basename "$bin"): expected only libSystem.B.dylib, got: $dylibs" >&2
+      exit 1
+    fi
+    case "$(nm -u "$bin")" in *___getdirentries64*) die "$(basename "$bin"): private directory import" ;; esac
   fi
   if [ "$kind" = "ctl" ]; then
     for lib in $dylibs; do
       case "$lib" in
         /usr/lib/libSystem.B.dylib|/System/Library/Frameworks/Security.framework/*|/System/Library/Frameworks/CoreFoundation.framework/*) ;;
-        *) die "isocast-ctl: unexpected dependency $lib" ;;
+        *) die "$(basename "$bin"): unexpected dependency $lib" ;;
       esac
     done
-    case "$(nm -u "$bin")" in *___getdirentries64*) die "isocast-ctl: private directory import" ;; esac
+    case "$(nm -u "$bin")" in *___getdirentries64*) die "$(basename "$bin"): private directory import" ;; esac
   fi
   if [ "$kind" = "nometal" ] && printf '%s\n' "$dylibs" | grep -q 'Metal\.framework'; then
     echo "error: $(basename "$bin"): unexpectedly links Metal.framework" >&2
@@ -757,10 +760,11 @@ run_track() {
       mkdir -p "$dir/pkg/isocast" "$dir/ctl"
       cp -R "$BLOOD_DIR/pkg/tlsx" "$BLOOD_DIR/pkg/secrets" "$dir/pkg/"
       cp -R "$BLOOD_DIR/pkg/isocast/remote" "$BLOOD_DIR/pkg/isocast/handoff" "$dir/pkg/isocast/"
+      cp -R "$BLOOD_DIR/remote-client" "$dir/remote-client"
       prune_pkg_leaves "$dir/pkg"
       cp -R "$BLOOD_DIR/ctl/native" "$BLOOD_DIR/ctl/"*.blood "$dir/ctl/"
       cp "$BLOOD_DIR/ctl/package.lock" "$dir/package.lock"
-      printf 'Workspace { toolchain: "0.0.28", members: ["pkg/**", "ctl"] }\n' > "$dir/workspace.blood"
+      printf 'Workspace { toolchain: "0.0.28", members: ["pkg/**", "remote-client", "ctl"] }\n' > "$dir/workspace.blood"
       (
         cd "$dir"
         provider=keychain
@@ -781,11 +785,12 @@ run_track() {
         "$BLOOD" pkg fetch
         "$BLOOD" --all-errors load .
         if [ "$DO_CHECK" -eq 1 ]; then
-          "$BLOOD" --all-errors check isocast_ctl
+          "$BLOOD" --all-errors check isocast.remote_client isocast_ctl
+          "$BLOOD" lint isocast.remote_client
           "$BLOOD" lint --dead --entry isocast_ctl.main
         fi
         if [ "$DO_TEST" -eq 1 ]; then
-          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native isocast_ctl
+          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native isocast.remote_client isocast_ctl
         fi
         "$BLOOD" build --release --opt "${BLOOD_OPT:-z}" --lto "${BLOOD_LTO:-full}" isocast_ctl.main -o "$dir/isocast-ctl"
       )
@@ -862,9 +867,13 @@ run_track() {
       dir="$SCRATCH/mcp-ws"
       rm -rf "$dir"
       mkdir -p "$dir/pkg/isocast" "$dir/mcp"
-      cp -R "$BLOOD_DIR/pkg/isocast/handoff" "$dir/pkg/isocast/"
+      cp -R "$BLOOD_DIR/pkg/tlsx" "$BLOOD_DIR/pkg/secrets" "$dir/pkg/"
+      cp -R "$BLOOD_DIR/pkg/isocast/remote" "$BLOOD_DIR/pkg/isocast/handoff" "$dir/pkg/isocast/"
+      cp -R "$BLOOD_DIR/remote-client" "$dir/remote-client"
+      prune_pkg_leaves "$dir/pkg"
       cp -R "$BLOOD_DIR/mcp/native" "$BLOOD_DIR/mcp/"*.blood "$dir/mcp/"
-      printf 'Workspace { toolchain: "0.0.28", members: ["pkg/**", "mcp"] }\n' > "$dir/workspace.blood"
+      cp "$BLOOD_DIR/mcp/package.lock" "$dir/package.lock"
+      printf 'Workspace { toolchain: "0.0.28", members: ["pkg/**", "remote-client", "mcp"] }\n' > "$dir/workspace.blood"
       (
         cd "$dir"
         commit=${ISOCAST_BUILD_COMMIT:-unknown}
@@ -873,14 +882,31 @@ run_track() {
         if [ "$commit" = unknown ] && [ -n "${ISOCAST_RELEASE_BUILD:-}${ISOCAST_BUILD_VERSION:-}" ]; then
           die "release requires ISOCAST_BUILD_COMMIT"
         fi
-        printf 'namespace isocast_mcp\npriv const BUILD_COMMIT: str = "%s"\n' "$commit" > mcp/build.blood
+        if [ "$OS" = Darwin ]; then
+          # On macOS, sibling `isocast __mcp-tunnel` owns Keychain access;
+          # drop secrets.keychain so isocast-mcp links only libSystem.B.dylib.
+          grep -v 'secrets\.keychain' "$BLOOD_DIR/mcp/package.blood" > mcp/package.blood
+          printf 'namespace isocast_mcp\npriv const BUILD_COMMIT: str = "%s"\npriv bundle Credentials = { secrets.Secrets.Disabled }\n' \
+            "$commit" > mcp/build.blood
+        else
+          provider=secretservice
+          if [ "$IS_WIN" -eq 1 ]; then provider=wincred; fi
+          sed "s/secrets.keychain/secrets.$provider/" "$BLOOD_DIR/mcp/package.blood" > mcp/package.blood
+          printf 'namespace isocast_mcp\npriv const BUILD_COMMIT: str = "%s"\npriv bundle Credentials = { secrets.%s.Sys, secrets.%s.Live }\n' \
+            "$commit" "$provider" "$provider" > mcp/build.blood
+        fi
+        if [ -n "$BLOOD_SRC" ] && [ -d "$BLOOD_SRC/.git" ]; then
+          export BLOOD_PKG_OFFICIAL_REPO="$BLOOD_SRC" BLOOD_PKG_ALLOW_LOCAL=1
+        fi
+        "$BLOOD" pkg fetch
         "$BLOOD" --all-errors load .
         if [ "$DO_CHECK" -eq 1 ]; then
-          "$BLOOD" --all-errors check isocast_mcp
+          "$BLOOD" --all-errors check isocast.remote_client isocast_mcp
+          "$BLOOD" lint isocast.remote_client
           "$BLOOD" lint --dead --entry isocast_mcp.main
         fi
         if [ "$DO_TEST" -eq 1 ]; then
-          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native isocast_mcp
+          BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1 "$BLOOD" test --engine native isocast.remote_client isocast_mcp
         fi
         "$BLOOD" build --release --opt "${BLOOD_OPT:-z}" --lto "${BLOOD_LTO:-full}" isocast_mcp.main -o "$dir/isocast-mcp$EXE"
       )

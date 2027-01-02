@@ -51,8 +51,7 @@ On a base M2 (macOS 27.0, 2026-10-13) the synthetic flagship
 
 ## Will this Mac keep up? (`isocast tune`)
 
-`isocast tune` (MCP: `call` with `method: "tune"`, or `tune_encoders` under
-`--tools all`) encodes hard, noisy content for every
+`isocast tune` (MCP: `call` with `method: "tune"`) encodes hard, noisy content for every
 file of the setup at once, as fast as the hardware encoders take it, and
 judges the speed:
 
@@ -86,9 +85,10 @@ it helps the disk, not the encoders.
 ## A quick answer without benchmarking (`isocast capacity`)
 
 `isocast capacity [SETUP] [--stream|--no-stream] [--add-iso SOURCE] [--json]`
-(MCP: `call` with `method: "estimate_capacity"`, or `estimate_capacity` under
-`--tools all`) predicts instantly
-from per-chip data (`crates/isocast-engine/src/media_engines.json`): each
+(MCP: `call` with `method: "estimate_capacity"`) predicts instantly
+on macOS from built-in Apple silicon chip data (on Windows and Linux
+hardware GPUs it returns unsupported, `-32003`; use `isocast tune` there;
+software renderers keep an estimate): each
 H.264/HEVC encoder (program, stream, every ISO file) runs on one of the
 chip's encode engines for its whole life, the largest first on the least
 busy engine, and `load` is the busiest engine's pixel rate over what one
@@ -151,12 +151,12 @@ same setup fields the CLI and MCP change:
 
 | Where | Field | Values |
 |---|---|---|
-| Settings → Recording → ISO Recording → **Color depth** | `recording.iso.encoder.bit_depth` | `8`, `10`; left out is 8 (10 at `incredible` HEVC) |
-| A video source's Properties → **ISO color depth** | `sources[].encoder.bit_depth` | `8`, `10`; left out follows the row above ("Follow Recording Settings") |
+| Settings › Output → **Bit depth** (under **Own files**) | `recording.iso.encoder.bit_depth` | `8`, `10`; left out is 8 (10 at `incredible` HEVC) |
+| A video source's inspector → Recording → **Bit depth** | `sources[].encoder.bit_depth` | `8`, `10`; left out follows the row above ("Follow settings") |
 
 `recording.iso.encoder.bit_depth` is every ISO file's depth, cameras and
 media included, unless a source sets its own; while ISO recording is enabled,
-a set 10 also captures every display, window and application in 10 bits.
+on macOS a set 10 also captures every display, window and application in 10 bits.
 With ISO recording disabled, screens capture in 8 bits without changing the saved depth.
 A source's own depth beats it either way (its 8 under a set 10, its 10
 under the default 8, its 8 or 10 at `incredible`), and a screen with its own
@@ -167,22 +167,26 @@ can't restore precision an 8-bit camera never delivered.
 
 Both are checked when the setup changes: 8 or 10 only; 10 needs HEVC or
 ProRes (`h264` can only be 8-bit); `encoder` only on a video source. Screens
-are captured in 10 bits only on macOS: the Windows engine refuses a 10-bit
-screen capture when the source opens rather than recording 8 bits, so the
-app offers 10-bit only where it works. No platform automatically promotes
+are captured in 10 bits (P010) only on macOS. On Windows and Linux, displays
+and windows always capture in 8-bit BGRA rather than refusing to open; when
+`bit_depth = 10` is set, those 8-bit frames are still encoded as 10-bit HEVC
+Main 10 if the machine has a 10-bit HEVC encoder (and P010 output on
+Windows), and `start` refuses only when no 10-bit HEVC encoder is available.
+In the app, a screen source's own **Bit depth** picker offers 10-bit only on
+macOS (unless already set), while Settings › Output offers 10-bit for HEVC
+ISO files. No platform automatically promotes
 screen files: a setup that leaves depth out records 8 bits (10 at `incredible` HEVC).
 Setups saved before have `bit_depth = 8` (or 10) set and keep it: a set
 depth always wins, 8 at `incredible` included.
 
-The same change through the CLI or MCP (default `apply` with `patch`, adding
-`dry_run: true` or using `call` with `method: "plan"` to preview; under
-`--tools all`, `plan_change` then `apply_change` with the same `patch`):
+The same change through the CLI or MCP (`apply` with `patch`, adding
+`dry_run: true` or using `call` with `method: "plan"` to preview):
 
 ```sh
-# Every ISO file 10-bit (Settings → Recording → ISO Recording → Color depth):
+# Every ISO file 10-bit (Settings › Output → Bit depth):
 isocast plan --patch '{"recording":{"iso":{"encoder":{"bit_depth":10}}}}' --json
 isocast apply --revision N --patch '{"recording":{"iso":{"encoder":{"bit_depth":10}}}}' --json
-# Only the screen source "screen" 10-bit (its Properties → ISO color depth):
+# Only the screen source "screen" 10-bit (its inspector → Recording → Bit depth):
 isocast apply --revision N --patch '{"sources":[{"id":"screen","encoder":{"bit_depth":10}}]}' --json
 # Back to following the recording settings:
 isocast apply --revision N --patch '{"sources":[{"id":"screen","encoder":null}]}' --json
@@ -351,7 +355,7 @@ reopening desktop audio. A take keeps the capture it started with; switching
 monitoring off doesn't replace a source pinned by that take.
 
 **Clock reference and default-output changes:** `process-loopback-exclude` runs
-in its own `isocast-capture` helper, follows the **default `eConsole` render
+in its own isolated helper (`isocastd --process-loopback`), follows the **default `eConsole` render
 endpoint's** hardware DMA clock into the rate follower, and splices to a fresh
 helper session before 15 ms of cumulative drift. Audio played to the default
 output stays aligned with video across long takes without `audiodg`'s 200 ms
@@ -514,8 +518,7 @@ isocast replay stop
 ```
 
 In MCP, use `call` with `replay_start`, `replay_save`, `replay_status` and
-`replay_stop` (under `--tools all`: `start_replay`, `save_replay`,
-`replay_status` and `stop_replay`);
+`replay_stop`;
 hotkey actions are `replay.start`, `replay.stop`, `replay.toggle` and
 `replay.save` (suggested: ctrl+alt+cmd+Y saves).
 
@@ -546,3 +549,28 @@ hotkey actions are `replay.start`, `replay.stop`, `replay.toggle` and
 seconds = 60
 max_memory_mb = 512
 ```
+
+## Filenames, frame rates, auto-split and sleep
+
+- **Filename templates:** `recording.program.filename`,
+  `recording.iso.filename` and extra-canvas `recording.filename` support
+  `{date}`, `{time}`, `{source}` and `{SOURCE}`. `{date}` and `{time}` are
+  formatted in **UTC**.
+- **Per-output frame rates:** ISO and extra-canvas recordings accept frame
+  rates from `1` up to `canvas.fps` (including uneven ratios such as 24 fps
+  on a 60 fps canvas).
+- **Automatic split, limiter and sleep:** set `recording.split_bytes` (64 MiB
+  or more, at least 30 s apart) to split takes by combined file size,
+  `audio.limiter_db` (`-60` to `0` dBFS) for a main-mix peak limiter, and
+  `inhibit_sleep = false` to allow idle sleep during active outputs (on by
+  default). See [advisor.md](advisor.md).
+- **Edits while recording or streaming:** scenes, non-ISO sources,
+  transitions, keyframes, hotkeys, `display_outputs`, `virtual_camera`,
+  canvas names, `recording.folder` (used by the next recording), and
+  `recording.split_bytes` can be changed live. Canvas size and frame rate,
+  open ISO source/encoder settings, other `recording.*` and `stream.*`
+  settings, and network-input connection settings are refused until outputs
+  stop.
+- **Unreadable media files and stingers:** a missing or undecodable `media`
+  source or stinger does not block `start`; the take starts and records
+  `state: "failed"` with the error and a manifest warning.

@@ -58,6 +58,29 @@ Name: "{userprograms}\Isocast"; Filename: "{app}\isocast-ui.exe"; WorkingDir: "{
 Filename: "{app}\isocast-ui.exe"; Description: "Open Isocast"; Flags: nowait postinstall skipifsilent
 
 [Code]
+#if !FileExists(PayloadDir + "\isocast-capture.exe")
+{ Capture moved into the engine. Only retire the old helper in a registered
+  upgrade, and only after success: a failed upgrade still needs the old EXE. }
+var
+  RemoveCaptureHelper: Boolean;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Previous, Helper: String;
+begin
+  if CurStep = ssInstall then
+    RemoveCaptureHelper :=
+      RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Isocast_is1',
+                          'InstallLocation', Previous) and
+      (CompareText(AddBackslash(Previous), AddBackslash(ExpandConstant('{app}'))) = 0)
+  else if (CurStep = ssDone) and RemoveCaptureHelper then begin
+    Helper := ExpandConstant('{app}\isocast-capture.exe');
+    if FileExists(Helper) and not DeleteFile(Helper) then
+      Log('Could not remove obsolete capture helper: ' + Helper);
+  end;
+end;
+#endif
+
 function CreateFile(FileName: String; DesiredAccess, ShareMode: LongWord;
   SecurityAttributes: NativeUInt; CreationDisposition, FlagsAndAttributes: LongWord;
   TemplateFile: THandle): THandle;

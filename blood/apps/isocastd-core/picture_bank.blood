@@ -22,13 +22,13 @@ priv enum PictureReq {
 }
 
 priv enum PictureReply {
-    ImageOk { slot: u64, seq: u64, width: u32, height: u32, still_id: u64, delays_ms: Vec<u32>, warning: Option<str> },
+    ImageOk { slot: u64, seq: u64, width: u32, height: u32, still_id: u64, delays_ms: Vec<u32>, warning: Option<str>, coverage_incomplete: bool },
     ImageUnchanged { slot: u64, seq: u64 },
     ImageErr { slot: u64, seq: u64, id: str },
     GifFrameOk { slot: u64, seq: u64, frame_idx: u64, still_id: u64 },
-    SlideInitOk { slot: u64, seq: u64, width: u32, height: u32, still_id: u64, opaque: bool, warning: Option<str> },
+    SlideInitOk { slot: u64, seq: u64, width: u32, height: u32, still_id: u64, opaque: bool, warning: Option<str>, coverage_incomplete: bool },
     SlideInitErr { slot: u64, seq: u64, id: str },
-    SlideLoaded { slot: u64, seq: u64, index: u64, still_id: u64, opaque: bool, warning: Option<str> },
+    SlideLoaded { slot: u64, seq: u64, index: u64, still_id: u64, opaque: bool, warning: Option<str>, coverage_incomplete: bool },
     SlideBlended { slot: u64, seq: u64, sig: u64, still_id: u64 },
     FilterOk { slot: u64, seq: u64, width: u32, height: u32, still_id: u64,
                lut_size: u32, lut_cols: u32, domain_min: [f32; 3], domain_max: [f32; 3], warning: Option<str> },
@@ -226,7 +226,7 @@ priv fn picture_worker(b: Bridge, cfg: Settings) needs { Host } {
                                     cache[slot].gif_frames.push(loaded.frames[k].picture.to_bgra())
                                 }
                             }
-                            .Some(PictureReply.ImageOk { slot, seq, width: w, height: h, still_id, delays_ms: move delays_ms, warning: loaded.warning })
+                            .Some(PictureReply.ImageOk { slot, seq, width: w, height: h, still_id, delays_ms: move delays_ms, warning: loaded.warning, coverage_incomplete: loaded.coverage_incomplete })
                         }
                     },
                     .Failed => {
@@ -281,7 +281,7 @@ priv fn picture_worker(b: Bridge, cfg: Settings) needs { Host } {
                                         cache[slot].slide_a_idx = .Some(0u64)
                                         cache[slot].slide_a_bgra = move blend_bgra
                                     }
-                                    .Some(PictureReply.SlideInitOk { slot, seq, width: target_w, height: target_h, still_id, opaque, warning: loaded.warning })
+                                    .Some(PictureReply.SlideInitOk { slot, seq, width: target_w, height: target_h, still_id, opaque, warning: loaded.warning, coverage_incomplete: loaded.coverage_incomplete })
                                 }
                             },
                             .Err(_) => .Some(PictureReply.SlideInitErr { slot, seq, id }),
@@ -292,16 +292,26 @@ priv fn picture_worker(b: Bridge, cfg: Settings) needs { Host } {
             },
             .SlideLoad { slot, seq, index, path, width, height, disp_w, disp_h } => {
                 // Match Rust slideshow_generator: unreadable later slides show as transparent.
+                let ext = path_ext_lower(path)
+                let is_svg = ext == "svg" || ext == "svgz"
                 let warn: Option<str> = .None
+                let inc = false
                 let fitted = match try load_picture_host_cached(path, .None, cfg.executable, cfg.fonts_dir, mut svg_fonts, b.halt, b.pic_stop) {
                     .Ok(loaded) => {
                         warn = loaded.warning.clone()
+                        inc = loaded.coverage_incomplete
                         match try loaded.frames[0].picture.fit(width, height) {
                             .Ok(p) => move p,
-                            .Err(_) => DecodedPicture { width, height, rgba: Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4) },
+                            .Err(_) => {
+                                if is_svg { inc = true }
+                                DecodedPicture { width, height, rgba: Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4) }
+                            },
                         }
                     },
-                    .Err(_) => DecodedPicture { width, height, rgba: Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4) },
+                    .Err(_) => {
+                        if is_svg { inc = true }
+                        DecodedPicture { width, height, rgba: Vec.zeroed_u8(width.to_u64() * height.to_u64() * 4) }
+                    },
                 }
                 if worker_stopping(b) { break }
                 let bgra = fitted.to_bgra()
@@ -321,7 +331,7 @@ priv fn picture_worker(b: Bridge, cfg: Settings) needs { Host } {
                     }
                     store_worker_slide(mut cache[slot], index, move blend_bgra)
                 }
-                .Some(PictureReply.SlideLoaded { slot, seq, index, still_id, opaque, warning: warn })
+                .Some(PictureReply.SlideLoaded { slot, seq, index, still_id, opaque, warning: warn, coverage_incomplete: inc })
             },
             .SlideBlend { slot, seq, cur_idx, next_idx, step, steps, sig } => {
                 let still_id = 0u64
@@ -363,12 +373,16 @@ priv fn picture_worker(b: Bridge, cfg: Settings) needs { Host } {
                 let reply = match try load_picture_host_cached(path, .None, cfg.executable, cfg.fonts_dir, mut svg_fonts, b.halt, b.pic_stop) {
                     .Ok(loaded) => {
                         if worker_stopping(b) { break }
-                        let w = loaded.frames[0].picture.width
-                        let h = loaded.frames[0].picture.height
-                        let bgra = loaded.frames[0].picture.to_bgra()
-                        let still_id = Host.still_stage(bgra.view_of(), w, h, true)
-                        if still_id == 0 { WipeReply.WipeErr { slot, seq } }
-                        else { WipeReply.WipeOk { slot, seq, width: w, height: h, still_id } }
+                        if loaded.coverage_incomplete {
+                            WipeReply.WipeErr { slot, seq }
+                        } else {
+                            let w = loaded.frames[0].picture.width
+                            let h = loaded.frames[0].picture.height
+                            let bgra = loaded.frames[0].picture.to_bgra()
+                            let still_id = Host.still_stage(bgra.view_of(), w, h, true)
+                            if still_id == 0 { WipeReply.WipeErr { slot, seq } }
+                            else { WipeReply.WipeOk { slot, seq, width: w, height: h, still_id } }
+                        }
                     },
                     .Err(_) => WipeReply.WipeErr { slot, seq },
                 }
@@ -421,9 +435,12 @@ priv struct PictureSlot {
     slide_loaded_idx: u64 = 0,
     slide_cur_still: u64 = 0,
     slide_cur_opaque: bool = false,
+    coverage_incomplete: bool = false,
+    slide_cur_incomplete: bool = false,
     slide_next_idx: Option<u64> = .None,
     slide_next_still: u64 = 0,
     slide_next_opaque: bool = false,
+    slide_next_incomplete: bool = false,
     // Single-layer off-RT blended still (for bordered/styled/transparent/non-Normal/keyed fades)
     slide_blend_still: u64 = 0,
     slide_blend_sig: u64 = std.u64.MAX,
@@ -461,6 +478,9 @@ priv fn drop_slot_stills(mut s: PictureSlot, slot_idx: u64) needs { Host } {
     }
     if s.slide_cur_still != 0 { Host.still_drop(s.slide_cur_still) }
     if s.slide_next_still != 0 { Host.still_drop(s.slide_next_still) }
+    s.coverage_incomplete = false
+    s.slide_cur_incomplete = false
+    s.slide_next_incomplete = false
     if s.slide_blend_still != 0 { Host.still_drop(s.slide_blend_still) }
     s.still_id = 0
     s.slide_cur_still = 0
@@ -506,7 +526,7 @@ priv fn queue_picture_state(mut bank: PictureBank, id: str, state: u32) {
 priv fn drain_picture_replies(mut bank: PictureBank, b: Bridge) needs { Host } {
     while b.pic_done.try_recv() is .Ok(reply) {
         match move reply {
-            .ImageOk { slot, seq, width, height, still_id, delays_ms, warning } => {
+            .ImageOk { slot, seq, width, height, still_id, delays_ms, warning, coverage_incomplete } => {
                 if slot >= bank.slots.len() || bank.slots[slot].seq != seq {
                     if still_id != 0 { Host.still_drop(still_id) }
                     continue
@@ -523,6 +543,7 @@ priv fn drain_picture_replies(mut bank: PictureBank, b: Bridge) needs { Host } {
                 bank.slots[slot].still_id = still_id
                 bank.slots[slot].width = width
                 bank.slots[slot].height = height
+                bank.slots[slot].coverage_incomplete = coverage_incomplete
                 let cycle: u64 = 0
                 for d in delays_ms { cycle += std.num.max(d, 1u32).to_u64() }
                 bank.slots[slot].cycle_ms = cycle
@@ -559,7 +580,7 @@ priv fn drain_picture_replies(mut bank: PictureBank, b: Bridge) needs { Host } {
                     bank.slots[slot].shown_anim_idx = frame_idx
                 }
             },
-            .SlideInitOk { slot, seq, width, height, still_id, opaque, warning } => {
+            .SlideInitOk { slot, seq, width, height, still_id, opaque, warning, coverage_incomplete } => {
                 if slot >= bank.slots.len() || bank.slots[slot].seq != seq {
                     if still_id != 0 { Host.still_drop(still_id) }
                     continue
@@ -576,6 +597,9 @@ priv fn drain_picture_replies(mut bank: PictureBank, b: Bridge) needs { Host } {
                 bank.slots[slot].still_id = still_id
                 bank.slots[slot].slide_cur_still = still_id
                 bank.slots[slot].slide_cur_opaque = opaque
+                bank.slots[slot].slide_cur_incomplete = coverage_incomplete
+                bank.slots[slot].slide_next_incomplete = false
+                bank.slots[slot].coverage_incomplete = coverage_incomplete
                 bank.slots[slot].width = width
                 bank.slots[slot].height = height
                 bank.slots[slot].deck.width = width
@@ -605,7 +629,7 @@ priv fn drain_picture_replies(mut bank: PictureBank, b: Bridge) needs { Host } {
                 drop_slot_stills(mut bank.slots[slot], slot)
                 queue_picture_state(mut bank, id, IMAGE_UNAVAILABLE)
             },
-            .SlideLoaded { slot, seq, index, still_id, opaque, warning } => {
+            .SlideLoaded { slot, seq, index, still_id, opaque, warning, coverage_incomplete } => {
                 if slot >= bank.slots.len() || bank.slots[slot].seq != seq {
                     if still_id != 0 { Host.still_drop(still_id) }
                     continue
@@ -622,6 +646,7 @@ priv fn drain_picture_replies(mut bank: PictureBank, b: Bridge) needs { Host } {
                         }
                         bank.slots[slot].slide_cur_still = still_id
                         bank.slots[slot].slide_cur_opaque = opaque
+                        bank.slots[slot].slide_cur_incomplete = coverage_incomplete
                         bank.slots[slot].slide_loaded_idx = index
                         bank.slots[slot].still_id = still_id
                         bank.slots[slot].slide_blend_sig = index << 16
@@ -632,6 +657,7 @@ priv fn drain_picture_replies(mut bank: PictureBank, b: Bridge) needs { Host } {
                     bank.slots[slot].slide_next_idx = .Some(index)
                     bank.slots[slot].slide_next_still = still_id
                     bank.slots[slot].slide_next_opaque = opaque
+                    bank.slots[slot].slide_next_incomplete = coverage_incomplete
                 }
             },
             .SlideBlended { slot, seq, sig, still_id } => {
@@ -966,6 +992,8 @@ priv fn step_picture_slot(mut s: PictureSlot, slot_idx: u64, now_ns: u64, visibl
             if s.slide_blend_still != 0 { Host.still_drop(s.slide_blend_still); s.slide_blend_still = 0 }
             s.slide_cur_still = s.slide_next_still
             s.slide_cur_opaque = s.slide_next_opaque
+            s.slide_cur_incomplete = s.slide_next_incomplete
+            s.slide_next_incomplete = false
             s.slide_loaded_idx = step.current_idx
             s.still_id = s.slide_cur_still
             s.slide_next_still = 0
@@ -1097,8 +1125,16 @@ priv fn advance_pictures(mut bank: PictureBank, mut clips: Vec<Clip>, b: Bridge,
             let _ = Host.still_bind(fade_slot, 0u64, 0u64, mut dw, mut dh)
             bank.slots[i].fade_bound = false
         }
+        let blending = (fade_frame is .Some) ||
+            (bank.slots[i].slide_blend_still != 0 && still_id == bank.slots[i].slide_blend_still)
+        let clip_inc = if bank.slots[i].is_slideshow {
+            bank.slots[i].slide_cur_incomplete || (blending && bank.slots[i].slide_next_incomplete)
+        } else {
+            bank.slots[i].coverage_incomplete
+        }
         kept.push(Clip {
             image: true, bank_pic: true, inline_image: bank.slots[i].inline_image,
+            coverage_incomplete: clip_inc,
             id: move sid, restart: false,
             audio: false, sound_only: false, frame: .Some(desc),
             fade_frame, fade_t,

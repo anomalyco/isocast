@@ -35,8 +35,7 @@ isocast stream key clear
 
 Only a person on the engine computer can store or clear keys and configure
 destinations. In MCP, use `call` with `stream_start`, `stream_stop` and
-`status` (or `overview`) for stream health. Under `--tools all`, use
-`start_stream`, `stop_stream` and `get_status`. Watchers get
+`status` (or `overview`) for stream health. Watchers get
 a `stream` event at every state change (connecting, live, reconnecting,
 failed, offline), bitrate-warning changes, and warnings when the stream
 drops frames or audio chunks. `audio_dropouts` counts mix chunks lost at
@@ -66,11 +65,13 @@ opens unlock or confirmation prompts: a **locked keyring** (or any other
 keyring failure) is an error and never falls back to a file write. When there
 is no session bus or no Secret Service on it (headless hosts, CI, VMs), or when
 `ISOCAST_SECRET_STORE=file` is set, keys fall back to **plaintext `0600`
-files** inside an owner-only (`0700`) directory at
-`$XDG_CONFIG_HOME/isocast/credentials` (default
-`~/.config/isocast/credentials`), readable by any process running as that user;
-once a keyring answers, reading a file moves its value (or pending deletion)
-into the keyring. Any other non-empty `ISOCAST_SECRET_STORE` value is refused.
+files** under `keys/` inside the engine's setup folder (`setup/keys/`, or
+`setup/blood/keys/` after upgrading from 0.0.19), readable by any process
+running as that user. On a default upgrade from 0.0.19, existing credentials
+in `$XDG_CONFIG_HOME/isocast/credentials` or the legacy keyring are copied on
+first read without modifying the originals. `ISOCAST_SECRET_STORE` accepts
+`secretservice` or `file` (any other non-empty value is refused); `file`
+never queries the OS keyring.
 For local testing the daemon also takes a key from `ISOCAST_STREAM_KEY`.
 
 A server on the local network (an RTMP relay or another Mac) needs macOS's
@@ -87,7 +88,7 @@ out of Twitch VOD** (it's there once a Twitch destination is set up). In a
 setup it's `audio.leave_out_of_vod = true` on each audio source to exclude;
 from the CLI, `isocast audio music --leave-out-of-vod` for a source named
 `music` (MCP: `apply` with a `patch` setting `audio.leave_out_of_vod: true` on
-that source, or `set_audio` with `leave_out_of_vod: true` under `--tools all`).
+that source).
 The default is
 false.
 Keep music on its own source: any music also captured by a mic or desktop
@@ -234,8 +235,8 @@ A scene is drawn on a canvas by its arrangement for it,
 else the main picture letterboxed. Destinations of one canvas with the
 same format share one encoder. The CLI has `isocast canvas list|add|set|
 remove`, and every stream command takes `--canvas ID`; in MCP, use `call` with
-`canvas_add`, `canvas_set`, `canvas_remove` and `canvas` on the stream methods
-(direct tools under `--tools all`); Settings › Video › Extra Canvases and
+`canvas_add`, `canvas_set`, `canvas_remove` and `canvas` on the stream methods;
+Settings › Video (More canvases) and
 Stream › Canvas do the same.
 Keys are each canvas's own (`canvas:<id>:<destination>:<account>`).
 Only a local person can remove a canvas with a stream.
@@ -324,7 +325,7 @@ any transition and mutes the microphones. Running outputs usually show the
 cover within two or three frames. The reply also tells you if the engine
 could save the change for a restart. `cover off` shows each canvas's scene
 again and lifts the mute; the setup never changes. The method is `cover` (MCP:
-`call` with `method: "cover"`, or the `cover` tool under `--tools all`), and
+`call` with `method: "cover"`), and
 the hotkey actions `cover.on`, `cover.off` and `cover.toggle`.
 
 When you uncover a scene with a screen, window or application, viewers keep
@@ -343,13 +344,19 @@ cover. A timeout never brings back an old picture.
 ```toml
 [cover]
 scene = "brb"   # what viewers see; leave it out for black
-mute = true     # mute the microphones too (default)
+mute = true     # mute all audio (default)
 ```
 
-A cover scene can't show a screen, window or application source, not even
-hidden, or through a nested scene or a mask: the setup is refused. Music in
-the program plays on if the cover scene shows its source, or if it isn't tied
-to a scene.
+A cover scene can't show a screen, window, application, `rtmp` or `rtsp`
+source, not even hidden, or through a nested scene or a mask, and cannot use
+active temporal playback (`delay_ms` above 0, `freeze = true`, or `speed`
+other than 1.0 on a source with `history_frames` above 0): the setup is
+refused. A cover scene renders in full or falls back to solid black. With `mute = true` (the default), all program, stream and preview
+audio is muted while ISO files keep recording. When a local person sets
+`mute = false`, only microphone sources (`microphone`, `mic`, `audio_input`,
+`tone`) stay audible; other audio stays muted. Only a local person may turn
+`cover.mute` off, it cannot be changed while Cover is on (uncover first),
+and a Cover restored after a restart is always muted.
 
 While it is covered:
 
@@ -360,9 +367,8 @@ While it is covered:
   Each has a `cover.revision` that increases for the life of the daemon.
   Ignore older revisions on other connections. If another change wins
   while a call waits, its reply reports the latest state and a warning.
-- Repeating On with `cover.mute` newly enabled mutes microphones, returns
-  `changed: true` and sends `cover_changed`. The reason and start time stay
-  the same. Turning the preference off never unmutes an active cover.
+- `cover.mute` is locked while Cover is on (even for a local person);
+  uncover first to change it.
 - It stays on until someone turns it off, even if the engine crashes or
   restarts. Outputs and the recovery file share a one-second deadline.
   `shown_after_ms` measures only the outputs. A restart protection warning
@@ -380,8 +386,10 @@ What it can't do:
   microphones, and the replay buffer still holds the seconds before.
 - **Hide your own previews** of a source, a scene or the staged preview, or a
   projector showing one of those.
-- **Mute other sound.** Desktop and application audio stay in the mix, unless
-  they follow a scene.
+- **Keep desktop or app audio live when `mute = false`.** Even with
+  `cover.mute = false`, desktop, application, browser and network audio stay
+  muted; only microphones, test tones and visible media in the cover scene
+  stay audible.
 
 ## Hide apps from a screen
 
@@ -423,10 +431,9 @@ agents too. Taking one off is restricted: a patch that would is refused, undo
 and restore keep the app hidden, a screen source added meanwhile starts with
 it hidden, plugins are refused, and the default compact MCP server blocks
 `unhide_app` in `call` and `run`. Remove a hidden app in Properties or with
-`isocast app show`. Note that `isocast mcp --tools all` exposes `unhide_app`
-as its own tool (marked `destructive_hint = true`, relying on the MCP client's
-approval), agents with shell access can run `isocast app show`, and paired
-remote clients may call `unhide_app`.
+`isocast app show`. MCP always blocks `unhide_app`, and remote CLI/MCP
+clients treat it as local-only; agents with local shell access can still run
+`isocast app show`.
 
 What still shows:
 
@@ -445,9 +452,10 @@ go with it. **Its sound isn't changed**: system audio still has it unless
 `exclude` on that source leaves it out, and an application audio source of it
 goes on.
 
-A window or application source of the same app shows it as before. While you're
-on air only you can add one, in the app or with `isocast`; agents and plugins
-have to have the app shown first. Windows and
+A window or application source that names the exact hidden app still shows it;
+partial names of hidden apps no longer capture, and `device` or raw window
+handles are not accepted. While you're on air only you can add one, in the
+app or with `isocast`; agents and plugins have to have the app shown first. Windows and
 Linux can't leave an app out of a screen, so they refuse the setting. A setup
 from a Mac opens there with its list kept and a warning on the source that
 those apps would show.
@@ -476,11 +484,12 @@ chat disappear at once. It reconnects by itself; messages from before a gap
 are removed, because deletions during it were missed. Nothing is kept on disk.
 
 A channel that doesn't exist is the source's `error` in `isocast status`; a
-connection that is down is its `warning`. Emotes show as still pictures, so a
-quiet chat costs nothing to draw. How it is drawn is in
-[browser-sources.md](browser-sources.md#isocasts-own-pages-chat). To read
-public Twitch chat from the CLI, MCP or scripts (`isocast chat`, `chat_read`,
-or `isocast mcp --tools chat`), see [chat.md](chat.md).
+connection that is down is its `warning`. Overlays are rendered natively (up
+to 8 overlays and 8 channels: single, merged or pinned-only). Twitch emotes
+show as still pictures (PNG, WebP, or the first frame of a GIF); Kick and
+YouTube emotes stay plain text. To read chat or pin messages from the app, CLI, MCP or scripts
+(`isocast chat`, `chat_read`, `chat_pin`, or `isocast mcp --tools chat`),
+see [chat.md](chat.md).
 
 ## Service presets
 
@@ -494,10 +503,13 @@ a nearer Twitch ingest from the list below).
 | `youtube` | `rtmps://a.rtmps.youtube.com/live2` (port 443) | YouTube's RTMPS ingestion guide (port 443, SNI): https://developers.google.com/youtube/v3/live/guides/rtmps-ingestion and https://support.google.com/youtube/answer/10364924; YouTube Studio shows this address as the RTMPS stream URL |
 | `facebook` | `rtmps://rtmp-api.facebook.com/rtmp` | Live Video API, getting started (RTMPS only; the key is everything after `/rtmp/`): https://developers.facebook.com/documentation/live-video-api/getting-started |
 | `kick` | none: each channel has its own | Copy the Stream URL from Kick's Creator Dashboard (Channel → Stream URL and Key); Isocast adds the `app` path if it's missing |
-| `custom` | `server` | Any RTMP or RTMPS server |
+| `custom` | `server` | Any RTMP or RTMPS server, or `srt://` (caller mode, bare IP literal) |
 
 Kick and Facebook only take RTMPS; the setup check says so for an
-`rtmp://` server.
+`rtmp://` server. Stream keys pasted into a preset `server` URL are refused
+(and stripped when loading older saved setups). On Windows, each
+destination's `audio_bitrate_kbps` maps to the nearest of 96, 128, 160 or
+192 kb/s with a warning at stream start.
 
 ## How it works
 

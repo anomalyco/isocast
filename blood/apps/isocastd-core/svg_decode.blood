@@ -18,6 +18,9 @@ priv const SVG_WARN_TEXT: u32 = 1u32 << 0
 priv const SVG_WARN_STYLE: u32 = 1u32 << 1
 priv const SVG_WARN_FILTER: u32 = 1u32 << 5
 priv const SVG_WARN_IMAGE: u32 = 1u32 << 9
+/// Wire flag carried in the `ISVP` `warn_mask` word when SVG coverage is incomplete
+/// (not a user-facing feature warning for ordinary image sources).
+priv const SVG_FLAG_COVERAGE_INCOMPLETE: u32 = 1u32 << 16
 
 priv fn svg_is_ws(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r'
@@ -330,6 +333,7 @@ priv fn render_svg_bytes_core(path: str, bytes: [u8], size: Option<(u32, u32)>, 
     if out.css_warning { warn_mask |= SVG_WARN_STYLE }
     if out.text_warning { warn_mask |= SVG_WARN_TEXT }
     if out.image_warning { warn_mask |= SVG_WARN_IMAGE }
+    if out.coverage_incomplete { warn_mask |= SVG_FLAG_COVERAGE_INCOMPLETE }
     let orig_w = std.num.min(out.orig_w, std.u32.MAX.to_u64()).to_u32()
     let orig_h = std.num.min(out.orig_h, std.u32.MAX.to_u64()).to_u32()
     RenderedSvg {
@@ -342,7 +346,8 @@ priv fn render_svg_bytes_core(path: str, bytes: [u8], size: Option<(u32, u32)>, 
 pub fn load_svg_bytes(path: str, bytes: [u8], size: Option<(u32, u32)>) -> LoadedPicture fails { Fault } {
     let r = render_svg_bytes_core(path, bytes, size, svg.font_set_new())?
     let warning = combine_svg_warning(path, r.orig_w, r.orig_h, r.picture.width, r.picture.height, r.warn_mask)
-    LoadedPicture { frames: [DecodedFrame { picture: move r.picture, delay_ms: 0 }], warning }
+    let coverage_incomplete = (r.warn_mask & SVG_FLAG_COVERAGE_INCOMPLETE) != 0
+    LoadedPicture { frames: [DecodedFrame { picture: move r.picture, delay_ms: 0 }], warning, coverage_incomplete }
 }
 
 // --- Sandboxed child wire protocol (`--svg-render`) ---
@@ -740,9 +745,11 @@ priv fn decode_svg_bytes_via_child(
         fail fault("$path: SVG helper returned truncated pixel data")
     }
     let warning = combine_svg_warning(path, vh.orig_w, vh.orig_h, vh.width, vh.height, vh.warn_mask)
+    let coverage_incomplete = (vh.warn_mask & SVG_FLAG_COVERAGE_INCOMPLETE) != 0
     LoadedPicture {
         frames: [DecodedFrame { picture: DecodedPicture { width: vh.width, height: vh.height, rgba: move rgba }, delay_ms: 0 }],
         warning,
+        coverage_incomplete,
     }
 }
 
@@ -862,4 +869,16 @@ test "SVG P62 features drop warnings, preserve text/unsupported-filter warnings,
     let bad_magic = good
     bad_magic[0] = 'X'
     assert (try validate_svg_reply_header("x.svg", bad_magic)) is .Err(_)
+
+    // Coverage-incomplete flag round-trips through ISVP warn_mask without adding a feature warning.
+    let inc_hdr = good
+    wr_u32_le(mut inc_hdr, 24, SVG_FLAG_COVERAGE_INCOMPLETE)
+    let ivh = validate_svg_reply_header("inc.svg", inc_hdr)?
+    assert (ivh.warn_mask & SVG_FLAG_COVERAGE_INCOMPLETE) != 0
+    assert combine_svg_warning("inc.svg", 0, 0, 16, 16, ivh.warn_mask) is .None
+
+    let cyc = load_svg_bytes("cyc.svg", b"<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><defs><clipPath id='a' clip-path='url(#b)'><rect width='8' height='8'/></clipPath><clipPath id='b' clip-path='url(#a)'><rect width='8' height='8'/></clipPath></defs><rect width='8' height='8' fill='#fff' clip-path='url(#a)'/></svg>", .None)?
+    assert cyc.coverage_incomplete && cyc.warning is .None
+    let ok_pic = load_svg_bytes("ok.svg", b"<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><rect width='8' height='8' fill='#fff'/></svg>", .None)?
+    assert !ok_pic.coverage_incomplete
 }

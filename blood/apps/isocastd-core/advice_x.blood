@@ -18,9 +18,32 @@ priv const ADVICE_MAX_PLAN_CACHE: u64 = 128
 priv struct AdvicePeak { present: bool = false, peak: f32 = 0.0, peak_l: f32 = 0.0, peak_r: f32 = 0.0, at_ms: u64 = 0 }
 
 priv struct AdviceUndo {
-    id: str, key: str, label: str, by: str, collection: str,
+    id: str, key: str, label: str, by: str, owner: str = "", collection: str,
     projector_id: str = "", prev_keep: bool = false,
     after_rev: u64 = 0, before_doc: std.json.Value = .Null,
+}
+
+/// Internal, caller-kind-tagged ownership key for `AdviceUndo`. Remote callers
+/// are bound to the authenticated `RemotePeer.id` (length-prefixed so no label
+/// can cross namespaces), never to the display `by` string.
+priv fn advice_owner(caller: isocast.proto.Caller) -> str {
+    match caller {
+        .LocalPerson { .. } => "local-person",
+        .LocalMcp { client, .. } => {
+            let sub = if client.is_empty() { "mcp" } else { client.clone() }
+            "local-mcp:$sub"
+        },
+        .RemotePeer { id, mcp, mcp_by, .. } => {
+            if mcp {
+                let sub = if mcp_by.is_empty() { "mcp" } else { mcp_by.clone() }
+                "remote-mcp:${id.len()}:$id:$sub"
+            } else {
+                "remote-peer:${id.len()}:$id"
+            }
+        },
+        .ObsWebsocket { id, .. } => "obsws:$id",
+        .Plugin { id, .. } => "plugin:$id",
+    }
 }
 
 priv struct AdviceX {
@@ -1085,7 +1108,7 @@ priv fn advice_report_json(mut s: Server, caller: isocast.proto.Caller, suggesti
     let can_undo = if top is .Some(u) {
         if caller is .LocalPerson { .. } { true }
         else if !u.projector_id.is_empty() { false }
-        else { u.by == sanitize_author(scrub(s, caller_author(s, caller, .Null))) }
+        else { !u.owner.is_empty() && u.owner == advice_owner(caller) }
     } else { false }
     isocast.proto.object([
         ("revision", isocast.proto.value(s.ctl.revision)),
@@ -1158,9 +1181,6 @@ priv fn advice_rpc_inner(mut s: Server, mut _io: reactor.Loop, mut out: isocast.
     let method = req.method
     let p = req.params
     let actor = isocast.proto.attributed(caller, req.by)
-    if !(actor is .LocalPerson { .. }) && method != "advice_list" {
-        let _ = restore_redacted_value(.Null, p, method, "")?
-    }
     match method {
         "advice_list" => {
             advice_check_keys(method, p, ["suggestions", "include_dismissed"])?
@@ -1171,6 +1191,7 @@ priv fn advice_rpc_inner(mut s: Server, mut _io: reactor.Loop, mut out: isocast.
         "advice_apply" => {
             advice_require_writer(actor, method)?
             advice_check_keys(method, p, ["key", "option", "revision", "message"])?
+            if !(actor is .LocalPerson { .. }) { let _ = restore_redacted_value(.Null, p, method, "")? }
             let key = isocast.proto.get(p, "key").as_str() ?? fail isocast.proto.invalid("advice_apply.key: expected a finding key like id@subject")
             if !advice_valid_key(key) { fail isocast.proto.invalid("advice_apply.key: invalid finding key") }
             let opt_v = isocast.proto.get(p, "option")
@@ -1201,6 +1222,7 @@ priv fn advice_rpc_inner(mut s: Server, mut _io: reactor.Loop, mut out: isocast.
             }
             let plan = advice_plan_fix(mut s, actor, choice)
             let by = sanitize_author(scrub(s, caller_author(s, actor, p)))
+            let owner = advice_owner(actor)
             let uid = "advice-${s.advice_x.next_undo}"
             let changes = isocast.proto.array([])
             let notes: Vec<std.json.Value> = []
@@ -1215,7 +1237,7 @@ priv fn advice_rpc_inner(mut s: Server, mut _io: reactor.Loop, mut out: isocast.
                         ("id", isocast.proto.string(id)), ("keep_running_when_hidden", isocast.proto.value(keep))]))?
                     s.advice_x.next_undo += 1
                     advice_push_undo(mut s, AdviceUndo {
-                        id: uid.clone(), key: key.clone(), label: choice.label.clone(), by,
+                        id: uid.clone(), key: key.clone(), label: choice.label.clone(), by, owner,
                         collection: s.book.collection.clone(), projector_id: id, prev_keep,
                         after_rev: s.ctl.revision,
                     })
@@ -1254,7 +1276,7 @@ priv fn advice_rpc_inner(mut s: Server, mut _io: reactor.Loop, mut out: isocast.
                     }
                     s.advice_x.next_undo += 1
                     advice_push_undo(mut s, AdviceUndo {
-                        id: uid.clone(), key: key.clone(), label: choice.label.clone(), by,
+                        id: uid.clone(), key: key.clone(), label: choice.label.clone(), by, owner,
                         collection: s.book.collection.clone(), after_rev: s.ctl.revision, before_doc,
                     })
                 },
@@ -1274,6 +1296,7 @@ priv fn advice_rpc_inner(mut s: Server, mut _io: reactor.Loop, mut out: isocast.
         "advice_undo" => {
             advice_require_writer(actor, method)?
             advice_check_keys(method, p, ["id", "revision", "message"])?
+            if !(actor is .LocalPerson { .. }) { let _ = restore_redacted_value(.Null, p, method, "")? }
             let want_id = isocast.proto.get(p, "id")
             if !want_id.is_null() && !want_id.is_str() { fail isocast.proto.invalid("advice_undo.id: expected a string") }
             let msg_v = isocast.proto.get(p, "message")
@@ -1288,8 +1311,7 @@ priv fn advice_rpc_inner(mut s: Server, mut _io: reactor.Loop, mut out: isocast.
             if want_id.as_str() is .Some(id) && !id.is_empty() && id != top.id {
                 fail wrong_state("advice_undo.id: '$id' is not the latest advisor fix (${top.id})")
             }
-            let by = sanitize_author(scrub(s, caller_author(s, actor, .Null)))
-            if !(actor is .LocalPerson { .. }) && top.by != by {
+            if !(actor is .LocalPerson { .. }) && (top.owner.is_empty() || top.owner != advice_owner(actor)) {
                 fail isocast.proto.denied("advice_undo: restricted callers can only undo their own advisor fixes")
             }
             let notes: Vec<str> = []
@@ -1328,6 +1350,7 @@ priv fn advice_rpc_inner(mut s: Server, mut _io: reactor.Loop, mut out: isocast.
         "advice_dismiss" => {
             advice_require_writer(actor, method)?
             advice_check_keys(method, p, ["key"])?
+            if !(actor is .LocalPerson { .. }) { let _ = restore_redacted_value(.Null, p, method, "")? }
             let key = isocast.proto.get(p, "key").as_str() ?? fail isocast.proto.invalid("advice_dismiss.key: expected a finding key")
             if !advice_valid_key(key) { fail isocast.proto.invalid("advice_dismiss.key: invalid finding key") }
             advice_load_dismissed(mut s)
@@ -1349,6 +1372,7 @@ priv fn advice_rpc_inner(mut s: Server, mut _io: reactor.Loop, mut out: isocast.
         "advice_restore" => {
             advice_require_writer(actor, method)?
             advice_check_keys(method, p, ["key", "all"])?
+            if !(actor is .LocalPerson { .. }) { let _ = restore_redacted_value(.Null, p, method, "")? }
             let all = advice_check_bool(method, p, "all", false)?
             let key_v = isocast.proto.get(p, "key")
             let key = if key_v.is_null() { "" } else { key_v.as_str() ?? fail isocast.proto.invalid("advice_restore.key: expected a string") }
@@ -1637,5 +1661,69 @@ test "advice_pump_split backs off when writer is stalled before first split" {
         assert s.demand.split_at == 0
         assert s.advice_x.split_retry_ms == 1550
         assert advice_wait(s) == 250
+    }
+}
+
+test "advice_undo binds ownership to authenticated caller identity, not MCP display label" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, reactor.Reactor.Disabled, ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        std.sys.Fs.make_dir_all("/book/history/objects")?
+        std.sys.Fs.make_dir_all("/takes")?
+        let raw = r#"{"version":1,"name":"Own","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"enabled":true,"encoder":{"codec":"h264","rate_control":"cbr","bitrate_kbps":6000}}},"stream":{"service":"twitch","video_bitrate_kbps":2000},"sources":[{"id":"bars","kind":"test_pattern"},{"id":"mic","kind":"mic"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}]}"#
+        let s = hotkeys_test_server(raw)?
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let local_mcp = isocast.proto.Caller.LocalMcp { client: "mcp:desk" }
+        let id_a = std.text.repeat("a", 64)
+        let id_b = std.text.repeat("b", 64)
+        let peer_a_plain = isocast.proto.Caller.RemotePeer { id: id_a.clone(), name: "dev-a", can_apply: true }
+        let peer_a_mcp = isocast.proto.attributed(peer_a_plain, "mcp:desk")
+        let peer_a_other = isocast.proto.attributed(peer_a_plain, "mcp:other")
+        let peer_b_mcp = isocast.proto.attributed(isocast.proto.Caller.RemotePeer { id: id_b, name: "dev-b", can_apply: true }, "mcp:desk")
+        let apply_lim = isocast.proto.Request {
+            method: "advice_apply",
+            params: isocast.proto.object([("key", isocast.proto.string("audio.missing_limiter@program"))]),
+        }
+        let list_req = isocast.proto.Request { method: "advice_list" }
+        let undo_req = isocast.proto.Request { method: "advice_undo" }
+
+        // 1. Local MCP applies: neither remote Admin with the same "mcp:desk" label may undo.
+        let r1 = advice_rpc(mut s, mut io, mut out, local_mcp, apply_lim)?
+        assert isocast.proto.flag(r1, "applied", false)
+        assert isocast.proto.get(isocast.proto.get(r1, "last_applied"), "owner").is_null()
+        for other in [peer_a_mcp.clone(), peer_b_mcp.clone(), peer_a_plain.clone()] {
+            let lr = advice_rpc(mut s, mut io, mut out, other, list_req)?
+            assert !isocast.proto.flag(lr, "can_undo", true)
+            assert (try advice_rpc(mut s, mut io, mut out, other, undo_req)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        }
+        let lr_loc = advice_rpc(mut s, mut io, mut out, local_mcp, list_req)?
+        assert isocast.proto.flag(lr_loc, "can_undo", false)
+        let u1 = advice_rpc(mut s, mut io, mut out, local_mcp, undo_req)?
+        assert isocast.proto.flag(u1, "undone", false)
+
+        // 2. Remote Admin A (mcp:desk) applies: Admin B (mcp:desk), local MCP (mcp:desk),
+        //    Admin A (mcp:other), and non-MCP Admin A are all refused; Admin A (mcp:desk) succeeds.
+        let r2 = advice_rpc(mut s, mut io, mut out, peer_a_mcp, apply_lim)?
+        assert isocast.proto.flag(r2, "applied", false)
+        for other in [peer_b_mcp.clone(), local_mcp.clone(), peer_a_other.clone(), peer_a_plain.clone()] {
+            let lr = advice_rpc(mut s, mut io, mut out, other, list_req)?
+            assert !isocast.proto.flag(lr, "can_undo", true)
+            assert (try advice_rpc(mut s, mut io, mut out, other, undo_req)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        }
+        let lr_a = advice_rpc(mut s, mut io, mut out, peer_a_mcp, list_req)?
+        assert isocast.proto.flag(lr_a, "can_undo", false)
+        let u2 = advice_rpc(mut s, mut io, mut out, peer_a_mcp, undo_req)?
+        assert isocast.proto.flag(u2, "undone", false)
+
+        // 3. Local person may still undo a remote MCP fix.
+        let r3 = advice_rpc(mut s, mut io, mut out, peer_a_mcp, apply_lim)?
+        assert isocast.proto.flag(r3, "applied", false)
+        let lr_p = advice_rpc(mut s, mut io, mut out, person, list_req)?
+        assert isocast.proto.flag(lr_p, "can_undo", false)
+        let u3 = advice_rpc(mut s, mut io, mut out, person, undo_req)?
+        assert isocast.proto.flag(u3, "undone", false)
     }
 }

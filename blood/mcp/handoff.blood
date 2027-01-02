@@ -12,7 +12,7 @@ priv fn mcp_disk_endpoint(path: str) -> str needs { std.sys.Env } {
     std.path.join_in(.Windows, std.path.join_in(.Windows, local, "Isocast"), "pipe-$hash.sock")
 }
 
-priv fn mcp_close_conn(mut c: DaemonConn) needs { McpPipe, std.sys.Net } {
+priv fn mcp_close_conn(mut c: DaemonConn) needs { McpHost } {
     if std.os.target() is .Windows {
         if c.pipe_open {
             McpPipe.close()
@@ -308,7 +308,7 @@ priv fn mcp_wait_hangup(c: DaemonConn, timeout_ms: u64) -> bool
 }
 
 priv fn mcp_raw_rpc(mut c: DaemonConn, method: str, timeout_ms: u64) -> (isocast.handoff.RpcOutcome, std.bytes.Bytes)
-    needs { McpPipe, std.sys.Net, std.sys.Clock }
+    needs { McpHost, std.sys.Clock }
 {
     let empty = std.bytes.Bytes.new()
     let id = c.next_id
@@ -348,9 +348,10 @@ priv fn mcp_raw_rpc(mut c: DaemonConn, method: str, timeout_ms: u64) -> (isocast
         mcp_close_conn(mut c)
         return (isocast.handoff.RpcOutcome { ok: false, code: -32000, message: "isocastd sent an unreadable response" }, move empty)
     }
-    if root.get("id") is .Some(rid) && !rid.is_null() && rid.as_u64() != .Some(id) {
+    let has_error = root.get("error") is .Some(ev) && !ev.is_null()
+    if !isocast.remote_client.valid_response_id(root, id, has_error) {
         mcp_close_conn(mut c)
-        return (isocast.handoff.RpcOutcome { ok: false, code: -32000, message: "isocastd returned a mismatched response id" }, move empty)
+        return (isocast.handoff.RpcOutcome { ok: false, code: -32000, message: "isocastd returned a missing or mismatched response id" }, move empty)
     }
     if root.get("error") is .Some(ev) && !ev.is_null() {
         let code = if ev.get("code") is .Some(cv) { cv.as_i64() ?? -32000 } else { -32000 }
@@ -371,7 +372,7 @@ priv fn mcp_raw_rpc(mut c: DaemonConn, method: str, timeout_ms: u64) -> (isocast
 }
 
 priv fn mcp_reconcile(mut c: DaemonConn, allow_launch: bool) -> Result<(), str>
-    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    needs { McpHost, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio }
 {
     let scope = isocast.handoff.Scope {
         is_remote: false,
@@ -452,7 +453,7 @@ priv fn mcp_reconcile(mut c: DaemonConn, allow_launch: bool) -> Result<(), str>
 /// re-check on later calls; permanent warnings keep the connection and reuse
 /// the cached probe.
 priv fn mcp_ensure_engine(mut c: DaemonConn, method: str) -> Result<bool, RpcReply>
-    needs { McpPipe, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+    needs { McpHost, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Process, std.sys.Clock, std.sys.Stdio }
 {
     let is_shutdown = method == "shutdown_if_idle"
     let no_start = std.sys.Env.var_non_empty("ISOCAST_NO_AUTOSTART") == .Some("1")
@@ -498,27 +499,28 @@ priv fn mcp_ensure_engine(mut c: DaemonConn, method: str) -> Result<bool, RpcRep
     }
 }
 
-priv fn mcp_write_status_result(raw: [u8], detail: bool, warning: str, mut out: std.bytes.Bytes) {
+priv fn mcp_write_status_result(raw: [u8], detail: bool, warning: str, mut out: std.bytes.Bytes) -> Result<(), str> {
     if detail {
         let body = isocast.handoff.inject_status_warning(raw, warning)
         write_tool_text(mut out, body.view_of(), false)
     } else {
         let compact = std.bytes.Bytes.with_capacity(1024)
-        compact_status_into(raw, mut compact)
+        compact_status_into(raw, mut compact)?
         let body = isocast.handoff.inject_compact_warning(compact.view_of(), warning)
         write_tool_text(mut out, body.view_of(), false)
     }
+    .Ok(())
 }
 
 test "mcp_write_status_result carries handoff_warning in detail and compact status" {
     let raw = "{\"state\":\"recording\",\"diagnostics\":{\"previous_abnormal\":[]}}"
     let warn = "Engine 0.0.19 (old) is still recording."
     let detail_out = std.bytes.Bytes.new()
-    mcp_write_status_result(raw, true, warn, mut detail_out)
+    assert mcp_write_status_result(raw, true, warn, mut detail_out) is .Ok(_)
     let ds = detail_out.to_str()?
     assert ds.contains("handoff_warning") && ds.contains("diagnostics") && ds.contains("previous_abnormal")
     let compact_out = std.bytes.Bytes.new()
-    mcp_write_status_result(raw, false, warn, mut compact_out)
+    assert mcp_write_status_result(raw, false, warn, mut compact_out) is .Ok(_)
     let cs = compact_out.to_str()?
     assert cs.contains("handoff_warning") && cs.contains("still recording")
 }

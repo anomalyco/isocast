@@ -51,14 +51,18 @@ installs it at `/usr/bin/isocast`; the portable installer links it into
 A change with a mistake in it is refused as a whole, with the field and the
 values it accepts. When a change leaves something viewers would trip over, like
 text too small for a phone, cut off, covered or hard to read, the reply says so
-in `look` with a fix (three at most, only about what changed). `isocast mcp --tools all` serves every method as its own
-tool instead; [MCP tools](mcp-tools.md) lists them.
+in `look` with a fix (three at most, only about what changed).
+`--tools all` is retired; [MCP tools](mcp-tools.md) lists the default seven
+tools and `--tools chat`, and [openrpc.json](openrpc.json) lists every
+engine method callable through `call` and `run`.
 
-## Read Twitch chat
+## Read live chat
 
-Add a public channel with `isocast chat add twitch CHANNEL`. For an agent
+Add a channel with `isocast chat add twitch CHANNEL` (or `kick` for a public
+Kick channel, or `youtube` with a live chat ID when a YouTube API key or
+account is configured). For an agent
 that watches it unattended, use `isocast mcp --tools chat`. Its only tool
-is `read_chat`. The full tool list also has it. With the default tools, use
+is `read_chat`. With the default tools, use
 `call` with `{"method":"chat_read"}` or `run` with
 `return await isocast.chat_read({})`.
 
@@ -88,15 +92,17 @@ remove the scene that's on air.
 
 ## Before you hand it over
 
-- Through the default tools, an agent can't open the engine to other computers, add plugins, publish a bug report or, while you're live or recording, show an app you hid; `isocast mcp --tools all` has them. It can hide one at any time.
+- An agent can't open the engine to other computers, add or inspect plugins, manage streaming accounts, configure network-input listeners or credentials, read or write slide files or manage display outputs, publish a bug report, turn off Cover or `cover.mute`, or show an app you hid. It can turn Cover on or hide an app at any time.
+- While the engine is running, `snapshot` refuses unplaced displays, windows and cameras.
 - The agent is told to start a recording or a stream only when you ask. Your
   agent app decides whether it must check with you first, so keep approval
   on for `call` and `run` if you want that.
 - Only a person on the engine computer can set or clear stream keys,
   change the main stream's service or server, edit additional destinations
-  or change another canvas's stream. These limits also apply to `--tools all`.
+  or change another canvas's stream.
   Agents can check key status and control streams you configured.
 - Granting screen, camera or microphone access always needs a person at the
   computer.
 - To let an agent control another computer, [pair it](remote-engines.md) and
-  add `--engine NAME`.
+  add `--engine NAME`. Remote MCP enforces both these MCP limits and the
+  paired client's role (`viewer`, `operator` or `admin`).

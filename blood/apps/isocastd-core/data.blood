@@ -2,7 +2,14 @@ namespace isocastd_core
 
 priv fn each_text(v: std.json.Value, field: str, mut out: Vec<(str, str)>) {
     match v {
-        .Object { keys, values } => { for i in 0..keys.len() { each_text(values.get(i), keys.get(i), mut out) } },
+        .Object { keys, values } => {
+            let css_hint = value_diff_path_field(keys, values, false) == "css"
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let cf = if css_hint && is_diff_value_field(k) { "css" } else { k }
+                each_text(values.get(i), cf, mut out)
+            }
+        },
         .List { items } => { for i in 0..items.len() { each_text(items.get(i), "", mut out) } },
         .Str { value } => out.push((value.clone(), field.clone())),
         _ => {},
@@ -12,16 +19,20 @@ priv fn each_text(v: std.json.Value, field: str, mut out: Vec<(str, str)>) {
 // A placeholder sits where a stored link is, and the new value no longer holds that link.
 priv fn mask_covers_link(live: std.json.Value, incoming: std.json.Value, field: str, kept: std.BTreeSet<str>) -> bool {
     if incoming is .Object { keys, values } {
+        let css_hint = live_css_diff_hint(live)
         for i in 0..keys.len() {
-            if mask_covers_link(isocast.proto.get(live, keys.get(i)), values.get(i), keys.get(i), kept) { return true }
+            let k = keys.get(i)
+            let cf = if css_hint && is_diff_value_field(k) { "css" } else { k }
+            if mask_covers_link(isocast.proto.get(live, k), values.get(i), cf, kept) { return true }
         }
         return false
     }
     if incoming is .List { items: rows } {
-        let live_rows = isocast.proto.items(live)
-        let inc_rows = isocast.proto.items(incoming)
+        let .List { items: lxs } = live else { return false }
+        if lxs.len() == 0 { return false }
+        let (peers, _) = replace_peer_indices(field, live, incoming)
         for i in 0..rows.len() {
-            if mask_covers_link(match_replace_row(field, live_rows, inc_rows, rows.get(i), i), rows.get(i), "", kept) { return true }
+            if peers[i] is .Some(pi) && mask_covers_link(lxs.get(pi), rows.get(i), "", kept) { return true }
         }
         return false
     }
@@ -86,6 +97,9 @@ priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: st
         let cover_keys: Vec<str> = []
         let updates: Vec<(str, bool, DataWriter)> = []
         let persisted_changed = false
+        let store_css_hint = if restricted && store.get("path") is .Some(raw_p) {
+            (std.json.Value.parse(raw_p) ?? .Null).as_str() is .Some(ps) && diff_path_field(ps) == "css"
+        } else { false }
         for i in 0..keys.len() {
             let key = keys.get(i)
             if !valid_data_key(key) { fail isocast.proto.invalid("values[$key]: invalid data key") }
@@ -97,10 +111,11 @@ priv fn data_rpc(mut s: Server, caller: isocast.proto.Caller, method: str, p: st
                 } else {
                     std.json.Value.Null
                 }
-                match try restore_redacted_value(live_val, incoming, "values.$key", key) {
+                let eff_key = if store_css_hint && is_diff_value_field(key) { "css" } else { key }
+                match try restore_redacted_value(live_val, incoming, "values.$key", eff_key) {
                     .Ok(v) => v,
                     .Err(e) => {
-                        if e.code != isocast.proto.NOT_PERMITTED || mask_drops_link(live_val, incoming, key) { fail e }
+                        if e.code != isocast.proto.NOT_PERMITTED || mask_drops_link(live_val, incoming, eff_key) { fail e }
                         incoming.clone()
                     },
                 }
@@ -618,6 +633,9 @@ priv fn build_chat_doc_with(s: Server, caller: isocast.proto.Caller, scene: str,
 
 priv fn scene_pixels(s: Server, caller: isocast.proto.Caller, scene: str, source: str, width: u32, height: u32, vertical: bool)
     -> Vec<u8> needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } fails { Fault } {
+    if s.ctl.cover.on && engine_full_running(s) {
+        fail fault("snapshot: live cover animation state unavailable outside the media loop")
+    }
     let doc = build_chat_doc(s, caller, scene, if vertical { "vertical" } else { "" })
     let ready_browsers = [r.0.clone() for r in s.inputs if r.1 == 1]
     let raw = render_setup_raw(s, caller)

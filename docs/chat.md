@@ -1,12 +1,19 @@
 # Chat, sign-in and plugin panels
 
-**Built: slice 1.** Read public Twitch chat without signing in. The feed is
-private to readers. The on-screen chat source still connects separately.
-Sign-in, other sites, panels and sending are designs for later slices.
+**Built in 1.0:** read up to 8 chat channels (public Twitch and Kick without
+signing in; YouTube live chat when an API key or configured account is
+available) and show up to 8 native on-screen chat overlays (single channel,
+merged, or pinned-only). Twitch emotes render as still pictures (PNG, WebP,
+and the first frame of GIFs); Kick and YouTube emotes stay plain text. The desktop app includes a Chat
+dock (**Docks › Chat**) and Chat sheet (**Tools › Chat…**) with engine-backed pinning (`chat_pin` / `chat_unpin`),
+and deletions and clears apply across the dock and every overlay for that
+channel. OAuth client IDs are not shipped by default, so unconfigured
+account providers stay hidden in the app. Sending, X chat, and plugin panels
+below remain designs for later releases.
 Site rules were checked on 2026-12-22; the sources are at the end.
 
 ```sh
-isocast chat add twitch CHANNEL
+isocast chat add twitch CHANNEL      # or kick, youtube
 isocast chat --follow --json
 isocast chat remove twitch CHANNEL
 ```
@@ -82,8 +89,9 @@ removed messages but not muted people, whose old messages stay.
 
 ## 2. The API
 
-Slice 1 provides `chat_read` and `chat_changed`. Account methods and events
-come with sign-in.
+1.0 provides `chat_read`, `chat_pin`, `chat_unpin` and `chat_changed` (plus
+local-only `account_*` methods when a provider's OAuth client ID is
+configured).
 
 | Method or event | Does | Who |
 |---|---|---|
@@ -147,7 +155,7 @@ absent when no channels are set up.
 |---|---|
 | CLI | `isocast chat [--follow] [--site twitch] [--after SEQ] [--json]`; `--follow --json` prints one entry a line, and `{"type":"missed"}` when you must discard older messages |
 | | `isocast chat add\|remove twitch CHANNEL` edits the setup |
-| MCP | `chat_read` through `call` and `run`; the tool `read_chat` with `--tools all` |
+| MCP | `chat_read` through `call` and `run` |
 | | `isocast mcp --tools chat` serves `read_chat` and nothing else |
 
 ### What an agent sees
@@ -221,7 +229,7 @@ connection and removes that site's messages. Offline, it does the last three
 and says where to disconnect Isocast on the site.
 
 **Who may start one.** The app, or `isocast account sign-in` typed in a
-terminal, here or on a paired computer. MCP refuses it even with `--tools all`,
+terminal on the engine computer. MCP and remote callers are refused,
 plugins can't be granted it, and obs-websocket has no request for it. A program
 running as you could pretend to be the CLI, so the real lock is the site's own
 page: nothing is allowed until someone signed in there presses Authorize.

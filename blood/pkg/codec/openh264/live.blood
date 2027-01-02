@@ -135,9 +135,17 @@ priv fn pixel_format(f: frame.PixelFormat) -> u32 fails { codec.Error } {
     match f { .Nv12 => 0, .I420 => 1, _ => fail .InvalidConfig }
 }
 
+/// Match Rust Linux's recording quality ladder (1..=100 -> QP 38..=16):
+/// low=30->32, medium=50->27, high=70->23, very_high=85->20, incredible=100->16.
+pub fn recording_qp(quality: u32) -> u32 fails { codec.Error } {
+    if quality < 1 || quality > 100 { fail .InvalidConfig }
+    38 - quality * 22 / 100
+}
+
 /// Profiles 0/66 and the generic H.264 default ceiling (100) all produce
 /// Constrained Baseline. CBR pads with filler data to hold the target rate;
-/// VBR targets bitrate without padding. Quality 0..100 selects a fixed quantizer.
+/// VBR targets bitrate without padding. Quality 1..100 selects a fixed
+/// quantizer (QP 38..16).
 pub fn open_with(c: codec.VideoConfig, options: Config) -> codec.VideoSession
     needs { Sys, Scope } fails { codec.Error } {
     c.validate()?
@@ -146,7 +154,7 @@ pub fn open_with(c: codec.VideoConfig, options: Config) -> codec.VideoSession
     let (mode, kbps, peak, quality) = match c.control {
         .Cbr { kbps } => (0u32, kbps, kbps, 0u32),
         .Vbr { target_kbps, max_kbps } => (1u32, target_kbps, max_kbps, 0u32),
-        .Quality { q } => (2u32, 6000u32, 6000u32, q.to_u32()),
+        .Quality { q } => { let _ = recording_qp(q.to_u32())?; (2u32, 6000u32, 6000u32, q.to_u32()) },
         _ => fail .InvalidConfig,
     }
     let color = c.color
@@ -239,6 +247,33 @@ test "CPU slots own writes, reject short planes and retire generations" {
         let b = write_i420(4620, 0, data)?
         assert a.bank() == 4620 && b.slot() == 0 && a.gen() < b.gen()
         assert Sys.control(0, 0, 0) == -2 && packet_len(a) == 0
+    }
+}
+
+test "recording_qp matches Rust Linux ladder, monotonicity and bounds" {
+    assert (try recording_qp(0)) is .Err(.InvalidConfig)
+    assert (try recording_qp(101)) is .Err(.InvalidConfig)
+    assert recording_qp(1)? == 38
+    assert recording_qp(30)? == 32
+    assert recording_qp(50)? == 27
+    assert recording_qp(70)? == 23
+    assert recording_qp(85)? == 20
+    assert recording_qp(100)? == 16
+    let prev = 38u32
+    for q in 1u32..101 {
+        let qp = recording_qp(q)?
+        assert qp <= prev && qp >= 16 && qp <= 38
+        prev = qp
+    }
+    provide { Sys, Live } {
+        for bad in [0u8, 101u8] {
+            let c = codec.VideoConfig.h264(64, 48, mediatime.Rate.new(30, 1)?)
+            c.control = .Quality { q: bad }
+            match try open_with(c, Config { path: "/nonexistent/blood-openh264" }) {
+                .Ok(s) => { codec.VideoEncoder.close(move s); assert false },
+                .Err(e) => assert e == .InvalidConfig,
+            }
+        }
     }
 }
 

@@ -1,0 +1,732 @@
+/// Nonblocking TCP streams for pinned Ed25519 mTLS 1.3 (`isocast/2`) sessions.
+/// Provides both deadline-driven `Tunnel` (for single-RPC / pairing / watch /
+/// macOS sibling tunnel) and nonblocking `AsyncTunnel` (for concurrent MCP
+/// `run` slots on Linux and Windows).
+namespace isocast.remote_client
+
+pub const READ_STEP: u64 = 16384
+pub const MAX_REQUEST_BYTES: u64 = 1048576
+
+pub linear struct Tunnel {
+    pub fd: std.os.Fd,
+    pub tls: tlsx.Conn,
+}
+
+pub fn retire(move stream: Tunnel) needs { std.sys.Net, tlsx.Tls } {
+    let Tunnel { fd, tls: handle } = move stream
+    tlsx.Tls.close(move handle)
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn time_left(until: u64) -> u64 needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now >= until { fail timed_out_err("remote engine timed out") }
+    until - now
+}
+
+priv fn wait_socket(fd: std.os.Fd, interest: std.sys.InterestFlag, until: u64)
+    needs { std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let poll = std.sys.Poll.open() ?? fail failed("cannot wait for remote engine")
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(interest))
+        ?? fail failed("cannot monitor remote socket")
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let count = std.sys.Poll.wait(mut poll, mut events, .Some(time_left(until)?)) ?? fail failed("remote socket failed")
+        if count > 0 { return }
+    }
+}
+
+/// Enable TCP keepalive with 10 s idle, 1 s interval and 3 probes
+/// (matching docs/remote-engines.md decision 18).
+pub fn configure_keepalive(fd: std.os.Fd) needs { std.os.Libc } {
+    let keepalive = if std.os.linux() { 9i32 } else { 8i32 }
+    std.os.set_option(fd, std.os.SOL_SOCKET, keepalive, 1) ?? ()
+    let idle = if std.os.linux() { 4i32 } else if std.os.macos() { 16i32 } else { 3i32 }
+    let intvl = if std.os.linux() { 5i32 } else if std.os.macos() { 257i32 } else { 17i32 }
+    let cnt = if std.os.linux() { 6i32 } else if std.os.macos() { 258i32 } else { 16i32 }
+    std.os.set_option(fd, std.os.IPPROTO_TCP, idle, 10) ?? ()
+    std.os.set_option(fd, std.os.IPPROTO_TCP, intvl, 1) ?? ()
+    std.os.set_option(fd, std.os.IPPROTO_TCP, cnt, 3) ?? ()
+}
+
+priv fn resolve_candidates(address: str) -> Vec<std.sys.SocketAddr>
+    needs { std.sys.Dns } fails { Error }
+{
+    let parts = std.text.rsplit_once(address, ":") ?? fail failed("expected host:port")
+    let port = std.num.parse_u64(parts.after) ?? fail failed("invalid remote port")
+    let host = if parts.before.starts_with("[") && parts.before.ends_with("]") { parts.before[1..(parts.before.len()-1)].clone() } else { parts.before.clone() }
+    let hosts: Vec<str> = if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { [ip.text()] }
+        else { std.sys.Dns.resolve(host) ?? fail failed("cannot resolve remote engine") }
+    let all = std.sys.SocketAddr.from_dns(hosts, port.to_u16()) ?? fail failed("invalid remote address")
+    let out: Vec<std.sys.SocketAddr> = []
+    for i in 0..std.num.min(all.len(), 8) { out.push(all[i]) }
+    if out.is_empty() { fail failed("cannot resolve remote engine") }
+    out
+}
+
+pub fn dial(address: str, until: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.os.Libc } fails { Error }
+{
+    let addresses = resolve_candidates(address)?
+    for i in 0..addresses.len() {
+        let ns = std.num.min(time_left(until)?, 3000000000)
+        let timeout = std.os.Timespec { sec: (ns / 1000000000).to_i64(), nsec: (ns % 1000000000).to_i64() }
+        let fd = std.sys.Net.connect(addresses[i], .Some(timeout)) ?? continue
+        std.sys.Net.set_nonblocking(fd, true) ?? { std.sys.Net.close_quiet(move fd); continue }
+        configure_keepalive(fd)
+        return move fd
+    }
+    fail failed("cannot connect to remote engine")
+}
+
+priv fn send_wire(fd: std.os.Fd, data: [u8], until: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let offset = 0u64
+    while offset < data.len() {
+        let _ = time_left(until)?
+        let n = std.sys.Net.send_vectored2(fd, data[offset..data.len()], []) catch {
+            e => {
+                if e.kind.is_interrupted() { continue }
+                if e.kind is .WouldBlock { wait_socket(fd, .Writable, until)?; continue }
+                fail failed("remote socket write failed")
+            },
+        }
+        if n == 0 { fail failed("remote engine closed the connection") }
+        offset += n
+    }
+}
+
+pub fn flush_tls(mut t: Tunnel, until: u64) needs { ClientHost, std.sys.Clock } fails { Error } {
+    let data = [0u8; 16384]
+    loop {
+        let n = tlsx.Tls.take_tx(mut t.tls, mut data) ?? fail failed("TLS output failed")
+        if n == 0 { return }
+        send_wire(t.fd, data[0..n], until)?
+    }
+}
+
+priv fn feed_tls(mut t: Tunnel, until: u64) -> bool needs { ClientHost, std.sys.Clock } fails { Error } {
+    let bytes = std.bytes.Bytes.with_capacity(READ_STEP)
+    loop {
+        let _ = time_left(until)?
+        let n = std.sys.Net.recv_upto(t.fd, mut bytes, READ_STEP) catch {
+            e => {
+                if e.kind.is_interrupted() { continue }
+                if e.kind is .WouldBlock { wait_socket(t.fd, .Readable, until)?; continue }
+                fail failed("remote socket read failed")
+            },
+        }
+        if n == 0 { return false }
+        tlsx.Tls.feed_rx(mut t.tls, bytes.view_of()) ?? fail failed("TLS input failed")
+        return true
+    }
+}
+
+pub fn read_tls(mut t: Tunnel, mut dst: [u8], until: u64) -> i64
+    needs { ClientHost, std.sys.Clock } fails { Error }
+{
+    loop {
+        let _ = time_left(until)?
+        let n = tlsx.Tls.read(mut t.tls, mut dst) catch {
+            tlsx.Error.Closed => return 0,
+            _ => fail failed("remote TLS read failed"),
+        }
+        flush_tls(mut t, until)?
+        if n != 0 { return n.to_i64() }
+        if !feed_tls(mut t, until)? { return 0 }
+    }
+}
+
+pub fn write_tls(mut t: Tunnel, data: [u8], until: u64)
+    needs { ClientHost, std.sys.Clock } fails { Error }
+{
+    let pos = 0u64
+    while pos < data.len() {
+        let _ = time_left(until)?
+        let end = std.num.min(data.len(), pos + READ_STEP)
+        let n = tlsx.Tls.write(mut t.tls, data[pos..end]) ?? fail failed("remote TLS write failed")
+        flush_tls(mut t, until)?
+        if n == 0 && !feed_tls(mut t, until)? { fail failed("remote engine closed the connection") }
+        pos += n
+    }
+}
+
+/// Nonblocking liveness check for an idle reused RPC tunnel. Consumes TLS 1.3
+/// post-handshake control records (such as NewSessionTicket) while detecting
+/// peer close_notify, TCP EOF, or unexpected plaintext.
+pub fn probe_alive(mut t: Tunnel) -> bool needs { ClientHost } {
+    let probe_plain = [0u8; 1]
+    let tx_buf = [0u8; 16384]
+    for _ in 0..8 {
+        let rx = std.bytes.Bytes.with_capacity(4096)
+        let got = try std.sys.Net.recv_upto(t.fd, mut rx, 4096)
+        match got {
+            .Err(e) => {
+                if e.kind is .WouldBlock { return true }
+                if e.kind.is_interrupted() { continue }
+                return false
+            },
+            .Ok(n) => {
+                if n == 0 { return false }
+                if (try tlsx.Tls.feed_rx(mut t.tls, rx.view_of())).is_err() { return false }
+                let pn = match try tlsx.Tls.read(mut t.tls, mut probe_plain) {
+                    .Ok(k) => k,
+                    .Err(_) => return false,
+                }
+                if pn > 0 { return false }
+                let tn = tlsx.Tls.take_tx(mut t.tls, mut tx_buf) ?? return false
+                if tn > 0 {
+                    // Best-effort nonblocking flush of any TLS control reply; if blocked, reconnect cleanly.
+                    let sent = std.sys.Net.send_vectored2(t.fd, tx_buf[0..tn], []) ?? return false
+                    if sent != tn { return false }
+                }
+            },
+        }
+    }
+    false
+}
+
+// Both the leaf DER and its Ed25519 SPKI are authenticated out of band.
+// Never use the peer's Hello or a discovered address to establish trust.
+priv fn verify_peer(handle: tlsx.Conn, der: Vec<u8>, pin: isocast.remote.Fingerprint)
+    needs { tlsx.Tls } fails { Error }
+{
+    let info = tlsx.Tls.peer_info(handle) ?? fail failed("missing remote TLS peer")
+    if info.version != .Tls13 || info.alpn != .Some(isocast.remote.ALPN) ||
+        info.cert_sha256 != .Some(std.crypto.sha256(der)) || info.spki_sha256 != .Some(pin.bytes()) {
+        fail failed("expected the paired isocast/2 certificate")
+    }
+}
+
+priv fn handshake(mut t: Tunnel, der: Vec<u8>, pin: isocast.remote.Fingerprint, until: u64)
+    needs { ClientHost, std.sys.Clock } fails { Error }
+{
+    loop {
+        let _ = time_left(until)?
+        let step = tlsx.Tls.step(mut t.tls) ?? fail failed("remote TLS handshake or certificate check failed")
+        flush_tls(mut t, until)?
+        match step {
+            .WantRead => if !feed_tls(mut t, until)? { fail failed("remote engine closed the handshake") },
+            .WantWrite => continue,
+            .Closed => fail failed("remote TLS handshake refused"),
+            .Ready => break,
+        }
+    }
+    verify_peer(t.tls, der, pin)?
+}
+
+pub fn open_tunnel(
+    address: str,
+    der: Vec<u8>,
+    move id: tlsx.Identity,
+    version: str,
+    commit: str,
+    ticket: [u8],
+    name: str,
+) -> Tunnel needs { ClientHost, std.sys.Clock, std.os.Libc } fails { Error } {
+    let config = tlsx.ClientConfig { min_version: .Tls13, alpn: [isocast.remote.ALPN],
+        identity: .Some(move id), anchors_der: [der.clone()] }
+    defer config.wipe()
+    let hello = isocast.remote.Hello.new(version, commit) ?? fail failed("invalid client build identity")
+    let pin = certificate_pin(der)?
+    config.pinned_spki_sha256 = .Some(pin.bytes())
+    let handle = tlsx.Tls.open_client(config) ?? fail failed("cannot load TLS identity or anchor")
+    let until = std.sys.Clock.now() + 10000000000
+    let fd = dial(address, until) catch { e => { tlsx.Tls.close(move handle); fail e } }
+    let t = Tunnel { fd: move fd, tls: move handle }
+    errdefer retire(move t)
+    if !ticket.is_empty() {
+        let .Some(client) = config.identity else { fail failed("missing client certificate") }
+        send_wire(t.fd, "PAIR ${std.enc.hex_str(client.cert_chain_der[0])}\n", until)?
+    }
+    handshake(mut t, der, pin, until)?
+    if !ticket.is_empty() {
+        // Only the 128-bit ticket travels inside mTLS. Do not stringify it.
+        let frame = std.bytes.Bytes.with_capacity(isocast.remote.MAX_HELLO_BYTES)
+        defer frame.zeroize()
+        frame.push_str("{\"name\":")
+        std.json.push_str(mut frame, name)
+        frame.push_str(",\"code\":\"")
+        frame.push_bytes(ticket)
+        frame.push_str("\"}\n")
+        write_tls(mut t, frame.view_of(), until)?
+    }
+    let incoming = [0u8; 1024]
+    let n = 0u64
+    loop {
+        if n >= isocast.remote.MAX_HELLO_BYTES { fail failed("remote Hello too large") }
+        let got = read_tls(mut t, mut incoming[n..isocast.remote.MAX_HELLO_BYTES], until)?
+        if got == 0 { fail failed("remote engine closed before Hello") }
+        n += got.to_u64()
+        if incoming[n - 1] == '\n' { break }
+    }
+    hello.negotiate(isocast.remote.ALPN, incoming[0..n]) ?? fail failed("remote Hello: protocol, version or commit mismatch")
+    write_tls(mut t, hello.to_frame(), until)?
+    move t
+}
+
+/// Nonblocking pinned `isocast/2` mTLS session for concurrent RPC and watch slots.
+/// `phase`: 0 = TCP connect, 1 = TLS handshake, 2 = server Hello, 3 = ready.
+pub linear struct AsyncTunnel {
+    pub fd: Option<std.os.Fd>,
+    pub tls: tlsx.Conn,
+    pub candidates: Vec<std.sys.SocketAddr>,
+    pub next_cand: u64,
+    pub cand_deadline: u64,
+    pub der: Vec<u8>,
+    pub pin: isocast.remote.Fingerprint,
+    pub hello: isocast.remote.Hello,
+    pub deadline: u64,
+    pub phase: u8,
+    pub hello_buf: Vec<u8>,
+    pub wire_tx: std.bytes.Bytes,
+    pub wire_off: u64,
+    pub plain_tx: std.bytes.Bytes,
+    pub plain_off: u64,
+}
+
+pub fn retire_async(move stream: AsyncTunnel) needs { std.sys.Net, tlsx.Tls } {
+    let AsyncTunnel { fd, tls: handle, .. } = move stream
+    tlsx.Tls.close(move handle)
+    if move fd is .Some(sock) { std.sys.Net.close_quiet(move sock) }
+}
+
+priv fn start_next_candidate(mut t: AsyncTunnel) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.os.Libc } fails { Error }
+{
+    if t.fd.take() is .Some(old) { std.sys.Net.close_quiet(move old) }
+    while t.next_cand < t.candidates.len() {
+        let now = std.sys.Clock.now()
+        if now >= t.deadline { fail timed_out_err("remote engine timed out") }
+        let addr = t.candidates[t.next_cand]
+        t.next_cand += 1
+        match try std.sys.Net.connect_start(addr) {
+            .Ok(.Connected { fd }) => {
+                std.sys.Net.set_nonblocking(fd, true) ?? { std.sys.Net.close_quiet(move fd); continue }
+                configure_keepalive(fd)
+                if std.mem.replace(mut t.fd, .Some(move fd)) is .Some(prev) { std.sys.Net.close_quiet(move prev) }
+                t.phase = 1
+                return true
+            },
+            .Ok(.InProgress { fd }) => {
+                t.cand_deadline = std.num.min(t.deadline, now + 3000000000)
+                if std.mem.replace(mut t.fd, .Some(move fd)) is .Some(prev) { std.sys.Net.close_quiet(move prev) }
+                t.phase = 0
+                return false
+            },
+            .Err(_) => continue,
+        }
+    }
+    fail failed("cannot connect to remote engine")
+}
+
+priv fn poll_connect_ready(fd: std.os.Fd) -> bool needs { std.sys.Poll } {
+    let poll = std.sys.Poll.open() ?? return false
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    if (try std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))).is_err() {
+        return false
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let count = std.sys.Poll.wait(mut poll, mut events, .Some(0)) ?? return false
+    count > 0
+}
+
+priv fn step_connect_nb(mut t: AsyncTunnel) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc } fails { Error }
+{
+    loop {
+        if t.phase >= 1 { return true }
+        let now = std.sys.Clock.now()
+        if now >= t.deadline { fail timed_out_err("remote engine timed out") }
+        let .Some(fd) = t.fd.take() else {
+            if start_next_candidate(mut t)? { return true }
+            return false
+        }
+        if poll_connect_ready(fd) {
+            if (try std.sys.Net.connect_finish(fd)).is_ok() {
+                configure_keepalive(fd)
+                if std.mem.replace(mut t.fd, .Some(move fd)) is .Some(prev) { std.sys.Net.close_quiet(move prev) }
+                t.phase = 1
+                return true
+            }
+            std.sys.Net.close_quiet(move fd)
+            if start_next_candidate(mut t)? { return true }
+            return false
+        }
+        if now >= t.cand_deadline {
+            std.sys.Net.close_quiet(move fd)
+            if start_next_candidate(mut t)? { return true }
+            return false
+        }
+        if std.mem.replace(mut t.fd, .Some(move fd)) is .Some(prev) { std.sys.Net.close_quiet(move prev) }
+        return false
+    }
+}
+
+priv fn drain_wire_nb(mut t: AsyncTunnel) -> bool needs { ClientHost } fails { Error } {
+    let .Some(fd) = t.fd.take() else { fail failed("remote connection closed") }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let scratch = [0u8; 16384]
+    let done = true
+    loop {
+        while t.wire_off < t.wire_tx.len() {
+            let view = t.wire_tx.view_range(t.wire_off, t.wire_tx.len())
+            let n = std.sys.Net.send_vectored2(fd, view, []) catch {
+                e => {
+                    if e.kind.is_interrupted() { continue }
+                    if e.kind is .WouldBlock { done = false; break }
+                    fail failed("remote socket write failed")
+                },
+            }
+            if n == 0 { fail failed("remote engine closed the connection") }
+            t.wire_off += n
+        }
+        if !done { break }
+        if t.wire_tx.len() > 0 {
+            t.wire_tx.clear()
+            t.wire_off = 0
+        }
+        let got = tlsx.Tls.take_tx(mut t.tls, mut scratch) ?? fail failed("TLS output failed")
+        if got == 0 { break }
+        t.wire_tx.push_bytes(scratch[0..got])
+    }
+    if std.mem.replace(mut t.fd, .Some(move fd)) is .Some(prev) { std.sys.Net.close_quiet(move prev) }
+    done
+}
+
+/// 0 = would block, 1 = fed ciphertext, 2 = TCP EOF
+priv fn feed_wire_nb(mut t: AsyncTunnel) -> u8 needs { ClientHost } fails { Error } {
+    let .Some(fd) = t.fd.take() else { fail failed("remote connection closed") }
+    errdefer std.sys.Net.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.with_capacity(READ_STEP)
+    let rc = 0u8
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut bytes, READ_STEP) catch {
+            e => {
+                if e.kind.is_interrupted() { continue }
+                if e.kind is .WouldBlock { rc = 0; break }
+                fail failed("remote socket read failed")
+            },
+        }
+        if n == 0 { rc = 2; break }
+        tlsx.Tls.feed_rx(mut t.tls, bytes.view_of()) ?? fail failed("TLS input failed")
+        rc = 1
+        break
+    }
+    if std.mem.replace(mut t.fd, .Some(move fd)) is .Some(prev) { std.sys.Net.close_quiet(move prev) }
+    rc
+}
+
+priv fn flush_plain_nb(mut t: AsyncTunnel) -> bool needs { ClientHost } fails { Error } {
+    while t.plain_off < t.plain_tx.len() {
+        let end = std.num.min(t.plain_tx.len(), t.plain_off + READ_STEP)
+        let n = tlsx.Tls.write(mut t.tls, t.plain_tx.view_range(t.plain_off, end)) ?? fail failed("remote TLS write failed")
+        let drained = drain_wire_nb(mut t)?
+        if n == 0 { return false }
+        t.plain_off += n
+        if !drained { return false }
+    }
+    if t.plain_tx.len() > 0 {
+        t.plain_tx.clear()
+        t.plain_off = 0
+    }
+    drain_wire_nb(mut t)?
+}
+
+pub fn step_async(mut t: AsyncTunnel) -> bool needs { ClientHost, std.sys.Clock, std.os.Libc } fails { Error } {
+    if t.phase < 3 && std.sys.Clock.now() >= t.deadline {
+        fail timed_out_err("remote engine timed out")
+    }
+    if t.phase == 0 {
+        if !step_connect_nb(mut t)? { return false }
+    }
+    for _ in 0..64 {
+        let _ = drain_wire_nb(mut t)?
+        if t.phase == 1 {
+            let step = tlsx.Tls.step(mut t.tls) ?? fail failed("remote TLS handshake or certificate check failed")
+            let _ = drain_wire_nb(mut t)?
+            match step {
+                .WantRead => {
+                    let f = feed_wire_nb(mut t)?
+                    if f == 0 { return false }
+                    if f == 2 { fail failed("remote engine closed the handshake") }
+                },
+                .WantWrite => continue,
+                .Closed => fail failed("remote TLS handshake refused"),
+                .Ready => {
+                    verify_peer(t.tls, t.der, t.pin)?
+                    t.phase = 2
+                },
+            }
+            continue
+        }
+        if t.phase == 2 {
+            let left = isocast.remote.MAX_HELLO_BYTES - t.hello_buf.len()
+            if left == 0 { fail failed("remote Hello too large") }
+            let buf = [0u8; 1024]
+            let n = tlsx.Tls.read(mut t.tls, mut buf[0..left]) catch {
+                tlsx.Error.Closed => fail failed("remote engine closed before Hello"),
+                _ => fail failed("remote TLS read failed"),
+            }
+            let _ = drain_wire_nb(mut t)?
+            if n == 0 {
+                let f = feed_wire_nb(mut t)?
+                if f == 0 { return false }
+                if f == 2 { fail failed("remote engine closed before Hello") }
+                continue
+            }
+            for i in 0..n { t.hello_buf.push(buf[i]) }
+            let nl = std.bytes.find_byte(t.hello_buf.view_of(), 0, t.hello_buf.len(), '\n')
+            if nl < t.hello_buf.len() {
+                if nl + 1 != t.hello_buf.len() {
+                    fail failed("remote Hello: unexpected trailing bytes")
+                }
+                t.hello.negotiate(isocast.remote.ALPN, t.hello_buf.view_of()) ?? fail failed("remote Hello: protocol, version or commit mismatch")
+                t.plain_tx.clear()
+                t.plain_off = 0
+                t.plain_tx.push_bytes(t.hello.to_frame())
+                t.phase = 3
+                let _ = flush_plain_nb(mut t)?
+                return true
+            }
+            continue
+        }
+        let _ = flush_plain_nb(mut t)?
+        return true
+    }
+    t.phase == 3
+}
+
+pub fn open_async(
+    address: str,
+    der: Vec<u8>,
+    move id: tlsx.Identity,
+    version: str,
+    commit: str,
+    deadline_ns: u64,
+) -> AsyncTunnel needs { ClientHost, std.sys.Clock, std.os.Libc } fails { Error } {
+    let config = tlsx.ClientConfig { min_version: .Tls13, alpn: [isocast.remote.ALPN],
+        identity: .Some(move id), anchors_der: [der.clone()] }
+    defer config.wipe()
+    let hello = isocast.remote.Hello.new(version, commit) ?? fail failed("invalid client build identity")
+    let pin = certificate_pin(der)?
+    config.pinned_spki_sha256 = .Some(pin.bytes())
+    let candidates = resolve_candidates(address)?
+    let handle = tlsx.Tls.open_client(config) ?? fail failed("cannot load TLS identity or anchor")
+    let cap = std.sys.Clock.now() + 10000000000
+    let until = if deadline_ns != 0 && deadline_ns < cap { deadline_ns } else { cap }
+    let t = AsyncTunnel {
+        fd: .None,
+        tls: move handle,
+        candidates,
+        next_cand: 0,
+        cand_deadline: until,
+        der: der.clone(),
+        pin,
+        hello,
+        deadline: until,
+        phase: 0,
+        hello_buf: [],
+        wire_tx: std.bytes.Bytes.new(),
+        wire_off: 0,
+        plain_tx: std.bytes.Bytes.new(),
+        plain_off: 0,
+    }
+    errdefer retire_async(move t)
+    let _ = step_async(mut t)?
+    move t
+}
+
+/// Nonblocking write of a JSON-RPC request frame. Returns `true` when all bytes
+/// have been accepted by TLS and flushed to the socket, `false` if pending.
+pub fn write_async(mut t: AsyncTunnel, data: [u8], mut off: u64) -> bool
+    needs { ClientHost, std.sys.Clock, std.os.Libc } fails { Error }
+{
+    if data.len() > MAX_REQUEST_BYTES { fail failed("remote request exceeds 1 MiB") }
+    if !step_async(mut t)? { return false }
+    if !flush_plain_nb(mut t)? { return false }
+    while off < data.len() {
+        let end = std.num.min(data.len(), off + READ_STEP)
+        let n = tlsx.Tls.write(mut t.tls, data[off..end]) ?? fail failed("remote TLS write failed")
+        let drained = drain_wire_nb(mut t)?
+        if n == 0 { return false }
+        off += n
+        if !drained { return false }
+    }
+    drain_wire_nb(mut t)?
+}
+
+/// Nonblocking read of decrypted bytes into `dst`.
+/// Returns -1 when pending / would block, 0 on clean EOF, or > 0 bytes appended.
+pub fn read_async(mut t: AsyncTunnel, mut dst: std.bytes.Bytes, max_bytes: u64) -> i64
+    needs { ClientHost, std.sys.Clock, std.os.Libc } fails { Error }
+{
+    if !step_async(mut t)? { return -1 }
+    let _ = flush_plain_nb(mut t)?
+    let buf = [0u8; 16384]
+    let cap = std.num.min(max_bytes, READ_STEP)
+    if cap == 0 { return -1 }
+    for _ in 0..8 {
+        let n = tlsx.Tls.read(mut t.tls, mut buf[0..cap]) catch {
+            tlsx.Error.Closed => return 0,
+            _ => fail failed("remote TLS read failed"),
+        }
+        let _ = drain_wire_nb(mut t)?
+        if n > 0 {
+            dst.push_bytes(buf[0..n])
+            return n.to_i64()
+        }
+        let f = feed_wire_nb(mut t)?
+        if f == 0 { return -1 }
+        if f == 2 { return 0 }
+    }
+    -1
+}
+
+test "TCP keepalive configures 10 s idle, 1 s interval and 3 probes" {
+    provide { std.os.Libc, std.sys.Net.Live } {
+        let fd = std.sys.Net.socket(.V4, .Stream)?
+        defer std.sys.Net.close_quiet(move fd)
+        configure_keepalive(fd)
+        let keepalive = if std.os.linux() { 9i32 } else { 8i32 }
+        let idle = if std.os.linux() { 4i32 } else if std.os.macos() { 16i32 } else { 3i32 }
+        let intvl = if std.os.linux() { 5i32 } else if std.os.macos() { 257i32 } else { 17i32 }
+        let cnt = if std.os.linux() { 6i32 } else if std.os.macos() { 258i32 } else { 16i32 }
+        assert std.os.get_option(fd, std.os.SOL_SOCKET, keepalive)? != 0
+        assert std.os.get_option(fd, std.os.IPPROTO_TCP, idle)? == 10
+        assert std.os.get_option(fd, std.os.IPPROTO_TCP, intvl)? == 1
+        assert std.os.get_option(fd, std.os.IPPROTO_TCP, cnt)? == 3
+    }
+}
+
+test "AsyncTunnel completes nonblocking TCP + pinned mTLS 1.3 Hello, enforces 1 MiB write cap, exchanges frames, and probe_alive detects close" {
+    provide { KeyNative, std.os.Libc, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Clock.Live, tlsx.awslc.Sys, tlsx.awslc.Live, secrets.Secrets.Disabled } {
+        let srv_id = tlsx.awslc.generate_self_signed_ed25519()?
+        let srv_der = srv_id.cert_chain_der[0].clone()
+        let cli_raw = tlsx.awslc.generate_client_ed25519() catch { e => { srv_id.wipe(); fail e } }
+        let cli_der = cli_raw.cert_chain_der[0].clone()
+        let cli_id_opt: Option<tlsx.Identity> = .Some(move cli_raw)
+        let cli_pin = certificate_pin(cli_der) catch { e => { srv_id.wipe(); if move cli_id_opt is .Some(id) { id.wipe() }; fail e } }
+
+        let srv_cfg = tlsx.ServerConfig {
+            identity: move srv_id,
+            min_version: .Tls13,
+            alpn: [isocast.remote.ALPN],
+            client_auth: .RequirePinnedSpki,
+            client_anchors_der: [cli_der],
+            pinned_client_spki_sha256: .Some(cli_pin.bytes()),
+        }
+        defer srv_cfg.wipe()
+        let srv_tls = tlsx.Tls.open_server(srv_cfg) catch { e => { if move cli_id_opt is .Some(id) { id.wipe() }; fail e } }
+        defer tlsx.Tls.close(move srv_tls)
+
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { e => { if move cli_id_opt is .Some(id) { id.wipe() }; fail e } }
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) catch { e => { if move cli_id_opt is .Some(id) { id.wipe() }; fail e } }
+
+        let .Some(cli_id) = move cli_id_opt else { assert false; return }
+        let deadline = std.sys.Clock.now() + 5000000000
+        let cli_opt: Option<AsyncTunnel> = .Some(open_async("127.0.0.1:$port", srv_der, move cli_id, "0.0.19", "testrev", deadline)?)
+        defer { if move cli_opt is .Some(c) { retire_async(move c) } }
+        let srv_fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move srv_fd)
+        std.sys.Net.set_nonblocking(srv_fd, true)?
+
+        let srv_hello = isocast.remote.Hello.new("0.0.19", "testrev")?
+        let srv_ready = false
+        let srv_hello_sent = false
+        let srv_got_client_hello = false
+        let srv_rx = std.bytes.Bytes.new()
+        let srv_tx_buf = [0u8; 16384]
+        let srv_plain = [0u8; 4096]
+        let req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"
+        let req_off = 0u64
+        let req_sent = false
+        let cli_rx = std.bytes.Bytes.new()
+
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        std.sys.Poll.register_fd(mut poller, srv_fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let pevs: Vec<std.sys.PollEvent> = []
+        for _ in 0..2000 {
+            let progressed = false
+            if cli_opt.take() is .Some(cli) {
+                errdefer retire_async(move cli)
+                if !req_sent {
+                    if write_async(mut cli, req, mut req_off)? { req_sent = true; progressed = true }
+                }
+                let rn = read_async(mut cli, mut cli_rx, 4096)?
+                if rn > 0 { progressed = true }
+                if std.mem.replace(mut cli_opt, .Some(move cli)) is .Some(old) { retire_async(move old) }
+                if rn > 0 && std.bytes.find_byte(cli_rx.view_of(), 0, cli_rx.len(), '\n') < cli_rx.len() { break }
+            }
+
+            let net_in = std.bytes.Bytes.with_capacity(16384)
+            if (try std.sys.Net.recv_upto(srv_fd, mut net_in, 16384)) is .Ok(k) && k > 0 {
+                tlsx.Tls.feed_rx(mut srv_tls, net_in.view_of())?
+                progressed = true
+            }
+            if !srv_ready {
+                let st = tlsx.Tls.step(mut srv_tls)?
+                if st is .Ready { srv_ready = true; progressed = true }
+            }
+            if srv_ready && !srv_hello_sent {
+                let _ = tlsx.Tls.write(mut srv_tls, srv_hello.to_frame())?
+                srv_hello_sent = true
+                progressed = true
+            }
+            if srv_ready {
+                if (try tlsx.Tls.read(mut srv_tls, mut srv_plain)) is .Ok(pn) && pn > 0 {
+                    progressed = true
+                    srv_rx.push_bytes(srv_plain[0..pn])
+                    loop {
+                        let v = srv_rx.view_of()
+                        let nl = std.bytes.find_byte(v, 0, v.len(), '\n')
+                        if nl >= v.len() { break }
+                        if !srv_got_client_hello {
+                            srv_hello.negotiate(isocast.remote.ALPN, v[0..(nl + 1)])?
+                            srv_got_client_hello = true
+                        } else {
+                            let _ = tlsx.Tls.write(mut srv_tls, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n")?
+                        }
+                        srv_rx.consume(nl + 1)
+                    }
+                }
+            }
+            loop {
+                let tn = tlsx.Tls.take_tx(mut srv_tls, mut srv_tx_buf)?
+                if tn == 0 { break }
+                progressed = true
+                let _ = try std.sys.Net.send_vectored2(srv_fd, srv_tx_buf[0..tn], [])
+            }
+            if !progressed { let _ = std.sys.Poll.wait(mut poller, mut pevs, .Some(5000000))? }
+        }
+        assert req_sent
+        assert cli_rx.to_str()?.contains("\"ok\":true")
+
+        // Oversized > 1 MiB write is refused before touching TLS.
+        if cli_opt.take() is .Some(cli) {
+            let big = Vec.filled(MAX_REQUEST_BYTES + 1, 65u8)
+            let boff = 0u64
+            let over = try write_async(mut cli, big, mut boff)
+            assert over is .Err(_)
+            // Convert to Tunnel to verify probe_alive while open and after server close.
+            let AsyncTunnel { fd, tls: handle, .. } = move cli
+            let .Some(sock) = move fd else { tlsx.Tls.close(move handle); assert false; return }
+            let tun = Tunnel { fd: move sock, tls: move handle }
+            defer retire(move tun)
+            assert probe_alive(mut tun)
+            let _ = try tlsx.Tls.close_notify(mut srv_tls)
+            loop {
+                let tn = tlsx.Tls.take_tx(mut srv_tls, mut srv_tx_buf) ?? 0
+                if tn == 0 { break }
+                let _ = try std.sys.Net.send_vectored2(srv_fd, srv_tx_buf[0..tn], [])
+            }
+            wait_socket(tun.fd, .Readable, std.sys.Clock.now() + 2000000000)?
+            assert !probe_alive(mut tun)
+        }
+    }
+}

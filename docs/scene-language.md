@@ -1,5 +1,12 @@
 # Scene language (proposal)
 
+> **1.0 status:** Isocast 1.0 does not include the proposed TSX scene
+> language or custom WGSL shaders. Scenes are plain TOML/JSON data with
+> layout, live data-bound text, keyframe animations, masks, and native chat
+> and slide bindings, edited through `plan` and `apply`; see
+> [scenes.md](scenes.md) and [plugins.md](plugins.md) for what ships. The
+> rest of this page is the original proposal.
+
 Status: planned as phase 4 of `PLAN.md` (2026-10-11), from Ryan's idea of
 building scenes with code "almost like React", with custom animations
 between scenes, CSS-like styling, images, text and fonts, plus live data

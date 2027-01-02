@@ -263,6 +263,7 @@ priv fn parse_css_selector(
 
     while i < end && valid {
         if sheet.compounds.len() - comp_start >= MAX_CSS_COMPOUNDS_PER_SEL {
+            sheet.truncated = true
             valid = false
             unsupported = true
             break
@@ -453,6 +454,7 @@ priv fn parse_css_selector(
             pending_comb = .Descendant
         } else {
             // Exceeded MAX_CSS_SIMPLE_PER_COMPOUND or unexpected adjacent token.
+            if simple_count >= MAX_CSS_SIMPLE_PER_COMPOUND { sheet.truncated = true }
             valid = false
             unsupported = true
             break
@@ -659,8 +661,10 @@ priv fn parse_css_sheet(mut sheet: CssSheet) {
 
 /// Checks if whitespace-separated token list `doc[class_attr]` contains `css[target]`,
 /// scanning at most `MAX_ELEM_CLASS_TOKENS` tokens and `MAX_CLASS_ATTR_SCAN_BYTES` bytes.
-priv fn elem_has_class(doc: [u8], class_attr: Span, css: [u8], target: Span) -> bool {
-    if class_attr.is_empty() || target.is_empty() || target.len() > MAX_CLASS_ATTR_SCAN_BYTES {
+priv fn elem_has_class(doc: [u8], class_attr: Span, css: [u8], target: Span, mut hit_limit: bool) -> bool {
+    if class_attr.is_empty() || target.is_empty() { return false }
+    if target.len() > MAX_CLASS_ATTR_SCAN_BYTES {
+        hit_limit = true
         return false
     }
     let t_slice = css[target.start..target.end]
@@ -674,12 +678,19 @@ priv fn elem_has_class(doc: [u8], class_attr: Span, css: [u8], target: Span) -> 
         while i < scan_end && !is_xml_ws(doc[i]) { i += 1 }
         // If we stopped at the byte cap mid-token, do not match a truncated prefix.
         if i == scan_end && scan_end < class_attr.end && !is_xml_ws(doc[scan_end]) {
+            hit_limit = true
             return false
         }
         tokens += 1
         if i - ts == t_slice.len && std.bytes.eq(doc[ts..i], t_slice) {
             return true
         }
+    }
+    if scan_end < class_attr.end {
+        hit_limit = true
+    } else if tokens >= MAX_ELEM_CLASS_TOKENS {
+        while i < scan_end && is_xml_ws(doc[i]) { i += 1 }
+        if i < scan_end { hit_limit = true }
     }
     false
 }
@@ -700,7 +711,7 @@ priv fn span_cross_eq_ci(doc: [u8], a: Span, css: [u8], b: Span) -> bool {
 
 priv fn match_css_compound(
     doc: [u8], event_attrs: [XmlAttr], sheet: CssSheet, comp: CssCompound,
-    elem: CssElemInfo, is_root: bool,
+    elem: CssElemInfo, is_root: bool, mut hit_limit: bool,
 ) -> bool {
     let css = sheet.buf.view_of()
     for k in 0..comp.simple_len {
@@ -718,7 +729,7 @@ priv fn match_css_compound(
                 if !std.bytes.eq(doc[elem.id.start..elem.id.end], css[sm.name.start..sm.name.end]) { return false }
             }
             .Class => {
-                if !elem_has_class(doc, elem.class_attr, css, sm.name) { return false }
+                if !elem_has_class(doc, elem.class_attr, css, sm.name, mut hit_limit) { return false }
             }
             .Attr => {
                 let attrs = event_attrs[elem.attr_start..elem.attr_start + elem.attr_len]
@@ -734,7 +745,7 @@ priv fn match_css_compound(
                                 }
                             }
                             .Word => {
-                                if elem_has_class(doc, a.val, css, sm.val) {
+                                if elem_has_class(doc, a.val, css, sm.val, mut hit_limit) {
                                     break true
                                 }
                             }
@@ -756,6 +767,7 @@ priv struct CssMatchMemo {
     priv sib_fail_anc: [u64; 16],
     priv sib_fail_hi: [u64; 16],
     priv steps_left: u64,
+    priv hit_limit: bool = false,
 }
 
 /// Matches compound sequence `compounds[comp_start..=comp_start + comp_pos]` against `cur_elem`,
@@ -768,10 +780,10 @@ priv fn match_css_chain(
     cur_elem: CssElemInfo, anc_len: u64, is_root: bool, root_in_anc: bool,
     mut memo: CssMatchMemo,
 ) -> bool {
-    if memo.steps_left == 0 { return false }
+    if memo.steps_left == 0 { memo.hit_limit = true; return false }
     memo.steps_left -= 1
     let comp = sheet.compounds[comp_start + comp_pos]
-    if !match_css_compound(doc, event_attrs, sheet, comp, cur_elem, is_root) { return false }
+    if !match_css_compound(doc, event_attrs, sheet, comp, cur_elem, is_root, mut memo.hit_limit) { return false }
     if comp_pos == 0 { return true }
     match comp.combinator {
         .None => true
@@ -800,7 +812,8 @@ priv fn match_css_chain(
                     return true
                 }
             }
-            if anc_len + 1 > memo.desc_fail_hi[comp_pos] {
+            if a > floor_a && memo.steps_left == 0 { memo.hit_limit = true }
+            if !memo.hit_limit && anc_len + 1 > memo.desc_fail_hi[comp_pos] {
                 memo.desc_fail_hi[comp_pos] = anc_len + 1
             }
             false
@@ -826,7 +839,7 @@ priv fn match_css_chain(
             let hit_hop_cap = false
             while has_s && s_idx < siblings.len && memo.steps_left > 0 {
                 if s_idx + 1 <= floor_sib { break }
-                if hops >= MAX_CSS_GEN_SIB_HOPS { hit_hop_cap = true; break }
+                if hops >= MAX_CSS_GEN_SIB_HOPS { hit_hop_cap = true; memo.hit_limit = true; break }
                 hops += 1
                 let prev = siblings[s_idx]
                 if match_css_chain(
@@ -839,7 +852,10 @@ priv fn match_css_chain(
                 has_s = prev.has_prev_sib
                 s_idx = prev.prev_sib_idx
             }
-            if !hit_hop_cap && (!same_anc || start_sib + 1 > memo.sib_fail_hi[comp_pos]) {
+            if has_s && s_idx < siblings.len && s_idx + 1 > floor_sib && memo.steps_left == 0 {
+                memo.hit_limit = true
+            }
+            if !hit_hop_cap && !memo.hit_limit && (!same_anc || start_sib + 1 > memo.sib_fail_hi[comp_pos]) {
                 memo.sib_fail_anc[comp_pos] = anc_len
                 memo.sib_fail_hi[comp_pos] = start_sib + 1
             }
@@ -851,9 +867,9 @@ priv fn match_css_chain(
 priv fn try_match_css_rule(
     doc: [u8], event_attrs: [XmlAttr], sheet: CssSheet, ridx: u64,
     ancestors: [CssElemInfo], siblings: [CssElemInfo], cur_elem: CssElemInfo,
-    is_root: bool, root_in_anc: bool, mut elem_steps_left: u64,
+    is_root: bool, root_in_anc: bool, mut elem_steps_left: u64, mut hit_limit: bool,
 ) -> bool {
-    if elem_steps_left == 0 { return false }
+    if elem_steps_left == 0 { hit_limit = true; return false }
     let rule = sheet.rules[ridx]
     let budget = std.num.min(elem_steps_left, MAX_CSS_MATCH_STEPS_PER_RULE)
     let memo = CssMatchMemo {
@@ -866,6 +882,7 @@ priv fn try_match_css_rule(
         doc, event_attrs, sheet, rule.comp_start, rule.comp_len - 1,
         ancestors, siblings, cur_elem, ancestors.len, is_root, root_in_anc, mut memo,
     )
+    if memo.hit_limit { hit_limit = true }
     let spent = budget - memo.steps_left
     elem_steps_left = if spent <= elem_steps_left { elem_steps_left - spent } else { 0u64 }
     ok
@@ -875,7 +892,7 @@ priv fn match_css_bucket_chain(
     doc: [u8], event_attrs: [XmlAttr], sheet: CssSheet, head: u64,
     key_bytes: [u8], key_ci: bool,
     ancestors: [CssElemInfo], siblings: [CssElemInfo], cur_elem: CssElemInfo,
-    is_root: bool, root_in_anc: bool, mut elem_steps_left: u64, mut out: Vec<u64>,
+    is_root: bool, root_in_anc: bool, mut elem_steps_left: u64, mut hit_limit: bool, mut out: Vec<u64>,
 ) {
     let css = sheet.buf.view_of()
     let cur = head
@@ -899,15 +916,18 @@ priv fn match_css_bucket_chain(
         }
         if key_ok && try_match_css_rule(
             doc, event_attrs, sheet, cur, ancestors, siblings, cur_elem,
-            is_root, root_in_anc, mut elem_steps_left,
+            is_root, root_in_anc, mut elem_steps_left, mut hit_limit,
         ) {
             out.push(cur)
         }
         cur = rule.next_in_bucket
     }
+    if cur != CSS_NO_RULE && cur < sheet.rules.len() { hit_limit = true }
 }
 
 /// Finds all rules in `sheet` matching `cur_elem`, sorted in ascending `(specificity, order)` order.
+/// Returns `true` if any selector-matching limit (step budget, sibling-hop cap, or class-scan cap)
+/// was hit so callers can mark coverage incomplete.
 /// `allow_root` is `true` only for the document root `<svg>`; `root_in_anc` is `true` iff
 /// `ancestors[0]` is the document root `<svg>`.
 priv fn collect_matching_css_rules(
@@ -915,18 +935,19 @@ priv fn collect_matching_css_rules(
     ancestors: [CssElemInfo], siblings: [CssElemInfo], cur_elem: CssElemInfo,
     allow_root: bool, root_in_anc: bool,
     mut out: Vec<u64>,
-) {
+) -> bool {
     out.clear()
-    if sheet.rules.is_empty() { return }
+    if sheet.rules.is_empty() { return false }
     let is_root = allow_root && ancestors.len == 0
     let elem_steps_left: u64 = MAX_CSS_MATCH_STEPS_PER_ELEM
+    let hit_limit = false
 
     if !sheet.any_rules.is_empty() {
         for ridx in sheet.any_rules {
-            if elem_steps_left == 0 { break }
+            if elem_steps_left == 0 { hit_limit = true; break }
             if try_match_css_rule(
                 doc, event_attrs, sheet, ridx, ancestors, siblings, cur_elem,
-                is_root, root_in_anc, mut elem_steps_left,
+                is_root, root_in_anc, mut elem_steps_left, mut hit_limit,
             ) {
                 out.push(ridx)
             }
@@ -938,13 +959,14 @@ priv fn collect_matching_css_rules(
         if head != CSS_NO_RULE {
             match_css_bucket_chain(
                 doc, event_attrs, sheet, head, tb, true,
-                ancestors, siblings, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut out,
+                ancestors, siblings, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut hit_limit, mut out,
             )
         }
     }
     if !cur_elem.class_attr.is_empty() && !sheet.class_map.is_empty() {
         let ca = cur_elem.class_attr
         let scan_end = std.num.min(ca.end, ca.start.saturating_add(MAX_CLASS_ATTR_SCAN_BYTES))
+        if scan_end < ca.end { hit_limit = true }
         let i = ca.start
         let tokens: u64 = 0
         let seen_spans = [span_empty(); 64]
@@ -954,7 +976,7 @@ priv fn collect_matching_css_rules(
             if i >= scan_end { break }
             let ts = i
             while i < scan_end && !is_xml_ws(doc[i]) { i += 1 }
-            if i == scan_end && scan_end < ca.end && !is_xml_ws(doc[scan_end]) { break }
+            if i == scan_end && scan_end < ca.end && !is_xml_ws(doc[scan_end]) { hit_limit = true; break }
             tokens += 1
             let tlen = i - ts
             if tlen == 0 || tlen > MAX_CSS_KEY_BYTES { continue }
@@ -972,9 +994,13 @@ priv fn collect_matching_css_rules(
             if head != CSS_NO_RULE {
                 match_css_bucket_chain(
                     doc, event_attrs, sheet, head, tb, false,
-                    ancestors, siblings, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut out,
+                    ancestors, siblings, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut hit_limit, mut out,
                 )
             }
+        }
+        if tokens >= MAX_ELEM_CLASS_TOKENS || elem_steps_left == 0 {
+            while i < scan_end && is_xml_ws(doc[i]) { i += 1 }
+            if i < scan_end { hit_limit = true }
         }
     }
     if !cur_elem.id.is_empty() && !sheet.id_map.is_empty() && cur_elem.id.len() <= MAX_CSS_KEY_BYTES {
@@ -983,7 +1009,7 @@ priv fn collect_matching_css_rules(
         if head != CSS_NO_RULE {
             match_css_bucket_chain(
                 doc, event_attrs, sheet, head, ib, false,
-                ancestors, siblings, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut out,
+                ancestors, siblings, cur_elem, is_root, root_in_anc, mut elem_steps_left, mut hit_limit, mut out,
             )
         }
     }
@@ -1007,6 +1033,7 @@ priv fn collect_matching_css_rules(
         }
         out[j] = key
     }
+    hit_limit
 }
 
 /// Builds a `CssElemInfo` for an XML open tag.
@@ -1082,6 +1109,6 @@ test "CSS selector parsing, specificity, comments, blocks, and backtracking boun
     }
     let empty_attrs: [XmlAttr] = []
     let matched: Vec<u64> = []
-    collect_matching_css_rules(doc, empty_attrs, s3, ancs.view_of(), sibs.view_of(), cur, false, true, mut matched)
+    let _ = collect_matching_css_rules(doc, empty_attrs, s3, ancs.view_of(), sibs.view_of(), cur, false, true, mut matched)
     assert matched.is_empty()
 }

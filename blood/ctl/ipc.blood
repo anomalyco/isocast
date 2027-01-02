@@ -118,8 +118,8 @@ priv fn reply_err(code: i64, msg: str, not_running: bool, unreachable: bool) -> 
 }
 
 priv linear struct Conn {
-    pub target: Option<Target> = .None,
-    pub tunnel: Option<Tunnel> = .None,
+    pub target: Option<isocast.remote_client.Target> = .None,
+    pub tunnel: Option<isocast.remote_client.Tunnel> = .None,
     pub fd: i32,
     pub autostart: bool = false,
     pub explicit_socket: bool = false,
@@ -150,20 +150,20 @@ priv fn conn_new(override_path: str) -> Conn {
 
 priv fn dispose_conn(move c: Conn) needs { CtlHost } {
     let Conn { tunnel, .. } = move c
-    if move tunnel is .Some(stream) { retire(move stream) }
+    if move tunnel is .Some(stream) { isocast.remote_client.retire(move stream) }
 }
 
 priv fn conn_read(mut c: Conn, want: u64, until: u64) -> i64
     needs { CtlHost, std.os.Libc, std.sys.Clock } fails { CommandError }
 {
     if c.tunnel.take() is .Some(t) {
-        errdefer retire(move t)
-        let n = read_tls(mut t, mut c.scratch.slice_mut(0, want), until) catch {
+        errdefer isocast.remote_client.retire(move t)
+        let n = isocast.remote_client.read_tls(mut t, mut c.scratch.slice_mut(0, want), until) catch {
             e => {
-                if e.timed_out { -1i64 } else { fail e }
+                if e.timed_out { -1i64 } else { fail remote_err(e) }
             },
         }
-        if std.mem.replace(mut c.tunnel, .Some(move t)) is .Some(old) { retire(move old) }
+        if std.mem.replace(mut c.tunnel, .Some(move t)) is .Some(old) { isocast.remote_client.retire(move old) }
         return n
     }
     if c.target.is_some() { fail failed("remote connection closed") }
@@ -172,10 +172,10 @@ priv fn conn_read(mut c: Conn, want: u64, until: u64) -> i64
 
 priv fn conn_write(mut c: Conn) needs { CtlHost, std.os.Libc, std.sys.Clock } fails { CommandError } {
     if c.tunnel.take() is .Some(t) {
-        errdefer retire(move t)
-        if c.tx.len() > 1048576 { fail failed("remote request exceeds 1 MiB") }
-        write_tls(mut t, c.tx.view_of(), std.sys.Clock.now() + 10000000000)?
-        if std.mem.replace(mut c.tunnel, .Some(move t)) is .Some(old) { retire(move old) }
+        errdefer isocast.remote_client.retire(move t)
+        if c.tx.len() > isocast.remote_client.MAX_REQUEST_BYTES { fail failed("remote request exceeds 1 MiB") }
+        isocast.remote_client.write_tls(mut t, c.tx.view_of(), std.sys.Clock.now() + 10000000000) catch { e => fail remote_err(e) }
+        if std.mem.replace(mut c.tunnel, .Some(move t)) is .Some(old) { isocast.remote_client.retire(move old) }
         return
     }
     if c.target.is_some() { fail failed("remote connection closed") }
@@ -183,7 +183,7 @@ priv fn conn_write(mut c: Conn) needs { CtlHost, std.os.Libc, std.sys.Clock } fa
 }
 
 priv fn conn_close(mut c: Conn) needs { CtlHost, std.os.Libc } {
-    if c.tunnel.take() is .Some(t) { retire(move t) }
+    if c.tunnel.take() is .Some(t) { isocast.remote_client.retire(move t) }
     if c.fd >= 0 {
         if std.os.target() is .Windows { Native.close(c.fd) }
         else { std.os.close_quiet(std.os.from_raw(c.fd)) }
@@ -198,13 +198,13 @@ priv fn conn_ensure(mut c: Conn) -> Result<(), RpcReply>
 {
     if c.fd >= 0 || c.tunnel.is_some() { return .Ok(()) }
     if c.target is .Some(target) {
-        let id = client_identity(store_path(), target.client, false) catch {
+        let id = isocast.remote_client.client_identity(store_path(), target.client, false) catch {
             e => return .Err(reply_err(-32000, e.message, false, false)),
         }
-        let t = open_tunnel(target.address, target.der, move id, [], "") catch {
+        let t = isocast.remote_client.open_tunnel(target.address, target.der, move id, CTL_VERSION, BUILD_COMMIT, [], "") catch {
             e => return .Err(reply_err(-32000, e.message, false, true)),
         }
-        if std.mem.replace(mut c.tunnel, .Some(move t)) is .Some(old) { retire(move old) }
+        if std.mem.replace(mut c.tunnel, .Some(move t)) is .Some(old) { isocast.remote_client.retire(move old) }
         return .Ok(())
     }
     if c.path.is_empty() {
@@ -307,38 +307,11 @@ priv fn recording_method(method: str) -> bool {
 }
 
 priv fn remote_read_ms(method: str, params: [u8]) -> u64 {
-    if recording_method(method) { return 180000 }
-    if method == "chat_read" { return 40000 }
-    if method == "apply_checked" {
-        // Allow time to collect pictures after the requested wait.
-        let wait = if parse_doc(params) is .Ok(doc) { j_f64(doc.root(), "wait_seconds", 8.0) } else { 8.0 }
-        if wait >= 60.0 { return 105000 }
-        if wait > 15.0 { return (wait.ceil().to_u64() + 45) * 1000 }
-        return 60000
-    }
-    30000
-}
-
-test "remote reply budgets include long polls, finalization and picture collection" {
-    for method in ["start", "stop", "request_stop"] { assert remote_read_ms(method, []) == 180000 }
-    assert remote_read_ms("status", []) == 30000
-    assert remote_read_ms("chat_read", []) == 40000
-    assert remote_read_ms("apply_checked", []) == 60000
-    assert remote_read_ms("apply_checked", "{\"wait_seconds\":15.1}") == 61000
-    assert remote_read_ms("apply_checked", "{\"wait_seconds\":500}") == 105000
+    isocast.remote_client.remote_read_ms(method, params)
 }
 
 priv fn valid_response_id(root: std.json.DocNode, expected: u64, has_error: bool) -> bool {
-    let seen = 0u64
-    let matched = false
-    let it = root.fields()
-    while it.next(root) is .Some(f) {
-        if f.key_str() != "id" { continue }
-        seen += 1
-        if seen > 1 { return false }
-        matched = if f.value.is_null() { has_error } else { f.value.as_u64() == .Some(expected) }
-    }
-    if seen == 0 { has_error } else { matched }
+    isocast.remote_client.valid_response_id(root, expected, has_error)
 }
 
 priv fn conn_wait_hangup(c: Conn, timeout_ms: u64) -> bool
@@ -438,7 +411,7 @@ priv fn conn_call(
     invitation_path: str,
 ) -> RpcReply needs { CtlHost, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if c.target.is_some() || c.tunnel.is_some() {
-        if isocast.remote.remote_call_denied(method, params_raw) is .Some(reason) {
+        if isocast.remote_client.check_remote_call(method, params_raw) is .Some(reason) {
             return reply_err(-32002, reason, false, false)
         }
     }
@@ -641,10 +614,10 @@ test "successful responses require a matching numeric id; errors may carry null 
 }
 
 test "remote conn_call enforces local-only policy before opening a transport" {
-    provide { Native, tlsx.awslc.Sys, tlsx.Disabled, secrets.Secrets.Disabled, std.sys.Host, std.os.Libc } {
+    provide { Native, isocast.remote_client.KeyNative, tlsx.awslc.Sys, tlsx.Disabled, secrets.Secrets.Disabled, std.sys.Host, std.os.Libc } {
         let c = conn_new("")
         defer { conn_close(mut c); dispose_conn(move c) }
-        c.target = .Some(Target { address: "127.0.0.1:1", der: [], client: "" })
+        c.target = .Some(isocast.remote_client.Target { address: "127.0.0.1:1", der: [], client: "" })
         let r1 = conn_call(mut c, "stream_key_set", "{\"key\":\"example\"}", "ctl", true, "")
         assert !r1.ok && r1.code == -32002 && r1.err.contains("local-only")
         let r2 = conn_call(mut c, "remote_pair_cancel", "{\"code\":\"example\"}", "ctl", true, "")

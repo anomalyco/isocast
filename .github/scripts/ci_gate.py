@@ -98,6 +98,7 @@ PATH_RULES = [
     # The release asset checks run in the Windows workflow's portable job (ubuntu).
     (r"scripts/(release-finalize\.py|tests/release_assets\.py)", {"release_tools"},
      "release tooling (tested by the portable job)"),
+    (r"scripts/release-payload\.sh", {"all"}, "release payload switch"),
     (r"scripts/(dmg/.*|sparkle/.*|release[^/]*|sign-dev\.sh|build-camera-extension\.sh|vcam-[^/]*|"
      r"app-dev\.sh)", {"mac"}, "macOS packaging"),
     (r"scripts/(reference-docs\.py|third-party-notices\.sh)", {"docs"}, "doc generators"),

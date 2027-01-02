@@ -9,7 +9,6 @@ Only a verified final DMG may reach a draft, and an existing tag is never replac
 import argparse
 import base64
 import hashlib
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -286,6 +285,8 @@ def runtime_check(app, output, hosted):
     hosted qualification allows at most its existing 25% accounted video loss;
     two zero-drop takes tighten the final take to zero. Audio is always lossless.
     """
+    import fcntl  # Only the mounted macOS check needs the recording lock.
+
     e2e = runpy.run_path(str(Path(__file__).with_name("e2e.py")))
     scratch = Path(os.environ.get("ISOCAST_SCRATCH", output.parent))
     scratch.mkdir(parents=True, exist_ok=True)
@@ -625,7 +626,7 @@ def stage_linux(output, version):
     require(src, 'Linux attachment requires ISOCAST_LINUX_ARTIFACTS')
     packages = linux_packages(version)
     root = Path(src)
-    actual = {str(p.relative_to(root)) for p in root.rglob('*') if not p.is_dir()}
+    actual = {p.relative_to(root).as_posix() for p in root.rglob('*') if not p.is_dir()}
     require(actual == set(packages.values()), f'incomplete or unexpected Linux artifacts for {version}: {sorted(actual)}')
     dest = output / 'linux'
     dest.mkdir(parents=True, exist_ok=True)
@@ -635,7 +636,7 @@ def stage_linux(output, version):
         require(path.is_file() and not path.is_symlink() and path.stat().st_size, f'empty or invalid {path}')
         files.append(Path(shutil.copyfile(path, dest / name)))
     sums = dest / 'SHA256SUMS'
-    sums.write_text(''.join(f'{sha(p)}  {p.name}\n' for p in files))
+    sums.write_text(''.join(f'{sha(p)}  {p.name}\n' for p in files), encoding='ascii', newline='\n')
     return [*files, sums]
 
 

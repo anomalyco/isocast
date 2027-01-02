@@ -266,8 +266,9 @@ other pages. Typing an action or a source in Settings' search finds its rows.
 The native app's focused-key bridge forwards `hotkeys_input` with
 `{"keys":"media_play_pause","phase":"press"}` and then `release`, on
 the **same persistent socket**. Send releases on window blur too. Closing
-that socket releases its holds. The shared Rust client's `hotkey_input`
-helper preserves this lifetime. Globally registered chords are accepted too:
+that socket releases its holds. Canonical chords use `cmd` (`super` is
+accepted as an alias), and replacing a setup without `hotkeys` (including
+applying a template) keeps existing bindings instead of clearing them. Globally registered chords are accepted too:
 `global: true` means registration succeeded, not that the OS delivered this
 press. The first delivery fires immediately; the other path's matching press
 within 100 ms is suppressed by the shared edge tracker. `queued: true` means

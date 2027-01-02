@@ -5,7 +5,7 @@ microphones, pictures, text and web pages, and also saves every source as
 a file of its own (ISO recording) on one clock. The app, the `isocast`
 command and AI agents over MCP all drive the same engine, `isocastd`.
 
-Isocast runs on macOS 14 or later on Apple silicon, on Linux (Ubuntu 24.04
+Isocast runs on macOS 14.4 or later on Apple silicon, on Linux (Ubuntu 24.04
 and Debian 12, plus a portable tarball for other glibc distributions), and
 as an early preview on Windows x64. See [Download](../README.md#download)
 for the packages and supported versions.
@@ -16,7 +16,7 @@ Choose your platform; [Download](../README.md#download) has the checksums
 and exact commands.
 
 - **macOS:** download the signed `Isocast.dmg`, open it and drag Isocast
-  to Applications. You need macOS 14 or later on Apple silicon. See
+  to Applications. You need macOS 14.4 or later on Apple silicon. See
   [Install Isocast on macOS](install.md).
 - **Linux:** install the Ubuntu 24.04 or Debian 12 `.deb` from
   [Linux](../README.md#linux), or use the portable
@@ -26,7 +26,9 @@ and exact commands.
 - **Windows:** download `Isocast-…-windows-x64-setup.exe` from
   [Windows (preview)](../README.md#windows-preview) and run it. The
   installer is unsigned for now, so SmartScreen shows a warning: choose
-  **More info**, then **Run anyway**. You need 64-bit Windows 11 or 10.
+  **More info**, then **Run anyway**. You need 64-bit Windows 11 or 10
+  (build 19045 or later). Update manually by running the newer installer
+  while Isocast is idle.
 
 The first time you record, macOS asks for screen recording, camera and
 microphone access. Allow them in System Settings → Privacy & Security;
@@ -86,8 +88,12 @@ isocast collection import --obs "My Scenes" --obs-profile "My Profile"
 isocast profile export default -o studio.toml   # `import` adds it on another computer
 ```
 
-A `setup.toml` from an earlier version is taken in once as the "default"
-collection and profile (a copy goes to `setup/backups/`) and left as it was.
+A `setup.toml` or 0.0.19 library is migrated once on first launch, leaving
+the original files untouched. A backup is saved under
+`setup/backups/pre-blood-<timestamp>` and 1.0.0 state lives in
+`setup/blood/` (rolling back to 0.0.19 loses edits and revocations made in
+1.0.0). Remote control starts off after upgrading from 0.0.19 and requires
+re-pairing with matching builds.
 
 ## Recording
 
@@ -230,7 +236,10 @@ Every command also takes `--json`, for scripts.
 - [Setup reference](setup-reference.md): every field of a setup file.
 - [CLI reference](cli.md): every command and option.
 - [Scenes as code](scenes.md): layout, live data and keyframe animations.
-- [Plugins](plugins.md): process and WebAssembly plugins.
+- [Network inputs](network-inputs.md): WHIP phone streaming, SRT, RTMP, RTSP and failover.
+- [Slides and projection](slides.md): live services, stage display and projector outputs.
+- [Advisor](advisor.md): setup checks, validated fixes, limiter and auto-split.
+- [Plugins](plugins.md): process, WebAssembly and VST audio plugins.
 
 ## When something is wrong
 

@@ -5,7 +5,17 @@ namespace isocast_mcp
 
 priv const MAX_EXTRACTED_IMAGES: u64 = 8
 priv const MAX_IMAGE_DEPTH: u64 = 4
+priv const MAX_COMPACT_STATUS_BYTES: u64 = 4 * 1024 * 1024
+priv const MAX_MARK_MINE_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_STRIP_IMAGES_BYTES: u64 = 32 * 1024 * 1024
 priv const GUIDE_NEXT_MSG: str = "Look at the scene before you say it's done (`snapshot` shows it larger). What makes one look good: `search {\"query\":\"scene design\"}`."
+
+/// Expansion budget matching `f16`: allow a 64 KiB floor for small replies,
+/// at most 2x growth over the raw reply bytes, and never more than `cap`.
+priv fn mcp_output_budget(wire_len: u64, cap: u64) -> u64 {
+    let scaled = if wire_len > cap / 2 { cap } else { wire_len * 2 }
+    std.num.min(cap, std.num.max(65536u64, scaled))
+}
 
 priv fn write_tool_text(mut out: std.bytes.Bytes, text: [u8], is_error: bool) {
     out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
@@ -118,17 +128,20 @@ priv fn write_obj_without(mut out: std.bytes.Bytes, node: std.json.DocNode, drop
 /// Recursively serialize `node` into `text_out`, stripping validated
 /// `png_base64` / `jpeg_base64` blobs and appending their MCP image content
 /// blocks directly to `img_blocks` (each prefixed with `,`).
+/// Returns `false` if `text_out` exceeds `budget`.
 priv fn strip_images_into(
     node: std.json.DocNode,
     depth: u64,
     add_guide_next: bool,
+    budget: u64,
     mut img_count: u64,
     mut text_out: std.bytes.Bytes,
     mut img_blocks: std.bytes.Bytes,
-) {
+) -> bool {
+    if text_out.len() > budget { return false }
     if depth > MAX_IMAGE_DEPTH || (!node.is_object() && !node.is_array()) {
         text_out.push_bytes(node.raw_bytes())
-        return
+        return text_out.len() <= budget
     }
     if node.is_array() {
         text_out.push_byte('[')
@@ -136,10 +149,12 @@ priv fn strip_images_into(
         let it = node.elems()
         while it.next(node) is .Some(el) {
             push_comma(mut text_out, mut first)
-            strip_images_into(el, depth + 1, false, mut img_count, mut text_out, mut img_blocks)
+            if !strip_images_into(el, depth + 1, false, budget, mut img_count, mut text_out, mut img_blocks) {
+                return false
+            }
         }
         text_out.push_byte(']')
-        return
+        return text_out.len() <= budget
     }
     text_out.push_byte('{')
     let first = true
@@ -170,10 +185,13 @@ priv fn strip_images_into(
         text_out.push_byte(':')
         let recurse = f.value.is_object() || f.value.is_array()
         if recurse && depth < MAX_IMAGE_DEPTH && img_count < MAX_EXTRACTED_IMAGES {
-            strip_images_into(f.value, depth + 1, false, mut img_count, mut text_out, mut img_blocks)
+            if !strip_images_into(f.value, depth + 1, false, budget, mut img_count, mut text_out, mut img_blocks) {
+                return false
+            }
         } else {
             text_out.push_bytes(f.value.raw_bytes())
         }
+        if text_out.len() > budget { return false }
     }
     if add_guide_next {
         push_comma(mut text_out, mut first)
@@ -181,6 +199,7 @@ priv fn strip_images_into(
         std.json.push_str(mut text_out, GUIDE_NEXT_MSG)
     }
     text_out.push_byte('}')
+    text_out.len() <= budget
 }
 
 priv fn write_tool_value_with_images(mut out: std.bytes.Bytes, raw: [u8], check_guide: bool) {
@@ -204,10 +223,14 @@ priv fn write_tool_value_with_images(mut out: std.bytes.Bytes, raw: [u8], check_
         write_tool_text(mut out, raw, false)
         return
     }
+    let budget = mcp_output_budget(raw.len(), MAX_STRIP_IMAGES_BYTES)
     let text_buf = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), 65536))
     let img_buf = std.bytes.Bytes.new()
     let count: u64 = 0
-    strip_images_into(root, 0, add_next, mut count, mut text_buf, mut img_buf)
+    if !strip_images_into(root, 0, add_next, budget, mut count, mut text_buf, mut img_buf) {
+        write_tool_text_str(mut out, "engine response expanded beyond output limit", true)
+        return
+    }
     out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
     std.json.push_str_bytes(mut out, text_buf.view_of())
     out.push_byte('}')
@@ -217,9 +240,15 @@ priv fn write_tool_value_with_images(mut out: std.bytes.Bytes, raw: [u8], check_
     out.push_str("],\"isError\":false}")
 }
 
-priv fn compact_streams_into(mut out: std.bytes.Bytes, mut first: bool, obj: std.json.DocNode, key: str) {
-    let .Some(list) = obj.get(key) else { return }
-    if !list.is_array() || list.len() == 0 { return }
+priv fn compact_streams_into(
+    mut out: std.bytes.Bytes,
+    mut first: bool,
+    obj: std.json.DocNode,
+    key: str,
+    budget: u64,
+) -> bool {
+    let .Some(list) = obj.get(key) else { return true }
+    if !list.is_array() || list.len() == 0 { return true }
     push_comma(mut out, mut first)
     std.json.push_str(mut out, key)
     out.push_str(":[")
@@ -244,21 +273,30 @@ priv fn compact_streams_into(mut out: std.bytes.Bytes, mut first: bool, obj: std
             copy_field_raw(mut out, mut sf, "vod_track", vt)
         }
         out.push_byte('}')
+        if out.len() > budget { return false }
     }
     out.push_byte(']')
+    out.len() <= budget
 }
 
 /// Condense daemon `Status` matching `compact.rs::compact_status_value`, plus
 /// C02-16 unhealthy-only fields (stopped ISOs, dropouts, alerts, history_error).
-priv fn compact_status_into(raw: [u8], mut out: std.bytes.Bytes) {
+/// Enforces an expansion budget so a hostile reply cannot multiply output size.
+priv fn compact_status_into(raw: [u8], mut out: std.bytes.Bytes) -> Result<(), str> {
+    let budget = mcp_output_budget(raw.len(), MAX_COMPACT_STATUS_BYTES)
     let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
     let doc = std.json.Doc.parse_bytes_with(raw, opts) catch {
-        std.json.Bad { .. } => { out.push_bytes(raw); return },
+        std.json.Bad { .. } => {
+            if raw.len() > budget { return .Err("status response exceeds output limit") }
+            out.push_bytes(raw)
+            return .Ok(())
+        },
     }
     let obj = doc.root()
     if !obj.is_object() {
+        if raw.len() > budget { return .Err("status response exceeds output limit") }
         out.push_bytes(raw)
-        return
+        return .Ok(())
     }
     out.push_byte('{')
     let first = true
@@ -267,11 +305,13 @@ priv fn compact_status_into(raw: [u8], mut out: std.bytes.Bytes) {
         "profile", "revision", "last_error", "load_warning", "history_error", "chat",
     ] {
         copy_if_present(mut out, mut first, obj, k, true)
+        if out.len() > budget { out.clear(); return .Err("status response expanded beyond output limit") }
     }
     // C02-16: non-empty alerts and interrupted outputs.
     copy_if_nonempty_arr(mut out, mut first, obj, "audio_alerts")
     copy_if_nonempty_arr(mut out, mut first, obj, "interrupted")
     copy_if_nonempty_arr(mut out, mut first, obj, "interrupted_streams")
+    if out.len() > budget { out.clear(); return .Err("status response expanded beyond output limit") }
 
     if obj.get("cues") is .Some(cues) && cues.is_object() {
         push_comma(mut out, mut first)
@@ -293,6 +333,7 @@ priv fn compact_status_into(raw: [u8], mut out: std.bytes.Bytes) {
                 out.push_byte(':')
                 out.push_bytes(f.value.raw_bytes())
             }
+            if out.len() > budget { out.clear(); return .Err("status response expanded beyond output limit") }
         }
         out.push_byte('}')
     }
@@ -308,6 +349,7 @@ priv fn compact_status_into(raw: [u8], mut out: std.bytes.Bytes) {
         }
     }
     copy_if_nonempty_arr(mut out, mut first, obj, "files")
+    if out.len() > budget { out.clear(); return .Err("status response expanded beyond output limit") }
     if obj.get("live") is .Some(live) && live.is_object() {
         push_comma(mut out, mut first)
         out.push_str("\"live\":{")
@@ -332,13 +374,20 @@ priv fn compact_status_into(raw: [u8], mut out: std.bytes.Bytes) {
                 }
                 copy_if_nonzero_num(mut out, mut ff, fe, "audio_dropouts")
                 out.push_byte('}')
+                if out.len() > budget { out.clear(); return .Err("status response expanded beyond output limit") }
             }
             out.push_byte(']')
         }
         out.push_byte('}')
     }
-    compact_streams_into(mut out, mut first, obj, "streams")
-    compact_streams_into(mut out, mut first, obj, "vertical_streams")
+    if !compact_streams_into(mut out, mut first, obj, "streams", budget) {
+        out.clear()
+        return .Err("status response expanded beyond output limit")
+    }
+    if !compact_streams_into(mut out, mut first, obj, "vertical_streams", budget) {
+        out.clear()
+        return .Err("status response expanded beyond output limit")
+    }
     if obj.get("last") is .Some(last) && last.is_object() {
         push_comma(mut out, mut first)
         out.push_str("\"last\":{")
@@ -362,6 +411,7 @@ priv fn compact_status_into(raw: [u8], mut out: std.bytes.Bytes) {
                 copy_if_nonzero_num(mut out, mut ff, fe, "audio_dropouts")
                 copy_if_nonzero_num(mut out, mut ff, fe, "audio_stops")
                 out.push_byte('}')
+                if out.len() > budget { out.clear(); return .Err("status response expanded beyond output limit") }
             }
             out.push_byte(']')
         }
@@ -377,18 +427,31 @@ priv fn compact_status_into(raw: [u8], mut out: std.bytes.Bytes) {
     }
     push_comma(mut out, mut first)
     out.push_str("\"detail_available\":true}")
+    if out.len() > budget {
+        out.clear()
+        return .Err("status response expanded beyond output limit")
+    }
+    .Ok(())
 }
 
 /// Annotate every entry in `history_list.versions` with `"mine": true|false`.
-priv fn mark_mine_into(raw: [u8], caller_by: str, mut out: std.bytes.Bytes) {
+/// Enforces an expansion budget so a hostile reply of tiny `{}` entries cannot
+/// multiply memory or stdout size.
+priv fn mark_mine_into(raw: [u8], caller_by: str, mut out: std.bytes.Bytes) -> Result<(), str> {
+    let budget = mcp_output_budget(raw.len(), MAX_MARK_MINE_BYTES)
     let opts = std.json.ParseOptions { max_depth: 128, surrogates: .Reject }
     let doc = std.json.Doc.parse_bytes_with(raw, opts) catch {
-        std.json.Bad { .. } => { out.push_bytes(raw); return },
+        std.json.Bad { .. } => {
+            if raw.len() > budget { return .Err("history_list response exceeds output limit") }
+            out.push_bytes(raw)
+            return .Ok(())
+        },
     }
     let root = doc.root()
     if !root.is_object() {
+        if raw.len() > budget { return .Err("history_list response exceeds output limit") }
         out.push_bytes(raw)
-        return
+        return .Ok(())
     }
     out.push_byte('{')
     let first = true
@@ -405,7 +468,7 @@ priv fn mark_mine_into(raw: [u8], caller_by: str, mut out: std.bytes.Bytes) {
                 push_comma(mut out, mut af)
                 if v.is_object() {
                     let is_mine = if v.get("by") is .Some(bv) {
-                        if bv.as_str() is .Some(bs) { bs == caller_by } else { false }
+                        if bv.as_str() is .Some(bs) { !caller_by.is_empty() && bs == caller_by } else { false }
                     } else { false }
                     out.push_byte('{')
                     let vf = true
@@ -416,25 +479,33 @@ priv fn mark_mine_into(raw: [u8], caller_by: str, mut out: std.bytes.Bytes) {
                         std.json.push_str_bytes(mut out, ef.key())
                         out.push_byte(':')
                         out.push_bytes(ef.value.raw_bytes())
+                        if out.len() > budget { out.clear(); return .Err("history_list response expanded beyond output limit") }
                     }
                     push_comma(mut out, mut vf)
                     out.push_str(if is_mine { "\"mine\":true}" } else { "\"mine\":false}" })
                 } else {
                     out.push_bytes(v.raw_bytes())
                 }
+                if out.len() > budget { out.clear(); return .Err("history_list response expanded beyond output limit") }
             }
             out.push_byte(']')
         } else {
             out.push_bytes(f.value.raw_bytes())
         }
+        if out.len() > budget { out.clear(); return .Err("history_list response expanded beyond output limit") }
     }
     out.push_byte('}')
+    if out.len() > budget {
+        out.clear()
+        return .Err("history_list response expanded beyond output limit")
+    }
+    .Ok(())
 }
 
 test "compact_status surfaces unhealthy C02-16 fields and strips counters" {
     let raw = "{\"state\":\"recording\",\"governor\":{\"huge\":1},\"live\":{\"elapsed_seconds\":5,\"files\":[{\"source\":\"cam\",\"frames\":10,\"dropped_frames\":0,\"output_active\":false,\"audio_dropouts\":2}]},\"setup_file\":{\"history_error\":\"disk full\"},\"audio_alerts\":[{\"source\":\"mic\"}]}"
     let out = std.bytes.Bytes.new()
-    compact_status_into(raw, mut out)
+    assert compact_status_into(raw, mut out) is .Ok(_)
     let s = out.to_str()?
     assert !s.contains("governor")
     assert s.contains("\"output_active\":false")
@@ -444,10 +515,45 @@ test "compact_status surfaces unhealthy C02-16 fields and strips counters" {
     assert s.contains("\"detail_available\":true")
     let st_raw = "{\"state\":\"idle\",\"streams\":[{\"id\":\"main\",\"state\":\"offline\",\"key_set\":false,\"key_problem\":\"locked\"},{\"id\":\"ok\",\"state\":\"offline\",\"key_set\":true,\"key_problem\":null}]}"
     let st_out = std.bytes.Bytes.new()
-    compact_status_into(st_raw, mut st_out)
+    assert compact_status_into(st_raw, mut st_out) is .Ok(_)
     let ss = st_out.to_str()?
     assert ss.contains("\"key_problem\":\"locked\"")
     assert !ss.contains("\"key_problem\":null")
+}
+
+test "compact_status and mark_mine reject hostile expansion bombs under output budget" {
+    let live_bomb = std.bytes.Bytes.with_capacity(16384)
+    live_bomb.push_str("{\"live\":{\"files\":[")
+    for i in 0..4000u64 {
+        if i > 0 { live_bomb.push_byte(',') }
+        live_bomb.push_str("{}")
+    }
+    live_bomb.push_str("]}}")
+    let out1 = std.bytes.Bytes.new()
+    assert compact_status_into(live_bomb.view_of(), mut out1) is .Err(_)
+    assert out1.is_empty()
+
+    let last_bomb = std.bytes.Bytes.with_capacity(16384)
+    last_bomb.push_str("{\"last\":{\"files\":[")
+    for i in 0..4000u64 {
+        if i > 0 { last_bomb.push_byte(',') }
+        last_bomb.push_str("{}")
+    }
+    last_bomb.push_str("]}}")
+    let out2 = std.bytes.Bytes.new()
+    assert compact_status_into(last_bomb.view_of(), mut out2) is .Err(_)
+    assert out2.is_empty()
+
+    let mine_bomb = std.bytes.Bytes.with_capacity(32768)
+    mine_bomb.push_str("{\"versions\":[")
+    for i in 0..10000u64 {
+        if i > 0 { mine_bomb.push_byte(',') }
+        mine_bomb.push_str("{}")
+    }
+    mine_bomb.push_str("]}")
+    let out3 = std.bytes.Bytes.new()
+    assert mark_mine_into(mine_bomb.view_of(), "mcp:a", mut out3) is .Err(_)
+    assert out3.is_empty()
 }
 
 test "image extraction validates PNG magic and ignores invalid strings" {

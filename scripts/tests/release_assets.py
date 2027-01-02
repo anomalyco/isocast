@@ -155,6 +155,8 @@ with tempfile.TemporaryDirectory() as tmp:
     draft_state["body"] = "Release notes\n\n**Windows install (unsigned)**\n\nWin note\n\n**Full Changelog**: https://example.test"
     draft_state.update(prerelease=False, name="Isocast 1.2.3")
     release.attach_linux(out, "1.2.3", dry_run=False)
+    sums = (out / "linux/SHA256SUMS").read_bytes()
+    assert b"\r" not in sums and sums.count(b"\n") == len(release.linux_packages("1.2.3"))
     assert draft_state["prerelease"] is True and draft_state["name"].startswith(release.HOLD)
     assert linux <= {a["name"] for a in draft_state["assets"]}
     assert win_unsigned <= {a["name"] for a in draft_state["assets"]}
@@ -205,6 +207,42 @@ except ValueError as error:
 else:
     raise AssertionError("draft_release --verify-tag accepted a mismatched tag commit")
 print("A held draft is marked ready only complete and for the tag's own commit")
+
+# A green Rust tree cannot cover a missing or failing Blood build. Simulate
+# both tagged payloads without relying on the checkout used by the publisher.
+def check_release_workflows():
+    import base64, sys
+    from unittest.mock import patch
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".github/scripts"))
+    import release_ready as ready
+
+    commit = "c" * 40
+
+    def run(file):
+        return dict(path=".github/workflows/" + file, event="push", head_sha=commit, id=1,
+                    created_at="2027-01-01", status="completed", conclusion="success", html_url=file)
+
+    runs = [run(f) for f in ready.ci_gate.WORKFLOW_FILES.values()]
+    selector = {"content": base64.b64encode(b"payload=blood\n").decode()}
+    replies = {
+        f"repos/test/actions/runs?head_sha={commit}&per_page=100": {"workflow_runs": runs},
+        f"repos/test/contents/scripts?ref={commit}": [{"name": "release-payload.sh"}],
+        f"repos/test/contents/scripts/release-payload.sh?ref={commit}": selector,
+    }
+    with patch.object(ready.ci_gate, "api", replies.__getitem__):
+        assert ready.check("test", commit)[0] == ready.WAIT
+        runs.append(run("blood.yml"))
+        assert ready.check("test", commit)[0] == ready.PASS
+        runs[-1]["conclusion"] = "failure"
+        assert ready.check("test", commit)[0] == ready.RED
+        ready.release_workflows.cache_clear()
+        selector["content"] = base64.b64encode(b"payload=rust\n").decode()
+        assert ready.check("test", commit)[0] == ready.PASS
+        ready.release_workflows.cache_clear()
+
+check_release_workflows()
+print("Release readiness follows the tagged payload")
+
 # macOS release.sh dry-run checks: default Rust, default + Blood bundle (with
 # isocast-run), Blood engine (Blood isocast-vst3 + isocast-browser, no Cargo
 # isocast-vst3 / dSYM), and all-Blood (zero Cargo builds).

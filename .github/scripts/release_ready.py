@@ -4,7 +4,8 @@
     release_ready.py COMMIT [--wait MINUTES]
 
 Exit 0 only when CI, Engine E2E and Windows have each passed on COMMIT, or all
-three on a commit with the identical tree. A pull request's run never counts.
+three on a commit with the identical tree. A Blood release also requires the
+Blood workflow on COMMIT itself. A pull request's run never counts.
 Anything else is a failure with the reason: a red run at once, one that is
 missing or still running after MINUTES (default 0). An answer GitHub doesn't
 give is no pass either.
@@ -14,6 +15,8 @@ it moves the stable channel. Needs GITHUB_REPOSITORY and GH_TOKEN.
 """
 
 import argparse
+import base64
+import functools
 import os
 import re
 import sys
@@ -27,11 +30,32 @@ EVENTS = ("push", "workflow_dispatch")
 PASS, WAIT, RED = "pass", "wait", "red"
 
 
+@functools.lru_cache(maxsize=None)
+def release_workflows(repo, commit):
+    """Read the immutable release source, including in Publish's sparse checkout."""
+    # Older Rust releases predate the selector. Distinguish that from a failed
+    # lookup, and never execute a script from a tag in the publishing job.
+    path = f"repos/{repo}/contents/scripts"
+    entries = ci_gate.api(f"{path}?ref={commit}")
+    if not isinstance(entries, list) or not entries or len(entries) >= 1000:
+        raise ValueError("incomplete scripts directory listing")
+    if not any(e["name"] == "release-payload.sh" for e in entries):
+        return ci_gate.WORKFLOW_FILES
+    selector = ci_gate.api(f"{path}/release-payload.sh?ref={commit}")
+    data = base64.b64decode(selector["content"])
+    values = re.findall(rb"^[ \t]*payload=([^\r\n]*)\r?$", data, re.MULTILINE)
+    if values == [b"blood"]:
+        return {**ci_gate.WORKFLOW_FILES, "Blood": "blood.yml"}
+    if values == [b"rust"]:
+        return ci_gate.WORKFLOW_FILES
+    raise ValueError("invalid release-payload.sh selector")
+
+
 def verdicts(repo, commit):
     """{workflow: (PASS | WAIT | RED, why)} on COMMIT itself."""
     runs = ci_gate.api(f"repos/{repo}/actions/runs?head_sha={commit}&per_page=100")["workflow_runs"]
     out = {}
-    for name, file in ci_gate.WORKFLOW_FILES.items():
+    for name, file in release_workflows(repo, commit).items():
         mine = [r for r in runs if r["path"].split("@")[0] == f".github/workflows/{file}" and r["event"] in EVENTS
                 and r["head_sha"] == commit]
         # A superseded or cancelled run says nothing; the newest other one decides.
@@ -57,10 +81,17 @@ def check(repo, commit):
         return PASS, lines
     if RED in states:
         return RED, lines
+    # identical_green covers only the three general workflows. It must not
+    # turn a missing or unfinished Blood run into a release approval.
+    if "Blood" in found and found["Blood"][0] != PASS:
+        return WAIT, lines
     tree = ci_gate.api(f"repos/{repo}/git/commits/{commit}")["tree"]["sha"]
     twin = ci_gate.identical_green(repo, commit, tree)
     if twin:
-        return PASS, [f"tree {tree[:12]} passed as {twin[0][:12]}"] + [f"{n}: {u}" for n, u in twin[1].items()]
+        evidence = [f"tree {tree[:12]} passed as {twin[0][:12]}"] + [f"{n}: {u}" for n, u in twin[1].items()]
+        if "Blood" in found:
+            evidence.append(f"Blood on {commit[:12]}: {found['Blood'][1]}")
+        return PASS, evidence
     return WAIT, lines
 
 
@@ -90,9 +121,9 @@ def main():
         time.sleep(60)
     missing = "" if state == RED else (
         " For a workflow with no run (a newer merge replaced it), run it on the tag: "
-        "gh workflow run ci.yml --ref vX.Y.Z (also e2e.yml, windows.yml).")
-    print(f"::error::Not ready to publish: CI, Engine E2E and Windows aren't all green on {a.commit[:12]} "
-          f"or an identical tree.{missing} Then re-run this job.", flush=True)
+        "gh workflow run ci.yml --ref vX.Y.Z (also e2e.yml, windows.yml, blood.yml for Blood).")
+    print(f"::error::Not ready to publish: release checks aren't all green for {a.commit[:12]}."
+          f"{missing} Then re-run this job.", flush=True)
     return 1
 
 

@@ -12,7 +12,7 @@ priv const MAX_FILTER_MERGE_NODES: u64 = 32
 priv const MAX_TOTAL_FILTER_PRIMS: u64 = 16_384
 priv const MAX_TOTAL_FILTER_MERGE_NODES: u64 = 65_536
 priv const MAX_FILTER_OPS: u64 = 256
-priv const MAX_FILTER_REGION_BYTES: u64 = 64 * 1024 * 1024
+priv const MAX_FILTER_REGION_BYTES: u64 = 96 * 1024 * 1024
 priv const MAX_BLUR_SIGMA: f64 = 256.0
 
 /// IEC 61966-2-1 sRGB u8 -> linearRGB u8 lookup table (matches `resvg`).
@@ -1211,6 +1211,36 @@ priv fn fb_take(mut pool: FilterBufPool, mut ctx: Context, zero: bool) -> Option
     let avail_live = pool.live_limit - ctx.layer_bytes
     let next_live = pool.live_bufs.saturating_add(1u64).saturating_mul(rb)
     if next_live > avail_live { return .None }
+    // Reuse a matching workspace buffer retained from an earlier filter application without
+    // recharging cumulative `layer_alloc_bytes` (live-memory ceiling is still enforced above).
+    let fp_hit: Option<u64> = .None
+    let fi = ctx.filter_pool.len()
+    while fi > 0 {
+        fi -= 1
+        if ctx.filter_pool[fi].len() == rb {
+            fp_hit = .Some(fi)
+            break
+        }
+    }
+    if fp_hit is .Some(hi) {
+        let last = ctx.filter_pool.len() - 1
+        let buf = std.mem.replace(mut ctx.filter_pool[hi], Vec.with_capacity<u8>(0))
+        if hi != last {
+            let tail = std.mem.replace(mut ctx.filter_pool[last], Vec.with_capacity<u8>(0))
+            ctx.filter_pool[hi] = move tail
+        }
+        ctx.filter_pool.truncate(last)
+        if zero {
+            let s = buf.slice_mut(0, buf.len())
+            let i: u64 = 0
+            while i + 4 <= s.len {
+                std.bytes.store_u32_le_slice(mut s, i, 0u32)
+                i += 4
+            }
+        }
+        pool.live_bufs += 1
+        return .Some(move buf)
+    }
     if ctx.layer_alloc_bytes > MAX_RENDER_LAYER_ALLOC_BYTES ||
        rb > MAX_RENDER_LAYER_ALLOC_BYTES - ctx.layer_alloc_bytes {
         return .None
@@ -1220,6 +1250,14 @@ priv fn fb_take(mut pool: FilterBufPool, mut ctx: Context, zero: bool) -> Option
     pool.live_bufs += 1
     ctx.layer_alloc_bytes += rb
     .Some(move buf)
+}
+
+priv fn fb_recycle_to_ctx(move buf: Vec<u8>, live_limit: u64, mut ctx: Context) {
+    let n = buf.len()
+    if n > 0 && ctx.filter_pool.len() < 8 &&
+       ctx.layer_bytes.saturating_add(pooled_bytes(ctx)).saturating_add(n) <= live_limit {
+        ctx.filter_pool.push(move buf)
+    }
 }
 
 priv fn fb_put(mut pool: FilterBufPool, move buf: Vec<u8>) {
@@ -1704,9 +1742,17 @@ priv fn apply_filter_to_layer(
         }
         dirty_min = fy0
         dirty_max = fy1
+        fb_recycle_to_ctx(move final_img.pixels, live_limit, mut ctx)
     } else {
         dirty_min = ch
         dirty_max = 0
+    }
+    fb_recycle_to_ctx(move src_graphic.pixels, live_limit, mut ctx)
+    while !pool.free.is_empty() {
+        let last = pool.free.len() - 1
+        let b = std.mem.replace(mut pool.free[last], Vec.with_capacity<u8>(0))
+        pool.free.truncate(last)
+        fb_recycle_to_ctx(move b, live_limit, mut ctx)
     }
 }
 

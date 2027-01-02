@@ -14,11 +14,36 @@ from __future__ import annotations
 
 import argparse
 import base64
+import importlib.util
 import json
 import re
 import sys
 import zlib
 from pathlib import Path
+
+
+def _load_api_spec_module(repo: Path):
+    path = repo / "blood/api/spec.py"
+    spec = importlib.util.spec_from_file_location("isocast_blood_api_spec", path)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def load_openrpc_source(repo: Path, check_parity: bool, payload_override: str | None = None) -> tuple[dict, str]:
+    api_spec = _load_api_spec_module(repo)
+    try:
+        payload = api_spec.release_payload(repo, payload_override)
+        if payload == "blood":
+            doc = api_spec.load_openrpc(repo)
+            if check_parity:
+                api_spec.check_engine_methods(repo, doc)
+            return doc, "blood/api"
+    except api_spec.SpecError as exc:
+        raise SystemExit(f"blood/api: {exc}") from exc
+    return json.loads((repo / "docs/openrpc.json").read_text("utf-8")), "docs/openrpc.json"
 
 SCHEMAS_PREFIX = "#/components/schemas/"
 MAX_BLOB_BYTES = 48_000  # Keep individual string literals compact for fast lexing.
@@ -537,7 +562,7 @@ def build_setup_fields(schemas: dict[str, object]) -> list[tuple[str, str, str, 
         ex = json.dumps(example, separators=(",", ":"), ensure_ascii=False)
         out.append((clean_cell(path), clean_cell(ty), clean_cell(desc), clean_cell(ex), " ".join(sorted(abag))))
 
-    # Curated high-value fields (with C02-20 fixes: shader `file`, hotkey `audio.toggle`).
+    # Curated high-value fields (filter kinds derived from the active schema; hotkey `audio.toggle`).
     push("sources[].audio.leave_out_of_vod", sts("AudioSettings", "leave_out_of_vod"),
          sdesc("AudioSettings", "leave_out_of_vod"),
          {"sources": [{"id": "music", "audio": {"leave_out_of_vod": True}}]},
@@ -555,9 +580,23 @@ def build_setup_fields(schemas: dict[str, object]) -> list[tuple[str, str, str, 
          sdesc("TextSource", "countdown_seconds"),
          {"sources": [{"id": "countdown", "kind": "text", "countdown_seconds": 300, "size": 72, "color": "#ffffff"}]},
          ["countdown", "timer", "clock"])
+    filter_schema = schemas.get("Filter")
+    filter_kinds = [
+        v["properties"]["kind"]["const"]
+        for v in (filter_schema.get("oneOf", []) if isinstance(filter_schema, dict) else [])
+        if isinstance(v, dict) and isinstance(v.get("properties", {}).get("kind", {}).get("const"), str)
+    ]
+    if "shader" in filter_kinds:
+        filter_list = ", ".join("shader (WGSL)" if k == "shader" else k for k in filter_kinds)
+        filter_note = "Note: Isocast has no built-in background blur filter; use a custom WGSL `shader` filter or `chroma_key`."
+        filter_ex = {"sources": [{"id": "camera", "filters": [{"id": "bg-blur", "kind": "shader", "file": "/path/to/blur.wgsl"}]}]}
+    else:
+        filter_list = ", ".join(filter_kinds)
+        filter_note = "Note: Isocast has no built-in background blur or custom WGSL `shader` filter; use `chroma_key`, `color_key`, or `luma_key` to key out a background."
+        filter_ex = {"sources": [{"id": "camera", "filters": [{"id": "key", "kind": "chroma_key", "key_color_type": "green"}]}]}
     push("sources[].filters[]", "Filter[]",
-         f"{sdesc('Source', 'filters')} Built-in kinds: color_correction, chroma_key, color_key, luma_key, crop_pad, scaling, scroll, sharpen, image_mask, lut, render_delay, shape_mask, gradient_mask, source_mask, shader (WGSL). Note: Isocast has no built-in background blur filter; use a custom WGSL `shader` filter or `chroma_key`.",
-         {"sources": [{"id": "camera", "filters": [{"id": "bg-blur", "kind": "shader", "file": "/path/to/blur.wgsl"}]}]},
+         f"{sdesc('Source', 'filters')} Built-in kinds: {filter_list}. {filter_note}",
+         filter_ex,
          ["blur", "background", "chroma", "green", "screen", "mask", "shader", "filter"])
     push("scenes[].items[].style.shadow.blur", sts("Shadow", "blur"),
          f"Drop shadow blur on a scene item: {sdesc('Shadow', 'blur')}",
@@ -572,7 +611,7 @@ def build_setup_fields(schemas: dict[str, object]) -> list[tuple[str, str, str, 
     push("canvases[]", sts("Setup", "canvases"), sdesc("Setup", "canvases"),
          {"canvases": [{"id": "square", "width": 1080, "height": 1080}]},
          ["canvas", "canvases", "extra", "multi"])
-    push("hotkeys", "Record<string, { keys: string; action: string; args?: object; scope?: string }>",
+    push("hotkeys", "Record<string, { keys: string; action: string; args?: object }>",
          sdesc("Setup", "hotkeys"),
          {"hotkeys": {"mute-mic": {"keys": "ctrl+alt+cmd+m", "action": "audio.toggle", "args": {"source": "mic"}}}},
          ["hotkey", "hotkeys", "shortcut", "keybind"])
@@ -694,14 +733,14 @@ def compact_tools_payload() -> dict[str, object]:
         },
         {
             "name": "snapshot",
-            "description": "Capture one PNG frame of a scene, source (or quick source like `test-pattern`), program, or Studio Mode preview without disturbing what is on air.",
+            "description": "Capture one PNG frame of a scene, source, program, or Studio Mode preview without disturbing what is on air.",
             "inputSchema": {
                 "additionalProperties": False,
                 "properties": {
                     "canvas": {"description": "With `scene`: the canvas whose layout of it to show, like `vertical` (default main).", "type": "string"},
                     "preview": {"description": "Capture the Studio Mode preview scene (default false).", "type": "boolean"},
                     "scene": {"description": "Scene id to render (even if off air). Omit both source and scene for the program.", "type": "string"},
-                    "source": {"description": "Source id in the live setup, or a quick source like `test-pattern`.", "type": "string"},
+                    "source": {"description": "Source id in the live setup.", "type": "string"},
                     "width": {"description": "Scale down to at most this many pixels wide (default 1280).", "minimum": 16, "type": "integer"},
                 },
                 "type": "object",
@@ -819,10 +858,10 @@ def rewrite_refs(node: object, schemas: dict[str, object], defs: dict[str, objec
     return node
 
 
-def chat_tools_payload(doc: dict[str, object], schemas: dict[str, object]) -> dict[str, object]:
+def chat_tools_payload(doc: dict[str, object], schemas: dict[str, object], source_label: str = "docs/openrpc.json") -> dict[str, object]:
     chat_m = next((m for m in doc["methods"] if m.get("name") == "chat_read"), None)
     if chat_m is None:
-        raise SystemExit("chat_read missing from docs/openrpc.json")
+        raise SystemExit(f"chat_read missing from {source_label}")
     in_schema: dict[str, object] = {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "additionalProperties": False,
@@ -917,8 +956,9 @@ def compact_bag(bag: set[str], exclude: set[str] | None = None, cap: int = 0) ->
     return " ".join(items)
 
 
-def generate(repo: Path) -> tuple[str, dict[str, int]]:
-    doc = json.loads((repo / "docs/openrpc.json").read_text("utf-8"))
+def generate(repo: Path, doc: dict | None = None, source_label: str = "docs/openrpc.json") -> tuple[str, dict[str, int]]:
+    if doc is None:
+        doc, source_label = load_openrpc_source(repo, check_parity=False)
     schemas: dict[str, object] = doc.get("components", {}).get("schemas", {})
     guide = (repo / "docs/scene-design.md").read_text("utf-8")
     version = parse_cargo_version((repo / "Cargo.toml").read_text("utf-8"))
@@ -929,10 +969,11 @@ def generate(repo: Path) -> tuple[str, dict[str, int]]:
     base_po = parse_compact_person_only(compact_rs)
     all_method_names = {m["name"] for m in doc["methods"] if isinstance(m.get("name"), str)}
 
+    spec_po = [m["name"] for m in doc["methods"] if m.get("x-isocast-person-only") is True]
     person_only: list[str] = []
-    for name in base_po + EXTRA_PERSON_ONLY:
+    for name in base_po + EXTRA_PERSON_ONLY + spec_po:
         if name not in all_method_names:
-            raise SystemExit(f"PERSON_ONLY method {name!r} is not in docs/openrpc.json")
+            raise SystemExit(f"PERSON_ONLY method {name!r} is not in {source_label}")
         if name not in person_only:
             person_only.append(name)
     po_in_all = [m for m in person_only if method_in_tools_all(m, mcp_rs)]
@@ -940,10 +981,10 @@ def generate(repo: Path) -> tuple[str, dict[str, int]]:
 
     for name in STRIP_BY_METHODS:
         if name not in all_method_names:
-            raise SystemExit(f"STRIP_BY_METHODS entry {name!r} is not in docs/openrpc.json")
+            raise SystemExit(f"STRIP_BY_METHODS entry {name!r} is not in {source_label}")
     for _, eng in CHAT_ONLY_METHODS:
         if eng not in all_method_names:
-            raise SystemExit(f"CHAT_ONLY_METHODS entry {eng!r} is not in docs/openrpc.json")
+            raise SystemExit(f"CHAT_ONLY_METHODS entry {eng!r} is not in {source_label}")
 
     streaming = [m["name"] for m in doc["methods"] if m.get("x-isocast-stream") is not None]
     for required_s in ("watch", "frames", "shared_frames", "whep_offer"):
@@ -1016,8 +1057,25 @@ def generate(repo: Path) -> tuple[str, dict[str, int]]:
     field_rows = ["\t".join(r) for r in build_setup_fields(schemas)]
 
     # Type row (3 cols): name, camel_tokens(space), definition
+    def _has_kind(sname: str, kind: str) -> bool:
+        sc = schemas.get(sname)
+        if not isinstance(sc, dict):
+            return False
+        return any(
+            isinstance(v, dict) and v.get("properties", {}).get("kind", {}).get("const") == kind
+            for v in sc.get("oneOf", [])
+        )
+
+    skip_types: set[str] = set()
+    if not _has_kind("Filter", "shader"):
+        skip_types.add("ShaderFilter")
+    if not _has_kind("Transition", "shader"):
+        skip_types.add("ShaderTransition")
+
     type_rows: list[str] = []
     for sname in sorted(schemas.keys()):
+        if sname in skip_types:
+            continue
         if sname.endswith("Result") and sname[:-6] in schemas:
             continue
         defn = format_schema_def(sname, schemas[sname], schemas)
@@ -1029,7 +1087,7 @@ def generate(repo: Path) -> tuple[str, dict[str, int]]:
             ]))
 
     compact_json = json.dumps(compact_tools_payload(), separators=(",", ":"), ensure_ascii=False)
-    chat_json = json.dumps(chat_tools_payload(doc, schemas), separators=(",", ":"), ensure_ascii=False)
+    chat_json = json.dumps(chat_tools_payload(doc, schemas, source_label), separators=(",", ":"), ensure_ascii=False)
     resources_json = json.dumps({"resources": [{
         "uri": "isocast://guide/scene-design",
         "name": "scene-design",
@@ -1042,7 +1100,7 @@ def generate(repo: Path) -> tuple[str, dict[str, int]]:
     }]}, separators=(",", ":"), ensure_ascii=False)
 
     lines = [
-        "/// Generated by blood/mcp/gen_openrpc.py from docs/openrpc.json; do not edit.",
+        f"/// Generated by blood/mcp/gen_openrpc.py from {source_label}; do not edit.",
         "namespace isocast_mcp",
         "",
         f"// OpenRPC protocol {doc.get('x-isocast-protocol', doc['info']['version'])}: {len(method_rows)} methods, {len(field_rows)} fields, {len(type_rows)} types.",
@@ -1060,8 +1118,6 @@ def generate(repo: Path) -> tuple[str, dict[str, int]]:
         "",
     ]
     emit_str_set_fn(lines, "is_person_only_method", person_only)
-    lines.append("")
-    emit_str_set_fn(lines, "is_person_only_in_tools_all", po_in_all)
     lines.append("")
     emit_str_set_fn(lines, "is_streaming_method", streaming)
     lines.append("")
@@ -1106,13 +1162,13 @@ def generate(repo: Path) -> tuple[str, dict[str, int]]:
     return "\n".join(lines), stats
 
 
-def ctl_spec(repo: Path, check: bool) -> None:
+def ctl_spec(repo: Path, check: bool, data: dict, source_label: str) -> None:
     """Pack the full offline spec, including schemas omitted by compact search."""
     path = repo / "blood/ctl/gen_openrpc.blood"
     if not path.parent.is_dir():
         return
-    data = json.loads((repo / "docs/openrpc.json").read_text(encoding="utf-8"))
-    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()
+    sort_keys = source_label == "blood/api"
+    raw = json.dumps(data, ensure_ascii=False, separators=(",", ":"), sort_keys=sort_keys).encode()
     if check:
         # Different zlib releases can emit different valid compressed bytes.
         text = path.read_text(encoding="utf-8") if path.exists() else ""
@@ -1126,7 +1182,7 @@ def ctl_spec(repo: Path, check: bool) -> None:
     enc = zlib.compressobj(9, wbits=-15)
     packed = base64.b64encode(enc.compress(raw) + enc.flush()).decode("ascii")
     lines = [
-        "/// Generated by blood/mcp/gen_openrpc.py from docs/openrpc.json; do not edit.",
+        f"/// Generated by blood/mcp/gen_openrpc.py from {source_label}; do not edit.",
         "namespace isocast_ctl",
         "",
         "priv fn packed_spec() -> str {",
@@ -1143,11 +1199,13 @@ def ctl_spec(repo: Path, check: bool) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--check", action="store_true", help="fail if the MCP index or ctl spec is stale")
+    ap.add_argument("--payload", choices=("rust", "blood"), help="override scripts/release-payload.sh for scratch runs")
     args = ap.parse_args()
     repo = Path(__file__).resolve().parents[2]
     out_path = Path(__file__).resolve().parent / "gen_index.blood"
-    text, stats = generate(repo)
-    ctl_spec(repo, args.check)
+    doc, source_label = load_openrpc_source(repo, check_parity=args.check, payload_override=args.payload)
+    text, stats = generate(repo, doc, source_label)
+    ctl_spec(repo, args.check, doc, source_label)
     if args.check:
         if not out_path.exists() or out_path.read_text("utf-8") != text:
             print("blood/mcp/gen_index.blood is out of date; run python3 blood/mcp/gen_openrpc.py", file=sys.stderr)

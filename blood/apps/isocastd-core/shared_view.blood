@@ -1080,25 +1080,87 @@ priv fn is_css_field(field: str) -> bool {
     isocast.remote.is_css_field_name(field)
 }
 
-priv fn is_css_diff_path(path: str) -> bool {
-    path == "css" || path.ends_with(".css")
+// Longest typed field name recognized by is_structured_url_field / is_css_field ("authorization_url").
+priv const MAX_TYPED_FIELD_LEN: u64 = 17
+
+// Recover the leaf typed field name from a diff path (such as "sources[web].url"
+// or "stream.server") in O(1) without slicing mid-UTF-8 or matching bracketed IDs.
+priv fn diff_path_field(path: str) -> str {
+    let n = path.len()
+    if n == 0 { return "" }
+    let min = n.saturating_sub(MAX_TYPED_FIELD_LEN + 1)
+    let i = n
+    while i > min {
+        let b = path.byte(i - 1)
+        if b == '.' { break }
+        if !((b >= 'a' && b <= 'z') || b == '_') { return "" }
+        i -= 1
+    }
+    if i > 0 && path.byte(i - 1) != '.' { return "" }
+    let tail = path[i..n]
+    if is_css_field(tail) { return "css" }
+    if is_structured_url_field(tail) { return tail.clone() }
+    ""
 }
 
-priv fn value_has_css_diff_path(keys: buf<str>, values: buf<std.json.Value>) -> bool {
+priv fn doc_str_diff_path_field(p: std.json.DocNode) -> str {
+    if !p.is_str() { return "" }
+    let rb = p.raw_bytes()
+    let len = rb.len()
+    if len < 2 || rb[0] != '"' || rb[len - 1] != '"' { return "" }
+    let end = len - 1
+    // Cover up to 18 characters ('.' plus longest typed field) if every byte is \uXXXX-escaped.
+    let esc_start = if end > 128 { end - 128 } else { 1u64 }
+    if std.bytes.find_byte(rb, esc_start, end, '\\') < end {
+        return if p.as_str() is .Some(s) { diff_path_field(s) } else { "" }
+    }
+    let min = if end > MAX_TYPED_FIELD_LEN + 2 { end - (MAX_TYPED_FIELD_LEN + 1) } else { 1u64 }
+    let i = end
+    while i > min {
+        let b = rb[i - 1]
+        if b == '.' { break }
+        if !((b >= 'a' && b <= 'z') || b == '_') { return "" }
+        i -= 1
+    }
+    if i > 1 && rb[i - 1] != '.' { return "" }
+    let tail = std.text.from_utf8_slice(rb[i..end]) ?? return ""
+    if is_css_field(tail) { return "css" }
+    if is_structured_url_field(tail) { return tail }
+    ""
+}
+
+// Outside genuine engine diff rows (allow_url == false), retain only the
+// additional `.css` sibling-path mask (which still runs the prose URL pass).
+priv fn value_diff_path_field(keys: buf<str>, values: buf<std.json.Value>, allow_url: bool) -> str {
     for i in 0..keys.len() {
-        if keys.get(i) == "path" {
-            return values.get(i).as_str() is .Some(p) && is_css_diff_path(p)
+        if keys.get(i) == "path" && values.get(i).as_str() is .Some(p) {
+            let found = diff_path_field(p)
+            if found == "css" || (allow_url && !found.is_empty()) { return found }
         }
+    }
+    ""
+}
+
+priv fn doc_diff_path_field(node: std.json.DocNode, allow_url: bool) -> str {
+    let it = node.fields()
+    while it.next(node) is .Some(f) {
+        if f.key_str() == "path" {
+            let found = doc_str_diff_path_field(f.value)
+            if found == "css" || (allow_url && !found.is_empty()) { return found }
+        }
+    }
+    ""
+}
+
+priv fn live_css_diff_hint(live: std.json.Value) -> bool {
+    if live is .Object { keys, values } {
+        return value_diff_path_field(keys, values, false) == "css"
     }
     false
 }
 
-priv fn doc_has_css_diff_path(node: std.json.DocNode) -> bool {
-    node.get("path") is .Some(p) && p.as_str() is .Some(s) && is_css_diff_path(s)
-}
-
-priv fn is_css_diff_value_field(k: str, css_diff: bool) -> bool {
-    css_diff && (k is "from" | "to" | "before" | "after")
+priv fn is_diff_value_field(k: str) -> bool {
+    k is "from" | "to" | "before" | "after"
 }
 
 priv fn field_may_have_url(text: str, field: str) -> bool {
@@ -1112,6 +1174,20 @@ priv enum CssCtx {
     SourceItem
     BrowserCss
     Untrusted
+    // Engine-owned diff result containers; never entered from setup or user data.
+    DiffResult
+    DiffApplied
+    DiffArray
+    DiffRow
+    DiffValue
+}
+
+priv fn reply_has_diff_rows(method: str) -> bool {
+    method is "plan" | "apply" | "apply_checked" | "history_diff" | "history_restore" | "history_undo" | "advice_apply" | "optimize" | "init_setup"
+}
+
+priv fn reply_root_ctx(method: str) -> CssCtx {
+    if reply_has_diff_rows(method) { .DiffResult } else { .Normal }
 }
 
 priv fn value_is_browser_source(keys: buf<str>, values: buf<std.json.Value>) -> bool {
@@ -1128,8 +1204,17 @@ priv fn doc_is_browser_source(node: std.json.DocNode) -> bool {
 }
 
 priv fn child_css_ctx(ctx: CssCtx, k: str, is_browser: bool) -> CssCtx {
-    if ctx == .Untrusted { return .Untrusted }
-    if k is "values" | "messages" | "cues" | "markers" | "changes" | "data" { return .Untrusted }
+    match ctx {
+        .Untrusted | .DiffArray | .DiffValue => return .Untrusted,
+        .DiffRow => return if is_diff_value_field(k) { .DiffValue } else { .Untrusted },
+        .DiffApplied => return if k == "changes" { .DiffArray } else { .Untrusted },
+        .DiffResult => {
+            if k is "changes" | "differences" { return .DiffArray }
+            if k == "applied" { return .DiffApplied }
+        },
+        _ => {},
+    }
+    if k is "values" | "messages" | "cues" | "markers" | "changes" | "differences" | "data" { return .Untrusted }
     if ctx == .SourceItem && is_browser && is_css_field(k) { return .BrowserCss }
     if k == "sources" { return .SourcesArray }
     .Normal
@@ -1138,7 +1223,8 @@ priv fn child_css_ctx(ctx: CssCtx, k: str, is_browser: bool) -> CssCtx {
 priv fn elem_css_ctx(ctx: CssCtx) -> CssCtx {
     match ctx {
         .SourcesArray => .SourceItem,
-        .Untrusted => .Untrusted,
+        .DiffArray => .DiffRow,
+        .Untrusted | .DiffApplied | .DiffRow | .DiffValue => .Untrusted,
         _ => .Normal,
     }
 }
@@ -1207,6 +1293,20 @@ priv fn redact_css_shared(text: str, mut budget: RedactBudget) -> str {
     masked
 }
 
+// Diff paths flatten literal dotted keys (such as "notes.url"), so a diff value
+// matched by a structured URL suffix must never be masked more weakly than
+// either structured-URL masking or generic prose masking.
+priv fn redact_diff_url_reply(text: str, mut budget: RedactBudget) -> str {
+    let typed = redact_structured_url_reply(text, 0, mut budget)
+    if typed == "[private]" || typed == "[redacted]" || is_bare_single_url(text.trim()) {
+        return typed
+    }
+    let prose = redact_text_urls_budget(text, 0, mut budget)
+    if prose == text || prose == typed { return typed }
+    if typed == text { return prose }
+    "[private]"
+}
+
 priv fn redact_field_str_ctx(text: str, field: str, ctx: CssCtx, mut budget: RedactBudget) -> str {
     if is_css_field(field) {
         if ctx == .BrowserCss && budget.take_browser_css() {
@@ -1217,6 +1317,7 @@ priv fn redact_field_str_ctx(text: str, field: str, ctx: CssCtx, mut budget: Red
     if !text.contains("://") { return text.clone() }
     if budget.exhausted { return "[private]" }
     if is_structured_url_field(field) {
+        if ctx == .DiffValue { return redact_diff_url_reply(text, mut budget) }
         return redact_structured_url_reply(text, 0, mut budget)
     }
     redact_text_urls_budget(text, 0, mut budget)
@@ -1230,12 +1331,12 @@ priv fn redact_field_str(text: str, field: str) -> str {
 
 priv fn redact_shared_value_in(v: std.json.Value, field: str, ctx: CssCtx, mut budget: RedactBudget) -> std.json.Value {
     if v is .Object { keys, values } {
-        let css_diff = value_has_css_diff_path(keys, values)
+        let diff_field = value_diff_path_field(keys, values, ctx == .DiffRow)
         let is_browser = ctx == .SourceItem && value_is_browser_source(keys, values)
         let result = std.json.object()
         for i in 0..keys.len() {
             let k = keys.get(i)
-            let cf = if is_css_diff_value_field(k, css_diff) { "css" } else { k }
+            let cf = if !diff_field.is_empty() && is_diff_value_field(k) { diff_field } else { k }
             result.push(k, redact_shared_value_in(values.get(i), cf, child_css_ctx(ctx, k, is_browser), mut budget))
         }
         return result.finish()
@@ -1255,9 +1356,13 @@ priv fn redact_shared_value_in(v: std.json.Value, field: str, ctx: CssCtx, mut b
     v.clone()
 }
 
-priv fn redact_shared_value(v: std.json.Value) -> std.json.Value {
+priv fn redact_shared_value_for(method: str, v: std.json.Value) -> std.json.Value {
     let budget = RedactBudget {}
-    redact_shared_value_in(v, "", .Normal, mut budget)
+    redact_shared_value_in(v, "", reply_root_ctx(method), mut budget)
+}
+
+priv fn redact_shared_value(v: std.json.Value) -> std.json.Value {
+    redact_shared_value_for("", v)
 }
 
 priv fn bytes_may_have_scheme(bytes: [u8]) -> bool {
@@ -1266,7 +1371,7 @@ priv fn bytes_may_have_scheme(bytes: [u8]) -> bool {
     if std.bytes.find(bytes, 0, n, b"://") < n { return true }
     if n >= 4 && std.bytes.find(bytes, 0, n, b"css\"") < n { return true }
     if std.bytes.find_byte(bytes, 0, n, '\\') < n {
-        if std.bytes.find(bytes, 0, n, b":\\/") < n || std.bytes.find(bytes, 0, n, b"\\u") < n {
+        if std.bytes.find(bytes, 0, n, b":\\/") < n || std.bytes.find(bytes, 0, n, b":/\\/") < n || std.bytes.find(bytes, 0, n, b"\\u") < n {
             return true
         }
     }
@@ -1296,7 +1401,7 @@ priv fn write_redacted_value_in(v: std.json.Value, field: str, ctx: CssCtx, mut 
             out.push_byte(']')
         },
         .Object { keys, values } => {
-            let css_diff = value_has_css_diff_path(keys, values)
+            let diff_field = value_diff_path_field(keys, values, ctx == .DiffRow)
             let is_browser = ctx == .SourceItem && value_is_browser_source(keys, values)
             out.push_byte('{')
             for i in 0..keys.len() {
@@ -1304,7 +1409,7 @@ priv fn write_redacted_value_in(v: std.json.Value, field: str, ctx: CssCtx, mut 
                 let k = keys.get(i)
                 std.json.push_str(mut out, k)
                 out.push_byte(':')
-                let cf = if is_css_diff_value_field(k, css_diff) { "css" } else { k }
+                let cf = if !diff_field.is_empty() && is_diff_value_field(k) { diff_field } else { k }
                 write_redacted_value_in(values.get(i), cf, child_css_ctx(ctx, k, is_browser), mut budget, mut out)
             }
             out.push_byte('}')
@@ -1324,7 +1429,7 @@ priv fn write_redacted_doc_in(node: std.json.DocNode, field: str, ctx: CssCtx, m
         return
     }
     if node.is_object() {
-        let css_diff = doc_has_css_diff_path(node)
+        let diff_field = doc_diff_path_field(node, ctx == .DiffRow)
         let is_browser = ctx == .SourceItem && doc_is_browser_source(node)
         out.push_byte('{')
         let first = true
@@ -1335,7 +1440,7 @@ priv fn write_redacted_doc_in(node: std.json.DocNode, field: str, ctx: CssCtx, m
             let k = f.key_str()
             std.json.push_str(mut out, k)
             out.push_byte(':')
-            let cf = if is_css_diff_value_field(k, css_diff) { "css" } else { k }
+            let cf = if !diff_field.is_empty() && is_diff_value_field(k) { diff_field } else { k }
             write_redacted_doc_in(f.value, cf, child_css_ctx(ctx, k, is_browser), mut budget, mut out)
         }
         out.push_byte('}')
@@ -1382,13 +1487,17 @@ priv fn write_redacted_doc(node: std.json.DocNode, field: str, mut budget: Redac
     write_redacted_doc_in(node, field, .Normal, mut budget, mut out)
 }
 
-priv fn redact_json_str(raw: str) -> str {
+priv fn redact_json_str_for(method: str, raw: str) -> str {
     if !bytes_may_have_scheme(raw) { return raw.clone() }
     let budget = RedactBudget {}
     let doc = std.json.Doc.parse(raw) ?? return redact_text_urls_budget(raw, 0, mut budget)
     let out = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), 262144u64))
-    write_redacted_doc(doc.root(), "", mut budget, mut out)
+    write_redacted_doc_in(doc.root(), "", reply_root_ctx(method), mut budget, mut out)
     out.into_str() ?? "\"[private]\""
+}
+
+priv fn redact_json_str(raw: str) -> str {
+    redact_json_str_for("", raw)
 }
 
 // Single write-back rule for every field: match array rows by id (or source/scene
@@ -1397,63 +1506,60 @@ priv fn redact_json_str(raw: str) -> str {
 // %5Bredacted%5D as equal). Otherwise refuse.
 priv fn holds_redacted_placeholder(text: str, field: str) -> bool {
     if text.contains("[private]") { return true }
+    if !text.contains("redacted") { return false }
     let normalized = normalize_redacted_placeholders(text)
     if is_structured_url_field(field) && normalized.trim() == "[redacted]" { return true }
     if is_css_field(field) && normalized.contains("[redacted]") { return true }
     text.contains("://") && normalized.contains("[redacted]")
 }
 
-priv fn count_list_key(field: str, rows: [std.json.Value], want: Option<str>) -> u64 {
-    let n = 0u64
-    for r in rows { if isocast.proto.list_key_opt(field, r) == want { n += 1 } }
-    n
-}
-
 priv fn restore_redacted_scalar(live: std.json.Value, incoming: std.json.Value, path: str, field: str)
-    -> std.json.Value fails { isocast.proto.RpcError } {
+    -> (std.json.Value, bool) fails { isocast.proto.RpcError } {
     if incoming.as_str() is .Some(text) {
         if live.as_str() is .Some(live_s) && live_s == text {
-            return incoming.clone()
+            return (incoming.clone(), false)
         }
         if holds_redacted_placeholder(text, field) {
             let normalized = normalize_redacted_placeholders(text)
             if live.as_str() is .Some(live_s) {
                 let redacted = redact_field_str(live_s, field)
                 if redacted == normalized && redacted != live_s {
-                    return isocast.proto.string(live_s)
+                    return (isocast.proto.string(live_s), true)
                 }
             }
             fail isocast.proto.denied("$path: redacted value must match the stored entry unchanged")
         }
     }
-    incoming.clone()
+    (incoming.clone(), false)
 }
 
-/// Whole-array replacement matcher: a keyed row (including `""`) matches its
-/// unique same-key peer when unique in both lists, or the same position and
-/// same key when duplicated (preserving unchanged redacted round-trips without
-/// copying one row's secret to another). An unkeyed row matches only an unkeyed
-/// row at the same position. Anything ambiguous returns `.Null` (refuses).
-priv fn match_replace_row(field: str, live_rows: [std.json.Value], inc_rows: [std.json.Value], item: std.json.Value, index: u64) -> std.json.Value {
-    let ik = isocast.proto.list_key_opt(field, item)
-    if ik.is_some() {
-        let lc = count_list_key(field, live_rows, ik)
-        let ic = count_list_key(field, inc_rows, ik)
-        if lc == 1 && ic == 1 {
-            for row in live_rows {
-                if isocast.proto.list_key_opt(field, row) == ik { return row.clone() }
-            }
-            return .Null
+/// Rejects any redaction placeholder inside a subtree with no live peer without
+/// cloning values or allocating replacement containers.
+priv fn reject_redacted_in(incoming: std.json.Value, path: str, field: str) fails { isocast.proto.RpcError } {
+    if incoming is .Object { keys, values } {
+        let css_hint = value_diff_path_field(keys, values, false) == "css"
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let v = values.get(i)
+            if v.is_null() { continue }
+            let child_path = if path.is_empty() { k.clone() } else { "$path.$k" }
+            let cf = if css_hint && is_diff_value_field(k) { "css" } else { k }
+            reject_redacted_in(v, child_path, cf)?
         }
-        if index < live_rows.len() && isocast.proto.list_key_opt(field, live_rows[index]) == ik {
-            return live_rows[index].clone()
+        return
+    }
+    if incoming is .List { items: xs } {
+        for i in 0..xs.len() {
+            let item = xs.get(i)
+            let id = isocast.proto.list_key_opt(field, item) ?? ""
+            let label = if !id.is_empty() { "$path[$id]" } else { "$path[$i]" }
+            reject_redacted_in(item, label, "")?
         }
-        return .Null
+        return
     }
-    if index < live_rows.len() && isocast.proto.list_key_opt(field, live_rows[index]).is_none() {
-        return live_rows[index].clone()
+    if incoming.as_str() is .Some(text) && holds_redacted_placeholder(text, field) {
+        fail isocast.proto.denied("$path: redacted value must match the stored entry unchanged")
     }
-    .Null
 }
 
 priv fn is_plain_reinsert(v: std.json.Value, field: str, depth: u64) -> bool {
@@ -1465,60 +1571,137 @@ priv fn is_plain_reinsert(v: std.json.Value, field: str, depth: u64) -> bool {
         }
         return true
     }
-    if v.is_array() {
-        let xs = isocast.proto.items(v)
-        if isocast.proto.is_keyed_list(field, xs) {
+    if v is .List { items: xs } {
+        if xs.len() > 0 && isocast.proto.collect_list_keys(field, v) is .Some(ks) {
             let seen = std.BTreeSet.new<str>()
-            for x in xs {
-                if isocast.proto.flag(x, "remove", false) { return false }
-                let k = isocast.proto.list_key_opt(field, x) ?? ""
-                if !seen.insert(k) { return false }
+            for i in 0..xs.len() {
+                if isocast.proto.flag(xs.get(i), "remove", false) { return false }
+                if !seen.insert(ks[i].clone()) { return false }
             }
         }
-        for x in xs {
-            if !is_plain_reinsert(x, "", depth + 1) { return false }
+        for i in 0..xs.len() {
+            if !is_plain_reinsert(xs.get(i), "", depth + 1) { return false }
         }
     }
     true
 }
 
-priv fn restore_redacted_array_replace(live: std.json.Value, incoming: std.json.Value, path: str, field: str, reset_kind: bool)
-    -> std.json.Value fails { isocast.proto.RpcError } {
-    let live_rows = if live.is_array() { isocast.proto.items(live) } else { [] }
-    let rows = isocast.proto.items(incoming)
-    let out: Vec<std.json.Value> = []
-    let changed = false
-    for i in 0..rows.len() {
-        let item = rows[i].clone()
-        let peer = match_replace_row(field, live_rows, rows, item, i)
-        let id = isocast.proto.list_key_opt(field, item) ?? ""
-        let label = if !id.is_empty() { "$path[$id]" } else { "$path[$i]" }
-        let next = restore_redacted_value_in(peer, item, label, "", reset_kind)?
-        if next != item { changed = true }
-        out.push(next)
+/// Whole-array replacement matcher: returns the matching `live` row index (or
+/// `.None`) and key for each element of `incoming`. A keyed row (including `""`)
+/// matches its unique same-key peer when unique in both lists, or the same
+/// position and same key when duplicated (preserving unchanged redacted
+/// round-trips without copying one row's secret to another). An unkeyed row
+/// matches only an unkeyed row at the same position.
+priv fn replace_peer_indices(field: str, live: std.json.Value, incoming: std.json.Value) -> (Vec<Option<u64>>, Vec<Option<str>>) {
+    let .List { items: lxs } = live else { return ([], []) }
+    let .List { items: rxs } = incoming else { return ([], []) }
+    let live_keys: Vec<Option<str>> = Vec.with_capacity(lxs.len())
+    let live_count = std.BTreeMap.new<str, u64>()
+    let live_first = std.BTreeMap.new<str, u64>()
+    for i in 0..lxs.len() {
+        let lk = isocast.proto.list_key_opt(field, lxs.get(i))
+        if lk is .Some(k) {
+            let c = live_count.get_cloned(k) ?? 0u64
+            if c == 0 { let _ = live_first.insert(k.clone(), i) }
+            let _ = live_count.insert(k.clone(), c + 1)
+        }
+        live_keys.push(lk)
     }
-    if changed { isocast.proto.array(out) } else { incoming.clone() }
+    let inc_keys: Vec<Option<str>> = Vec.with_capacity(rxs.len())
+    let inc_count = std.BTreeMap.new<str, u64>()
+    for i in 0..rxs.len() {
+        let ik = isocast.proto.list_key_opt(field, rxs.get(i))
+        if ik is .Some(k) {
+            let c = inc_count.get_cloned(k) ?? 0u64
+            let _ = inc_count.insert(k.clone(), c + 1)
+        }
+        inc_keys.push(ik)
+    }
+    let peers: Vec<Option<u64>> = Vec.with_capacity(rxs.len())
+    for i in 0..rxs.len() {
+        let p: Option<u64> = if inc_keys[i] is .Some(k) {
+            let lc = live_count.get_cloned(k) ?? 0u64
+            let ic = inc_count.get_cloned(k) ?? 0u64
+            if lc == 1 && ic == 1 {
+                live_first.get_cloned(k)
+            } else if i < lxs.len() && live_keys[i] == .Some(k.clone()) {
+                .Some(i)
+            } else {
+                .None
+            }
+        } else if i < lxs.len() && live_keys[i].is_none() {
+            .Some(i)
+        } else {
+            .None
+        }
+        peers.push(p)
+    }
+    (peers, inc_keys)
 }
 
-priv fn restore_redacted_value_in(live: std.json.Value, incoming: std.json.Value, path: str, field: str, reset_kind: bool)
-    -> std.json.Value fails { isocast.proto.RpcError } {
+priv fn restore_redacted_array_replace(
+    live: std.json.Value, incoming: std.json.Value, path: str, field: str, reset_kind: bool,
+) -> (std.json.Value, bool) fails { isocast.proto.RpcError } {
+    let .List { items: lxs } = live else {
+        reject_redacted_in(incoming, path, field)?
+        return (incoming.clone(), false)
+    }
+    if lxs.len() == 0 {
+        reject_redacted_in(incoming, path, field)?
+        return (incoming.clone(), false)
+    }
+    let .List { items: rxs } = incoming else { return (incoming.clone(), false) }
+    let (peers, inc_keys) = replace_peer_indices(field, live, incoming)
+    let out = std.buf.new<std.json.Value>()
+    let changed = false
+    for i in 0..rxs.len() {
+        let item = rxs.get(i)
+        let label = if inc_keys[i] is .Some(k) && !k.is_empty() { "$path[$k]" } else { "$path[$i]" }
+        let (next, did) = if peers[i] is .Some(pi) {
+            restore_redacted_value_in(lxs.get(pi), item, label, "", reset_kind)?
+        } else {
+            reject_redacted_in(item, label, "")?
+            (item.clone(), false)
+        }
+        if did { changed = true }
+        out.push(move next)
+    }
+    if changed { (.List { items: out }, true) } else { (incoming.clone(), false) }
+}
+
+priv fn restore_redacted_value_in(
+    live: std.json.Value, incoming: std.json.Value, path: str, field: str, reset_kind: bool,
+) -> (std.json.Value, bool) fails { isocast.proto.RpcError } {
+    if live.is_null() {
+        reject_redacted_in(incoming, path, field)?
+        return (incoming.clone(), false)
+    }
     if incoming is .Object { keys, values } {
-        let kind_changed = reset_kind && live.is_object()
+        if !live.is_object() {
+            reject_redacted_in(incoming, path, field)?
+            return (incoming.clone(), false)
+        }
+        let kind_changed = reset_kind
             && live.get_view("kind") is .Some(okv) && okv.as_str() is .Some(ok)
             && incoming.get_view("kind") is .Some(nkv) && nkv.as_str() is .Some(nk) && ok != nk
+        let css_hint = !kind_changed && live_css_diff_hint(live)
         let out = std.json.object()
         let changed = false
         for i in 0..keys.len() {
             let k = keys.get(i)
             let v = values.get(i)
-            let kept = live.is_object() && (!kind_changed || isocast.proto.in_kind_envelope(k)) && live.get_view(k).is_some()
-            let cur = if kept { isocast.proto.get(live, k) } else { std.json.Value.Null }
             let child_path = if path.is_empty() { k.clone() } else { "$path.$k" }
-            let next = restore_redacted_value_in(cur, v, child_path, k, reset_kind)?
-            if next != v { changed = true }
+            let cf = if css_hint && is_diff_value_field(k) { "css" } else { k }
+            let (next, did) = if (!kind_changed || isocast.proto.in_kind_envelope(k)) && live.get_view(k) is .Some(lv) {
+                restore_redacted_value_in(lv, v, child_path, cf, reset_kind)?
+            } else {
+                reject_redacted_in(v, child_path, cf)?
+                (v.clone(), false)
+            }
+            if did { changed = true }
             out.push(k, next)
         }
-        return if changed { out.finish() } else { incoming.clone() }
+        return if changed { (out.finish(), true) } else { (incoming.clone(), false) }
     }
     if incoming.is_array() {
         return restore_redacted_array_replace(live, incoming, path, field, reset_kind)?
@@ -1526,114 +1709,204 @@ priv fn restore_redacted_value_in(live: std.json.Value, incoming: std.json.Value
     restore_redacted_scalar(live, incoming, path, field)?
 }
 
+/// Restores `[redacted]` placeholders for whole-value replacements and reports
+/// whether any placeholder was replaced.
+priv fn restore_redacted_value_checked(live: std.json.Value, incoming: std.json.Value, path: str, field: str)
+    -> (std.json.Value, bool) fails { isocast.proto.RpcError } {
+    isocast.proto.check_restricted_json_paths(incoming, path)?
+    restore_redacted_value_in(live, incoming, path, field, false)?
+}
+
 /// Restores `[redacted]` placeholders for whole-value replacements (`setup`,
 /// `data_set`, `hotkeys_set`, single-object RPCs, and `.Null` import checks).
 priv fn restore_redacted_value(live: std.json.Value, incoming: std.json.Value, path: str, field: str)
     -> std.json.Value fails { isocast.proto.RpcError } {
+    let (next, _) = restore_redacted_value_checked(live, incoming, path, field)?
+    next
+}
+
+/// Restores `[redacted]` placeholders inside a `setup_patch` and reports
+/// whether any placeholder was replaced.
+priv fn restore_redacted_patch_checked(live: std.json.Value, incoming: std.json.Value, path: str, field: str)
+    -> (std.json.Value, bool) fails { isocast.proto.RpcError } {
     isocast.proto.check_restricted_json_paths(incoming, path)?
-    restore_redacted_value_in(live, incoming, path, field, false)?
+    let (next, did, _) = restore_redacted_patch_in(live, incoming, path, field, false)?
+    (next, did)
 }
 
 /// Restores `[redacted]` placeholders inside a `setup_patch`, following the
 /// exact key-presence (including `""` and `display_outputs.canvas_id`),
 /// list-mode, `kind`-reset, and evolving-row decisions of `setup_patch`.
-/// A row removed earlier in the same keyed list may be matched once on
-/// reinsert (reorder) only when its key was unique in `live`.
+/// Rows removed earlier in the same keyed list are queued FIFO per key and
+/// matched one per reinsert (reorder) only when that key was unique in `live`.
 priv fn restore_redacted_patch(live: std.json.Value, incoming: std.json.Value, path: str, field: str)
     -> std.json.Value fails { isocast.proto.RpcError } {
-    isocast.proto.check_restricted_json_paths(incoming, path)?
-    restore_redacted_patch_in(live, incoming, path, field)?
+    let (next, _) = restore_redacted_patch_checked(live, incoming, path, field)?
+    next
 }
 
-priv fn restore_redacted_patch_in(live: std.json.Value, incoming: std.json.Value, path: str, field: str)
-    -> std.json.Value fails { isocast.proto.RpcError } {
+/// Single-pass placeholder restoration and optional evolved-value construction
+/// for `setup_patch`. Returns `(restored_patch, changed, evolved_value)`.
+priv fn restore_redacted_patch_in(
+    live: std.json.Value, incoming: std.json.Value, path: str, field: str, need_evolved: bool,
+) -> (std.json.Value, bool, std.json.Value) fails { isocast.proto.RpcError } {
     if incoming is .Object { keys, values } {
-        if !live.is_object() {
-            return restore_redacted_value_in(.Null, incoming, path, field, false)?
+        let .Object { keys: lkeys, values: lvals } = live else {
+            reject_redacted_in(incoming, path, field)?
+            let ev = if need_evolved { isocast.proto.strip_nulls(incoming) } else { std.json.Value.Null }
+            return (incoming.clone(), false, ev)
         }
         let kind_changed = live.get_view("kind") is .Some(okv) && okv.as_str() is .Some(ok)
             && incoming.get_view("kind") is .Some(nkv) && nkv.as_str() is .Some(nk) && ok != nk
+        let css_hint = !kind_changed && live_css_diff_hint(live)
+        let ev_out = std.json.object()
+        if need_evolved {
+            for i in 0..lkeys.len() {
+                let lk = lkeys.get(i)
+                if kind_changed && !isocast.proto.in_kind_envelope(lk) { continue }
+                if incoming.get_view(lk).is_none() { ev_out.push(lk, lvals.get(i)) }
+            }
+        }
         let out = std.json.object()
         let changed = false
         for i in 0..keys.len() {
             let k = keys.get(i)
             let v = values.get(i)
-            if v.is_null() { out.push(k, v); continue }
-            let child_path = if path.is_empty() { k.clone() } else { "$path.$k" }
-            let kept = (!kind_changed || isocast.proto.in_kind_envelope(k)) && live.get_view(k).is_some()
-            let next = if kept {
-                restore_redacted_patch_in(isocast.proto.get(live, k), v, child_path, k)?
-            } else {
-                restore_redacted_value_in(.Null, v, child_path, k, false)?
+            if v.is_null() {
+                out.push(k, v)
+                continue
             }
-            if next != v { changed = true }
-            out.push(k, next)
+            let child_path = if path.is_empty() { k.clone() } else { "$path.$k" }
+            let cf = if css_hint && is_diff_value_field(k) { "css" } else { k }
+            if (!kind_changed || isocast.proto.in_kind_envelope(k)) && live.get_view(k) is .Some(lv) {
+                let (next, did, ev) = restore_redacted_patch_in(lv, v, child_path, cf, need_evolved)?
+                if did { changed = true }
+                out.push(k, next)
+                if need_evolved { ev_out.push(k, ev) }
+            } else {
+                reject_redacted_in(v, child_path, cf)?
+                out.push(k, v)
+                if need_evolved { ev_out.push(k, isocast.proto.merge_absent(v, k)) }
+            }
         }
-        return if changed { out.finish() } else { incoming.clone() }
+        let res = if changed { out.finish() } else { incoming.clone() }
+        let ev_res = if need_evolved { ev_out.finish() } else { std.json.Value.Null }
+        return (res, changed, ev_res)
     }
-    if incoming.is_array() {
-        if !live.is_array() {
-            return restore_redacted_value_in(.Null, incoming, path, field, false)?
+    if incoming is .List { items: rxs } {
+        let .List { items: lxs } = live else {
+            reject_redacted_in(incoming, path, field)?
+            let ev = if need_evolved { isocast.proto.strip_nulls(incoming) } else { std.json.Value.Null }
+            return (incoming.clone(), false, ev)
         }
-        let live_rows = isocast.proto.items(live)
-        let rows = isocast.proto.items(incoming)
-        if !isocast.proto.is_keyed_list(field, rows) || (!live_rows.is_empty() && !isocast.proto.is_keyed_list(field, live_rows)) {
-            return restore_redacted_array_replace(live, incoming, path, field, true)?
+        let pk_opt: Option<Vec<str>> = if rxs.len() > 0 { isocast.proto.collect_list_keys(field, incoming) } else { .None }
+        let lk_opt: Option<Vec<str>> = if pk_opt.is_some() { isocast.proto.collect_list_keys(field, live) } else { .None }
+        let .Some(p_keys) = pk_opt else {
+            let (next, did) = restore_redacted_array_replace(live, incoming, path, field, true)?
+            let ev = if need_evolved { isocast.proto.strip_nulls(next) } else { std.json.Value.Null }
+            return (next, did, ev)
         }
-        let current = live_rows.clone()
-        let removed: Vec<(str, std.json.Value)> = []
-        let out: Vec<std.json.Value> = []
+        let .Some(l_keys) = lk_opt else {
+            let (next, did) = restore_redacted_array_replace(live, incoming, path, field, true)?
+            let ev = if need_evolved { isocast.proto.strip_nulls(next) } else { std.json.Value.Null }
+            return (next, did, ev)
+        }
+        let cap = lxs.len().saturating_add(rxs.len())
+        let slots: Vec<std.json.Value> = Vec.with_capacity(cap)
+        let alive: Vec<bool> = Vec.with_capacity(cap)
+        let idx = isocast.proto.keyed_index_new()
+        let live_count = std.BTreeMap.new<str, u64>()
+        for i in 0..lxs.len() {
+            let lk = l_keys[i]
+            let _ = isocast.proto.keyed_index_push(mut idx, lk)
+            let c = live_count.get_cloned(lk) ?? 0u64
+            let _ = live_count.insert(lk.clone(), c + 1)
+            slots.push(lxs.get(i).clone())
+            alive.push(true)
+        }
+        let last_idx = std.BTreeMap.new<str, u64>()
+        if !need_evolved && rxs.len() > 1 {
+            for i in 0..rxs.len() {
+                let _ = last_idx.insert(p_keys[i].clone(), i)
+            }
+        }
+        // Indexed FIFO of removed rows per key (a row rekeyed into a key that
+        // was unique in `live` can produce multiple removals for that key).
+        let removed_idx = isocast.proto.keyed_index_new()
+        let removed_slots: Vec<std.json.Value> = []
+        let out = std.buf.new<std.json.Value>()
         let changed = false
-        for i in 0..rows.len() {
-            let item = rows[i].clone()
-            let ik = isocast.proto.list_key_opt(field, item)
-            let key_s = if ik is .Some(ks) { ks.clone() } else { "" }
+        for i in 0..rxs.len() {
+            let item = rxs.get(i)
+            let key_s = p_keys[i]
             let label = if !key_s.is_empty() { "$path[$key_s]" } else { "$path[$i]" }
             let remove = isocast.proto.flag(item, "remove", false)
-            let pos = current.find_index { r => isocast.proto.list_key_opt(field, r) == ik }
+            let pos = isocast.proto.keyed_index_first(idx, key_s)
+            let revisited = (last_idx.get_cloned(key_s) ?? i) > i
             if remove {
-                let _ = restore_redacted_value_in(.Null, item, label, "", false)?
+                reject_redacted_in(item, label, "")?
                 if pos is .Some(pi) {
-                    let gone = current.remove(pi) ?? std.json.Value.Null
-                    if !key_s.is_empty() && count_list_key(field, live_rows, ik) == 1 {
-                        removed.push((key_s, gone))
+                    let _ = isocast.proto.keyed_index_pop_first(mut idx, key_s)
+                    let gone = std.mem.replace(mut slots[pi], .Null)
+                    alive[pi] = false
+                    if !key_s.is_empty() && (need_evolved || revisited) && (live_count.get_cloned(key_s) ?? 0u64) == 1 {
+                        let _ = isocast.proto.keyed_index_push(mut removed_idx, key_s)
+                        removed_slots.push(gone)
                     }
                 }
-                out.push(item)
+                out.push(item.clone())
             } else if pos is .Some(pi) {
-                let peer = current[pi].clone()
-                let next = restore_redacted_patch_in(peer, item, label, "")?
-                if next != item { changed = true }
-                if rows.len() > 1 {
-                    let evolved = isocast.proto.setup_patch(peer, next)
-                    current[pi] = evolved
+                let row_need_ev = need_evolved || revisited || isocast.proto.patch_row_may_rekey(field, item)
+                let (next, did, ev) = restore_redacted_patch_in(slots[pi], item, label, "", row_need_ev)?
+                if did { changed = true }
+                if row_need_ev {
+                    let nk = isocast.proto.list_key_opt(field, ev)
+                    if nk != .Some(key_s.clone()) {
+                        isocast.proto.keyed_index_rekey_first(mut idx, key_s, pi, nk)
+                    }
+                    slots[pi] = ev
                 }
                 out.push(next)
             } else {
-                let peer = if !key_s.is_empty() && (removed.find_index { e => e.0 == key_s }) is .Some(ri) {
-                    let entry = removed.remove(ri) ?? ("", std.json.Value.Null)
-                    entry.1
+                let peer = if !key_s.is_empty() && isocast.proto.keyed_index_pop_first(mut removed_idx, key_s) is .Some(ri) {
+                    std.mem.replace(mut removed_slots[ri], .Null)
                 } else { std.json.Value.Null }
+                let row_need_ev = need_evolved || revisited
                 if peer.is_object() && is_plain_reinsert(item, "", 0) {
-                    let built = isocast.proto.setup_patch(isocast.proto.object([]), item)
-                    let restored = restore_redacted_value_in(peer, built, label, "", true)?
-                    let did = restored != built
+                    let built = isocast.proto.strip_nulls(item)
+                    let (restored, did) = restore_redacted_value_in(peer, built, label, "", true)?
                     if did { changed = true }
-                    if rows.len() > 1 { current.push(restored.clone()) }
-                    out.push(if did { restored } else { item })
-                } else {
-                    let _ = restore_redacted_value_in(.Null, item, label, "", false)?
-                    if rows.len() > 1 {
-                        let inserted = isocast.proto.setup_patch(isocast.proto.object([]), item)
-                        current.push(inserted)
+                    if row_need_ev {
+                        let _ = isocast.proto.keyed_index_push(mut idx, key_s)
+                        slots.push(restored.clone())
+                        alive.push(true)
                     }
-                    out.push(item)
+                    out.push(if did { restored } else { item.clone() })
+                } else {
+                    reject_redacted_in(item, label, "")?
+                    if row_need_ev {
+                        let inserted = isocast.proto.merge_absent(item, "")
+                        let _ = isocast.proto.keyed_index_push(mut idx, key_s)
+                        slots.push(inserted)
+                        alive.push(true)
+                    }
+                    out.push(item.clone())
                 }
             }
         }
-        return if changed { isocast.proto.array(out) } else { incoming.clone() }
+        let res = if changed { std.json.Value.List { items: out } } else { incoming.clone() }
+        let ev_res = if need_evolved {
+            let ev_buf = std.buf.new<std.json.Value>()
+            for i in 0..slots.len() {
+                if alive[i] { ev_buf.push(std.mem.replace(mut slots[i], .Null)) }
+            }
+            std.json.Value.List { items: ev_buf }
+        } else { std.json.Value.Null }
+        return (res, changed, ev_res)
     }
-    restore_redacted_scalar(live, incoming, path, field)?
+    let (next, did) = restore_redacted_scalar(live, incoming, path, field)?
+    let ev = if need_evolved { next.clone() } else { std.json.Value.Null }
+    (next, did, ev)
 }
 
 priv fn same_browser_target(old: std.json.Value, row: std.json.Value) -> bool {
@@ -1655,23 +1928,30 @@ priv fn same_browser_target(old: std.json.Value, row: std.json.Value) -> bool {
 priv fn check_browser_css_target(live: std.json.Value, next: std.json.Value) fails { isocast.proto.RpcError } {
     let live_rows = isocast.proto.items(isocast.proto.get(live, "sources"))
     if live_rows.is_empty() { return }
+    let by_id = std.BTreeMap.new<str, u64>()
+    let indexed = false
     for row in isocast.proto.items(isocast.proto.get(next, "sources")) {
         if isocast.proto.text(row, "kind", "") != "browser" { continue }
         let id = isocast.proto.text(row, "id", "")
         if id.is_empty() { continue }
         let new_css = isocast.proto.text(row, "css", "")
         if new_css.is_empty() { continue }
-        for old in live_rows {
-            if isocast.proto.text(old, "id", "") != id { continue }
-            let old_css = isocast.proto.text(old, "css", "")
-            if old_css.is_empty() || old_css != new_css { break }
-            let same_target = isocast.proto.text(old, "kind", "") == "browser"
-                && isocast.proto.text(old, "url", "") == isocast.proto.text(row, "url", "")
-                && isocast.proto.text(old, "file", "") == isocast.proto.text(row, "file", "")
-            if !same_target && redact_field_str(old_css, "css") != old_css {
-                fail isocast.proto.denied("sources.$id.css: clear or replace redacted CSS before changing the browser page target")
+        if !indexed {
+            for i in 0..live_rows.len() {
+                let oid = isocast.proto.text(live_rows[i], "id", "")
+                if !oid.is_empty() && by_id.get_cloned(oid).is_none() { let _ = by_id.insert(oid, i) }
             }
-            break
+            indexed = true
+        }
+        let .Some(oi) = by_id.get_cloned(id) else { continue }
+        let old = live_rows[oi]
+        let old_css = isocast.proto.text(old, "css", "")
+        if old_css.is_empty() || old_css != new_css { continue }
+        let same_target = isocast.proto.text(old, "kind", "") == "browser"
+            && isocast.proto.text(old, "url", "") == isocast.proto.text(row, "url", "")
+            && isocast.proto.text(old, "file", "") == isocast.proto.text(row, "file", "")
+        if !same_target && redact_field_str(old_css, "css") != old_css {
+            fail isocast.proto.denied("sources.$id.css: clear or replace redacted CSS before changing the browser page target")
         }
     }
 }
@@ -1725,7 +2005,7 @@ priv fn sanitize_author(raw: str) -> str {
 priv fn caller_author(s: Server, caller: isocast.proto.Caller, params: std.json.Value) -> str {
     let raw = match caller {
         .LocalMcp { client, .. } => if client.is_empty() { "mcp" } else { client.clone() },
-        .RemotePeer { id, name, .. } => if name.is_empty() { "remote:$id" } else { name.clone() },
+        .RemotePeer { id, name, mcp, mcp_by, .. } => if mcp { isocast.remote.remote_mcp_author(id, mcp_by) } else if name.is_empty() { "remote:$id" } else { name.clone() },
         .Plugin { id, .. } => if id.is_empty() { "plugin" } else { "plugin $id" },
         .ObsWebsocket { id, .. } => if id.is_empty() { "obs-websocket" } else { "obs-websocket $id" },
         .LocalPerson { by, .. } => {
@@ -1881,6 +2161,8 @@ test "connection author ignores params.by for restricted callers" {
     let forged = isocast.proto.parse_json(r#"{"by":"mcp:victim"}"#)?
     assert caller_author(s, .LocalMcp { client: "mcp:lane" }, forged) == "mcp:lane"
     assert caller_author(s, .RemotePeer { id: "abc", name: "ipad" }, forged) == "ipad"
+    assert caller_author(s, isocast.proto.attributed(.RemotePeer { id: "abc", name: "ipad", can_apply: true }, "mcp:agent"), forged) == "mcp@abc:agent"
+    assert caller_author(s, isocast.proto.attributed(.RemotePeer { id: "def", name: "ipad", can_apply: true }, "mcp:agent"), forged) == "mcp@def:agent"
     assert caller_author(s, .Plugin { id: "deck", scopes: [] }, forged) == "plugin deck"
     assert caller_author(s, .ObsWebsocket { id: "7" }, forged) == "obs-websocket 7"
     assert caller_author(s, .LocalPerson { by: "cli" }, .Null) == "cli"
@@ -2222,11 +2504,13 @@ test "shared view masks relative, scheme-relative, and escaped CSS URL credentia
         assert !redact_event_json(live_json).contains("NETCANARY")
         let reply = finalize_reply_result(true, isocast.proto.value(1u64), live_doc)
         assert !reply.contains("NETCANARY")
-        // Diff rows keyed by path ending in .css are also masked.
+        // Diff rows keyed by path ending in .css are masked both in engine diffs and outside them.
         let diff_json = "{\"changes\":[{\"path\":\"sources[web].css\",\"before\":$enc_raw,\"after\":\"body{}\"}]}"
         assert !redact_event_json(diff_json).contains("NETCANARY")
+        assert !redact_json_str_for("history_diff", diff_json).contains("NETCANARY")
         let diff_doc = isocast.proto.parse_json(diff_json)?
         assert !redact_shared_value(diff_doc).encode().contains("NETCANARY")
+        assert !redact_shared_value_for("history_diff", diff_doc).encode().contains("NETCANARY")
         // Unchanged masked CSS restores to the live value; mutated masked CSS is refused.
         assert restore_redacted_value(live_doc, shared_doc, "setup", "")? == live_doc
         let mutated_enc = std.json.encode("$once /* edit */")
@@ -2381,4 +2665,183 @@ test "shared view masks relative, scheme-relative, and escaped CSS URL credentia
     let live_ok = isocast.proto.parse_json(r#"{"sources":[{"id":"web","kind":"browser","url":"https://a.example/","css":"body{background:url(\"/ok.png\")}"}]}"#)?
     let new_url_ok = isocast.proto.parse_json(r#"{"sources":[{"id":"web","kind":"browser","url":"https://b.example/","css":"body{background:url(\"/ok.png\")}"}]}"#)?
     check_browser_css_target(live_ok, new_url_ok)?
+}
+
+test "diff rows mask every typed field identically to get across value, stream, and doc paths" {
+    let typed = ["url", "server", "uri", "href", "endpoint", "authorization_url", "redirect_uri", "target"]
+    let samples = [
+        "http://127.0.0.1:9/Show 1?access_token=DIFFCANARY",
+        "http://127.0.0.1:9/Show\n3?%61ccess%5F%74oken=DIFFCANARY",
+        "http://127.0.0.1:9/Show 9?session=DIFFCANARY",
+        "http://127.0.0.1:9/Show%202?access_token=DIFFCANARY",
+        "http://user name:DIFFCANARY@127.0.0.1:9/Show 1",
+        "rtmp://127.0.0.1:1935/Show<scene/session=DIFFCANARY",
+        "file:///Users/me/My Overlays/index.html?access_token=DIFFCANARY&theme=dark",
+        "https://example.com/public path?title=hello",
+    ]
+    for f in typed {
+        assert diff_path_field(f) == f
+        assert diff_path_field("sources[web].$f") == f
+        assert diff_path_field("sources[a.b\u{00e9}].$f") == f
+        assert diff_path_field("x$f").is_empty()
+        assert diff_path_field("xx$f").is_empty()
+        assert diff_path_field("sources[a.$f]").is_empty()
+        assert diff_path_field("foo.$f[0]").is_empty()
+        for raw in samples {
+            let get_doc = isocast.proto.object([(f.clone(), isocast.proto.string(raw))])
+            let expected = isocast.proto.text(redact_shared_value(get_doc), f, "")
+            assert !expected.contains("DIFFCANARY")
+            for container in ["changes", "differences"] {
+                let row = isocast.proto.object([
+                    ("path", isocast.proto.string("sources[a.b\u{00e9}].$f")),
+                    ("op", isocast.proto.string("change")),
+                    ("from", isocast.proto.string(raw)),
+                    ("to", isocast.proto.string(raw)),
+                    ("before", isocast.proto.string(raw)),
+                    ("after", isocast.proto.string(raw)),
+                ])
+                let rm = isocast.proto.object([
+                    ("path", isocast.proto.string(f)),
+                    ("op", isocast.proto.string("remove")),
+                    ("from", isocast.proto.string(raw)),
+                    ("to", .Null),
+                ])
+                let wrap = isocast.proto.object([(container.clone(), isocast.proto.array([row, rm]))])
+                let m = if container == "differences" { "optimize" } else { "plan" }
+                let via_val = redact_shared_value_for(m, wrap)
+                let via_res = isocast.proto.get(
+                    isocast.proto.parse_json(finalize_reply_result_for(true, m, isocast.proto.value(1u64), wrap))?,
+                    "result",
+                )
+                let via_doc = isocast.proto.parse_json(redact_json_str_for(m, wrap.encode()))?
+                for out in [via_val, via_res, via_doc] {
+                    let items = isocast.proto.items(isocast.proto.get(out, container))
+                    for k in ["from", "to", "before", "after"] {
+                        assert isocast.proto.text(items[0], k, "") == expected
+                    }
+                    assert isocast.proto.text(items[1], "from", "") == expected
+                    assert isocast.proto.get(items[1], "to").is_null()
+                }
+            }
+        }
+    }
+    // Whole-row and whole-list diffs (including removals) preserve field context and match get.
+    let src_row = isocast.proto.object([
+        ("id", isocast.proto.string("web")),
+        ("kind", isocast.proto.string("browser")),
+        ("url", isocast.proto.string("http://127.0.0.1:9/Show 1?access_token=DIFFCANARY")),
+        ("css", isocast.proto.string("body{background:url(\"/i?access_token=DIFFCANARY\")}")),
+    ])
+    let exp_row = redact_shared_value(src_row)
+    let list_diff = isocast.proto.object([("changes", isocast.proto.array([
+        isocast.proto.object([("path", isocast.proto.string("sources")), ("op", isocast.proto.string("change")),
+            ("from", isocast.proto.array([src_row.clone()])), ("to", isocast.proto.array([]))]),
+        isocast.proto.object([("path", isocast.proto.string("sources[web]")), ("op", isocast.proto.string("remove")),
+            ("before", src_row), ("after", .Null)]),
+    ]))])
+    let ld_val = redact_shared_value_for("apply", list_diff)
+    let ld_res = isocast.proto.get(isocast.proto.parse_json(finalize_reply_result_for(true, "apply_checked", isocast.proto.value(2u64), list_diff))?, "result")
+    let ld_doc = isocast.proto.parse_json(redact_json_str_for("history_diff", list_diff.encode()))?
+    for out in [ld_val, ld_res, ld_doc] {
+        let rows = isocast.proto.items(isocast.proto.get(out, "changes"))
+        assert isocast.proto.items(isocast.proto.get(rows[0], "from"))[0] == exp_row
+        assert isocast.proto.get(rows[1], "before") == exp_row
+    }
+    // JSON-escaped path key/value, escaped second slash in scheme, long path, and UTF-8 suffix.
+    let esc_path = r#"{"changes":[{"\u0070ath":"sources[w].\u0075rl","op":"change","from":"http:/\/127.0.0.1:9/Show 1?access_token=DIFFCANARY","to":"http://127.0.0.1:9/ok"}]}"#
+    let esc_out = redact_json_str_for("plan", esc_path)
+    assert !esc_out.contains("DIFFCANARY") && esc_out.contains("access_token=[redacted]")
+    let dup_path = r#"{"changes":[{"path":"sources[w].name","path":"sources[w].url","from":"http://127.0.0.1:9/Show 1?access_token=DIFFCANARY","to":null}]}"#
+    assert !redact_json_str_for("plan", dup_path).contains("DIFFCANARY")
+    let long_p = "sources[${"a".repeat(512)}].authorization_url"
+    let long_doc = isocast.proto.object([("changes", isocast.proto.array([
+        isocast.proto.object([("path", isocast.proto.string(long_p)), ("from", isocast.proto.string("http://127.0.0.1:9/Show 1?access_token=DIFFCANARY")), ("to", .Null)]),
+    ]))])
+    assert !redact_json_str_for("plan", long_doc.encode()).contains("DIFFCANARY")
+    // optimize and init_setup both return engine diff rows in result.applied.changes.
+    let opt_doc = r#"{"applied":{"changes":[{"path":"sources[screen].url","op":"remove","from":"http://127.0.0.1:9/Show 1?access_token=DIFFCANARY","to":null},{"path":"sources[screen].css","op":"remove","from":"body{background:url('/i?access_token=DIFFCANARY')}","to":null}]}}"#
+    for am in ["optimize", "init_setup"] {
+        assert !redact_json_str_for(am, opt_doc).contains("DIFFCANARY")
+        assert !redact_shared_value_for(am, isocast.proto.parse_json(opt_doc)?).encode().contains("DIFFCANARY")
+    }
+    // Stored diff-shaped .css data stays masked (plus prose URLs) and round-trips unchanged.
+    let css_data_live = isocast.proto.parse_json(r#"{"path":"sources[screen].css","from":"body{background:url('/i?access_token=DIFFCANARY')}"}"#)?
+    let css_data_red = redact_shared_value_for("data_get", css_data_live)
+    assert !css_data_red.encode().contains("DIFFCANARY")
+    assert !redact_event_json(css_data_live.encode()).contains("DIFFCANARY")
+    assert restore_redacted_value(css_data_live, css_data_red, "values.c", "c")? == css_data_live
+    let css_data_mut = isocast.proto.parse_json(r#"{"path":"sources[screen].css","from":"body{background:url(\"[redacted]\")} /* x */"}"#)?
+    assert (try restore_redacted_value(css_data_live, css_data_mut, "values.c", "c")).is_err()
+    let css_prose = isocast.proto.parse_json(r#"{"path":"x.css","from":"file:///notes https://user:DIFFCANARY@127.0.0.1/"}"#)?
+    assert !redact_shared_value_for("data_get", css_prose).encode().contains("DIFFCANARY")
+    assert !redact_event_json(css_prose.encode()).contains("DIFFCANARY")
+    // User data (data_get values, nested setup.changes, and objects inside diff from/to)
+    // never triggers diff-row typing, so sibling `path` cannot weaken masking or break write-back.
+    let user_two = isocast.proto.parse_json(r#"{"values":{"path":"x.url","from":"file:///notes https://user:DIFFCANARY@127.0.0.1/","changes":[{"path":"x.url","from":"file:///notes https://user:DIFFCANARY@127.0.0.1/"}]}}"#)?
+    assert !redact_shared_value_for("data_get", user_two).encode().contains("DIFFCANARY")
+    assert !redact_json_str_for("data_get", user_two.encode()).contains("DIFFCANARY")
+    assert !finalize_reply_result_for(true, "data_get", isocast.proto.value(3u64), user_two).contains("DIFFCANARY")
+    let user_wb_live = isocast.proto.parse_json(r#"{"path":"x.url","from":"http://127.0.0.1:9/Show 1?access_token=DIFFCANARY"}"#)?
+    let user_wb_get = isocast.proto.get(isocast.proto.get(redact_shared_value_for("data_get", isocast.proto.object([("values", isocast.proto.object([("k", user_wb_live.clone())]))])), "values"), "k")
+    assert restore_redacted_value(user_wb_live, user_wb_get, "values.k", "k")? == user_wb_live
+    let setup_fake = isocast.proto.parse_json(r#"{"setup":{"changes":[{"path":"x.url","from":"file:///notes https://user:DIFFCANARY@127.0.0.1/"}]},"changes":[{"path":"extra","op":"remove","from":{"path":"x.url","from":"file:///notes https://user:DIFFCANARY@127.0.0.1/"},"to":null}]}"#)?
+    assert !redact_shared_value_for("plan", setup_fake).encode().contains("DIFFCANARY")
+    assert !redact_json_str_for("plan", setup_fake.encode()).contains("DIFFCANARY")
+    // Literal dotted keys in genuine diffs get both typed and generic prose masking (never weaker than either).
+    for mixed_raw in [
+        "file:///notes https://user:DIFFCANARY@127.0.0.1/",
+        "file:///notes?token=DIFFCANARY https://user:DIFFCANARY2@127.0.0.1/",
+        "custom://x https://user:DIFFCANARY@127.0.0.1/",
+        "http://127.0.0.1:9/a https://user:DIFFCANARY@127.0.0.1/b",
+        "http://127.0.0.1:9/a\nhttps://user:DIFFCANARY@127.0.0.1/b",
+        "http://user:DIFFCANARY@127.0.0.1:9/Show 1?access_token=DIFFCANARY2",
+        "http://127.0.0.1:9/Show?token=DIFFCANARY 2?session=DIFFCANARY2",
+    ] {
+        let dotted = isocast.proto.object([("changes", isocast.proto.array([
+            isocast.proto.object([("path", isocast.proto.string("notes.url")), ("op", isocast.proto.string("remove")),
+                ("from", isocast.proto.string(mixed_raw)), ("to", .Null)]),
+        ]))])
+        let dv = redact_shared_value_for("plan", dotted).encode()
+        let dr = finalize_reply_result_for(true, "plan", isocast.proto.value(4u64), dotted)
+        let dd = redact_json_str_for("plan", dotted.encode())
+        for s in [dv, dr, dd] {
+            assert !s.contains("DIFFCANARY")
+        }
+    }
+    assert diff_path_field("sources[w].\u{00e9}").is_empty()
+    assert diff_path_field("").is_empty()
+    // Placeholder round-trip still restores space and newline URLs unchanged and rejects edits.
+    let live = isocast.proto.parse_json(r#"{"sources":[{"id":"v","kind":"browser","url":"http://127.0.0.1:9/Show 1?access_token=DIFFCANARY"},{"id":"r","kind":"browser","url":"http://127.0.0.1:9/Show\n3?%61ccess%5F%74oken=DIFFCANARY"}]}"#)?
+    let shared = redact_shared_value(live)
+    assert restore_redacted_value(live, shared, "setup", "")? == live
+    let bad = isocast.proto.parse_json(r#"{"sources":[{"id":"v","kind":"browser","url":"http://127.0.0.1:9/Show 2?access_token=[redacted]"}]}"#)?
+    assert (try restore_redacted_patch(live, bad, "patch", "")).is_err()
+}
+
+test "restore_redacted shares one indexed pass and preserves per-key removal FIFO" {
+    let live = isocast.proto.parse_json(r#"{"sources":[{"id":"a","kind":"browser","url":"https://example.test/p?token=SEC1"},{"id":"b","kind":"browser","url":"https://example.test/p?token=SEC2"}]}"#)?
+    // Remove -> reinsert -> remove -> reinsert restores the unique row's secret each time.
+    let twice = isocast.proto.parse_json(r#"{"sources":[{"id":"a","remove":true},{"id":"a","kind":"browser","url":"https://example.test/p?token=[redacted]"},{"id":"a","remove":true},{"id":"a","kind":"browser","url":"https://example.test/p?token=[redacted]"}]}"#)?
+    let twice_r = restore_redacted_patch(live, twice, "patch", "")?
+    let trows = isocast.proto.items(isocast.proto.get(twice_r, "sources"))
+    assert isocast.proto.text(trows[1], "url", "") == "https://example.test/p?token=SEC1"
+    assert isocast.proto.text(trows[3], "url", "") == "https://example.test/p?token=SEC1"
+    // Rekeying via id:null updates the evolving index so a later entry matches the rekeyed row.
+    let rk_live = isocast.proto.parse_json(r#"{"items":[{"id":"a","source":"b","url":"https://example.test/p?token=S1"},{"id":"b","url":"https://example.test/p?token=S2"}]}"#)?
+    let rk_patch = isocast.proto.parse_json(r#"{"items":[{"id":null,"scene":"a"},{"id":"b","url":"https://example.test/p?token=[redacted]"}]}"#)?
+    let rk_r = restore_redacted_patch(rk_live, rk_patch, "patch", "")?
+    assert isocast.proto.text(isocast.proto.items(isocast.proto.get(rk_r, "items"))[1], "url", "") == "https://example.test/p?token=S1"
+    // Multiple removals for a key that was unique in live are consumed in FIFO order.
+    let fifo_live = isocast.proto.parse_json(r#"{"items":[{"id":"a","visible":false,"rect":{"x":0,"y":0,"width":100,"height":40},"content":{"kind":"text","text":"https://x.test/?token=A"}},{"id":"b","visible":true,"rect":{"x":0,"y":0,"width":100,"height":40},"content":{"kind":"text","text":"https://x.test/?token=B"}}]}"#)?
+    let fifo_patch = isocast.proto.parse_json(r#"{"items":[{"id":"a","source":"b"},{"id":null,"scene":"a"},{"id":"b","remove":true},{"id":"b","remove":true},{"id":"b","visible":false,"rect":{"x":0,"y":0,"width":100,"height":40},"content":{"kind":"text","text":"https://x.test/?token=[redacted]"}},{"id":"b","remove":true},{"id":"b","visible":true,"rect":{"x":0,"y":0,"width":100,"height":40},"content":{"kind":"text","text":"https://x.test/?token=[redacted]"}}]}"#)?
+    let fifo_r = restore_redacted_patch(fifo_live, fifo_patch, "patch", "")?
+    let fifo_merged = isocast.proto.setup_patch(fifo_live, fifo_r)
+    let frows = isocast.proto.items(isocast.proto.get(fifo_merged, "items"))
+    assert frows.len() == 1 && isocast.proto.text(isocast.proto.get(frows[0], "content"), "text", "") == "https://x.test/?token=B"
+    // Nested keyed patch against a live nested group with repeated edits preserves evolved state.
+    let nlive = isocast.proto.parse_json(r#"{"scenes":[{"id":"s","items":[{"id":"g","children":[{"id":"c","url":"https://example.test/p?token=DEEP"}]}]}]}"#)?
+    let npatch = isocast.proto.parse_json(r#"{"scenes":[{"id":"s","items":[{"id":"g","children":[{"id":"c","url":"https://example.test/p?token=[redacted]"}]},{"id":"g","children":[{"id":"c","url":"https://example.test/p?token=[redacted]"}]}]}]}"#)?
+    let nr = restore_redacted_patch(nlive, npatch, "patch", "")?
+    let g1 = isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(nr, "scenes"))[0], "items"))[1]
+    assert isocast.proto.text(isocast.proto.items(isocast.proto.get(g1, "children"))[0], "url", "") == "https://example.test/p?token=DEEP"
 }

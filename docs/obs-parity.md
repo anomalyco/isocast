@@ -12,8 +12,8 @@ silicon. Linux and Windows use their own capture backends. Browser sources
 use WebKit on macOS, WebView2 on Windows and sandboxed WebKitGTK 6 on Linux.
 Virtual camera output
 requires the macOS extension, a writable v4l2loopback device on Linux,
-or the optional signed DirectShow component on Windows. The Windows
-publisher alone does not register a camera.
+and is currently unsupported on Windows (the unsigned preview omits the
+DirectShow DLLs and refuses `virtual_camera_start`).
 
 ## Sources
 
@@ -36,7 +36,9 @@ publisher alone does not register a camera.
 | Browser Source | `browser`: `control_audio`, `shutdown_when_hidden`, `refresh_when_shown`, and `refresh_browser` for "Refresh cache of current page" | done (4.7) |
 | Scene (a scene inside another) | an item with `scene = "id"` | done (4.8) |
 | Group | items with `children` | done (4.1) |
-| VLC Video Source (playlists) | `media` with a playlist | done (4.5a) |
+| VLC Video Source (playlists) | `media` with a playlist (up to 32 media sources; still images use `image`/`slideshow`) | done (4.5a) |
+| Media Source: SRT / RTMP / RTSP stream | `srt` (incl. SRTLA2), `rtmp` (listen/pull), `rtsp` (TCP pull) | done ([guide](network-inputs.md)) |
+| Phone / WebRTC ingest (WHIP) | `whip` (with HTTPS listener and QR code) | done ([guide](network-inputs.md)) |
 | Syphon Client | — | Later |
 | NDI (plugin in OBS) | — | Later |
 | Isocast only: test pattern, tone | `test_pattern`, `tone` | done (1.1) |
@@ -101,7 +103,7 @@ before the mix (done, 4.10a), and in ISO files only with
 |---|---|
 | Gain | `gain` (done, 4.10a) |
 | Noise Gate | `noise_gate` (done, 4.10a) |
-| Noise Suppression | `noise_suppression` (RNNoise via `nnnoiseless`; OBS's Speex and NVIDIA methods not offered) (done, 4.10a) |
+| Noise Suppression | `noise_suppression` (RNNoise; OBS's Speex and NVIDIA methods not offered) (done, 4.10a) |
 | Compressor (with sidechain ducking) | `compressor` with `sidechain_source` (done, 4.10a) |
 | Limiter | `limiter` (done, 4.10a) |
 | Expander | `expander` (done, 4.10a) |

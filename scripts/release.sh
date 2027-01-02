@@ -215,7 +215,7 @@ extension="$engine/Contents/Library/SystemExtensions/$camera_id.systemextension"
 camera_work="$output/work/camera"
 dsym_dir="$output/dSYMs"
 # The daemon looks beside its own executable. The UI prefers Contents/Helpers;
-# MCP needs to find its full CLI sibling for delegated commands.
+# isocast-mcp stays beside isocast for its macOS remote tunnel and sibling helpers.
 relay="$engine/Contents/MacOS/isocast-log-relay"
 projector="$app/Contents/Helpers/isocast-projector"
 mcp="$app/Contents/MacOS/isocast-mcp"

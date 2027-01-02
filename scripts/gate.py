@@ -80,16 +80,24 @@ DEFINITION = (
 )
 
 
-# Files read by blood/mcp/gen_openrpc.py outside blood/. Staging packages
-# writes into the source directory, so run the entire build on a scratch copy.
+# Files read by blood/mcp/gen_openrpc.py and scripts/reference-docs.py outside
+# blood/. Staging packages writes into the source directory, so run the entire
+# build on a scratch copy.
 BLOOD_INPUTS = (
-    "docs/openrpc.json", "docs/scene-design.md", "Cargo.toml",
+    "docs/openrpc.json", "docs/scene-design.md",
+    "Cargo.toml",
     "crates/isocast-cli/src/mcp.rs", "crates/isocast-cli/src/mcp/compact.rs",
     "scripts/release-vst3-entitlements.plist",
+    "scripts/release-payload.sh",
+)
+# Only trigger the Blood gate for these once scripts/release-payload.sh says blood.
+BLOOD_DOC_INPUTS = (
+    "docs/cli.md", "docs/setup-reference.md", "docs/mcp-tools.md",
+    "scripts/reference-docs.py",
 )
 BLOOD_GATE = """set -euo pipefail
 mkdir "$OUT/blood-src"
-tar -cf - blood scripts/b scripts/blood-toolchain.sh """ + shlex.join(BLOOD_INPUTS) + """ | tar -xf - -C "$OUT/blood-src"
+tar -cf - blood scripts/b scripts/blood-toolchain.sh """ + shlex.join(BLOOD_INPUTS + BLOOD_DOC_INPUTS) + """ | tar -xf - -C "$OUT/blood-src"
 cd "$OUT/blood-src"
 version=$(<blood/.blood-version)
 toolchain="${ISOCAST_BLOOD_TOOLCHAIN_DIR:-$HOME/isocast-builds/.toolchain/blood-$version}"
@@ -99,6 +107,10 @@ export BLOOD_STORE_ROOT="$HOME/isocast-builds/.blood-gate" BLOOD_LANE=gate
 export BLOOD_CACHE_DIR="$BLOOD_STORE_ROOT/$BLOOD_LANE/cache"
 export BLOOD_SRC="${ISOCAST_BLOOD_SRC:-${BLOOD_SRC:-}}"
 blood/build-all.sh --check --test --with-verify --out "$OUT/blood-bin"
+payload=$(sh scripts/release-payload.sh | sed -n 's/^ISOCAST_RELEASE_PAYLOAD=//p')
+if [ "$payload" = blood ]; then
+  "$PY" scripts/reference-docs.py --check "$OUT/blood-bin/isocast-ctl" --mcp "$OUT/blood-bin/isocast-mcp"
+fi
 """
 
 
@@ -120,7 +132,9 @@ def parts():
         Part("notices", "scripts", "scripts/third-party-notices.sh --check", what="third-party notices"),
         Part("build", "release", "cargo build --locked --release -p isocast-daemon -p isocast-cli -p isocast-vst3 --bins --examples", what="the release engine, CLI and VST3 helper"),
         Part("references", "dev", "cargo build --locked -p isocast-cli -p isocast-platform-contracts",
-             "$PY scripts/reference-docs.py $TARGET/debug/isocast --check", what="CLI, setup and MCP references"),
+             'if [ "$(sh scripts/release-payload.sh | sed -n \'s/^ISOCAST_RELEASE_PAYLOAD=//p\')" != blood ]; then '
+             '$PY scripts/reference-docs.py $TARGET/debug/isocast --check; fi',
+             what="CLI, setup and MCP references"),
         Part("clippy", "dev", "cargo clippy --locked --workspace --all-targets -- -D warnings",
              "cargo clippy --locked --all-targets -p isocast-platform-contracts -- -D warnings",
              what="lints, every crate"),
@@ -156,7 +170,12 @@ def required_names(root, base="main", *, tree="HEAD"):
     if result.returncode:
         return names()
     paths = {os.fsdecode(p) for p in result.stdout.split(b"\0") if p}
-    if paths.intersection(BLOOD_INPUTS) or any(p.startswith("crates/isocast-protocol/") for p in paths):
+    inputs = set(BLOOD_INPUTS)
+    switch = subprocess.run(["git", "show", f"{tree}:scripts/release-payload.sh"],
+                            cwd=root, capture_output=True, text=True)
+    if switch.returncode == 0 and re.search(r"^payload=blood[ \t]*\r?$", switch.stdout, re.M):
+        inputs.update(BLOOD_DOC_INPUTS)
+    if paths.intersection(inputs) or any(p.startswith("crates/isocast-protocol/") for p in paths):
         return names()
     blood = {p for p in paths if p.startswith("blood/")}
     if not blood:
