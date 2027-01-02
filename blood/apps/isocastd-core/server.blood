@@ -67,10 +67,15 @@ priv fn flush_clients(mut s: Server, mut io: reactor.Loop)
             s.clients[i].out = ipc.Outbox.new(262144) ?? { s.clients[i].drop = true; continue }
         }
         if s.clients[i].drop {
+            let was_remote = s.clients[i].remote && s.clients[i].remote_connected
+            let rid = s.clients[i].remote_id.clone()
+            let rname = s.clients[i].remote_name.clone()
+            let raddr = s.clients[i].remote_addr.clone()
             if fd == s.accounts.client { account_cancel(mut s.accounts, mut io) }
             drop_client_pending_work(mut s, fd)
             reactor.Reactor.close_handle(mut io, fd) ?? ()
             let _ = s.clients.swap_remove(i) ?? break
+            if was_remote { emit_remote_client_event(mut s, false, rid, rname, raddr) }
         } else { i += 1 }
     }
 }
@@ -151,11 +156,14 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     for fd in resume { receive(mut s, mut io, fd, mutes)? }
     if !resume.is_empty() { timeout = 0 }
     pump_snapshots(mut s, snaps)
+    pump_apply_checked(mut s, snaps)
+    timeout = poll_device_changes(mut s, timeout)
     pump_inventory(mut s, snaps.inventory)
     pump_persist(mut s, snaps.persist)
     pump_data_events(mut s)
     if pump_vst_list(mut s, snaps.vst_list) { timeout = 0 }
     if (s.snap_inflight > 0 || !s.snap_queue.is_empty()) && (timeout < 0 || timeout > 20) { timeout = 20 }
+    timeout = apply_checked_timeout(s, timeout)
     timeout = persist_timeout(s, timeout)
     timeout = protocol_timeout(s, timeout)
     timeout = pump_browser(mut s, mut io, snaps, timeout)?
@@ -183,6 +191,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     }
     if s.book.settle > 0 || s.book.retry > 0 { history_timer(mut s, false) }
     if s.ctl.debug.enabled && s.ctl.debug.until_ms > 0 && Host.wall() >= s.ctl.debug.until_ms { notify(mut s, .Tick)? }
+    keep_checked_engine_warm(mut s)
     if s.idle_until != 0 && Host.wall() >= s.idle_until {
         s.idle_until = 0
         s.demand.running = s.pinned || (retained(s) && !s.ctl.shutdown_requested) || (s.demand.watching != 0 && !s.ctl.shutdown_requested) || (s.demand.portrait && !s.ctl.shutdown_requested) || s.ctl.session.is_some() || s.demand.broadcast || (s.demand.replaying && !s.ctl.shutdown_requested)
@@ -266,6 +275,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
         }
     }
     pump_snapshots(mut s, snaps)
+    pump_apply_checked(mut s, snaps)
     pump_inventory(mut s, snaps.inventory)
     pump_persist(mut s, snaps.persist)
     pump_data_events(mut s)
@@ -661,6 +671,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     s.stinger_probed.clear()
     s.stinger_rev = 0
     notify(mut s, .EngineStopped)?
+    emit_engine_changed(mut s, false)
     s.reopen = false
     flush_clients(mut s, mut io)
 }
@@ -717,6 +728,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     for w in isocast.proto.warning_messages(isocast.proto.validate_warnings(s.ctl.setup).view_of()) {
         std.sys.Stdio.eprintln("warning: saved setup: $w")
     }
+    sync_developer_mode(mut s, false)
     load_browser_files(mut s)?
     load_binding_grants(mut s)
     load_collection_data(mut s)
