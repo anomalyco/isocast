@@ -1,0 +1,420 @@
+namespace isocastd_core
+
+// Keep at most one lookup submitted to the single worker so pending lookups
+// remain in their owning route state and are discarded immediately when a
+// route stops or changes instead of draining behind an active lookup.
+priv const PUBLISH_DNS_MAX_JOBS: u64 = 1
+priv const PUBLISH_DNS_MAX_RESULTS: u64 = 2
+priv const PUBLISH_DNS_TIMEOUT_US: u64 = 10000000
+priv const PUBLISH_CONNECT_TIMEOUT_MS: u64 = 10000
+
+@derive(std.Eq)
+priv enum PublishDnsOutcome {
+    Address(str),
+    Failed(str),
+}
+
+@derive(std.Eq)
+priv enum PublishDnsStep {
+    Pending,
+    Ready(str),
+    Failed(str),
+}
+
+priv struct PublishDnsJob {
+    serial: u64,
+    host: str,
+    deadline_us: u64,
+}
+
+priv struct PublishDnsReply {
+    serial: u64,
+    outcome: PublishDnsOutcome,
+}
+
+priv struct PublishDnsWait {
+    serial: u64 = 0,
+    server: str = "",
+    host: str = "",
+    deadline_us: u64 = 0,
+    sent: bool = false,
+    answer: Option<PublishDnsOutcome> = .None,
+}
+
+// Bounded off-loop resolver for RTMP(S) publishing so host lookups never run
+// on the control reactor. The control loop caps in-flight jobs at
+// PUBLISH_DNS_MAX_JOBS and drains results before submitting, so results never
+// overflow PUBLISH_DNS_MAX_RESULTS. `active` holds the serial of the currently
+// wanted submitted job (or 0 once cancelled) so the worker skips cancelled
+// jobs before calling the system resolver.
+priv struct PublishDnsBus {
+    jobs: std.sync.Channel<PublishDnsJob> = std.sync.Channel.new<PublishDnsJob>(PUBLISH_DNS_MAX_JOBS),
+    results: std.sync.Channel<PublishDnsReply> = std.sync.Channel.new<PublishDnsReply>(PUBLISH_DNS_MAX_RESULTS),
+    active: Atomic<u64> = Atomic.new(0u64),
+}
+
+priv fn publish_free_dns(move bus: PublishDnsBus) {
+    let PublishDnsBus { jobs, results, .. } = move bus
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+}
+
+priv fn publish_dns_resolve(host: str) -> PublishDnsOutcome needs { std.sys.Dns } {
+    let ips = std.sys.Dns.resolve(host) ?? return .Failed("stream host lookup failed")
+    if ips.is_empty() { return .Failed("stream host has no addresses") }
+    .Address(ips[0].clone())
+}
+
+priv fn publish_dns_eval(bus: PublishDnsBus, job: PublishDnsJob, now_us: u64) -> PublishDnsOutcome
+    needs { std.sys.Dns } {
+    if bus.active.load(.Acquire) != job.serial {
+        return .Failed("stream host lookup cancelled")
+    }
+    if now_us >= job.deadline_us {
+        return .Failed("stream host lookup timed out")
+    }
+    publish_dns_resolve(job.host)
+}
+
+priv fn publish_dns_worker(bus: PublishDnsBus, wake: reactor.Waker)
+    needs { Host, std.sys.Dns, reactor.Reactor } {
+    while (try bus.jobs.recv()) is .Ok(job) {
+        if bus.jobs.is_closed() { return }
+        let outcome = publish_dns_eval(bus, job, micros())
+        let _ = bus.results.try_send(PublishDnsReply { serial: job.serial, outcome })
+        reactor.Reactor.signal(wake) ?? ()
+    }
+}
+
+priv fn publish_dns_cancel_wait(mut wait: PublishDnsWait, bus: PublishDnsBus) {
+    if wait.sent && wait.serial != 0 && bus.active.load(.Acquire) == wait.serial {
+        bus.active.store(0, .Release)
+    }
+    wait = PublishDnsWait {}
+}
+
+priv fn publish_dns_sync_active(net: Network, bus: PublishDnsBus) {
+    let cur = bus.active.load(.Acquire)
+    if cur == 0 { return }
+    if net.main_dns.serial == cur || net.portrait_dns.serial == cur { return }
+    if (net.routes.any { d => !d.stop && !d.done && d.dns.serial == cur }) { return }
+    bus.active.store(0, .Release)
+}
+
+priv fn publish_dns_submit(bus: PublishDnsBus, serial: u64, host: str, deadline_us: u64, mut inflight: u64) -> bool {
+    if inflight >= PUBLISH_DNS_MAX_JOBS { return false }
+    bus.active.store(serial, .Release)
+    let job = PublishDnsJob { serial, host: host.clone(), deadline_us }
+    if bus.jobs.try_send(job).is_ok() {
+        inflight += 1
+        return true
+    }
+    bus.active.store(0, .Release)
+    false
+}
+
+priv fn publish_dns_drain(mut net: Network, bus: PublishDnsBus) {
+    while bus.results.try_recv() is .Ok(reply) {
+        net.dns_inflight = net.dns_inflight.saturating_sub(1)
+        if reply.serial == 0 { continue }
+        if bus.active.load(.Acquire) == reply.serial {
+            bus.active.store(0, .Release)
+        }
+        if net.main_dns.serial == reply.serial {
+            net.main_dns.answer = .Some(reply.outcome)
+            continue
+        }
+        if net.portrait_dns.serial == reply.serial {
+            net.portrait_dns.answer = .Some(reply.outcome)
+            continue
+        }
+        for d in mut net.routes {
+            if d.dns.serial == reply.serial {
+                d.dns.answer = .Some(reply.outcome)
+                break
+            }
+        }
+    }
+    publish_dns_sync_active(net, bus)
+}
+
+priv fn publish_dns_log_failure(mut s: Server, canvas: str, destination: str, msg: str) needs { Host } {
+    let f = std.json.object()
+    f.push("canvas", isocast.proto.string(if is_safe_ident(canvas, 64) { canvas } else { "[canvas]" }))
+    if !destination.is_empty() {
+        f.push("destination", isocast.proto.string(if is_safe_ident(destination, 64) { destination } else { "[destination]" }))
+    }
+    f.push("error_message", isocast.proto.string(take_chars(redact.scrub(msg), LOG_MAX_ERR_CHARS)))
+    diag_emit(mut s, "warn", "stream", "stream host lookup failed", f.finish())
+}
+
+priv fn publish_dns_step(
+    mut wait: PublishDnsWait,
+    mut seq: u64,
+    mut inflight: u64,
+    bus: PublishDnsBus,
+    server: str,
+    now_us: u64,
+) -> PublishDnsStep {
+    let .Some(endpoint) = rtmp.parse_url(server) else {
+        publish_dns_cancel_wait(mut wait, bus)
+        return .Failed("invalid RTMP server")
+    }
+    let host = endpoint.host.clone()
+    if (try reactor.Addr.ip(host, endpoint.port)).is_ok() {
+        publish_dns_cancel_wait(mut wait, bus)
+        return .Ready(host)
+    }
+    if wait.serial != 0 && (wait.server != server || wait.host != host) {
+        publish_dns_cancel_wait(mut wait, bus)
+    }
+    if wait.serial != 0 {
+        // Enforce the deadline before consuming any drained reply so a late
+        // answer arriving at or after expiry never starts a TCP connection.
+        if now_us >= wait.deadline_us {
+            publish_dns_cancel_wait(mut wait, bus)
+            return .Failed("stream host lookup timed out")
+        }
+        if wait.answer.take() is .Some(outcome) {
+            publish_dns_cancel_wait(mut wait, bus)
+            return match outcome {
+                .Address(ip) => .Ready(ip),
+                .Failed(msg) => .Failed(msg),
+            }
+        }
+        if !wait.sent {
+            wait.sent = publish_dns_submit(bus, wait.serial, wait.host, wait.deadline_us, mut inflight)
+        }
+        return .Pending
+    }
+    seq = seq.wrapping_add(1)
+    if seq == 0 { seq = 1 }
+    let deadline_us = now_us.saturating_add(PUBLISH_DNS_TIMEOUT_US)
+    let sent = publish_dns_submit(bus, seq, host, deadline_us, mut inflight)
+    wait = PublishDnsWait { serial: seq, server: server.clone(), host, deadline_us, sent }
+    .Pending
+}
+
+priv fn main_publish_step(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, pub_dns: PublishDnsBus)
+    needs { Host, reactor.Reactor, tlsx.Tls, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, std.sys.Stdio, mediaio.Storage }
+    fails { Fault } {
+    if !(s.demand.broadcast && s.link.is_none() && !s.header.is_empty() && Host.wall() >= s.retry_at) {
+        publish_dns_cancel_wait(mut s.net.main_dns, pub_dns)
+        return
+    }
+    let server = s.ctl.setup.stream.server.clone()
+    let dns_seq = s.net.dns_seq
+    let dns_inflight = s.net.dns_inflight
+    let step = publish_dns_step(mut s.net.main_dns, mut dns_seq, mut dns_inflight, pub_dns, server, micros())
+    s.net.dns_seq = dns_seq
+    s.net.dns_inflight = dns_inflight
+    let address = match step {
+        .Pending => return,
+        .Ready(ip) => ip,
+        .Failed(msg) => {
+            publish_dns_log_failure(mut s, "main", "main", msg)
+            std.sys.Stdio.eprintln("stream: ${scrub(s, msg)}")
+            s.demand.broadcast = false
+            notify(mut s, .StreamStateChanged { state: .Failed, stats: s.ctl.stream_stats.clone() })?
+            return
+        },
+    }
+    let result = try dial(mut io, mut tls, s.ctl.setup, s.header, s.key, s.demand.vod, address)
+    match result {
+        .Ok(u) => {
+            u.stats.reconnects = s.ctl.stream_stats.reconnects
+            if s.retry_at != 0 { u.stats.reconnects += 1; s.retry_at = 0 }
+            s.link = .Some(u)
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("stream: ${scrub(s, e.message)}")
+            s.demand.broadcast = false
+            notify(mut s, .StreamStateChanged { state: .Failed, stats: s.ctl.stream_stats.clone() })?
+        },
+    }
+}
+
+priv layer MockPublishDns(calls: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.sys.Dns {
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } {
+        calls.with { m => m.with { mut list => list.push(host.clone()) } }
+        ["127.0.0.1"]
+    }
+}
+
+test "publish DNS keeps one submitted job, skips cancelled jobs and lets replacements proceed" {
+    let bus = PublishDnsBus {}
+    defer publish_free_dns(move bus)
+    let calls = std.sync.Shared.new_mutex(Vec.new<str>())
+    defer std.sync.Shared.release_mutex(move calls)
+    let setup = isocast.proto.parse_setup("{}")?
+    let net = Network {}
+    defer clear_network(mut net)
+
+    // IP literals and invalid URLs settle immediately without queuing.
+    let w = PublishDnsWait {}
+    let seq = 0u64
+    let inflight = 0u64
+    assert publish_dns_step(mut w, mut seq, mut inflight, bus, "rtmp://127.0.0.1:1935/live", 100) == .Ready("127.0.0.1")
+    assert publish_dns_step(mut w, mut seq, mut inflight, bus, "not-a-url", 100) == .Failed("invalid RTMP server")
+    assert inflight == 0 && w.serial == 0 && bus.jobs.try_recv().is_err()
+
+    // Start four destinations at t=0: only the first enters the worker channel;
+    // the remaining three stay in their route state until the worker is free.
+    for i in 0u64..4 {
+        let sp = setup.stream.clone()
+        sp.server = "rtmp://old$i.test:1935/live"
+        net.routes.push(Publish { id: "d$i", canvas: "main", track: 0, spec: sp,
+            key: secrets.Secret.new([]), vod: false, start: 0 })
+        assert publish_dns_step(mut net.routes[i].dns, mut seq, mut inflight, bus, "rtmp://old$i.test:1935/live", 0) == .Pending
+    }
+    assert inflight == 1
+    assert net.routes[0].dns.sent && !net.routes[1].dns.sent && !net.routes[2].dns.sent && !net.routes[3].dns.sent
+    let .Ok(old0_job) = bus.jobs.try_recv() else { assert false; return }
+    assert old0_job.host == "old0.test" && bus.jobs.try_recv().is_err()
+
+    // Stop all four at t=0.1s and start a healthy replacement at t=0.2s.
+    net.dns_seq = seq
+    net.dns_inflight = inflight
+    clear_network(mut net)
+    assert net.routes.is_empty() && net.dns_seq == seq && net.dns_inflight == 1
+    publish_dns_drain(mut net, bus)
+    assert bus.active.load(.Acquire) == 0
+
+    // If the worker has not yet started resolving old0, it skips the system lookup.
+    provide { MockPublishDns(calls) } {
+        assert publish_dns_eval(bus, old0_job, 100000) == .Failed("stream host lookup cancelled")
+        let expired = PublishDnsJob { serial: 99, host: "late.test", deadline_us: 1000 }
+        bus.active.store(99, .Release)
+        assert publish_dns_eval(bus, expired, 1000) == .Failed("stream host lookup timed out")
+        bus.active.store(0, .Release)
+    }
+    assert calls.with_mutex { mut list => list.is_empty() }
+
+    // Even when old0 was already blocked for 3s, old1..old3 are never submitted
+    // and the replacement started at 0.2s runs immediately at 3.0s.
+    let rep_spec = setup.stream.clone()
+    rep_spec.server = "rtmp://good.test:1935/live"
+    net.routes.push(Publish { id: "good", canvas: "main", track: 0, spec: rep_spec,
+        key: secrets.Secret.new([]), vod: false, start: 200 })
+    assert publish_dns_step(mut net.routes[0].dns, mut seq, mut inflight, bus, "rtmp://good.test:1935/live", 200000) == .Pending
+    assert !net.routes[0].dns.sent && inflight == 1 && bus.jobs.try_recv().is_err()
+
+    assert bus.results.try_send(PublishDnsReply { serial: old0_job.serial, outcome: .Address("198.51.100.1") }).is_ok()
+    assert bus.results.try_send(PublishDnsReply { serial: 0, outcome: .Address("198.51.100.9") }).is_ok()
+    net.dns_seq = seq
+    net.dns_inflight = inflight
+    publish_dns_drain(mut net, bus)
+    assert net.dns_inflight == 0 && net.routes[0].dns.answer.is_none()
+    inflight = net.dns_inflight
+
+    assert publish_dns_step(mut net.routes[0].dns, mut seq, mut inflight, bus, "rtmp://good.test:1935/live", 3000000) == .Pending
+    assert net.routes[0].dns.sent && inflight == 1
+    let .Ok(rep_job) = bus.jobs.try_recv() else { assert false; return }
+    assert rep_job.host == "good.test" && bus.jobs.try_recv().is_err()
+    let rep_out = provide { MockPublishDns(calls) } { publish_dns_eval(bus, rep_job, 3000000) }
+    assert rep_out == .Address("127.0.0.1")
+    assert calls.with_mutex { mut list => list == ["good.test"] }
+    assert bus.results.try_send(PublishDnsReply { serial: rep_job.serial, outcome: rep_out }).is_ok()
+    net.dns_inflight = inflight
+    publish_dns_drain(mut net, bus)
+    inflight = net.dns_inflight
+    assert publish_dns_step(mut net.routes[0].dns, mut seq, mut inflight, bus, "rtmp://good.test:1935/live", 3001000) == .Ready("127.0.0.1")
+    assert net.routes[0].dns.serial == 0 && inflight == 0
+
+    // Changing the server URL cancels the pending lookup and ignores its late reply.
+    assert publish_dns_step(mut net.routes[0].dns, mut seq, mut inflight, bus, "rtmp://a.test:1935/live", 4000000) == .Pending
+    let a_serial = net.routes[0].dns.serial
+    let .Ok(_) = bus.jobs.try_recv() else { assert false; return }
+    assert publish_dns_step(mut net.routes[0].dns, mut seq, mut inflight, bus, "rtmp://b.test:1935/live", 4100000) == .Pending
+    let b_serial = net.routes[0].dns.serial
+    assert b_serial != a_serial && bus.active.load(.Acquire) == 0 && !net.routes[0].dns.sent
+    assert bus.results.try_send(PublishDnsReply { serial: a_serial, outcome: .Address("198.51.100.2") }).is_ok()
+    net.dns_inflight = inflight
+    publish_dns_drain(mut net, bus)
+    assert net.dns_inflight == 0 && net.routes[0].dns.answer.is_none()
+}
+
+test "publish DNS rejects late-ready answers and shares one connect deadline across DNS and TCP" {
+    let bus = PublishDnsBus {}
+    defer publish_free_dns(move bus)
+    let setup = isocast.proto.from_setup(isocast.proto.parse_json(
+        r#"{"stream":{"server":"rtmp://slow.test:1935/live","width":320,"height":180,"video_bitrate_kbps":600,"audio_bitrate_kbps":128,"reconnect":{"enabled":true,"max_retries":0}}}"#
+    )?)?
+    let net = Network {}
+    defer clear_network(mut net)
+
+    provide {
+        Host.Disabled,
+        srt.Associations.Disabled,
+        reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }),
+        tlsx.Disabled,
+        std.sys.TlsRoots.Empty,
+        std.sys.Env.Empty,
+        std.sys.MemFs,
+    } {
+        let io = reactor.Reactor.open(reactor.Config { max_conns: 16 })?
+        defer reactor.Reactor.close(move io)
+        let tls = Vec.new_linear<tlsx.Conn>()
+        defer { Vec.drain_with(move tls) { move c => tlsx.Tls.close(move c) } }
+        let header: [u8] = [1u8]
+
+        // 1. A reply drained on the turn at or after the DNS deadline loses to timeout and never opens TCP.
+        net.routes.push(Publish { id: "late", canvas: "main", track: 0, spec: setup.stream.clone(),
+            key: secrets.Secret.new(b"stream-key"), vod: false, start: 1000 })
+        let seq = net.dns_seq
+        let inflight = net.dns_inflight
+        let _ = pump_publish_at(mut io, mut tls, mut net.routes[0], header, 30, false, false, mut seq, mut inflight, bus, 1000, 1000000)
+        assert net.routes[0].connected_by == 1000 + PUBLISH_CONNECT_TIMEOUT_MS
+        let .Ok(late_job) = bus.jobs.try_recv() else { assert false; return }
+        assert bus.results.try_send(PublishDnsReply { serial: late_job.serial, outcome: .Address("127.0.0.1") }).is_ok()
+        net.dns_seq = seq
+        net.dns_inflight = inflight
+        publish_dns_drain(mut net, bus)
+        assert net.routes[0].dns.answer == .Some(.Address("127.0.0.1"))
+        inflight = net.dns_inflight
+        // Monotonic clock is at deadline even if wall clock has not reached connected_by yet.
+        let _ = pump_publish_at(mut io, mut tls, mut net.routes[0], header, 30, false, false, mut seq, mut inflight, bus, 10500, 1000000 + PUBLISH_DNS_TIMEOUT_US)
+        assert net.routes[0].up.is_none() && net.routes[0].done && net.routes[0].state == "failed"
+        assert net.routes[0].connected_by == 0 && net.routes[0].dns.serial == 0
+
+        // 2. 9s DNS followed by a nonconnecting TCP socket fails at 10s total, not 19s.
+        clear_network(mut net)
+        net.routes.push(Publish { id: "slow", canvas: "main", track: 0, spec: setup.stream.clone(),
+            key: secrets.Secret.new(b"stream-key"), vod: false, start: 1000 })
+        let _ = pump_publish_at(mut io, mut tls, mut net.routes[0], header, 30, false, false, mut seq, mut inflight, bus, 1000, 1000000)
+        assert net.routes[0].connected_by == 11000 && net.routes[0].up.is_none()
+        let .Ok(slow_job) = bus.jobs.try_recv() else { assert false; return }
+        assert bus.results.try_send(PublishDnsReply { serial: slow_job.serial, outcome: .Address("127.0.0.1") }).is_ok()
+        net.dns_seq = seq
+        net.dns_inflight = inflight
+        publish_dns_drain(mut net, bus)
+        inflight = net.dns_inflight
+        let _ = pump_publish_at(mut io, mut tls, mut net.routes[0], header, 30, false, false, mut seq, mut inflight, bus, 10000, 10000000)
+        assert net.routes[0].up.is_some() && net.routes[0].connected_by == 11000 && net.routes[0].state == "connecting"
+        let _ = pump_publish_at(mut io, mut tls, mut net.routes[0], header, 30, false, false, mut seq, mut inflight, bus, 10999, 10999000)
+        assert net.routes[0].up.is_some() && !net.routes[0].done && net.routes[0].state == "connecting"
+        let _ = pump_publish_at(mut io, mut tls, mut net.routes[0], header, 30, false, false, mut seq, mut inflight, bus, 11000, 11000000)
+        assert net.routes[0].up.is_none() && net.routes[0].done && net.routes[0].state == "failed"
+        assert net.routes[0].reason_code == "timeout" && net.routes[0].connected_by == 0
+
+        // 3. When retries are enabled with an active peer, the next attempt gets a fresh 10s deadline.
+        let retry_setup = isocast.proto.from_setup(isocast.proto.parse_json(
+            r#"{"stream":{"server":"rtmp://slow.test:1935/live","width":320,"height":180,"video_bitrate_kbps":600,"audio_bitrate_kbps":128,"reconnect":{"enabled":true,"max_retries":1,"delay_seconds":1}}}"#
+        )?)?
+        clear_network(mut net)
+        net.routes.push(Publish { id: "retry", canvas: "main", track: 0, spec: retry_setup.stream.clone(),
+            key: secrets.Secret.new(b"stream-key"), vod: false, start: 1000 })
+        let _ = pump_publish_at(mut io, mut tls, mut net.routes[0], header, 30, false, true, mut seq, mut inflight, bus, 1000, 1000000)
+        let .Ok(r1) = bus.jobs.try_recv() else { assert false; return }
+        assert bus.results.try_send(PublishDnsReply { serial: r1.serial, outcome: .Address("127.0.0.1") }).is_ok()
+        net.dns_inflight = inflight
+        publish_dns_drain(mut net, bus)
+        inflight = net.dns_inflight
+        let _ = pump_publish_at(mut io, mut tls, mut net.routes[0], header, 30, false, true, mut seq, mut inflight, bus, 10000, 10000000)
+        let _ = pump_publish_at(mut io, mut tls, mut net.routes[0], header, 30, false, true, mut seq, mut inflight, bus, 11000, 11000000)
+        assert !net.routes[0].done && net.routes[0].state == "reconnecting" && net.routes[0].connected_by == 0 && net.routes[0].retry == 12000
+        let _ = pump_publish_at(mut io, mut tls, mut net.routes[0], header, 30, false, true, mut seq, mut inflight, bus, 12000, 12000000)
+        assert net.routes[0].connected_by == 22000 && net.routes[0].dns.sent
+        let _ = bus.jobs.try_recv()
+    }
+}
