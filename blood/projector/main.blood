@@ -420,6 +420,24 @@ priv fn feed_follows_cover(f: Feed) -> bool {
 priv fn App.clear_cover_feeds(mut a: App, now_ns: u64) needs { ProjHost } {
     if a.atlas_mode {
         a.clear_all_tiles()
+        if !a.feeds.is_empty() && !a.feeds[0].target.is_empty() {
+            // Close and reopen the atlas feed so queued notifications tagged
+            // covered=true from an earlier Cover activation cannot be staged.
+            let st = std.mem.replace(mut a.stats, Stats {})
+            let sock = a.cfg.socket.clone()
+            let reopen = !a.paused && a.away_at_ns == 0
+            let f0 = std.mem.replace(mut a.feeds[0], Feed.new(0, a.cfg.slots, a.cfg.color_space))
+            f0.close(true)
+            f0.is_atlas = false
+            f0.atlas_refused = false
+            if reopen {
+                f0.backoff_ms = 0
+                f0.retry_at_ns = 0
+                f0.connect(sock, now_ns, mut st)
+            }
+            a.feeds[0] = f0
+            a.stats = st
+        }
         return
     }
     let st = std.mem.replace(mut a.stats, Stats {})
@@ -496,6 +514,8 @@ priv fn App.resume_feeds(mut a: App, now_ns: u64) needs { ProjHost } {
 priv fn App.on_cover_changed(mut a: App, rev: u64, on: bool, scene: str, now_ns: u64) needs { ProjHost } {
     if rev < a.session.cover_rev { return }
     let was_on = a.session.cover_on
+    let prev_rev = a.session.cover_rev
+    let prev_scene = a.session.cover_scene.clone()
     a.session.cover_rev = rev
     a.session.cover_on = on
     a.session.cover_scene = scene.clone()
@@ -508,6 +528,8 @@ priv fn App.on_cover_changed(mut a: App, rev: u64, on: bool, scene: str, now_ns:
             // Clear only Cover-following feeds immediately (and reconnect feeds
             // without cover_tags so still Cover scenes always send a first frame
             // while still preview and source feeds stay visible).
+            a.clear_cover_feeds(now_ns)
+        } else if a.atlas_mode && (rev > prev_rev || scene != prev_scene) {
             a.clear_cover_feeds(now_ns)
         }
         a.flush_next_tx = true
@@ -663,6 +685,8 @@ priv fn App.on_rpc_line(mut a: App, line: [u8], now_ns: u64) -> bool needs { std
         let .Some(res) = c.opt_field("result")? else { return false }
         if kind is .Status {
             let was_cover = a.session.cover_on
+            let prev_rev = a.session.cover_rev
+            let prev_scene = a.session.cover_scene.clone()
             let ok = apply_status_result(mut a.session, res)
             if ok {
                 a.has_status = true
@@ -671,6 +695,9 @@ priv fn App.on_rpc_line(mut a: App, line: [u8], now_ns: u64) -> bool needs { std
                     a.cover_on_ns = now_ns
                     a.cover_blanked_ns = 0
                     a.cover_cycled = false
+                    a.clear_cover_feeds(now_ns)
+                } else if a.session.cover_on && a.atlas_mode &&
+                    (a.session.cover_rev > prev_rev || a.session.cover_scene != prev_scene) {
                     a.clear_cover_feeds(now_ns)
                 }
                 if a.session.cover_on && (a.paused || a.away_at_ns != 0) {
@@ -1418,5 +1445,39 @@ test "visibility pauses by default and leaves hidden presentation running on req
         assert app.quit && app.exit_code == 1
         // S6: place_disp holds full Windows monitor interface paths (>64 bytes) without truncation.
         assert app.place_disp.len() >= 256
+    }
+}
+
+test "atlas feed closes and resets ring on Cover activation so prior covered frames are dropped" {
+    provide { std.sys.Stdio.Capture, ProjHost } {
+        let f0 = Feed.new(0, 4, CS_SRGB)
+        f0.target = "multiview:2x2"
+        f0.is_atlas = true
+        f0.has_cover_tags = true
+        f0.ring_gen = 7
+        f0.ring_slots = 4
+        f0.ring_handles[0] = 101
+        f0.has_staged = true
+        f0.inbox.push_bytes(b"{\"frame\":{\"generation\":7,\"slot\":0,\"covered\":true}}\n")
+        let app = App {
+            cfg: Config {}, has_spec: false, session: SessionState { cover_on: true, cover_rev: 1, cover_scene: "a" },
+            plans: [], feeds: [f0], atlas_mode: true, paused: true,
+            watch: CtrlConn.new(TAG_WATCH), rpc: CtrlConn.new(TAG_RPC), pending_rpc: [],
+            stdin_buf: std.bytes.Bytes.new(), display_ids: [], stats: Stats {}, stats_buf: std.bytes.Bytes.new(),
+        }
+        // Uncover then re-cover with a new scene: old ring and queued inbox bytes are discarded.
+        app.on_cover_changed(2, false, "a", 100)
+        assert app.feeds[0].ring_gen == 7
+        app.on_cover_changed(3, true, "b", 200)
+        assert app.feeds[0].ring_gen == 0 && app.feeds[0].ring_slots == 0
+        assert app.feeds[0].inbox.is_empty() && !app.feeds[0].is_atlas && !app.feeds[0].has_staged
+        assert app.feeds[0].phase is .Idle && app.feeds[0].fd == -1 && app.feeds[0].ring_handles[0] == 0
+
+        // A revision bump while already covered also resets the atlas feed.
+        app.feeds[0].ring_gen = 9
+        app.feeds[0].ring_slots = 4
+        app.feeds[0].is_atlas = true
+        app.on_cover_changed(4, true, "c", 300)
+        assert app.feeds[0].ring_gen == 0 && !app.feeds[0].is_atlas
     }
 }

@@ -15,6 +15,12 @@ priv const CUE_OFFSCREEN_BASE: u16 = 21220
 priv const CUE_MAX_MASK_BANKS: u64 = 4
 priv const CUE_MAX_OFFSCREEN_BYTES: u64 = 256 * 1024 * 1024
 
+// Dedicated 1-slot banks for flattening covered multiview tiles (1 main + up to
+// 8 extra canvases), clear of 19180..19188, EXIT_GHOST_BANK (19192), and
+// shared_frames/vcam (19800..19804). Counted against OffscreenPool.max_bytes.
+priv const MV_FLATTEN_BANK_BASE: u16 = 19810
+priv const MV_MAX_FLATTEN_BANKS: u64 = 9
+
 priv const MAX_OFFSCREEN_RENDERS: u32 = 32
 priv const MAX_OFFSCREEN_VISITS: u64 = 8192
 priv const MAX_OFFSCREEN_SCENE_SLOTS: u16 = 32
@@ -170,6 +176,7 @@ priv struct OffscreenPool {
     in_flight_fence: u64 = 0,
     scene_bucket: OffscreenBucket = OffscreenBucket { bank: ENGINE_OFFSCREEN_BASE },
     mask_buckets: Vec<OffscreenBucket> = [],
+    mv_buckets: Vec<OffscreenBucket> = [],
     hints: Vec<ShapeHint> = [],
     byte_pressure: bool = false,
     renders_done: u32 = 0,
@@ -276,6 +283,9 @@ priv fn pool_allocated_bytes(pool: OffscreenPool) -> u64 {
     for b in pool.mask_buckets {
         total = total.saturating_add(bucket_bytes(b))
     }
+    for b in pool.mv_buckets {
+        total = total.saturating_add(bucket_bytes(b))
+    }
     total
 }
 
@@ -316,6 +326,10 @@ priv fn free_offscreen_banks(mut pool: OffscreenPool) needs { Surfaces } {
         free_bucket(mut b)
     }
     pool.mask_buckets.clear()
+    for b in mut pool.mv_buckets {
+        free_bucket(mut b)
+    }
+    pool.mv_buckets.clear()
     pool.hints.clear()
 }
 
@@ -412,6 +426,9 @@ priv fn offscreen_begin_tick(mut pool: OffscreenPool, mut gpu: compositor.Engine
     for b in mut pool.mask_buckets {
         deactivate_bucket(mut b)
     }
+    for b in mut pool.mv_buckets {
+        deactivate_bucket(mut b)
+    }
     pool.hints.clear()
 
     // Consolidate scene_bucket with any same-shape overflow mask_buckets so
@@ -469,6 +486,11 @@ priv fn offscreen_begin_tick(mut pool: OffscreenPool, mut gpu: compositor.Engine
         age_bucket(mut b, mut pool.hints, MASK_BUCKET_IDLE_TICKS, pressure)
     }
     pool.mask_buckets.retain { b => b.allocated }
+    let mv_hints: Vec<ShapeHint> = []
+    for b in mut pool.mv_buckets {
+        age_bucket(mut b, mut mv_hints, MASK_BUCKET_IDLE_TICKS, pressure)
+    }
+    pool.mv_buckets.retain { b => b.allocated }
 }
 
 priv fn release_offscreen_pool(mut pool: OffscreenPool, mut gpu: compositor.Engine)
@@ -553,6 +575,9 @@ priv fn release_offscreen_slot(mut pool: OffscreenPool, tok: frame.Token) needs 
     for b in mut pool.mask_buckets {
         if release_bucket_slot(mut b, tok) { return }
     }
+    for b in mut pool.mv_buckets {
+        if release_bucket_slot(mut b, tok) { return }
+    }
 }
 
 priv fn shape_existing_cap(pool: OffscreenPool, w: u32, h: u32, fmt: frame.PixelFormat) -> u16 {
@@ -566,6 +591,16 @@ priv fn shape_existing_cap(pool: OffscreenPool, w: u32, h: u32, fmt: frame.Pixel
 priv fn evict_inactive_for(mut pool: OffscreenPool, need_bytes: u64, skip_scene: bool) needs { Surfaces } {
     let cur = pool_allocated_bytes(pool)
     if pool.max_bytes.saturating_sub(cur) >= need_bytes { return }
+    // Evict idle multiview flatten banks before scene/mask banks.
+    for b in mut pool.mv_buckets {
+        if pool.max_bytes.saturating_sub(cur) >= need_bytes { break }
+        if b.allocated && b.active.is_empty() {
+            let freed = bucket_bytes(b)
+            free_bucket(mut b)
+            cur = cur.saturating_sub(freed)
+        }
+    }
+    pool.mv_buckets.retain { b => b.allocated }
     for b in mut pool.mask_buckets {
         if pool.max_bytes.saturating_sub(cur) >= need_bytes { break }
         if b.allocated && b.active.is_empty() {
@@ -678,6 +713,49 @@ priv fn alloc_offscreen_surface(mut pool: OffscreenPool, w: u32, h: u32, fmt: fr
     .Some(tok)
 }
 
+priv fn next_free_mv_bank(pool: OffscreenPool) -> Option<u16> {
+    for k in 0u64..MV_MAX_FLATTEN_BANKS {
+        let bank = (MV_FLATTEN_BANK_BASE.to_u64() + k).to_u16()
+        if !(pool.mv_buckets.any { b => b.bank == bank }) {
+            return .Some(bank)
+        }
+    }
+    .None
+}
+
+priv fn alloc_mv_flatten_surface(mut pool: OffscreenPool, w: u32, h: u32, fmt: frame.PixelFormat)
+    -> Option<frame.Token> needs { Surfaces } {
+    if w == 0 || h == 0 || w > compositor.MAX_FILTER_SIDE || h > compositor.MAX_FILTER_SIDE { return .None }
+    let slot_bytes = offscreen_slot_bytes(w, h, fmt)
+    if slot_bytes == 0 || slot_bytes > pool.max_bytes { return .None }
+    for i in 0..pool.mv_buckets.len() {
+        if bucket_matches(pool.mv_buckets[i], w, h, fmt) && bucket_has_free(pool.mv_buckets[i]) {
+            return take_bucket_slot(mut pool.mv_buckets[i])
+        }
+    }
+    evict_inactive_for(mut pool, slot_bytes, false)
+    let bank_opt = next_free_mv_bank(pool)
+    if bank_opt.is_none() {
+        if (pool.mv_buckets.find_index { b => b.active.is_empty() }) is .Some(ei) {
+            free_bucket(mut pool.mv_buckets[ei])
+            let _ = pool.mv_buckets.try_remove(ei)
+            bank_opt = next_free_mv_bank(pool)
+        }
+    }
+    let bank = bank_opt ?? return .None
+    if pool.max_bytes.saturating_sub(pool_allocated_bytes(pool)) < slot_bytes {
+        pool.byte_pressure = true
+        return .None
+    }
+    let b = OffscreenBucket { bank }
+    let .Some(tok) = alloc_fresh_bucket(mut b, w, h, fmt, 1u16) else {
+        free_bucket(mut b)
+        return .None
+    }
+    pool.mv_buckets.push(move b)
+    .Some(tok)
+}
+
 priv fn render_into_offscreen(
     mut gpu: compositor.Engine,
     caps: compositor.BackendCaps,
@@ -690,6 +768,33 @@ priv fn render_into_offscreen(
 ) -> Option<frame.SurfaceDesc> needs { Surfaces, compositor.Compositor } {
     if pool.renders_done >= pool.render_limit { return .None }
     let tok = alloc_offscreen_surface(mut pool, w, h, fmt, prefer_scene) ?? return .None
+    render_into_offscreen_token(mut gpu, caps, mut pool, mut scene, w, h, fmt, tok)
+}
+
+priv fn render_into_mv_flatten(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut scene: compositor.Scene,
+    w: u32,
+    h: u32,
+    fmt: frame.PixelFormat,
+) -> Option<frame.SurfaceDesc> needs { Surfaces, compositor.Compositor } {
+    if pool.renders_done >= pool.render_limit { return .None }
+    let tok = alloc_mv_flatten_surface(mut pool, w, h, fmt) ?? return .None
+    render_into_offscreen_token(mut gpu, caps, mut pool, mut scene, w, h, fmt, tok)
+}
+
+priv fn render_into_offscreen_token(
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    mut pool: OffscreenPool,
+    mut scene: compositor.Scene,
+    w: u32,
+    h: u32,
+    fmt: frame.PixelFormat,
+    tok: frame.Token,
+) -> Option<frame.SurfaceDesc> needs { Surfaces, compositor.Compositor } {
     pool.renders_done += 1
     // Inner offscreen passes must never prune delay rings or temporal cursors held by outer scenes.
     scene.active_delays = .None

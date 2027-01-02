@@ -500,34 +500,19 @@ priv fn link_data(mut io: reactor.Loop, mut p: SrtPipe, from: reactor.Addr, raw:
         return false
     }
     let .Some(i) = index else { return false }
-    let slot = p.paths[i].slot
-    p.paths[i].last = now
-    p.paths[i].last_ms = now_ms
-    srt_observe_path(mut p, slot, now_us)
-    if packet is .Keepalive(_) { link_reply(mut io, p.fd, from, packet); return false }
-    if !(packet is .Srt(_)) { return false }
-    p.paths[i].packets = p.paths[i].packets.saturating_add(1)
-    p.paths[i].bytes = p.paths[i].bytes.saturating_add(raw.len())
-    if raw[0] < 128 {
-        let seq = std.bytes.load_u32_be(raw, 0) & srt.SEQ_MASK
-        // SRTLA2 counts repeated data packets in per-path ACK batches.
-        if (p.paths[i].acks.count(seq) ?? .None) is .Some(ack) {
-            link_reply(mut io, p.fd, from, ack)
-        }
-        if p.session.state() == .Connected && raw.len() >= 16 {
-            let msg = std.bytes.load_u32_be(raw, 4) & srt.MSG_MASK
-            let fresh = true
-            if p.bond.take() is .Some(b) {
-                fresh = b.accept(seq, msg)
-                p.bond = .Some(b)
-            }
-            if !fresh {
-                p.paths[i].duplicates = p.paths[i].duplicates.saturating_add(1)
-                return false
-            }
-        }
+    if packet is .Keepalive(_) {
+        let slot = p.paths[i].slot
+        p.paths[i].last = now
+        p.paths[i].last_ms = now_ms
+        srt_observe_path(mut p, slot, now_us)
+        link_reply(mut io, p.fd, from, packet)
+        return false
     }
-    true
+    if !(packet is .Srt(_)) { return false }
+    // Drop already-accepted data copies early via a read-only check so they do
+    // not refresh the session idle deadline or overwrite p.peer; fresh SRT
+    // packets commit path and bond state in srt_link_commit after acceptance.
+    !srt_link_drop_duplicate(mut io, mut p, i, from, raw, now, now_us)
 }
 
 priv fn srt_try_conclusion(mut io: reactor.Loop, mut p: SrtPipe, socket: u32, initial: u32,
@@ -557,10 +542,11 @@ priv fn srt_listen_datagram(mut io: reactor.Loop, mut p: SrtPipe, peer: reactor.
     let group_id = if p.bonded { srt_pending_group_for_peer(p, peer) } else { 0u64 }
     if p.bonded && group_id == 0 { return false }
     let .Some(l) = p.listen.take() else { return false }
-    let sock = if p.bonded { srt_pending_group_socket(p, group_id) } else { l.socket }
     let bucket = now_us / SRT_COOKIE_BUCKET_US
     if (try srt.induction_caller(raw, srt.LIVE_PAYLOAD)) is .Ok(caller) {
         let cookie = srt_cookie(l.cookie_key.view_of(), p.bonded, group_id, peer, caller, bucket)
+        let sock = if p.bonded { srt_pending_group_socket(p, group_id) }
+            else { srt_candidate_socket(l.cookie_key.view_of(), peer, caller, bucket) }
         let cfg = srt_config(p.url, sock, cookie, l.initial)
         let cipher = p.url.pbkeylen.to_u16() / 8
         let ts = now_us.saturating_sub(l.started_us).to_u32()
@@ -569,7 +555,9 @@ priv fn srt_listen_datagram(mut io: reactor.Loop, mut p: SrtPipe, peer: reactor.
         p.listen = .Some(l)
         return false
     }
-    let .Ok((caller, offered)) = try srt.conclusion_caller(raw, sock, srt.LIVE_PAYLOAD, p.url.stream_id, p.url.pbkeylen) else {
+    let dst = if raw.len() >= 16 { std.bytes.load_u32_be(raw, 12) } else { 0u32 }
+    let pre_sock = if p.bonded { srt_pending_group_socket(p, group_id) } else { dst }
+    let .Ok((caller, offered)) = try srt.conclusion_caller(raw, pre_sock, srt.LIVE_PAYLOAD, p.url.stream_id, p.url.pbkeylen) else {
         p.rejected += 1
         p.listen = .Some(l)
         return false
@@ -582,6 +570,13 @@ priv fn srt_listen_datagram(mut io: reactor.Loop, mut p: SrtPipe, peer: reactor.
         .None
     }
     let .Some(origin_bucket) = matched_bucket else {
+        p.rejected += 1
+        p.listen = .Some(l)
+        return false
+    }
+    let sock = if p.bonded { pre_sock }
+        else { srt_candidate_socket(l.cookie_key.view_of(), peer, caller, origin_bucket) }
+    if !p.bonded && dst != 0 && dst != sock {
         p.rejected += 1
         p.listen = .Some(l)
         return false
@@ -629,7 +624,6 @@ priv fn srt_drain_waiting(mut io: reactor.Loop, mut p: SrtPipe, now: u64, now_us
         p.listen = .Some(l)
         return false
     }
-    let sock = l.socket
     let init = l.initial
     while !l.waiting.is_empty() {
         let item = l.waiting[0].clone()
@@ -642,7 +636,8 @@ priv fn srt_drain_waiting(mut io: reactor.Loop, mut p: SrtPipe, now: u64, now_us
             p.rejected += 1
             continue
         }
-        let item_sock = if p.bonded { srt_pending_group_socket(p, item.group_id) } else { sock }
+        let item_sock = if p.bonded { srt_pending_group_socket(p, item.group_id) }
+            else { srt_candidate_socket(l.cookie_key.view_of(), item.peer, item.caller, item.expires_bucket.saturating_sub(2)) }
         l.kdf_tokens -= 1
         p.listen = .Some(l)
         if srt_try_conclusion(mut io, mut p, item_sock, init, item.peer, item.group_id, item.caller, item.cookie, item.raw.view_of(), now, now_us) {
@@ -700,6 +695,7 @@ priv fn srt_pump(mut io: reactor.Loop, mut p: SrtPipe, now: u64) -> bool needs {
             srt_note_rejected_data(mut p, buf[0..n], err)
             continue
         }
+        if p.bonded { srt_link_commit(mut io, mut p, peer, buf[0..n], now, now_us) }
         p.peer = .Some(peer.clone())
         p.last = now
         if p.session.state() == .Connected {
@@ -991,6 +987,7 @@ priv fn srt_apply_cut(mut io: reactor.Loop, mut r: SrtInput, now: u64, os: str) 
             srt_note_rejected_data(mut r.pipe, buf[0..n], err)
             continue
         }
+        if r.pipe.bonded { srt_link_commit(mut io, mut r.pipe, peer, buf[0..n], now, now_us) }
         r.pipe.peer = .Some(peer.clone())
         r.pipe.last = now
         if r.pipe.session.state() == .Connected {
