@@ -1,0 +1,486 @@
+namespace isocastd_core
+
+// Lazy opening and consumer-gated feeding for recording video encoders (P180).
+//
+// `open_outputs` still subscribes `PROGRAM` first (keeping `session == 1` and
+// `encs[0]` invariant) and subscribes configured ISO / extra-canvas recording
+// sinks, but leaves their `VideoSession` and surface bank unallocated
+// (`deferred = true`) until a recording actually starts (or `STREAM` shares
+// `session == 1`). Stream and replay encoders keep their existing pre-warm
+// contract (checked by `oracle_canvases`). Once opened for a recording, an
+// encoder stays open-but-unfed after `stop` to avoid reopen churn across rapid
+// start/stop cycles; its `next_pts` stays contiguous (the writer timestamps
+// recorded frames from `p.slot`).
+
+priv fn deferred_encoder(config: codec.VideoConfig, id: u64, bank: u16, iso: bool, software: bool) -> Encoder
+    fails { Fault } {
+    let pool = frame.SlotPool.new(bank, SURFACES) ?? fail fault("surface pool")
+    Encoder {
+        video: .None,
+        config: config.clone(),
+        session: id,
+        bank,
+        pool,
+        iso,
+        software,
+        deferred: true,
+    }
+}
+
+priv fn materialize_encoder(mut enc: Encoder)
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    if !enc.deferred { return }
+    let cfg = enc.config.clone()
+    let video = Codecs.open_video(cfg, enc.software, SURFACES.to_u32()) catch { e => {
+        let detail = take_windows_encoder_error()
+        if !detail.is_empty() { fail fault(detail) }
+        fail fault("${Host.label(.Video)} open: $e")
+    } }
+    if (try Surfaces.alloc_bank(enc.bank, SURFACES.to_u16(), cfg.width, cfg.height, cfg.format, cfg.color)).is_err() {
+        codec.VideoEncoder.close(move video)
+        fail fault("${Host.label(.Surface)} bank")
+    }
+    enc.rec.reopen_tag = Codecs.video_tag(video)
+    enc.rec.backend = if std.os.target() is .Windows { Codecs.encoder_provider(video) } else { "" }
+    let (applied_preset, fallbacks) = take_windows_encoder_meta()
+    enc.applied_preset = applied_preset
+    enc.fallbacks = fallbacks
+    put_video_session(mut enc, move video)
+    enc.deferred = false
+    enc.hw_dirty = true
+    enc.bp.force_next = true
+}
+
+priv fn ensure_program_encoder_open(mut encs: Vec<Encoder>)
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
+    for enc in mut encs {
+        if !enc.iso && enc.session == 1 && enc.deferred {
+            set_windows_encoder_role(false)
+            materialize_encoder(mut enc)?
+            return
+        }
+    }
+}
+
+priv fn open_encoder_count(encs: Vec<Encoder>) -> u64 {
+    let n = 0u64
+    for enc in encs {
+        if enc.video.is_some() { n += 1 }
+    }
+    n
+}
+
+/// True only when a non-ISO (main-canvas) encoder has an active consumer on
+/// this tick: `session == 1` only while actively writing a program recording,
+/// and `route.stream` only while streaming or replaying main. When stream
+/// shares the program encoder (`route.stream == 1`), either consumer keeps it
+/// fed without double-encoding.
+priv fn main_encoder_wants_raw(session: u64, sink_retired: bool, disk: bool,
+    program: bool, stream_session: u64, live_main: bool) -> bool {
+    let want_rec = session == 1 && disk && program && !sink_retired
+    let want_live = stream_session != 0 && session == stream_session && live_main
+    want_rec || want_live
+}
+
+priv fn main_encoder_wants(enc: Encoder, route: Router, d: Demand) -> bool {
+    main_encoder_wants_raw(enc.session, enc.rec.sink_retired, route.disk,
+        route.program, route.stream, main_streaming(d) || main_replaying(d))
+}
+
+priv fn keep_engine_on_start_failure(d: Demand) -> bool {
+    other_output_active(d) || d.portrait || d.stream_tracks != 0u64 ||
+        d.camera_out.generation != 0 || (d.monitors.any { m => m.viewers > 0 })
+}
+
+// Truncate on a UTF-8 boundary so start_rejected (256-byte fixed buffer) keeps
+// verbose encoder errors instead of dropping them to an empty string.
+priv fn start_rejected_notice(message: str) -> Notice {
+    if message.len() <= 256 { return start_rejected(message) }
+    let raw = std.bytes.of_str(message)
+    let end = 256u64
+    while end > 0 && (raw[end] & 0xc0u8) == 0x80u8 { end -= 1 }
+    let trimmed = std.text.from_utf8_slice(raw[0..end]) ?? ""
+    start_rejected(trimmed)
+}
+
+priv fn redefer_encoder(mut enc: Encoder) needs { codec.VideoEncoder, Codecs, Surfaces } {
+    if enc.deferred { return }
+    while enc.pending.pop_front() is .Some(p) {
+        release_encoder_surface(mut enc, p.token)
+    }
+    let abort = enc.rec.phase is .Faulted | .Waiting | .Dead
+    close_encoder_session(mut enc, abort)
+    if enc.pool.live() > 0 {
+        // Keep the bank allocated (and reopen_tag/backend intact) while a
+        // surface may still be in flight, and mark the closed slot .Dead so
+        // begin_take_recovery calls revive_encoder on the next start.
+        enc.rec.phase = .Dead
+        enc.rec.pending_fault = .None
+        enc.rec.retry = RetryBudget {}
+        enc.rec.need_session_idr = false
+        enc.rec.revive_deadline = 0
+        enc.hw_dirty = true
+        return
+    }
+    let bank = enc.bank
+    Surfaces.free_bank(bank) ?? ()
+    if bank >= 17000 && bank < 17100 {
+        Surfaces.free_bank(bank + 100) ?? ()
+        Surfaces.free_bank(bank + 200) ?? ()
+    }
+    enc.deferred = true
+    enc.hw_dirty = true
+    enc.bp = Backpressure {}
+    enc.rec.phase = .Healthy
+    enc.rec.pending_fault = .None
+    enc.rec.last_error = ""
+    enc.rec.retry = RetryBudget {}
+    enc.rec.need_session_idr = false
+    enc.rec.revive_deadline = 0
+    enc.rec.session_recovered_at = 0
+    enc.rec.config_mismatch = false
+    enc.rec.session_submitted = 0
+    enc.rec.session_emitted = 0
+    enc.rec.ever_emitted = false
+    enc.rec.last_header.clear()
+    enc.rec.pinned_header.clear()
+    enc.rec.first_attempt_slot = .None
+    enc.rec.first_attempt_epoch = 0
+    enc.rec.paused_at = 0
+    enc.rec.reopen_tag = 0
+    enc.rec.backend = ""
+    enc.applied_preset = 0
+    enc.fallbacks.clear()
+}
+
+priv fn rollback_materialized(mut encs: Vec<Encoder>, opened: [u64]) needs { codec.VideoEncoder, Codecs, Surfaces } {
+    for ei in opened {
+        if ei < encs.len() { redefer_encoder(mut encs[ei]) }
+    }
+}
+
+/// Update a still-deferred ISO encoder's dimensions and hub subscription in
+/// place, without popping trailing sibling encoders (streams or monitors).
+priv fn resize_deferred_iso(
+    b: Bridge,
+    mut route: Router,
+    mut enc: Encoder,
+    mut view: View,
+    sink_id: u64,
+    next_w: u32,
+    next_h: u32,
+    setup: isocast.proto.Setup,
+    rate: mediatime.Rate,
+) needs { Host, reactor.Reactor, Codecs } fails { Fault } {
+    let prev_w = view.width
+    let prev_h = view.height
+    let prev_cfg = enc.config.clone()
+    view.width = next_w
+    view.height = next_h
+    let next_cfg = match try extra_config(setup, view, rate) {
+        .Ok(c) => c,
+        .Err(e) => { view.width = prev_w; view.height = prev_h; fail e },
+    }
+    let _ = route.hub.unsubscribe(sink_id)
+    if (try dispatch(b, mut route)) is .Err(e) {
+        view.width = prev_w
+        view.height = prev_h
+        if (try subscribe(mut route, prev_cfg, sink_id)) is .Ok(old_id) {
+            enc.session = old_id
+        }
+        dispatch(b, mut route) ?? ()
+        fail e
+    }
+    let sid = match try subscribe(mut route, next_cfg, sink_id) {
+        .Ok(id) => id,
+        .Err(e) => {
+            view.width = prev_w
+            view.height = prev_h
+            if (try subscribe(mut route, prev_cfg, sink_id)) is .Ok(old_id) {
+                enc.session = old_id
+            }
+            dispatch(b, mut route) ?? ()
+            fail e
+        },
+    }
+    enc.config = next_cfg
+    enc.session = sid
+    dispatch(b, mut route)?
+}
+
+/// Open and warm any deferred recording encoders needed by a starting take,
+/// without flushing an already-running stream or replay encoder. Warm-up
+/// pictures carry `destinations = 0` so only their codec config headers reach
+/// the writer before `.Begin`.
+priv fn materialize_recording_encoders(
+    b: Bridge,
+    cfg: Settings,
+    mut warnings: RenderWarnings,
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    iso_lim: IsoLimits,
+    mut route: Router,
+    mut encs: Vec<Encoder>,
+    mut views: Vec<View>,
+    setup: isocast.proto.Setup,
+    rate: mediatime.Rate,
+    _software: bool,
+    step: i64,
+    epoch: u64,
+) needs { Host, compositor.Compositor, codec.VideoEncoder, Codecs, Surfaces, reactor.Reactor } fails { Fault } {
+    let fallback = fit_iso_size(setup.canvas.width, setup.canvas.height, iso_lim)
+    let opened: Vec<u64> = []
+    let vi = 0u64
+    for ei in 0..encs.len() {
+        if !encs[ei].iso {
+            if encs[ei].session == 1 && route.program && encs[ei].deferred {
+                set_windows_encoder_role(false)
+                if (try materialize_encoder(mut encs[ei])) is .Err(err) {
+                    rollback_materialized(mut encs, opened.view_of())
+                    fail err
+                }
+                opened.push(ei)
+            }
+            continue
+        }
+        let cur_vi = vi
+        vi += 1
+        if cur_vi >= views.len() || views[cur_vi].stream || views[cur_vi].monitor { continue }
+        if !encs[ei].deferred { continue }
+        let is_src = !views[cur_vi].source.is_empty()
+        set_windows_encoder_role(is_src)
+        match try materialize_encoder(mut encs[ei]) {
+            .Ok(_) => {
+                views[cur_vi].rejected_w = 0
+                views[cur_vi].rejected_h = 0
+                opened.push(ei)
+            },
+            .Err(err) => {
+                let want_w = views[cur_vi].width
+                let want_h = views[cur_vi].height
+                if !is_src || (fallback.0 == want_w && fallback.1 == want_h) {
+                    rollback_materialized(mut encs, opened.view_of())
+                    fail err
+                }
+                warning_notice(b, "${views[cur_vi].source}: ISO encoder rejected ${want_w}x${want_h} (${err.message}); using ${fallback.0}x${fallback.1}")
+                let sink_id = EXTRA + cur_vi
+                if (try resize_deferred_iso(b, mut route, mut encs[ei], mut views[cur_vi],
+                    sink_id, fallback.0, fallback.1, setup, rate)) is .Err(re) {
+                    rollback_materialized(mut encs, opened.view_of())
+                    fail re
+                }
+                set_windows_encoder_role(true)
+                if (try materialize_encoder(mut encs[ei])) is .Err(fb_err) {
+                    let _ = try resize_deferred_iso(b, mut route, mut encs[ei], mut views[cur_vi],
+                        sink_id, want_w, want_h, setup, rate)
+                    rollback_materialized(mut encs, opened.view_of())
+                    fail fb_err
+                }
+                views[cur_vi].rejected_w = want_w
+                views[cur_vi].rejected_h = want_h
+                opened.push(ei)
+            },
+        }
+    }
+    if opened.is_empty() { return }
+    // Ensure newly opened (and any placeholder-restored) recording encoders have
+    // `rec.managed`, `file_index`, `owner_id`, and `is_source_iso` populated
+    // before warmup flush and `recover_warmup_encoders_at`.
+    label_encoders(mut encs, views, setup, route)
+    let warm_targets: Vec<compositor.OutputSpec> = []
+    for ei in opened {
+        encs[ei].destinations = 0
+        match try target(mut encs[ei]) {
+            .Ok(t) => warm_targets.push(t),
+            .Err(e) => {
+                release_output_targets(mut encs, warm_targets.view_of(), 0)
+                rollback_materialized(mut encs, opened.view_of())
+                fail e
+            },
+        }
+    }
+    let blank = compositor.Scene.new(setup.canvas.width, setup.canvas.height, std.num.max(1u64, epoch))
+    blank.layers.push(compositor.Layer.solid(1, compositor.Rgba.black(), compositor.Rect.full(setup.canvas.width, setup.canvas.height), 1))
+    let warm_epoch = std.num.max(1u64, epoch)
+    let warm_res = try {
+        let _ = render(b, mut warnings, mut gpu, caps, blank, warm_targets, mut encs, step, true, 0)?
+        for ei in opened {
+            finish_one(mut gpu, mut encs[ei], .Drain, mut warnings.bp_wait_us)?
+            collect(b, mut route, mut encs[ei], encs[ei].pool.live() > 0)?
+        }
+        recover_warmup_encoders_at(b, cfg, mut encs, opened.view_of(), warm_epoch)?
+        returns(b, mut route)
+        dispatch(b, mut route)?
+    }
+    if warm_res is .Err(e) {
+        returns(b, mut route)
+        rollback_materialized(mut encs, opened.view_of())
+        fail e
+    }
+}
+
+test "main_encoder_wants feeds only encoders with an active consumer" {
+    // Separate program (1) and stream (2) encoders:
+    // Stream/replay-only (even with recording.program.enabled == true): only session 2.
+    assert !main_encoder_wants_raw(1, false, false, true, 2, true)
+    assert !main_encoder_wants_raw(1, false, false, false, 2, true)
+    assert main_encoder_wants_raw(2, false, false, true, 2, true)
+    assert main_encoder_wants_raw(2, false, false, false, 2, true)
+    // Preview-only or paused without stream/replay: neither.
+    assert !main_encoder_wants_raw(1, false, false, true, 2, false)
+    assert !main_encoder_wants_raw(2, false, false, true, 2, false)
+    // Recording-only: only session 1 (unless program disabled or sink retired).
+    assert main_encoder_wants_raw(1, false, true, true, 2, false)
+    assert !main_encoder_wants_raw(1, false, true, false, 2, false)
+    assert !main_encoder_wants_raw(1, true, true, true, 2, false)
+    assert !main_encoder_wants_raw(2, false, true, true, 2, false)
+    // Recording + streaming/replaying: both.
+    assert main_encoder_wants_raw(1, false, true, true, 2, true)
+    assert main_encoder_wants_raw(2, false, true, true, 2, true)
+    // Shared encoder (route.stream == 1): fed when either recording or live,
+    // even if recording.program.enabled is false or the recording sink retired.
+    assert main_encoder_wants_raw(1, false, false, false, 1, true)
+    assert main_encoder_wants_raw(1, true, true, true, 1, true)
+    assert main_encoder_wants_raw(1, false, true, true, 1, false)
+    assert !main_encoder_wants_raw(1, false, false, true, 1, false)
+    // No stream encoder (route.stream == 0): never matches live.
+    assert !main_encoder_wants_raw(1, false, false, true, 0, true)
+}
+
+test "deferred_encoder holds no video session and counts as 0 open encoders" {
+    provide { codec.VideoEncoder.Disabled, Surfaces.Disabled } {
+        let rate = mediatime.Rate.new(60, 1)?
+        let cfg = codec.VideoConfig.h264(640, 360, rate)
+        let encs = Vec.new_linear<Encoder>()
+        defer close_outputs(move encs)
+        let e = deferred_encoder(cfg, 1, sink_bank(PROGRAM), false, true)?
+        assert e.deferred && e.video.is_none() && !encoder_is_live(e) && !encoder_accepts_target(e)
+        encs.push_linear(move e)
+        assert open_encoder_count(encs) == 0
+    }
+}
+
+test "keep_engine_on_start_failure and start_rejected_notice preserve live outputs and messages" {
+    assert !keep_engine_on_start_failure(Demand {})
+    assert keep_engine_on_start_failure(Demand { live: true })
+    assert keep_engine_on_start_failure(Demand { broadcast: true })
+    assert keep_engine_on_start_failure(Demand { portrait: true })
+    assert keep_engine_on_start_failure(Demand { stream_tracks: 2u64 })
+    assert keep_engine_on_start_failure(Demand { replaying: true })
+    assert keep_engine_on_start_failure(Demand { replay_mask: 1u16 })
+    let cam = Demand {}
+    cam.camera_out.generation = 1
+    assert keep_engine_on_start_failure(cam)
+    let mon = Demand {}
+    mon.monitors[0] = Monitor { viewers: 1, fps: 30 }
+    assert keep_engine_on_start_failure(mon)
+
+    let assert .StartRejected { bytes: sb, len: sl } = start_rejected_notice("encoder busy")
+    assert (std.text.from_utf8_slice(sb[0..sl]) ?? "") == "encoder busy"
+    let long_msg = "x".repeat(300)
+    let assert .StartRejected { bytes: lb, len: ll } = start_rejected_notice(long_msg)
+    assert ll == 256 && (std.text.from_utf8_slice(lb[0..ll]) ?? "").len() == 256
+    let mb_msg = "${"a".repeat(255)}\u{00e9}z"
+    let assert .StartRejected { bytes: mb, len: ml } = start_rejected_notice(mb_msg)
+    assert ml == 255 && (std.text.from_utf8_slice(mb[0..ml]) ?? "").len() == 255
+}
+
+test "resume_paused_recovery shifts retry window and refreshes AwaitingKey deadline" {
+    provide { codec.VideoEncoder.Disabled, Surfaces.Disabled } {
+        let rate = mediatime.Rate.new(60, 1)?
+        let cfg = codec.VideoConfig.h264(640, 360, rate)
+        let e = deferred_encoder(cfg, 1, sink_bank(PROGRAM), false, true)?
+        defer dispose(move e)
+        assert e.software && e.deferred
+        let hw = deferred_encoder(cfg, 2, sink_bank(EXTRA), true, false)?
+        defer dispose(move hw)
+        assert !hw.software && hw.deferred
+        let sec = mediatime.TICKS_PER_SEC.to_i64()
+        // Waiting across a 20 s pause (> 15 s rec_window_ticks) must not exhaust budget.
+        retry_open(mut e.rec.retry, 10 * sec, .EncoderFailed)
+        e.rec.phase = .Waiting
+        e.rec.paused_at = 11 * sec
+        resume_paused_recovery(mut e, 31 * sec)
+        assert e.rec.paused_at == 0 && e.rec.retry.detected == 30 * sec
+        assert retry_begin(mut e.rec.retry, 31 * sec, true) is .Ok(.Some(1u8))
+        // AwaitingKey across a 20 s pause gets a fresh 5 s attempt deadline and forced key.
+        e.rec.phase = .AwaitingKey
+        e.bp.force_next = false
+        e.rec.paused_at = 32 * sec
+        resume_paused_recovery(mut e, 52 * sec)
+        assert e.rec.paused_at == 0 && e.bp.force_next
+        assert e.rec.retry.attempt_deadline == 52 * sec + rec_attempt_ticks()
+    }
+}
+
+test "redefer_encoder marks pinned-surface slot Dead for revival on next start and resets clean slots" {
+    // target() releases its acquired slot if Surfaces.activate fails.
+    provide { Host.Disabled, codec.VideoEncoder.Disabled, Surfaces.Disabled } {
+        let rate = mediatime.Rate.new(30, 1)?
+        let cfg = codec.VideoConfig.h264(320, 180, rate)
+        let e = deferred_encoder(cfg, 1, sink_bank(PROGRAM), false, true)?
+        defer dispose(move e)
+        assert (try target(mut e)).is_err()
+        assert e.pool.live() == 0
+    }
+
+    let st = std.sync.Shared.new_mutex(RecSpyState {})
+    defer std.sync.Shared.release_mutex(move st)
+    let issuer = codec.VideoSession.Issuer.next()
+    provide { Host.Disabled, RecSpySurfaces(st), RecSpyVideo(st, issuer), RecSpyCodecs(st), reactor.Reactor.Sim(reactor.Faults {}) } {
+        provide { RecSpyHost(st) } {
+            let io = reactor.Reactor.open(reactor.Config {})?
+            defer reactor.Reactor.close(move io)
+            let cf = std.sync.Shared.new_mutex(CoverFrames {})
+            defer std.sync.Shared.release_mutex(move cf)
+            let b = bridge(io.waker(), cf)?
+            defer release_bridge(move b)
+            let route = Router { hub: codec.hub.Hub.new(), audio: Set.new(), program: true }
+            let rate = mediatime.Rate.new(30, 1)?
+            let cfg = codec.VideoConfig.h264(320, 180, rate)
+            let sid = subscribe(mut route, cfg, PROGRAM)?
+            let encs: Vec<Encoder> = [deferred_encoder(cfg, sid, sink_bank(PROGRAM), false, true)?]
+            defer Vec.drain_with(move encs) { move enc => dispose(move enc) }
+            materialize_encoder(mut encs[0])?
+            assert !encs[0].deferred && encs[0].video.is_some() && encs[0].rec.reopen_tag == 2u32
+            encs[0].hw_dirty = false
+            encs[0].rec.need_session_idr = true
+            encs[0].rec.revive_deadline = 123
+
+            // Simulate a pinned slot (neither in pending nor inflight).
+            let pinned = encs[0].pool.acquire() ?? fail fault("acquire")
+            redefer_encoder(mut encs[0])
+            assert !encs[0].deferred && encs[0].video.is_none() && (encs[0].rec.phase is .Dead)
+            assert encs[0].rec.reopen_tag == 2u32 && encs[0].hw_dirty && !encs[0].rec.need_session_idr && encs[0].rec.revive_deadline == 0
+            assert encs[0].pool.live() == 1 && !encoder_accepts_target(encs[0])
+
+            // Next start's begin_take_recovery revives the .Dead sessionless slot.
+            let rs = RecoveryState {}
+            let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"T","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"b","kind":"test_pattern"}],"scenes":[{"id":"m","items":[{"source":"b"}]}]}"#)?
+            let d = Demand { running: true, record: true, epoch: 3 }
+            begin_take_recovery(b, mut rs, mut encs, [], setup, route, 2, false, d)
+            assert encs[0].video.is_some() && (encs[0].rec.phase is .AwaitingKey)
+            assert encs[0].bp.force_next && encs[0].rec.need_session_idr && encoder_accepts_target(encs[0])
+            assert (st.with_mutex { x => x.reopens == 1 && x.last_tag == 2u32 && x.open_now == 1 })
+            let next_t = target(mut encs[0])?
+            assert encs[0].pool.live() == 2
+
+            // Once all slots return, redefer_encoder resets every recovery field cleanly.
+            let _ = encs[0].pool.release(next_t.target_token) ?? false
+            let _ = encs[0].pool.release(pinned) ?? false
+            encs[0].rec.revive_deadline = 99
+            encs[0].rec.session_recovered_at = 77
+            encs[0].rec.config_mismatch = true
+            encs[0].rec.last_header = [1u8, 2u8]
+            encs[0].rec.first_attempt_slot = .Some(3u64)
+            encs[0].rec.first_attempt_epoch = 4
+            redefer_encoder(mut encs[0])
+            assert encs[0].deferred && encs[0].video.is_none() && (encs[0].rec.phase is .Healthy)
+            assert !encs[0].rec.need_session_idr && encs[0].rec.revive_deadline == 0
+            assert encs[0].rec.session_recovered_at == 0 && !encs[0].rec.config_mismatch
+            assert encs[0].rec.last_header.is_empty() && encs[0].rec.pinned_header.is_empty()
+            assert encs[0].rec.first_attempt_slot.is_none() && encs[0].rec.first_attempt_epoch == 0
+            assert encs[0].rec.reopen_tag == 0 && encs[0].hw_dirty
+        }
+    }
+}

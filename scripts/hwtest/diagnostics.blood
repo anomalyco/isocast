@@ -192,6 +192,80 @@ priv fn clean_pci_label(raw: str, seeds: [str], cap: u64) -> str {
     if safe.is_empty() { "no message" } else { safe }
 }
 
+priv fn json_log_detail(row: std.json.Value) -> (str, str) {
+    let level = text(row, "level")
+    let msg = text(row, "message").trim()
+    let fields = field(row, "fields")
+    let err = text(fields, "error_message").trim()
+    if err.is_empty() { err = text(fields, "error").trim() }
+    if err.is_empty() { err = text(fields, "reason").trim() }
+    if err.is_empty() && field(fields, "reason").as_u64() is .Some(code) { err = "reason=$code" }
+    let rc = text(fields, "reason_code").trim().replace("_", "-")
+    let line = if !err.is_empty() && !msg.contains(err) { "$msg: $err" } else { msg }
+    if !rc.is_empty() && !line.contains(rc) { line = "$line ($rc)" }
+    (level, line)
+}
+
+priv fn is_stop_log(line: str) -> bool {
+    let lower = std.text.ascii_lower_str(line)
+    lower.contains("stopped early") || lower.contains("storage cannot keep up") ||
+        lower.contains("free space limit") || lower.contains("output retired") ||
+        lower.contains("emergency stop")
+}
+
+priv fn stderr_error_line(raw: str) -> str {
+    let line = raw.trim()
+    for prefix in ["media: ", "writer: ", "isocastd: emergency stop: "] {
+        let rest = (line.strip_prefix(prefix) ?? "").trim()
+        if !rest.is_empty() { return rest }
+    }
+    ""
+}
+
+priv fn filter_log_segments(raw: [str]) -> Vec<str> {
+    let names: Vec<str> = []
+    for name in raw {
+        if !name.ends_with(".jsonl") || name.contains("-developer-") { continue }
+        names.push(name.clone())
+    }
+    names.sort_by { a, b => a.cmp(b) }
+    names
+}
+
+priv fn sorted_log_segments(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(folder) ?? return []
+    let raw: Vec<str> = []
+    for item in entries { raw.push(item.name.clone()) }
+    filter_log_segments(raw.view_of())
+}
+
+priv fn log_error_reason(r: Run) -> str needs { std.sys.Fs } {
+    let folder = path(r.dir, "test.logs")
+    let daemon = ""
+    let native = ""
+    for name in sorted_log_segments(folder) {
+        let file = path(folder, name)
+        let stat = std.sys.Fs.lstat(file) ?? continue
+        if !(stat.kind is .File) || stat.len > 8388608 { continue }
+        let raw = std.sys.Fs.read_text(file) ?? continue
+        let lines = raw.split("\n")
+        let is_native = name.contains("-native-")
+        for i in lines.len().saturating_sub(80)..lines.len() {
+            let row = std.json.Value.parse(lines[i]) ?? continue
+            if is_native {
+                let rest = stderr_error_line(text(row, "message"))
+                if !rest.is_empty() { native = clean(rest, r.seeds, 180) }
+            } else {
+                let (level, line) = json_log_detail(row)
+                if !line.is_empty() && (level == "error" || is_stop_log(line)) {
+                    daemon = clean(line, r.seeds, 180)
+                }
+            }
+        }
+    }
+    if !daemon.is_empty() { daemon } else { native }
+}
+
 priv fn log_lines(r: Run, filename: str, kind: str, json: bool, unfiltered: bool, limit: u64, maps_leaf: str) -> str needs { std.sys.Fs } {
     let stat = std.sys.Fs.lstat(filename) ?? return ""
     if !(stat.kind is .File) || stat.len > 8388608 { return "" }
@@ -201,23 +275,18 @@ priv fn log_lines(r: Run, filename: str, kind: str, json: bool, unfiltered: bool
     let tail: Vec<str> = []
     let saw_crash = false
     for i in lines.len().saturating_sub(120)..lines.len() {
-        let line = if json {
+        let (level, line) = if json {
             let row = std.json.Value.parse(lines[i]) ?? continue
-            let msg = text(row, "message")
-            let fields = field(row, "fields")
-            let err = text(fields, "error_message")
-            let why = if !err.is_empty() { err }
-                else if msg.starts_with("video encoder") { text(fields, "reason") }
-                else { "" }
-            if !why.is_empty() && !msg.contains(why) { "$msg: $why" } else { msg }
-        } else { lines[i].trim() }
+            json_log_detail(row)
+        } else { ("", lines[i].trim()) }
         if line.is_empty() { continue }
         decoded.push(line.clone())
         if line.trim().starts_with("blood crash:") || line.trim() == "backtrace:" { saw_crash = true }
         if is_bt_noise(line) { continue }
-        if !unfiltered && diagnostic(line) == "unclassified" { continue }
+        let keep = unfiltered || level == "error" || is_stop_log(line) || diagnostic(line) != "unclassified"
+        if !keep { continue }
         let detail = clean(line, r.seeds, 160)
-        if !tail.contains(detail) { tail.push(detail.clone()) }
+        if !tail.contains(detail) { tail.push(detail) }
     }
     let out = ""
     for i in tail.len().saturating_sub(limit)..tail.len() { out.push("    $kind: ${tail[i]}\n") }
@@ -341,6 +410,27 @@ priv fn format_vaapi_driver(raw: str) -> str {
     }
     if s.starts_with("VAAPI NVDEC driver") { return "nvidia-nvdec" }
     ""
+}
+
+// Strictly allowlisted missing-driver hints from vaapi-smoke (codec.vaapi.missing_driver_hint).
+priv fn format_vaapi_hint(raw: str) -> str {
+    let s = raw.trim()
+    match s {
+        "Install intel-media-driver from RPM Fusion nonfree" |
+        "Install libva-intel-driver from RPM Fusion" |
+        "Install mesa-va-drivers-freeworld from RPM Fusion" |
+        "Install intel-media-driver" |
+        "Install intel-vaapi-driver" |
+        "Install Mesa-libva from Packman" |
+        "Install libva-intel-driver" |
+        "Install mesa" |
+        "Install intel-media-va-driver-non-free (non-free)" |
+        "Install i965-va-driver-shaders (non-free)" |
+        "Install intel-media-va-driver-non-free (multiverse)" |
+        "Install i965-va-driver-shaders (multiverse)" |
+        "Install mesa-va-drivers" => s.clone(),
+        _ => "",
+    }
 }
 
 // Brief, strictly numeric per-frame stage summary from vaapi-smoke results.
@@ -534,20 +624,19 @@ priv fn notes(r: Run, problem: str) -> str needs { std.sys.Fs } {
     if device(r.name) { return out }
     if r.name == "vaapi" { out.push(vaapi_log(r)) }
     let exited = problem.starts_with("daemon exited")
-    let limit = if exited { 5u64 } else { 2u64 }
+    let early = problem.starts_with("recording stopped early") || problem.starts_with("recording:")
+    let limit = if exited || early { 5u64 } else { 2u64 }
     out.push(log_lines(r, path(r.dir, "stderr.log"), "daemon", false, exited, limit, "maps.txt"))
     let folder = path(r.dir, "test.logs")
-    let entries = std.sys.Fs.list(folder) ?? return out
     let native = ""
     let daemon = ""
-    for item in entries {
-        if !item.name.ends_with(".jsonl") { continue }
-        if item.name.contains("-native-") {
-            let lines = log_lines(r, path(folder, item.name), "native", true, exited, limit, "maps.txt")
-            if !lines.is_empty() { native = lines.clone() }
+    for name in sorted_log_segments(folder) {
+        if name.contains("-native-") {
+            let lines = log_lines(r, path(folder, name), "native", true, exited, limit, "maps.txt")
+            if !lines.is_empty() { native = lines }
         } else {
-            let lines = log_lines(r, path(folder, item.name), "daemon", true, exited, limit, "")
-            if !lines.is_empty() { daemon = lines.clone() }
+            let lines = log_lines(r, path(folder, name), "daemon", true, exited, limit, "")
+            if !lines.is_empty() { daemon = lines }
         }
     }
     out.push(daemon)
