@@ -94,6 +94,7 @@ pub fn file_output(program: isocast.proto.Output, enc: std.json.Value) -> isocas
         }
         r.container = isocast.proto.text(enc, "container", if r.codec.starts_with("prores") { "mov" } else { program.container.clone() })
     }
+    r.bit_depth = isocast.proto.effective_bit_depth(r.codec, r.encoder, r.bit_depth)
     if r.codec.starts_with("prores") {
         if r.container != "mov" { fail isocast.proto.invalid("encoder.container: use mov for ProRes") }
         r.bit_depth = 10
@@ -112,6 +113,16 @@ pub fn file_output_for_source(program: isocast.proto.Output, iso_enc: std.json.V
     -> isocast.proto.Output fails { isocast.proto.RpcError } {
     let base_enc = if iso_enc.is_null() { isocast.proto.default_iso_encoder() } else { iso_enc.clone() }
     let r = file_output(program, base_enc)?
+    // Rust's IsoEncoder preserves an explicit recording.iso.encoder.bit_depth = 8
+    // even under hevc + quality = "incredible" (unlike program/canvas Encoder).
+    if !r.codec.starts_with("prores") && iso_enc.is_object() {
+        let iso_bd = isocast.proto.get(iso_enc, "bit_depth")
+        if !iso_bd.is_null() {
+            if isocast.proto.exact_bit_depth(iso_bd) is .Some(d) && (d == 8 || d == 10) {
+                r.bit_depth = d
+            }
+        }
+    }
     let enc = isocast.proto.get(src_row, "encoder")
     if enc.is_null() { return r }
     if !enc.is_object() { fail isocast.proto.invalid("encoder: expected an object") }
@@ -228,6 +239,41 @@ priv fn add_file(mut m: isocast.proto.Manifest, s: isocast.proto.Setup, devices:
         codec: format.codec.clone(), bit_depth: if format.codec.starts_with("prores") { 10 } else { format.bit_depth }, audio: tracks })
 }
 
+/// Clamp a configured recording output frame rate to the main canvas rate
+/// (preserving 0 so validation still rejects it).
+pub fn output_record_fps(fps: u32, main_fps: u32) -> u32 {
+    if fps == 0 { 0u32 } else if main_fps > 0 && fps > main_fps { main_fps } else { fps }
+}
+
+/// Effective recording frame rate for an ISO source. Browser ISOs always record
+/// at the main canvas rate, matching Rust (their `fps` field is the page render
+/// rate); other sources clamp rates above `main_fps` down to `main_fps`.
+pub fn iso_record_fps(src: isocast.proto.Source, main_fps: u32) -> u32 {
+    if src.kind == "browser" || ((src.kind is "srt" | "whip" | "rtmp" | "rtsp") && src.fps == 0) { main_fps } else { output_record_fps(src.fps, main_fps) }
+}
+
+priv fn clamped_fps_warnings(s: isocast.proto.Setup) -> Vec<str> {
+    let out: Vec<str> = []
+    let main_fps = s.canvas.fps
+    if main_fps == 0 { return out }
+    let r = s.recording
+    let ids = isocast.proto.strings(isocast.proto.get(r.iso, "sources"))
+    let on = isocast.proto.flag(r.iso, "enabled", false)
+    for src in s.sources {
+        if audio_only(src.kind) || src.kind == "browser" { continue }
+        if (src.iso || (on && ids.contains(src.id))) && src.fps > main_fps {
+            out.push("recording ${src.id}.fps: ${src.fps} fps exceeds canvas.fps ($main_fps); recording at $main_fps fps")
+        }
+    }
+    for extra in s.canvases {
+        let v = extra.recording
+        if v.is_object() && isocast.proto.flag(v, "enabled", true) && extra.fps > main_fps {
+            out.push("recording ${extra.id}-program.fps: ${extra.fps} fps exceeds canvas.fps ($main_fps); recording at $main_fps fps")
+        }
+    }
+    out
+}
+
 priv fn prepare(s: isocast.proto.Setup, id: str, folder: str, take: u64, tick: i64, ms: u64) -> Prepared fails { isocast.proto.RpcError } {
     prepare_with_devices(s, .Null, id, folder, take, tick, ms)?
 }
@@ -253,7 +299,7 @@ priv fn prepare_with_devices(s: isocast.proto.Setup, devices: std.json.Value, id
             }
             let src_row = if i < rows.len() { rows[i].clone() } else { std.json.Value.Null }
             let format = file_output_for_source(r, isocast.proto.get(r.iso, "encoder"), src_row)?
-            add_file(mut m, s, devices, src.id, "iso", src.width, src.height, src.fps, format, r.iso, isocast.proto.value(iso_tracks(s, src)))?
+            add_file(mut m, s, devices, src.id, "iso", src.width, src.height, iso_record_fps(src, s.canvas.fps), format, r.iso, isocast.proto.value(iso_tracks(s, src)))?
         }
     }
     for extra in s.canvases {
@@ -262,7 +308,7 @@ priv fn prepare_with_devices(s: isocast.proto.Setup, devices: std.json.Value, id
             let route_id = if isocast.proto.canvas_shares_main_audio(s, extra.id) { "program" } else { "${extra.id}-program" }
             let extra_audio = if has_prog_audio { isocast.proto.array([isocast.proto.string(route_id)]) } else { isocast.proto.array([]) }
             add_file(mut m, s, devices, "${extra.id}-program", "program", isocast.proto.dimension(v, "width", extra.width),
-                isocast.proto.dimension(v, "height", extra.height), extra.fps, file_output(r, isocast.proto.get(v, "encoder"))?, v, extra_audio)?
+                isocast.proto.dimension(v, "height", extra.height), output_record_fps(extra.fps, s.canvas.fps), file_output(r, isocast.proto.get(v, "encoder"))?, v, extra_audio)?
         }
     }
     if m.files.is_empty() { fail isocast.proto.invalid("recording: enable the program or at least one ISO") }
@@ -341,6 +387,7 @@ priv fn start(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller,
             start_warnings.push(w.clone())
         }
     }
+    for w in clamped_fps_warnings(setup) { start_warnings.push(w.clone()) }
     initial_scenes(mut first.manifest, c)
     for w in start_warnings {
         let _ = isocast.proto.push_manifest_warning(mut first.manifest, w)
@@ -468,7 +515,9 @@ priv fn complete(mut c: Controller, mut out: Outcome, report: Report, splitting:
     finalize(mut s, report, boundary, ms)
     let carry: Vec<isocast.proto.CoverSpan> = []
     if splitting {
-        let cut = if !s.manifest.files.is_empty() {
+        let cut = if report.cut_seconds is .Some(cs) {
+            cs
+        } else if !s.manifest.files.is_empty() && s.manifest.files[0].fps >= c.setup.canvas.fps {
             s.manifest.files[0].duration_seconds ?? (s.manifest.duration_seconds ?? 0.0)
         } else { s.manifest.duration_seconds ?? 0.0 }
         let (kept, next_covers) = split_covers(s.manifest.covers, cut)
@@ -685,6 +734,38 @@ test "per-source ISO bit_depth controls manifest bit_depth independently of reco
     let prores = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"display","id":"a","encoder":{"bit_depth":8}}],"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["a"],"encoder":{"codec":"prores422","container":"mov"}}}}"#)?
     let m4 = prepare(prores, "s4", "out", 1, 0, 0)?.manifest
     assert m4.files[1].source == "a" && m4.files[1].bit_depth == 10
+
+    // Gap 13 + B2: program and extra-canvas HEVC quality="incredible" promote explicit
+    // bit_depth=8 to 10; numeric quality=100, explicit recording.iso.encoder.bit_depth=8,
+    // and sources[].encoder.bit_depth=8 stay 8; omitted iso.encoder.bit_depth promotes to 10.
+    let inc_all = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":60},"vertical":{"width":360,"height":640,"fps":30,"recording":{"encoder":{"codec":"hevc","quality":"incredible","bit_depth":8}}},"canvases":[{"id":"sq","width":360,"height":360,"fps":30,"recording":{"encoder":{"codec":"hevc","quality":100,"bit_depth":8}}}],"sources":[{"kind":"display","id":"a","encoder":{"bit_depth":8}},{"kind":"camera","id":"b","fps":30}],"recording":{"folder":"out","program":{"encoder":{"codec":"hevc","quality":"incredible","bit_depth":8}},"iso":{"enabled":true,"sources":["a","b"],"encoder":{"codec":"hevc","quality":"incredible","bit_depth":8}}}}"#)?
+    let m5 = prepare(inc_all, "s5", "out", 1, 0, 0)?.manifest
+    assert m5.files[0].source == "program" && m5.files[0].bit_depth == 10 && m5.files[0].fps == 60
+    assert m5.files[1].source == "a" && m5.files[1].bit_depth == 8
+    assert m5.files[2].source == "b" && m5.files[2].bit_depth == 8 && m5.files[2].fps == 30
+    assert m5.files[3].source == "vertical-program" && m5.files[3].bit_depth == 10 && m5.files[3].fps == 30
+    assert m5.files[4].source == "sq-program" && m5.files[4].bit_depth == 8 && m5.files[4].fps == 30
+    assert isocast.proto.iso_source_bit_depth(inc_all, "a") == 8
+    assert isocast.proto.iso_source_bit_depth(inc_all, "b") == 8
+
+    let inc_iso_omit = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":60},"sources":[{"kind":"display","id":"a","encoder":{"bit_depth":8}},{"kind":"camera","id":"b","fps":30}],"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["a","b"],"encoder":{"codec":"hevc","quality":"incredible"}}}}"#)?
+    let m5b = prepare(inc_iso_omit, "s5b", "out", 1, 0, 0)?.manifest
+    assert m5b.files[1].source == "a" && m5b.files[1].bit_depth == 8
+    assert m5b.files[2].source == "b" && m5b.files[2].bit_depth == 10
+    assert isocast.proto.iso_source_bit_depth(inc_iso_omit, "a") == 8
+    assert isocast.proto.iso_source_bit_depth(inc_iso_omit, "b") == 10
+
+    // Browser ISOs record at canvas.fps with no warning; other outputs above canvas.fps clamp and warn.
+    let clamp_s = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"vertical":{"width":360,"height":640,"fps":60,"recording":{"encoder":{"codec":"h264"}}},"sources":[{"kind":"browser","id":"web","url":"about:blank","fps":60},{"kind":"test_pattern","id":"tp","fps":60}],"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["web","tp"]}}}"#)?
+    let mc = prepare(clamp_s, "sc", "out", 1, 0, 0)?.manifest
+    assert mc.files[1].source == "web" && mc.files[1].fps == 30
+    assert mc.files[2].source == "tp" && mc.files[2].fps == 30
+    assert mc.files[3].source == "vertical-program" && mc.files[3].fps == 30
+    let cw = clamped_fps_warnings(clamp_s)
+    assert cw.len() == 2 && cw[0].contains("tp.fps") && cw[1].contains("vertical-program.fps")
+    let web60 = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":60},"sources":[{"kind":"browser","id":"web","url":"about:blank","fps":30}],"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["web"]}}}"#)?
+    assert prepare(web60, "sw", "out", 1, 0, 0)?.manifest.files[1].fps == 60
+    assert clamped_fps_warnings(web60).is_empty()
 
     let bad_h264 = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"kind":"display","id":"a","encoder":{"bit_depth":10}}],"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}},"iso":{"enabled":true,"sources":["a"],"encoder":{"codec":"h264"}}}}"#)?
     assert (try prepare(bad_h264, "s5", "out", 1, 0, 0)).is_err()

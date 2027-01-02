@@ -4,7 +4,7 @@ priv struct PendingVideo { slot: u64, key: bool, data: Vec<u8> }
 
 priv struct Mux {
     head: u64 = 0, pictures: u64 = 0, committed: u64 = 0, tracks: u64,
-    video: codec.VideoCodec = .H264, hold_video: bool = false,
+    video: codec.VideoCodec = .H264, hold_video: bool = false, tail_hold: u64 = 0,
     matroska: Option<mkv.Writer> = .None,
     movie: Option<mp4.Movie> = .None, header: Vec<u8> = [], payload: Vec<Vec<u8>> = [],
     ops: Vec<mp4.IoOp> = [], frames: u64 = 0, samples: u64 = 0, delay: u64 = 0,
@@ -122,8 +122,15 @@ priv fn available(m: Mux) -> u64 {
 }
 
 priv fn catch_up(mut s: Sink, final: bool) needs { mediaio.Storage } fails { Fault } {
+    let end = samples(s.mux.frames, s.format.fps)
+    // Hold back the < 1 output-frame overhang on slower outputs until
+    // finalize_sink_at knows the exact main-canvas stop/split sample.
+    let safe = if !final { end.saturating_sub(s.mux.tail_hold) } else { end }
+    catch_up_to(mut s, final, safe+s.mux.delay)?
+}
+
+priv fn catch_up_to(mut s: Sink, final: bool, end: u64) needs { mediaio.Storage } fails { Fault } {
     if s.mux.tracks == 0 { s.mux.samples = samples(s.mux.frames, s.format.fps); s.mux.committed = s.mux.samples; return }
-    let end = samples(s.mux.frames, s.format.fps)+s.mux.delay
     while (s.mux.movie.is_some() || s.mux.matroska.is_some()) && s.mux.samples < end {
         let n = std.num.min(1024u64, end-s.mux.samples)
         if n < 1024 && !final { break }
@@ -200,7 +207,7 @@ priv fn drain_video_queued(mut s: Sink, final: bool) needs { mediaio.Storage, Ho
         }
         let .Some(item) = s.mux.video_queued.pop_front() else { break }
         commit_video(mut s, item.slot, item.key, move item.data)?
-        catch_up(mut s, false)?
+        if !final { catch_up(mut s, false)? }
     }
 }
 
@@ -232,8 +239,19 @@ priv fn accept_sample(mut s: Sink, p: Sample, move data: Vec<u8>)
 }
 
 priv fn finalize_sink(mut s: Sink) needs { mediaio.Storage, Host } fails { Fault } {
+    finalize_sink_at(mut s, .None)?
+}
+
+priv fn finalize_sink_at(mut s: Sink, take_samples: Option<u64>) needs { mediaio.Storage, Host } fails { Fault } {
     drain_video_queued(mut s, true)?
-    catch_up(mut s, true)?
+    let video_end = samples(s.mux.frames, s.format.fps)
+    let hi = video_end + s.mux.delay
+    // A lower-fps output's last frame may extend < 1 output frame past the
+    // main-canvas stop/split sample; cap its final audio at the take's audio end.
+    let lo = if s.mux.tracks != 0 && take_samples is .Some(te) {
+        std.num.min(video_end, te.saturating_sub(samples(s.mux.head, s.format.fps))) + s.mux.delay
+    } else { hi }
+    catch_up_to(mut s, true, lo)?
     if s.mux.matroska.take() is .Some(w) {
         let ops: Vec<mkv.IoOp> = []
         w.finalize(mut ops) catch { err => fail fault("MKV ${err.field}: ${err.reason}") }
@@ -243,10 +261,10 @@ priv fn finalize_sink(mut s: Sink) needs { mediaio.Storage, Host } fails { Fault
         movie.finalize(mut s.mux.ops) ?? fail fault("MP4 finalize")
     }
     publish_ops(mut s)?
-    if s.mux.samples != samples(s.mux.frames, s.format.fps)+s.mux.delay { fail fault("incomplete audio") }
+    if s.mux.samples < lo || s.mux.samples > hi { fail fault("incomplete audio") }
 }
 
-priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64, audio: bool, sizes: [(u32, u32); 18], video: codec.VideoCodec, mut headers: Vec<Vec<u8>>)
+priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64, audio: bool, sizes: [(u32, u32); 18], main_fps: u32, video: codec.VideoCodec, mut headers: Vec<Vec<u8>>)
     needs { std.sys.Fs, mediaio.Storage, Host, reactor.Reactor } fails { Fault } {
     let d = b.desired.with { mut v => v.clone() }
     let identify = cfg.os == "linux" && cfg.hwtest == "encoder"
@@ -301,6 +319,9 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
             }
         }
         s.mux.hold_video = s.mux.tracks != 0
+        if main_fps > 0 && s.format.fps > 0 && s.format.fps < main_fps {
+            s.mux.tail_hold = (samples(1, s.format.fps) + 1).saturating_sub(samples(1, main_fps))
+        }
         sinks.push_linear(move s)
     }
     let iso_done = false
@@ -370,7 +391,9 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
                     if primary && sinks[i].format.kind == "iso" && sinks[i].mux.frames == 0 && sinks[i].mux.video_queued.is_empty() {
                         sinks[i].sealed = true
                     } else {
-                        finalize_sink(mut sinks[i])?
+                        let eff_main = if main_fps > 0 { main_fps } else { sinks[0].format.fps }
+                        let cap: Option<u64> = if sinks[i].format.fps < eff_main { .Some(samples(frames, eff_main)) } else { .None }
+                        finalize_sink_at(mut sinks[i], cap)?
                     }
                 }
                 rows[i] = counts(sinks[i])
@@ -398,7 +421,8 @@ priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64
             for i in 0..sinks.len() {
                 let fps = sinks[i].format.fps.to_u64()
                 let seen = pending_frames(sinks[i])
-                let gap = frames.saturating_sub(seen+sinks[i].mux.head)
+                let eff_main = if main_fps > 0 { main_fps } else { sinks[0].format.fps }
+                let gap = output_slots_for(frames, sinks[i].format.fps, eff_main).saturating_sub(seen+sinks[i].mux.head)
                 if !sinks[i].sealed && sinks[i].format.kind == "iso" && !iso_done {
                     if failed == i+1 { sinks[i].reason = 1 }
                     if pending && gap > fps { sinks[i].reason = 2 }
@@ -486,8 +510,8 @@ priv fn writer(b: Bridge, video: codec.VideoCodec, cfg: Settings)
     let headers: Vec<Vec<u8>> = []
     for _ in 0..MAX_FILES { headers.push([]) }
     while (try b.disk.recv()) is .Ok(msg) {
-        if msg is .Begin { take, delay, reserve, audio, sizes } {
-            if (try write_take(b, cfg, take, delay, reserve, audio, sizes, video, mut headers)) is .Err(e) {
+        if msg is .Begin { take, delay, reserve, audio, sizes, main_fps } {
+            if (try write_take(b, cfg, take, delay, reserve, audio, sizes, main_fps, video, mut headers)) is .Err(e) {
                 std.sys.Stdio.eprintln("writer: ${redact.scrub(e.message)}")
                 if e.message != "writer stopped" { notice(b, failure(e.message, true)) }
             }
