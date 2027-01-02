@@ -189,6 +189,8 @@ static void terminate(int sig) {
     errno = saved;
 }
 
+extern void iso_app_checkin(void);
+
 bool iso_signals(const char *path, size_t len) {
     struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_len = sizeof addr};
     if (len >= sizeof addr.sun_path || memchr(path, 0, len)) return false;
@@ -203,6 +205,7 @@ bool iso_signals(const char *path, size_t len) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGINT, terminate);
     signal(SIGTERM, terminate);
+    iso_app_checkin();
     return true;
 }
 
