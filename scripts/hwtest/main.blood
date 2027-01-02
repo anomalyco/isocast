@@ -63,6 +63,14 @@ priv fn push_linux_runtime_env(mut env: Vec<str>) needs { std.sys.Env, std.sys.F
                 if !filtered.is_empty() { env.push("$key=$filtered") }
             }
         }
+        if !(env.any { e => e.starts_with("LIBVA_DRIVERS_PATH=") }) &&
+            (try std.sys.Fs.lstat("/run/opengl-driver/lib/dri")).is_ok() {
+            env.push("LIBVA_DRIVERS_PATH=/run/opengl-driver/lib/dri")
+        }
+        if !(env.any { e => e.starts_with("FONTCONFIG_FILE=") }) &&
+            (try std.sys.Fs.lstat("/etc/fonts/fonts.conf")).is_ok() {
+            env.push("FONTCONFIG_FILE=/etc/fonts/fonts.conf")
+        }
     }
 }
 priv struct Run {
@@ -473,16 +481,24 @@ priv fn check_recording(r: Run, watch: std.sys.SignalWatcher) -> std.json.Value
     st
 }
 
-priv fn wait_recording(r: Run, watch: std.sys.SignalWatcher, ms: u64)
+priv fn wait_recording_sampled(r: Run, watch: std.sys.SignalWatcher, ms: u64) -> Vec<u64>
     needs { std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Clock } fails { Problem } {
+    let samples: Vec<u64> = []
     let until = std.sys.Clock.now() + ms*1000000
     loop {
         let now = std.sys.Clock.now()
         if now >= until { break }
         let left_ms = (until - now + 999999) / 1000000
         wait_ms(watch, std.num.min(left_ms, 1000u64))?
-        let _ = check_recording(r, watch)?
+        let st = check_recording(r, watch)?
+        samples.push(sample_drops(st))
     }
+    samples
+}
+
+priv fn wait_recording(r: Run, watch: std.sys.SignalWatcher, ms: u64)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Clock } fails { Problem } {
+    let _ = wait_recording_sampled(r, watch, ms)?
 }
 
 // A failed stream/replay encoder open is isolated from recording start
@@ -575,9 +591,10 @@ priv fn recovery(r: Run, watch: std.sys.SignalWatcher) -> Verdict
     ok_verdict("killed, restarted, recovered; ${take.detail}")
 }
 
-priv fn run_recording(r: Run, watch: std.sys.SignalWatcher) -> (str, std.json.Value, std.json.Value)
+priv fn run_recording(r: Run, watch: std.sys.SignalWatcher) -> (str, std.json.Value, std.json.Value, Vec<u64>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Problem } {
     let note = ""
+    let samples: Vec<u64> = []
     let duration = if r.short { 2500u64 } else if r.name.starts_with("prores") { 6000u64 }
         else if r.name == "iso" || r.name == "h264" { 30000u64 } else { 18000u64 }
     if r.name == "audio" {
@@ -615,10 +632,11 @@ priv fn run_recording(r: Run, watch: std.sys.SignalWatcher) -> (str, std.json.Va
         wait_recording(r, watch, if r.short { 1500 } else { 4000 })?
         note = scene_check(r, watch)?
         wait_recording(r, watch, if r.short { 900 } else if r.name == "composite" { 26000 } else if r.name == "cover" { 12000 } else { 8000 })?
-    } else { wait_recording(r, watch, duration)? }
+    } else if codec_check(r.name) { samples = wait_recording_sampled(r, watch, duration)? }
+    else { wait_recording(r, watch, duration)? }
     let current = check_recording(r, watch)?
     let stopped = call(r, watch, "stop")?
-    (note, current, stopped)
+    (note, current, stopped, samples)
 }
 
 priv fn execute_check(r: Run, watch: std.sys.SignalWatcher) -> Verdict
@@ -640,8 +658,10 @@ priv fn execute_check(r: Run, watch: std.sys.SignalWatcher) -> Verdict
             if text(check, "status") == "warning" { warnings += 1 }
         }
         if !problems.is_empty() { fail .Failed(std.text.join(problems, "; ")) }
+        let warn_names = doctor_warning_names(doctor)
+        let warn_note = if !warn_names.is_empty() { " (${std.text.join(warn_names, ", ")})" } else { "" }
         let hw = if rows(field(field(doctor, "machine"), "hardware_encoders")).is_empty() { "; no hardware reported" } else { "" }
-        return ok_verdict("${checks.len()} checks; warnings: $warnings$hw")
+        return ok_verdict("${checks.len()} checks; warnings: $warnings$warn_note$hw")
     }
     if r.name == "encoders" {
         let opts = rows(call(r, watch, "encoder_options")?)
@@ -658,7 +678,7 @@ priv fn execute_check(r: Run, watch: std.sys.SignalWatcher) -> Verdict
     }
     let _ = call(r, watch, "start")?
     check_cisco_log(r)?
-    let (note, current, stopped) = match try run_recording(r, watch) {
+    let (note, current, stopped, samples) = match try run_recording(r, watch) {
         .Ok(res) => res,
         .Err(e) => fail prefer_engine_error(r, watch, move e),
     }
@@ -679,16 +699,28 @@ priv fn execute_check(r: Run, watch: std.sys.SignalWatcher) -> Verdict
         let cpu = if field(current, "cpu_percent").as_f64() is .Some(n) { "${(n*10.0).to_u64()/10}.${(n*10.0).to_u64()%10}% CPU" } else { "CPU n/a" }
         let be = backend(r)?
         let sw_fallback = false
+        let man: std.json.Value = if take.slow || (win() && (be == "MF software" || be == "OpenH264")) {
+            read_json(text(stopped, "manifest")) ?? std.json.Value.Null
+        } else { std.json.Value.Null }
+        let fs = rows(field(man, "files"))
         if win() && (be == "MF software" || be == "OpenH264") {
-            let man = read_json(text(stopped, "manifest")) ?? .Null
-            let fs = rows(field(man, "files"))
             let why = if !fs.is_empty() { text(field(fs[0], "encoder"), "reason") } else { "" }
             if !why.is_empty() {
                 be = "$be (fell back from hardware: ${clean_fallback_reason(why, r.seeds, 220)})"
                 sw_fallback = true
             }
         }
-        return Verdict { detail: "$be; $cpu; ${take.detail}", slow: take.slow, sw_fallback }
+        let extra = if take.slow && !fs.is_empty() {
+            let after_res = try call(r, watch, "status")
+            if after_res is .Err(.Interrupted) { fail .Interrupted }
+            let after = if after_res is .Ok(st) { st } else { std.json.Value.Null }
+            let doc_res = try call(r, watch, "doctor")
+            if doc_res is .Err(.Interrupted) { fail .Interrupted }
+            let doc_warns: Vec<str> = if doc_res is .Ok(doc) { doctor_warning_names(doc) } else { [] }
+            let facts = format_slow_facts(fs[0], pick_metrics(current, after), samples.view_of(), doc_warns)
+            if facts.is_empty() { "" } else { "; $facts" }
+        } else { "" }
+        return Verdict { detail: "$be; $cpu; ${take.detail}$extra", slow: take.slow, sw_fallback }
     }
     let detail = if note.is_empty() { take.detail } else { "$note; ${take.detail}" }
     Verdict { detail, slow: take.slow }

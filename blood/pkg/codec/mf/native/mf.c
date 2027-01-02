@@ -520,10 +520,10 @@ static bool controls(Session *s) {
         set_value(s, &CODECAPI_AVEncH264CABACEnable, baseline ? 0 : 1, true);
     }
     set_value(s, &CODECAPI_AVEncCommonQualityVsSpeed, c.speed, false);
-    if (c.low_latency) {
-        set_value(s, &CODECAPI_AVEncCommonLowLatency, 1, true);
-        set_value(s, &CODECAPI_AVLowLatencyMode, 1, true);
-    }
+    /* Match Rust mf.rs: set CODECAPI_AVLowLatencyMode only. Setting
+     * CODECAPI_AVEncCommonLowLatency as well clamps some AMD MFTs to 1
+     * input credit, preventing pipelining at 60 fps. */
+    if (c.low_latency) set_value(s, &CODECAPI_AVLowLatencyMode, 1, true);
     return true;
 }
 
@@ -566,7 +566,8 @@ static bool configure_type(Session *s, bool output, bool force_bitrate) {
             uint32_t profile = c.profile;
             if (c.codec == HEVC && !profile)
                 profile = ten ? eAVEncH265VProfile_Main_420_10 : eAVEncH265VProfile_Main_420_8;
-            omit_bitrate = !force_bitrate && c.codec == HEVC && c.mode == eAVEncCommonRateControlMode_Quality;
+            omit_bitrate = !force_bitrate && (c.codec == AVC || c.codec == HEVC) &&
+                           c.mode == eAVEncCommonRateControlMode_Quality;
             if (!omit_bitrate) { ATTR(AVG_BITRATE, c.kbps * 1000); }
             if (profile) { ATTR(MPEG2_PROFILE, profile); }
             if (c.level) { ATTR(MPEG2_LEVEL, c.level); }
@@ -839,12 +840,12 @@ static int attach(Session *s, uint64_t id, int only_hw) {
                 }
             }
             bool prev_br = s->need_bitrate;
-            bool retry_br = !prev_br && s->cfg.codec == HEVC &&
+            bool retry_br = !prev_br && (s->cfg.codec == AVC || s->cfg.codec == HEVC) &&
                             s->cfg.mode == eAVEncCommonRateControlMode_Quality;
             uint32_t first_ms = retry_br ? FIRST_CREDIT_MS / 2 : FIRST_CREDIT_MS;
             int crc = configure(s, items[j], hw != 0, true, prev_br, first_ms, id);
             if (crc == BUSY && retry_br && !s->need_bitrate) {
-                /* Some HEVC MFTs accept Quality output without MF_MT_AVG_BITRATE
+                /* Some MFTs accept Quality output without MF_MT_AVG_BITRATE
                  * yet never post a first input credit; retry once with it. */
                 detach(s);
                 crc = configure(s, items[j], hw != 0, true, true, FIRST_CREDIT_MS - first_ms, id);

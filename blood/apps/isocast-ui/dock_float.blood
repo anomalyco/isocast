@@ -1,0 +1,819 @@
+/// In-window floating docks, dock header drag/context menus, the movable
+/// Transition popover, and the Scenes list/grid view choice.
+namespace isocast_ui
+
+pub const FLOAT_MIN_W: f32 = 220.0
+pub const FLOAT_MIN_H: f32 = 160.0
+priv const FLOAT_MAX_W: f32 = 2000.0
+priv const FLOAT_MAX_H: f32 = 1600.0
+priv const FLOAT_MARGIN: f32 = 8.0
+priv const FLOAT_GRIP: f32 = 12.0
+
+/// How the Scenes dock displays scenes. Auto keeps the width-based rule.
+@derive(Copy, Eq, Show) pub enum SceneView { Auto, List, Grid }
+
+/// Where releasing a dragged dock tab or header puts it.
+@derive(Copy, Eq) pub enum DropSpot { None, Tile(Target), Float { x: f32, y: f32 } }
+
+/// Whether `d` is currently floating inside the open layout.
+pub fn Model.is_floating(m: Model, d: Dock) -> bool {
+    m.desk.layouts[m.desk.at].floats.any { f => f.dock == d }
+}
+
+/// Whether `d` is present in the open layout, tiled or floating.
+pub fn Model.has_dock(m: Model, d: Dock) -> bool {
+    m.desk.layouts[m.desk.at].tree.has(d) || m.is_floating(d)
+}
+
+/// Whether `d` is visible right now in the open layout, tiled or floating.
+pub fn Model.shows_dock(m: Model, d: Dock) -> bool {
+    m.desk.layouts[m.desk.at].tree.shows(d) || m.is_floating(d)
+}
+
+/// Video monitors stay tiled because their native layers, feeds and canvas
+/// tools bind to the tiled desk; the last tiled dock also stays so the desk is
+/// never empty.
+pub fn can_float_dock(t: Tree, d: Dock) -> bool {
+    if d.is_video() { return false }
+    if t.has(d) && t.order().len() == 1 && t.nodes[t.root].docks.len() == 1 { return false }
+    true
+}
+
+priv fn can_close_dock(m: Model, d: Dock) -> bool {
+    if m.is_floating(d) { return true }
+    let t = m.desk.layouts[m.desk.at].tree
+    t.has(d) && !(t.order().len() == 1 && t.nodes[t.root].docks.len() == 1)
+}
+
+priv fn float_default_size(d: Dock) -> (f32, f32) {
+    match d {
+        .Chat => (300.0, 360.0)
+        .Mixer => (360.0, 260.0)
+        .Scenes | .Sources => (260.0, 300.0)
+        .Controls => (260.0, 240.0)
+        .Slides => (340.0, 300.0)
+        _ => (300.0, 280.0)
+    }
+}
+
+priv fn desk_bounds(m: Model, vp: ui.Size) -> (f32, f32) {
+    let side_w = if m.sheet is .None { m.side() } else { 0.0 }
+    (std.num.max(vp.w - side_w, 1.0), std.num.max(vp.h - frame_chrome(m) - board_strips_h(m, vp.h), 1.0))
+}
+
+/// Clamps a floating dock's rectangle inside a desk of `wide` by `tall`.
+pub fn clamp_float(f: FloatDock, wide: f32, tall: f32) -> FloatDock {
+    let max_w = std.num.max(wide - 2.0 * FLOAT_MARGIN, FLOAT_MIN_W)
+    let max_h = std.num.max(tall - 2.0 * FLOAT_MARGIN, FLOAT_MIN_H)
+    let w = std.num.clamp(f.w, FLOAT_MIN_W, max_w).round()
+    let h = std.num.clamp(f.h, FLOAT_MIN_H, max_h).round()
+    let x = std.num.clamp(f.x, FLOAT_MARGIN, std.num.max(wide - w - FLOAT_MARGIN, FLOAT_MARGIN)).round()
+    let y = std.num.clamp(f.y, FLOAT_MARGIN, std.num.max(tall - h - FLOAT_MARGIN, FLOAT_MARGIN)).round()
+    FloatDock { dock: f.dock, x, y, w, h }
+}
+
+/// Whether `d` dropped at desk-local `(x, y)` tiles, floats, or stays put.
+/// Dropping a non-video dock outside the desk (including past the window edge)
+/// or onto the open center of a video-only pane floats it instead of dropping
+/// it back or hiding the live picture under a tab.
+pub fn dock_drop_spot(t: Tree, panes: [Pane], d: Dock, x: f32, y: f32, wide: f32, tall: f32, widths: [f32]) -> DropSpot {
+    let (fw, fh) = float_default_size(d)
+    let outside = x < 0.0 || x >= wide || y < 0.0 || y >= tall
+    if outside {
+        if !can_float_dock(t, d) { return .None }
+        let r = clamp_float(FloatDock { dock: d, x: x - fw * 0.5, y: y - TABS * 0.5, w: fw, h: fh }, wide, tall)
+        return .Float { x: r.x, y: r.y }
+    }
+    let .Some(to) = t.target(panes, d, x, y, widths) else { return .None }
+    if !to.bar && to.zone is .Center && can_float_dock(t, d) {
+        if t.leaf(to.pane) is .Some(li) && (t.nodes[li].docks.all { k => k.is_video() }) {
+            let r = clamp_float(FloatDock { dock: d, x: x - fw * 0.5, y: y - TABS * 0.5, w: fw, h: fh }, wide, tall)
+            return .Float { x: r.x, y: r.y }
+        }
+    }
+    .Tile(to)
+}
+
+/// Attaches direct drag-to-rearrange and drag-to-float to a dock tab or header.
+priv fn dock_drag(m: Model, mut v: ui.View<Msg>, t: Tree, d: Dock, widths: [f32]) {
+    let vp = v.vp()
+    let (dw, dh) = desk_bounds(m, vp)
+    let moving = m.desk.drag is .Some(cur) && cur.dock == d
+    let panes: Vec<Pane> = if moving { place_now(m, ui.Size { w: dw, h: vp.h }) } else { [] }
+    let slots = widths.to_vec()
+    let fixed = m.desk.locked
+    v.on_drag { e =>
+        let x = e.x
+        let y = e.y - DESK_Y
+        match e.kind {
+            .Start => .Some(Msg.Desk(.Show(d)))
+            .Move => if !fixed && (moving || (e.x - e.start_x).abs() + (e.y - e.start_y).abs() > 4.0) {
+                .Some(Msg.Desk(.Drag { dock: d, x, y }))
+            } else { .None }
+            .End => if !moving { .None } else {
+                match dock_drop_spot(t, panes, d, x, y, dw, dh, slots) {
+                    .Tile(to) => .Some(Msg.Desk(.Drop(.Some(to))))
+                    .Float { x: fx, y: fy } => .Some(Msg.Desk(.Float { dock: d, x: fx, y: fy }))
+                    .None => .Some(Msg.Desk(.Drop(.None)))
+                }
+            }
+            .Cancel => if moving { .Some(Msg.Desk(.Drop(.None))) } else { .None }
+        }
+    }
+}
+
+pub fn float_remove(mut m: Model, d: Dock) -> bool {
+    let at = m.desk.at
+    let .Some(i) = m.desk.layouts[at].floats.find_index { f => f.dock == d } else { return false }
+    let _ = m.desk.layouts[at].floats.remove(i) ?? return false
+    true
+}
+
+pub fn float_raise(mut m: Model, d: Dock) {
+    let at = m.desk.at
+    let .Some(i) = m.desk.layouts[at].floats.find_index { f => f.dock == d } else { return }
+    if i + 1 >= m.desk.layouts[at].floats.len() { return }
+    let f = m.desk.layouts[at].floats.remove(i) ?? return
+    m.desk.layouts[at].floats.push(f)
+}
+
+pub fn float_dock(mut m: Model, d: Dock, x: f32, y: f32) {
+    if !x.is_finite() || !y.is_finite() { return }
+    let at = m.desk.at
+    if m.is_floating(d) { float_raise(mut m, d); return }
+    if !can_float_dock(m.desk.layouts[at].tree, d) { return }
+    if m.desk.layouts[at].tree.has(d) {
+        if !(change(mut m) { mut t => t.remove(d) }) { return }
+    }
+    let (dw, dh) = desk_bounds(m, m.desk.room)
+    let (fw, fh) = float_default_size(d)
+    let f = clamp_float(FloatDock { dock: d, x, y, w: fw, h: fh }, dw, dh)
+    m.desk.layouts[at].floats.push(f)
+}
+
+pub fn dock_back(mut m: Model, d: Dock) {
+    if !float_remove(mut m, d) { return }
+    let t = m.tree()
+    let near = if t.leaf(m.desk.focus).is_some() { m.desk.focus } else { t.pane_of(.Program) }
+    let _ = change(mut m) { mut t => t.settle(d, near) }
+    focus_on(mut m, d)
+}
+
+pub fn float_move(mut m: Model, d: Dock, x: f32, y: f32, done: bool) {
+    m.desk.float_held = !done
+    if !x.is_finite() || !y.is_finite() { return }
+    let at = m.desk.at
+    let .Some(i) = m.desk.layouts[at].floats.find_index { f => f.dock == d } else { return }
+    let (dw, dh) = desk_bounds(m, m.desk.room)
+    let cur = m.desk.layouts[at].floats[i]
+    m.desk.layouts[at].floats[i] = clamp_float(FloatDock { x, y, ..cur }, dw, dh)
+}
+
+pub fn float_size(mut m: Model, d: Dock, w: f32, h: f32, done: bool) {
+    m.desk.float_held = !done
+    if !w.is_finite() || !h.is_finite() { return }
+    let at = m.desk.at
+    let .Some(i) = m.desk.layouts[at].floats.find_index { f => f.dock == d } else { return }
+    let (dw, dh) = desk_bounds(m, m.desk.room)
+    let cur = clamp_float(m.desk.layouts[at].floats[i], dw, dh)
+    let max_w = std.num.max(dw - cur.x - FLOAT_MARGIN, FLOAT_MIN_W)
+    let max_h = std.num.max(dh - cur.y - FLOAT_MARGIN, FLOAT_MIN_H)
+    let nw = std.num.clamp(w, FLOAT_MIN_W, max_w).round()
+    let nh = std.num.clamp(h, FLOAT_MIN_H, max_h).round()
+    m.desk.layouts[at].floats[i] = clamp_float(FloatDock { w: nw, h: nh, ..cur }, dw, dh)
+}
+
+/// Appends `@float` lines for one layout to the saved layout file text.
+priv fn write_floats(mut out: str, name: str, kind: str, list: [FloatDock]) {
+    for f in list {
+        out.push("@float\t$name\t$kind\t${f.dock.slug()}\t${f.x.round().to_i64()}\t${f.y.round().to_i64()}\t${f.w.round().to_i64()}\t${f.h.round().to_i64()}\n")
+    }
+}
+
+/// Parses one `@float\t<layout>\t<saved|now>\t<slug>\t<x>\t<y>\t<w>\t<h>` line.
+priv fn read_float(mut m: Model, f: [str]) {
+    if f.len() < 8 { return }
+    let name = clean_name(f[1])
+    let .Some(li) = m.desk.layouts.find_index { l => l.matches(name) } else { return }
+    let is_saved = f[2] == "saved"
+    if !is_saved && f[2] != "now" { return }
+    let .Some(d) = dock_named(f[3]) else { return }
+    if d.is_video() { return }
+    let x = std.num.parse_i64(f[4]) ?? return
+    let y = std.num.parse_i64(f[5]) ?? return
+    let w = std.num.parse_i64(f[6]) ?? return
+    let h = std.num.parse_i64(f[7]) ?? return
+    let item = FloatDock {
+        dock: d,
+        x: std.num.clamp(x.to_f32(), 0.0, 8000.0),
+        y: std.num.clamp(y.to_f32(), 0.0, 8000.0),
+        w: std.num.clamp(w.to_f32(), FLOAT_MIN_W, FLOAT_MAX_W),
+        h: std.num.clamp(h.to_f32(), FLOAT_MIN_H, FLOAT_MAX_H),
+    }
+    if is_saved {
+        if m.desk.layouts[li].saved.has(d) || (m.desk.layouts[li].saved_floats.any { q => q.dock == d }) { return }
+        m.desk.layouts[li].saved_floats.push(item)
+    } else {
+        if m.desk.layouts[li].tree.has(d) || (m.desk.layouts[li].floats.any { q => q.dock == d }) { return }
+        m.desk.layouts[li].floats.push(item)
+    }
+}
+
+/// The body node id for a floating dock.
+priv fn float_body_id(d: Dock) -> ui.Id {
+    at(["app", "main", "desk"]).child("float").index(d.ix()).child("box").child("in").child("b")
+}
+
+/// Width of the Scenes dock whether tiled or floating, or `.None` when hidden.
+pub fn scenes_dock_width(m: Model) -> Option<f32> {
+    let (dw, dh) = desk_bounds(m, m.desk.room)
+    if (m.desk.layouts[m.desk.at].floats.find { f => f.dock is .Scenes }) is .Some(f) {
+        return .Some(std.num.max(clamp_float(f, dw, dh).w - 2.0, 0.0))
+    }
+    let t = m.desk.layouts[m.desk.at].tree
+    let .Some(leaf) = t.leaf_of(.Scenes) else { return .None }
+    let pid = t.nodes[leaf].id
+    for a in place_now(m, ui.Size { w: dw, h: m.desk.room.h }) {
+        if a.id == pid { return .Some(a.w) }
+    }
+    .Some(0.0)
+}
+
+/// Draws every floating dock in the open layout above the tiled panes.
+priv fn floating_docks(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, tall: f32) {
+    let list = m.desk.layouts[m.desk.at].floats
+    if list.is_empty() { return }
+    let fixed = m.desk.locked
+    for raw in list {
+        let f = clamp_float(raw, wide, tall)
+        let d = f.dock
+        let ix = d.ix()
+        let bw = std.num.max(f.w - 2.0, 0.0)
+        let bh = std.num.max(f.h - 2.0 - TABS - 1.0, 0.0)
+        let st = v.style(ui.Style {
+            bg: .Some(p.pane), border_w: 1.0, border: .Some(p.edge),
+            radius: 7.0, clip_children: true, overlay: true, blocks_input: true,
+        })
+        v.col_at("float", ix, ui.Box { h: .Fill, pad: ui.Insets { left: f.x, top: f.y } }) { mut v =>
+            v.stack("box", ui.Box { w: .Fixed { pt: f.w }, h: .Fixed { pt: f.h }, style: st }) { mut v =>
+                v.col("in", ui.Box { h: .Fill, pad: ui.Insets.all(1.0) }) { mut v =>
+                    let bar = v.style(ui.Style { bg: .Some(p.bar) })
+                    v.row("head", ui.Box { h: .Fixed { pt: TABS }, align: .Center, pad: ui.Insets { right: 4.0 }, style: bar }) { mut v =>
+                        let tools_w = (if fixed { 0.0 } else { 48.0 }) + (if d is .Mixer && m.ready() { 24.0 } else { 0.0 })
+                        let title_w = std.num.max(bw - PAD - tools_w - 8.0, 40.0)
+                        v.row("drag", ui.Box { h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: PAD } }) { mut v =>
+                            one_line(mut v, "l", tab_label(m, d), title_w, strong(), p.ink)
+                        }
+                        context(mut v, "desk:dock/${d.slug()}")
+                        v.on_drag { e =>
+                            let nx = (e.rect.x - 1.0) + e.dx
+                            let ny = (e.rect.y - 1.0 - DESK_Y) + e.dy
+                            match e.kind {
+                                .Start => .Some(Msg.Desk(.FloatRaise(d)))
+                                .Move => if !fixed { .Some(Msg.Desk(.FloatMove { dock: d, x: nx, y: ny, done: false })) } else { .None }
+                                .End => if !fixed { .Some(Msg.Desk(.FloatMove { dock: d, x: nx, y: ny, done: true })) } else { .None }
+                                .Cancel => if !fixed { .Some(Msg.Desk(.FloatMove { dock: d, x: e.rect.x - 1.0, y: e.rect.y - 1.0 - DESK_Y, done: true })) } else { .None }
+                            }
+                        }
+                        v.describe_label("Move ${d.title()}")
+                        if d is .Mixer && m.ready() {
+                            symbol(mut v, p, "audio", .Sliders, p.dim, .PropsX(.Audio))
+                            v.describe_label("Advanced audio properties")
+                        }
+                        if !fixed {
+                            symbol(mut v, p, "dock", .SouthWest, p.dim, .Desk(.DockBack(d)))
+                            v.describe_label("Dock back")
+                            symbol(mut v, p, "close", .Close, p.dim, .Desk(.Remove(d)))
+                            v.describe_label("Close dock")
+                        }
+                    }
+                    hairline(mut v, "line", p.line)
+                    let clip = v.style(ui.Style { clip_children: true })
+                    v.col("b", ui.Box { w: .Fixed { pt: bw }, h: .Fixed { pt: bh }, style: clip }) { mut v =>
+                        dock_body(m, mut v, p, d, bw, bh)
+                    }
+                    if d is .Scenes { context(mut v, "desk:scenes-view") }
+                }
+                if !fixed {
+                    let fx = f.x
+                    let fy = f.y
+                    v.col("grip-pos", ui.Box { h: .Fill, pad: ui.Insets { left: f.w - FLOAT_GRIP - 1.0, top: f.h - FLOAT_GRIP - 1.0 } }) { mut v =>
+                        let gst = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+                        v.stack("resize", ui.Box { w: .Fixed { pt: FLOAT_GRIP }, h: .Fixed { pt: FLOAT_GRIP }, style: gst }) { mut v =>
+                            block_at(mut v, "a", 7.0, 9.0, 3.0, 1.0, p.edge, 0.0)
+                            block_at(mut v, "b", 9.0, 7.0, 1.0, 3.0, p.edge, 0.0)
+                        }
+                        v.on_drag { e =>
+                            let nw = (e.rect.x + e.rect.w + 1.0 - fx) + e.dx
+                            let nh = (e.rect.y + e.rect.h + 1.0 - DESK_Y - fy) + e.dy
+                            match e.kind {
+                                .Start => .Some(Msg.Desk(.FloatRaise(d)))
+                                .Move => .Some(Msg.Desk(.FloatSize { dock: d, w: nw, h: nh, done: false }))
+                                .End => .Some(Msg.Desk(.FloatSize { dock: d, w: nw, h: nh, done: true }))
+                                .Cancel => .Some(Msg.Desk(.FloatSize { dock: d, w: e.rect.x + e.rect.w + 1.0 - fx, h: e.rect.y + e.rect.h + 1.0 - DESK_Y - fy, done: true }))
+                            }
+                        }
+                        v.decorative()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Context-menu choices for `desk:dock/<slug>` and `desk:scenes-view`.
+priv fn desk_choices(m: Model, rest: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    if rest == "scenes-view" {
+        push_scene_view_choices(m, mut out)
+        return out
+    }
+    let .Ok(slug) = try rest.strip_prefix("dock/") else { return out }
+    let .Some(d) = dock_named(slug) else { return out }
+    if d is .Scenes { push_scene_view_choices(m, mut out) }
+    if !m.desk.locked {
+        if m.is_floating(d) {
+            out.push(Choice { label: "Dock back", value: js("dock") })
+        } else if can_float_dock(m.desk.layouts[m.desk.at].tree, d) {
+            out.push(Choice { label: "Float dock", value: js("float") })
+        }
+        if can_close_dock(m, d) {
+            out.push(Choice { label: "Close dock", value: js("close") })
+        }
+    }
+    out
+}
+
+priv fn push_scene_view_choices(m: Model, mut out: Vec<Choice>) {
+    let w = scenes_dock_width(m) ?? 0.0
+    let is_grid = scene_columns_for(m.desk.scene_view, w) > 0
+    out.push(Choice { label: "List view", value: js("list"), on: !is_grid })
+    out.push(Choice { label: "Grid view", value: js("grid"), on: is_grid })
+}
+
+priv fn desk_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) {
+    let act = plain(value)
+    if rest == "scenes-view" {
+        if act == "list" { desk_update(mut m, mut out, .SceneView(.List)) }
+        else if act == "grid" { desk_update(mut m, mut out, .SceneView(.Grid)) }
+        keep_desk(mut m, mut out)
+        return
+    }
+    let .Ok(slug) = try rest.strip_prefix("dock/") else { return }
+    let .Some(d) = dock_named(slug) else { return }
+    match act {
+        "list" => { if d is .Scenes { desk_update(mut m, mut out, .SceneView(.List)) } }
+        "grid" => { if d is .Scenes { desk_update(mut m, mut out, .SceneView(.Grid)) } }
+        "float" => {
+            let (dw, dh) = desk_bounds(m, m.desk.room)
+            let (fw, fh) = float_default_size(d)
+            let n = m.desk.layouts[m.desk.at].floats.len().to_f32()
+            let x = dw - fw - 16.0 - n * 20.0
+            let y = TABS + 12.0 + n * 20.0
+            let r = clamp_float(FloatDock { dock: d, x, y, w: fw, h: fh }, dw, dh)
+            desk_update(mut m, mut out, .Float { dock: d, x: r.x, y: r.y })
+        }
+        "dock" => desk_update(mut m, mut out, .DockBack(d))
+        "close" => desk_update(mut m, mut out, .Remove(d))
+        _ => {}
+    }
+    keep_desk(mut m, mut out)
+}
+
+/// Content height of the compact Transition popover, matching `change_rows`.
+priv fn transition_panel_h(m: Model) -> f32 {
+    let now = m.change_now()
+    let wants = m.ed.want.starts_with(CHANGE)
+    let kind = if wants { "stinger" } else { isocast.proto.text(now, "kind", "cut") }
+    let rows = 1u64
+    if !stage_presets(m).is_empty() { rows += 1 }
+    let extra = 0.0f32
+    if !m.boardx.inspector_err.is_empty() && m.boardx.inspector_for == m.ed.open { extra += 36.0 }
+    if wants {
+        rows += 1
+    } else {
+        if !m.draws("change/$kind") { extra += 36.0 }
+        if !(kind is "cut" | "stinger") { rows += 1 }
+        if kind is "swipe" | "slide" { rows += 1 }
+        if kind == "swipe" { rows += 1 }
+        if eases(kind) {
+            rows += 1
+            let ease = isocast.proto.get(now, "easing")
+            match ease_kind(ease) {
+                "steps" => rows += 2
+                "cubic_bezier" => { if rows_of(ease, "cubic_bezier").len() == 4 { rows += 2 } }
+                _ => {}
+            }
+        }
+        match kind {
+            "fade_to_color" => rows += 2
+            "luma_wipe" => rows += 4
+            "stinger" => {
+                rows += 2
+                if isocast.proto.get(now, "matte").is_object() { rows += 2 } else { rows += 1 }
+            }
+            _ => {}
+        }
+        if kind != "cut" && stage_change_customized(now) { rows += 1 }
+        if m.studio { extra += GAP + 1.0 + 34.0; rows += 1 }
+    }
+    2.0 + TABS + 1.0 + 6.0 + PAD + rows.to_f32() * SIDE_ROW + extra
+}
+
+/// Window-space rectangle for the Transition popover: anchored beside/above the
+/// Controls dock by default, or wherever the user dragged it.
+pub fn transition_panel_rect(m: Model, wide: f32, tall: f32) -> (f32, f32, f32, f32) {
+    let w = SIDE_W
+    let avail_h = std.num.max(tall - CHROME, 120.0)
+    let h = std.num.min(transition_panel_h(m), std.num.max(avail_h - 2.0 * FLOAT_MARGIN, 80.0)).round()
+    let min_x = FLOAT_MARGIN
+    let max_x = std.num.max(wide - w - FLOAT_MARGIN, min_x)
+    let min_y = DESK_Y + FLOAT_MARGIN
+    let max_y = std.num.max(DESK_Y + avail_h - h - FLOAT_MARGIN, min_y)
+    if m.desk.change_pos is .Some(pt) {
+        return (std.num.clamp(pt.x, min_x, max_x).round(), std.num.clamp(pt.y, min_y, max_y).round(), w, h)
+    }
+    let real_tall = if m.framex.hide_status { tall - STATUS - 1.0 } else { tall }
+    let desk_h = std.num.max(real_tall - frame_chrome(m) - board_strips_h(m, real_tall), 1.0)
+    let anchor: Option<(f32, f32, f32, f32)> = .None
+    if (m.desk.layouts[m.desk.at].floats.find { f => f.dock is .Controls }) is .Some(f) {
+        let c = clamp_float(f, wide, desk_h)
+        anchor = .Some((c.x, c.y, c.w, c.h))
+    } else {
+        let t = m.desk.layouts[m.desk.at].tree
+        if t.shows(.Controls) && t.leaf_of(.Controls) is .Some(li) {
+            let pid = t.nodes[li].id
+            for a in t.place(wide, desk_h, 1.0).panes {
+                if a.id == pid { anchor = .Some((a.x, a.y, a.w, a.h)) }
+            }
+        }
+    }
+    if anchor is .Some((cx, cy, cw, ch)) {
+        let above = DESK_Y + cy - h - 6.0
+        if above >= min_y {
+            let x = std.num.clamp(cx + cw - w, min_x, max_x).round()
+            return (x, above.round(), w, h)
+        }
+        let right = cx + cw + 6.0
+        let left = cx - w - 6.0
+        let x = if left >= min_x { left } else if right <= max_x { right } else { cx + cw - w }
+        let y = DESK_Y + cy + ch - h
+        return (std.num.clamp(x, min_x, max_x).round(), std.num.clamp(y, min_y, max_y).round(), w, h)
+    }
+    (max_x.round(), max_y.round(), w, h)
+}
+
+/// Compact, draggable Transition popover that leaves the desk at full width.
+priv fn transition_panel(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, tall: f32) {
+    let (x, y, w, h) = transition_panel_rect(m, wide, tall)
+    let st = floating(mut v, p, 1.0, true)
+    put_at(mut v, "side", x, y, w, h, st) { mut v =>
+        v.row("in", ui.Box { h: .Fill, pad: ui.Insets.all(1.0) }) { mut v =>
+            v.col("col", ui.Box { h: .Fill }) { mut v =>
+                let bar = v.style(ui.Style { bg: .Some(p.bar) })
+                v.row("head", ui.Box { h: .Fixed { pt: TABS }, align: .Center, pad: ui.Insets { right: 4.0 }, style: bar }) { mut v =>
+                    v.row("drag", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: PAD } }) { mut v =>
+                        one_line(mut v, "t", "Transition", w - PAD - 36.0, strong(), p.ink)
+                    }
+                    v.on_drag { e =>
+                        let nx = (e.rect.x - 1.0) + e.dx
+                        let ny = (e.rect.y - 1.0) + e.dy
+                        match e.kind {
+                            .Move | .End => if e.dx.abs() + e.dy.abs() > 1.0 { .Some(Msg.Desk(.MoveChange { x: nx, y: ny })) } else { .None }
+                            _ => .None
+                        }
+                    }
+                    v.describe_label("Move Transition panel")
+                    symbol(mut v, p, "close", .Close, p.dim, .Ed(.Shut))
+                    v.describe_label("Close")
+                }
+                hairline(mut v, "line", p.line)
+                v.scroll("rows", ui.Box { h: .Fill, pad: ui.Insets { left: PAD - 1.0, right: PAD - 1.0, top: 6.0, bottom: PAD } }) { mut v =>
+                    board_inspector_note(m, mut v, p)
+                    change_rows(m, mut v, p)
+                }
+            }
+        }
+    }
+}
+
+/// Snapshot scenarios covering floating docks, View layout grouping, and Scenes list/grid.
+priv fn dock_float_screens(mut out: Vec<(str, Model)>) {
+    out.push(("dock-float-chat", after([.Desk(.Float { dock: .Chat, x: 964.0, y: TABS + 12.0 })])))
+    out.push(("dock-drag-float", after([.Desk(.Drag { dock: .Chat, x: 640.0, y: 260.0 })])))
+    out.push(("scenes-grid-classic", after([.Desk(.SceneView(.Grid))])))
+    out.push(("scenes-list-production", after([.Desk(.Open(2)), .Desk(.SceneView(.List))])))
+    out.push(("scenes-dock-menu", after([.Form(.Open { to: "desk:dock/scenes", x: 42.0, y: 520.0, w: 0.0 })])))
+    out.push(("frame-menu-view", after([.FrameX(.Menu(2))])))
+}
+
+test "dragging a dock header rearranges without Edit layout, and a plain click selects a tab" {
+    provide { std.sys.Host } {
+        let m = demo()
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        let ns = 1000000000u64
+        settle(mut w, m, mut sh)
+        assert !m.desk.edit && m.tree().shows(.Chat)
+        // Plain click on Cues tab selects it without starting a drag.
+        assert click(mut w, mut m, mut sh, bar_id(m, .Chat).child("tab").index(Dock.Cues.ix()))
+        assert m.tree().shows(.Cues) && m.desk.drag.is_none() && !m.desk.layouts[0].edited()
+        // Dragging the empty header bar of Scenes moves Scenes without Edit layout.
+        let .Some(fill) = w.rect_of(bar_id(m, .Scenes).child("fill")) else { assert false; return }
+        let .Some(src) = w.rect_of(dock_id(m, .Sources)) else { assert false; return }
+        assert fill.w > 8.0 && fill.h >= TABS - 1.0
+        let (sx, sy) = (fill.x + fill.w * 0.5, fill.y + fill.h * 0.5)
+        let (tx, ty) = (src.x + src.w - 10.0, src.y + src.h * 0.5)
+        press(mut w, mut m, mut sh, [ui.Input.Down { x: sx, y: sy }, ui.Input.Move { x: tx, y: ty }])
+        assert m.desk.drag.is_some()
+        press(mut w, mut m, mut sh, [ui.Input.Up { x: tx, y: ty }])
+        land(mut w, mut m, mut sh, mut ns)
+        assert m.desk.drag.is_none() && m.desk.layouts[0].edited() && findings(w) == 0
+        // With the source inspector open, drop targets use the narrower desk width.
+        let n = demo()
+        let _ = update(mut n, .Ed(.Open("camera")))
+        assert n.side() == SIDE_W
+        let sh2 = ui.FakeShell {}
+        let w2 = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w2, n, mut sh2)
+        let .Some(ctab) = w2.rect_of(bar_id(n, .Chat).child("tab").index(Dock.Chat.ix())) else { assert false; return }
+        let .Some(cbody) = w2.rect_of(dock_id(n, .Controls)) else { assert false; return }
+        let (cx, cy) = (ctab.x + 12.0, ctab.y + 12.0)
+        let (dx, dy) = (cbody.x + cbody.w * 0.5, cbody.y + cbody.h * 0.5)
+        press(mut w2, mut n, mut sh2, [ui.Input.Down { x: cx, y: cy }, ui.Input.Move { x: dx, y: dy }, ui.Input.Up { x: dx, y: dy }])
+        assert n.tree().pane_of(.Chat) == n.tree().pane_of(.Controls)
+    }
+}
+
+test "dragging a dock out floats it in the window, moves, resizes, persists, and docks back" {
+    provide { std.sys.Host } {
+        let m = demo()
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        let ns = 1000000000u64
+        settle(mut w, m, mut sh)
+        // Drag Chat past the top of the desk (outside) to float it.
+        let .Some(tab) = w.rect_of(bar_id(m, .Chat).child("tab").index(Dock.Chat.ix())) else { assert false; return }
+        let (sx, sy) = (tab.x + 16.0, tab.y + 12.0)
+        press(mut w, mut m, mut sh, [ui.Input.Down { x: sx, y: sy }, ui.Input.Move { x: 1320.0, y: 120.0 }, ui.Input.Up { x: 1320.0, y: 120.0 }])
+        land(mut w, mut m, mut sh, mut ns)
+        assert m.is_floating(.Chat) && !m.tree().has(.Chat) && m.has_dock(.Chat) && m.shows_dock(.Chat)
+        assert m.tree().shows(.Cues) && m.desk.layouts[0].edited() && findings(w) == 0
+        // Move the floating Chat panel by its header.
+        let fbox = at(["app", "main", "desk"]).child("float").index(Dock.Chat.ix()).child("box")
+        let .Some(before) = w.rect_of(fbox) else { assert false; return }
+        let .Some(drag) = w.rect_of(fbox.child("in").child("head").child("drag")) else { assert false; return }
+        press(mut w, mut m, mut sh, [
+            ui.Input.Down { x: drag.x + 20.0, y: drag.y + 10.0 },
+            ui.Input.Move { x: drag.x - 100.0, y: drag.y + 60.0 },
+            ui.Input.Up { x: drag.x - 100.0, y: drag.y + 60.0 },
+        ])
+        let .Some(moved) = w.rect_of(fbox) else { assert false; return }
+        assert (moved.x - (before.x - 120.0)).abs() < 2.0 && (moved.y - (before.y + 50.0)).abs() < 2.0
+        // Resize via the bottom-right corner grip.
+        let .Some(grip) = w.rect_of(fbox.child("grip-pos").child("resize")) else { assert false; return }
+        press(mut w, mut m, mut sh, [
+            ui.Input.Down { x: grip.x + 6.0, y: grip.y + 6.0 },
+            ui.Input.Move { x: grip.x + 46.0, y: grip.y + 36.0 },
+            ui.Input.Up { x: grip.x + 46.0, y: grip.y + 36.0 },
+        ])
+        let .Some(sized) = w.rect_of(fbox) else { assert false; return }
+        assert (sized.w - (moved.w + 40.0)).abs() < 2.0 && (sized.h - (moved.h + 30.0)).abs() < 2.0
+        // Save and reload through Desk.text / load_layouts.
+        let _ = update(mut m, .Desk(.Save))
+        assert !m.desk.layouts[0].edited()
+        let again = demo()
+        load_layouts(mut again, m.desk.text())
+        assert again.is_floating(.Chat) && !again.tree().has(.Chat) && !again.desk.layouts[0].edited()
+        assert again.desk.layouts[0].floats == m.desk.layouts[0].floats
+        // Switching to Stream has its own tiled Chat and no leaked float.
+        let _ = update(mut again, .Desk(.Open(1)))
+        assert !again.is_floating(.Chat) && again.tree().has(.Chat)
+        // Dock back button returns Chat to the tiled tree.
+        assert click(mut w, mut m, mut sh, fbox.child("in").child("head").child("dock"))
+        assert !m.is_floating(.Chat) && m.tree().shows(.Chat) && m.tree().shows(.Program)
+        // Dragging Chat onto the center of Program also floats it instead of hiding Program.
+        let .Some(tab2) = w.rect_of(bar_id(m, .Chat).child("tab").index(Dock.Chat.ix())) else { assert false; return }
+        let .Some(prog) = w.rect_of(dock_id(m, .Program)) else { assert false; return }
+        let (px, py) = (prog.x + prog.w * 0.5, prog.y + prog.h * 0.5)
+        press(mut w, mut m, mut sh, [ui.Input.Down { x: tab2.x + 12.0, y: tab2.y + 12.0 }, ui.Input.Move { x: px, y: py }, ui.Input.Up { x: px, y: py }])
+        assert m.is_floating(.Chat) && m.tree().shows(.Program)
+        // Video docks cannot float, and locked layouts refuse float/move/dock-back.
+        let _ = update(mut m, .Desk(.Float { dock: .Program, x: 40.0, y: 40.0 }))
+        assert !m.is_floating(.Program) && m.tree().shows(.Program)
+        let _ = update(mut m, .Desk(.Lock))
+        let _ = update(mut m, .Desk(.DockBack(.Chat)))
+        let _ = update(mut m, .Desk(.Float { dock: .Stats, x: 40.0, y: 40.0 }))
+        assert m.is_floating(.Chat) && !m.is_floating(.Stats)
+        // Resizing a float saved near the right edge of a larger window after shrinking does not snap width to FLOAT_MIN_W.
+        let _ = update(mut m, .Desk(.Lock))
+        m.desk.room = ui.Size { w: 1440.0, h: 900.0 }
+        let _ = update(mut m, .Desk(.FloatMove { dock: .Chat, x: 1120.0, y: 40.0, done: true }))
+        m.desk.room = ui.Size { w: 1100.0, h: 680.0 }
+        let _ = update(mut m, .Desk(.FloatSize { dock: .Chat, w: 300.0, h: 380.0, done: true }))
+        let .Some(shrunk) = m.desk.layouts[0].floats.find { f => f.dock is .Chat } else { assert false; return }
+        assert shrunk.w == 300.0 && shrunk.h == 380.0
+        // Reset clears floating docks.
+        let _ = update(mut m, .Desk(.Reset))
+        assert !m.is_floating(.Chat) && m.tree().has(.Chat)
+    }
+}
+
+test "the transition popover is compact, keeps the desk full width, and drags by its header" {
+    provide { std.sys.Host } {
+        let m = demo()
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w, m, mut sh)
+        let .Some(mixer_before) = w.rect_of(pane_id(m, .Mixer).child("box")) else { assert false; return }
+        let _ = update(mut m, .Ed(.Open(CHANGE)))
+        redraw(mut w, m, mut sh)
+        assert m.side() == 0.0 && findings(w) == 0
+        let .Some(mixer_after) = w.rect_of(pane_id(m, .Mixer).child("box")) else { assert false; return }
+        assert mixer_after.w == mixer_before.w
+        let box = at(["app", "side", "box"])
+        let .Some(r0) = w.rect_of(box) else { assert false; return }
+        assert r0.h < 220.0 && r0.w == SIDE_W
+        let .Some(drag) = w.rect_of(box.child("in").child("col").child("head").child("drag")) else { assert false; return }
+        press(mut w, mut m, mut sh, [
+            ui.Input.Down { x: drag.x + 30.0, y: drag.y + 10.0 },
+            ui.Input.Move { x: drag.x - 170.0, y: drag.y - 90.0 },
+            ui.Input.Up { x: drag.x - 170.0, y: drag.y - 90.0 },
+        ])
+        let .Some(r1) = w.rect_of(box) else { assert false; return }
+        assert (r1.x - (r0.x - 200.0)).abs() < 2.0 && (r1.y - (r0.y - 100.0)).abs() < 2.0 && findings(w) == 0
+    }
+}
+
+test "palette, settings and theme animate smoothly and snap under reduced motion" {
+    provide { std.sys.Host } {
+        let m = demo()
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        let ns = 1000000000u64
+        w.input_with(mut m, ui.Input.Tick { now_ns: ns }, view, on_msg)
+        settle(mut w, m, mut sh)
+        // Palette opens with a subtle downward settle and closes smoothly.
+        let _ = update(mut m, .Desk(.Palette))
+        w.invalidate()
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, view)
+        let pbox = at(["app", "palette", "box"])
+        let .Some(p0) = w.rect_of(pbox) else { assert false; return }
+        assert p0.y < 64.0
+        ns += 60000000
+        w.input_with(mut m, ui.Input.Tick { now_ns: ns }, view, on_msg)
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, view)
+        let .Some(p1) = w.rect_of(pbox) else { assert false; return }
+        assert p1.y > p0.y && p1.y <= 64.0
+        land(mut w, mut m, mut sh, mut ns)
+        let .Some(p2) = w.rect_of(pbox) else { assert false; return }
+        assert p2.y == 64.0 && findings(w) == 0
+        let _ = update(mut m, .Desk(.Escape))
+        w.invalidate()
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, view)
+        ns += 30000000
+        w.input_with(mut m, ui.Input.Tick { now_ns: ns }, view, on_msg)
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, view)
+        assert w.rect_of(pbox).is_some()
+        land(mut w, mut m, mut sh, mut ns)
+        assert w.rect_of(pbox).is_none()
+        // Settings animates open and lingers briefly on close, then unmounts.
+        let _ = update(mut m, .Settings)
+        let _ = update(mut m, .Set(.Page(.General)))
+        w.invalidate()
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, view)
+        let sbox = at(["app", "layer", "scrim", "center", "sheet"])
+        let .Some(s0) = w.rect_of(sbox) else { assert false; return }
+        land(mut w, mut m, mut sh, mut ns)
+        let .Some(s1) = w.rect_of(sbox) else { assert false; return }
+        assert s0.y > s1.y && findings(w) == 0
+        let _ = update(mut m, .Close)
+        w.invalidate()
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, view)
+        ns += 30000000
+        w.input_with(mut m, ui.Input.Tick { now_ns: ns }, view, on_msg)
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, view)
+        assert m.sheet is .None && w.rect_of(sbox).is_some()
+        // Clicks on controls inside the fading-out Settings body must not fire.
+        let gen = settings_body(.General)
+        assert click(mut w, mut m, mut sh, gen.child("wizard").child("auto"))
+        assert click(mut w, mut m, mut sh, gen.child("layout").child("on"))
+        assert click(mut w, mut m, mut sh, gen.child("layout").child("pick"))
+        assert click(mut w, mut m, mut sh, gen.child("awake").child("on"))
+        assert m.sheet is .None && !m.desk.locked && m.pick.is_none() && !m.set.dirty
+        land(mut w, mut m, mut sh, mut ns)
+        assert w.rect_of(sbox).is_none()
+        // Theme switch animates on a spring and settles idle; Pal.mix returns exact ends.
+        let mid = Pal.mix(dark(), daylight(), 0.5)
+        assert Pal.mix(dark(), daylight(), 0.0).pane == dark().pane
+        assert Pal.mix(dark(), daylight(), 1.0).pane == daylight().pane
+        assert mid.pane != dark().pane && mid.pane != daylight().pane
+        let _ = update(mut m, .Desk(.Daylight))
+        w.invalidate()
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, view)
+        let before_theme = sh.presented
+        ns += 40000000
+        w.input_with(mut m, ui.Input.Tick { now_ns: ns }, view, on_msg)
+        let _ = w.step_with(m, mut sh, ui.OutlineText {}, view)
+        assert sh.presented > before_theme
+        land(mut w, mut m, mut sh, mut ns)
+        assert w.step_with(m, mut sh, ui.OutlineText {}, view) is .Idle
+        // Reduced motion goes straight to the settled position on open and close.
+        w.prefer(.Reduced)
+        let _ = update(mut m, .Desk(.Palette))
+        redraw(mut w, m, mut sh)
+        let .Some(pr) = w.rect_of(pbox) else { assert false; return }
+        assert pr.y == 64.0
+        let _ = update(mut m, .Desk(.Escape))
+        redraw(mut w, m, mut sh)
+        assert w.rect_of(pbox).is_none()
+        let _ = update(mut m, .Settings)
+        redraw(mut w, m, mut sh)
+        let .Some(sr) = w.rect_of(sbox) else { assert false; return }
+        assert sr.y == s1.y
+        let _ = update(mut m, .Close)
+        redraw(mut w, m, mut sh)
+        assert w.rect_of(sbox).is_none()
+        let _ = update(mut m, .Desk(.Daylight))
+        redraw(mut w, m, mut sh)
+        assert w.step_with(m, mut sh, ui.OutlineText {}, view) is .Idle
+        // Desktop motion event toggles reduce_motion without writing layouts.
+        assert update(mut m, .Desktop("motion reduced")).is_empty() && m.desk.reduce_motion
+        assert update(mut m, .Desktop("motion full")).is_empty() && !m.desk.reduce_motion
+    }
+}
+
+test "saved Studio layouts load as Production, View groups layouts, and Scenes toggles list and grid" {
+    let m = demo()
+    let custom = "col{50 row{50 preview; 50 program}; 50 row{50 scenes; 50 mixer}}"
+    load_layouts(mut m, "@open\tStudio\n@theme\tdark\nStudio\t$custom\n")
+    assert m.desk.at == 2 && m.desk.layouts[2].name == "Production" && m.desk.layouts.len() == 6
+    assert m.tree().text() == (parse_tree(custom) ?? Tree {}).text() && m.studio
+    // View menu groups presets under a non-selectable Window Layout heading and switches them.
+    let items = frame_menu_items(m, 2)
+    assert items.any { it => it.heading && it.label == "Window Layout" && !it.enabled }
+    assert items.any { it => it.id == "layout-2" && it.label == "Production" && it.checked }
+    let _ = update(mut m, .FrameX(.MenuRun("layout-0")))
+    assert m.desk.at == 0 && !m.studio
+    // Scenes dock context menu switches between list and grid and persists.
+    provide { std.sys.Host } {
+        let d = demo()
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w, d, mut sh)
+        assert w.rect_of(dock_id(d, .Scenes).child("list")).is_some()
+        let .Some(tab) = w.rect_of(bar_id(d, .Scenes).child("tab").index(Dock.Scenes.ix())) else { assert false; return }
+        let (drv, pump) = ui.engine.InputDriver.begin_input_with_meta(mut w, ui.Input.Down { x: tab.x + 16.0, y: tab.y + 12.0 }, 1u64, ui.engine.InputMeta { button: ui.Button.Right })
+        let rc_done = false
+        defer { if !rc_done { drv.abort(mut w) } }
+        loop {
+            match move pump {
+                .Done => break
+                .Draw => { view(d, mut w.draft); pump = drv.after_draw(mut w) }
+                .On { msg } => { let _ = update(mut d, move msg); pump = drv.after_on(mut w) }
+            }
+        }
+        rc_done = true
+        settle(mut w, d, mut sh)
+        assert d.pick is .Some(k) && k.to == "desk:dock/scenes"
+        let opts = choices(d, "desk:dock/scenes")
+        assert opts.len() >= 2 && opts[0].label == "List view" && opts[0].on && opts[1].label == "Grid view" && !opts[1].on
+        let saved = update(mut d, .Form(.Put { to: "desk:dock/scenes", value: js("grid") }))
+        assert d.desk.scene_view is .Grid && (saved.any { c => c is .Layouts(t) && t.contains("@scenes\tgrid\n") })
+        d.pick = .None
+        redraw(mut w, d, mut sh)
+        assert w.rect_of(dock_id(d, .Scenes).child("grid")).is_some() && findings(w) == 0
+        // Persists across reload and overrides wide Production layout when set to list.
+        let again = demo()
+        load_layouts(mut again, d.desk.text())
+        assert again.desk.scene_view is .Grid
+        let _ = update(mut again, .Desk(.Open(2)))
+        let _ = update(mut again, .Form(.Put { to: "desk:scenes-view", value: js("list") }))
+        let sh2 = ui.FakeShell {}
+        let w2 = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w2, again, mut sh2)
+        assert w2.rect_of(dock_id(again, .Scenes).child("list")).is_some() && findings(w2) == 0
+        // Minimum 1100x680 stays clean for our new screens and transition popover.
+        let cases: Vec<(str, Model)> = [
+            ("float", after([.Desk(.Float { dock: .Chat, x: 760.0, y: 24.0 })])),
+            ("float-mixer", after([.Desk(.Float { dock: .Mixer, x: 300.0, y: 40.0 })])),
+            ("float-scenes", after([.Desk(.Float { dock: .Scenes, x: 40.0, y: 40.0 })])),
+            ("float-controls", after([.Desk(.Float { dock: .Controls, x: 600.0, y: 40.0 })])),
+            ("grid", after([.Desk(.SceneView(.Grid))])),
+            ("list-prod", after([.Desk(.Open(2)), .Desk(.SceneView(.List))])),
+            ("layouts", after([.Desk(.Open(2)), .Desk(.Remove(.Stats)), .Desk(.Lock), .Desk(.Layouts)])),
+            ("change", after([.Ed(.Open(CHANGE)), .Form(.Put { to: "change:kind", value: js("luma_wipe") })])),
+            ("palette", after([.Desk(.Palette)])),
+            ("settings", after([.Settings])),
+            ("view-menu", after([.Desk(.Open(2)), .FrameX(.Menu(2))])),
+        ]
+        for (name, sc) in move cases {
+            let s = ui.FakeShell {}
+            let scw = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+            settle(mut scw, sc, mut s)
+            let nf = findings(scw)
+            if nf > 0 { std.sys.Stdio.eprintln("  in 1100x680 $name") }
+            assert nf == 0
+        }
+    }
+}
