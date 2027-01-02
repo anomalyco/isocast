@@ -24,7 +24,23 @@
 #import <IOKit/hidsystem/ev_keymap.h>
 #import <objc/runtime.h>
 
-enum { LOOK_EDIT = 1, LOOK_LOCKED = 2, LOOK_BUSY = 4 };
+enum {
+    LOOK_EDIT = 1u,
+    LOOK_LOCKED = 2u,
+    LOOK_BUSY = 4u,
+    LOOK_STUDIO = 8u,
+    LOOK_STATUS = 16u,
+    LOOK_SELECTED = 32u,
+    LOOK_MODAL = 64u,
+    LOOK_SCENES = 128u,
+    LOOK_SOURCES = 256u,
+    LOOK_MIXER = 512u,
+    LOOK_TRANSITIONS = 1024u,
+    LOOK_CONTROLS = 2048u,
+    LOOK_VERTICAL = 4096u,
+    LOOK_READY = 8192u,
+    LOOK_PALETTE = 16384u,
+};
 
 static int g_out = -1;
 static os_unfair_lock g_out_lock = OS_UNFAIR_LOCK_INIT;
@@ -389,13 +405,31 @@ static void updates_start(void) {
 - (void)updates:(id)sender { [g_updates checkForUpdates:sender]; }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
     if (item.action == @selector(updates:)) return g_updates && g_updates.updater.canCheckForUpdates;
+    if (item.action == @selector(about:)) return YES;
     NSString *what = item.representedObject;
     BOOL on = NO;
     if ([what isEqual:@"menu edit"]) on = (g_look & LOOK_EDIT) != 0;
     else if ([what isEqual:@"menu lock"]) on = (g_look & LOOK_LOCKED) != 0;
+    else if ([what isEqual:@"menu studio"]) on = (g_look & LOOK_STUDIO) != 0;
+    else if ([what isEqual:@"menu status-bar"]) on = (g_look & LOOK_STATUS) != 0;
+    else if ([what isEqual:@"menu dock-scenes"]) on = (g_look & LOOK_SCENES) != 0;
+    else if ([what isEqual:@"menu dock-sources"]) on = (g_look & LOOK_SOURCES) != 0;
+    else if ([what isEqual:@"menu dock-mixer"]) on = (g_look & LOOK_MIXER) != 0;
+    else if ([what isEqual:@"menu dock-transitions"]) on = (g_look & LOOK_TRANSITIONS) != 0;
+    else if ([what isEqual:@"menu dock-controls"]) on = (g_look & LOOK_CONTROLS) != 0;
+    else if ([what isEqual:@"menu dock-vertical"]) on = (g_look & LOOK_VERTICAL) != 0;
     else if ([what hasPrefix:@"layout "]) on = [what substringFromIndex:7].integerValue == (NSInteger)g_layout;
     item.state = on ? NSControlStateValueOn : NSControlStateValueOff;
-    return !([what isEqual:@"menu edit"] && (g_look & LOOK_LOCKED));
+    if ([what isEqual:@"menu palette"] && (g_look & LOOK_PALETTE)) return YES;
+    if (g_look & LOOK_MODAL) return NO;
+    if ([what isEqual:@"menu source-props"]) return (g_look & LOOK_SELECTED) != 0;
+    if ([what isEqual:@"menu remove-source"]) return (g_look & LOOK_SELECTED) != 0 && (g_look & LOOK_READY) != 0;
+    if ([what isEqual:@"menu add-scene"] || [what isEqual:@"menu add-source"]) return (g_look & LOOK_READY) != 0;
+    if ((g_look & LOOK_LOCKED) &&
+        ([what isEqual:@"menu edit"] || [what isEqual:@"menu dock-scenes"] ||
+         [what isEqual:@"menu dock-sources"] || [what isEqual:@"menu dock-mixer"] ||
+         [what isEqual:@"menu dock-controls"] || [what isEqual:@"menu dock-vertical"])) return NO;
+    return YES;
 }
 @end
 
@@ -440,18 +474,71 @@ static NSMenu *menu_app(void) {
     return menu;
 }
 
+static NSMenu *menu_file(void) {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"File"];
+    menu_say(menu, @"Show Recordings", @"menu recordings", @"", 0);
+    menu_say(menu, @"Past Shows\u2026", @"menu shows", @"", 0);
+    [menu addItem:NSMenuItem.separatorItem];
+    menu_say(menu, @"Add Scene\u2026", @"menu add-scene", @"n", NSEventModifierFlagCommand | NSEventModifierFlagShift);
+    menu_say(menu, @"Add Source\u2026", @"menu add-source", @"a", NSEventModifierFlagCommand | NSEventModifierFlagShift);
+    [menu addItem:NSMenuItem.separatorItem];
+    menu_say(menu, @"Profiles and Scene Collections\u2026", @"menu library", @"", 0);
+    menu_say(menu, @"Remote Engines\u2026", @"menu remote", @"", 0);
+    [menu addItem:NSMenuItem.separatorItem];
+    // Cmd+, stays on the application menu's Settings item to avoid duplicate key equivalents.
+    menu_say(menu, @"Settings\u2026", @"menu settings", @"", 0);
+    return menu;
+}
+
+static void menu_edit_extend(NSMenu *menu) {
+    // Keep pkg/ui's Edit submenu instance (and its Undo/Redo/Cut/Copy/Paste/Select All)
+    // intact so shell_mac.m keeps routing standard edit chords to Blood.
+    [menu addItem:NSMenuItem.separatorItem];
+    menu_say(menu, @"History\u2026", @"menu history", @"", 0);
+    menu_say(menu, @"Source Properties\u2026", @"menu source-props", @"", 0);
+    menu_say(menu, @"Advanced Audio Properties\u2026", @"menu audio-props", @"", 0);
+    [menu addItem:NSMenuItem.separatorItem];
+    menu_say(menu, @"Remove Selected Source", @"menu remove-source", @"", 0);
+}
+
 static NSMenu *menu_view(NSArray<NSString *> *layouts) {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"View"];
-    menu_say(menu, @"Command Palette", @"menu palette", @"k", NSEventModifierFlagCommand);
+    menu_say(menu, @"Search\u2026", @"menu palette", @"k", NSEventModifierFlagCommand);
+    menu_say(menu, @"Studio Mode", @"menu studio", @"", 0);
+    menu_say(menu, @"Projectors and Multiview\u2026", @"menu projectors", @"", 0);
+    menu_say(menu, @"Status Bar", @"menu status-bar", @"", 0);
     [menu addItem:NSMenuItem.separatorItem];
     for (NSUInteger i = 0; i < layouts.count && i < 9; i++)
         menu_say(menu, layouts[i], [NSString stringWithFormat:@"layout %lu", (unsigned long)i], [NSString stringWithFormat:@"%lu", (unsigned long)i + 1], NSEventModifierFlagControl);
     [menu addItem:NSMenuItem.separatorItem];
     menu_say(menu, @"Edit Layout", @"menu edit", @"e", NSEventModifierFlagCommand);
-    menu_say(menu, @"Lock Layout", @"menu lock", @"", 0);
     menu_say(menu, @"Toggle Daylight", @"menu daylight", @"", 0);
     [menu addItem:NSMenuItem.separatorItem];
     [menu addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"].keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagControl;
+    return menu;
+}
+
+static NSMenu *menu_docks(void) {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Docks"];
+    menu_say(menu, @"Lock Docks", @"menu lock", @"", 0);
+    menu_say(menu, @"Reset Docks", @"menu reset-docks", @"", 0);
+    [menu addItem:NSMenuItem.separatorItem];
+    menu_say(menu, @"Scenes", @"menu dock-scenes", @"", 0);
+    menu_say(menu, @"Sources", @"menu dock-sources", @"", 0);
+    menu_say(menu, @"Audio Mixer", @"menu dock-mixer", @"", 0);
+    menu_say(menu, @"Scene Transitions", @"menu dock-transitions", @"", 0);
+    menu_say(menu, @"Controls", @"menu dock-controls", @"", 0);
+    [menu addItem:NSMenuItem.separatorItem];
+    menu_say(menu, @"Extra Canvas", @"menu dock-vertical", @"", 0);
+    return menu;
+}
+
+static NSMenu *menu_tools(void) {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Tools"];
+    menu_say(menu, @"Auto-Configuration Wizard\u2026", @"menu optimize", @"", 0);
+    menu_say(menu, @"Permissions\u2026", @"menu permissions", @"", 0);
+    menu_say(menu, @"Hotkeys\u2026", @"menu hotkeys", @"", 0);
+    menu_say(menu, @"Diagnostics\u2026", @"menu diagnostics", @"", 0);
     return menu;
 }
 
@@ -507,14 +594,29 @@ void ish_desktop_menus(const uint8_t *words, size_t len) {
         g_menu = [IshMenu new];
         g_menu.version = lines[0];
         updates_start();
+        NSMenu *bar = NSApp.mainMenu;
         tops[0].submenu = menu_app();
+        NSMenuItem *win_top = nil;
         for (NSMenuItem *top in tops) {
-            if ([top.submenu.title isEqualToString:@"View"]) { g_view = top; top.submenu = menu_view(layouts); }
+            if ([top.submenu.title isEqualToString:@"Edit"]) { menu_edit_extend(top.submenu); }
+            else if ([top.submenu.title isEqualToString:@"View"]) { g_view = top; top.submenu = menu_view(layouts); }
             else if ([top.submenu.title isEqualToString:@"Window"]) {
+                win_top = top;
                 [top.submenu addItem:NSMenuItem.separatorItem];
                 [top.submenu addItemWithTitle:@"Bring All to Front" action:@selector(arrangeInFront:) keyEquivalent:@""];
             }
         }
+        NSMenuItem *file_item = [[NSMenuItem alloc] init];
+        file_item.submenu = menu_file();
+        [bar insertItem:file_item atIndex:1];
+        NSInteger before_win = win_top ? [bar indexOfItem:win_top] : (NSInteger)bar.numberOfItems;
+        if (before_win < 0) before_win = (NSInteger)bar.numberOfItems;
+        NSMenuItem *docks_item = [[NSMenuItem alloc] init];
+        docks_item.submenu = menu_docks();
+        [bar insertItem:docks_item atIndex:before_win];
+        NSMenuItem *tools_item = [[NSMenuItem alloc] init];
+        tools_item.submenu = menu_tools();
+        [bar insertItem:tools_item atIndex:before_win + 1];
         g_delegate = [IshDelegate new];
         g_delegate.next = NSApp.delegate;
         NSApp.delegate = g_delegate;

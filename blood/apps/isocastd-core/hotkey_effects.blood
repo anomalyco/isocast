@@ -1,0 +1,904 @@
+namespace isocastd_core
+
+// One global set of approved hotkey effects, keyed by canonical action and
+// args (not binding id, chord or profile). Seeded once during migration or
+// first run and recorded via a separate marker file; afterwards only a local
+// person directly creating or changing a binding adds an effect. A missing or
+// damaged set approves nothing.
+
+priv const HOTKEY_EFFECTS_FILE: str = "hotkey-effects.json"
+priv const HOTKEY_EFFECTS_SEEDED: str = "hotkey-effects.seeded"
+priv const HOTKEY_EFFECTS_MAX_BYTES: u64 = 4194304
+
+priv fn encode_hotkey_effects(effects: [str]) -> str {
+    let rows: Vec<std.json.Value> = [isocast.proto.string(k) for k in effects]
+    isocast.proto.object([
+        ("version", isocast.proto.value(1u64)),
+        ("effects", isocast.proto.array(rows)),
+    ]).encode()
+}
+
+priv fn path_present_or_error(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => true,
+        .Err(e) => !(e.kind is .NotFound),
+    }
+}
+
+priv fn parse_hotkey_effects(text: str) -> Option<Vec<str>> {
+    let doc = std.json.decode_value_bytes(text, 8) ?? return .None
+    let .Object { keys, values } = doc else { return .None }
+    if keys.len() != 2 { return .None }
+    let has_version = false
+    let has_effects = false
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if k == "version" {
+            if has_version || v.as_u64() != .Some(1u64) || v.encode() != "1" { return .None }
+            has_version = true
+        } else if k == "effects" {
+            if has_effects { return .None }
+            let .List { items: xs } = v else { return .None }
+            for j in 0..xs.len() {
+                let key = xs.get(j).as_str() ?? return .None
+                if !valid_sha256(key) { return .None }
+                if !out.contains(key) { out.push(key.clone()) }
+            }
+            has_effects = true
+        } else {
+            return .None
+        }
+    }
+    if !has_version || !has_effects { return .None }
+    out.sort()
+    .Some(out)
+}
+
+priv fn read_hotkey_effects(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(info) => {
+            if !(info.kind is .File) || info.len > HOTKEY_EFFECTS_MAX_BYTES {
+                std.sys.Stdio.eprintln("warning: invalid $HOTKEY_EFFECTS_FILE; no hotkey effects are approved")
+                return []
+            }
+        },
+        .Err(e) => {
+            if e.kind is .NotFound {
+                std.sys.Stdio.eprintln("warning: missing $HOTKEY_EFFECTS_FILE; no hotkey effects are approved")
+            } else {
+                std.sys.Stdio.eprintln("warning: cannot inspect $HOTKEY_EFFECTS_FILE; no hotkey effects are approved")
+            }
+            return []
+        },
+    }
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(data) => data,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("warning: cannot read $HOTKEY_EFFECTS_FILE; no hotkey effects are approved")
+            preserve_damaged_file(path)
+            return []
+        },
+    }
+    if bytes.len() > HOTKEY_EFFECTS_MAX_BYTES {
+        std.sys.Stdio.eprintln("warning: invalid $HOTKEY_EFFECTS_FILE; no hotkey effects are approved")
+        return []
+    }
+    let text = std.text.from_utf8_slice(bytes) ?? ""
+    if parse_hotkey_effects(text) is .Some(list) { return list }
+    std.sys.Stdio.eprintln("warning: invalid $HOTKEY_EFFECTS_FILE; preserving damaged copy, no hotkey effects are approved")
+    preserve_damaged_file(path)
+    []
+}
+
+priv fn add_hotkey_effect(mut effects: Vec<str>, action: str, args: std.json.Value) -> bool {
+    let key = isocast.proto.hotkey_effect_key(action, args)
+    if effects.contains(key) { return false }
+    effects.push(key)
+    effects.sort()
+    true
+}
+
+priv fn collect_active_hotkey_effects(mut effects: Vec<str>, raw_hk: std.json.Value) {
+    let active = isocast.proto.active_hotkeys(raw_hk)
+    if active is .Object { values, .. } {
+        for i in 0..values.len() {
+            let row = values.get(i)
+            let _ = add_hotkey_effect(mut effects, isocast.proto.text(row, "action", ""), isocast.proto.get(row, "args"))
+        }
+    }
+}
+
+priv fn collect_seed_hotkey_effects(s: Server) -> Vec<str> needs { std.sys.Fs } {
+    let effects: Vec<str> = []
+    collect_active_hotkey_effects(mut effects, isocast.proto.get(s.ctl.setup.raw, "hotkeys"))
+    let prof_dir = "${s.book.dir}/profiles"
+    for entry in s.book.lib.list(.Profile) {
+        let text = std.sys.Fs.read_text("$prof_dir/${entry.id}.json") ?? continue
+        let doc = std.json.Value.parse(text) ?? continue
+        if doc.is_object() {
+            collect_active_hotkey_effects(mut effects, isocast.proto.get(doc, "hotkeys"))
+        }
+    }
+    // Saved history is already loaded by open_book; include its active bindings
+    // once so pre-upgrade shortcuts restored later keep working.
+    let seen_hist: Vec<str> = []
+    for i in 0..s.book.log.len() {
+        let row = s.book.log.at(i)
+        if !row.setup_sha256.is_empty() {
+            if seen_hist.contains(row.setup_sha256) { continue }
+            seen_hist.push(row.setup_sha256.clone())
+        }
+        if !row.setup_json.contains("\"hotkeys\"") { continue }
+        let doc = std.json.Value.parse(row.setup_json) ?? continue
+        if doc.is_object() {
+            collect_active_hotkey_effects(mut effects, isocast.proto.get(doc, "hotkeys"))
+        }
+    }
+    effects
+}
+
+// Replace one top-level object member without running RFC 7386 merge-patch, so
+// explicit null members inside `value` are preserved verbatim.
+priv fn set_field_verbatim(doc: std.json.Value, field: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if doc is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k != field { out.push(k, values.get(i)) }
+        }
+    }
+    out.push(field, value)
+    out.finish()
+}
+
+// Like `assigned`, stripping nulls in `value` via RFC 7396 merge-patch, except
+// that a non-null `hotkeys` member on `value` is kept verbatim so explicit null
+// fields inside malformed hotkey rows are not silently stripped.
+priv fn assigned_keeping_hotkeys(doc: std.json.Value, field: str, value: std.json.Value) -> std.json.Value {
+    let out = assigned(doc, field, value)
+    if value.is_object() && value.get_view("hotkeys") is .Some(hk) && !hk.is_null() {
+        let cleaned = isocast.proto.get(out, field)
+        if cleaned.is_object() {
+            let restored = set_field_verbatim(cleaned, "hotkeys", hk.clone())
+            return set_field_verbatim(out, field, restored)
+        }
+    }
+    out
+}
+
+// Whether stripping JSON nulls (as merge-patch and collection TOML do) would
+// activate an otherwise rejected binding row or alter its parsed binding.
+priv fn hotkey_row_activates_on_strip(id: str, row: std.json.Value) -> bool {
+    let stripped = strip_json_nulls(row)
+    if stripped == row { return false }
+    let raw_one = std.json.object()
+    raw_one.push(id, row)
+    let raw_ok = isocast.proto.active_hotkeys(raw_one.finish())
+    let clean_one = std.json.object()
+    clean_one.push(id, stripped)
+    let clean_ok = isocast.proto.active_hotkeys(clean_one.finish())
+    let was_active = raw_ok.is_object() && raw_ok.get_view(id).is_some()
+    let now_active = clean_ok.is_object() && clean_ok.get_view(id).is_some()
+    if !was_active && now_active { return true }
+    if was_active && now_active {
+        return isocast.proto.get(raw_ok, id) != isocast.proto.get(clean_ok, id)
+    }
+    false
+}
+
+// Reject newly added or changed hotkey rows whose activation or parsed value
+// would change when null members are dropped during rewrite or TOML reload.
+priv fn check_stable_hotkeys(before_hk: std.json.Value, after_hk: std.json.Value) fails { isocast.proto.RpcError } {
+    let .Object { keys, values } = after_hk else { return }
+    if keys.len() > 256 && before_hk != after_hk {
+        let stripped = strip_json_nulls(after_hk)
+        if stripped is .Object { keys: sk, .. } && sk.len() <= 256 {
+            fail isocast.proto.invalid("hotkeys: remove null entries before saving; over-limit table would activate on reload")
+        }
+    }
+    for i in 0..keys.len() {
+        let id = keys.get(i)
+        let row = values.get(i)
+        if before_hk.is_object() && before_hk.get_view(id).is_some() && isocast.proto.get(before_hk, id) == row {
+            continue
+        }
+        if hotkey_row_activates_on_strip(id, row) {
+            fail isocast.proto.invalid("hotkeys.$id: malformed binding has null fields that would activate or change it when saved; remove the null fields or delete the binding")
+        }
+    }
+}
+
+// Omit rows that would become active (or change) once TOML serialization drops
+// JSON nulls, keeping reload semantics aligned with the in-memory table.
+priv fn stable_hotkeys_for_toml(raw_hk: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = raw_hk else { return raw_hk.clone() }
+    let out = std.json.object()
+    let kept = 0u64
+    for i in 0..keys.len() {
+        let id = keys.get(i)
+        let row = values.get(i)
+        if row.is_null() || hotkey_row_activates_on_strip(id, row) { continue }
+        out.push(id, row)
+        kept += 1
+    }
+    if keys.len() > 256 && kept <= 256 { return isocast.proto.object([]) }
+    out.finish()
+}
+
+priv fn load_hotkey_effects(mut s: Server) needs { std.sys.Fs, std.sys.Stdio, mediaio.Storage } fails { Fault } {
+    let path = "${s.book.dir}/$HOTKEY_EFFECTS_FILE"
+    let seeded_path = "${s.book.dir}/$HOTKEY_EFFECTS_SEEDED"
+    let seeded = path_present_or_error(seeded_path)
+    let has_file = path_present_or_error(path)
+    if seeded || has_file {
+        if !seeded {
+            atomic(seeded_path, "1\n")?
+        }
+        s.hotkey_effects = read_hotkey_effects(path)
+        s.hotkey_effects_dirty = false
+        return
+    }
+    let effects = collect_seed_hotkey_effects(s)
+    atomic(path, encode_hotkey_effects(effects.view_of()))?
+    atomic(seeded_path, "1\n")?
+    s.hotkey_effects = effects
+    s.hotkey_effects_dirty = false
+}
+
+priv fn save_hotkey_effects(mut s: Server) needs { mediaio.Storage } {
+    s.hotkey_effects_dirty = (try atomic("${s.book.dir}/$HOTKEY_EFFECTS_FILE", encode_hotkey_effects(s.hotkey_effects.view_of()))).is_err()
+}
+
+priv fn is_direct_hotkey_edit(method: str, supplied_setup: bool) -> bool {
+    method == "hotkeys_set" || method == "apply" || method == "apply_checked" ||
+        (method == "start" && supplied_setup)
+}
+
+priv fn approve_changed_hotkey_ids(
+    mut effects: Vec<str>,
+    sent_hk: std.json.Value,
+    before_hk: std.json.Value,
+    after_active: std.json.Value,
+    is_patch: bool,
+) -> bool {
+    let .Object { keys, values } = sent_hk else { return false }
+    let changed = false
+    for i in 0..keys.len() {
+        let sent_row = values.get(i)
+        if sent_row.is_null() { continue }
+        let id = keys.get(i)
+        if after_active.get_view(id).is_none() { continue }
+        let row = isocast.proto.get(after_active, id)
+        if before_hk.is_object() && before_hk.get_view(id).is_some() {
+            let old_row = isocast.proto.get(before_hk, id)
+            if !is_patch && old_row == sent_row { continue }
+            if isocast.proto.same_hotkey_binding_effect(id, old_row, row) { continue }
+        }
+        if add_hotkey_effect(mut effects, isocast.proto.text(row, "action", ""), isocast.proto.get(row, "args")) {
+            changed = true
+        }
+    }
+    changed
+}
+
+// Approve only valid active bindings for IDs the local person actually edited
+// in this request. A `hotkeys_set` `patch` approves every explicitly named
+// non-null binding ID even when its chord is unchanged (so re-recording the
+// same chord in Settings approves it). Other direct edits approve only named
+// IDs whose binding was added or changed; omitting `hotkeys`, editing another
+// row, resolving a conflict on another row, or resubmitting an unchanged row
+// adds nothing.
+priv fn approve_direct_hotkey_edits(
+    mut effects: Vec<str>,
+    method: str,
+    params: std.json.Value,
+    before_hk: std.json.Value,
+    after_hk: std.json.Value,
+) -> bool {
+    let after_active = isocast.proto.active_hotkeys(after_hk)
+    if !after_active.is_object() { return false }
+    if method == "hotkeys_set" {
+        let patch = isocast.proto.get(params, "patch")
+        if patch is .Object { keys, values } {
+            let changed = false
+            for i in 0..keys.len() {
+                if values.get(i).is_null() { continue }
+                let id = keys.get(i)
+                if after_active.get_view(id).is_none() { continue }
+                let row = isocast.proto.get(after_active, id)
+                if add_hotkey_effect(mut effects, isocast.proto.text(row, "action", ""), isocast.proto.get(row, "args")) {
+                    changed = true
+                }
+            }
+            return changed
+        }
+        return approve_changed_hotkey_ids(mut effects, isocast.proto.get(params, "bindings"), before_hk, after_active, false)
+    }
+    let patch = isocast.proto.get(params, "patch")
+    if patch.is_object() {
+        return approve_changed_hotkey_ids(mut effects, isocast.proto.get(patch, "hotkeys"), before_hk, after_active, true)
+    }
+    let setup = isocast.proto.get(params, "setup")
+    if !setup.is_object() { return false }
+    approve_changed_hotkey_ids(mut effects, isocast.proto.get(setup, "hotkeys"), before_hk, after_active, false)
+}
+
+priv fn is_hotkey_effect_approved(s: Server, action: str, args: std.json.Value) -> bool {
+    s.hotkey_effects.contains(isocast.proto.hotkey_effect_key(action, args))
+}
+
+priv fn with_cover_guard(caller: isocast.proto.Caller) -> isocast.proto.Caller {
+    if !(caller is .LocalPerson { .. }) { return caller.clone() }
+    let limits = isocast.proto.install_limits(caller)
+    limits.enforce_cover_guard = true
+    with_limits(caller, move limits)
+}
+
+// Check input file paths inside a hotkey's arguments at fire time. A
+// person-approved transition hotkey may use its own effective transition file;
+// unapproved effects must stay inside current shared folders, and other
+// restricted-caller inputs must also satisfy the caller's own media roots.
+priv fn check_hotkey_fire_files(
+    s: Server, caller: isocast.proto.Caller, approved: bool,
+    binding_id: str, action: str, args: std.json.Value,
+) needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    let is_person = caller is .LocalPerson { .. }
+    if is_person && approved { return }
+    let row = isocast.proto.object([
+        ("action", isocast.proto.string(action)),
+        ("args", args.clone()),
+    ])
+    let own_tr: Option<(str, str)> = if approved && isocast.proto.is_transition_hotkey(row) {
+        isocast.proto.transition_media_ref(isocast.proto.get(args, "transition"))
+    } else { .None }
+    let shared_caller = isocast.proto.Caller.LocalMcp { client: "hotkey" }
+    for (field, path) in isocast.proto.hotkey_row_media_files(binding_id, row)? {
+        if own_tr is .Some((tf, tp)) && field == "hotkeys.$binding_id.args.transition.$tf" && path == tp {
+            continue
+        }
+        if !approved && !allowed_media(s, shared_caller, path) {
+            fail isocast.proto.denied("$field: expected a regular file in an approved folder")
+        }
+        if !is_person && !allowed_media(s, caller, path) {
+            fail isocast.proto.denied("$field: expected a regular file in an approved folder")
+        }
+    }
+}
+
+// Validate a program.screenshot hotkey destination at enqueue, before capture,
+// and immediately before writing. Unapproved effects always require a parent
+// directory inside current shared folders.
+priv fn validate_hotkey_shot_dest(
+    s: Server, caller: isocast.proto.Caller, grant_gen: u64, require_shared: bool,
+    raw_path: str, bound_parent: str,
+) -> (str, str, u64) needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    if caller is .Plugin { id, .. } {
+        let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("plugin $id disabled or removed")
+        if grant_gen != 0 && ext.grant_gen != grant_gen {
+            fail isocast.proto.denied("plugin $id grants changed")
+        }
+        let (bp, bpar) = validate_plugin_screenshot_root(s, ext, raw_path, "args.path")?
+        if !bound_parent.is_empty() && bpar != bound_parent {
+            fail isocast.proto.denied("args.path: destination parent changed")
+        }
+        if require_shared {
+            let shared = [r.clone() for r in s.book.roots.get()]
+            let _ = authorize_input_path(s, bpar, shared, "args.path", "args.path: outside shared folders")?
+        }
+        return (bp, bpar, ext.grant_gen)
+    }
+    let check_caller = if require_shared && caller is .LocalPerson { .. } {
+        isocast.proto.Caller.LocalMcp { client: "hotkey" }
+    } else {
+        caller.clone()
+    }
+    let (bp, bpar) = validate_screenshot_dest(s, check_caller, .None, raw_path, "args.path", bound_parent)?
+    (bp, bpar, 0u64)
+}
+
+// --- Inline unit tests ---
+
+priv fn sync_sim_file(path: str) needs { std.sys.Fs, mediaio.SimControl } fails { Fault } {
+    let bytes = mediaio.SimControl.crash_snapshot(path, []) ?? fail fault("missing sim file $path")
+    std.sys.Fs.write(path, bytes) ?? fail fault("write sim file $path")
+}
+
+test "approved hotkey effects seed once and fail closed when missing or damaged" {
+    let sim = std.sync.Shared.new_mutex(SimHostState {})
+    defer std.sync.Shared.release_mutex(move sim)
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, SimHost(move sim.share()), reactor.Reactor.Disabled, ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/takes")?
+        std.sys.Fs.make_dir_all("/private")?
+        std.sys.write_text("/private/slide.png", "slide")?
+
+        let base_json = r##"{
+            "version": 1, "name": "SeedShow",
+            "canvas": {"width": 640, "height": 360, "fps": 30},
+            "sources": [
+                {"id": "bg", "kind": "color", "color": "#112233"},
+                {"id": "safe_bg", "kind": "color", "color": "#003399"},
+                {"id": "slide", "kind": "image", "path": "/private/slide.png"}
+            ],
+            "scenes": [
+                {"id": "live", "items": [{"source": "bg"}]},
+                {"id": "safe", "items": [{"source": "safe_bg"}, {"source": "slide", "visible": false}]}
+            ],
+            "active_scene": "live",
+            "cover": {"scene": "safe"},
+            "hotkeys": {
+                "panic": {"keys": "f17", "action": "cover.on"},
+                "reveal": {"keys": "f18", "action": "cover.off"},
+                "show": {"keys": "f16", "action": "item.show", "args": {"scene": "safe", "item": "slide"}}
+            },
+            "recording": {"folder": "/takes", "program": {"encoder": {"codec": "h264"}}}
+        }"##
+        let s = hotkeys_test_server(base_json)?
+        let alt = s.book.lib.create(isocast.library.Create { kind: .Profile, name: "Alt" })?
+        std.sys.write_text("/book/profiles/$alt.json", r#"{"name":"Alt","canvas":{"fps":30},"hotkeys":{"hide":{"keys":"f15","action":"item.hide","args":{"scene":"safe","item":"slide"}}}}"#)?
+
+        let hist_doc = set_field_verbatim(s.ctl.setup.raw, "hotkeys", isocast.proto.parse_json(r#"{"hshot":{"keys":"f13","action":"program.screenshot","args":{"path":"/private/hist.png"}}}"#)?)
+        let _ = s.book.log.record(isocast.history.Metadata { collection: "default", revision: 1, ts_ms: 10 }, hist_doc.encode())?
+
+        // First run seeds live, inactive profile and saved history bindings and writes the seeded marker.
+        load_hotkey_effects(mut s)?
+        sync_sim_file("/book/hotkey-effects.json")?
+        sync_sim_file("/book/hotkey-effects.seeded")?
+        let show_args = isocast.proto.parse_json(r#"{"scene":"safe","item":"slide"}"#)?
+        assert is_hotkey_effect_approved(s, "item.show", show_args)
+        assert is_hotkey_effect_approved(s, "item.hide", show_args)
+        assert is_hotkey_effect_approved(s, "program.screenshot", isocast.proto.parse_json(r#"{"path":"/private/hist.png"}"#)?)
+
+        // Reload with intact file preserves approvals.
+        let s_ok = hotkeys_test_server(base_json)?
+        load_hotkey_effects(mut s_ok)?
+        assert is_hotkey_effect_approved(s_ok, "item.show", show_args)
+
+        // Missing file after seeding does NOT re-seed and approves nothing.
+        std.sys.Fs.remove("/book/hotkey-effects.json")?
+        let s_missing = hotkeys_test_server(base_json)?
+        load_hotkey_effects(mut s_missing)?
+        assert s_missing.hotkey_effects.is_empty()
+
+        // Damaged variants approve nothing, preserve a damaged copy, and do not re-seed.
+        for bad in ["{corrupt", "{}", r#"{"version":2,"effects":[]}"#, r#"{"version":1.0,"effects":[]}"#, r#"{"version":1,"effects":["nope"]}"#, r#"{"version":1,"effects":[],"extra":1}"#] {
+            std.sys.write_text("/book/hotkey-effects.json", bad)?
+            let s_bad = hotkeys_test_server(base_json)?
+            load_hotkey_effects(mut s_bad)?
+            assert s_bad.hotkey_effects.is_empty()
+        }
+        assert std.sys.Fs.exists("/book/hotkey-effects.json.damaged-1")?
+
+        // Existing file without the seeded marker still does not re-seed and records the marker.
+        std.sys.Fs.remove("/book/hotkey-effects.seeded")?
+        std.sys.write_text("/book/hotkey-effects.json", r#"{"version":1,"effects":[]}"#)?
+        let s_nomark = hotkeys_test_server(base_json)?
+        load_hotkey_effects(mut s_nomark)?
+        assert s_nomark.hotkey_effects.is_empty()
+        sync_sim_file("/book/hotkey-effects.seeded")?
+
+        // Directory in place of the file approves nothing.
+        std.sys.Fs.remove("/book/hotkey-effects.json")?
+        std.sys.Fs.make_dir_all("/book/hotkey-effects.json")?
+        let s_dir = hotkeys_test_server(base_json)?
+        load_hotkey_effects(mut s_dir)?
+        assert s_dir.hotkey_effects.is_empty()
+
+        // With an empty set, cover.on and cover.off still work, while unapproved item.show is blocked under Cover.
+        refresh_hotkeys(mut s_missing, false)
+        let gen = s_missing.hotkeys.generation
+        sim.with_mutex { mut st =>
+            st.poll_replies.push(r#"{"urgent_edges":[{"binding":"panic","generation":GEN,"phase":"press"},{"binding":"panic","generation":GEN,"phase":"release"}]}"#.replace("GEN", "$gen"))
+        }
+        pump_hotkeys(mut s_missing, mut io)?
+        assert s_missing.ctl.cover.on
+        sim.with_mutex { mut st =>
+            st.now_ms += 200
+            st.poll_replies.push(r#"{"edges":[{"binding":"show","generation":GEN,"phase":"press"},{"binding":"show","generation":GEN,"phase":"release"}]}"#.replace("GEN", "$gen"))
+        }
+        pump_hotkeys(mut s_missing, mut io)?
+        assert !s_missing.ctl.setup.scenes[1].items[1].visible
+        sim.with_mutex { mut st =>
+            st.now_ms += 200
+            st.poll_replies.push(r#"{"urgent_edges":[{"binding":"reveal","generation":GEN,"phase":"press"},{"binding":"reveal","generation":GEN,"phase":"release"}]}"#.replace("GEN", "$gen"))
+        }
+        pump_hotkeys(mut s_missing, mut io)?
+        assert !s_missing.ctl.cover.on
+
+        // A later direct person edit approves only the newly edited binding, not older unapproved ones.
+        let _ = rpc_call(mut s_missing, mut io, 10, "hotkeys_set", isocast.proto.parse_json(r#"{"patch":{"mk":{"keys":"f14","action":"recording.marker","args":{"label":"new"}}}}"#)?)?
+        assert !is_hotkey_effect_approved(s_missing, "item.show", show_args)
+        assert is_hotkey_effect_approved(s_missing, "recording.marker", isocast.proto.parse_json(r#"{"label":"new"}"#)?)
+    }
+}
+
+test "only direct local-person binding edits approve effects; imports, copies, switches, conflicts and history do not" {
+    let sim = std.sync.Shared.new_mutex(SimHostState {})
+    defer std.sync.Shared.release_mutex(move sim)
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, SimHost(move sim.share()), Surfaces.Disabled, compositor.Compositor.Sim(compositor.SimOptions.default()), typeset.Typeset.Sim, reactor.Reactor.Disabled, ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/book/history/objects")?
+        std.sys.Fs.make_dir_all("/takes")?
+        std.sys.Fs.make_dir_all("/shared")?
+        std.sys.Fs.make_dir_all("/private")?
+        std.sys.write_text("/shared/wipe.png", "wipe")?
+        std.sys.write_text("/private/secret.png", "secret")?
+        atomic("/book/history/versions.jsonl", "")?
+        atomic("/takes/.dir", "")?
+        atomic("/shared/.dir", "")?
+        atomic("/private/.dir", "")?
+
+        let base_json = r##"{
+            "version": 1, "name": "EffectShow",
+            "canvas": {"width": 640, "height": 360, "fps": 30},
+            "sources": [
+                {"id": "bg", "kind": "color", "color": "#112233"},
+                {"id": "safe_bg", "kind": "color", "color": "#003399"},
+                {"id": "slide", "kind": "image", "path": "/private/secret.png"},
+                {"id": "music", "kind": "media", "files": ["/private/m.wav"], "audio": {"muted": false}}
+            ],
+            "scenes": [
+                {"id": "live", "items": [{"source": "bg"}]},
+                {"id": "safe", "items": [{"source": "safe_bg"}, {"source": "slide", "visible": false}, {"source": "music"}]}
+            ],
+            "active_scene": "live",
+            "cover": {"scene": "safe"},
+            "hotkeys": {
+                "panic": {"keys": "f17", "action": "cover.on"},
+                "mark": {"keys": "f16", "action": "recording.marker", "args": {"label": "mark"}},
+                "shot": {"keys": "f15", "action": "recording.marker", "args": {"label": "shot"}},
+                "wipe": {"keys": "f14", "action": "recording.marker", "args": {"label": "wipe"}}
+            },
+            "recording": {"folder": "/takes", "program": {"audio": ["music"], "encoder": {"codec": "h264"}}}
+        }"##
+        let s = hotkeys_test_server(base_json)?
+        s.book.roots.set(["/shared"])?
+        std.sys.write_text("/book/profiles/default.json", part(s.ctl.setup.raw, true).encode())?
+        std.sys.write_text("/book/collections/default.toml", collection_text(s.ctl.setup.raw))?
+        load_hotkey_effects(mut s)?
+        sound_controls(mut s.demand, s.ctl, [])
+
+        // MCP binds item.show, program.screenshot, transition.set, and push_to_mute on Cover audio.
+        let m1 = mcp_call(mut s, mut io, "hotkeys_set", isocast.proto.parse_json(r#"{
+            "patch": {
+                "mark": {"keys": "f16", "action": "item.show", "args": {"scene": "safe", "item": "slide"}},
+                "shot": {"keys": "f15", "action": "program.screenshot", "args": {"path": "/shared/s.png"}},
+                "wipe": {"keys": "f14", "action": "transition.set", "args": {"transition": {"kind": "luma_wipe", "image": "/shared/wipe.png"}}},
+                "ptm": {"keys": "f13", "action": "audio.push_to_mute", "args": {"source": "music"}}
+            }
+        }"#)?)?
+        assert isocast.proto.get(m1, "error").is_null()
+        let show_args = isocast.proto.parse_json(r#"{"scene":"safe","item":"slide"}"#)?
+        assert !is_hotkey_effect_approved(s, "item.show", show_args)
+
+        // MCP cannot plant a parser-rejected row via full apply (extra: null or extra: true).
+        for bad_row in [
+            r#"{"keys":"f19","action":"cover.off","extra":null}"#,
+            r#"{"keys":"f19","action":"cover.toggle","extra":true}"#,
+        ] {
+            let hk = set_field_verbatim(isocast.proto.get(s.ctl.setup.raw, "hotkeys"), "sneak", isocast.proto.parse_json(bad_row)?)
+            let full = set_field_verbatim(s.ctl.setup.raw, "hotkeys", hk)
+            let rep = mcp_call(mut s, mut io, "apply", isocast.proto.object([
+                ("revision", isocast.proto.value(s.ctl.revision)),
+                ("setup", full),
+            ]))?
+            assert isocast.proto.get(isocast.proto.get(rep, "error"), "code").as_i64() == .Some(isocast.proto.NOT_PERMITTED)
+        }
+
+        // Unrelated full-setup apply by a local person does NOT approve unchanged MCP bindings.
+        let renamed = assigned(s.ctl.setup.raw, "name", isocast.proto.string("Renamed"))
+        let pr = rpc_call(mut s, mut io, 10, "apply", isocast.proto.object([
+            ("revision", isocast.proto.value(s.ctl.revision)),
+            ("setup", renamed),
+        ]))?
+        assert isocast.proto.get(pr, "error").is_null()
+        assert !is_hotkey_effect_approved(s, "item.show", show_args)
+
+        // Active partial profile import omitting mark keeps mark unapproved (even after switching).
+        let imp = mcp_call(mut s, mut io, "library_import", isocast.proto.parse_json(r#"{
+            "profile": {
+                "name": "Partial",
+                "recording": {"folder": "/takes", "program": {"encoder": {"codec": "h264"}}},
+                "hotkeys": {"panic": {"keys": "f17", "action": "cover.on"}}
+            },
+            "switch": true
+        }"#)?)?
+        assert isocast.proto.get(imp, "error").is_null()
+        assert !is_hotkey_effect_approved(s, "item.show", show_args)
+
+        // Profile copy and switch by a local person add nothing.
+        let cp = rpc_call(mut s, mut io, 10, "library_create", isocast.proto.parse_json(r#"{"kind":"profile","name":"CopyP"}"#)?)?
+        assert isocast.proto.get(cp, "error").is_null()
+        let cp_id = isocast.proto.text(isocast.proto.get(cp, "result"), "id", "")
+        sync_sim_file("/book/profiles/$cp_id.json")?
+        let _ = rpc_call(mut s, mut io, 10, "library_switch", isocast.proto.object([("kind", isocast.proto.string("profile")), ("id", isocast.proto.string(cp_id))]))?
+        assert !is_hotkey_effect_approved(s, "item.show", show_args)
+
+        // Record a version directly (as a cue does), remove mark, then restore as local person: still unapproved.
+        s.ctl.setup = isocast.proto.from_setup(assigned(s.ctl.setup.raw, "name", isocast.proto.string("CueVer")))?
+        s.ctl.revision += 1
+        let cue_out = isocast.control.Outcome { reply: .Immediate("") }
+        let v_cue = record_edit(mut s, mut cue_out, .LocalMcp { client: "mcp:cue" }, .Null)
+        let v_cue_id = v_cue.as_str() ?? fail fault("expected version id")
+        let _ = mcp_call(mut s, mut io, "hotkeys_set", isocast.proto.parse_json(r#"{"patch":{"mark":null}}"#)?)?
+        let rest = rpc_call(mut s, mut io, 10, "history_restore", isocast.proto.object([("version", isocast.proto.string(v_cue_id))]))?
+        assert isocast.proto.get(rest, "error").is_null()
+        assert !is_hotkey_effect_approved(s, "item.show", show_args)
+
+        // Resolving a chord conflict on a different binding does not approve the unchanged row.
+        let conflict_hk = assigned(isocast.proto.get(s.ctl.setup.raw, "hotkeys"), "blocker",
+            isocast.proto.parse_json(r#"{"keys":"f16","action":"recording.marker","args":{"label":"b"}}"#)?)
+        s.ctl.setup = isocast.proto.from_setup(assigned(s.ctl.setup.raw, "hotkeys", conflict_hk))?
+        let rm_b = rpc_call(mut s, mut io, 10, "hotkeys_set", isocast.proto.parse_json(r#"{"patch":{"blocker":null}}"#)?)?
+        assert isocast.proto.get(rm_b, "error").is_null()
+        assert !is_hotkey_effect_approved(s, "item.show", show_args)
+
+        // Unapproved hold pressed before Cover is suspended when Cover turns on, and refused while Cover is on.
+        let gen = s.hotkeys.generation
+        sim.with_mutex { mut st =>
+            st.poll_replies.push(r#"{"edges":[{"binding":"ptm","generation":GEN,"phase":"press"}]}"#.replace("GEN", "$gen"))
+        }
+        pump_hotkeys(mut s, mut io)?
+        assert s.demand.sounds[0].gain == 0.0f32
+        let _ = rpc_call(mut s, mut io, 10, "cover", isocast.proto.parse_json(r#"{"on":true}"#)?)?
+        assert s.ctl.cover.on && s.demand.sounds[0].gain > 0.5f32
+        sim.with_mutex { mut st =>
+            st.now_ms += 200
+            st.poll_replies.push(r#"{"edges":[{"binding":"ptm","generation":GEN,"phase":"release"}]}"#.replace("GEN", "$gen"))
+        }
+        pump_hotkeys(mut s, mut io)?
+        let ptm_denied = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f13","phase":"press"}"#)?)?
+        assert isocast.proto.get(isocast.proto.get(ptm_denied, "error"), "code").as_i64() == .Some(isocast.proto.NOT_PERMITTED)
+
+        // Unapproved item.show is refused under Cover for both global and focused local-person presses.
+        sim.with_mutex { mut st =>
+            st.now_ms += 200
+            st.poll_replies.push(r#"{"edges":[{"binding":"mark","generation":GEN,"phase":"press"},{"binding":"mark","generation":GEN,"phase":"release"}]}"#.replace("GEN", "$gen"))
+        }
+        pump_hotkeys(mut s, mut io)?
+        assert !s.ctl.setup.scenes[1].items[1].visible
+        sim.with_mutex { mut st => st.now_ms += 200 }
+        let foc = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f16","phase":"press"}"#)?)?
+        assert isocast.proto.get(isocast.proto.get(foc, "error"), "code").as_i64() == .Some(isocast.proto.NOT_PERMITTED)
+        assert !s.ctl.setup.scenes[1].items[1].visible
+
+        // Unapproved screenshot queued while /shared is allowed is cancelled if /shared is revoked before write.
+        let q = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f15","phase":"press"}"#)?)?
+        assert isocast.proto.flag(isocast.proto.get(q, "result"), "queued", false) && s.hotkeys.shots.len() == 1
+        s.hotkeys.shots[0].image = "iVBORw0KGgo="
+        s.book.roots.set([])?
+        process_hotkey_shots(mut s)
+        assert s.hotkeys.shots.is_empty()
+        assert sim.with_mutex { mut st => st.saved_pngs.is_empty() }
+
+        // Unapproved transition.set is blocked at fire time after /shared is revoked.
+        sim.with_mutex { mut st =>
+            st.now_ms += 200
+            st.poll_replies.push(r#"{"edges":[{"binding":"wipe","generation":GEN,"phase":"press"},{"binding":"wipe","generation":GEN,"phase":"release"}]}"#.replace("GEN", "$gen"))
+        }
+        pump_hotkeys(mut s, mut io)?
+        assert isocast.proto.get(s.ctl.setup.raw, "transition").is_null()
+
+        // Unapproved collection.switch to a different Cover scene is blocked while Cover is on.
+        let other_col = s.book.lib.create(isocast.library.Create { kind: .Collection, name: "OtherCol" })?
+        let other_doc = isocast.proto.parse_json(r##"{"version":1,"name":"OtherCol","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#ff0000"}],"scenes":[{"id":"live","items":[{"source":"bg"}]}]}"##)?
+        std.sys.write_text("/book/collections/$other_col.toml", collection_text(other_doc))?
+        let sw_bind = mcp_call(mut s, mut io, "hotkeys_set", isocast.proto.object([
+            ("patch", isocast.proto.object([
+                ("swcol", isocast.proto.object([
+                    ("keys", isocast.proto.string("f19")),
+                    ("action", isocast.proto.string("collection.switch")),
+                    ("args", isocast.proto.object([("id", isocast.proto.string(other_col))])),
+                ])),
+            ])),
+        ]))?
+        assert isocast.proto.get(sw_bind, "error").is_null()
+        let sw_try = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f19","phase":"press"}"#)?)?
+        assert isocast.proto.get(isocast.proto.get(sw_try, "error"), "code").as_i64() == .Some(isocast.proto.NOT_PERMITTED)
+        assert s.book.collection == "default"
+
+        // Resubmitting an unchanged full bindings map does not approve mark.
+        let cur_bindings = isocast.proto.active_hotkeys(isocast.proto.get(s.ctl.setup.raw, "hotkeys"))
+        let full_same = rpc_call(mut s, mut io, 10, "hotkeys_set", isocast.proto.object([("bindings", cur_bindings)]))?
+        assert isocast.proto.get(full_same, "error").is_null()
+        assert !is_hotkey_effect_approved(s, "item.show", show_args)
+
+        // Direct local-person hotkeys_set patch of mark with the same chord approves the effect so it works under Cover.
+        let _ = rpc_call(mut s, mut io, 10, "hotkeys_set", isocast.proto.parse_json(r#"{"patch":{"mark":{"keys":"f16","action":"item.show","args":{"scene":"safe","item":"slide"}}}}"#)?)?
+        assert is_hotkey_effect_approved(s, "item.show", show_args)
+        let ok_show = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f16","phase":"press"}"#)?)?
+        assert isocast.proto.flag(isocast.proto.get(ok_show, "result"), "queued", false)
+        assert s.ctl.setup.scenes[1].items[1].visible
+    }
+}
+
+test "focused local press keeps its own client slot, and plugin-imported panic stays usable after disable" {
+    let sim = std.sync.Shared.new_mutex(SimHostState {})
+    defer std.sync.Shared.release_mutex(move sim)
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, SimHost(move sim.share()), reactor.Reactor.Disabled, ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/takes")?
+        let s = hotkeys_test_server(r##"{
+            "version": 1, "name": "SlotShow",
+            "canvas": {"width": 640, "height": 360, "fps": 30},
+            "sources": [{"id": "bg", "kind": "color", "color": "#112233"}],
+            "scenes": [
+                {"id": "live", "items": [{"source": "bg"}]},
+                {"id": "alt", "items": [{"source": "bg"}]}
+            ],
+            "active_scene": "live",
+            "hotkeys": {"panic": {"keys": "f17", "action": "cover.on"}},
+            "recording": {"folder": "/takes", "program": {"encoder": {"codec": "h264"}}}
+        }"##)?
+        std.sys.write_text("/book/profiles/default.json", part(s.ctl.setup.raw, true).encode())?
+        std.sys.write_text("/book/collections/default.toml", collection_text(s.ctl.setup.raw))?
+        load_hotkey_effects(mut s)?
+
+        // MCP binds sw -> scene.switch(alt) (unapproved).
+        let mb = mcp_call(mut s, mut io, "hotkeys_set", isocast.proto.parse_json(r#"{"patch":{"sw":{"keys":"f13","action":"scene.switch","args":{"scene":"alt"}}}}"#)?)?
+        assert isocast.proto.get(mb, "error").is_null()
+        assert !is_hotkey_effect_approved(s, "scene.switch", isocast.proto.parse_json(r#"{"scene":"alt"}"#)?)
+
+        // Put a Viewer remote in client slot 0 and a fresh local person in slot 1, then press focused.
+        let pin = isocast.remote.Fingerprint.from_bytes([15u8; 32])
+        s.remote.db.enable("127.0.0.1", false)?
+        s.remote.db.add(pin, "Viewer", .Viewer)?
+        let h = isocast.remote.Hello.new("0.0.19", "test")?
+        let conn = s.remote.db.accept(pin, h, isocast.remote.ALPN, std.bytes.of_str(h.to_frame()))?
+        let viewer = Client { fd: 5, remote: true, remote_id: pin.hex(), access: .Some(conn),
+            line: ipc.LineCodec.new(65536) ?? fail fault("c"), out: ipc.Outbox.new(65536) ?? fail fault("o") }
+        let local_client = Client { fd: 10,
+            line: ipc.LineCodec.new(65536) ?? fail fault("c"), out: ipc.Outbox.new(65536) ?? fail fault("o") }
+        s.clients = [viewer, local_client]
+        let sw = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f13","phase":"press"}"#)?)?
+        assert isocast.proto.flag(isocast.proto.get(sw, "result"), "queued", false)
+        assert s.ctl.scene == "alt"
+
+        // Plugin with cover + library_import imports a profile carrying panic, then is disabled: panic still fires.
+        let pm = isocast.library.PluginManifest.parse(r#"{"id":"deck","name":"Deck","version":"1.0.0","api":1,"permissions":{"methods":["library_import","cover"]}}"#)
+            ?? fail fault("manifest")
+        s.extensions.push(Extension { listener: 81, enabled: true, manifest: pm, recordings: "", filters: [], root: "", roots: [], pid: 0, retry_at: 0 })
+        s.clients.push(Client { fd: 31, scope: 81, line: ipc.LineCodec.new(65536) ?? fail fault("c"), out: ipc.Outbox.new(65536) ?? fail fault("o") })
+        let imp = rpc_call(mut s, mut io, 31, "library_import", isocast.proto.parse_json(r#"{
+            "profile": {
+                "name": "PlugProf",
+                "recording": {"folder": "/takes", "program": {"encoder": {"codec": "h264"}}},
+                "hotkeys": {"panic": {"keys": "f17", "action": "cover.on"}}
+            },
+            "switch": true
+        }"#)?)?
+        assert isocast.proto.get(imp, "error").is_null()
+        s.extensions[0].enabled = false
+        let gen = s.hotkeys.generation
+        sim.with_mutex { mut st =>
+            st.now_ms += 200
+            st.poll_replies.push(r#"{"urgent_edges":[{"binding":"panic","generation":GEN,"phase":"press"},{"binding":"panic","generation":GEN,"phase":"release"}]}"#.replace("GEN", "$gen"))
+        }
+        pump_hotkeys(mut s, mut io)?
+        assert s.ctl.cover.on
+    }
+}
+
+test "malformed null-field hotkey rows stay inactive across edits and cannot activate on import, restore or reload" {
+    let sim = std.sync.Shared.new_mutex(SimHostState {})
+    defer std.sync.Shared.release_mutex(move sim)
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, SimHost(move sim.share()), reactor.Reactor.Disabled, ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/takes")?
+        let base_json = r##"{
+            "version": 1, "name": "StableShow",
+            "canvas": {"width": 640, "height": 360, "fps": 30},
+            "sources": [
+                {"id": "bg", "kind": "color", "color": "#112233"},
+                {"id": "safe_bg", "kind": "color", "color": "#003399"},
+                {"id": "card", "kind": "color", "color": "#ff0000"}
+            ],
+            "scenes": [
+                {"id": "live", "items": [{"source": "bg"}]},
+                {"id": "safe", "items": [{"source": "safe_bg"}, {"source": "card", "visible": false}]}
+            ],
+            "active_scene": "live",
+            "cover": {"scene": "safe"},
+            "hotkeys": {"panic": {"keys": "f17", "action": "cover.on"}},
+            "recording": {"folder": "/takes", "program": {"encoder": {"codec": "h264"}}}
+        }"##
+        let s = hotkeys_test_server(base_json)?
+        std.sys.write_text("/book/collections/default.toml", collection_text(s.ctl.setup.raw))?
+        load_hotkey_effects(mut s)?
+        let show_args = isocast.proto.parse_json(r#"{"scene":"safe","item":"card"}"#)?
+        let bad_hk = isocast.proto.parse_json(r#"{
+            "panic": {"keys": "f17", "action": "cover.on"},
+            "dormant": {"keys": "f16", "action": "item.show", "args": {"scene": "safe", "item": "card"}, "extra": null},
+            "dormant-off": {"keys": "f18", "action": "cover.off", "extra": null}
+        }"#)?
+        let bad_setup = set_field_verbatim(s.ctl.setup.raw, "hotkeys", bad_hk)
+
+        // Personal whole-setup import, profile import and full apply reject rows that activate on null stripping.
+        let imp_whole = rpc_call(mut s, mut io, 10, "library_import", isocast.proto.object([
+            ("setup", bad_setup.clone()),
+            ("switch", isocast.proto.value(true)),
+        ]))?
+        assert isocast.proto.get(isocast.proto.get(imp_whole, "error"), "code").as_i64() == .Some(isocast.proto.INVALID_PARAMS)
+        let imp_prof = rpc_call(mut s, mut io, 10, "library_import", isocast.proto.object([
+            ("profile", isocast.proto.object([
+                ("name", isocast.proto.string("BadP")),
+                ("recording", isocast.proto.get(s.ctl.setup.raw, "recording")),
+                ("hotkeys", bad_hk.clone()),
+            ])),
+            ("switch", isocast.proto.value(false)),
+        ]))?
+        assert isocast.proto.get(isocast.proto.get(imp_prof, "error"), "code").as_i64() == .Some(isocast.proto.INVALID_PARAMS)
+        let app_bad = rpc_call(mut s, mut io, 10, "apply", isocast.proto.object([
+            ("revision", isocast.proto.value(s.ctl.revision)),
+            ("setup", bad_setup.clone()),
+        ]))?
+        assert isocast.proto.get(isocast.proto.get(app_bad, "error"), "code").as_i64() == .Some(isocast.proto.INVALID_PARAMS)
+
+        // Personal history restore of a version with such a row is rejected.
+        let hist_row = s.book.log.record(isocast.history.Metadata { collection: "default", revision: 1, ts_ms: 10 }, bad_setup.encode())?
+        let rest = rpc_call(mut s, mut io, 10, "history_restore", isocast.proto.object([("version", isocast.proto.string(hist_row.id))]))?
+        assert isocast.proto.get(isocast.proto.get(rest, "error"), "code").as_i64() == .Some(isocast.proto.INVALID_PARAMS)
+
+        // Switching to a saved profile containing such a row is rejected.
+        let bad_pid = s.book.lib.create(isocast.library.Create { kind: .Profile, name: "SavedBad" })?
+        std.sys.write_text("/book/profiles/$bad_pid.json", isocast.proto.object([
+            ("name", isocast.proto.string("SavedBad")),
+            ("canvas", isocast.proto.object([("fps", isocast.proto.value(30u64))])),
+            ("hotkeys", bad_hk),
+        ]).encode())?
+        let sw_bad = rpc_call(mut s, mut io, 10, "library_switch", isocast.proto.object([
+            ("kind", isocast.proto.string("profile")),
+            ("id", isocast.proto.string(bad_pid)),
+        ]))?
+        assert isocast.proto.get(isocast.proto.get(sw_bad, "error"), "code").as_i64() == .Some(isocast.proto.INVALID_PARAMS)
+
+        // Even if already present in memory, editing an unrelated binding or saving TOML never activates or approves it.
+        s.ctl.setup = isocast.proto.from_setup(bad_setup)?
+        let edit_other = rpc_call(mut s, mut io, 10, "hotkeys_set", isocast.proto.parse_json(r#"{"patch":{"mk":{"keys":"f14","action":"recording.marker","args":{"label":"ok"}}}}"#)?)?
+        assert isocast.proto.get(edit_other, "error").is_null()
+        let live_hk = isocast.proto.get(s.ctl.setup.raw, "hotkeys")
+        let live_active = isocast.proto.active_hotkeys(live_hk)
+        assert live_active.get_view("dormant").is_none() && live_active.get_view("dormant-off").is_none()
+        assert isocast.proto.get(live_hk, "dormant").get_view("extra").is_some()
+        assert !is_hotkey_effect_approved(s, "item.show", show_args)
+        assert is_hotkey_effect_approved(s, "recording.marker", isocast.proto.parse_json(r#"{"label":"ok"}"#)?)
+
+        // assigned_keeping_hotkeys strips nulls outside hotkeys while preserving nulls inside hotkeys.
+        let mixed = isocast.proto.parse_json(r#"{"name":"S","stream":null,"canvas":{"width":320,"background":null},"hotkeys":{"bad":{"keys":"f16","action":"cover.off","extra":null}}}"#)?
+        let wrapped = assigned_keeping_hotkeys(isocast.proto.object([]), "setup", mixed)
+        let inner = isocast.proto.get(wrapped, "setup")
+        assert inner.get_view("stream").is_none()
+        assert isocast.proto.get(inner, "canvas").get_view("background").is_none()
+        assert isocast.proto.get(isocast.proto.get(inner, "hotkeys"), "bad").get_view("extra") is .Some(ev) && ev.is_null()
+
+        // Full apply omitting hotkeys keeps the malformed rows verbatim and unapproved.
+        let no_hk = isocast.proto.merge_patch(s.ctl.setup.raw, isocast.proto.object([("hotkeys", .Null), ("name", isocast.proto.string("Renamed"))]))
+        let app_omit = rpc_call(mut s, mut io, 10, "apply", isocast.proto.object([
+            ("revision", isocast.proto.value(s.ctl.revision)),
+            ("setup", no_hk),
+        ]))?
+        assert isocast.proto.get(app_omit, "error").is_null()
+        assert isocast.proto.active_hotkeys(isocast.proto.get(s.ctl.setup.raw, "hotkeys")).get_view("dormant").is_none()
+        assert !is_hotkey_effect_approved(s, "item.show", show_args)
+
+        // Collection TOML serialization omits unstable rows so reload cannot activate them.
+        let reloaded = parse_setup_toml(collection_text(s.ctl.setup.raw))?
+        let rel_active = isocast.proto.active_hotkeys(isocast.proto.get(reloaded.raw, "hotkeys"))
+        assert rel_active.get_view("panic").is_some() && rel_active.get_view("mk").is_some()
+        assert rel_active.get_view("dormant").is_none() && rel_active.get_view("dormant-off").is_none()
+    }
+}

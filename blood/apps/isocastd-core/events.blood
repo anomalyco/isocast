@@ -1,0 +1,512 @@
+namespace isocastd_core
+
+// Event emission, rate limiting and overload detection matching Rust's
+// `Event` payloads (`crates/isocast-protocol/src/api.rs`).
+
+priv const LEVELS_EVENT_INTERVAL_MS: u64 = 50
+priv const DEVICE_POLL_INTERVAL_MS: u64 = 5000
+priv const REFUSED_MAX_METHOD_BYTES: u64 = 64
+priv const REFUSED_MAX_MESSAGE_BYTES: u64 = 512
+priv const REFUSED_MAX_BY_BYTES: u64 = 80
+priv const REFUSED_MAX_PEER_KEY_BYTES: u64 = 128
+priv const REFUSED_GLOBAL_INTERVAL_MS: u64 = 100
+priv const REFUSED_PEER_INTERVAL_MS: u64 = 250
+priv const REFUSED_MAX_PEERS: u64 = 64
+
+priv struct RefusedLimit {
+    last_global_ms: u64 = 0,
+    peers: Vec<(str, u64)> = [],
+}
+
+priv struct OverloadWatch {
+    session: str = "",
+    take: u64 = 0,
+    sent: bool = false,
+    baseline: Vec<(str, u64, u64)> = [],
+    stream_baseline: Option<(u64, u64)> = .None,
+}
+
+priv fn truncate_utf8(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let end = max_bytes
+    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
+    text[0..end].clone()
+}
+
+priv fn watchers_want(c: isocast.control.Controller, kind: str) -> bool {
+    for w in c.watchers {
+        let inc = w.kinds.is_empty() || w.kinds.contains(kind)
+        if inc && !w.except.contains(kind) { return true }
+    }
+    false
+}
+
+priv fn emit_server_event(mut s: Server, kind: str, data: std.json.Value) {
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    isocast.control.emit(s.ctl, mut out, kind, data)
+    queue_events(mut s, out.events)
+}
+
+priv fn emit_engine_changed(mut s: Server, running: bool) {
+    if s.engine_announced == running { return }
+    s.engine_announced = running
+    emit_server_event(mut s, "engine_changed", isocast.proto.object([
+        ("running", isocast.proto.value(running)),
+    ]))
+}
+
+priv fn library_changed_payload(
+    action: str, kind: Option<str>, id: Option<str>, collection: str, profile: str,
+) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("action", isocast.proto.string(action))
+    if kind is .Some(k) && !k.is_empty() { obj.push("kind", isocast.proto.string(k)) }
+    if id is .Some(v) && !v.is_empty() { obj.push("id", isocast.proto.string(v)) }
+    obj.push("collection", if collection.is_empty() { .Null } else { isocast.proto.string(collection) })
+    obj.push("profile", if profile.is_empty() { .Null } else { isocast.proto.string(profile) })
+    obj.finish()
+}
+
+priv fn emit_library_changed(
+    s: Server, mut out: isocast.control.Outcome, action: str, kind: Option<str>, id: Option<str>,
+) {
+    let col = s.book.collection.clone()
+    let prof = current(s.book.lib, .Profile)
+    isocast.control.emit(s.ctl, mut out, "library_changed", library_changed_payload(action, kind, id, col, prof))
+}
+
+priv fn plugin_process_state(ext: Extension) -> Option<str> {
+    if ext.manifest.process.is_none() { return .None }
+    if ext.pid > 0 { .Some("running") }
+    else if ext.enabled && ext.retry_at != 0 { .Some("restarting") }
+    else { .Some("stopped") }
+}
+
+priv fn plugin_state_label(ext: Extension) -> str {
+    if !ext.enabled { "disabled" }
+    else if ext.retry_at != 0 { "failed" }
+    else { "ok" }
+}
+
+priv fn emit_plugin_changed(mut s: Server, id: str, action: str, state: str, process: Option<str>) {
+    let obj = std.json.object()
+    obj.push("id", isocast.proto.string(id))
+    obj.push("action", isocast.proto.string(action))
+    obj.push("state", isocast.proto.string(state))
+    if process is .Some(p) { obj.push("process", isocast.proto.string(p)) }
+    emit_server_event(mut s, "plugin_changed", obj.finish())
+}
+
+priv fn emit_cues_changed(
+    s: Server, mut out: isocast.control.Outcome, waiting: u64, held: bool, by: str,
+) {
+    let obj = std.json.object()
+    obj.push("waiting", isocast.proto.value(waiting))
+    obj.push("held", isocast.proto.value(held))
+    if !by.is_empty() { obj.push("by", isocast.proto.string(by)) }
+    isocast.control.emit(s.ctl, mut out, "cues_changed", obj.finish())
+}
+
+priv fn emit_cues_changed_now(mut s: Server, by: str) {
+    let obj = std.json.object()
+    obj.push("waiting", isocast.proto.value(s.plan.queue.list().len()))
+    obj.push("held", isocast.proto.value(s.plan.queue.held_since_ms().is_some()))
+    if !by.is_empty() { obj.push("by", isocast.proto.string(by)) }
+    emit_server_event(mut s, "cues_changed", obj.finish())
+}
+
+priv fn emit_replay_status(mut s: Server, status: std.json.Value) {
+    emit_server_event(mut s, "replay", isocast.proto.object([("replay", status.clone())]))
+}
+
+priv fn emit_replay_saved(mut s: Server, saved: std.json.Value) {
+    emit_server_event(mut s, "replay_saved", isocast.proto.object([("saved", saved.clone())]))
+}
+
+priv fn emit_governor_changed(mut s: Server) {
+    emit_server_event(mut s, "governor_changed", isocast.proto.object([
+        ("governor", build_governor_status(s)),
+    ]))
+}
+
+priv fn emit_remote_paired(mut s: Server, pin: isocast.remote.Fingerprint, name: str, paired_at: u64) {
+    let client = isocast.proto.object([
+        ("id", isocast.proto.string(pin.hex())),
+        ("name", isocast.proto.string(name)),
+        ("spki", isocast.proto.string(pin.format())),
+        ("paired_at", isocast.proto.value(paired_at)),
+        ("last_seen", isocast.proto.value(paired_at)),
+        ("address", .Null),
+    ])
+    emit_server_event(mut s, "remote_paired", isocast.proto.object([("client", client)]))
+}
+
+priv fn emit_remote_revoked(mut s: Server, client_id: str) {
+    emit_server_event(mut s, "remote_revoked", isocast.proto.object([
+        ("client_id", isocast.proto.string(client_id)),
+    ]))
+}
+
+priv fn emit_remote_disabled(mut s: Server) {
+    emit_server_event(mut s, "remote_disabled", isocast.proto.object([]))
+}
+
+priv fn emit_remote_client_event(mut s: Server, connected: bool, client_id: str, name: str, addr: str) {
+    let peer = isocast.proto.object([
+        ("transport", isocast.proto.string("tls")),
+        ("client_id", isocast.proto.string(client_id)),
+        ("name", isocast.proto.string(name)),
+        ("addr", isocast.proto.string(addr)),
+    ])
+    let kind = if connected { "remote_client_connected" } else { "remote_client_disconnected" }
+    emit_server_event(mut s, kind, isocast.proto.object([("peer", peer)]))
+}
+
+priv fn refused_allow(mut lim: RefusedLimit, peer_key: str, now_ms: u64) -> bool {
+    let now = if now_ms == 0 { 1u64 } else { now_ms }
+    if lim.last_global_ms != 0 && now.saturating_sub(lim.last_global_ms) < REFUSED_GLOBAL_INTERVAL_MS {
+        return false
+    }
+    if (lim.peers.find_index { row => row.0 == peer_key }) is .Some(idx) {
+        if now.saturating_sub(lim.peers[idx].1) < REFUSED_PEER_INTERVAL_MS { return false }
+        lim.peers[idx] = (peer_key.clone(), now)
+        lim.last_global_ms = now
+        return true
+    }
+    if lim.peers.len() >= REFUSED_MAX_PEERS {
+        let oldest = 0u64
+        for i in 1..lim.peers.len() {
+            if lim.peers[i].1 < lim.peers[oldest].1 { oldest = i }
+        }
+        lim.peers[oldest] = (peer_key.clone(), now)
+    } else {
+        lim.peers.push((peer_key.clone(), now))
+    }
+    lim.last_global_ms = now
+    true
+}
+
+/// Publish `refused` only for known method names from network callers, with
+/// bounded field lengths and global/per-peer rate limits so a remote peer
+/// cannot flood or disconnect watchers with refused notifications.
+priv fn emit_refused_at(mut s: Server, caller: isocast.proto.Caller, method: str, err: isocast.proto.RpcError, now_ms: u64) {
+    if err.code != isocast.proto.NOT_PERMITTED { return }
+    if method.is_empty() || method.len() > REFUSED_MAX_METHOD_BYTES { return }
+    let (raw_key, raw_by) = match caller {
+        .RemotePeer { name, id, .. } => ("r:$id", if name.is_empty() { id.clone() } else { name.clone() }),
+        .ObsWebsocket { id, .. } => ("w:$id", if id.is_empty() { "obs-websocket" } else { "obs-websocket client $id" }),
+        _ => return,
+    }
+    if !methods().contains(method) { return }
+    let peer_key = truncate_utf8(raw_key, REFUSED_MAX_PEER_KEY_BYTES)
+    if !refused_allow(mut s.refused_limit, peer_key, now_ms) { return }
+    let safe_method = truncate_utf8(method, REFUSED_MAX_METHOD_BYTES)
+    let safe_msg = truncate_utf8(scrub(s, err.message), REFUSED_MAX_MESSAGE_BYTES)
+    let safe_by = truncate_utf8(raw_by, REFUSED_MAX_BY_BYTES)
+    let obj = std.json.object()
+    obj.push("method", isocast.proto.string(safe_method))
+    obj.push("message", isocast.proto.string(safe_msg))
+    if !safe_by.is_empty() { obj.push("by", isocast.proto.string(safe_by)) }
+    emit_server_event(mut s, "refused", obj.finish())
+}
+
+priv fn emit_refused(mut s: Server, caller: isocast.proto.Caller, method: str, err: isocast.proto.RpcError) needs { Host } {
+    emit_refused_at(mut s, caller, method, err, Host.wall())
+}
+
+priv fn check_reply_refused(mut s: Server, caller: isocast.proto.Caller, method: str, raw: str) needs { Host } {
+    if !(caller is .RemotePeer { .. } | .ObsWebsocket { .. }) { return }
+    if !raw.contains("\"error\"") { return }
+    let msg = std.json.Value.parse(raw) ?? return
+    let err = isocast.proto.get(msg, "error")
+    if isocast.proto.get(err, "code").as_i64() == .Some(isocast.proto.NOT_PERMITTED) {
+        let e = isocast.proto.RpcError {
+            code: isocast.proto.NOT_PERMITTED,
+            message: isocast.proto.text(err, "message", ""),
+        }
+        emit_refused(mut s, caller, method, e)
+    }
+}
+
+priv fn emit_levels_event(mut s: Server) needs { Host } {
+    if !watchers_want(s.ctl, "levels") { return }
+    let now = Host.wall()
+    if s.levels_last_ms != 0 && now.saturating_sub(s.levels_last_ms) < LEVELS_EVENT_INTERVAL_MS { return }
+    let rows = build_live_levels(s)
+    if rows.is_empty() { return }
+    s.levels_last_ms = now
+    emit_server_event(mut s, "levels", isocast.proto.object([
+        ("levels", isocast.proto.array(rows)),
+    ]))
+}
+
+priv fn device_entry_id(row: std.json.Value) -> str {
+    let v = isocast.proto.get(row, "id")
+    if v.as_str() is .Some(s) { return s.clone() }
+    if v.is_null() { return "" }
+    v.encode()
+}
+
+/// Diff two device inventories across cameras, microphones, displays and audio
+/// outputs and emit `device_changed` events matching Rust's `devices_came_or_went`.
+priv fn diff_device_events(before: std.json.Value, after: std.json.Value) -> Vec<std.json.Value> {
+    let events: Vec<std.json.Value> = []
+    if !before.is_object() || !after.is_object() { return events }
+    for (key, kind) in [("cameras", "camera"), ("microphones", "microphone"),
+        ("displays", "display"), ("audio_outputs", "audio_output")] {
+        let old_v = isocast.proto.get(before, key)
+        let new_v = isocast.proto.get(after, key)
+        if !old_v.is_array() || !new_v.is_array() { continue }
+        let old_rows = isocast.proto.items(old_v)
+        let new_rows = isocast.proto.items(new_v)
+        for dev in new_rows {
+            let id = device_entry_id(dev)
+            if id.is_empty() { continue }
+            if !(old_rows.any { other => device_entry_id(other) == id }) {
+                events.push(isocast.proto.object([
+                    ("action", isocast.proto.string("added")),
+                    ("kind", isocast.proto.string(kind)),
+                    ("id", isocast.proto.string(id)),
+                    ("name", isocast.proto.string(isocast.proto.text(dev, "name", ""))),
+                ]))
+            }
+        }
+        for dev in old_rows {
+            let id = device_entry_id(dev)
+            if id.is_empty() { continue }
+            if !(new_rows.any { other => device_entry_id(other) == id }) {
+                events.push(isocast.proto.object([
+                    ("action", isocast.proto.string("removed")),
+                    ("kind", isocast.proto.string(kind)),
+                    ("id", isocast.proto.string(id)),
+                    ("name", isocast.proto.string(isocast.proto.text(dev, "name", ""))),
+                ]))
+            }
+        }
+    }
+    events
+}
+
+priv fn emit_device_changes(mut s: Server, before: std.json.Value, after: std.json.Value) {
+    if !before.is_object() || !after.is_object() { return }
+    let diffs = diff_device_events(before, after)
+    for row in diffs {
+        emit_server_event(mut s, "device_changed", row)
+    }
+}
+
+priv fn poll_device_changes(mut s: Server, timeout: i32) -> i32 needs { Host } {
+    if !s.cfg.hwtest.is_empty() { return timeout }
+    if !s.inv.worker_active || s.ctl.shutdown_requested || !watchers_want(s.ctl, "device_changed") {
+        s.inv_poll_at = 0
+        return timeout
+    }
+    let now = Host.wall()
+    if s.inv_poll_at == 0 {
+        s.inv_poll_at = now.saturating_add(DEVICE_POLL_INTERVAL_MS)
+    } else if now >= s.inv_poll_at {
+        if !s.inv.inflight { s.inv.want_refresh = true }
+        s.inv_poll_at = now.saturating_add(DEVICE_POLL_INTERVAL_MS)
+    }
+    let left = std.num.min(DEVICE_POLL_INTERVAL_MS, s.inv_poll_at.saturating_sub(now)).to_i32()
+    if timeout < 0 || left < timeout { left } else { timeout }
+}
+
+priv fn is_overloaded_counts(dropped: u64, due: u64) -> bool {
+    dropped >= 30 && dropped.saturating_mul(50) >= due
+}
+
+priv fn ended_early_slots_for(rec: isocast.proto.Recovery, owner: str) -> u64 {
+    let total = 0u64
+    for inc in rec.incidents {
+        if inc.state == "ended_early" && inc.owner_id == owner {
+            total = total.saturating_add(inc.lost_slots)
+        }
+    }
+    total
+}
+
+/// Emit `encoder_overload` at most once per take when recorded files drop
+/// frames above Rust's threshold (`>= 30` frames and `>= 2%` of due frames)
+/// and the disk is not behind.
+priv fn check_encoder_overload(mut s: Server, take: u64, files: [isocast.control.FileStats]) needs { Host } {
+    let .Some(session) = s.ctl.session else { return }
+    if session.manifest.take_index != take { return }
+    if s.overload.session != session.manifest.session || s.overload.take != take {
+        let base: Vec<(str, u64, u64)> = []
+        for f in files { base.push((f.source.clone(), f.frames, f.dropped_frames)) }
+        s.overload = OverloadWatch { session: session.manifest.session.clone(), take, sent: false, baseline: base, stream_baseline: .None }
+    }
+    let stream_dropped = s.ctl.stream_stats.dropped_frames
+    let stream_sent = s.ctl.stream_stats.frames_sent
+    for r in s.net.routes {
+        if !r.done {
+            stream_dropped = stream_dropped.saturating_add(r.stats.dropped_frames)
+            stream_sent = stream_sent.saturating_add(r.stats.frames_sent)
+        }
+    }
+    let (sb_drop, sb_sent) = match s.overload.stream_baseline {
+        .Some(pair) => pair,
+        .None => {
+            s.overload.stream_baseline = .Some((stream_dropped, stream_sent))
+            (stream_dropped, stream_sent)
+        },
+    }
+    if s.overload.sent || s.ctl.rec_state is .Paused || s.low_space { return }
+    let dropping: Vec<(str, u64, f64)> = []
+    for f in files {
+        let (f0, d0) = match (s.overload.baseline.find { b => b.0 == f.source }) {
+            .Some(b) => (b.1, b.2),
+            .None => (0u64, 0u64),
+        }
+        let ended = ended_early_slots_for(session.manifest.video_recovery, f.source)
+        let dropped = f.dropped_frames.saturating_sub(d0).saturating_sub(ended)
+        let due = f.frames.saturating_sub(f0).saturating_add(dropped)
+        if is_overloaded_counts(dropped, due) {
+            let pct = dropped.to_f64() * 100.0 / std.num.max(1u64, due).to_f64()
+            dropping.push((f.source.clone(), dropped, pct))
+        }
+    }
+    if dropping.is_empty() { return }
+    let sd = stream_dropped.saturating_sub(sb_drop)
+    let sdue = stream_sent.saturating_sub(sb_sent).saturating_add(sd)
+    if is_overloaded_counts(sd, sdue) {
+        let pct = sd.to_f64() * 100.0 / std.num.max(1u64, sdue).to_f64()
+        dropping.push(("stream", sd, pct))
+    }
+    s.overload.sent = true
+    dropping.sort_by { a, b =>
+        if a.2 > b.2 { std.Ordering.Less } else if a.2 < b.2 { std.Ordering.Greater } else { std.Ordering.Equal }
+    }
+    let protected_dropping = dropping.any { d => d.0 == "program" || d.0.ends_with("-program") }
+    let names: Vec<str> = []
+    let rows: Vec<std.json.Value> = []
+    for d in dropping {
+        let pct_str = ""
+        std.text.push_f64(mut pct_str, d.2, 0)
+        names.push("${d.0} ($pct_str%)")
+        rows.push(isocast.proto.object([
+            ("output", isocast.proto.string(d.0)),
+            ("dropped_frames", isocast.proto.value(d.1)),
+            ("percent", isocast.proto.value(d.2)),
+        ]))
+    }
+    let verb = if names.len() == 1 { "is" } else { "are" }
+    let reason = "the video encoders fell behind, so ${std.text.join(names, ", ")} $verb dropping frames; ISO encodes yield first, then other canvases' outputs to protect main; main can still lose frames if its own workload is too high"
+    let elapsed = isocast.control.media_tick(session, ticks()).to_f64() / mediatime.TICKS_PER_SEC.to_f64()
+    let overload = isocast.proto.object([
+        ("take", isocast.proto.value(take)),
+        ("elapsed_seconds", isocast.proto.value(elapsed)),
+        ("dropping", isocast.proto.array(rows)),
+        ("protected_dropping", isocast.proto.value(protected_dropping)),
+        ("reason", isocast.proto.string(reason)),
+        ("workload_key", isocast.proto.string("")),
+    ])
+    emit_server_event(mut s, "encoder_overload", isocast.proto.object([("overload", overload)]))
+}
+
+test "device diff and encoder overload thresholds match Rust semantics" {
+    let before = isocast.proto.parse_json(r#"{"cameras":[{"id":"c1","name":"FaceTime"}],"microphones":[{"id":"m1","name":"Mic"}],"displays":[{"id":"d1","name":"Main"}],"audio_outputs":[]}"#)?
+    let after = isocast.proto.parse_json(r#"{"cameras":[{"id":"c2","name":"USB Cam"}],"microphones":[{"id":"m1","name":"Mic"}],"displays":[{"id":"d1","name":"Main"}],"audio_outputs":[{"id":"o1","name":"Speakers"}]}"#)?
+    let diffs = diff_device_events(before, after)
+    assert diffs.len() == 3
+    assert isocast.proto.text(diffs[0], "action", "") == "added" && isocast.proto.text(diffs[0], "kind", "") == "camera" && isocast.proto.text(diffs[0], "id", "") == "c2"
+    assert isocast.proto.text(diffs[1], "action", "") == "removed" && isocast.proto.text(diffs[1], "kind", "") == "camera" && isocast.proto.text(diffs[1], "id", "") == "c1"
+    assert isocast.proto.text(diffs[2], "action", "") == "added" && isocast.proto.text(diffs[2], "kind", "") == "audio_output" && isocast.proto.text(diffs[2], "id", "") == "o1"
+    assert !is_overloaded_counts(29, 100)
+    assert !is_overloaded_counts(30, 1501)
+    assert is_overloaded_counts(30, 1500)
+}
+
+test "event payloads, refused bounds and rate limits, and overload session reset" {
+    let setup = isocast.proto.parse_setup(r##"{"version":1,"name":"Ev","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}]}"##)?
+    let cfg = Settings { os: "macos", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+        service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+        stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+        cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+    let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+    let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+    defer s.key.wipe()
+    let c_local = Client { fd: 10, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(65536)? }
+    s.clients.push(move c_local)
+    s.ctl.watchers.push(isocast.control.Watcher { client: 10, kinds: [], except: [] })
+
+    // B3: Refused ignores local callers, unknown methods, and oversized method names.
+    let peer_a = isocast.proto.Caller.RemotePeer { id: "abc", name: "iPad", can_apply: false }
+    let peer_b = isocast.proto.Caller.RemotePeer { id: "def", name: "Phone", can_apply: false }
+    emit_refused_at(mut s, .LocalPerson { by: "local" }, "shutdown", isocast.proto.denied("local denied"), 1000)
+    emit_refused_at(mut s, peer_a, "no_such_method", isocast.proto.denied("nope"), 1000)
+    emit_refused_at(mut s, peer_a, "A".repeat(400000), isocast.proto.denied("huge"), 1000)
+    assert s.clients[0].out.len() == 0 && !s.clients[0].drop
+
+    // Known method emits, with message truncated to REFUSED_MAX_MESSAGE_BYTES (512).
+    let long_msg = "x".repeat(4096)
+    emit_refused_at(mut s, peer_a, "debug_set", isocast.proto.denied(long_msg), 1000)
+    let ref_raw = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+    let ref_doc = std.json.Value.parse(ref_raw.trim())?
+    let ref_p = isocast.proto.get(ref_doc, "params")
+    assert isocast.proto.text(ref_p, "type", "") == "refused"
+    assert isocast.proto.text(ref_p, "method", "") == "debug_set"
+    assert isocast.proto.text(ref_p, "by", "") == "iPad"
+    assert isocast.proto.text(ref_p, "message", "").len() == REFUSED_MAX_MESSAGE_BYTES
+    s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
+
+    // Global (100 ms) and per-peer (250 ms) rate limits suppress floods.
+    emit_refused_at(mut s, peer_b, "shutdown", isocast.proto.denied("d"), 1050)
+    assert s.clients[0].out.len() == 0
+    emit_refused_at(mut s, peer_a, "shutdown", isocast.proto.denied("d"), 1150)
+    assert s.clients[0].out.len() == 0
+    emit_refused_at(mut s, peer_b, "shutdown", isocast.proto.denied("d"), 1150)
+    assert s.clients[0].out.len() > 0
+    s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
+    emit_refused_at(mut s, peer_a, "shutdown", isocast.proto.denied("d"), 1260)
+    assert s.clients[0].out.len() > 0
+    s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
+
+    // Peer table stays bounded at REFUSED_MAX_PEERS.
+    for k in 0u64..100 {
+        let ws = isocast.proto.Caller.ObsWebsocket { id: "10.0.0.$k:4455" }
+        emit_refused_at(mut s, ws, "shutdown", isocast.proto.denied("d"), 2000 + k * 200)
+        s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
+    }
+    assert s.refused_limit.peers.len() <= REFUSED_MAX_PEERS
+
+    // Remote lifecycle and governor events.
+    let pin = isocast.remote.Fingerprint.from_bytes(std.crypto.sha256(b"peer"))
+    emit_remote_paired(mut s, pin, "Deck", 12345)
+    emit_remote_client_event(mut s, true, pin.hex(), "Deck", "192.168.1.9")
+    emit_remote_client_event(mut s, false, pin.hex(), "Deck", "192.168.1.9")
+    emit_remote_revoked(mut s, pin.hex())
+    emit_remote_disabled(mut s)
+    emit_governor_changed(mut s)
+    let evs = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+    assert evs.contains("\"type\":\"remote_paired\"") && evs.contains("\"type\":\"remote_client_connected\"")
+    assert evs.contains("\"type\":\"remote_client_disconnected\"") && evs.contains("\"type\":\"remote_revoked\"")
+    assert evs.contains("\"type\":\"remote_disabled\"") && evs.contains("\"type\":\"governor_changed\"")
+    s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
+
+    // NB5: encoder_overload resets across distinct sessions that both start at take 1.
+    provide { Host.Disabled } {
+        let start_req = isocast.proto.Request { method: "start", params: isocast.proto.object([]) }
+        let _ = isocast.control.handle_rpc(mut s.ctl, .LocalPerson { by: "local" }, start_req, 0, 1000)
+        let f0 = [isocast.control.FileStats { source: "program", frames: 100, dropped_frames: 0 }]
+        let f1 = [isocast.control.FileStats { source: "program", frames: 200, dropped_frames: 40 }]
+        check_encoder_overload(mut s, 1, f0)
+        assert s.clients[0].out.len() == 0
+        check_encoder_overload(mut s, 1, f1)
+        assert (std.text.from_utf8_slice(s.clients[0].out.peek()) ?? "").contains("\"type\":\"encoder_overload\"")
+        s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
+        // Same session + take 1 does not emit twice.
+        let f2 = [isocast.control.FileStats { source: "program", frames: 300, dropped_frames: 90 }]
+        check_encoder_overload(mut s, 1, f2)
+        assert s.clients[0].out.len() == 0
+        // New session at take 1 resets sent flag and baseline.
+        if s.ctl.session.take() is .Some(sess) {
+            sess.manifest.session = "session-two"
+            s.ctl.session = .Some(sess)
+        }
+        check_encoder_overload(mut s, 1, f0)
+        check_encoder_overload(mut s, 1, f1)
+        assert (std.text.from_utf8_slice(s.clients[0].out.peek()) ?? "").contains("\"type\":\"encoder_overload\"")
+    }
+}
