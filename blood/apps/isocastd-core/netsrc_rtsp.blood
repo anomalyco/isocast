@@ -110,9 +110,11 @@ priv struct RtspAudio {
     frag_seq: u16 = 0,
     frag_ts: u32 = 0,
     frag_ssrc: u32 = 0,
+    frag_rx_ms: Option<u64> = .None,
     last_l: i32 = 0,
     last_r: i32 = 0,
     has_last: bool = false,
+    last_rx_ms: Option<(u64, u64)> = .None,
     tl: RtpTimeline = RtpTimeline {},
 }
 
@@ -127,6 +129,7 @@ priv struct RtspConn {
     origin_ms: u64 = 0,
     sr_aligned: bool = false,
     skip_next_frame: bool = false,
+    frame_rx_ms: Option<u64> = .None,
     req_deadline_ms: u64 = 0,
 }
 
@@ -211,9 +214,11 @@ priv fn rtsp_discard(mut c: RtspConn) {
     if c.audio.take() is .Some(a) {
         a.frag.clear()
         a.frag_need = 0
+        a.frag_rx_ms = .None
         a.last_l = 0
         a.last_r = 0
         a.has_last = false
+        a.last_rx_ms = .None
         a.tl = RtpTimeline { clock: a.tl.clock }
         c.audio = .Some(move a)
     }
@@ -474,7 +479,8 @@ priv fn g711_sample(kind: RtspAudioKind, b: u8) -> i32 {
     if kind == .Pcmu { g711_ulaw_to_i32(b) } else { g711_alaw_to_i32(b) }
 }
 
-priv fn rtsp_on_g711(mut a: RtspAudio, p: rtp.Packet, now_ms: u64, mut origin_ms: u64, mut has_origin: bool,
+priv fn rtsp_on_g711(mut a: RtspAudio, p: rtp.Packet, now_ms: u64, pkt_span: Option<(u64, u64)>,
+    mut origin_ms: u64, mut has_origin: bool,
     mut out: Vec<NetSrcUnit>, mut budget: NetSrcBudget, mut over_budget: bool) {
     let ch = a.channels.to_u64()
     let rate = a.tl.clock.to_u64()
@@ -517,22 +523,31 @@ priv fn rtsp_on_g711(mut a: RtspAudio, p: rtp.Packet, now_ms: u64, mut origin_ms
             pcm.push_u16_le(std.num.clamp(r, -32768i64, 32767i64).to_i16().to_u16())
         }
     }
+    let out_span: Option<(u64, u64)> = if rate != 48000 && a.has_last {
+        if a.last_rx_ms is .Some((p0, p1)) && pkt_span is .Some((c0, c1)) {
+            .Some((std.num.min(p0, c0), std.num.max(p1, c1)))
+        } else { .None }
+    } else { pkt_span }
     let last = count - 1
     a.last_l = g711_sample(a.kind, d[last * ch])
     a.last_r = if ch == 2 { g711_sample(a.kind, d[last * ch + 1]) } else { a.last_l }
     a.has_last = true
+    a.last_rx_ms = pkt_span
     let pts = rtp_map_pts(mut a.tl, p.timestamp, now_ms, mut origin_ms, mut has_origin)
     let label = if a.kind == .Pcmu { "pcmu" } else { "pcma" }
-    out.push(NetSrcUnit { codec: 11, audio_label: label, pts_90k: pts, data: pcm })
+    out.push(NetSrcUnit { codec: 11, audio_label: label, pts_90k: pts, data: pcm, rx_ms: out_span })
 }
 
 // RFC 3640 MPEG4-GENERIC (AAC-hbr / AAC-lbr) and G.711 (PCMU / PCMA) depacketizer.
-priv fn rtsp_on_audio(mut a: RtspAudio, raw: [u8], now_ms: u64, mut origin_ms: u64, mut has_origin: bool,
+priv fn rtsp_on_audio(mut a: RtspAudio, raw: [u8], now_ms: u64, pkt_rx_ms: Option<u64>, mut origin_ms: u64, mut has_origin: bool,
     mut out: Vec<NetSrcUnit>, mut budget: NetSrcBudget, mut over_budget: bool) {
     let .Ok(p) = try rtp.parse_rtp(raw) else { return }
     if p.payload_type != a.pt || p.payload.is_empty() { return }
+    let pkt_span: Option<(u64, u64)> = if pkt_rx_ms is .Some(lo) {
+        .Some((std.num.min(lo, now_ms), std.num.max(lo, now_ms)))
+    } else { .None }
     if a.kind is .Pcmu | .Pcma {
-        rtsp_on_g711(mut a, p, now_ms, mut origin_ms, mut has_origin, mut out, mut budget, mut over_budget)
+        rtsp_on_g711(mut a, p, now_ms, pkt_span, mut origin_ms, mut has_origin, mut out, mut budget, mut over_budget)
         return
     }
     let d = p.payload.view_of()
@@ -541,7 +556,7 @@ priv fn rtsp_on_audio(mut a: RtspAudio, raw: [u8], now_ms: u64, mut origin_ms: u
             if !ns_budget_take(mut budget, 7 + d.len()) { over_budget = true; return }
             if (try aac.raw_to_adts(d, a.asc)) is .Ok(adts) {
                 let pts = rtp_map_pts(mut a.tl, p.timestamp, now_ms, mut origin_ms, mut has_origin)
-                out.push(NetSrcUnit { codec: 3, audio_label: "aac", pts_90k: pts, data: adts })
+                out.push(NetSrcUnit { codec: 3, audio_label: "aac", pts_90k: pts, data: adts, rx_ms: pkt_span })
             }
         }
         return
@@ -572,32 +587,44 @@ priv fn rtsp_on_audio(mut a: RtspAudio, raw: [u8], now_ms: u64, mut origin_ms: u
             a.frag_need = total
             a.frag_ssrc = p.ssrc
             a.frag_ts = p.timestamp
+            a.frag_rx_ms = pkt_rx_ms
+        } else if a.frag_rx_ms is .Some(prev) && pkt_rx_ms is .Some(cur) {
+            a.frag_rx_ms = .Some(std.num.min(prev, cur))
+        } else {
+            a.frag_rx_ms = .None
         }
         if a.frag.len() + body.len() > total {
             a.frag.clear()
             a.frag_need = 0
+            a.frag_rx_ms = .None
             return
         }
         a.frag.push_bytes(body)
         a.frag_seq = std.u16.wrapping_add(p.seq, 1)
         if a.frag.len() == total {
+            let frag_span: Option<(u64, u64)> = if a.frag_rx_ms is .Some(lo) {
+                .Some((std.num.min(lo, now_ms), std.num.max(lo, now_ms)))
+            } else { .None }
             if !ns_budget_take(mut budget, 7 + a.frag.len()) {
                 a.frag.clear()
                 a.frag_need = 0
+                a.frag_rx_ms = .None
                 over_budget = true
                 return
             }
             if (try aac.raw_to_adts(a.frag, a.asc)) is .Ok(adts) {
                 let pts = rtp_map_pts(mut a.tl, p.timestamp, now_ms, mut origin_ms, mut has_origin)
-                out.push(NetSrcUnit { codec: 3, audio_label: "aac", pts_90k: pts, data: adts })
+                out.push(NetSrcUnit { codec: 3, audio_label: "aac", pts_90k: pts, data: adts, rx_ms: frag_span })
             }
             a.frag.clear()
             a.frag_need = 0
+            a.frag_rx_ms = .None
         }
         return
     }
     a.frag.clear()
     a.frag_need = 0
+    a.frag_rx_ms = .None
     let sum = 0u64
     for s in sizes {
         if s.0 > body.len() - sum { return }
@@ -613,7 +640,7 @@ priv fn rtsp_on_audio(mut a: RtspAudio, raw: [u8], now_ms: u64, mut origin_ms: u
         if (try aac.raw_to_adts(body[pos..pos + sz], a.asc)) is .Ok(adts) {
             let step_samples = (frame_idx * a.asc.frame_length.to_u64()).to_i64()
             let pts = (base_pts + rtp_scale_90k(step_samples, a.tl.clock)) & 0x1_ffff_ffffi64
-            out.push(NetSrcUnit { codec: 3, audio_label: "aac", pts_90k: pts, data: adts })
+            out.push(NetSrcUnit { codec: 3, audio_label: "aac", pts_90k: pts, data: adts, rx_ms: pkt_span })
         }
         pos += sz
     }
@@ -621,13 +648,21 @@ priv fn rtsp_on_audio(mut a: RtspAudio, raw: [u8], now_ms: u64, mut origin_ms: u
 
 priv fn rtsp_feed(mut c: RtspConn, data: [u8], now_ms: u64, identity: [u8], cnonce: str, covered: bool,
     mut budget: NetSrcBudget) -> RtspFeed {
+    rtsp_feed_at(mut c, data, now_ms, now_ms, identity, cnonce, covered, mut budget)
+}
+
+priv fn rtsp_feed_at(mut c: RtspConn, data: [u8], now_ms: u64, rx_lo_ms: u64, identity: [u8], cnonce: str, covered: bool,
+    mut budget: NetSrcBudget) -> RtspFeed {
     let res = RtspFeed {}
     for b in data {
+        if c.frame_rx_ms.is_none() { c.frame_rx_ms = .Some(rx_lo_ms) }
         let ev_opt = match try c.demux.push(b) {
             .Ok(v) => v,
             .Err(e) => { res.err = rtsp_error_text(e); return res },
         }
         let .Some(ev) = ev_opt else { continue }
+        let pkt_rx_ms: Option<u64> = if c.frame_rx_ms is .Some(f) { .Some(std.num.min(f, rx_lo_ms)) } else { .None }
+        c.frame_rx_ms = .None
         if !ns_budget_msg(mut budget) {
             res.units.clear()
             res.err = "RTSP message rate limit exceeded"
@@ -676,7 +711,7 @@ priv fn rtsp_feed(mut c: RtspConn, data: [u8], now_ms: u64, identity: [u8], cnon
                 if !over && c.audio.take() is .Some(a) {
                     if channel == a.ch {
                         matched_media = true
-                        rtsp_on_audio(mut a, pkt, now_ms, mut c.origin_ms, mut c.has_origin, mut res.units, mut budget, mut over)
+                        rtsp_on_audio(mut a, pkt, now_ms, pkt_rx_ms, mut c.origin_ms, mut c.has_origin, mut res.units, mut budget, mut over)
                     } else if channel == a.rtcp_ch {
                         rtp_record_sr(mut a.tl, pkt)
                     }
@@ -774,7 +809,7 @@ test "RTSP G.711 PCMU/PCMA expansion, poisoned SDP rejection and expansion budge
     let has_orig = false
     let b = NetSrcBudget {}
     let over = false
-    rtsp_on_audio(mut a, pkt, 100, mut orig, mut has_orig, mut out, mut b, mut over)
+    rtsp_on_audio(mut a, pkt, 100, .Some(100u64), mut orig, mut has_orig, mut out, mut b, mut over)
     assert !over && out.len() == 1 && out[0].codec == 11 && out[0].audio_label == "pcmu" && out[0].data.len() == 3840
 
     // Poisoned SDP sprop-parameter-sets with embedded 00 00 01 is rejected on PLAY.
@@ -807,4 +842,24 @@ test "RTSP G.711 PCMU/PCMA expansion, poisoned SDP rejection and expansion budge
     let bf = NetSrcBudget {}
     let fr = rtsp_feed(mut cf, flood, 100, b"", "00", false, mut bf)
     assert !fr.err.is_empty() && fr.units.is_empty()
+}
+
+test "RTSP G.711 interpolation carries the prior sample receipt range without growing unboundedly" {
+    let asc = aac.AudioSpecificConfig { sample_rate: 48000, channel_config: 2 }
+    let a = RtspAudio { kind: .Pcmu, ch: 2, rtcp_ch: 3, pt: 0, channels: 1, asc, tl: RtpTimeline { clock: 8000 } }
+    let orig = 0u64
+    let has_orig = false
+    let out: Vec<NetSrcUnit> = []
+    let b = NetSrcBudget {}
+    let over = false
+    let p1 = [0x80u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9, 0x10, 0x20, 0x30, 0x40]
+    let p2 = [0x80u8, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 9, 0x7f, 0x7f, 0x7f, 0x7f]
+    let p3 = [0x80u8, 0, 0, 3, 0, 0, 0, 8, 0, 0, 0, 9, 0x7f, 0x7f, 0x7f, 0x7f]
+    rtsp_on_audio(mut a, p1, 100, .Some(90u64), mut orig, mut has_orig, mut out, mut b, mut over)
+    rtsp_on_audio(mut a, p2, 200, .Some(200u64), mut orig, mut has_orig, mut out, mut b, mut over)
+    rtsp_on_audio(mut a, p3, 300, .Some(300u64), mut orig, mut has_orig, mut out, mut b, mut over)
+    assert !over && out.len() == 3
+    assert out[0].rx_ms == .Some((90u64, 100u64))
+    assert out[1].rx_ms == .Some((90u64, 200u64))
+    assert out[2].rx_ms == .Some((200u64, 300u64))
 }

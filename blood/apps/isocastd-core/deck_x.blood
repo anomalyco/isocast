@@ -295,20 +295,32 @@ priv fn deck_save_rpc(mut s: Server, caller: isocast.proto.Caller, p: std.json.V
     if !(caller is .LocalPerson { .. }) {
         fail isocast.proto.denied("slides_save: requires a local person in Isocast or the CLI")
     }
-    let target = deck_resolve_save_target(s, path_opt, folder_opt, name_opt, s.deck_x.doc.name)?
-    if (try std.sys.Fs.lstat(target)) is .Ok(info) {
-        if !(info.kind is .File) {
-            fail isocast.proto.invalid("path: target exists and is not a regular file")
-        }
-        if !replace {
-            fail wrong_state("path: file already exists; pass replace: true to overwrite")
-        }
+    let (parent, file, target, field) = deck_resolve_save_target(s, path_opt, folder_opt, name_opt, s.deck_x.doc.name)?
+    let dir = match try mediaio.Storage.open_dir_strict(parent) {
+        .Ok(d) => move d,
+        .Err(.NotFound) => fail isocast.proto.invalid("$field: folder not found"),
+        .Err(.IsSymlink) => fail isocast.proto.invalid("$field: folder path must not contain a symbolic link"),
+        .Err(.NotRegularFile) | .Err(.InvalidArg) => fail isocast.proto.invalid("$field: expected an existing folder"),
+        .Err(.PermissionDenied) | .Err(.NotPermitted) => fail wrong_state("slides_save: cannot access folder"),
+        .Err(_) => fail wrong_state("slides_save: cannot open folder"),
     }
+    defer { mediaio.Storage.close_dir(move dir) ?? () }
     let encoded = deck_encode_doc(s.deck_x.doc, s.deck_x.presenter)
     if encoded.len() >= DECK_FILE_LIMIT {
         fail isocast.proto.invalid("slides_save: service exceeds $DECK_FILE_LIMIT bytes")
     }
-    atomic(target, "$encoded\n") ?? fail wrong_state("slides_save: cannot write file")
+    let payload = "$encoded\n"
+    let written = if replace {
+        try mediaio.Storage.write_atomic_at(dir, file, payload, 0o600)
+    } else {
+        try mediaio.Storage.write_atomic_new_at(dir, file, payload, 0o600)
+    }
+    match written {
+        .Ok(_) => {},
+        .Err(.AlreadyExists) => fail wrong_state("path: file already exists; pass replace: true to overwrite"),
+        .Err(.IsSymlink) | .Err(.NotRegularFile) => fail isocast.proto.invalid("path: target exists and is not a regular file"),
+        .Err(_) => fail wrong_state("slides_save: cannot write file"),
+    }
     s.deck_x.saved_path = target.clone()
     isocast.proto.object([
         ("ok", isocast.proto.value(true)),
@@ -1052,6 +1064,12 @@ test "slides engine persists per collection, publishes text, guards Cover, wires
         std.sys.Fs.make_dir_all("/book/collections")?
         std.sys.Fs.make_dir_all("/takes")?
         std.sys.Fs.make_dir_all("/export")?
+        {
+            let root_d = mediaio.Storage.open_dir_strict("/")?
+            defer { mediaio.Storage.close_dir(move root_d) ?? () }
+            let exp_d = mediaio.Storage.create_sub_dir_at(root_d, "export", 0o700)?
+            mediaio.Storage.close_dir(move exp_d)?
+        }
         let base = r##"{
             "version": 1, "name": "Church",
             "canvas": {"width": 1280, "height": 720, "fps": 30},
@@ -1192,10 +1210,16 @@ test "slides engine persists per collection, publishes text, guards Cover, wires
         let r_save = rpc_call(mut s, mut io, 10, "slides_save", isocast.proto.parse_json(r#"{"folder":"/export","name":"sunday"}"#)?)?
         let saved_path = isocast.proto.text(isocast.proto.get(r_save, "result"), "path", "")
         assert saved_path == "/export/sunday.slides.json"
-        let saved_ext = mediaio.SimControl.crash_snapshot(saved_path, [])?
-        std.sys.Fs.write(saved_path, saved_ext)?
         let dup_save = rpc_call(mut s, mut io, 10, "slides_save", isocast.proto.parse_json(r#"{"path":"/export/sunday.slides.json"}"#)?)?
         assert isocast.proto.get(isocast.proto.get(dup_save, "error"), "code").as_i64() == .Some(isocast.proto.WRONG_STATE)
+        let rep_save = rpc_call(mut s, mut io, 10, "slides_save", isocast.proto.parse_json(r#"{"path":"/export/sunday.slides.json","replace":true}"#)?)?
+        assert isocast.proto.flag(isocast.proto.get(rep_save, "result"), "ok", false)
+        let miss_save = rpc_call(mut s, mut io, 10, "slides_save", isocast.proto.parse_json(r#"{"path":"/missing/sunday.slides.json"}"#)?)?
+        assert isocast.proto.get(isocast.proto.get(miss_save, "error"), "code").as_i64() == .Some(isocast.proto.INVALID_PARAMS)
+        let (mp, mf, mt, _) = deck_resolve_save_target(s, .Some("/export/ lead.json"), .None, .None, "S")?
+        assert mp == "/export" && mf == " lead.json" && mt == "/export/ lead.json"
+        let saved_ext = mediaio.SimControl.crash_snapshot(saved_path, [])?
+        std.sys.Fs.write(saved_path, saved_ext)?
 
         let r_add = rpc_call(mut s, mut io, 10, "slides_add_text", isocast.proto.parse_json(r#"{"role":"lower_third","scene":"live"}"#)?)?
         assert isocast.proto.text(isocast.proto.get(r_add, "result"), "data", "") == "slides.lower_third"
