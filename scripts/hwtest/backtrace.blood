@@ -1,0 +1,300 @@
+namespace hwprobe
+
+priv struct MapSeg { start: u64, end: u64, base: u64, module: str }
+
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= '0' && b <= '9' { .Some((b - '0').to_u64()) }
+    else if b >= 'a' && b <= 'f' { .Some((b - 'a' + 10).to_u64()) }
+    else if b >= 'A' && b <= 'F' { .Some((b - 'A' + 10).to_u64()) }
+    else { .None }
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    let bytes: [u8] = s
+    if bytes.is_empty() || bytes.len() > 16 { return .None }
+    let v = 0u64
+    for b in bytes {
+        let .Some(d) = hex_val(b) else { return .None }
+        v = (v << 4) | d
+    }
+    .Some(v)
+}
+
+priv fn hex_u64(v: u64) -> str {
+    if v == 0 { return "0x0" }
+    let chars = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let n = v
+    let out = ""
+    while n != 0 {
+        let d = chars[(n & 15)]
+        out = "$d$out"
+        n = n >> 4
+    }
+    "0x$out"
+}
+
+priv fn hex_bare(v: u64) -> str {
+    let h = hex_u64(v)
+    h[2..h.len()].clone()
+}
+
+priv fn matches_seed(name: str, seeds: [str]) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    for seed in seeds {
+        if seed.is_empty() { continue }
+        let id = std.text.ascii_lower_str(seed)
+        if lower == id || (id.len() >= 3 && lower.contains(id)) { return true }
+    }
+    false
+}
+
+priv fn safe_module_leaf(raw: str, seeds: [str]) -> str {
+    let trimmed = raw.trim()
+    let body = trimmed.strip_suffix(" (deleted)") ?? trimmed
+    if body == "[vdso]" { return "vdso" }
+    if !body.starts_with("/") { return "" }
+    let parts = body.split("/")
+    if parts.is_empty() { return "" }
+    let leaf = parts[parts.len() - 1]
+    if leaf.is_empty() || leaf.len() > 64 { return "module" }
+    let bytes: [u8] = leaf
+    let ok = bytes.all { b =>
+        letter(b) || std.text.is_ascii_digit(b) || (b is '.' | '_' | '+' | '-')
+    }
+    if !ok || matches_seed(leaf, seeds) { return "module" }
+    leaf.clone()
+}
+
+priv fn split_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in line.split(" ") {
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+// Convert Linux /proc/<pid>/maps into path-free executable segment records:
+// "<start_hex> <end_hex> <load_base_hex> <basename>\n".
+// Load base is the offset-0 mapping of the same dev:inode (matching dladdr's
+// dli_fbase and addr2line/coredumpctl offsets), falling back to start - offset.
+priv fn compact_proc_maps(raw: str, seeds: [str]) -> str {
+    let bases: Vec<(str, u64)> = []
+    let out = ""
+    let count = 0u64
+    for line in raw.split("\n") {
+        if count >= 512 { break }
+        let cols = split_ws(line.trim())
+        if cols.len() < 6 { continue }
+        let range = cols[0].split("-")
+        if range.len() != 2 { continue }
+        let .Some(start) = parse_hex_u64(range[0]) else { continue }
+        let .Some(end) = parse_hex_u64(range[1]) else { continue }
+        if end <= start { continue }
+        let perms: [u8] = cols[1]
+        if perms.len() < 3 { continue }
+        let .Some(off) = parse_hex_u64(cols[2]) else { continue }
+        let inode = cols[4]
+        let key = if inode != "0" { "${cols[3]}:$inode" } else { "" }
+        if !key.is_empty() && off == 0 {
+            let found = for i in 0..bases.len() {
+                if bases[i].0 == key {
+                    bases[i] = (key.clone(), start)
+                    break true
+                }
+            } else { false }
+            if !found { bases.push((key.clone(), start)) }
+        }
+        if perms[2] != 'x' { continue }
+        let pathname = std.text.join(cols[5..cols.len()].to_vec(), " ")
+        let module = safe_module_leaf(pathname, seeds)
+        if module.is_empty() { continue }
+        let base = start.saturating_sub(off)
+        if !key.is_empty() {
+            for (k, b) in bases {
+                if k == key && b <= start { base = b; break }
+            }
+        }
+        out.push("${hex_bare(start)} ${hex_bare(end)} ${hex_bare(base)} $module\n")
+        count += 1
+    }
+    out
+}
+
+priv fn parse_compact_maps(raw: str, seeds: [str]) -> Vec<MapSeg> {
+    let segs: Vec<MapSeg> = []
+    for line in raw.split("\n") {
+        let cols = split_ws(line.trim())
+        if cols.len() != 4 { continue }
+        let .Some(start) = parse_hex_u64(cols[0]) else { continue }
+        let .Some(end) = parse_hex_u64(cols[1]) else { continue }
+        let .Some(base) = parse_hex_u64(cols[2]) else { continue }
+        if end <= start || base > start { continue }
+        let name = cols[3]
+        let bytes: [u8] = name
+        let ok = !name.is_empty() && name.len() <= 64 && (bytes.all { b =>
+            letter(b) || std.text.is_ascii_digit(b) || (b is '.' | '_' | '+' | '-')
+        })
+        let module = if ok && !matches_seed(name, seeds) { name.clone() } else { "module" }
+        segs.push(MapSeg { start, end, base, module })
+    }
+    segs
+}
+
+priv fn load_compact_maps(r: Run, leaf: str) -> Vec<MapSeg> needs { std.sys.Fs } {
+    if leaf.is_empty() { return [] }
+    let filename = path(r.dir, leaf)
+    let stat = std.sys.Fs.lstat(filename) ?? return []
+    if !(stat.kind is .File) || stat.len > 524288 { return [] }
+    let raw = std.sys.Fs.read_text(filename) ?? return []
+    parse_compact_maps(raw, r.seeds)
+}
+
+priv fn child_pids(me: u64) -> Vec<str> needs { std.sys.Fs } {
+    let direct = std.sys.Fs.read_text("/proc/$me/task/$me/children") ?? ""
+    if !direct.trim().is_empty() {
+        let out: Vec<str> = []
+        for tok in split_ws(direct.trim()) {
+            if digits(tok) && tok.len() <= 10 { out.push(tok.clone()) }
+        }
+        return out
+    }
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list("/proc") ?? return out
+    let want = "$me"
+    for item in entries {
+        if item.name.is_empty() || item.name.len() > 10 || !digits(item.name) { continue }
+        let st = std.sys.Fs.read_text("/proc/${item.name}/stat") ?? continue
+        let parts = st.split(") ")
+        if parts.len() < 2 { continue }
+        let fields = split_ws(parts[parts.len() - 1])
+        if fields.len() >= 2 && fields[1] == want { out.push(item.name.clone()) }
+    }
+    out
+}
+
+priv fn snapshot_child_maps(r: Run, comm_prefix: str, leaf: str) needs { std.sys.Fs, std.sys.Process } {
+    if !linux() { return }
+    let me = std.sys.Process.pid().to_u64()
+    for pid in child_pids(me) {
+        let comm = (std.sys.Fs.read_text("/proc/$pid/comm") ?? "").trim()
+        if !comm.starts_with(comm_prefix) { continue }
+        let raw = std.sys.Fs.read_text("/proc/$pid/maps") ?? continue
+        let snap = compact_proc_maps(raw, r.seeds)
+        if snap.is_empty() { continue }
+        let target = path(r.dir, leaf)
+        let prev = std.sys.Fs.read_text(target) ?? ""
+        if prev.ends_with(snap) { return }
+        let next = if prev.is_empty() || prev.len() + snap.len() + 4 > 262144 {
+            snap
+        } else {
+            "${prev}---\n$snap"
+        }
+        std.sys.Fs.write_atomic(target, std.bytes.of_str(next).view_of()) ?? ()
+        return
+    }
+}
+
+priv fn parse_bt_frame(line: str) -> Option<(u64, u64)> {
+    let cols = split_ws(line.trim())
+    if cols.len() != 2 { return .None }
+    let idx_s = cols[0].strip_prefix("#") ?? return .None
+    if idx_s.is_empty() || idx_s.len() > 3 || !digits(idx_s) { return .None }
+    let idx = std.num.parse_u64(idx_s) ?? return .None
+    let addr_s = cols[1].strip_prefix("0x") ?? return .None
+    let addr = parse_hex_u64(addr_s) ?? return .None
+    .Some((idx, addr))
+}
+
+priv fn is_bt_noise(line: str) -> bool {
+    let t = line.trim()
+    t == "backtrace:" || t.starts_with("blood crash:") || parse_bt_frame(t).is_some()
+}
+
+priv fn resolve_frame(addr: u64, segs: [MapSeg]) -> str {
+    // Scan newest snapshot first; older snapshots still resolve dlclose'd libs.
+    let i = segs.len()
+    while i > 0 {
+        i -= 1
+        let s = segs[i]
+        if addr >= s.start && addr < s.end {
+            return "${s.module}+${hex_u64(addr - s.base)}"
+        }
+    }
+    "unknown"
+}
+
+priv fn clean_crash_header(line: str, seeds: [str]) -> str {
+    let t = line.trim()
+    let head = if (try std.text.split_once(t, " addr=")) is .Ok(p) { p.before.clone() } else { t.clone() }
+    clean(head, seeds, 120)
+}
+
+// Extract the last Blood runtime crash header and up to 16 frames resolved to
+// "module+0xoffset" (no paths, no raw ASLR addresses).
+priv fn format_crash_backtrace(lines: [str], segs: [MapSeg], seeds: [str], kind: str) -> str {
+    let header = ""
+    let in_bt = false
+    let frames: Vec<(u64, u64)> = []
+    for raw in lines {
+        let t = raw.trim()
+        if t.starts_with("blood crash:") {
+            header = clean_crash_header(t, seeds)
+            in_bt = false
+            frames.clear()
+        } else if t == "backtrace:" {
+            in_bt = true
+            frames.clear()
+        } else if in_bt {
+            if parse_bt_frame(t) is .Some(fr) {
+                if frames.len() < 16 { frames.push(fr) }
+            } else if !t.is_empty() {
+                in_bt = false
+            }
+        }
+    }
+    let out = ""
+    if !header.is_empty() { out.push("    $kind: $header\n") }
+    if frames.is_empty() { return out }
+    if segs.is_empty() {
+        out.push("    $kind: bt: ${frames.len()} frames (no module map)\n")
+        return out
+    }
+    for (idx, addr) in frames {
+        out.push("    $kind: bt: #$idx ${resolve_frame(addr, segs)}\n")
+    }
+    out
+}
+
+test "crash backtrace resolves module and offset without paths or raw addresses" {
+    let maps = "7f0000000000-7f0000002000 r--p 00000000 08:01 11 /usr/lib/libc.so.6\n"
+    maps.push("7f0000002000-7f0000100000 r-xp 00002000 08:01 11 /usr/lib/libc.so.6\n")
+    maps.push("7f1000000000-7f1000010000 r--p 00000000 08:01 22 /usr/lib/dri/iHD_drv_video.so (deleted)\n")
+    maps.push("7f1000010000-7f1000500000 r-xp 00010000 08:01 22 /usr/lib/dri/iHD_drv_video.so (deleted)\n")
+    maps.push("550000000000-550000004000 r--p 00000000 08:01 33 /home/alice/tmp/isocastd-blood\n")
+    maps.push("550000004000-550000200000 r-xp 00004000 08:01 33 /home/alice/tmp/isocastd-blood\n")
+    maps.push("7f2000000000-7f2000004000 r-xp 00000000 08:01 44 /home/alice/libalice.so\n")
+    let compact = compact_proc_maps(maps, ["alice"])
+    assert !compact.contains("/") && !compact.contains("alice") && !compact.contains("deleted")
+    let segs = parse_compact_maps(compact, ["alice"])
+    assert segs.len() == 4
+    let log = [
+        "free(): invalid pointer",
+        "blood crash: SIGABRT (signal 6) addr=0x3e800181d2b",
+        "backtrace:",
+        "  #0 0x7f000009e92c",
+        "  #1 0x7f100039eef0",
+        "  #2 0x550000012345",
+        "  #3 0x7f2000000100",
+        "  #4 0x7fffdeadbeef",
+    ]
+    let out = format_crash_backtrace(log, segs, ["alice"], "native")
+    assert out == "    native: blood crash: SIGABRT (signal 6)\n    native: bt: #0 libc.so.6+0x9e92c\n    native: bt: #1 iHD_drv_video.so+0x39eef0\n    native: bt: #2 isocastd-blood+0x12345\n    native: bt: #3 module+0x100\n    native: bt: #4 unknown\n"
+    assert !out.contains("0x7f") && !out.contains("0x55") && !out.contains("3e800181d2b")
+    let nomap = format_crash_backtrace(log, [], [], "vaapi")
+    assert nomap == "    vaapi: blood crash: SIGABRT (signal 6)\n    vaapi: bt: 5 frames (no module map)\n"
+    // Latest snapshot overrides overlapping range while keeping older unmapped libs.
+    let newer = "${compact}---\n7f0000002000 7f0000100000 7f0000000000 libc-new.so.6\n"
+    let segs2 = parse_compact_maps(newer, [])
+    assert resolve_frame(0x7f0000003000, segs2) == "libc-new.so.6+0x3000"
+    assert resolve_frame(0x7f100039eef0, segs2) == "iHD_drv_video.so+0x39eef0"
+}
