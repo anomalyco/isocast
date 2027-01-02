@@ -1,0 +1,253 @@
+namespace isocastd_core
+
+// Deadline-shedding priority ladder (T158-1) and pre-encode stream video drop
+// accounting (T158-3). Limited to the existing deadline-shedding path; the
+// governor stays off by default.
+//
+// Priority from first to yield to most protected (matching Rust pressure.rs):
+//   1. Source ISOs:           iso_late >= 6 (lateness > 8*budget) or > 20*budget
+//   2. Unpinned extras:       iso_late >= 6 && lateness > 10*budget + refill
+//      (extra-canvas recordings and extra own-encoder streams, when main exists)
+//   3. Pinned extra canvases: held at full rate until main itself must shed
+//   4. Main program & stream: lateness > 15*budget + refill (2/4/8/16 stride)
+// Once main is shedding (main_stride > 1), no ISO, extra canvas (even pinned)
+// or extra stream encoder stays at full rate.
+
+priv const MAX_TEST_MEDIA_LAG_MS: u64 = 800
+
+priv fn split_refill_us(index: u64, budget: u64, split_wait_us: u64) -> u64 {
+    if index < SURFACES {
+        std.num.min(split_wait_us, SURFACES*budget).saturating_sub(index*budget)
+    } else { 0u64 }
+}
+
+priv fn program_shed_stride(index: u64, lateness: u64, budget: u64, split_wait_us: u64) -> u64 {
+    let refill = split_refill_us(index, budget, split_wait_us)
+    if lateness > budget*90 { 16u64 }
+    else if lateness > budget*60 { 8u64 }
+    else if lateness > budget*30 { 4u64 }
+    else if lateness > budget*15+refill { 2u64 }
+    else { 1u64 }
+}
+
+priv fn canvas_is_pinned(pins: Pins, canvas: str) -> bool {
+    !canvas.is_empty() && canvas != "main" && (pins.all_canvas || pins.canvases.contains(canvas))
+}
+
+priv fn extra_shed_stride(lateness: u64, budget: u64, refill: u64, iso_late: u64,
+    main_stride: u64, has_main: bool, pinned: bool) -> u64 {
+    if main_stride > 1 {
+        if !has_main || pinned { return main_stride }
+        return std.num.min(16u64, main_stride*2)
+    }
+    if !has_main || pinned { return 1u64 }
+    if iso_late >= 6 && lateness > budget*10+refill { 2u64 } else { 1u64 }
+}
+
+priv fn view_shed_stride(v: View, pins: Pins, index: u64, lateness: u64, budget: u64,
+    split_wait_us: u64, iso_late: u64, main_stride: u64, has_main: bool) -> u64 {
+    if v.monitor { return 1u64 }
+    if !v.stream && !v.source.is_empty() {
+        let behind = iso_late >= 6 || lateness > budget*20
+        let iso_stride = if !behind { 1u64 }
+            else if lateness > budget*30 { 16u64 }
+            else if lateness > budget*15 { 8u64 }
+            else { 4u64 }
+        let floor = if main_stride > 1 { std.num.min(16u64, main_stride*2) } else { 1u64 }
+        return std.num.max(iso_stride, floor)
+    }
+    let refill = split_refill_us(index, budget, split_wait_us)
+    extra_shed_stride(lateness, budget, refill, iso_late, main_stride, has_main, canvas_is_pinned(pins, v.canvas))
+}
+
+priv fn has_main_output(encs: Vec<Encoder>, route_program: bool, d: Demand) -> bool {
+    if main_streaming(d) { return true }
+    if !route_program { return false }
+    for enc in encs {
+        if !enc.iso && enc.session == 1 && !enc.rec.sink_retired { return true }
+    }
+    false
+}
+
+// Isolated + developer-mode-only deterministic media-thread lag hook.
+// Syntax: ISOCAST_GPU_FAULT=lag:<ms> (1..=800 ms, stripped unless ISOCAST_SOCKET is set).
+priv fn parse_media_lag_ticks(spec: str) -> u64 {
+    let args = spec.strip_prefix("lag:") ?? return 0u64
+    let ms = parse_u64_part(args) ?? return 0u64
+    if ms == 0 || ms > MAX_TEST_MEDIA_LAG_MS { return 0u64 }
+    ms * (mediatime.TICKS_PER_SEC / 1000u64)
+}
+
+priv fn apply_test_media_lag(lag_ticks: u64, enabled: bool, due: i64, b: Bridge) needs { Host } {
+    if lag_ticks == 0 || !enabled || due <= 0 || b.halt.load(.Acquire) { return }
+    let target = due.to_u64().saturating_add(lag_ticks)
+    if Host.now_ticks() < target {
+        let _ = Host.sleep_until(target)
+    }
+}
+
+// Record video frames skipped before encoding (or dropped on encoder
+// backpressure before submit) for one stream track. Uses an atomic bitmask so
+// the reactor skips the mutex entirely on a healthy pipeline.
+// Ordering: producer updates the array under the mutex BEFORE fetch_or;
+// consumer swaps the mask to 0 BEFORE locking and zeroing the array, so no
+// increment can be lost or counted twice.
+priv fn note_stream_video_drop(b: Bridge, track: u64, count: u64) {
+    if count == 0 || track >= MAX_STREAM_TRACK { return }
+    b.stream_video_drops.with { mut arr =>
+        arr[track] = arr[track].saturating_add(count)
+    }
+    let _ = b.stream_video_drop_mask.fetch_or(1u64 << track, .AcqRel)
+}
+
+priv fn note_bp_stream_drop(b: Bridge, enc: Encoder, d: Demand, count: u64) {
+    if count == 0 { return }
+    let .Some(track) = enc.rec.stream_track else { return }
+    let active = if track == 0 { d.live && main_streaming(d) } else { d.portrait_live }
+    if active { note_stream_video_drop(b, track, count) }
+}
+
+priv fn take_stream_video_drops(b: Bridge) -> Option<[u64; 60]> {
+    if b.stream_video_drop_mask.swap(0, .AcqRel) == 0 { return .None }
+    let out = b.stream_video_drops.with { mut arr =>
+        let snap = arr
+        arr = [0u64; 60]
+        snap
+    }
+    .Some(out)
+}
+
+priv fn uplink_accepts_video(u: Uplink) -> bool {
+    !u.failed && u.first.is_some() && u.close_by == 0 && u.publisher.state() is .Live
+}
+
+// Mirrors Rust's Sink::missed / Queue::dropped: counts skipped video frames
+// once sending has started (first keyframe accepted) on each live destination
+// subscribed to that track. Does not touch publisher state, congestion,
+// reconnect counters, or bitrate monitoring.
+priv fn record_route_video_drops(mut d: Publish, drops: u64) {
+    if drops == 0 || d.done || d.audio_failed || !d.live || (d.stop && d.up.is_none()) { return }
+    if d.up.take() is .Some(u) {
+        if uplink_accepts_video(u) {
+            u.stats.dropped_frames = u.stats.dropped_frames.saturating_add(drops)
+            d.stats.dropped_frames = d.stats.dropped_frames.saturating_add(drops)
+        }
+        d.up = .Some(u)
+    } else if d.srt_out is .Some(o) && !o.reset && o.origin.is_some() {
+        d.stats.dropped_frames = d.stats.dropped_frames.saturating_add(drops)
+    }
+}
+
+priv fn drain_stream_video_drops(mut s: Server, b: Bridge) {
+    let .Some(counts) = take_stream_video_drops(b) else { return }
+    for d in mut s.net.routes {
+        if d.track < MAX_STREAM_TRACK && counts[d.track] > 0 {
+            record_route_video_drops(mut d, counts[d.track])
+        }
+    }
+    if counts[0] > 0 && s.link.take() is .Some(u) {
+        if uplink_accepts_video(u) {
+            u.stats.dropped_frames = u.stats.dropped_frames.saturating_add(counts[0])
+        }
+        s.link = .Some(u)
+    }
+    if counts[1] > 0 && s.demand.portrait_live && s.portrait.take() is .Some(u) {
+        if uplink_accepts_video(u) {
+            u.stats.dropped_frames = u.stats.dropped_frames.saturating_add(counts[1])
+        }
+        s.portrait = .Some(u)
+    }
+}
+
+test "deadline shedding ladder drops ISOs, then unpinned extras, then pinned extras with main" {
+    let budget = 16666u64
+    let no_pins = Pins { preview: false, all_iso: true, all_canvas: false }
+    let pin_vert = Pins { preview: false, all_iso: true, all_canvas: false, canvases: ["vertical"] }
+    let iso = View { width: 640, height: 360, source: "cam" }
+    let vert = View { width: 360, height: 640, canvas: "vertical" }
+    let vert_stream = View { width: 360, height: 640, canvas: "vertical", stream: true }
+    let d4_stream = View { width: 426, height: 240, stream: true }
+    let mon = View { width: 320, height: 180, monitor: true, stream: true }
+
+    // Healthy pipeline: nothing sheds.
+    assert program_shed_stride(10, budget*8, budget, 0) == 1
+    assert view_shed_stride(iso, no_pins, 10, budget*8, budget, 0, 0, 1, true) == 1
+    assert view_shed_stride(vert, no_pins, 10, budget*8, budget, 0, 0, 1, true) == 1
+    assert view_shed_stride(d4_stream, no_pins, 10, budget*8, budget, 0, 0, 1, true) == 1
+
+    // Brief hiccup (< 6 late ticks, below main threshold): nothing sheds.
+    assert view_shed_stride(iso, no_pins, 10, budget*12, budget, 0, 5, 1, true) == 1
+    assert view_shed_stride(vert, no_pins, 10, budget*12, budget, 0, 5, 1, true) == 1
+    assert view_shed_stride(d4_stream, no_pins, 10, budget*12, budget, 0, 5, 1, true) == 1
+
+    // Mild sustained lag (9*budget): only ISOs shed.
+    assert view_shed_stride(iso, no_pins, 10, budget*9, budget, 0, 6, 1, true) == 4
+    assert view_shed_stride(vert, no_pins, 10, budget*9, budget, 0, 6, 1, true) == 1
+    assert view_shed_stride(d4_stream, no_pins, 10, budget*9, budget, 0, 6, 1, true) == 1
+
+    // Moderate sustained lag (12*budget): ISOs (4) and unpinned extras (2) shed;
+    // pinned vertical canvas/stream and main stay at full rate (1).
+    let m12 = program_shed_stride(10, budget*12, budget, 0)
+    assert m12 == 1
+    assert view_shed_stride(iso, no_pins, 10, budget*12, budget, 0, 6, m12, true) == 4
+    assert view_shed_stride(vert, no_pins, 10, budget*12, budget, 0, 6, m12, true) == 2
+    assert view_shed_stride(vert_stream, no_pins, 10, budget*12, budget, 0, 6, m12, true) == 2
+    assert view_shed_stride(d4_stream, pin_vert, 10, budget*12, budget, 0, 6, m12, true) == 2
+    assert view_shed_stride(vert, pin_vert, 10, budget*12, budget, 0, 6, m12, true) == 1
+    assert view_shed_stride(vert_stream, pin_vert, 10, budget*12, budget, 0, 6, m12, true) == 1
+    // Without a main output, extras are not shed early.
+    assert view_shed_stride(vert, no_pins, 10, budget*12, budget, 0, 6, m12, false) == 1
+    // Split refill protects extras during the first SURFACES slots.
+    assert view_shed_stride(vert, no_pins, 1, budget*12, budget, budget*4, 6, 1, true) == 1
+
+    // Heavy lag (18*budget): main sheds (2); pinned extras shed (2); unpinned
+    // extras shed harder (4); ISOs shed (8 sustained, 4 on sudden spike).
+    let m18 = program_shed_stride(10, budget*18, budget, 0)
+    assert m18 == 2
+    assert view_shed_stride(iso, no_pins, 10, budget*18, budget, 0, 6, m18, true) == 8
+    assert view_shed_stride(iso, no_pins, 10, budget*18, budget, 0, 1, m18, true) == 4
+    assert view_shed_stride(vert, no_pins, 10, budget*18, budget, 0, 1, m18, true) == 4
+    assert view_shed_stride(d4_stream, pin_vert, 10, budget*18, budget, 0, 1, m18, true) == 4
+    assert view_shed_stride(vert, pin_vert, 10, budget*18, budget, 0, 6, m18, true) == 2
+    assert view_shed_stride(vert_stream, pin_vert, 10, budget*18, budget, 0, 6, m18, true) == 2
+    assert view_shed_stride(vert, no_pins, 10, budget*18, budget, 0, 6, m18, false) == 2
+    assert view_shed_stride(mon, no_pins, 10, budget*18, budget, 0, 6, m18, true) == 1
+
+    // Extreme lag (35/65/95*budget): capped at 16, extras never beat main.
+    for (mult, want_m, want_u) in [(35u64, 4u64, 8u64), (65u64, 8u64, 16u64), (95u64, 16u64, 16u64)] {
+        let ms = program_shed_stride(10, budget*mult, budget, 0)
+        assert ms == want_m
+        assert view_shed_stride(vert, no_pins, 10, budget*mult, budget, 0, 10, ms, true) == want_u
+        assert view_shed_stride(vert, pin_vert, 10, budget*mult, budget, 0, 10, ms, true) == want_m
+        assert view_shed_stride(iso, no_pins, 10, budget*mult, budget, 0, 10, ms, true) == 16
+    }
+
+    // Gated lag hook parser.
+    assert parse_media_lag_ticks("") == 0
+    assert parse_media_lag_ticks("stall:1:2") == 0
+    assert parse_media_lag_ticks("lag:0") == 0
+    assert parse_media_lag_ticks("lag:-10") == 0
+    assert parse_media_lag_ticks("lag:801") == 0
+    assert parse_media_lag_ticks("lag:200") == 200u64 * (mediatime.TICKS_PER_SEC / 1000u64)
+}
+
+test "stream video drop counters drain per track without double counting or touching inactive routes" {
+    provide { reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }) } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        let cf = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cf)
+        let b = bridge(io.waker(), cf)?
+        defer release_bridge(move b)
+        assert take_stream_video_drops(b).is_none()
+        note_stream_video_drop(b, 0, 3)
+        note_stream_video_drop(b, 0, 2)
+        note_stream_video_drop(b, 2, 7)
+        note_stream_video_drop(b, 59, 1)
+        note_stream_video_drop(b, 60, 99)
+        note_stream_video_drop(b, 1, 0)
+        let assert .Some(first) = take_stream_video_drops(b)
+        assert first[0] == 5 && first[1] == 0 && first[2] == 7 && first[59] == 1
+        assert take_stream_video_drops(b).is_none()
+    }
+}
