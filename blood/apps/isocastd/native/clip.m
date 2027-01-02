@@ -150,6 +150,7 @@ typedef struct {
     info.contentType = type;
     info.contentLength = size;
     info.byteRangeAccessSupported = YES;
+    info.entireLengthAvailableOnDemand = YES;
     AVAssetResourceLoadingDataRequest *data = request.dataRequest;
     if (data) {
         off_t pos = data.currentOffset;
@@ -165,16 +166,23 @@ typedef struct {
                 return YES;
             }
             @autoreleasepool {
-                uint8_t bytes[65536];
-                size_t n = (size_t)MIN(end-pos, (off_t)sizeof(bytes));
-                ssize_t got = pread(fd, bytes, n, pos);
-                if (got < 0 && errno == EINTR) continue;
-                if (got <= 0) {
-                    [request finishLoadingWithError:[NSError errorWithDomain:NSPOSIXErrorDomain
-                        code:got < 0 ? errno : EIO userInfo:nil]];
+                size_t n = (size_t)MIN(end-pos, (off_t)262144);
+                void *buf = malloc(n);
+                if (!buf) {
+                    [request finishLoadingWithError:[NSError errorWithDomain:NSPOSIXErrorDomain code:ENOMEM userInfo:nil]];
                     return YES;
                 }
-                [data respondWithData:[NSData dataWithBytes:bytes length:(NSUInteger)got]];
+                ssize_t got;
+                do {
+                    got = pread(fd, buf, n, pos);
+                } while (got < 0 && errno == EINTR);
+                if (got <= 0) {
+                    int err = got < 0 ? errno : EIO;
+                    free(buf);
+                    [request finishLoadingWithError:[NSError errorWithDomain:NSPOSIXErrorDomain code:err userInfo:nil]];
+                    return YES;
+                }
+                [data respondWithData:[NSData dataWithBytesNoCopy:buf length:(NSUInteger)got freeWhenDone:YES]];
                 pos += got;
             }
         }
