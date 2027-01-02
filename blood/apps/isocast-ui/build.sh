@@ -32,7 +32,7 @@ fi
 cd "$here/../.."
 if [ ! -f package.lock ]; then "$BLOOD" pkg lock; fi
 "$BLOOD" load .
-"$BLOOD" build --release --opt z --lto full isocast_ui.main -o "$bin"
+"$BLOOD" build --release --opt z --lto "${BLOOD_LTO:-full}" isocast_ui.main -o "$bin"
 echo "unstripped bytes: $(wc -c < "$bin" | tr -d ' ')"
 if [ "$OS" = Darwin ]; then
     strip "$bin"
