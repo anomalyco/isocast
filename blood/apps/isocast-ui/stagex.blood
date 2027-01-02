@@ -5,7 +5,7 @@ namespace isocast_ui
 
 @derive(Eq, Show) pub enum StagePage {
     None,
-    Remove { scene: str, canvas: str, path: str, expected: str },
+    Remove { scene: str, canvas: str, paths: Vec<str>, expected: Vec<str> },
     Transform(str),
 }
 
@@ -26,10 +26,8 @@ namespace isocast_ui
 }
 
 pub struct StageState {
-    /// Selected item path in the edited scene and canvas (e.g. "cam", "cam-2", "group/clip").
-    pub sel: str = ""
+    /// Last edited scene seen by `stage_after`, used to drop per-scene drafts.
     pub sel_scene: str = ""
-    pub last_source_sel: str = ""
     /// Canvas whose layout is being edited: "main", "vertical", or an extra canvas id.
     pub canvas: str = "main"
     /// Extra canvas chosen for the side monitor and Canvases menu; empty picks the first.
@@ -44,8 +42,6 @@ pub struct StageState {
     pub locked: bool = false
     /// Position anchor for the inspector's X/Y and W/H fields.
     pub anchor: str = "top_left"
-    /// Copied scene item JSON.
-    pub clip: Option<std.json.Value> = .None
     /// Shape mask currently holding the canvas handles.
     pub mask: Option<StageMaskEdit> = .None
     /// True right after a press exited mask editing, so a double-click doesn't reopen it.
@@ -90,6 +86,7 @@ pub enum StageMsg {
     EditMask { path: str, key: str },
     LeaveMask,
     DoubleClick(Spot),
+    EnterChild(str),
     Opacity { path: str, value: f32, commit: bool },
     Color { to: str, text: str },
     ColorCommit(str),
@@ -112,7 +109,11 @@ priv fn stage_update(mut m: Model, mut out: Vec<Cmd>, move msg: StageMsg) {
             if page == "item" && !path.is_empty() {
                 if !m.typing.is_empty() { commit_typing(mut m, mut out) }
                 let_go(mut m, mut out, true)
-                stage_select(mut m, path)
+                if stage_is_main(m) && props_is_marked(m, path) && m.propsx.marked.len() >= 2 {
+                    m.source_sel = path.clone()
+                } else {
+                    stage_select(mut m, path)
+                }
             }
             stage_open_menu(mut m, mut out, page, x, y, 220.0)
         }
@@ -180,20 +181,14 @@ priv fn stage_update(mut m: Model, mut out: Vec<Cmd>, move msg: StageMsg) {
             stage_item_ask_remove(mut m, target)
         }
         .ConfirmRemove => {
-            let .Remove { scene, canvas, path, expected } = m.stagex.sheet.clone() else { return }
+            let .Remove { scene, canvas, paths, expected } = m.stagex.sheet.clone() else { return }
             m.stagex.sheet = .None
             if m.sheet is .StageX { m.sheet = .None }
-            if m.edited() != scene || stage_edit_canvas(m) != canvas {
-                m.note = "The item changed. Try removing it again."
+            if !stage_remove_matches(m, scene, canvas, paths, expected) {
+                m.note = if paths.len() > 1 { "The selected items changed. Try removing them again." } else { "The item changed. Try removing it again." }
                 return
             }
-            let cur = stage_item_at(m, path)
-            let want = isocast.proto.parse_json(expected) ?? std.json.Value.Null
-            if !cur.is_object() || !stage_same_json(cur, want) {
-                m.note = "The item changed. Try removing it again."
-                return
-            }
-            let _ = stage_item_remove(mut m, mut out, path)
+            let _ = props_remove_items_on(mut m, mut out, scene, canvas, paths)
         }
         .EditMask { path, key } => {
             let_go(mut m, mut out, true)
@@ -204,6 +199,10 @@ priv fn stage_update(mut m: Model, mut out: Vec<Cmd>, move msg: StageMsg) {
             let _ = stage_leave_mask(mut m)
         }
         .DoubleClick(at) => stage_mask_double_click(mut m, mut out, at)
+        .EnterChild(path) => {
+            let_go(mut m, mut out, true)
+            stage_select(mut m, path)
+        }
         .Opacity { path, value, commit } => stage_set_opacity(mut m, mut out, path, value, commit)
         .Color { to, text } => stage_color_typed(mut m, to, text)
         .ColorCommit(to) => stage_color_commit(mut m, mut out, to)
@@ -294,7 +293,7 @@ priv fn stage_after(mut m: Model, mut _out: Vec<Cmd>) {
     // If the edited extra canvas disappeared, return to main.
     if m.raw.is_object() && !stage_is_main(m) && !stage_extra_canvases(m.raw).contains(m.stagex.canvas) {
         m.stagex.canvas = "main"
-        m.stagex.sel = ""
+        if m.find_source(m.source_sel).is_none() { m.source_sel = "" }
         m.stagex.mask = .None
         m.stagex.pan = [Spot {}, Spot {}]
         measure(mut m, look_up(m.raw, "scenes@${m.edited()}"))
@@ -302,21 +301,21 @@ priv fn stage_after(mut m: Model, mut _out: Vec<Cmd>) {
     if m.raw.is_object() && !m.stagex.extra.is_empty() && !stage_extra_canvases(m.raw).contains(m.stagex.extra) {
         m.stagex.extra = ""
     }
-    // Keep path selection aligned when the scene or the Sources dock selection changes.
+    if m.ed.open.is_empty() || !(m.sheet is .None) { m.propsx.text_focused = false }
+    if !m.ed.ask.starts_with("source:") { m.propsx.ask_scene = ""; m.propsx.ask_expected = "" }
+    if !(m.sheet is .None) || m.desk.palette || !m.ready() || m.tree().leaf_of(.Sources).is_none() { props_abort_drag(mut m) }
+    // Drop per-scene drafts and multi-selection when the edited scene changes.
     let scene = m.edited()
     if m.stagex.sel_scene != scene {
         m.stagex.sel_scene = scene.clone()
         m.stagex.color_to = ""
         m.stagex.color_text = ""
         m.typing = [t.clone() for t in m.typing if !t.to.starts_with("stagex:")]
-        m.stagex.sel = stage_path_for_source(m, m.source_sel)
-        m.stagex.last_source_sel = m.source_sel.clone()
-    } else if m.source_sel != m.stagex.last_source_sel {
-        m.stagex.sel = stage_path_for_source(m, m.source_sel)
-        m.stagex.last_source_sel = m.source_sel.clone()
-        m.stagex.color_to = ""
-        m.stagex.color_text = ""
+        m.propsx.marked = []
+        m.propsx.marked_scene = ""
+        props_abort_drag(mut m)
     }
+    props_reconcile_selection(mut m)
     if m.stagex.mask.is_some() && stage_mask_editing(m).is_none() {
         m.stagex.mask = .None
     }
@@ -717,7 +716,7 @@ test "path-addressed copy, paste reference, duplicate, order, remove and transfo
     let _ = update(mut m, .StageX(.Copy("cam")))
     let _ = update(mut m, .StageX(.Paste { duplicate: false }))
     let ref_path = stage_sel(m)
-    assert ref_path == "cam-2" && stage_source_uses(m.raw, "cam") == 3
+    assert ref_path == "cam-2" && props_source_uses(m.raw, "cam") == 3
     let _ = update(mut m, .StageX(.Transform { path: ref_path.clone(), action: "center_horizontal" }))
     assert isocast.proto.number(isocast.proto.get(stage_item_at(m, "cam-2"), "rect"), "x", 0) == 640
     assert isocast.proto.number(isocast.proto.get(stage_item_at(m, "cam"), "rect"), "x", 0) == 400
@@ -829,7 +828,7 @@ test "round 2: duplicate-source patches stay in m.edits, shadowed ids and stale 
     assert stage_path_for_source(m, "cam") == "#1" && stage_resolve_source(m, "cam") == "#1"
     assert stage_path_for_source(m, "#0") == "#2" && stage_resolve_source(m, "#0") == "#2"
     stage_select(mut m, "cam")
-    assert m.source_sel.is_empty() && stage_sel(m) == "cam"
+    assert m.source_sel == "cam" && stage_sel(m) == "cam"
     // Stale `#<index>` remove confirmation aborts if siblings shifted.
     let _ = update(mut m, .StageX(.AskRemove("#1")))
     assert m.sheet is .StageX
@@ -1045,12 +1044,12 @@ test "itemui: scale_filter, duration_ms >= 1, CSS layout refuses rect, and dupli
     // 4. Duplicating and grouping a legacy-fit (null -> stretch) item pins fit="stretch".
     let before = isocast.proto.from_setup(lm.raw)?
     assert stage_item_duplicate(mut lm, mut out, "cam")
-    let dup_it = stage_item_at(lm, lm.stagex.sel)
+    let dup_it = stage_item_at(lm, stage_sel(lm))
     assert isocast.proto.text(dup_it, "fit", "") == "stretch"
     let normed = isocast.proto.normalize_apply_fits(before, lm.raw, true)
     let nitems = isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(normed, "scenes"))[0], "items"))
     assert isocast.proto.text(nitems[2], "fit", "") == "stretch"
-    props_group_item(mut lm, mut out, "cam")
+    props_group_item(mut lm, mut out, "cam", "")
     let grp_kids = rows_of(stage_item_at(lm, "group"), "children")
     assert grp_kids.len() == 1 && isocast.proto.text(grp_kids[0], "fit", "") == "stretch"
 }
