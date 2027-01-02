@@ -1,0 +1,809 @@
+/// Process supervision and nonblocking I/O for the bundled `isocast` CLI:
+/// persistent `remote bridge` link, `engines` list/discovery, `remote pair`,
+/// `remote forget`, and `frames --format ndjson` remote preview decoding.
+namespace isocast_ui
+
+priv const FAR_ERR_CAP: u64 = 4096
+priv const FAR_ERR_BUDGET: u64 = 262144
+priv const FAR_JOB_OUT_CAP: u64 = 1048576
+priv const FAR_DISC_OUT_CAP: u64 = 262144
+priv const FAR_BRIDGE_BUDGET: u64 = 524288
+/// Allows one full 32 MiB encoded reply line plus its LF and one trailing read
+/// slice before `take_lines` drains it; each line is capped at `MAX_REPLY_BYTES`.
+priv const FAR_BRIDGE_IN_CAP: u64 = 33554432 + 524288
+priv const FAR_FRAME_OUT_CAP: u64 = 8388608
+priv const FAR_FRAME_BUDGET: u64 = 1048576
+priv const FAR_JOB_BUDGET: u64 = 262144
+priv const FAR_DISC_BUDGET: u64 = 65536
+priv const FAR_FRAME_B64_MAX: u64 = 4194304
+priv const FAR_FRAME_PIXELS_MAX: u64 = 4000000
+priv const FAR_EOF_GRACE_MS: u64 = 200
+
+pub struct FarFeed {
+    pub handle: i32 = 0
+    pub fd: i32 = -1
+    pub key: str = ""
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub err: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub retry_at_ms: u64 = 0
+    pub backoff_ms: u64 = 250
+    pub rgba: Vec<u8> = []
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub seq: u64 = 0
+    pub dirty: bool = false
+    pub clear: bool = false
+    pub img: ui.ImageId = ui.ImageId.none()
+}
+
+pub struct FarRuntime {
+    pub cli: str = ""
+    pub bridge: i32 = 0
+    pub bridge_fd: i32 = -1
+    pub bridge_target: str = ""
+    pub bridge_started_ms: u64 = 0
+    pub bridge_eof_ms: u64 = 0
+    pub bridge_err: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub job: i32 = 0
+    pub job_fd: i32 = -1
+    pub job_kind: Option<FarJobKind> = .None
+    pub job_in: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub job_in_open: bool = false
+    pub job_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub job_err: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub disc: i32 = 0
+    pub disc_fd: i32 = -1
+    pub disc_gen: u64 = 0
+    pub disc_out: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub disc_err: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub feeds: [FarFeed; 3] = [FarFeed {}, FarFeed {}, FarFeed {}]
+}
+
+priv fn far_resolve_cli(mut rt: FarRuntime) -> Result<str, str>
+    needs { std.sys.Env, UiDesktop, ProjectorHost } {
+    if !rt.cli.is_empty() && ProjectorHost.is_executable(rt.cli) { return .Ok(rt.cli.clone()) }
+    let ov = std.sys.Env.var_non_empty("ISOCAST_CLI") ?? ""
+    let res = far_find_cli(here(), ov, UiDesktop.program_folder())
+    if res is .Ok(path) { rt.cli = path.clone() }
+    res
+}
+
+/// Registers fd watches and timers for active remote CLI children.
+/// Adds nothing in demo mode or idle local mode.
+pub fn far_shell(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let m = a.model
+    let rt = a.far
+    let win = std.os.windows()
+    if rt.bridge > 0 {
+        if !win && rt.bridge_fd >= 0 && rt.bridge_eof_ms == 0 {
+            sh.fd(rt.bridge_fd, Msg.Readable)
+            sh.every("far-bridge-poll", std.time.millis(500), Msg.FarX(.Tick))
+        } else {
+            sh.every("far-bridge", std.time.millis(if rt.bridge_eof_ms > 0 { 20 } else { 33 }), Msg.Readable)
+        }
+    }
+    if rt.job > 0 {
+        if !win && rt.job_fd >= 0 { sh.fd(rt.job_fd, Msg.FarX(.Tick)) }
+        sh.every("far-job", std.time.millis(if win { 50 } else { 100 }), Msg.FarX(.Tick))
+        if rt.job_in_open && !rt.job_in.is_empty() {
+            sh.every("far-job-in", std.time.millis(8), Msg.FarX(.Tick))
+        }
+    }
+    if rt.disc > 0 {
+        if !win && rt.disc_fd >= 0 { sh.fd(rt.disc_fd, Msg.FarX(.Tick)) }
+        sh.every("far-disc", std.time.millis(if win { 200 } else { 500 }), Msg.FarX(.Tick))
+    }
+    let feed_retry = false
+    for i in 0u64..3 {
+        if rt.feeds[i].handle > 0 {
+            if !win && rt.feeds[i].fd >= 0 { sh.fd(rt.feeds[i].fd, Msg.FarX(.Tick)) }
+            else { sh.every("far-feed-$i", std.time.millis(50), Msg.FarX(.Tick)) }
+        } else if rt.feeds[i].retry_at_ms > 0 {
+            feed_retry = true
+        }
+    }
+    if feed_retry && m.remote_engine && m.connected {
+        sh.every("far-feed-retry", std.time.millis(250), Msg.FarX(.Tick))
+    }
+    if m.mode is .Live && m.remote_engine && !m.connected && !m.farx.revoked {
+        let ms = if rt.bridge > 0 { 1000u64 }
+            else { std.num.clamp(m.farx.retry_at_ms.saturating_sub(m.now_ms), 50u64, 1000u64) }
+        sh.every("far-relink", std.time.millis(ms.to_i64()), Msg.FarX(.Tick))
+    }
+}
+
+priv fn far_stop_bridge(mut rt: FarRuntime) needs { FarCli } {
+    if rt.bridge > 0 { FarCli.stop(rt.bridge) }
+    rt.bridge = 0
+    rt.bridge_fd = -1
+    rt.bridge_target = ""
+    rt.bridge_started_ms = 0
+    rt.bridge_eof_ms = 0
+    rt.bridge_err = std.bytes.Bytes.new()
+}
+
+priv fn far_stop_feed(mut f: FarFeed, release_img: bool) needs { FarCli } {
+    if f.handle > 0 { FarCli.stop(f.handle) }
+    f.handle = 0
+    f.fd = -1
+    f.key = ""
+    f.out = std.bytes.Bytes.new()
+    f.err = std.bytes.Bytes.new()
+    if release_img {
+        f.dirty = false
+        f.rgba.clear()
+        f.w = 0
+        f.h = 0
+        f.seq = 0
+        if !f.img.is_none() { f.clear = true }
+    }
+}
+
+priv fn far_stop_feeds(mut rt: FarRuntime, release_img: bool) needs { FarCli } {
+    for i in 0u64..3 {
+        far_stop_feed(mut rt.feeds[i], release_img)
+        rt.feeds[i].retry_at_ms = 0
+        rt.feeds[i].backoff_ms = 250
+    }
+}
+
+priv fn far_stop_disc(mut rt: FarRuntime) needs { FarCli } {
+    if rt.disc > 0 { FarCli.stop(rt.disc) }
+    rt.disc = 0
+    rt.disc_fd = -1
+    rt.disc_out = std.bytes.Bytes.new()
+    rt.disc_err = std.bytes.Bytes.new()
+}
+
+priv fn far_stop_job(mut rt: FarRuntime) needs { FarCli } {
+    if rt.job > 0 { FarCli.stop(rt.job) }
+    rt.job = 0
+    rt.job_fd = -1
+    rt.job_in.zeroize()
+    rt.job_in = std.bytes.Bytes.new()
+    rt.job_in_open = false
+    rt.job_out = std.bytes.Bytes.new()
+    rt.job_err = std.bytes.Bytes.new()
+    if rt.job_kind.take() is .Some(k) {
+        if move k is .Pair { invite, .. } { let s = move invite; std.text.zeroize(mut s) }
+    }
+}
+
+pub fn far_stop_all(mut rt: FarRuntime) needs { FarCli } {
+    far_stop_feeds(mut rt, true)
+    far_stop_disc(mut rt)
+    far_stop_job(mut rt)
+    far_stop_bridge(mut rt)
+    FarCli.stop_all()
+}
+
+/// Opens the persistent pinned mTLS `remote bridge` to `a.model.farx.target`.
+/// Never touches the local socket or starts a local daemon.
+pub fn far_relink(mut a: App)
+    needs { std.sys.Env, std.os.Libc, WinPipe, UiDesktop, ProjectorHost, FarCli } {
+    if !(a.model.mode is .Live) || !a.model.remote_engine { return }
+    if a.far.bridge > 0 || a.model.farx.revoked { return }
+    let target = a.model.farx.target.trim()
+    if target.is_empty() && a.model.farx.pin.is_empty() {
+        a.model.engine = .Down
+        a.model.engine_why = "No remote engine selected."
+        a.model.farx.fail_kind = .Unpaired
+        a.model.farx.revoked = true
+        return
+    }
+    // Resolve a name/address selector to one trusted 64-hex pin before dialing.
+    let pin = a.model.farx.pin.clone()
+    if pin.is_empty() {
+        a.model.farx.want_link = false
+        far_queue_resolve(mut a.model)
+        return
+    }
+    let exe = match far_resolve_cli(mut a.far) {
+        .Ok(p) => p
+        .Err(why) => {
+            a.model.engine = .Down
+            a.model.engine_why = why
+            a.model.farx.fail_kind = .NoCli
+            a.model.farx.revoked = true
+            return
+        }
+    }
+    let h = FarCli.spawn(exe, ["--engine=$pin", "--no-start", "--by=isocast-ui", "remote", "bridge"])
+    if h <= 0 {
+        a.model.engine = .Down
+        a.model.engine_why = "Couldn't start the isocast CLI for remote control."
+        a.model.farx.fail_kind = .NoCli
+        a.model.farx.revoked = true
+        return
+    }
+    a.far.bridge = h
+    a.far.bridge_fd = FarCli.fd(h)
+    a.far.bridge_target = pin
+    a.far.bridge_started_ms = a.model.now_ms
+    a.far.bridge_eof_ms = 0
+    a.far.bridge_err = std.bytes.Bytes.new()
+    a.inbox = std.bytes.Bytes.new()
+    a.outbox = std.bytes.Bytes.new()
+    a.model.farx.want_link = false
+    if a.model.farx.attempts == 0 { a.model.engine = .Starting }
+    let out = start_live(mut a.model)
+    let none: Option<Link> = .None
+    let _ = send_all(mut a, mut none, move out)
+    close_link(move none)
+    far_flush(mut a)
+}
+
+/// Starts a remote session on launch (also loads paired peer names for display).
+pub fn far_start(mut a: App)
+    needs { std.sys.Env, std.os.Libc, WinPipe, UiDesktop, ProjectorHost, FarCli } {
+    if !a.model.remote_engine { return }
+    far_relink(mut a)
+    far_queue_list(mut a.model)
+    far_pump_jobs(mut a)
+}
+
+priv fn far_drop_bridge(mut a: App, extra_err: str, force_stop: bool) needs { FarCli, ProjectorHost } {
+    let was_connected = a.model.connected && !force_stop
+    let _ = far_drain_stderr(a.far.bridge, mut a.far.bridge_err, FAR_ERR_CAP, FAR_ERR_CAP)
+    a.model.farx.drop_reason = ""
+    let err = if force_stop && !extra_err.is_empty() { extra_err.clone() }
+        else { a.far.bridge_err.to_str_range(0, a.far.bridge_err.len()) ?? "" }
+    if err.trim().is_empty() && !extra_err.is_empty() { err = extra_err.clone() }
+    far_stop_bridge(mut a.far)
+    far_stop_feeds(mut a.far, true)
+    a.inbox = std.bytes.Bytes.new()
+    a.outbox = std.bytes.Bytes.new()
+    stop_projectors_async(mut a.proj)
+    let _ = lose_engine(mut a.model)
+    far_on_disconnect(mut a.model, err, was_connected)
+}
+
+/// Flushes `a.outbox` to the active `remote bridge` without blocking.
+pub fn far_flush(mut a: App) needs { FarCli, ProjectorHost } {
+    if !a.model.remote_engine || a.far.bridge <= 0 { return }
+    while !a.outbox.is_empty() {
+        let n = FarCli.write(a.far.bridge, a.outbox.view_of())
+        if n > 0 {
+            a.outbox.consume(n.to_u64())
+        } else if n == -2 {
+            if a.outbox.len() > OUTBOX_MAX { far_drop_bridge(mut a, "remote bridge write buffer full", false) }
+            return
+        } else {
+            // Let `far_read_bridge` capture stderr and the exit reason cleanly.
+            a.outbox = std.bytes.Bytes.new()
+            if a.far.bridge_eof_ms == 0 { a.far.bridge_eof_ms = std.num.max(a.model.now_ms, 1) }
+            return
+        }
+    }
+}
+
+/// Reads replies/events from the active `remote bridge`; true if quit requested.
+pub fn far_read_bridge(mut a: App) -> bool
+    needs { std.os.Libc, WinPipe, UiDesktop, ProjectorHost, FarCli } {
+    if !a.model.remote_engine || a.far.bridge <= 0 { return false }
+    let (out_eof, overflow) = far_drain_cli(a.far.bridge, 0u32, mut a.inbox, FAR_BRIDGE_IN_CAP, FAR_BRIDGE_BUDGET)
+    let _ = far_drain_stderr(a.far.bridge, mut a.far.bridge_err, FAR_ERR_CAP, FAR_ERR_BUDGET)
+    if overflow {
+        far_drop_bridge(mut a, "remote response exceeded 32 MiB limit", true)
+        return false
+    }
+    let quit = false
+    let none: Option<Link> = .None
+    for line in move take_lines(mut a.inbox) {
+        let out = update(mut a.model, .Reply(line))
+        if !a.model.farx.drop_reason.is_empty() {
+            let why = std.mem.take(mut a.model.farx.drop_reason)
+            far_drop_bridge(mut a, why, true)
+            break
+        }
+        quit = send_all(mut a, mut none, move out) || quit
+        if !a.model.remote_engine || a.far.bridge <= 0 { break }
+    }
+    close_link(move none)
+    if a.far.bridge <= 0 { return quit }
+    if a.inbox.len() > isocast.proto.MAX_REPLY_BYTES {
+        far_drop_bridge(mut a, "remote response exceeded 32 MiB limit", true)
+        return quit
+    }
+    let rc = FarCli.poll(a.far.bridge)
+    if rc != -1 {
+        far_drop_bridge(mut a, "", false)
+        return quit
+    }
+    if out_eof {
+        if a.far.bridge_eof_ms == 0 { a.far.bridge_eof_ms = std.num.max(a.model.now_ms, 1) }
+        else if a.model.now_ms.saturating_sub(a.far.bridge_eof_ms) >= FAR_EOF_GRACE_MS {
+            far_drop_bridge(mut a, "remote engine closed the connection", false)
+        }
+    }
+    quit
+}
+
+/// Switches this window cleanly between local (`""`) and a paired remote engine.
+pub fn far_switch(mut a: App, mut link: Option<Link>, target: str)
+    needs { std.sys.Env, std.os.Libc, WinPipe, UiDesktop, ProjectorHost, FarCli } {
+    let next_target = if target.trim() == "local" { "" } else { target.trim() }
+    let is_remote = !next_target.is_empty()
+    // Tear down whichever link is currently open.
+    a.fd = -1
+    a.inbox = std.bytes.Bytes.new()
+    a.outbox = std.bytes.Bytes.new()
+    a.asks.clear()
+    if a.model.framex.pick.is_some() { UiDesktop.pick_cancel() }
+    a.model.framex.pick = .None
+    a.model.framex.browse = .None
+    a.copy = ""
+    if !a.invite.is_empty() { std.text.zeroize(mut a.invite); a.invite = "" }
+    close_link(move link.take())
+    stop_projectors_async(mut a.proj)
+    far_stop_bridge(mut a.far)
+    far_stop_feeds(mut a.far, true)
+    far_stop_disc(mut a.far)
+    far_close(mut a.model)
+
+    let kept = FarState {
+        target: next_target.clone(),
+        paired: a.model.farx.paired.clone(),
+        paired_loaded: a.model.farx.paired_loaded,
+    }
+    if is_remote && far_is_pin(next_target) {
+        let pin = far_norm_pin(next_target)
+        kept.pin = pin.clone()
+        kept.engine_id = pin.clone()
+        for p in kept.paired {
+            if far_norm_pin(p.id) == pin {
+                kept.saved_name = p.name.clone()
+                kept.saved_addr = p.address.clone()
+                kept.engine_name = p.name.clone()
+                break
+            }
+        }
+    }
+    let old = a.model
+    let desk = old.desk.clone()
+    desk.ask = .None
+    desk.place = .Bar
+    desk.menu = .None
+    desk.hang = .None
+    desk.drag = .None
+    desk.grip = .None
+    desk.palette = false
+    desk.titling = false
+    desk.query = ""
+    desk.list = []
+    desk.sel = 0
+    desk.note_ms = 0
+    desk.focus_next = false
+    desk.focus_at = .None
+    desk.scrolled = [0.0; 13]
+    let next = Model {
+        mode: .Live,
+        socket: old.socket.clone(),
+        explicit_endpoint: old.explicit_endpoint,
+        engine: .Starting,
+        remote_engine: is_remote,
+        desk: move desk,
+        prefs: old.prefs.clone(),
+        monitor_px: old.monitor_px,
+        native: old.native,
+        docked: old.docked,
+        templates: old.templates.clone(),
+        now_ms: old.now_ms,
+        farx: move kept,
+    }
+    let next_gen = std.num.max(old.framex.tray_scene_gen, a.tray_scene_gen) + 1u64
+    a.tray_scene_gen = if next_gen == 0u64 { 1u64 } else { next_gen }
+    next.framex.tray_host = a.wake >= 0 && a.tray_host
+    next.framex.tray_scene_gen = a.tray_scene_gen
+    a.model = move next
+    sync_studio(mut a.model)
+    if is_remote {
+        far_relink(mut a)
+    } else if a.model.socket.is_empty() {
+        a.model.engine = .Down
+        a.model.engine_why = "Set ISOCAST_SOCKET to the local engine endpoint"
+    } else {
+        relink(mut a, mut link)
+        if link.is_none() { UiDesktop.start_engine(a.model.socket) }
+    }
+}
+
+priv fn far_flush_job_in(mut rt: FarRuntime) needs { FarCli } {
+    if rt.job <= 0 || !rt.job_in_open { return }
+    while !rt.job_in.is_empty() {
+        let n = FarCli.write(rt.job, rt.job_in.view_of())
+        if n > 0 {
+            let un = n.to_u64()
+            for i in 0..un { rt.job_in.set(i, 0u8) }
+            rt.job_in.consume(un)
+        }
+        else if n == -2 { return }
+        else { break }
+    }
+    rt.job_in.zeroize()
+    rt.job_in = std.bytes.Bytes.new()
+    rt.job_in_open = false
+    FarCli.close_in(rt.job)
+}
+
+priv fn far_pump_jobs(mut a: App)
+    needs { std.sys.Env, UiDesktop, ProjectorHost, FarCli } {
+    if a.far.job > 0 {
+        far_flush_job_in(mut a.far)
+        let (_, jov0) = far_drain_cli(a.far.job, 0u32, mut a.far.job_out, FAR_JOB_OUT_CAP, FAR_JOB_BUDGET)
+        let _ = far_drain_stderr(a.far.job, mut a.far.job_err, FAR_ERR_CAP, FAR_ERR_BUDGET)
+        if jov0 {
+            let kind = a.far.job_kind.take()
+            far_stop_job(mut a.far)
+            if move kind is .Some(k) { far_apply_job_done(mut a.model, move k, 1, "", "CLI output exceeded limit.") }
+            return
+        }
+        let rc = FarCli.poll(a.far.job)
+        if rc != -1 {
+            let (_, jov1) = far_drain_cli(a.far.job, 0u32, mut a.far.job_out, FAR_JOB_OUT_CAP, FAR_JOB_OUT_CAP)
+            let _ = far_drain_stderr(a.far.job, mut a.far.job_err, FAR_ERR_CAP, FAR_ERR_BUDGET)
+            if jov1 {
+                let kind = a.far.job_kind.take()
+                far_stop_job(mut a.far)
+                if move kind is .Some(k) { far_apply_job_done(mut a.model, move k, 1, "", "CLI output exceeded limit.") }
+                return
+            }
+            let out_s = a.far.job_out.to_str_range(0, a.far.job_out.len()) ?? ""
+            let err_s = a.far.job_err.to_str_range(0, a.far.job_err.len()) ?? ""
+            let kind = a.far.job_kind.take()
+            far_stop_job(mut a.far)
+            if move kind is .Some(k) { far_apply_job_done(mut a.model, move k, rc, out_s, err_s) }
+        }
+    }
+    if a.far.job > 0 || a.model.farx.jobs.is_empty() { return }
+    let next = a.model.farx.jobs.remove(0) ?? return
+    let exe = match far_resolve_cli(mut a.far) {
+        .Ok(p) => p
+        .Err(why) => {
+            match move next {
+                .Pair { address, label, invite } => {
+                    let s = move invite
+                    std.text.zeroize(mut s)
+                    far_apply_job_done(mut a.model, .Pair { address, label, invite: "" }, 1, "", why)
+                }
+                other => far_apply_job_done(mut a.model, move other, 1, "", why)
+            }
+            return
+        }
+    }
+    let args: Vec<str> = []
+    let stdin_buf = std.bytes.Bytes.new()
+    let has_in = false
+    let stored: FarJobKind = match move next {
+        .List => {
+            args = ["--json", "--no-start", "engines", "list"]
+            .List
+        }
+        .Resolve(sel) => {
+            args = ["--json", "--no-start", "engines", "status", "--", sel.clone()]
+            .Resolve(sel)
+        }
+        .Pair { address, label, invite } => {
+            args = ["--json", "--no-start", "remote", "pair", address.clone(), "--code-stdin"]
+            if !label.is_empty() { args.push("--name=$label") }
+            let code = move invite
+            stdin_buf.reserve(code.len() + 1)
+            stdin_buf.push_str(code)
+            stdin_buf.push_byte('\n')
+            std.text.zeroize(mut code)
+            has_in = true
+            // Store without keeping a second copy of the invitation.
+            .Pair { address, label, invite: "" }
+        }
+        .Forget(id) => {
+            args = ["--json", "--no-start", "remote", "forget", "--", id.clone()]
+            .Forget(id)
+        }
+    }
+    let h = FarCli.spawn(exe, args.view_of())
+    if h <= 0 {
+        stdin_buf.zeroize()
+        far_apply_job_done(mut a.model, move stored, 1, "", "Couldn't start the isocast CLI.")
+        return
+    }
+    a.far.job = h
+    a.far.job_fd = FarCli.fd(h)
+    a.far.job_kind = .Some(move stored)
+    a.far.job_out = std.bytes.Bytes.new()
+    a.far.job_err = std.bytes.Bytes.new()
+    if has_in {
+        a.far.job_in = move stdin_buf
+        a.far.job_in_open = true
+        far_flush_job_in(mut a.far)
+    } else {
+        FarCli.close_in(h)
+    }
+}
+
+priv fn far_pump_discovery(mut a: App)
+    needs { std.sys.Env, UiDesktop, ProjectorHost, FarCli } {
+    let want = a.model.mode is .Live && a.model.sheet is .FarX && a.model.farx.page is .Engines && a.model.farx.want_discover
+    if !want {
+        if a.far.disc > 0 { far_stop_disc(mut a.far) }
+        a.model.farx.discovering = false
+        return
+    }
+    if a.far.disc > 0 && a.far.disc_gen != a.model.farx.discover_gen {
+        far_stop_disc(mut a.far)
+    }
+    if a.far.disc == 0 && a.model.farx.discovery_error.is_empty() && a.far.disc_gen != a.model.farx.discover_gen {
+        a.far.disc_gen = a.model.farx.discover_gen
+        match far_resolve_cli(mut a.far) {
+            .Err(why) => { a.model.farx.discovery_error = why; a.model.farx.discovering = false; return }
+            .Ok(exe) => {
+                let h = FarCli.spawn(exe, ["--json", "--no-start", "engines", "--discover", "--watch"])
+                if h <= 0 {
+                    a.model.farx.discovery_error = "Couldn't start network discovery."
+                    a.model.farx.discovering = false
+                    return
+                }
+                FarCli.close_in(h)
+                a.far.disc = h
+                a.far.disc_fd = FarCli.fd(h)
+                a.far.disc_out = std.bytes.Bytes.new()
+                a.far.disc_err = std.bytes.Bytes.new()
+                a.model.farx.discovering = true
+            }
+        }
+    }
+    if a.far.disc <= 0 { return }
+    let (_, overflow) = far_drain_cli(a.far.disc, 0u32, mut a.far.disc_out, FAR_DISC_OUT_CAP, FAR_DISC_BUDGET)
+    let _ = far_drain_stderr(a.far.disc, mut a.far.disc_err, FAR_ERR_CAP, FAR_ERR_BUDGET)
+    if overflow {
+        far_stop_disc(mut a.far)
+        a.model.farx.discovering = false
+        a.model.farx.discovery_error = "Discovery output exceeded limit."
+        return
+    }
+    for line in move take_lines(mut a.far.disc_out) {
+        far_apply_discovery_line(mut a.model, line)
+    }
+    let rc = FarCli.poll(a.far.disc)
+    if rc != -1 {
+        let err = far_clean_err(a.far.disc_err.to_str_range(0, a.far.disc_err.len()) ?? "")
+        far_stop_disc(mut a.far)
+        a.model.farx.discovering = false
+        if rc != 0 {
+            a.model.farx.discovery_error = if err.is_empty() { "Network discovery stopped." } else { err }
+        }
+    }
+}
+
+priv struct FarWant { target: str, canvas: str, width: u32, fps: u32 }
+
+priv fn far_wanted_feed(m: Model, slot: u64) -> Option<FarWant> {
+    if !(m.mode is .Live) || !m.remote_engine || !m.connected || m.hidden || m.covered
+        || m.sheet is .Templates || !m.installing.is_empty() || m.farx.pin.is_empty() {
+        return .None
+    }
+    let fps = std.num.clamp(m.prefs.fps(), 1u32, 10u32)
+    let t = m.tree()
+    let cid = if stage_is_main(m) { "main" } else { stage_edit_canvas(m) }
+    let (cw, _) = stage_canvas_size(m)
+    let full_w = std.num.clamp(cw.round(), 320.0, 1920.0).to_u32()
+    match slot {
+        0 => {
+            if !t.shows(.Program) && !(m.studio && t.shows(.Preview) && m.preview == m.program) { return .None }
+            let w = if m.stagex.actual { full_w }
+                else { std.num.clamp(if m.monitor_px[0] > 0u32 { m.prefs.width(m.monitor_px[0]) } else { 960u32 }, 320u32, 1280u32) }
+            .Some(FarWant { target: "program", canvas: cid, width: w, fps })
+        }
+        1 => {
+            if !m.studio || !t.shows(.Preview) || m.preview.is_empty() || m.preview == m.program { return .None }
+            let w = if m.stagex.actual { full_w }
+                else { std.num.clamp(if m.monitor_px[1] > 0u32 { m.prefs.width(m.monitor_px[1]) } else { 640u32 }, 320u32, 960u32) }
+            .Some(FarWant { target: "preview", canvas: cid, width: w, fps: std.num.min(fps, 6u32) })
+        }
+        2 => {
+            if !t.shows(.Vertical) { return .None }
+            let .Some(ec) = frame_active_extra(m) else { return .None }
+            let w = std.num.clamp(if m.monitor_px[2] > 0u32 { m.prefs.width(m.monitor_px[2]) } else { std.num.min(ec.w, 640u32) }, 320u32, 960u32)
+            .Some(FarWant { target: "program", canvas: ec.id.clone(), width: w, fps: std.num.min(fps, 6u32) })
+        }
+        _ => .None
+    }
+}
+
+/// Decodes one NDJSON line from `isocast frames --format ndjson` into `feed.rgba`.
+pub fn far_decode_frame(line: str, mut feed: FarFeed) -> bool {
+    let .Ok(v) = try isocast.proto.parse_json(line) else { return false }
+    let b64 = isocast.proto.text(v, "jpeg_base64", "")
+    if b64.is_empty() { b64 = isocast.proto.text(v, "png_base64", "") }
+    if b64.is_empty() || b64.len() > FAR_FRAME_B64_MAX { return false }
+    let raw = std.enc.base64_decode_vec(b64, .Standard) ?? return false
+    let caps = image.Caps { max_pixels: FAR_FRAME_PIXELS_MAX, max_chunks: 1024 }
+    feed.rgba.clear()
+    let .Ok(hdr) = try image.decode_into(raw, caps, mut feed.rgba) else { feed.rgba.clear(); return false }
+    if hdr.w == 0u32 || hdr.h == 0u32 || feed.rgba.len() != hdr.w.to_u64() * hdr.h.to_u64() * 4 {
+        feed.rgba.clear()
+        return false
+    }
+    feed.w = hdr.w
+    feed.h = hdr.h
+    feed.seq = isocast.proto.number(v, "seq", feed.seq + 1)
+    feed.dirty = true
+    feed.clear = false
+    true
+}
+
+priv fn far_pump_feeds(mut a: App)
+    needs { std.sys.Env, UiDesktop, ProjectorHost, FarCli } {
+    let eng = a.model.farx.pin.clone()
+    for i in 0u64..3 {
+        let want = far_wanted_feed(a.model, i)
+        let .Some(w) = want else {
+            let release = !a.model.remote_engine || !a.model.connected || a.model.covered
+            if a.far.feeds[i].handle > 0 || (release && (!a.far.feeds[i].img.is_none() || a.far.feeds[i].dirty)) {
+                far_stop_feed(mut a.far.feeds[i], release)
+                if release { a.model.farx.pics[i] = FarPic {} }
+            }
+            a.far.feeds[i].retry_at_ms = 0
+            a.far.feeds[i].backoff_ms = 250
+            continue
+        }
+        let prefix = "$eng|${w.target}|${w.canvas}|"
+        let key = "$prefix${w.width}|${w.fps}"
+        if a.far.feeds[i].handle > 0 && a.far.feeds[i].key != key {
+            let changed_src = !a.far.feeds[i].key.starts_with(prefix)
+            far_stop_feed(mut a.far.feeds[i], changed_src)
+            if changed_src { a.model.farx.pics[i] = FarPic {} }
+            a.far.feeds[i].retry_at_ms = 0
+        }
+        if a.far.feeds[i].handle > 0 {
+            let (_, overflow) = far_drain_cli(a.far.feeds[i].handle, 0u32, mut a.far.feeds[i].out, FAR_FRAME_OUT_CAP, FAR_FRAME_BUDGET)
+            let _ = far_drain_stderr(a.far.feeds[i].handle, mut a.far.feeds[i].err, FAR_ERR_CAP, FAR_ERR_BUDGET)
+            if overflow {
+                far_stop_feed(mut a.far.feeds[i], false)
+                a.far.feeds[i].retry_at_ms = a.model.now_ms + 500
+                continue
+            }
+            let lines = take_lines(mut a.far.feeds[i].out)
+            if !lines.is_empty() {
+                // Decode only the newest complete frame to avoid queuing lag.
+                let latest = lines[lines.len() - 1]
+                if far_decode_frame(latest, mut a.far.feeds[i]) {
+                    a.far.feeds[i].backoff_ms = 250
+                    if i == 0 { a.model.farx.frame_error = "" }
+                }
+            }
+            let rc = FarCli.poll(a.far.feeds[i].handle)
+            if rc != -1 {
+                let err = far_clean_err(a.far.feeds[i].err.to_str_range(0, a.far.feeds[i].err.len()) ?? "")
+                far_stop_feed(mut a.far.feeds[i], false)
+                if rc == 0 {
+                    // Normal `--seconds` rollover: restart right away.
+                    a.far.feeds[i].retry_at_ms = a.model.now_ms + 50
+                    a.far.feeds[i].backoff_ms = 250
+                } else {
+                    if i == 0 && !err.is_empty() { a.model.farx.frame_error = err }
+                    a.far.feeds[i].retry_at_ms = a.model.now_ms + a.far.feeds[i].backoff_ms
+                    a.far.feeds[i].backoff_ms = std.num.min(a.far.feeds[i].backoff_ms * 2, 5000)
+                }
+            }
+        }
+        if a.far.feeds[i].handle == 0 && a.model.now_ms >= a.far.feeds[i].retry_at_ms {
+            let .Ok(exe) = far_resolve_cli(mut a.far) else { continue }
+            let args: Vec<str> = ["--engine=$eng", "--no-start", "frames", w.target.clone(),
+                "--format=ndjson", "--width=${w.width}", "--fps=${w.fps}", "--seconds=3600"]
+            if w.canvas != "main" { args.push("--canvas=${w.canvas}") }
+            let h = FarCli.spawn(exe, args.view_of())
+            if h > 0 {
+                FarCli.close_in(h)
+                a.far.feeds[i].handle = h
+                a.far.feeds[i].fd = FarCli.fd(h)
+                a.far.feeds[i].key = key
+                a.far.feeds[i].out = std.bytes.Bytes.new()
+                a.far.feeds[i].err = std.bytes.Bytes.new()
+                a.far.feeds[i].retry_at_ms = 0
+            } else {
+                a.far.feeds[i].retry_at_ms = a.model.now_ms + 2000
+            }
+        }
+    }
+}
+
+/// Runs one nonblocking turn of remote-engine supervision after `update`.
+pub fn far_step(mut a: App, mut link: Option<Link>) -> bool
+    needs { std.sys.Env, std.os.Libc, WinPipe, UiDesktop, ProjectorHost, FarCli } {
+    let quit = false
+    if a.model.farx.switch_to.take() is .Some(target) {
+        far_switch(mut a, mut link, target)
+    }
+    if !(a.model.mode is .Live) {
+        if a.far.bridge > 0 { far_stop_bridge(mut a.far) }
+        far_stop_feeds(mut a.far, true)
+        far_stop_disc(mut a.far)
+        return false
+    }
+    if a.model.remote_engine {
+        if a.far.bridge > 0 {
+            far_flush(mut a)
+            quit = far_read_bridge(mut a) || quit
+            far_flush(mut a)
+            if a.far.bridge > 0 && !a.model.connected
+                && a.model.now_ms.saturating_sub(a.far.bridge_started_ms) >= FAR_HANDSHAKE_WAIT_MS {
+                far_drop_bridge(mut a, "remote engine timed out", false)
+            }
+        }
+        if a.far.bridge == 0 && !a.model.connected && !a.model.farx.revoked
+            && (a.model.farx.want_link || a.model.now_ms >= a.model.farx.retry_at_ms) {
+            far_relink(mut a)
+        }
+    } else if a.far.bridge > 0 {
+        far_stop_bridge(mut a.far)
+    }
+    far_pump_jobs(mut a)
+    if a.model.remote_engine && a.far.bridge == 0 && !a.model.connected && !a.model.farx.revoked
+        && a.model.farx.want_link && !a.model.farx.pin.is_empty() {
+        far_relink(mut a)
+    }
+    if a.model.farx.switch_to.take() is .Some(target) {
+        far_switch(mut a, mut link, target)
+    }
+    far_pump_discovery(mut a)
+    far_pump_feeds(mut a)
+    quit
+}
+
+/// Uploads decoded remote preview frames, releases cleared textures, and
+/// fulfils the pairing sheet's Paste button on the window thread.
+pub fn far_sync_window(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost } {
+    let changed = false
+    if a.model.farx.want_paste {
+        a.model.farx.want_paste = false
+        let clip: Option<str> = .None
+        let _ = r.with_window(ui.app.MAIN) { w => clip = w.clipboard_read() }
+        if move clip is .Some(text) {
+            far_paste_invite(mut a.model, text)
+            std.text.zeroize(mut text)
+        } else {
+            a.model.farx.error = "Couldn't read the clipboard."
+        }
+        changed = true
+    }
+    for i in 0u64..3 {
+        if a.far.feeds[i].clear {
+            let old = a.far.feeds[i].img
+            if !old.is_none() {
+                let _ = r.with_window(ui.app.MAIN) { mut w => w.release_image(old) }
+            }
+            a.far.feeds[i].img = ui.ImageId.none()
+            a.far.feeds[i].clear = false
+            a.far.feeds[i].dirty = false
+            a.far.feeds[i].rgba.clear()
+            a.model.farx.pics[i] = FarPic {}
+            changed = true
+        } else if a.far.feeds[i].dirty {
+            let old = a.far.feeds[i].img
+            let fw = a.far.feeds[i].w
+            let fh = a.far.feeds[i].h
+            let next = ui.ImageId.none()
+            let pixels = a.far.feeds[i].rgba.view_of()
+            let _ = r.with_window(ui.app.MAIN) { mut w => next = w.replace_image(old, pixels, fw.to_u64(), fh.to_u64()) }
+            a.far.feeds[i].img = next
+            a.far.feeds[i].dirty = false
+            if !next.is_none() {
+                a.model.farx.pics[i] = FarPic { id: next, w: fw, h: fh, seq: a.far.feeds[i].seq, count: a.model.farx.pics[i].count + 1 }
+                changed = true
+            }
+        }
+    }
+    if changed { r.invalidate(ui.app.MAIN) }
+}
+
+test "far_decode_frame decodes JPEG NDJSON into RGBA8 and rejects malformed input" {
+    let src = image.Image { w: 8u32, h: 4u32, pixels: Vec.filled<u8>(8 * 4 * 4, 180u8) }
+    let jpg = image.jpeg_encode(src, 85u32)?
+    let b64 = std.enc.base64_str(jpg, .Standard)
+    let line = "{\"target\":\"program\",\"seq\":7,\"width\":8,\"height\":4,\"jpeg_base64\":\"$b64\"}"
+    let feed = FarFeed {}
+    assert far_decode_frame(line, mut feed)
+    assert feed.dirty && feed.w == 8u32 && feed.h == 4u32 && feed.seq == 7 && feed.rgba.len() == 128
+    assert !far_decode_frame("{\"jpeg_base64\":\"not-jpeg\"}", mut feed)
+    assert !far_decode_frame("{}", mut feed)
+}

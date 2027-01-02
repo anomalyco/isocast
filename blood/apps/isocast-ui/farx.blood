@@ -1,20 +1,1691 @@
-/// State and wiring for controlling another engine.
+/// State, reducer, role policy and hooks for controlling another computer's
+/// engine (prefix `far`). Transport and process supervision live in
+/// `farx_io.blood`; the sheet and monitor helpers live in `farx_ui.blood`.
 namespace isocast_ui
 
-pub struct FarState { pub note: str = "" }
-pub enum FarMsg { Open(str) }
+pub const FAR_MAX_NEARBY: u64 = 64
+pub const FAR_BACKOFF_MIN_MS: u64 = 1000
+pub const FAR_BACKOFF_MAX_MS: u64 = 15000
+pub const FAR_FAST_RETRY_MS: u64 = 250
+pub const FAR_HANDSHAKE_WAIT_MS: u64 = 12000
 
-priv fn far_update(mut m: Model, mut _out: Vec<Cmd>, move msg: FarMsg) {
-    match move msg { .Open(x) => m.farx.note = x }
+@derive(Copy, Eq, Show) pub enum FarPage { Engines, Pair, Folders }
+@derive(Copy, Eq, Show) pub enum FarStep { Address, Code, Done }
+@derive(Copy, Eq, Show) pub enum FarFail { None, Unpaired, Refused, Mismatch, NoCli, Unreachable, Other }
+
+pub struct FarPeer {
+    pub id: str
+    pub name: str
+    pub address: str
+    pub paired_at: u64 = 0
+    pub last_seen: u64 = 0
 }
-priv fn far_sheet(_m: Model, mut v: ui.View<Msg>, p: Pal) { tray(mut v, p, 480.0, .Hug) { mut v => sheet_head(mut v, p, "") } }
-/// Sees every reply first. Return true only for calls this feature owns.
-priv fn far_reply(mut _m: Model, mut _out: Vec<Cmd>, _id: u64, _method: str, _v: std.json.Value) -> bool { false }
-/// Sees every event first. Return true only for events this feature owns.
-priv fn far_event(mut _m: Model, mut _out: Vec<Cmd>, _p: std.json.Value) -> bool { false }
-priv fn far_hello(mut _m: Model, mut _out: Vec<Cmd>) { () }
-priv fn far_timers(_m: Model, mut _out: Vec<(str, i64, Msg)>) { () }
-priv fn far_screens(mut _out: Vec<(str, Model)>) { () }
-/// Fields and chosen files addressed "farx:...".
-priv fn far_put(mut _m: Model, mut _out: Vec<Cmd>, _rest: str, _value: std.json.Value) { () }
+
+pub struct FarFound {
+    pub name: str
+    pub label: str
+    pub host: str
+    pub port: u16 = REMOTE_PORT
+    pub addrs: Vec<str> = []
+    pub id: str = ""
+    pub proto: str = ""
+}
+
+pub enum FarJobKind {
+    List
+    Resolve(str)
+    Pair { address: str, label: str, invite: str }
+    Forget(str)
+}
+impl std.Show for FarJobKind {
+    fn show(j: Self, mut out: str) {
+        match j {
+            .List => out.push("FarJob.List")
+            .Resolve(sel) => out.push("FarJob.Resolve($sel)")
+            .Pair { address, .. } => out.push("FarJob.Pair($address, [redacted])")
+            .Forget(id) => out.push("FarJob.Forget($id)")
+        }
+    }
+}
+
+@derive(Copy)
+pub struct FarPic {
+    pub id: ui.ImageId = ui.ImageId.none()
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub seq: u64 = 0
+    pub count: u64 = 0
+}
+
+pub struct FarState {
+    /// Original remote selector (id, name or address); empty means this computer.
+    pub target: str = ""
+    /// Trusted 64-hex lowercase SPKI pin resolved once from the local CLI store.
+    /// Every bridge, reconnect and preview child receives only this pin.
+    pub pin: str = ""
+    /// Display name and address from the trusted local peer record for `pin`.
+    pub saved_name: str = ""
+    pub saved_addr: str = ""
+    /// True while resolving `target` to `pin` via `engines status`.
+    pub resolving: bool = false
+    /// Non-empty when a peer reply violated the bound pin and must be dropped.
+    pub drop_reason: str = ""
+    /// Saved remote target and bound pin while looking at the sample show.
+    pub away_target: str = ""
+    pub away_pin: str = ""
+    /// Mirrors `pin` and `saved_name`; never overwritten by peer-reported values.
+    pub engine_id: str = ""
+    pub engine_name: str = ""
+    /// Role granted by the remote engine; `.None` fails closed to Viewer.
+    pub role: Option<isocast.remote.Role> = .None
+    /// True when reconnects should pause (revoked, unpaired, mismatch, no CLI).
+    pub revoked: bool = false
+    pub fail_kind: FarFail = .None
+    pub backoff_ms: u64 = FAR_BACKOFF_MIN_MS
+    pub retry_at_ms: u64 = 0
+    pub attempts: u32 = 0
+    pub was_up: bool = false
+    pub want_link: bool = false
+    /// Pending in-window switch: `.Some("")` for local, `.Some(id)` for remote.
+    pub switch_to: Option<str> = .None
+    /// Sheet navigation.
+    pub page: FarPage = .Engines
+    pub from_connect: bool = false
+    pub step: FarStep = .Address
+    /// Shared CLI trust-store entries and mDNS hints.
+    pub paired: Vec<FarPeer> = []
+    pub paired_loaded: bool = false
+    pub nearby: Vec<FarFound> = []
+    pub discovering: bool = false
+    pub discovery_error: str = ""
+    pub want_discover: bool = false
+    pub discover_gen: u64 = 0
+    pub confirm_forget: str = ""
+    /// Active one-shot CLI job status and queue.
+    pub busy: bool = false
+    pub busy_text: str = ""
+    pub error: str = ""
+    pub jobs: Vec<FarJobKind> = []
+    /// Pairing wizard fields; `invite` is masked and zeroized after use.
+    pub address: str = ""
+    pub label: str = ""
+    pub public_warn: str = ""
+    pub confirmed: bool = false
+    pub invite: Secret = Secret {}
+    pub want_paste: bool = false
+    pub paired_id: str = ""
+    pub paired_name: str = ""
+    pub paired_addr: str = ""
+    /// Uploaded remote preview textures: 0 program, 1 preview, 2 vertical.
+    pub pics: [FarPic; 3] = [FarPic {}, FarPic {}, FarPic {}]
+    pub frame_error: str = ""
+    pub note: str = ""
+}
+
+pub enum FarMsg {
+    /// Opens the sheet: "engines", "engines:connect", "folders", "folders:connect", "add".
+    Open(str)
+    Back
+    Refresh
+    Add(str)
+    ConfirmPublic
+    Invite(ui.FieldChange)
+    Paste
+    Next
+    Switch(str)
+    SwitchLocal
+    AskForget(str)
+    CancelForget
+    Forget(str)
+    PollRole
+    RefreshAccess
+    Tick
+}
+
+/// Resolves the startup engine selector: `--engine` wins over `ISOCAST_ENGINE`;
+/// empty or `"local"` selects this computer's engine (`""`).
+pub fn far_initial_target(arg: Option<str>, env: Option<str>) -> str {
+    let raw = if arg is .Some(a) { a.trim() } else { (env ?? "").trim() }
+    if raw.is_empty() || raw == "local" { "" } else { raw.clone() }
+}
+
+/// Parses `--engine TARGET` / `--engine=TARGET` cleanly for `main`.
+pub fn far_valid_selector(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 512 { return false }
+    for b in std.bytes.of_str(t) { if b < 32u8 || b == 127u8 { return false } }
+    true
+}
+
+pub fn far_is_pin(s: str) -> bool { s.len() == 64 && far_is_hex(s) }
+pub fn far_norm_pin(s: str) -> str { std.text.ascii_lower_str(s.trim()) }
+
+pub fn far_valid_label(raw: str) -> Result<(), str> {
+    if raw.len() > 64 { return .Err("Keep this device's name under 64 characters.") }
+    for b in std.bytes.of_str(raw) {
+        if b < 32u8 || b == 127u8 { return .Err("This device's name cannot contain control characters.") }
+    }
+    .Ok(())
+}
+
+/// Human-readable name for the active remote engine, derived strictly from the
+/// trusted local store record for the bound `pin` (never peer-reported values).
+pub fn far_engine_label(m: Model) -> str {
+    if !m.farx.saved_name.is_empty() { return m.farx.saved_name.clone() }
+    if !m.farx.pin.is_empty() {
+        for p in m.farx.paired {
+            if far_norm_pin(p.id) == m.farx.pin && !p.name.is_empty() { return p.name.clone() }
+        }
+        return short_pin(m.farx.pin)
+    }
+    let t = m.farx.target.trim()
+    if !t.is_empty() {
+        if far_is_pin(t) { return short_pin(t) }
+        return far_bare_addr(t)
+    }
+    "Remote engine"
+}
+
+pub fn far_bare_addr(addr: str) -> str {
+    let s = addr.strip_prefix("tls://") ?? addr.clone()
+    s.clone()
+}
+
+/// True only when `peer` matches the window's resolved, trusted SPKI pin.
+pub fn far_is_active_peer(m: Model, peer: FarPeer) -> bool {
+    m.remote_engine && !m.farx.pin.is_empty() && far_norm_pin(peer.id) == m.farx.pin
+}
+
+/// Granted role on a live remote engine; `.None` for local and sample shows.
+/// Fails closed to `.Viewer` until `hello` (or `remote_status`) names a role.
+pub fn far_role(m: Model) -> Option<isocast.remote.Role> {
+    if !(m.mode is .Live) || !m.remote_engine { return .None }
+    .Some(m.farx.role ?? isocast.remote.Role.Viewer)
+}
+
+pub fn far_role_label(r: isocast.remote.Role) -> str {
+    match r { .Viewer => "Viewer", .Operator => "Operator", .Admin => "Admin" }
+}
+
+pub fn far_may_call(m: Model, method: str) -> bool {
+    let .Some(role) = far_role(m) else { return true }
+    // Controller keystrokes are never forwarded as engine hotkey input in remote mode.
+    if method == "hotkeys_input" { return false }
+    if isocast.remote.remote_method_denied(method).is_some() { return false }
+    isocast.remote.may_call(role, method) || method == "vst3_list"
+}
+
+pub fn far_may_operate(m: Model) -> bool {
+    m.ready() && (match far_role(m) { .None | .Some(.Operator) | .Some(.Admin) => true, .Some(.Viewer) => false })
+}
+
+pub fn far_may_edit(m: Model) -> bool {
+    m.ready() && (match far_role(m) { .None | .Some(.Admin) => true, .Some(.Viewer) | .Some(.Operator) => false })
+}
+
+pub fn far_may_local(m: Model) -> bool { m.ready() && !(m.mode is .Live && m.remote_engine) }
+
+pub fn far_operate_why(_m: Model) -> str { "View-only access. Ask an admin for Operator access to control the show." }
+
+pub fn far_edit_why(m: Model) -> str {
+    match far_role(m) {
+        .Some(.Viewer) => "View-only access. Admin access is needed to change the setup."
+        .Some(.Operator) => "Operator access. Admin access is needed to change the setup."
+        _ => "Cannot change the setup right now."
+    }
+}
+
+pub fn far_local_why() -> str { "Only available on the engine's computer." }
+
+/// Explicit allowlist of `Cmd.Choose` targets that remain strictly on this
+/// controller and are never seeded from or sent to a remote engine.
+/// Default-deny: later lanes opt a controller-local chooser in by matching its
+/// exact `to` key (or feature-owned prefix) here.
+pub fn far_local_chooser_target(_to: str) -> bool { false }
+
+/// Central remote-mode gate for local desktop effects (`Cmd.Choose`,
+/// `Cmd.Reveal`, `Cmd.Browse`), enforced in both `send_all` and `grant`.
+/// Default-deny in live remote mode so new actions added by other lanes cannot
+/// reveal peer-supplied paths, open peer-supplied URLs, or leak local paths.
+pub fn far_allow_wish(m: Model, wish: Wish) -> Result<(), str> {
+    if !(m.mode is .Live) || !m.remote_engine { return .Ok(()) }
+    match wish {
+        .Choose { to, .. } => {
+            if far_local_chooser_target(to) { return .Ok(()) }
+            .Err("Choose files on the engine's computer, or enter a path inside its shared folders.")
+        }
+        .Reveal(_) => .Err("Files on a remote engine can't be shown in this computer's file manager.")
+        .Browse(_) => .Err("Opening links from a remote engine is blocked. Open it on the engine's computer.")
+    }
+}
+
+pub fn far_refuse_wish(mut m: Model, why: str) {
+    m.framex.reveal_recordings = false
+    board_brief_note(mut m, why)
+    if m.sheet is .Settings { m.set.failed = why.clone() }
+    if m.sheet is .Takes | .AddSource { m.ed.failed = why.clone() }
+    if m.sheet is .DeckX { m.deckx.form_error = why.clone() }
+    if m.sheet is .SocialX { m.socialx.failed = why.clone() }
+}
+
+/// Advisor fixes that require someone at the engine's computer (matches
+/// `advice_plan_fix` in `isocastd-core/advice_x_fix.blood`).
+pub fn far_local_only_fix(fix: isocast.advisor.Fix) -> bool {
+    fix is .SetProjectorPolicy { .. } | .RouteMic { .. } | .UnmuteMic { .. }
+        | .SetRefresh { .. } | .ExtendDisplay { .. } | .ChangeRecordingFolder { .. } | .PreferWired
+}
+
+/// Returns a short refusal reason when the active remote role forbids `msg`.
+pub fn far_blocked(m: Model, msg: Msg) -> Option<str> {
+    let .Some(role) = far_role(m) else { return .None }
+    if msg is .Remote(_) | .Projector(_) | .ProjectorOpen { .. } | .ProjectorClose(_)
+        | .ScreenMode { .. } | .KeepRunning | .Account(_) | .AccountChat(_)
+        | .Set(.SendSecret) | .Set(.ClearSecret) | .Set(.AddDest) | .Set(.Updates) | .Set(.AutoUpdate)
+        | .Set(.Accounts) | .Set(.Sync(_))
+        | .Set(.Fire(_)) | .Set(.MuteKey { .. }) | .Set(.RecordKey(_)) | .Set(.ShowReport) | .Ed(.Reveal(_)) | .Ed(.Browse) | .Wiz(_)
+        | .DiagX(.Reveal(_)) | .DiagX(.PluginInstall) | .DiagX(.ReportCollect(_))
+        | .DiagX(.ReportFile(_)) | .DiagX(.ReportFileStep(_))
+        | .PropsX(.VstEditor { .. }) | .PropsX(.VstRescan) | .PropsX(.VstRetry)
+        | .PropsX(.ExportReplace) | .PropsX(.SrtSidSave(_)) | .PropsX(.SrtSidClear(_))
+        | .DeckX(.ChooseImport) | .DeckX(.OpenSave) | .DeckX(.ChooseSaveFolder) | .DeckX(.SubmitSave(_))
+        | .DeckX(.OpenLoad) | .DeckX(.ChooseOpenFile) | .DeckX(.SubmitOpen) | .DeckX(.ToggleOutputs(_))
+        | .SocialX(.OpenAccount(_)) | .SocialX(.CopyCode(_)) | .SocialX(.OpenVerify(_))
+        | .SocialX(.RefreshAccount(_)) | .SocialX(.SetupStream { .. })
+        | .SocialX(.SearchCats(_)) | .SocialX(.PickCat { .. }) | .SocialX(.PollViewers)
+        | .BoardX(.RunFix(.ScreenPick(_))) | .BoardX(.RunFix(.Locate(_))) | .BoardX(.RunFix(.Permit(_))) {
+        return .Some(far_local_why())
+    }
+    if (msg is .GuideX(_)) && !(msg is .GuideX(.WindowFocus(_))) {
+        return .Some(far_local_why())
+    }
+    if msg is .Set(.Ask(k)) && (k is "vcam-install" | "vcam-remove") {
+        return .Some(far_local_why())
+    }
+    if msg is .Set(.Folder(to)) | .Set(.File(to)) {
+        if !far_local_chooser_target(to) { return .Some(far_local_why()) }
+    }
+    if msg is .Fix { key, option } {
+        if (m.findings.find_index { f => isocast.advisor.finding_key(f) == key }) is .Some(i) {
+            if option < m.findings[i].fixes.len() && far_local_only_fix(m.findings[i].fixes[option].fix) {
+                return .Some(far_local_why())
+            }
+        }
+    }
+    let is_edit = msg is .AddScene | .AddSource | .RemoveSource | .Visible(_) | .Lock(_)
+        | .Opacity { .. } | .Mute(_) | .Gain { .. } | .Fades(_) | .Fix { .. } | .Dismiss(_) | .UseTemplate(_)
+        | .IrlAdd | .Undo | .Redo
+        | .StageX(.DropLayout(_)) | .StageX(.Transform { .. }) | .StageX(.InspectTransform { .. })
+        | .StageX(.Paste { .. }) | .StageX(.Duplicate(_)) | .StageX(.Order { .. })
+        | .StageX(.AskRemove(_)) | .StageX(.ConfirmRemove) | .StageX(.EditMask { .. })
+        | .StageX(.Opacity { .. }) | .StageX(.Color { .. }) | .StageX(.ColorCommit(_))
+        | .StageX(.Preset(_)) | .StageX(.ResetTransition) | .StageX(.Corner { .. })
+        | .Set(.Record(_)) | .Set(.Unbind(_))
+        | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .Canvas(.Drag { .. }) | .Canvas(.Nudge { .. })
+        | .DiagX(.HideApp) | .DiagX(.LibName { .. }) | .DiagX(.LibSave) | .DiagX(.LibAsk(_))
+        | .DiagX(.LibSwitch { .. }) | .DiagX(.LibDelete { .. })
+        | .PropsX(.Item { .. }) | .PropsX(.Named) | .PropsX(.RenameTo { .. })
+        | .PropsX(.AddExisting(_)) | .PropsX(.AddNested(_)) | .PropsX(.AddGroup) | .PropsX(.IsoForce(_))
+        | .PropsX(.ProjRename { .. }) | .PropsX(.ProjSave) | .PropsX(.ExcludeAdd(_)) | .PropsX(.DropSourceOnly(_))
+        | .BoardX(.Unmute(_)) | .BoardX(.RunFix(.Unmute(_))) | .BoardX(.OfferUndo) | .BoardX(.SceneStep { .. }) | .BoardX(.SceneAskDrop(_))
+        | .BoardX(.SceneDrag { .. }) | .BoardX(.SceneDrop { .. }) | .BoardX(.TransitionPreset(_))
+        | .BoardX(.OpenCue(_)) | .BoardX(.SubmitCue)
+        | .DeckX(.NewService) | .DeckX(.Rename) | .DeckX(.SubmitName) | .DeckX(.AddItem(_))
+        | .DeckX(.EditItem(_)) | .DeckX(.AskRemove(_)) | .DeckX(.ConfirmRemove(_)) | .DeckX(.MoveItem { .. })
+        | .DeckX(.SubmitItem) | .DeckX(.OpenImport) | .DeckX(.SubmitImport) | .DeckX(.AddText(_))
+        | .AdviceX(.Undo) | .AdviceX(.Restore(_)) | .AdviceX(.RestoreAll)
+        | .SocialX(.AddChannel) | .SocialX(.RemoveChannel { .. }) | .SocialX(.AddOverlay)
+        | .SocialX(.PlaceOverlay(_)) | .SocialX(.ToggleOverlayPin(_)) | .SocialX(.RemoveOverlay(_))
+    if is_edit && !(role is .Admin) { return .Some(far_edit_why(m)) }
+    let slide_op = (msg is .Slide(_)) && !(msg is .Slide(.Browse(_)) | .Slide(.Draft(_)))
+    let is_op = slide_op || (msg is .Record | .StopRecord | .Pause | .Split | .GoLive | .EndStream
+        | .Select(_) | .Take | .Cut | .Cover | .Marker | .Replay | .ReplayToggle
+        | .CueHold | .CueCancel(_) | .CueFire(_) | .Zoom(_) | .QuitStop | .Desk(.Ask { .. })
+        | .Pin(_) | .Unpin | .SocialX(.Pin { .. }) | .SocialX(.Unpin)
+        | .BoardX(.RetryCover) | .BoardX(.OpenMarker) | .BoardX(.SubmitMarker)
+        | .BoardX(.SceneGo(_)) | .StageX(.FadeToBlack) | .StageX(.QuickFade))
+    if is_op && role is .Viewer { return .Some(far_operate_why(m)) }
+    if msg is .Form(.Put { to, .. }) && to.starts_with("boardx:locate/") {
+        return .Some(far_local_why())
+    }
+    if msg is .Form(.Put { to, .. }) && to.starts_with("call:") {
+        let method = to[5..to.len()].clone()
+        if !far_may_call(m, method) {
+            if isocast.remote.remote_method_denied(method).is_some() { return .Some(far_local_why()) }
+            if role is .Viewer && isocast.remote.may_call(.Operator, method) { return .Some(far_operate_why(m)) }
+            return .Some(far_edit_why(m))
+        }
+    }
+    .None
+}
+
+/// Checks an outbound `call()` on a remote engine. Returns false to suppress it.
+pub fn far_allow_call(mut m: Model, method: str, params: std.json.Value) -> bool {
+    if !m.remote_engine { return true }
+    if !far_may_call(m, method) { return false }
+    let raw = if params.is_null() { "" } else { params.encode() }
+    if isocast.remote.remote_call_denied(method, raw) is .Some(reason) {
+        if m.sheet is .Settings { m.set.failed = reason } else { board_brief_note(mut m, reason) }
+        return false
+    }
+    true
+}
+
+priv fn far_is_hex(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) {
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn far_valid_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    if host.starts_with("-") || host.starts_with(".") || host.ends_with("-") { return false }
+    for b in std.bytes.of_str(host) {
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn far_parse_port(raw: str) -> Result<u16, str> {
+    if raw.is_empty() || raw.len() > 5 { return .Err("Use a port from 1 to 65535.") }
+    for b in std.bytes.of_str(raw) { if b < '0' || b > '9' { return .Err("Use a port from 1 to 65535.") } }
+    let n = std.num.parse_u64(raw) ?? return .Err("Use a port from 1 to 65535.")
+    if n == 0 || n > 65535 { return .Err("Use a port from 1 to 65535.") }
+    .Ok(n.to_u16())
+}
+
+priv fn far_ip_check(ip: std.sys.IpAddr, port: u16) -> Result<(str, str), str> {
+    if ip == .V4(std.sys.Ipv4Addr.UNSPECIFIED) || ip == .V6(std.sys.Ipv6Addr.UNSPECIFIED) {
+        return .Err("Enter a specific host or IP address, not a wildcard.")
+    }
+    let addr = if ip is .V6(_) { "[${ip.text()}]:$port" } else { "${ip.text()}:$port" }
+    let warn = if isocast.remote.lan_peer(ip, []).is_some() { "" }
+        else { "Not recommended over the internet. This is a public address." }
+    .Ok((addr, warn))
+}
+
+priv fn far_host_warn(host: str) -> str {
+    let trimmed = host.strip_suffix(".") ?? host.clone()
+    let low = std.text.ascii_lower_str(trimmed)
+    if low == "localhost" || !low.contains(".") || low.ends_with(".local")
+        || low.ends_with(".ts.net") || low.ends_with(".lan") || low.ends_with(".home.arpa") {
+        return ""
+    }
+    "This host may be outside your local network. Pair only on your network or Tailscale."
+}
+
+/// Validates a typed or discovered engine address and returns `(host:port, warning)`.
+/// This is a warning about non-local addresses, never an identity check.
+pub fn far_parse_address(raw: str) -> Result<(str, str), str> {
+    let t = raw.trim()
+    let s = t.strip_prefix("tls://") ?? t.clone()
+    if s.is_empty() || s.len() > 260 { return .Err("Enter a host or IP address, optionally followed by a port.") }
+    for b in std.bytes.of_str(s) {
+        if b <= 32u8 || b == 127u8 || b == '/' || b == '\\' || b == '@' || b == '?' || b == '#' {
+            return .Err("Enter a host or IP address, optionally followed by a port.")
+        }
+    }
+    if (try std.sys.IpAddr.parse(s)) is .Ok(ip) { return far_ip_check(ip, REMOTE_PORT) }
+    if s.starts_with("[") {
+        let close = s.find("]") ?? return .Err("Enter an IPv6 address between the brackets.")
+        let inside = s[1..close].clone()
+        let ip = std.sys.IpAddr.parse(inside) ?? return .Err("Enter an IPv6 address between the brackets.")
+        let rest = s[(close + 1)..s.len()].clone()
+        let port = if rest.is_empty() { REMOTE_PORT }
+            else if rest.starts_with(":") {
+                match far_parse_port(rest[1..rest.len()].clone()) { .Ok(p) => p, .Err(e) => return .Err(e) }
+            } else { return .Err("Enter a host and a valid port.") }
+        return far_ip_check(ip, port)
+    }
+    let (host, port) = if (try std.text.rsplit_once(s, ":")) is .Ok(parts) {
+        if parts.before.contains(":") { return .Err("Put IPv6 addresses in brackets, like [fd00::1]:47470.") }
+        let p = match far_parse_port(parts.after) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        (parts.before.clone(), p)
+    } else { (s.clone(), REMOTE_PORT) }
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) { return far_ip_check(ip, port) }
+    if !far_valid_host(host) { return .Err("Enter a host or IP address, optionally followed by a port.") }
+    let clean = host.strip_suffix(".") ?? host.clone()
+    .Ok(("$clean:$port", far_host_warn(clean)))
+}
+
+/// Validates an `isocast/2` invitation (`<32 hex>:<base64 DER>`) without echoing it.
+pub fn far_valid_invite(raw: str) -> Result<(), str> {
+    let s = raw.trim()
+    if s.len() < 34 || s.len() > 4096 || s.byte(32) != ':' {
+        return .Err("Paste the full pairing invitation from the engine (ticket and certificate).")
+    }
+    if !far_is_hex(s[0..32].clone()) {
+        return .Err("That pairing invitation is incomplete or malformed.")
+    }
+    let _ = std.enc.base64_decode_vec(s[33..s.len()], .Standard) ?? return .Err("That pairing invitation is incomplete or malformed.")
+    .Ok(())
+}
+
+pub fn far_clean_err(raw: str) -> str {
+    for line in raw.split("\n") {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let stripped = t.strip_prefix("error: ") ?? t.clone()
+        return stripped.trim()
+    }
+    ""
+}
+
+/// Classifies a `remote bridge` failure into `(kind, stop_retrying, message)`.
+priv fn far_is_rejected_reply(low: str) -> bool {
+    low.contains("exceeded 32 mib") || low.contains("maximum size 32 mib")
+        || low.contains("unreadable json") || low.contains("non-object json")
+        || low.contains("something unreadable")
+}
+
+pub fn far_classify_error(stderr: str, was_up: bool, name: str) -> (FarFail, bool, str) {
+    let line = far_clean_err(stderr)
+    let low = std.text.ascii_lower_str(line)
+    if low.contains("protocol, version or commit mismatch") {
+        return (.Mismatch, true, "This app and $name are different builds. Update both to the same version.")
+    }
+    if low.contains("expected the paired isocast/2 certificate") || low.contains("pin mismatch") || low.contains("different pin") {
+        return (.Refused, true, "$name's identity changed. Forget it in Remote engines, then pair again.")
+    }
+    if low.contains("tls handshake") || low.contains("closed the handshake") || low.contains("closed before hello") || low.contains("untrusted") {
+        return (.Refused, true, "Access was refused or revoked by $name. Pair again on that computer to reconnect.")
+    }
+    if low.contains("not paired") || low.contains("unknown engine") || low.contains("unknown paired")
+        || low.contains("no paired") || low.contains("missing paired certificate")
+        || low.contains("missing client identity") || low.contains("isocast/1")
+        || low.contains("ambiguous") || low.contains("no saved address") || low.contains("matches multiple") {
+        return (.Unpaired, true, if line.is_empty() { "$name is not paired on this computer." } else { line })
+    }
+    if low.contains("client key") || low.contains("os store") || low.contains("isocast_secret_store")
+        || far_is_rejected_reply(low) {
+        return (.Other, true, line)
+    }
+    if was_up {
+        return (.Unreachable, false, "Lost connection to $name. Reconnecting\u{2026}")
+    }
+    if line.is_empty() || low.contains("closed the connection") {
+        return (.Unreachable, false, "Can't reach $name. Retrying\u{2026}")
+    }
+    if low.contains("cannot connect") || low.contains("cannot resolve") || low.contains("timed out")
+        || low.contains("socket read failed") || low.contains("socket write failed")
+        || low.contains("tls read failed") || low.contains("tls input failed") {
+        return (.Unreachable, false, "Can't reach $name ($line). Retrying\u{2026}")
+    }
+    (.Other, false, line)
+}
+
+pub fn far_pair_error(raw: str) -> str {
+    let line = far_clean_err(raw)
+    let low = std.text.ascii_lower_str(line)
+    if low.contains("different pin") || low.contains("identity changed") || low.contains("identity mismatch") {
+        return "This engine's identity changed. Forget the old pairing first, then pair again."
+    }
+    if low.contains("protocol, version or commit mismatch") {
+        return "This app and the engine are different builds. Update both to the same version."
+    }
+    if low.contains("closed before hello") || low.contains("closed the handshake") || low.contains("tls handshake")
+        || low.contains("confirmation") || low.contains("pairing refused") {
+        return "The invitation was refused or expired. Copy a new invitation on the engine and try again."
+    }
+    if low.contains("timed out") || low.contains("expired") || low.contains("pairing is closed") {
+        return "The pairing window closed or timed out. Copy a new invitation on the engine."
+    }
+    if low.contains("cannot connect") || low.contains("cannot resolve") {
+        return "Check that the engine is reachable and remote control is on. ($line)"
+    }
+    if low.contains("invitation") || low.contains("pairing ticket") || low.contains("pairing certificate") {
+        return "Paste the full pairing invitation copied from the engine."
+    }
+    if line.is_empty() { "Pairing failed. Copy a new invitation on the engine and try again." } else { line }
+}
+
+pub fn far_discovered_address(f: FarFound) -> str {
+    let host = f.host.strip_suffix(".") ?? f.host.clone()
+    let port = if f.port == 0u16 { REMOTE_PORT } else { f.port }
+    if !host.is_empty() { return "$host:$port" }
+    if f.addrs.is_empty() { return "" }
+    let a = f.addrs[0].clone()
+    if a.contains(":") && !a.starts_with("[") { "[$a]:$port" } else { "$a:$port" }
+}
+
+pub fn far_parse_peer(v: std.json.Value) -> Option<FarPeer> {
+    let id = isocast.proto.text(v, "id", "")
+    if id.is_empty() { return .None }
+    let name = isocast.proto.text(v, "name", "")
+    .Some(FarPeer {
+        id: id.clone(),
+        name: if name.is_empty() { short_pin(id) } else { name },
+        address: isocast.proto.text(v, "address", ""),
+        paired_at: isocast.proto.number(v, "paired_at", 0),
+        last_seen: isocast.proto.number(v, "last_seen", 0),
+    })
+}
+
+pub fn far_apply_discovery_line(mut m: Model, line: str) {
+    let .Ok(v) = try isocast.proto.parse_json(line) else { return }
+    let name = isocast.proto.text(v, "name", "")
+    if name.is_empty() { return }
+    let ev = isocast.proto.text(v, "event", "found")
+    if ev == "lost" {
+        m.farx.nearby.retain { r => !r.name.eq_ignore_ascii_case(name) }
+        return
+    }
+    let txt = isocast.proto.get(v, "txt")
+    let port_n = isocast.proto.number(v, "port", REMOTE_PORT.to_u64())
+    let port = if port_n == 0 || port_n > 65535 { REMOTE_PORT } else { port_n.to_u16() }
+    let found = FarFound {
+        name: name.clone(),
+        label: isocast.proto.text(txt, "name", ""),
+        host: isocast.proto.text(v, "host", ""),
+        port,
+        addrs: isocast.proto.strings(isocast.proto.get(v, "addrs")),
+        id: isocast.proto.text(txt, "id", ""),
+        proto: isocast.proto.text(txt, "proto", ""),
+    }
+    m.farx.discovery_error = ""
+    if (m.farx.nearby.find_index { r => r.name.eq_ignore_ascii_case(name) }) is .Some(i) {
+        m.farx.nearby[i] = found
+    } else if m.farx.nearby.len() < FAR_MAX_NEARBY {
+        m.farx.nearby.push(found)
+    }
+}
+
+pub fn far_bind_peer(mut m: Model, peer: FarPeer) {
+    let pin = far_norm_pin(peer.id)
+    m.farx.pin = pin.clone()
+    m.farx.engine_id = pin
+    m.farx.saved_name = peer.name.clone()
+    m.farx.saved_addr = peer.address.clone()
+    m.farx.engine_name = peer.name.clone()
+}
+
+pub fn far_apply_job_done(mut m: Model, move kind: FarJobKind, rc: i32, stdout: str, stderr: str) {
+    if !(kind is .List | .Resolve(_)) {
+        m.farx.busy = false
+        m.farx.busy_text = ""
+    }
+    match move kind {
+        .Resolve(sel) => {
+            if !m.remote_engine || m.farx.target.trim() != sel || !m.farx.pin.is_empty() { return }
+            m.farx.resolving = false
+            if rc != 0 {
+                let (fk, _, why) = far_classify_error(stderr, false, sel)
+                m.farx.fail_kind = if fk is .NoCli | .Other { fk } else { .Unpaired }
+                m.farx.revoked = true
+                m.farx.retry_at_ms = 0
+                m.engine = .Down
+                m.engine_why = why
+                return
+            }
+            let .Ok(v) = try isocast.proto.parse_json(stdout) else {
+                m.farx.fail_kind = .Unpaired
+                m.farx.revoked = true
+                m.engine = .Down
+                m.engine_why = "Couldn't read the saved pairing for $sel."
+                return
+            }
+            let .Some(peer) = far_parse_peer(v) else {
+                m.farx.fail_kind = .Unpaired
+                m.farx.revoked = true
+                m.engine = .Down
+                m.engine_why = "$sel is not paired on this computer."
+                return
+            }
+            if !far_is_pin(peer.id) {
+                m.farx.fail_kind = .Unpaired
+                m.farx.revoked = true
+                m.engine = .Down
+                m.engine_why = "Saved pairing for $sel has an invalid pin."
+                return
+            }
+            far_bind_peer(mut m, peer)
+            if !(m.farx.paired.any { p => far_norm_pin(p.id) == m.farx.pin }) {
+                m.farx.paired.push(peer)
+            }
+            m.farx.want_link = true
+        }
+        .List => {
+            if rc != 0 {
+                let why = far_clean_err(stderr)
+                m.farx.error = if why.is_empty() { "Couldn't read paired engines." } else { why }
+                return
+            }
+            let .Ok(v) = try isocast.proto.parse_json(stdout) else {
+                m.farx.error = "Couldn't read paired engines."
+                return
+            }
+            let list: Vec<FarPeer> = []
+            for item in isocast.proto.items(isocast.proto.get(v, "paired")) {
+                if far_parse_peer(item) is .Some(p) { list.push(p) }
+            }
+            m.farx.paired = list
+            m.farx.paired_loaded = true
+            // Refresh display metadata only for the already-bound pin; never rebind.
+            if m.remote_engine && !m.farx.pin.is_empty() {
+                for p in m.farx.paired {
+                    if far_is_active_peer(m, p) {
+                        m.farx.saved_name = p.name.clone()
+                        m.farx.saved_addr = p.address.clone()
+                        m.farx.engine_name = p.name.clone()
+                        break
+                    }
+                }
+            }
+        }
+        .Pair { invite, .. } => {
+            let s = move invite
+            if !s.is_empty() { std.text.zeroize(mut s) }
+            if rc != 0 {
+                m.farx.error = far_pair_error(stderr)
+                return
+            }
+            let .Ok(v) = try isocast.proto.parse_json(stdout) else {
+                m.farx.error = "Paired, but couldn't read the saved engine entry."
+                far_queue_list(mut m)
+                return
+            }
+            let .Some(peer) = far_parse_peer(v) else {
+                m.farx.error = "Paired, but the saved engine entry was missing an id."
+                far_queue_list(mut m)
+                return
+            }
+            m.farx.paired.retain { old => old.id != peer.id }
+            m.farx.paired_id = peer.id.clone()
+            m.farx.paired_name = peer.name.clone()
+            m.farx.paired_addr = far_bare_addr(peer.address)
+            m.farx.paired.push(peer)
+            m.farx.paired_loaded = true
+            m.farx.error = ""
+            m.farx.step = .Done
+        }
+        .Forget(id) => {
+            if rc != 0 {
+                let why = far_clean_err(stderr)
+                m.farx.error = if why.is_empty() { "Couldn't forget that engine." } else { why }
+                return
+            }
+            let was_active = m.remote_engine && !m.farx.pin.is_empty() && far_norm_pin(id) == m.farx.pin
+            m.farx.paired.retain { p => p.id != id }
+            m.farx.confirm_forget = ""
+            m.farx.error = ""
+            board_brief_note(mut m, "Pairing forgotten")
+            if was_active && m.remote_engine && !m.connected {
+                m.farx.revoked = true
+                m.farx.fail_kind = .Unpaired
+                m.farx.retry_at_ms = 0
+                m.engine = .Down
+                m.engine_why = "Pairing forgotten. Pair again, choose another engine, or use this ${computer(here())}."
+            }
+        }
+    }
+}
+
+pub fn far_queue_list(mut m: Model) {
+    if !(m.mode is .Live) { return }
+    if (m.farx.jobs.any { j => j is .List }) { return }
+    m.farx.jobs.push(.List)
+}
+
+pub fn far_queue_resolve(mut m: Model) {
+    if !(m.mode is .Live) || !m.remote_engine || !m.farx.pin.is_empty() || m.farx.resolving { return }
+    let sel = m.farx.target.trim()
+    if sel.is_empty() { return }
+    m.farx.resolving = true
+    m.farx.jobs.push(.Resolve(sel))
+}
+
+pub fn far_wipe_pair(mut m: Model) {
+    m.farx.invite.wipe()
+    m.farx.want_paste = false
+    m.farx.address = ""
+    m.farx.public_warn = ""
+    m.farx.confirmed = false
+    m.farx.paired_id = ""
+    m.farx.paired_name = ""
+    m.farx.paired_addr = ""
+    m.farx.error = ""
+    m.farx.step = .Address
+}
+
+/// Clears transient sheet state and wipes any typed pairing invitation.
+pub fn far_close(mut m: Model) {
+    m.remote.confirm_revoke = ""
+    m.farx.confirm_forget = ""
+    m.farx.want_discover = false
+    m.farx.discovering = false
+    if !m.farx.busy { far_wipe_pair(mut m) } else { m.farx.invite.wipe(); m.farx.want_paste = false }
+}
+
+/// Prepares an immediate reconnect attempt to the selected remote engine.
+pub fn far_retry(mut m: Model) {
+    if !m.remote_engine || !(m.mode is .Live) { return }
+    m.farx.revoked = false
+    m.farx.fail_kind = .None
+    m.farx.drop_reason = ""
+    m.farx.backoff_ms = FAR_BACKOFF_MIN_MS
+    m.farx.retry_at_ms = 0
+    m.farx.attempts = 0
+    m.farx.want_link = true
+    m.engine = .Starting
+    m.engine_why = ""
+}
+
+/// Applies a remote-link drop after `lose_engine` has cleared live show state.
+pub fn far_on_disconnect(mut m: Model, stderr: str, was_connected: bool) {
+    m.farx.role = .None
+    m.farx.frame_error = ""
+    m.farx.pics = [FarPic {}, FarPic {}, FarPic {}]
+    let name = far_engine_label(m)
+    let rejected = far_is_rejected_reply(std.text.ascii_lower_str(far_clean_err(stderr)))
+    if was_connected && !rejected {
+        // Could be a role downgrade, a daemon restart, a blip, or a revocation.
+        // Try once promptly so downgrades recover and revocations report clearly.
+        m.farx.was_up = true
+        m.farx.fail_kind = .Unreachable
+        m.farx.revoked = false
+        m.farx.backoff_ms = FAR_BACKOFF_MIN_MS
+        m.farx.retry_at_ms = m.now_ms + FAR_FAST_RETRY_MS
+        m.farx.attempts = 0
+        m.engine = .Starting
+        m.engine_why = "Reconnecting to $name\u{2026}"
+        return
+    }
+    let (kind, stop, why) = far_classify_error(stderr, false, name)
+    m.farx.fail_kind = kind
+    m.farx.revoked = stop
+    m.engine = .Down
+    m.engine_why = why
+    if stop {
+        m.farx.retry_at_ms = 0
+    } else {
+        m.farx.attempts += 1
+        m.farx.retry_at_ms = m.now_ms + m.farx.backoff_ms
+        m.farx.backoff_ms = std.num.min(m.farx.backoff_ms * 2, FAR_BACKOFF_MAX_MS)
+    }
+}
+
+pub fn far_paste_invite(mut m: Model, text: str) {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        m.farx.error = "The clipboard is empty."
+        return
+    }
+    if trimmed.len() > 4096 {
+        m.farx.error = "The clipboard text is too long to be a pairing invitation."
+        return
+    }
+    m.farx.invite.wipe()
+    m.farx.invite.change(ui.FieldChange {
+        operation: .Paste,
+        selection: ui.doc.Selection { anchor: 0, caret: 0 },
+        text: trimmed.clone(),
+        time_ns: 0,
+    })
+    std.text.zeroize(mut trimmed)
+    m.farx.error = ""
+}
+
+priv fn far_start_picker(mut m: Model) {
+    m.farx.error = ""
+    m.farx.confirm_forget = ""
+    m.farx.nearby.clear()
+    m.farx.discovery_error = ""
+    if m.mode is .Live {
+        m.farx.want_discover = true
+        m.farx.discover_gen += 1
+        far_queue_list(mut m)
+    }
+}
+
+priv fn far_begin_add(mut m: Model, addr: str) {
+    if m.farx.busy { return }
+    far_wipe_pair(mut m)
+    m.farx.page = .Pair
+    m.farx.step = .Address
+    m.farx.want_discover = false
+    m.farx.address = addr.clone()
+    if !addr.trim().is_empty() { far_advance(mut m) }
+}
+
+priv fn far_advance(mut m: Model) {
+    if m.farx.busy { return }
+    match m.farx.step {
+        .Address => {
+            if !m.farx.public_warn.is_empty() {
+                if m.farx.confirmed {
+                    m.farx.error = ""
+                    m.farx.step = .Code
+                }
+                return
+            }
+            match far_parse_address(m.farx.address) {
+                .Err(e) => m.farx.error = e
+                .Ok((norm, warn)) => {
+                    m.farx.address = norm
+                    m.farx.error = ""
+                    if !warn.is_empty() {
+                        m.farx.public_warn = warn
+                        m.farx.confirmed = false
+                    } else {
+                        m.farx.step = .Code
+                    }
+                }
+            }
+        }
+        .Code => {
+            if m.farx.invite.is_empty() { return }
+            if !(m.mode is .Live) {
+                m.farx.error = "Pairing needs a live window, not the sample show."
+                return
+            }
+            let code = m.farx.invite.take()
+            if far_valid_invite(code) is .Err(e) {
+                std.text.zeroize(mut code)
+                m.farx.error = e
+                return
+            }
+            let label = m.farx.label.trim()
+            if far_valid_label(label) is .Err(e) {
+                std.text.zeroize(mut code)
+                m.farx.error = e
+                return
+            }
+            m.farx.error = ""
+            m.farx.busy = true
+            m.farx.busy_text = "Pairing\u{2026}"
+            m.farx.jobs.push(.Pair { address: m.farx.address.clone(), label, invite: move code })
+        }
+        .Done => {
+            let id = m.farx.paired_id.clone()
+            if !id.is_empty() { far_request_switch(mut m, id) }
+        }
+    }
+}
+
+priv fn far_request_switch(mut m: Model, id: str) {
+    if !(m.mode is .Live) || m.farx.busy { return }
+    if id.is_empty() {
+        if m.remote_engine { m.farx.switch_to = .Some("") }
+        return
+    }
+    // Only a saved, pinned 64-hex peer id may be chosen from the picker.
+    let pin = far_norm_pin(id)
+    if !far_is_pin(pin) || !(m.farx.paired.any { p => far_norm_pin(p.id) == pin }) {
+        m.farx.error = "Pair with that engine before switching to it."
+        return
+    }
+    m.farx.switch_to = .Some(pin)
+}
+
+priv fn far_set_role(mut m: Model, mut out: Vec<Cmd>, role: isocast.remote.Role, announce: bool) {
+    let prev = m.farx.role
+    m.farx.role = .Some(role)
+    if prev == .Some(role) { return }
+    if announce && prev.is_some() {
+        board_brief_note(mut m, "Access changed to ${far_role_label(role)}")
+    }
+    if !(prev is .Some(.Operator) | .Some(.Admin)) && (role is .Operator | .Admin) {
+        if m.chat_api { read_chat(mut m, mut out) }
+    }
+    if !(prev is .Some(.Admin)) && role is .Admin {
+        if m.history_api {
+            let want = history_params(m)
+            call(mut m, mut out, "history_list", want)
+        }
+        if m.sheet is .Connect && m.connect_tab is .Remote { ask_remote(mut m, mut out) }
+        if m.sheet is .FarX && m.farx.page is .Folders { ask_folder_roots(mut m, mut out) }
+    }
+}
+
+priv fn far_update(mut m: Model, mut out: Vec<Cmd>, move msg: FarMsg) {
+    match move msg {
+        .Open(what) => {
+            m.remote.confirm_revoke = ""
+            m.farx.from_connect = what.ends_with(":connect")
+            m.sheet = .FarX
+            if what.starts_with("folders") {
+                m.farx.page = .Folders
+                m.farx.want_discover = false
+                m.remote.folders_error = ""
+                ask_folder_roots(mut m, mut out)
+            } else if what == "add" || what == "add:connect" {
+                far_begin_add(mut m, "")
+            } else {
+                m.farx.page = .Engines
+                far_start_picker(mut m)
+            }
+        }
+        .Back => {
+            if m.farx.busy { return }
+            if m.farx.page is .Pair {
+                if m.farx.step is .Code {
+                    m.farx.invite.wipe()
+                    m.farx.error = ""
+                    m.farx.step = .Address
+                } else {
+                    far_wipe_pair(mut m)
+                    m.farx.page = .Engines
+                    if m.mode is .Live { m.farx.want_discover = true; m.farx.discover_gen += 1 }
+                }
+                return
+            }
+            let to_connect = m.farx.from_connect
+            far_close(mut m)
+            if to_connect {
+                m.sheet = .Connect
+                m.connect_tab = .Remote
+                ask_remote(mut m, mut out)
+            } else {
+                m.sheet = .None
+            }
+        }
+        .Refresh => {
+            if !m.farx.busy && m.farx.page is .Engines { far_start_picker(mut m) }
+        }
+        .Add(addr) => far_begin_add(mut m, addr)
+        .ConfirmPublic => { if !m.farx.busy { m.farx.confirmed = !m.farx.confirmed } }
+        .Invite(c) => {
+            if !m.farx.busy && m.farx.page is .Pair && m.farx.step is .Code {
+                m.farx.invite.change(c)
+                m.farx.error = ""
+            }
+        }
+        .Paste => {
+            if !m.farx.busy && m.farx.page is .Pair && m.farx.step is .Code {
+                m.farx.want_paste = true
+            }
+        }
+        .Next => far_advance(mut m)
+        .Switch(id) => far_request_switch(mut m, id)
+        .SwitchLocal => far_request_switch(mut m, "")
+        .AskForget(id) => { if !m.farx.busy { m.farx.confirm_forget = id } }
+        .CancelForget => m.farx.confirm_forget = ""
+        .Forget(id) => {
+            if m.farx.busy || id.is_empty() { return }
+            m.farx.confirm_forget = ""
+            if m.remote_engine && m.connected && !m.farx.pin.is_empty() && far_norm_pin(id) == m.farx.pin {
+                m.farx.error = "Switch away from this engine before forgetting it."
+                return
+            }
+            if !(m.mode is .Live) {
+                m.farx.paired.retain { p => p.id != id }
+                return
+            }
+            m.farx.error = ""
+            m.farx.busy = true
+            m.farx.busy_text = "Forgetting\u{2026}"
+            m.farx.jobs.push(.Forget(id))
+        }
+        .PollRole => {
+            if m.remote_engine && m.connected && m.remote_api { ask(mut m, mut out, "remote_status") }
+        }
+        .RefreshAccess => {
+            if !m.remote_engine && m.connected && m.sheet is .Connect && m.connect_tab is .Remote && m.remote.enabled {
+                ask(mut m, mut out, "remote_status")
+                ask(mut m, mut out, "remote_clients")
+            }
+        }
+        .Tick => {}
+    }
+}
+
+/// Rejects a peer-reported identity that conflicts with the window's bound pin.
+priv fn far_check_peer_id(mut m: Model, reported: str) -> bool {
+    let r = reported.trim()
+    if m.farx.pin.is_empty() || r.is_empty() { return true }
+    if far_norm_pin(r) == m.farx.pin { return true }
+    let name = far_engine_label(m)
+    m.farx.role = .None
+    m.farx.revoked = true
+    m.farx.fail_kind = .Refused
+    m.farx.retry_at_ms = 0
+    m.farx.drop_reason = "expected the paired isocast/2 certificate: peer reported a conflicting identity"
+    m.connected = false
+    m.engine = .Down
+    m.engine_why = "$name reported a different identity than its saved pin. Connection closed."
+    false
+}
+
+/// Sees every reply first. Returns true only for calls this feature owns.
+priv fn far_reply(mut m: Model, mut out: Vec<Cmd>, _id: u64, method: str, v: std.json.Value) -> bool {
+    let err = isocast.proto.get(v, "error")
+    if method == "folder_roots" || method == "folder_roots_set" {
+        if !err.is_null() {
+            folder_roots_failed(mut m, method, isocast.proto.text(err, "message", "failed"))
+        } else {
+            apply_folder_roots(mut m, isocast.proto.get(v, "result"))
+        }
+        return true
+    }
+    if !err.is_null() {
+        let why = isocast.proto.text(err, "message", "failed").replace("$method: ", "")
+        if method is "remote_enable" | "remote_disable" | "remote_pair_begin" | "remote_revoke" | "remote_set_role" {
+            m.remote.problem = why
+        }
+        if method == "remote_set_role" { ask(mut m, mut out, "remote_clients") }
+        return false
+    }
+    let result = isocast.proto.get(v, "result")
+    if method == "hello" {
+        if isocast.proto.flag(result, "remote", false) || m.remote_engine {
+            m.remote_engine = true
+            let eid = isocast.proto.text(result, "engine_id", "")
+            if !far_check_peer_id(mut m, eid) { return true }
+            let parsed = isocast.remote.Role.parse(isocast.proto.text(result, "role", "")) ?? isocast.remote.Role.Viewer
+            m.farx.role = .Some(parsed)
+            m.farx.revoked = false
+            m.farx.fail_kind = .None
+            m.farx.backoff_ms = FAR_BACKOFF_MIN_MS
+            m.farx.retry_at_ms = 0
+            m.farx.attempts = 0
+            m.farx.was_up = true
+        }
+        return false
+    }
+    if method == "remote_status" && m.remote_engine {
+        let ident = isocast.proto.get(result, "identity")
+        let eid = isocast.proto.text(ident, "id", "")
+        if !far_check_peer_id(mut m, eid) { return true }
+        let role_s = isocast.proto.text(result, "role", "")
+        if !role_s.is_empty() {
+            if (try isocast.remote.Role.parse(role_s)) is .Ok(r) { far_set_role(mut m, mut out, r, true) }
+        }
+        return false
+    }
+    if method == "remote_revoke" {
+        m.remote.confirm_revoke = ""
+        m.remote.problem = ""
+        board_brief_note(mut m, "Access revoked")
+        return false
+    }
+    false
+}
+
+/// Sees every event first. Returns true only for events this feature owns.
+priv fn far_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) -> bool {
+    let kind = isocast.proto.text(p, "type", "")
+    if kind == "remote_role_changed" {
+        if m.remote_engine {
+            if (try isocast.remote.Role.parse(isocast.proto.text(p, "role", ""))) is .Ok(r) {
+                far_set_role(mut m, mut out, r, true)
+            }
+            ask(mut m, mut out, "remote_status")
+        }
+        return true
+    }
+    false
+}
+
+priv fn far_hello(mut m: Model, mut out: Vec<Cmd>) {
+    if m.remote_engine && m.remote_api {
+        ask(mut m, mut out, "remote_status")
+    }
+    if (m.sheet is .FarX && m.farx.page is .Folders) || (m.sheet is .Connect && m.connect_tab is .Remote) {
+        ask_folder_roots(mut m, mut out)
+    }
+}
+
+priv fn far_timers(m: Model, mut out: Vec<(str, i64, Msg)>) {
+    if m.remote_engine && m.connected && m.remote_api {
+        out.push(("far-role", 10000, Msg.FarX(.PollRole)))
+    }
+    if !m.remote_engine && m.connected && m.sheet is .Connect && m.connect_tab is .Remote && m.remote.enabled {
+        out.push(("far-access", if m.remote.pair.is_some() { 2000 } else { 10000 }, Msg.FarX(.RefreshAccess)))
+    }
+}
+
+/// Fields and chosen files addressed `"farx:..."`.
+priv fn far_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) {
+    match rest {
+        "address" => {
+            if m.farx.busy { return }
+            m.farx.address = plain(value)
+            m.farx.public_warn = ""
+            m.farx.confirmed = false
+            m.farx.error = ""
+        }
+        "label" => {
+            if m.farx.busy { return }
+            m.farx.label = plain(value)
+            m.farx.error = ""
+        }
+        "folder" => {
+            let path = plain(value).trim()
+            if !path.is_empty() { add_shared_folder(mut m, mut out, path) }
+        }
+        _ => {}
+    }
+}
+
 priv fn far_choices(_m: Model, _rest: str) -> Vec<Choice> { [] }
+
+/// Snapshot screens for `--snapshot`.
+priv fn far_screens(mut out: Vec<(str, Model)>) {
+    // 1. Remote engines picker with paired and discovered engines.
+    let pick = demo()
+    pick.mode = .Live
+    pick.connected = true
+    pick.sheet = .FarX
+    pick.farx.page = .Engines
+    pick.farx.from_connect = true
+    pick.farx.paired_loaded = true
+    pick.farx.paired = [
+        FarPeer { id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", name: "Stage PC", address: "tls://192.168.1.40:47470" },
+        FarPeer { id: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", name: "Booth Mac", address: "tls://booth.local:47470" },
+    ]
+    pick.farx.confirm_forget = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    pick.farx.nearby = [
+        FarFound { name: "Camera Rig", label: "Camera Rig", host: "cam-rig.local.", port: 47470u16, addrs: ["192.168.1.55"], id: "aaaa", proto: "2" },
+    ]
+    out.push(("far-engines", pick.clone()))
+    let pick_day = pick.clone()
+    pick_day.desk.daylight = true
+    out.push(("far-engines-daylight", move pick_day))
+
+    // 2. Add engine (public address warning).
+    let add = demo()
+    add.sheet = .FarX
+    add.farx.page = .Pair
+    add.farx.step = .Address
+    add.farx.address = "203.0.113.10:47470"
+    add.farx.public_warn = "Not recommended over the internet. This is a public address."
+    out.push(("far-pair-address", move add))
+
+    // 3. Pair invitation step (masked dots, never plaintext).
+    let code = demo()
+    code.sheet = .FarX
+    code.farx.page = .Pair
+    code.farx.step = .Code
+    code.farx.address = "192.168.1.55:47470"
+    far_paste_invite(mut code, sample_invitation())
+    out.push(("far-pair-code", move code))
+
+    // 4. Shared folders editor.
+    let folders = demo()
+    folders.sheet = .FarX
+    folders.farx.page = .Folders
+    folders.farx.from_connect = true
+    folders.remote.folders_loaded = true
+    folders.remote.folders = [
+        SharedFolder { path: "/Users/Shared/Isocast/Media", why: "chosen" },
+        SharedFolder { path: "/Users/Shared/Isocast/Overlays", why: "chosen" },
+    ]
+    out.push(("far-folders", move folders))
+
+    // 5. Connect > Remote with inline revoke confirmation.
+    let rev = after([.Connect, .ConnectTab(.Remote)])
+    rev.remote.confirm_revoke = rev.remote.devices[1].id.clone()
+    rev.remote.folders_loaded = true
+    rev.remote.folders = [SharedFolder { path: "/Users/Shared/Isocast/Media", why: "chosen" }]
+    out.push(("far-revoke-confirm", move rev))
+
+    // 6. Connected remote Viewer (controls disabled, titlebar tag).
+    let viewer = demo()
+    viewer.mode = .Live
+    viewer.connected = true
+    viewer.remote_engine = true
+    viewer.farx.target = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    viewer.farx.pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    viewer.farx.saved_name = "Stage PC"
+    viewer.farx.role = .Some(.Viewer)
+    viewer.desk.note_ms = 0
+    out.push(("far-viewer", move viewer))
+
+    // 7. Revoked remote engine offline state.
+    let gone = Model { mode: .Live, engine: .Down, remote_engine: true, templates: isocast.templates.list() }
+    gone.farx.target = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    gone.farx.pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    gone.farx.saved_name = "Stage PC"
+    gone.farx.revoked = true
+    gone.farx.fail_kind = .Refused
+    gone.engine_why = "Access was refused or revoked by Stage PC. Pair again on that computer to reconnect."
+    out.push(("far-revoked", move gone))
+}
+
+test "far address validation handles IPv4, IPv6, hostnames, ports and public warnings" {
+    assert far_initial_target(.Some("local"), .Some("stage")) == ""
+    assert far_initial_target(.Some("booth"), .Some("stage")) == "booth"
+    assert far_initial_target(.None, .Some("stage")) == "stage"
+    assert far_initial_target(.None, .Some("local")) == ""
+    assert far_initial_target(.None, .Some("  ")) == ""
+    assert far_parse_address("127.0.0.1") == .Ok(("127.0.0.1:47470", ""))
+    assert far_parse_address("tls://192.168.1.20:48000") == .Ok(("192.168.1.20:48000", ""))
+    assert far_parse_address("100.64.0.9") == .Ok(("100.64.0.9:47470", ""))
+    assert far_parse_address("[::1]:49000") == .Ok(("[::1]:49000", ""))
+    assert far_parse_address("::1") == .Ok(("[::1]:47470", ""))
+    assert far_parse_address("stage.local.") == .Ok(("stage.local:47470", ""))
+    let .Ok((pub_addr, pub_warn)) = far_parse_address("203.0.113.5:47470") else { assert false; return }
+    assert pub_addr == "203.0.113.5:47470" && !pub_warn.is_empty()
+    let .Ok((_, host_warn)) = far_parse_address("stream.example.com") else { assert false; return }
+    assert !host_warn.is_empty()
+    for bad in ["", "0.0.0.0", "[::]", "host:0", "host:70000", "user@host", "host/path", "-flag", "a b"] {
+        assert far_parse_address(bad).is_err()
+    }
+    assert far_valid_invite(sample_invitation()).is_ok()
+    assert far_valid_invite("482913").is_err()
+    assert far_valid_invite("0123456789abcdef0123456789abcdeg:AQID").is_err()
+}
+
+test "far error classification distinguishes revocation, mismatch, unpaired and transient drops" {
+    let (k1, s1, m1) = far_classify_error("error: remote TLS handshake or certificate check failed\n", false, "Stage")
+    assert k1 == .Refused && s1 && m1.contains("revoked")
+    let (k2, s2, _) = far_classify_error("error: remote engine closed the handshake", false, "Stage")
+    assert k2 == .Refused && s2
+    let (k3, s3, _) = far_classify_error("error: remote Hello: protocol, version or commit mismatch", false, "Stage")
+    assert k3 == .Mismatch && s3
+    let (k4, s4, _) = far_classify_error("error: unknown engine 'stage'", false, "Stage")
+    assert k4 == .Unpaired && s4
+    let (k5, s5, _) = far_classify_error("error: cannot connect to remote engine", false, "Stage")
+    assert k5 == .Unreachable && !s5
+
+    let m = Model { mode: .Live, connected: true, remote_engine: true, now_ms: 10000, templates: isocast.templates.list() }
+    m.farx.target = "stage"
+    m.farx.engine_name = "Stage"
+    m.farx.role = .Some(.Operator)
+    assert !lose_engine(mut m)
+    far_on_disconnect(mut m, "error: remote engine closed the connection", true)
+    assert !m.farx.revoked && m.engine is .Starting && m.farx.retry_at_ms == 10250 && m.farx.role.is_none()
+    // Reconnect refused -> revoked, stops retrying.
+    m.now_ms = 10300
+    far_on_disconnect(mut m, "error: remote engine closed the handshake", false)
+    assert m.farx.revoked && m.farx.fail_kind == .Refused && m.engine is .Down && m.farx.retry_at_ms == 0
+    // Retry clears latch.
+    let retry_cmds = update(mut m, .Retry)
+    assert retry_cmds.is_empty() && !m.farx.revoked && m.farx.want_link && m.engine is .Starting
+}
+
+test "far role gating disables viewer actions, operator edits and local-only calls" {
+    let m = live_model()
+    m.remote_engine = true
+    m.farx.target = "stage"
+    // Before hello names a role, fail closed to Viewer.
+    assert far_role(m) == .Some(.Viewer) && !far_may_operate(m) && !far_may_edit(m) && !far_may_local(m)
+    assert update(mut m, .Record).is_empty() && m.rec is .Idle && m.note.contains("View-only")
+    assert update(mut m, .Desk(.Ask { ask: .Live, place: .Bar })).is_empty() && m.desk.ask is .None
+    assert update(mut m, .Select("brb")).is_empty()
+    assert update(mut m, .AddScene).is_empty()
+    assert update(mut m, .Remote(.Toggle)).is_empty() && m.note.contains("engine's computer")
+    // Operator can record and switch scenes, not edit setup or manage incoming remote.
+    m.farx.role = .Some(.Operator)
+    assert far_may_operate(m) && !far_may_edit(m)
+    let rec = update(mut m, .Record)
+    assert call_of(rec, "start")
+    assert update(mut m, .AddScene).is_empty() && m.note.contains("Admin")
+    assert update(mut m, .Fades(!m.fades)).is_empty()
+    assert update(mut m, .Remote(.Pair)).is_empty()
+    // Admin can edit setup, still cannot call local-only methods or send stream keys.
+    m.farx.role = .Some(.Admin)
+    assert far_may_operate(m) && far_may_edit(m) && !far_may_local(m)
+    assert far_may_call(m, "apply") && far_may_call(m, "folder_roots")
+    assert !far_may_call(m, "folder_roots_set") && !far_may_call(m, "stream_key_set") && !far_may_call(m, "projector_list")
+    let out: Vec<Cmd> = []
+    call(mut m, mut out, "apply", jo([("patch", jo([("stream", jo([("password", js("secret"))]))]))]))
+    assert out.is_empty()
+    // Role upgrade event updates role immediately.
+    m.farx.role = .Some(.Viewer)
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"remote_role_changed","role":"operator"}}"#))
+    assert m.farx.role == .Some(.Operator) && far_may_operate(m)
+}
+
+test "far pairing flow wipes invitation, never shows it in a11y, and all far screens pass layout lint at 1100x680" {
+    let m = Model { mode: .Live, connected: true, templates: isocast.templates.list() }
+    let _ = update(mut m, .FarX(.Open("add")))
+    let _ = update(mut m, .Form(.Typed { to: "farx:address", text: "127.0.0.1:48111" }))
+    let _ = update(mut m, .FarX(.Next))
+    assert m.farx.step is .Code && m.farx.address == "127.0.0.1:48111"
+    let inv = sample_invitation()
+    far_paste_invite(mut m, inv)
+    assert !m.farx.invite.is_empty()
+    let _ = update(mut m, .FarX(.Next))
+    assert m.farx.invite.is_empty() && m.farx.busy && m.farx.jobs.len() == 1
+    assert !std.text.show(m.farx.jobs[0]).contains(inv[0..8])
+    let job = m.farx.jobs.remove(0) ?? .List
+    far_apply_job_done(mut m, move job, 0, r#"{"id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","name":"Stage","address":"tls://127.0.0.1:48111"}"#, "")
+    assert m.farx.step is .Done && m.farx.paired.len() == 1 && !m.farx.busy
+    let _ = update(mut m, .FarX(.Next))
+    assert m.farx.switch_to == .Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    // A finishing List job must not clear busy for a queued Pair/Forget.
+    m.farx.busy = true
+    far_apply_job_done(mut m, .List, 0, r#"{"paired":[{"id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","name":"Stage","address":"tls://127.0.0.1:48111"}]}"#, "")
+    assert m.farx.busy
+    // Forgetting an active disconnected engine stays in remote mode without switching to local.
+    m.remote_engine = true; m.connected = false; m.farx.switch_to = .None
+    m.farx.target = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    m.farx.pin = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    far_apply_job_done(mut m, .Forget("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"), 0, r#"{"forgotten":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#, "")
+    assert !m.farx.busy && m.farx.paired.is_empty() && m.farx.switch_to.is_none() && m.farx.fail_kind == .Unpaired && m.farx.revoked
+
+    provide { std.sys.Host } {
+        let screens: Vec<(str, Model)> = []
+        far_screens(mut screens)
+        for (name, sm) in screens {
+            for (w0, h0) in [(1100.0f32, 680.0f32), (1280.0f32, 800.0f32)] {
+                let sh = ui.FakeShell {}
+                let w = ui.Scene.open<Msg>(8192, w0, h0)
+                settle(mut w, sm, mut sh)
+                assert findings(w) == 0
+                if name == "far-pair-code" {
+                    let said = std.text.from_utf8_lossy(w.a11y.curr.name_bytes())
+                    assert !said.contains(inv[0..8]) && !said.contains("MIIB")
+                }
+            }
+        }
+    }
+}
+
+priv layer FloodCli: FarCli {
+    fn spawn(_exe: str, _args: [str]) -> i32 { 1 }
+    fn fd(_handle: i32) -> i32 { -1 }
+    fn write(_handle: i32, data: [u8]) -> i32 { data.len().to_i32() }
+    fn close_in(_handle: i32) {}
+    fn read(_handle: i32, _which: u32, mut buf: [u8]) -> i32 {
+        for i in 0..buf.len() { buf[i] = 'x' }
+        buf.len().to_i32()
+    }
+    fn poll(_handle: i32) -> i32 { -1 }
+    fn stop(_handle: i32) {}
+    fn stop_all() {}
+}
+
+test "remote mode blocks global/setup hotkeys, local desktop wishes, spoofed identity, label NULs and pipe floods" {
+    // B1: remote Admin with hotkeys in setup and empty registrations gets no global hotkeys and no hotkeys_input.
+    let m = live_model()
+    m.remote_engine = true
+    m.farx.role = .Some(.Admin)
+    m.caps = ["hotkeys_get", "hotkeys_input", "apply"]
+    m.raw = isocast.proto.parse_json(r#"{"name":"R","hotkeys":{"hk1":{"keys":"ctrl+alt+f9","action":"cover.toggle"}},"scenes":[{"id":"s","name":"S","items":[]}],"sources":[]}"#)?
+    learn(mut m, "hotkeys_get", jo([("registrations", ja([]))]))
+    assert global_hotkeys(m).is_empty()
+    assert !far_may_call(m, "hotkeys_input")
+    assert update(mut m, .Set(.Fire("hk1"))).is_empty()
+    m.pending.push(Pending { id: 77, method: "get" })
+    learn(mut m, "hotkeys_get", .Null)
+    let got_cmds = update(mut m, .Reply(r#"{"jsonrpc":"2.0","id":77,"result":{"revision":2,"name":"R","hotkeys":{"hk1":{"keys":"ctrl+alt+f9","action":"cover.toggle"}},"scenes":[{"id":"s","name":"S","items":[]}],"sources":[]}}"#))
+    assert !call_of(got_cmds, "hotkeys_get")
+
+    // B2: central wish gate rejects Choose, Reveal and Browse in live remote mode, allows locally.
+    provide { std.os.Libc, WinPipe, std.sys.Host, UiDesktop.Noop, ProjectorHost.Noop } {
+        let a = App { model: m.clone() }
+        let link: Option<Link> = .None
+        let _ = send_all(mut a, mut link, [
+            .Choose { to: "file:cam", folder: false },
+            .Reveal("/etc/passwd"),
+            .Browse("https://example.invalid/oauth"),
+        ])
+        assert a.asks.is_empty() && !a.model.note.is_empty()
+        assert update(mut a.model, .Ed(.Reveal("/etc/passwd"))).is_empty()
+        assert update(mut a.model, .Ed(.Browse)).is_empty()
+        assert update(mut a.model, .Set(.File("file:cam"))).is_empty()
+        assert update(mut a.model, .Set(.Folder("set:recording/folder"))).is_empty()
+        assert update(mut a.model, .Set(.ShowReport)).is_empty()
+        a.model.remote_engine = false
+        let _ = send_all(mut a, mut link, [.Reveal("/tmp/take.mov")])
+        assert a.asks.len() == 1
+        close_link(move link)
+    }
+
+    // B3: pin binding ignores peer-reported name, rejects conflicting engine_id, blocks forgetting active connected pin.
+    let pin_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let pin_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let p = Model { mode: .Live, remote_engine: true, templates: isocast.templates.list() }
+    p.farx.target = "stage"
+    p.farx.resolving = true
+    p.farx.paired = [
+        FarPeer { id: pin_a.clone(), name: "Peer A", address: "tls://127.0.0.1:47470" },
+        FarPeer { id: pin_b.clone(), name: "Peer B", address: "tls://127.0.0.1:47471" },
+    ]
+    far_apply_job_done(mut p, .Resolve("stage"), 0, "{\"id\":\"$pin_a\",\"name\":\"Peer A\",\"address\":\"tls://127.0.0.1:47470\"}", "")
+    assert p.farx.pin == pin_a && p.farx.saved_name == "Peer A" && !p.farx.resolving && p.farx.want_link
+    // Matching hello claiming another name must not overwrite saved_name.
+    p.pending.push(Pending { id: 1, method: "hello" })
+    let _ = update(mut p, .Reply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"remote\":true,\"role\":\"operator\",\"engine_id\":\"$pin_a\",\"name\":\"Peer B\",\"capabilities\":[]}}"))
+    assert p.connected && far_engine_label(p) == "Peer A"
+    assert far_is_active_peer(p, p.farx.paired[0]) && !far_is_active_peer(p, p.farx.paired[1])
+    // Cannot forget the currently connected bound pin.
+    let _ = update(mut p, .FarX(.Forget(pin_a.clone())))
+    assert p.farx.jobs.is_empty() && !p.farx.busy && p.farx.error.contains("Switch away")
+    // List replacing alias with Peer B only must NOT rebind pin.
+    far_apply_job_done(mut p, .List, 0, "{\"paired\":[{\"id\":\"$pin_b\",\"name\":\"stage\",\"address\":\"tls://127.0.0.1:47470\"}]}", "")
+    assert p.farx.pin == pin_a && !far_is_active_peer(p, p.farx.paired[0])
+    // Conflicting engine_id in remote_status triggers immediate refusal & drop_reason.
+    p.pending.push(Pending { id: 2, method: "remote_status" })
+    let _ = update(mut p, .Reply("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"enabled\":true,\"identity\":{\"id\":\"$pin_b\",\"name\":\"Peer B\"},\"role\":\"admin\"}}"))
+    assert !p.connected && p.farx.revoked && p.farx.fail_kind == .Refused && !p.farx.drop_reason.is_empty() && p.farx.role.is_none()
+
+    // B6: far_drain_cli stops at budget and returns immediately on overflow under an infinite producer.
+    provide { FloodCli } {
+        let dst = std.bytes.Bytes.new()
+        let (eof1, ov1) = far_drain_cli(1, 0u32, mut dst, 100000, 32768)
+        assert !eof1 && !ov1 && dst.len() == 32768
+        let (eof2, ov2) = far_drain_cli(1, 0u32, mut dst, 40000, 65536)
+        assert !eof2 && ov2 && dst.len() == 40000
+    }
+
+    // NB1: far_switch clears desk.ask, palette and pending asks.
+    provide { std.os.Libc, WinPipe, std.sys.Host, UiDesktop.Noop, ProjectorHost.Noop, FarCli.Noop } {
+        let a = App { model: live_model() }
+        a.model.desk.ask = .Live
+        a.model.desk.palette = true
+        a.model.desk.query = "stop"
+        a.model.farx.paired = [FarPeer { id: pin_a.clone(), name: "Peer A", address: "tls://127.0.0.1:47470" }]
+        a.asks.push(.Reveal("/tmp/old"))
+        let link: Option<Link> = .None
+        far_switch(mut a, mut link, pin_a)
+        assert a.model.desk.ask is .None && !a.model.desk.palette && a.model.desk.query.is_empty() && a.asks.is_empty()
+        assert a.model.farx.pin == pin_a && a.model.farx.saved_name == "Peer A"
+        close_link(move link)
+    }
+
+    // NB4: label rejects control chars and NUL.
+    assert far_valid_label("Studio Desk").is_ok()
+    assert far_valid_label("a\x00b").is_err()
+    assert far_valid_label("a\nb").is_err()
+}
+
+priv layer IdleCli: FarCli {
+    fn spawn(_exe: str, _args: [str]) -> i32 { 1 }
+    fn fd(_handle: i32) -> i32 { -1 }
+    fn write(_handle: i32, data: [u8]) -> i32 { data.len().to_i32() }
+    fn close_in(_handle: i32) {}
+    fn read(_handle: i32, _which: u32, mut _buf: [u8]) -> i32 { -2 }
+    fn poll(_handle: i32) -> i32 { -1 }
+    fn stop(_handle: i32) {}
+    fn stop_all() {}
+}
+
+test "reply ceiling allows escaped >4 MiB replies, rejects bad replies by resetting, and stderr discards excess" {
+    // Request limit stays 4 MiB while parse_reply accepts a >4 MiB escaped reply (e.g. U+200D).
+    let big = std.text.with_capacity(4300000)
+    big.push("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"s\":\"")
+    for _ in 0..710000 { big.push("\\u200d") }
+    big.push("\"}}")
+    assert big.len() > 4194304 && big.len() < isocast.proto.MAX_REPLY_BYTES
+    assert (try isocast.proto.parse_json(big)).is_err()
+    assert (try isocast.proto.parse_reply(big)).is_ok()
+
+    // parse_reply allows >4,096 items, >256 fields, and depth 64; rejects depth >128.
+    // parse_json keeps the stricter request limits and duplicate-key check.
+    let many_items = std.text.with_capacity(12000)
+    many_items.push("{\"markers\":[")
+    for i in 0..5000 {
+        if i > 0 { many_items.push(",") }
+        many_items.push("1")
+    }
+    many_items.push("]}")
+    assert (try isocast.proto.parse_json(many_items)).is_err()
+    assert (try isocast.proto.parse_reply(many_items)).is_ok()
+
+    let many_fields = std.text.with_capacity(4096)
+    many_fields.push("{")
+    for i in 0..300 {
+        if i > 0 { many_fields.push(",") }
+        many_fields.push("\"k$i\":1")
+    }
+    many_fields.push("}")
+    assert (try isocast.proto.parse_json(many_fields)).is_err()
+    assert (try isocast.proto.parse_reply(many_fields)).is_ok()
+    assert (try isocast.proto.parse_json(r#"{"a":1,"a":2}"#)).is_err()
+
+    let deep_ok = std.text.with_capacity(200)
+    for _ in 0..64 { deep_ok.push("[") }
+    for _ in 0..64 { deep_ok.push("]") }
+    assert (try isocast.proto.parse_json(deep_ok)).is_err()
+    assert (try isocast.proto.parse_reply(deep_ok)).is_ok()
+    let deep_bad = std.text.with_capacity(300)
+    for _ in 0..140 { deep_bad.push("[") }
+    for _ in 0..140 { deep_bad.push("]") }
+    assert (try isocast.proto.parse_reply(deep_bad)).is_err()
+
+    // Locally, a rejected reply only notes the error and carries on.
+    let loc = live_model()
+    loc.pending.push(Pending { id: 9, method: "status" })
+    let _ = update(mut loc, .Reply("[1,2,3]"))
+    assert loc.connected && loc.pending.len() == 1 && loc.farx.drop_reason.is_empty()
+    assert loc.note == "Couldn't read engine reply"
+
+    // Established remote disconnect stops retrying ONLY for rejected-reply reasons.
+    let d1 = live_model()
+    d1.remote_engine = true
+    d1.now_ms = 5000
+    far_on_disconnect(mut d1, "error: remote response exceeded 32 MiB limit", true)
+    assert d1.farx.revoked && d1.engine is .Down && d1.farx.retry_at_ms == 0
+    let d2 = live_model()
+    d2.remote_engine = true
+    d2.now_ms = 5000
+    far_on_disconnect(mut d2, "error: tls handshake failed", true)
+    assert !d2.farx.revoked && d2.engine is .Starting && d2.farx.retry_at_ms == 5000 + FAR_FAST_RETRY_MS
+
+    // Remote rejected reply (malformed or non-object) resets connection and clears pending calls.
+    provide { std.os.Libc, WinPipe, std.sys.Host, UiDesktop.Noop, ProjectorHost.Noop, IdleCli } {
+        let a = App { model: live_model() }
+        a.model.remote_engine = true
+        a.model.farx.pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        a.model.pending.push(Pending { id: 11, method: "get" })
+        a.model.pending.push(Pending { id: 12, method: "status" })
+        a.far.bridge = 1
+        a.inbox.push_str("[1,2,3]\n")
+        let _ = far_read_bridge(mut a)
+        assert a.far.bridge == 0 && !a.model.connected && a.model.pending.is_empty()
+        assert a.model.farx.revoked && a.model.engine is .Down && a.model.engine_why.contains("unreadable")
+
+        // Exactly-full stdout buffer with no excess data does not report overflow.
+        let full = std.bytes.Bytes.new()
+        full.push_str("abcd")
+        let (eof, ov) = far_drain_cli(1, 0u32, mut full, 4, 16)
+        assert !eof && !ov && full.len() == 4
+    }
+
+    // Bounded stderr drain keeps only `cap` bytes and discards excess up to `budget`.
+    provide { FloodCli } {
+        let err = std.bytes.Bytes.new()
+        let eof1 = far_drain_stderr(1, mut err, 4096, 32768)
+        assert !eof1 && err.len() == 4096
+        let eof2 = far_drain_stderr(1, mut err, 4096, 32768)
+        assert !eof2 && err.len() == 4096
+    }
+}
+
+test "remote restrictions cover p79-p87 local-only, edit and operator actions" {
+    let m = live_model()
+    m.remote_engine = true
+    m.farx.role = .Some(.Admin)
+    m.caps = ["account_status", "bug_report", "virtual_camera_install", "virtual_camera_remove", "virtual_camera_start", "slides_save", "slides_open_outputs", "advice_list", "advice_apply", "chat_pin"]
+    assert !social_shows_accounts(m)
+    // Local-only actions are refused even for remote Admin.
+    for msg in [
+        Msg.DiagX(.Reveal("/tmp/log")),
+        Msg.DiagX(.PluginInstall),
+        Msg.DiagX(.ReportCollect(true)),
+        Msg.Set(.Ask("vcam-install")),
+        Msg.Set(.Ask("vcam-remove")),
+        Msg.Set(.Sync(0)),
+        Msg.PropsX(.VstEditor { source: "mic", filter: "v", open: true }),
+        Msg.PropsX(.ExportReplace),
+        Msg.PropsX(.SrtSidSave("srt")),
+        Msg.DeckX(.ChooseImport),
+        Msg.DeckX(.OpenSave),
+        Msg.DeckX(.OpenLoad),
+        Msg.DeckX(.ToggleOutputs(true)),
+        Msg.SocialX(.OpenAccount(0)),
+        Msg.SocialX(.OpenVerify(0)),
+        Msg.SocialX(.SetupStream { index: 0, dest: "auto", server: "" }),
+        Msg.SocialX(.SearchCats(0)),
+    ] {
+        assert far_blocked(m, msg).is_some()
+    }
+    assert far_local_only_fix(.SetProjectorPolicy { output_id: "p1", keep_running_when_hidden: true })
+    assert far_local_only_fix(.RouteMic { input_id: "mic" })
+    assert far_local_only_fix(.UnmuteMic { input_id: "mic" })
+    assert !far_local_only_fix(.SetCanvasFps { canvas_id: "main", num: 30, den: 1 })
+    // Menu bar cannot bypass remote restrictions.
+    m.farx.role = .Some(.Viewer)
+    let _ = update(mut m, .FrameX(.MenuRun("add-scene")))
+    assert m.ed.naming.is_empty() && m.note.contains("Admin")
+    let _ = update(mut m, .FrameX(.MenuRun("accounts")))
+    assert m.sheet is .None
+    let _ = update(mut m, .FrameX(.MenuRun("projectors")))
+    assert m.sheet is .None
+    // Operator can pin chat and advance slides, cannot edit scenes/advice/chat channels.
+    m.farx.role = .Some(.Operator)
+    assert far_blocked(m, .SocialX(.Pin { id: "1", site: "twitch" })).is_none()
+    assert far_blocked(m, .SocialX(.AddChannel)).is_some()
+    assert far_blocked(m, .BoardX(.OpenCue(""))).is_some()
+    assert far_blocked(m, .BoardX(.OpenMarker)).is_none()
+    assert far_blocked(m, .BoardX(.SceneStep { id: "live", up: true })).is_some()
+    assert far_blocked(m, .BoardX(.RunFix(.Locate("img")))).is_some()
+    assert far_blocked(m, .BoardX(.RunFix(.ScreenPick("scr")))).is_some()
+    assert far_blocked(m, .BoardX(.RunFix(.Permit("camera")))).is_some()
+    assert far_blocked(m, .BoardX(.RunFix(.Unmute("mic")))).is_some()
+    assert far_blocked(m, .BoardX(.RetryCover)).is_none()
+    assert far_blocked(m, .Form(.Put { to: "boardx:locate/img", value: js("/tmp/x.png") })).is_some()
+    assert far_blocked(m, .AdviceX(.Undo)).is_some()
+    assert far_blocked(m, .DeckX(.NewService)).is_some()
+    assert far_blocked(m, .Slide(.Next)).is_none()
+    // Viewer cannot pin chat or advance slides, can still browse slides locally.
+    m.farx.role = .Some(.Viewer)
+    assert far_blocked(m, .SocialX(.Pin { id: "1", site: "twitch" })).is_some()
+    assert far_blocked(m, .Slide(.Next)).is_some()
+    assert far_blocked(m, .Slide(.Browse(0))).is_none()
+    // p78: first-run setup / wizard / permissions never open in remote mode, even for Admin.
+    m.farx.role = .Some(.Admin)
+    assert far_blocked(m, .Set(.MuteKey { id: "m", source: "mic" })).is_some()
+    assert far_blocked(m, .Set(.RecordKey("r"))).is_some()
+    assert far_blocked(m, .Wiz(.Open)).is_some()
+    assert far_blocked(m, .GuideX(.Optimize)).is_some()
+    assert far_blocked(m, .GuideX(.Permissions)).is_some()
+    assert far_blocked(m, .GuideX(.ChooseSetup)).is_some()
+    assert far_blocked(m, .GuideX(.DownloadCodec)).is_some()
+    assert far_blocked(m, .GuideX(.WindowFocus(true))).is_none()
+    guide_go(mut m, .Welcome)
+    assert !(m.sheet is .Wizard)
+    // p82: view/zoom/pan allowed for Viewer, FTB for Operator, transforms for Admin only.
+    m.farx.role = .Some(.Viewer)
+    assert far_blocked(m, .StageX(.Actual(true))).is_none()
+    assert far_blocked(m, .StageX(.Canvas { id: "vertical", edit: true })).is_none()
+    assert far_blocked(m, .StageX(.FadeToBlack)).is_some()
+    assert far_blocked(m, .StageX(.Transform { path: "cam", action: "fit" })).is_some()
+    m.farx.role = .Some(.Operator)
+    assert far_blocked(m, .StageX(.FadeToBlack)).is_none()
+    assert far_blocked(m, .StageX(.Transform { path: "cam", action: "fit" })).is_some()
+    m.farx.role = .Some(.Admin)
+    assert far_blocked(m, .StageX(.Transform { path: "cam", action: "fit" })).is_none()
+    // p82 remote preview: 100% zoom requests full canvas width (up to 1920) and tracks extra canvas.
+    m.farx.pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    m.raw = isocast.proto.parse_json(r#"{"version":1,"name":"R","canvas":{"width":1920,"height":1080,"fps":30},"canvases":[{"id":"square","name":"Square","width":1080,"height":1080}],"scenes":[{"id":"s","name":"S","items":[]}],"sources":[]}"#)?
+    m.stagex.actual = true
+    let wf0 = far_wanted_feed(m, 0)
+    assert wf0 is .Some(w0) && w0.canvas == "main" && w0.width == 1920u32
+    m.stagex.canvas = "square"
+    let wf_sq = far_wanted_feed(m, 0)
+    assert wf_sq is .Some(ws) && ws.canvas == "square" && ws.width == 1080u32
+    // p95: Linux picker & link opener refuse in live remote mode, and pending pick is not alive.
+    provide { UiDesktop.Noop } {
+        assert !frame_desk_pick(mut m, "file:cam", FRAME_PICK_OPEN_ONE, "/tmp", [])
+        assert !frame_desk_open_url(mut m, "https://example.invalid/oauth")
+        let req = FramePick { id: 1u64, to: "file:cam", kind: FRAME_PICK_OPEN_ONE }
+        assert !frame_pick_target_alive(m, req)
+    }
+}

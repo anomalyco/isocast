@@ -280,8 +280,13 @@ priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json
         out.push("source", isocast.proto.string(src.id))
         if code == 1 || code == 9 || code == MEDIA_AUDIO_LIMIT {
             out.push("state", isocast.proto.string("running"))
-            if code == 9 { out.push("warning", isocast.proto.string(input_problem(code))) }
-            else if code == MEDIA_AUDIO_LIMIT { out.push("warning", isocast.proto.string(media_error_detail(s, src.id, code))) }
+            if code == 9 {
+                out.push("warning", isocast.proto.string(input_problem(code)))
+                out.push("code", isocast.proto.string(input_code(code)))
+            } else if code == MEDIA_AUDIO_LIMIT {
+                out.push("warning", isocast.proto.string(media_error_detail(s, src.id, code)))
+                out.push("code", isocast.proto.string(input_code(code)))
+            }
             if source_is_video(src.kind) {
                 let (sw, sh) = s.source_sizes.get_cloned(src.id) ?? (src.width, src.height)
                 if sw > 0 && sh > 0 {
@@ -298,14 +303,18 @@ priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json
         } else if code == 2 {
             out.push("state", isocast.proto.string("waiting_for_permission"))
             out.push("error", isocast.proto.string(input_problem(code)))
+            out.push("code", isocast.proto.string(input_code(code)))
         } else if code == NEEDS_PICK {
             out.push("state", isocast.proto.string("waiting_for_permission"))
             out.push("needs_pick", isocast.proto.value(true))
             out.push("error", isocast.proto.string(needs_pick_error(src.id)))
+            out.push("code", isocast.proto.string(input_code(code)))
         } else {
             let err = if is_media_state(code) { media_error_detail(s, src.id, code) } else if code == APP_UNSUPPORTED { app_unsupported_message(s.cfg.os) } else { input_problem(code) }
             out.push("state", isocast.proto.string("failed"))
             if !err.is_empty() { out.push("error", isocast.proto.string(err)) }
+            let ic = input_code(code)
+            if !ic.is_empty() { out.push("code", isocast.proto.string(ic)) }
         }
         return out.finish()
     }
@@ -316,7 +325,7 @@ priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json
         out.push("state", isocast.proto.string(isocast.proto.text(row, "state", "running")))
         let rfps = isocast.proto.get(row, "received_fps")
         if !rfps.is_null() { out.push("received_fps", rfps) }
-        for opt in ["detail", "warning", "error"] {
+        for opt in ["detail", "warning", "error", "code"] {
             let t = isocast.proto.text(row, opt, "")
             if !t.is_empty() { out.push(opt, isocast.proto.string(t)) }
         }
@@ -328,6 +337,7 @@ priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json
     if src.kind == "display" && scripted && s.unplugged {
         out.push("state", isocast.proto.string("failed"))
         out.push("error", isocast.proto.string("Device unavailable or disconnected. Retrying."))
+        out.push("code", isocast.proto.string("disconnected"))
         return out.finish()
     }
     let live_kind = src.kind == "camera" || src.kind == "window" || src.kind == "application" ||
@@ -530,6 +540,10 @@ priv fn clean_stream_row(row: std.json.Value, canvas_id: str, key_set: bool, key
     if !err.is_empty() { out.push("last_error", isocast.proto.string(err)) }
     let kp = if !key_problem.is_empty() { key_problem } else { isocast.proto.text(row, "key_problem", "") }
     if !kp.is_empty() { out.push("key_problem", isocast.proto.string(kp)) }
+    let rc = isocast.proto.text(row, "reason_code", "")
+    if !rc.is_empty() { out.push("reason_code", isocast.proto.string(rc)) }
+    let sid = isocast.proto.text(row, "stop_id", "")
+    if !sid.is_empty() { out.push("stop_id", isocast.proto.string(sid)) }
     out.finish()
 }
 
@@ -1051,6 +1065,8 @@ priv fn build_status_reply(s: Server, base: std.json.Value) -> std.json.Value ne
     let alerts_val = isocast.proto.get(audio_status(s, isocast.proto.object([])), "audio_alerts")
     let alerts = isocast.proto.items(alerts_val)
     if !alerts.is_empty() { out.push("audio_alerts", isocast.proto.array(alerts)) }
+    let real_alerts = build_real_alerts(s)
+    if !real_alerts.is_empty() { out.push("alerts", isocast.proto.array(real_alerts)) }
     if !s.plan.info.is_empty() || s.plan.queue.held_since_ms().is_some() {
         out.push("cues", build_cues_status(s))
     }
@@ -1414,12 +1430,10 @@ priv fn build_doctor_reply(mut s: Server, params: std.json.Value, base: std.json
         }
     }
 
-    // 10. Advisor checks from base controller doctor (replace any stale video
-    // recovery row with a live-aware row from the current or last finished take).
-    for row in isocast.proto.items(isocast.proto.get(base, "checks")) {
-        let name = isocast.proto.text(row, "name", "")
-        if !name.is_empty() && name != "recording video recovery" { checks.push(row.clone()) }
-    }
+    // 10. Advisor checks from the real setup, machine and telemetry snapshot
+    // (same analyzer path as advice_list; video recovery follows below).
+    let _ = base
+    for row in advice_doctor_checks(mut s, setup, live) { checks.push(row.clone()) }
     if s.ctl.session is .Some(session) {
         checks.push(build_video_recovery_check("current", session.manifest.video_recovery))
     } else if s.ctl.last.is_object() {
@@ -1588,7 +1602,7 @@ priv fn build_overview_reply(mut s: Server, caller: isocast.proto.Caller) -> std
     out.push("scenes", isocast.proto.array(scenes_arr))
 
     let reported: Vec<std.json.Value> = []
-    if !s.room.channel.is_empty() && !s.room.source.is_empty() { reported.push(source_state(s.room)) }
+    for st in source_states(s.room) { reported.push(st.clone()) }
     let live_sources = if running { build_source_statuses(s, reported.view_of()) } else { [] }
     let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
     let live_lvls = build_live_levels(s)
@@ -1609,7 +1623,7 @@ priv fn build_overview_reply(mut s: Server, caller: isocast.proto.Caller) -> std
                 let ls = live_sources[j]
                 let st = isocast.proto.text(ls, "state", "")
                 if !st.is_empty() { so.push("state", isocast.proto.string(st)) }
-                for opt in ["detail", "warning", "error"] {
+                for opt in ["detail", "warning", "error", "code"] {
                     let t = isocast.proto.text(ls, opt, "")
                     if !t.is_empty() { so.push(opt, isocast.proto.string(t)) }
                 }
