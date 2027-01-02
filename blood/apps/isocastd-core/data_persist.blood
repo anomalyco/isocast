@@ -792,6 +792,7 @@ priv fn load_collection_data(mut s: Server) needs { std.sys.Fs, std.sys.Stdio, m
     for note in load_collection_data_quiet(mut s, s.book.collection.clone(), false) {
         std.sys.Stdio.eprintln("isocastd: $note")
     }
+    deck_load_collection(mut s)
     // When data-bindings.json was missing or damaged at startup, recover binding
     // grants from every collection in the library before saving the repaired file.
     if !s.binding_grants_loaded && !s.book.dir.is_empty() {
@@ -863,19 +864,23 @@ priv fn flush_data_sync(mut s: Server) needs { std.sys.Fs, mediaio.Storage } {
     }
 }
 
-// The store a switch would leave: kept keys first, then unkept keys that still fit.
-priv fn store_after_switch(s: Server, parsed: ParsedDataFile) -> isocast.cues.DataStore {
+// The store a switch would leave: kept keys first (returning those that fit), then unkept keys that still fit.
+priv fn store_after_switch(s: Server, parsed: ParsedDataFile) -> (isocast.cues.DataStore, Vec<str>) {
     let store = isocast.cues.DataStore.new()
+    let kept_loaded: Vec<str> = []
     for row in parsed.values {
         let trial = store.clone()
-        if (try trial.set(row.0, row.1)).is_ok() && trial.to_json().len() <= DATA_STORE_LIMIT { store = trial }
+        if (try trial.set(row.0, row.1)).is_ok() && trial.to_json().len() <= DATA_STORE_LIMIT {
+            store = trial
+            kept_loaded.push(row.0.clone())
+        }
     }
     for row in s.data.list() {
         if is_key_persisted(s.data_persist, row.key) || store.get(row.key).is_some() { continue }
         let trial = store.clone()
         if (try trial.set(row.key, row.value_json)).is_ok() && trial.to_json().len() <= DATA_STORE_LIMIT { store = trial }
     }
-    store
+    (store, kept_loaded)
 }
 
 // Single Cover-data authorization gate for every collection switch path
@@ -900,7 +905,8 @@ priv fn check_cover_switch_data(s: Server, caller: isocast.proto.Caller, target_
         }
     }
     let affected: Vec<str> = []
-    let next = store_after_switch(s, parsed)
+    let (next, kept_loaded) = store_after_switch(s, parsed)
+    deck_apply_switch_preview(s, mut next, kept_loaded.view_of(), target_col, fresh_empty)
     for key in protected {
         if next.get(key) != s.data.get(key) { affected.push(key.clone()) }
     }
@@ -913,7 +919,9 @@ priv fn switch_collection_data(mut s: Server, prev_col: str, next_col: str) -> V
         s.data_persist.collection = prev_col.clone()
     }
     flush_data_sync(mut s)
-    load_collection_data_quiet(mut s, next_col, true)
+    let notes = load_collection_data_quiet(mut s, next_col, true)
+    for note in deck_switch_collection(mut s, prev_col, next_col) { notes.push(note.clone()) }
+    notes
 }
 
 priv fn summarize_switch_notes(notes: [str]) -> Vec<str> {
@@ -938,6 +946,9 @@ priv fn commit_collection_switch(mut s: Server, caller: isocast.proto.Caller, pr
     if prev_col == next_col { return [] }
     check_cover_switch_data(s, caller, next_col, false)?
     let notes = switch_collection_data(mut s, prev_col, next_col)
+    if caller is .LocalPerson { .. } && !s.deck_x.masked_projectors.is_empty() {
+        s.deck_x.sync_projectors = true
+    }
     if caller is .Plugin { .. } | .RemotePeer { .. } | .ObsWebsocket { .. } {
         return summarize_switch_notes(notes.view_of())
     }
@@ -956,11 +967,13 @@ priv fn clear_leftover_collection_data(mut s: Server, col: str) needs { std.sys.
     }
     std.sys.Fs.remove(path) ?? ()
     std.sys.Fs.remove("$path.bak") ?? ()
+    deck_delete_collection(s, col)
 }
 
 priv fn copy_collection_data(mut s: Server, from_col: str, to_col: str) needs { std.sys.Fs, mediaio.Storage } {
     if s.book.dir.is_empty() || from_col.is_empty() || to_col.is_empty() { return }
     clear_leftover_collection_data(mut s, to_col)
+    deck_copy_collection(mut s, from_col, to_col)
     let dst = data_file_path(s.book.dir, to_col)
     if from_col == s.book.collection {
         flush_data_sync(mut s)

@@ -27,6 +27,12 @@ pub struct ImportResult {
     pub skipped: Vec<Skipped>,
     /// The caller owns these bytes and should zeroize them after storage.
     pub stream_key: Option<Vec<u8>>,
+    pub profile_name: str = "",
+    pub obs_encoder: str = "",
+    pub obs_container: str = "",
+    pub obs_service: str = "",
+    pub has_canvas: bool = false,
+    pub has_fps: bool = false,
 }
 
 priv fn text(n: std.json.DocNode, key: str) -> str {
@@ -208,7 +214,7 @@ priv fn scene_order(root: std.json.DocNode, c: Catalog) -> Vec<u64> fails { Erro
     order
 }
 
-priv fn write_collection(mut w: std.json.Writer, root: std.json.DocNode, p: Profile, mut report: ImportResult) fails { Error } {
+priv fn write_collection(mut w: std.json.Writer, root: std.json.DocNode, p: Profile, mut report: ImportResult) -> Vec<str> fails { Error } {
     let .Some(list) = root.get("sources") else { fail .InvalidCollection }
     let groups = root.get("groups") ?? root
     let nodes = objects(root, list, groups)?
@@ -216,6 +222,8 @@ priv fn write_collection(mut w: std.json.Writer, root: std.json.DocNode, p: Prof
     let edges = graph(nodes, c, mut report)?
     let memo = Vec.filled<u64>(nodes.len(), 0)
     let count = 0u64
+    let program_audio: Vec<str> = []
+    let track = if p.track > 0 { p.track } else { 1i64 }
     w.key("sources")
     w.begin_array()
     for i in 0..nodes.len() {
@@ -233,6 +241,13 @@ priv fn write_collection(mut w: std.json.Writer, root: std.json.DocNode, p: Prof
             continue
         }
         if e.kind.is_empty() || e.kind == "scene" { continue }
+        let s = nodes[i].get("settings") ?? nodes[i]
+        let has_audio = e.kind == "microphone" || e.kind == "system_audio" || e.kind == "media" ||
+            (e.kind == "browser" && flag(s, "reroute_audio", false))
+        if has_audio {
+            let mixers = if nodes[i].get("mixers") is .Some(mv) { mv.as_i64() ?? 255i64 } else { 255i64 }
+            if (mixers & track) != 0 { program_audio.push(e.id.clone()) }
+        }
         w.begin_object()
         w.field_str("id", e.id)
         w.field_str("name", e.name)
@@ -259,6 +274,7 @@ priv fn write_collection(mut w: std.json.Writer, root: std.json.DocNode, p: Prof
     }
     w.end_array()
     transitions(mut w, root, mut report)?
+    program_audio
 }
 
 /// A malformed or over-limit document fails atomically. Only allowlisted
@@ -271,14 +287,18 @@ pub fn import_collection(json_bytes: [u8], options: Options) -> ImportResult fai
     let name = text(root, "name")
     if name.len() > 1024 { fail .SizeLimit }
     if name.is_empty() { name = "Imported from OBS" }
-    let report = ImportResult { name, setup_json: "", sources_imported: 0, scenes_imported: 0, warnings: [], skipped: [], stream_key: .None }
+    let report = ImportResult { name, setup_json: "", sources_imported: 0, scenes_imported: 0, warnings: [], skipped: [], stream_key: .None,
+        profile_name: p.name.clone(), obs_encoder: p.encoder.clone(), obs_container: p.raw_container.clone(),
+        has_canvas: p.has_canvas, has_fps: p.has_fps }
     let w = std.json.Writer.new()
     w.begin_object()
     w.field_u64("version", 1)
     w.field_str("name", report.name)
-    write_collection(mut w, root, p, mut report)?
-    let key = write_profile(mut w, p, options)?
+    let program_audio = write_collection(mut w, root, p, mut report)?
+    let obs_service = ""
+    let key = write_profile(mut w, p, options, program_audio, mut obs_service)?
     defer std.text.zeroize(mut key)
+    report.obs_service = obs_service
     w.end_object()
     report.setup_json = w.finish()
     if !key.is_empty() {
@@ -286,6 +306,8 @@ pub fn import_collection(json_bytes: [u8], options: Options) -> ImportResult fai
         let escaped = std.json.encode(key)
         defer std.text.zeroize(mut escaped)
         if report.setup_json.contains(key) || report.setup_json.contains(escaped[1..escaped.len() - 1]) { fail .EmbeddedKey }
+        if report.profile_name.contains(key) || report.obs_encoder.contains(key) ||
+            report.obs_container.contains(key) || report.obs_service.contains(key) { fail .EmbeddedKey }
         for item in report.skipped {
             if item.id.contains(key) || item.obs_type.contains(key) { fail .EmbeddedKey }
         }
@@ -383,7 +405,27 @@ test "import scenes, transforms, source kinds, filters and profile with gated ke
             std.r#test.assert_msg(setup.contains(term), term)
         }
         assert text(root.get("transition") ?? root, "kind") == "slide"
+        assert setup.contains("\"audio\":[\"source\",\"clip\",\"desktop\"]")
+        assert setup.contains("\"enabled\":true")
+        assert result.obs_container == "fragmented_mp4" && result.obs_service == "Twitch"
+        assert result.has_canvas && result.has_fps
     }
+    let routed = import_collection(
+        "{\"sources\":[{\"name\":\"Mic1\",\"id\":\"pulse_input_capture\",\"mixers\":1},{\"name\":\"Mic2\",\"id\":\"pulse_input_capture\",\"mixers\":2},{\"name\":\"Desk\",\"id\":\"pulse_output_capture\"}]}",
+        Options { basic_ini: .Some("\u{feff}[General]\nName=Main\n[SimpleOutput]\nFilePath=/tmp/obs-rec\nRecEncoder=obs_x264\nRecFormat2=mkv\n") })?
+    assert routed.setup_json.contains("\"audio\":[\"mic1\",\"desk\"]")
+    assert routed.setup_json.contains("\"folder\":\"/tmp/obs-rec\"")
+    assert routed.profile_name == "Main" && routed.obs_encoder == "obs_x264" && routed.obs_container == "mkv"
+    let two_mics = "{\"sources\":[{\"name\":\"Mic1\",\"id\":\"pulse_input_capture\",\"mixers\":1},{\"name\":\"Mic2\",\"id\":\"pulse_input_capture\",\"mixers\":2}]}"
+    // Simple mode ignores stale [AdvOut] RecTracks and ignores [SimpleOutput] RecTracks when RecQuality=Stream.
+    let s_stale = import_collection(two_mics, Options { basic_ini: .Some("[Output]\nMode=Simple\n[SimpleOutput]\nRecQuality=Stream\nRecTracks=2\n[AdvOut]\nRecTracks=2\n") })?
+    assert s_stale.setup_json.contains("\"audio\":[\"mic1\"]")
+    // Simple mode with its own quality honors [SimpleOutput] RecTracks.
+    let s_own = import_collection(two_mics, Options { basic_ini: .Some("[Output]\nMode=Simple\n[SimpleOutput]\nRecQuality=Small\nRecTracks=2\n") })?
+    assert s_own.setup_json.contains("\"audio\":[\"mic2\"]")
+    // Advanced mode honors [AdvOut] RecTracks even if [SimpleOutput] appears later.
+    let a_own = import_collection(two_mics, Options { basic_ini: .Some("[Output]\nMode=Advanced\n[AdvOut]\nRecTracks=2\n[SimpleOutput]\nRecQuality=Small\nRecTracks=1\n") })?
+    assert a_own.setup_json.contains("\"audio\":[\"mic2\"]")
 }
 
 test "bad profiles, cycles, limits and duplicate key material fail without input excerpts" {

@@ -3,10 +3,11 @@
 namespace isocast_ui
 
 pub struct Screen {
-    pub id: str, pub name: str, pub projector: str = "", pub role: display.Role = .Audience, pub width: u32 = 1920, pub height: u32 = 1080,
+    pub id: str, pub name: str, pub projector: str = "", pub scene: str = "", pub display_id: str = "", pub keep_running: bool = false,
+    pub role: display.Role = .Audience, pub width: u32 = 1920, pub height: u32 = 1080,
     pub fps: u32 = 60, pub key: display.KeyFill = .None, pub mode: display.Mode = .Live,
 }
-pub struct CueRow { pub id: str, pub label: str, pub due_ms: u64 = 0, pub left_ms: u64 = 0, pub local: bool = false }
+pub struct CueRow { pub id: str, pub label: str, pub due_ms: u64 = 0, pub left_ms: u64 = 0, pub local: bool = false, pub note: str = "", pub problem: str = "", pub state: str = "", pub countdown: str = "", pub action: str = "", pub by: str = "" }
 pub struct Account {
     pub provider: platform.Provider, pub connected: bool = false, pub login: str = "", pub name: str = "", pub chat: bool = false, pub info: platform.StreamInfo = platform.StreamInfo {},
     /// Whether the engine has a client ID to sign in with, where it's got to, and what went wrong.
@@ -63,8 +64,10 @@ pub fn screens_from(setup: std.json.Value) -> Vec<Screen> {
         let c = (canvases.find { c => isocast.proto.text(c, "id", "") == id }) ?? std.json.Value.Null
         let keyed = isocast.proto.text(d, "key_fill", "None") == "KeyAlpha"
         let stage = isocast.proto.flag(d, "confidence", false)
-        out.push(Screen { id: id.clone(), name: match id { "stage" => "Stage confidence", "lyrics" => "Lyrics key", _ => title_case(id) },
-            role: if stage { .Stage } else if keyed { .Aux } else { .Audience }, key: if keyed { .KeyAlpha } else { .None },
+        out.push(Screen { id: id.clone(), name: match id { "stage" => "Stage confidence", "lyrics" => if keyed { "Lyrics key" } else { "Lyrics" }, _ => title_case(id) },
+            scene: isocast.proto.text(d, "scene", ""), display_id: isocast.proto.text(d, "display_id", ""),
+            keep_running: isocast.proto.flag(d, "keep_running_when_hidden", false),
+            role: if stage { .Stage } else if keyed || id == "lyrics" { .Aux } else { .Audience }, key: if keyed { .KeyAlpha } else { .None },
             width: isocast.proto.dimension(c, "width", 1920), height: isocast.proto.dimension(c, "height", 1080), fps: isocast.proto.dimension(c, "fps", 60) })
     }
     out
@@ -87,10 +90,12 @@ pub fn sync_projectors(mut m: Model) {
     let open = false
     let keep = true
     for row in m.projectors {
-        if isocast.proto.text(row, "view", "") != "program" { continue }
+        let view = isocast.proto.text(row, "view", "")
+        let scene = isocast.proto.text(row, "scene", "")
         let canvas = isocast.proto.text(row, "canvas", "main")
         for s in mut m.screens {
-            if s.id != canvas { continue }
+            let matches = if s.scene.is_empty() { view == "program" } else { view == "scene" && scene == s.scene }
+            if s.id != canvas || !matches { continue }
             s.projector = isocast.proto.text(row, "id", "")
             s.mode = match isocast.proto.text(row, "mode", "live") {
                 "freeze" => .Freeze, "clear" => .Clear, "blackout" => .Blackout, _ => .Live,
@@ -136,7 +141,14 @@ pub fn projector_action(mut m: Model, mut out: Vec<Cmd>, id: str, mode: Option<d
     if key.is_empty() {
         if !projector_can_open(mut m) { return }
         let name = std.text.ascii_lower_str(mode_name(mode ?? .Live))
-        let want = beam_params(m, "program", "", id)
+        let sc = m.screens[i].scene.clone()
+        let want = if sc.is_empty() { beam_params(m, "program", "", id) } else { beam_params(m, "scene", sc, id) }
+        if !sc.is_empty() && m.can("projector_set_policy") { want = merge(want, jo([("keep_running_when_hidden", jn(m.screens[i].keep_running))])) }
+        let did = m.screens[i].display_id.clone()
+        let shared_public = m.screens[i].role is .Stage && (m.screens.any { s => !(s.role is .Stage) && std.text.eq_ignore_ascii_case(s.display_id, did) })
+        if !did.is_empty() && !shared_public && (m.projector_displays.any { d => isocast.proto.text(d, "id", "") == did }) {
+            want = merge(want, jo([("display", js(did)), ("fullscreen", jn(true))]))
+        }
         if m.can("projector_set_mode") { want = merge(want, jo([("mode", js(name))])) }
         call(mut m, mut out, "projector_open", want)
     } else if mode is .Some(value) {
@@ -215,13 +227,13 @@ pub fn fire_cue(mut m: Model, id: str) {
 }
 
 pub fn hold_cues(mut m: Model, mut out: Vec<Cmd>) {
-    if m.mode is .Live { call(mut m, mut out, "cue_hold", jo([("on", jn(!m.cues_held))])); return }
+    if m.mode is .Live { call(mut m, mut out, "cue_hold", jo([("on", jn(!m.cues_held)), ("by", js("app"))])); return }
     m.cueq.hold(!m.cues_held, "isocast-ui", m.now_ms)
     sync_cues(mut m)
 }
 
 pub fn cancel_cue(mut m: Model, mut out: Vec<Cmd>, id: str) {
-    if m.mode is .Live { call(mut m, mut out, "cue_cancel", jo([("id", js(id))])); return }
+    if m.mode is .Live { call(mut m, mut out, "cue_cancel", jo([("id", js(id)), ("by", js("app"))])); return }
     let _ = m.cueq.cancel(.Id(id.clone()))
     sync_cues(mut m)
 }
@@ -354,7 +366,7 @@ test "projector modes and the hidden-window policy use the display types" {
     assert !m.keep_running && !display.should_present(m.policy(), true, false) && display.should_present(m.policy(), false, false)
     let venue = demo()
     let _ = update(mut venue, .UseTemplate("church-venue"))
-    assert venue.screens.len() == 3 && venue.screens[2].key == .KeyAlpha && venue.screens[1].role == .Stage
+    assert venue.screens.len() == 3 && venue.screens[2].key == .None && venue.screens[2].scene == "lyrics" && venue.screens[1].role == .Stage
     let creator = demo()
     let _ = update(mut creator, .UseTemplate("creator-4k-vod"))
     assert creator.screens.is_empty()

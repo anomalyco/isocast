@@ -135,6 +135,9 @@ priv fn find_root_binding(bindings: Vec<RootBinding>, chosen: str, os: str) -> O
 
 priv fn find_stored_root(roots: Vec<str>, chosen: str, os: str) -> Option<str> {
     for r in roots {
+        if same_exact_canonical(r, chosen, os) { return .Some(r.clone()) }
+    }
+    for r in roots {
         if same_canonical_root(r, chosen, os) { return .Some(r.clone()) }
         if os == "macos" && (chosen.starts_with("/tmp/") || chosen == "/tmp" ||
             chosen.starts_with("/var/") || chosen == "/var") {
@@ -154,30 +157,25 @@ priv fn validated_approved_root(raw: str, os: str) -> Option<str> needs { std.sy
     let win = os == "windows"
     let norm = isocast.library.validate_local_path(raw, win) ?? return .None
     if is_bare_root(norm, win) { return .None }
-    let st = std.sys.Fs.lstat(raw) ?? return .None
+    let stored = strip_win_verbatim(os, raw)
+    let st = std.sys.Fs.lstat(stored) ?? return .None
     if !(st.kind is .Dir) { return .None }
-    let resolved = std.sys.Fs.resolve(raw) ?? return .None
+    if has_any_symlink_component(stored, os) { return .None }
+    let resolved = strip_win_verbatim(os, std.sys.Fs.resolve(stored) ?? return .None)
     let norm_res = isocast.library.validate_local_path(resolved, win) ?? return .None
     if is_bare_root(norm_res, win) { return .None }
-    if !same_canonical_root(norm, norm_res, os) { return .None }
-    .Some(resolved)
+    if norm != norm_res { return .None }
+    .Some(stored)
 }
 
 // Resolve a live root via its stored (chosen -> target) binding when available.
 // Only falls back to resolving directly when no roots have been loaded yet
 // (isolated unit tests).
 priv fn bound_root_target(s: Server, raw: str) -> Option<str> needs { std.sys.Fs } {
-    let chosen = normalize_chosen_root(s.cfg.home, s.cfg.os, raw) ?? return .None
-    if find_root_binding(s.root_bindings, chosen, s.cfg.os) is .Some(target) {
-        return validated_approved_root(target, s.cfg.os)
+    match resolve_bound_root(s, raw) {
+        .Valid { target, .. } => .Some(target),
+        _ => .None,
     }
-    if find_stored_root(s.recording_roots, chosen, s.cfg.os) is .Some(stored) {
-        return validated_approved_root(stored, s.cfg.os)
-    }
-    if !s.recording_roots.is_empty() || !s.root_bindings.is_empty() { return .None }
-    let expanded = expand_home_path(s, raw)
-    let resolved = std.sys.Fs.resolve(expanded) ?? return .None
-    validated_approved_root(resolved, s.cfg.os)
 }
 
 priv fn push_validated_root(mut list: Vec<str>, raw: str, os: str) needs { std.sys.Fs } {
@@ -214,7 +212,11 @@ priv fn all_recording_roots(s: Server) -> Vec<str> needs { std.sys.Fs } {
             push_validated_root(mut list, v, os)
         }
     }
-    if !home.is_empty() {
+    if s.roots_state.loaded {
+        if !s.roots_state.default_root.is_empty() {
+            push_validated_root(mut list, s.roots_state.default_root, os)
+        }
+    } else if !home.is_empty() {
         let def_sub = if os == "macos" { "Movies/Isocast" } else { "Videos/Isocast" }
         if (try std.sys.Fs.resolve(home)) is .Ok(home_real) {
             let sep = if home_real.ends_with("/") || home_real.ends_with("\\") { "" } else { "/" }
@@ -264,7 +266,7 @@ priv fn save_recording_roots_state(s: Server) needs { mediaio.Storage } {
 
 priv fn upsert_root_binding(mut s: Server, chosen: str, target: str) -> bool {
     if (s.root_bindings.find_index { b => same_canonical_root(b.chosen, chosen, s.cfg.os) }) is .Some(i) {
-        if same_canonical_root(s.root_bindings[i].target, target, s.cfg.os) && i + 1 == s.root_bindings.len() {
+        if same_exact_canonical(s.root_bindings[i].target, target, s.cfg.os) && i + 1 == s.root_bindings.len() {
             return false
         }
         let _ = s.root_bindings.try_remove(i)
@@ -276,17 +278,17 @@ priv fn upsert_root_binding(mut s: Server, chosen: str, target: str) -> bool {
 
 // Resolve once (including a final symlink) when a local person sets a recording
 // folder or starts a recording in it, storing the (chosen -> target) pair.
-priv fn approve_recording_root(mut s: Server, raw: str) needs { std.sys.Fs, mediaio.Storage } {
-    let .Some(chosen) = normalize_chosen_root(s.cfg.home, s.cfg.os, raw) else { return }
-    let expanded = expand_home_path(s, raw)
+// Persist an already-validated (chosen -> target) pair without re-resolving.
+priv fn approve_recording_root_target(mut s: Server, raw_chosen: str, validated_target: str) needs { std.sys.Fs, mediaio.Storage } {
+    let .Some(chosen) = normalize_chosen_root(s.cfg.home, s.cfg.os, raw_chosen) else { return }
     let win = s.cfg.os == "windows"
-    let canon = canonical_root_path(expanded)
+    let canon = strip_win_verbatim(s.cfg.os, validated_target)
     let .Ok(norm) = try isocast.library.validate_local_path(canon, win) else { return }
     if is_bare_root(norm, win) { return }
-    // After resolving symlinks, refuse regular files or unresolved dangling links.
+    // Refuse regular files or unresolved dangling links.
     if (try std.sys.Fs.lstat(canon)) is .Ok(st) && !(st.kind is .Dir) { return }
     let changed = upsert_root_binding(mut s, chosen, canon)
-    if (s.recording_roots.find_index { prev => same_canonical_root(prev, canon, s.cfg.os) }) is .Some(i) {
+    if (s.recording_roots.find_index { prev => same_exact_canonical(prev, canon, s.cfg.os) }) is .Some(i) {
         if i + 1 < s.recording_roots.len() {
             let item = s.recording_roots.try_remove(i) ?? return
             s.recording_roots.push(item)
@@ -297,10 +299,18 @@ priv fn approve_recording_root(mut s: Server, raw: str) needs { std.sys.Fs, medi
         s.recording_roots.push(canon)
         changed = true
     }
+    clear_skipped_root(mut s, chosen)
     if changed {
         s.plan.roots_dirty = true
         save_recording_roots_state(s)
     }
+}
+
+priv fn approve_recording_root(mut s: Server, raw: str) needs { std.sys.Fs, mediaio.Storage } {
+    if normalize_chosen_root(s.cfg.home, s.cfg.os, raw).is_none() { return }
+    let expanded = expand_home_path(s, raw)
+    let canon = strip_win_verbatim(s.cfg.os, canonical_root_path(expanded))
+    approve_recording_root_target(mut s, raw, canon)
 }
 
 priv fn note_recording_root(mut s: Server, raw: str) needs { std.sys.Fs, mediaio.Storage } {
@@ -315,6 +325,8 @@ priv fn note_recording_root_for(mut s: Server, raw: str, local_person: bool) nee
 }
 
 priv fn load_recording_roots(mut s: Server) needs { std.sys.Fs, mediaio.Storage } {
+    s.roots_state.loaded = true
+    load_skipped_roots(mut s)
     let win = s.cfg.os == "windows"
     let bindings_path = "${s.book.dir}/recording_root_bindings.json"
     let loaded_bindings = false
@@ -330,7 +342,7 @@ priv fn load_recording_roots(mut s: Server) needs { std.sys.Fs, mediaio.Storage 
             let .Ok(norm_t) = try isocast.library.validate_local_path(target, win) else { continue }
             if is_bare_root(norm_t, win) { continue }
             let _ = upsert_root_binding(mut s, chosen, target)
-            if !(s.recording_roots.any { prev => same_canonical_root(prev, target, s.cfg.os) }) {
+            if !(s.recording_roots.any { prev => same_exact_canonical(prev, target, s.cfg.os) }) {
                 s.recording_roots.push(target)
             }
         }
@@ -346,7 +358,7 @@ priv fn load_recording_roots(mut s: Server) needs { std.sys.Fs, mediaio.Storage 
             let .Ok(norm) = try isocast.library.validate_local_path(expanded, win) else { continue }
             if is_bare_root(norm, win) { continue }
             // Preserve stored canonical targets verbatim without following later symlinks.
-            if !(s.recording_roots.any { prev => same_canonical_root(prev, expanded, s.cfg.os) }) {
+            if !(s.recording_roots.any { prev => same_exact_canonical(prev, expanded, s.cfg.os) }) {
                 s.recording_roots.push(expanded)
             }
         }
@@ -356,25 +368,26 @@ priv fn load_recording_roots(mut s: Server) needs { std.sys.Fs, mediaio.Storage 
             // Already bound: reuse the stored pair and never resolve again on restart.
         } else if find_stored_root(s.recording_roots, chosen, s.cfg.os) is .Some(stored) {
             let _ = upsert_root_binding(mut s, chosen, stored)
-        } else if !loaded_file && !loaded_bindings {
+        } else if !loaded_file && !loaded_bindings && s.roots_state.skipped.is_empty() {
             approve_recording_root(mut s, s.ctl.setup.recording.folder)
-        } else if loaded_file && !loaded_bindings {
-            // Upgrade from recording_roots.json without bindings: bind to an already-approved
-            // target if the folder resolves to one, or approve a plain un-symlinked directory.
-            let expanded = expand_home_path(s, s.ctl.setup.recording.folder)
-            let canon = canonical_root_path(expanded)
-            if (s.recording_roots.find_index { prev => same_canonical_root(prev, canon, s.cfg.os) }) is .Some(i) {
-                let _ = upsert_root_binding(mut s, chosen, s.recording_roots[i].clone())
-            } else if validated_approved_root(chosen, s.cfg.os).is_some() {
-                approve_recording_root(mut s, s.ctl.setup.recording.folder)
-            }
         } else {
-            // Brand-new recording.folder written to setup outside the daemon.
-            if validated_approved_root(chosen, s.cfg.os).is_some() {
-                approve_recording_root(mut s, s.ctl.setup.recording.folder)
+            // Bind to an already-approved canonical target if the folder resolves to one,
+            // or persist the classified plain target without re-resolving; never auto-approve
+            // an unapproved symlink.
+            let expanded = expand_home_path(s, s.ctl.setup.recording.folder)
+            let canon = strip_win_verbatim(s.cfg.os, canonical_root_path(expanded))
+            if (s.recording_roots.find_index { prev => same_exact_canonical(prev, canon, s.cfg.os) }) is .Some(i) {
+                let _ = upsert_root_binding(mut s, chosen, s.recording_roots[i].clone())
+            } else if !(s.roots_state.skipped.any { item => same_canonical_root(item.folder, chosen, s.cfg.os) }) {
+                match classify_legacy_recording_root(s.cfg, s.ctl.setup.recording.folder) {
+                    .Approved { target, .. } => approve_recording_root_target(mut s, s.ctl.setup.recording.folder, target),
+                    .Skipped(item) => record_skipped_root(mut s, item.folder, item.reason, item.detail),
+                    .Ignore => {},
+                }
             }
         }
     }
+    bind_default_recording_root(mut s)
     s.plan.roots_dirty = true
 }
 
@@ -558,6 +571,19 @@ priv fn plugin_info(base: str, ext: Extension) -> std.json.Value {
         ("description", isocast.proto.string(m.description)), ("version", isocast.proto.string(m.version)),
         ("api", isocast.proto.value(m.api)), ("state", isocast.proto.string(state)), ("path", isocast.proto.string("$dir/code")),
         ("linked", isocast.proto.value(false)), ("granted", grant_for(ext)), ("log", isocast.proto.string("$dir/log"))])
+    let kinds: Vec<std.json.Value> = []
+    for f in ext.filters {
+        let fid = isocast.proto.text(f, "id", "")
+        if !fid.is_empty() {
+            kinds.push(isocast.proto.object([
+                ("kind", isocast.proto.string("${m.id}/$fid")),
+                ("what", isocast.proto.string("audio_filter")),
+            ]))
+        }
+    }
+    if !kinds.is_empty() {
+        row = isocast.proto.merge_patch(row, isocast.proto.object([("kinds", isocast.proto.array(kinds))]))
+    }
     if m.process is .Some(proc) {
         let process = isocast.proto.object([("command", isocast.proto.value(proc.command)), ("sandboxed", isocast.proto.value(true)),
             ("pid", isocast.proto.value(ext.pid)), ("state", isocast.proto.string(if ext.pid > 0 { "running" } else { "stopped" }))])
@@ -675,7 +701,11 @@ priv fn supervise(mut s: Server, mut io: reactor.Loop) needs { Host, reactor.Rea
             if Host.plugin_alive(s.extensions[i].pid) { continue }
             revoke(mut s, mut io, i)
         } else if s.extensions[i].retry_at != 0 && now >= s.extensions[i].retry_at {
-            if (try launch_plugin(mut s, mut io, i)).is_ok() { continue }
+            if (try launch_plugin(mut s, mut io, i)).is_ok() {
+                let ext = s.extensions[i]
+                emit_plugin_changed(mut s, ext.manifest.id, "restarted", plugin_state_label(ext), plugin_process_state(ext))
+                continue
+            }
             s.extensions[i].began = now
         } else { continue }
         let failures = [t for t in s.extensions[i].failures if now.saturating_sub(t) < 300000]
@@ -688,8 +718,12 @@ priv fn supervise(mut s: Server, mut io: reactor.Loop) needs { Host, reactor.Rea
             cancel_cues_for_plugin(mut s, s.extensions[i].manifest.id, "plugin disabled after repeated crashes")
             refresh_binding_views(mut s)
             save_plugin(s.cfg.plugins, s.extensions[i]) ?? ()
+            let ext = s.extensions[i]
+            emit_plugin_changed(mut s, ext.manifest.id, "disabled", plugin_state_label(ext), plugin_process_state(ext))
         } else {
             s.extensions[i].retry_at = s.extensions[i].began+(1000u64 << (failures.len()-1))
+            let ext = s.extensions[i]
+            emit_plugin_changed(mut s, ext.manifest.id, "crashed", plugin_state_label(ext), plugin_process_state(ext))
         }
     }
 }
@@ -903,6 +937,8 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
         refresh_binding_views(mut s)
         apply_hotkey_holds(mut s)
         sync_missing_filter_warnings(mut s)
+        let added_ext = s.extensions[index]
+        emit_plugin_changed(mut s, added_ext.manifest.id, action, plugin_state_label(added_ext), plugin_process_state(added_ext))
     } else {
         let id = isocast.proto.text(p, "id", "")
         if (s.extensions.find_index { ext => ext.manifest.id == id }) is .Some(found) {
@@ -920,6 +956,7 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
                 }
                 refresh_binding_views(mut s)
                 sync_missing_filter_warnings(mut s)
+                emit_plugin_changed(mut s, id, "removed", "failed", .None)
                 return isocast.proto.object([("id", isocast.proto.string(id)), ("removed", isocast.proto.value(true))])
             }
             let issue = s.plugin_issues[ii]
@@ -929,6 +966,8 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
         }
         if name == "plugin_remove" {
             let was_vst2 = !s.extensions[index].vst2_sha256.is_empty()
+            let had_proc = s.extensions[index].manifest.process.is_some()
+            let prev_state = plugin_state_label(s.extensions[index])
             revoke(mut s, mut io, index)
             let _ = s.extensions.try_remove(index) ?? fail isocast.proto.invalid("id: plugin not installed")
             let _ = next_grant_epoch(mut s)
@@ -946,6 +985,7 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
             refresh_binding_views(mut s)
             apply_hotkey_holds(mut s)
             sync_missing_filter_warnings(mut s)
+            emit_plugin_changed(mut s, id, "removed", prev_state, if had_proc { .Some("stopped") } else { .None })
             return isocast.proto.object([("id", isocast.proto.string(id)), ("removed", isocast.proto.value(true))])
         }
         if name == "plugin_grant" {
@@ -984,6 +1024,8 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
                 refresh_binding_views(mut s)
                 apply_hotkey_holds(mut s)
                 sync_missing_filter_warnings(mut s)
+                let changed_ext = s.extensions[index]
+                emit_plugin_changed(mut s, id, action, plugin_state_label(changed_ext), plugin_process_state(changed_ext))
             }
         }
         save_plugin(base, s.extensions[index])?
@@ -1000,6 +1042,7 @@ priv fn methods() -> Vec<str> {
     for name in PROTOCOL_METHODS.split(", ") { names.push(name.clone()) }
     for name in OS_METHODS.split(", ") { names.push(name.clone()) }
     for name in PORTABLE_METHODS.split(", ") { names.push(name.clone()) }
+    for name in feature_methods() { names.push(name.clone()) }
     names
 }
 
@@ -1212,4 +1255,24 @@ test "rebound remembered recording roots grant nothing while removable and symli
         assert all_recording_roots(ls_reloaded).contains(moved_dir)
         assert !all_recording_roots(ls_reloaded).contains(priv_dir)
     }
+}
+
+test "plugin_info emits audio_filter kinds in Rust shape and omits empty kinds" {
+    let manifest = isocast.library.PluginManifest { id: "gain-p", name: "Gain", version: "1.0.0", api: 1 }
+    let plain_ext = Extension { manifest: manifest.clone(), recordings: "", filters: [] }
+    assert isocast.proto.get(plugin_info("/p", plain_ext), "kinds").is_null()
+    let wasm_ext = Extension {
+        manifest: manifest.clone(), recordings: "",
+        filters: [isocast.proto.object([("id", isocast.proto.string("trim"))])],
+    }
+    let wk = isocast.proto.items(isocast.proto.get(plugin_info("/p", wasm_ext), "kinds"))
+    assert wk.len() == 1 && isocast.proto.text(wk[0], "kind", "") == "gain-p/trim" && isocast.proto.text(wk[0], "what", "") == "audio_filter"
+    let vst2_ext = Extension {
+        manifest, recordings: "", vst2_sha256: "aa",
+        filters: [isocast.proto.object([("id", isocast.proto.string("fx"))])],
+    }
+    let vi = plugin_info("/p", vst2_ext)
+    let vk = isocast.proto.items(isocast.proto.get(vi, "kinds"))
+    assert vk.len() == 1 && isocast.proto.text(vk[0], "kind", "") == "gain-p/fx" && isocast.proto.text(vk[0], "what", "") == "audio_filter"
+    assert isocast.proto.text(isocast.proto.get(vi, "granted"), "vst2_sha256", "") == "aa"
 }

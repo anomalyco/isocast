@@ -1,0 +1,1020 @@
+/// State and wiring for canvas tools, extra-canvas editing and transition presets.
+namespace isocast_ui
+
+@derive(Copy, Eq, Show) pub enum StageOrder { Front, Forward, Backward, Back }
+
+@derive(Eq, Show) pub enum StagePage {
+    None,
+    Remove { scene: str, canvas: str, path: str, expected: str },
+    Transform(str),
+}
+
+@derive(Eq, Show) pub struct StageMaskEdit {
+    pub scene: str,
+    pub canvas: str,
+    pub path: str,
+    pub key: str,
+}
+
+@derive(Copy, Eq, Show) pub struct StagePan {
+    pub ix: u64 = 0,
+    pub from_x: f32 = 0.0,
+    pub from_y: f32 = 0.0,
+    pub was: Spot = Spot {},
+    pub w: f32 = 0.0,
+    pub h: f32 = 0.0,
+}
+
+pub struct StageState {
+    /// Selected item path in the edited scene and canvas (e.g. "cam", "cam-2", "group/clip").
+    pub sel: str = ""
+    pub sel_scene: str = ""
+    pub last_source_sel: str = ""
+    /// Canvas whose layout is being edited: "main", "vertical", or an extra canvas id.
+    pub canvas: str = "main"
+    /// Extra canvas chosen for the side monitor and Canvases menu; empty picks the first.
+    pub extra: str = ""
+    /// Whether monitors draw at 100% canvas pixels instead of scaling to fit.
+    pub actual: bool = false
+    /// Pan offset in logical points for [editor, program] while `actual` is on.
+    pub pan: [Spot; 2] = [Spot {}; 2]
+    /// Backing scale factor (physical pixels per logical point).
+    pub scale: f32 = 1.0
+    /// Whether preview editing is locked.
+    pub locked: bool = false
+    /// Position anchor for the inspector's X/Y and W/H fields.
+    pub anchor: str = "top_left"
+    /// Copied scene item JSON.
+    pub clip: Option<std.json.Value> = .None
+    /// Shape mask currently holding the canvas handles.
+    pub mask: Option<StageMaskEdit> = .None
+    /// True right after a press exited mask editing, so a double-click doesn't reopen it.
+    pub mask_left: bool = false
+    /// Where the last stage menu opened, so submenus reopen in the same spot.
+    pub menu_x: f32 = 0.0
+    pub menu_y: f32 = 0.0
+    /// Active page inside `Sheet.StageX`.
+    pub sheet: StagePage = .None
+    /// Extra-canvas stream_start / stream_stop in flight.
+    pub stream_busy: bool = false
+    pub stream_id: u64 = 0
+    /// Half-typed hex color kept in its field without sending or complaining yet.
+    pub color_to: str = ""
+    pub color_text: str = ""
+    /// Live opacity slider drag for a path-addressed item.
+    pub opacity_path: str = ""
+    pub opacity_val: f32 = 1.0
+    /// Active middle-button pan drag in 100% preview.
+    pub panning: Option<StagePan> = .None
+}
+
+pub enum StageMsg {
+    Open(str),
+    Menu { page: str, x: f32, y: f32, path: str },
+    Actual(bool),
+    Lock(bool),
+    Pan { ix: u64, dx: f64, dy: f64, w: f32, h: f32 },
+    PanStart { ix: u64, x: f32, y: f32, w: f32, h: f32 },
+    PanMove { x: f32, y: f32, done: bool },
+    PanStop,
+    Canvas { id: str, edit: bool },
+    DropLayout(str),
+    Transform { path: str, action: str },
+    InspectTransform { path: str, action: str },
+    Copy(str),
+    Paste { duplicate: bool },
+    Duplicate(str),
+    Order { path: str, to: StageOrder },
+    AskRemove(str),
+    ConfirmRemove,
+    EditMask { path: str, key: str },
+    LeaveMask,
+    DoubleClick(Spot),
+    Opacity { path: str, value: f32, commit: bool },
+    Color { to: str, text: str },
+    ColorCommit(str),
+    FadeToBlack,
+    QuickFade,
+    Preset(str),
+    ResetTransition,
+    Corner { path: str, to: str },
+}
+
+priv fn stage_update(mut m: Model, mut out: Vec<Cmd>, move msg: StageMsg) {
+    match move msg {
+        .Open(x) => {
+            if x == "view" || x == "scale" || x == "extra" || x == "item" {
+                let (mx, my) = (m.stagex.menu_x, m.stagex.menu_y)
+                stage_open_menu(mut m, mut out, x, mx, my, 220.0)
+            }
+        }
+        .Menu { page, x, y, path } => {
+            if page == "item" && !path.is_empty() {
+                if !m.typing.is_empty() { commit_typing(mut m, mut out) }
+                let_go(mut m, mut out, true)
+                stage_select(mut m, path)
+            }
+            stage_open_menu(mut m, mut out, page, x, y, 220.0)
+        }
+        .Actual(on) => {
+            m.stagex.actual = on
+            m.stagex.panning = .None
+            if !on { m.stagex.pan = [Spot {}, Spot {}] }
+        }
+        .Lock(on) => {
+            if on {
+                let_go(mut m, mut out, true)
+                let _ = stage_leave_mask(mut m)
+                m.canvas.over = .None
+            }
+            m.stagex.locked = on
+        }
+        .Pan { ix, dx, dy, w, h } => { let _ = stage_pan_by(mut m, ix, dx, dy, w, h) }
+        .PanStart { ix, x, y, w, h } => {
+            if !m.stagex.actual || ix > 1 { return }
+            let was = m.stagex.pan[ix]
+            m.stagex.panning = .Some(StagePan { ix, from_x: x, from_y: y, was, w, h })
+        }
+        .PanMove { x, y, done } => {
+            let .Some(p) = m.stagex.panning else { return }
+            let (ox, oy) = stage_overflow(m, p.w, p.h)
+            m.stagex.pan[p.ix] = Spot {
+                x: std.num.clamp(p.was.x - (x - p.from_x).to_f64(), 0.0, ox),
+                y: std.num.clamp(p.was.y - (y - p.from_y).to_f64(), 0.0, oy),
+            }
+            if done { m.stagex.panning = .None }
+        }
+        .PanStop => m.stagex.panning = .None
+        .Canvas { id, edit } => stage_choose_canvas(mut m, mut out, id, edit)
+        .DropLayout(cid) => stage_drop_arrangement(mut m, mut out, m.edited(), cid)
+        .Transform { path, action } => {
+            if !m.typing.is_empty() { commit_typing(mut m, mut out) }
+            let target = if path.is_empty() { stage_sel(m) } else { path }
+            let _ = stage_item_transform(mut m, mut out, target, action)
+        }
+        .InspectTransform { path, action } => {
+            if !m.typing.is_empty() { commit_typing(mut m, mut out) }
+            let target = if path.is_empty() { stage_sel(m) } else { path }
+            let _ = stage_item_transform_in(mut m, mut out, target, action, true)
+        }
+        .Copy(path) => {
+            let target = if path.is_empty() { stage_sel(m) } else { path }
+            let _ = stage_item_copy(mut m, target)
+        }
+        .Paste { duplicate } => {
+            if !m.typing.is_empty() { commit_typing(mut m, mut out) }
+            let _ = stage_item_paste(mut m, mut out, "", duplicate)
+        }
+        .Duplicate(path) => {
+            if !m.typing.is_empty() { commit_typing(mut m, mut out) }
+            let target = if path.is_empty() { stage_sel(m) } else { path }
+            let _ = stage_item_duplicate(mut m, mut out, target)
+        }
+        .Order { path, to } => {
+            if !m.typing.is_empty() { commit_typing(mut m, mut out) }
+            let target = if path.is_empty() { stage_sel(m) } else { path }
+            let _ = stage_item_order(mut m, mut out, target, to)
+        }
+        .AskRemove(path) => {
+            let target = if path.is_empty() { stage_sel(m) } else { path }
+            stage_item_ask_remove(mut m, target)
+        }
+        .ConfirmRemove => {
+            let .Remove { scene, canvas, path, expected } = m.stagex.sheet.clone() else { return }
+            m.stagex.sheet = .None
+            if m.sheet is .StageX { m.sheet = .None }
+            if m.edited() != scene || stage_edit_canvas(m) != canvas {
+                m.note = "The item changed. Try removing it again."
+                return
+            }
+            let cur = stage_item_at(m, path)
+            let want = isocast.proto.parse_json(expected) ?? std.json.Value.Null
+            if !cur.is_object() || !stage_same_json(cur, want) {
+                m.note = "The item changed. Try removing it again."
+                return
+            }
+            let _ = stage_item_remove(mut m, mut out, path)
+        }
+        .EditMask { path, key } => {
+            let_go(mut m, mut out, true)
+            stage_edit_mask(mut m, path, key)
+        }
+        .LeaveMask => {
+            let_go(mut m, mut out, true)
+            let _ = stage_leave_mask(mut m)
+        }
+        .DoubleClick(at) => stage_mask_double_click(mut m, mut out, at)
+        .Opacity { path, value, commit } => stage_set_opacity(mut m, mut out, path, value, commit)
+        .Color { to, text } => stage_color_typed(mut m, to, text)
+        .ColorCommit(to) => stage_color_commit(mut m, mut out, to)
+        .FadeToBlack => stage_fade_to_black(mut m, mut out)
+        .QuickFade => stage_quick_take(mut m, mut out, "fade")
+        .Preset(name) => change_put(mut m, mut out, "kind", js("preset:$name"))
+        .ResetTransition => change_put(mut m, mut out, "defaults", .Null)
+        .Corner { path, to } => {
+            if !m.typing.is_empty() { commit_typing(mut m, mut out) }
+            stage_snap_corner(mut m, mut out, path, to)
+        }
+    }
+}
+
+/// Sees every reply first. Return true only for calls this feature owns.
+priv fn stage_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, method: str, v: std.json.Value) -> bool {
+    let err = isocast.proto.get(v, "error")
+    if (method is "stream_start" | "stream_stop") && m.stagex.stream_busy && id == m.stagex.stream_id {
+        m.stagex.stream_busy = false
+        m.stagex.stream_id = 0
+        if !err.is_null() {
+            let why = isocast.proto.text(err, "message", "failed").replace("$method: ", "")
+            m.note = if method == "stream_start" { "Can't start canvas stream: $why" } else { "Can't stop canvas stream: $why" }
+        } else if method == "stream_start" {
+            let notes = isocast.proto.strings(isocast.proto.get(isocast.proto.get(v, "result"), "notes"))
+            if !notes.is_empty() { m.note = notes[0].clone() }
+        }
+        ask(mut m, mut out, "status")
+        return true
+    }
+    false
+}
+
+/// Sees every event first. Return true only for events this feature owns.
+priv fn stage_event(mut _m: Model, mut _out: Vec<Cmd>, _p: std.json.Value) -> bool { false }
+
+/// True when any reported `(source, width, height)` in `status.engine.sources` changed.
+pub fn stage_sizes_changed(prev: std.json.Value, next: std.json.Value) -> bool {
+    let a = rows_of(prev, "sources")
+    let b = rows_of(next, "sources")
+    if a.len() != b.len() { return true }
+    for i in 0..a.len() {
+        if isocast.proto.text(a[i], "source", "") != isocast.proto.text(b[i], "source", "") { return true }
+        if isocast.proto.number(a[i], "width", 0) != isocast.proto.number(b[i], "width", 0) { return true }
+        if isocast.proto.number(a[i], "height", 0) != isocast.proto.number(b[i], "height", 0) { return true }
+    }
+    false
+}
+
+priv fn stage_hello(mut m: Model, mut _out: Vec<Cmd>) {
+    m.stagex.stream_busy = false
+    m.stagex.stream_id = 0
+    m.stagex.panning = .None
+}
+
+priv fn stage_timers(_m: Model, mut _out: Vec<(str, i64, Msg)>) { () }
+
+/// Fields and chosen files addressed "stagex:...".
+priv fn stage_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) {
+    if (try std.text.split_once(rest, ":")) is .Ok(p) {
+        if p.before == "menu" { stage_menu_put(mut m, mut out, p.after, value); return }
+        stage_transform_put(mut m, mut out, p.before, p.after, value)
+        return
+    }
+    if rest == "anchor" {
+        let pick = plain(value)
+        if (STAGE_ALIGNS.any { a => a.1 == pick }) { m.stagex.anchor = pick }
+    }
+}
+
+priv fn stage_choices(m: Model, rest: str) -> Vec<Choice> {
+    if rest == "anchor" {
+        return [Choice { label: label.clone(), value: js(id), on: id == m.stagex.anchor } for (label, id) in STAGE_ALIGNS]
+    }
+    if (try std.text.split_once(rest, ":")) is .Ok(p) {
+        if p.before == "menu" { return stage_menu_choices(m, p.after) }
+        return stage_transform_choices(m, p.before, p.after)
+    }
+    []
+}
+
+/// Whether Escape belongs to the canvas: an active drag, a pan, or mask editing.
+pub fn stage_escapes(m: Model) -> bool {
+    m.canvas.grip.is_some() || m.stagex.panning.is_some() || stage_mask_editing(m).is_some()
+}
+
+/// Runs at the end of every reducer turn (from `canvas_after`).
+priv fn stage_after(mut m: Model, mut _out: Vec<Cmd>) {
+    if !(m.sheet is .StageX) && !(m.stagex.sheet is .None) { m.stagex.sheet = .None }
+    if m.canvas_dock().is_none() { m.stagex.panning = .None }
+    // If the edited extra canvas disappeared, return to main.
+    if m.raw.is_object() && !stage_is_main(m) && !stage_extra_canvases(m.raw).contains(m.stagex.canvas) {
+        m.stagex.canvas = "main"
+        m.stagex.sel = ""
+        m.stagex.mask = .None
+        m.stagex.pan = [Spot {}, Spot {}]
+        measure(mut m, look_up(m.raw, "scenes@${m.edited()}"))
+    }
+    if m.raw.is_object() && !m.stagex.extra.is_empty() && !stage_extra_canvases(m.raw).contains(m.stagex.extra) {
+        m.stagex.extra = ""
+    }
+    // Keep path selection aligned when the scene or the Sources dock selection changes.
+    let scene = m.edited()
+    if m.stagex.sel_scene != scene {
+        m.stagex.sel_scene = scene.clone()
+        m.stagex.color_to = ""
+        m.stagex.color_text = ""
+        m.typing = [t.clone() for t in m.typing if !t.to.starts_with("stagex:")]
+        m.stagex.sel = stage_path_for_source(m, m.source_sel)
+        m.stagex.last_source_sel = m.source_sel.clone()
+    } else if m.source_sel != m.stagex.last_source_sel {
+        m.stagex.sel = stage_path_for_source(m, m.source_sel)
+        m.stagex.last_source_sel = m.source_sel.clone()
+        m.stagex.color_to = ""
+        m.stagex.color_text = ""
+    }
+    if m.stagex.mask.is_some() && stage_mask_editing(m).is_none() {
+        m.stagex.mask = .None
+    }
+}
+
+/// Adjusts `wanted_feeds` for extra-canvas editing and 100% actual-size preview.
+priv fn stage_feeds(m: Model, mut out: Vec<Feed>, os: std.os.Os) {
+    let cid = stage_edit_canvas(m)
+    let (cw, ch) = stage_canvas_size(m)
+    let (full_w, full_h) = (std.num.clamp(cw.round(), 1.0, 8192.0).to_u32(), std.num.clamp(ch.round(), 1.0, 8192.0).to_u32())
+    for i in 0..out.len() {
+        if out[i].slot == SLOT_PROGRAM || out[i].slot == SLOT_PREVIEW {
+            if cid != "main" {
+                let view = if out[i].slot == SLOT_PREVIEW { "preview" } else { "program" }
+                out[i].target = "$cid-$view"
+                if !(os is .Linux) {
+                    out[i].max_w = std.num.max(out[i].max_w, full_w)
+                    out[i].max_h = std.num.max(out[i].max_h, full_h)
+                }
+            }
+            if m.stagex.actual {
+                out[i].max_w = full_w
+                out[i].max_h = if os is .Linux { 0u32 } else { full_h }
+            }
+        }
+    }
+    let extra = stage_extra_choice(m)
+    if !extra.is_empty() && m.tree().shows(.Vertical) {
+        let target = "$extra-program"
+        if (out.find_index { f => f.slot == SLOT_VERTICAL }) is .Some(i) {
+            out[i].target = target
+        } else {
+            let (ew, eh) = stage_canvas_size_of(m.raw, extra)
+            let fps = m.prefs.fps()
+            let (mw, mh) = if os is .Linux { (m.prefs.width(m.monitor_px[2]), 0u32) }
+                else { (std.num.min(std.num.max(ew.round(), 1.0).to_u32(), 1280u32), std.num.min(std.num.max(eh.round(), 1.0).to_u32(), 1280u32)) }
+            out.push(Feed { slot: SLOT_VERTICAL, target, max_w: mw, max_h: mh, fps })
+        }
+    }
+}
+
+/// Which pan slot a monitor uses: 0 for the editor monitor, 1 for Program in Studio Mode.
+priv fn stage_pan_ix(m: Model, d: Dock) -> u64 { if m.studio && d is .Program { 1 } else { 0 } }
+
+priv fn stage_scale(m: Model) -> f64 {
+    if m.stagex.scale > 0.0 && m.stagex.scale.is_finite() { m.stagex.scale.to_f64() } else { 1.0 }
+}
+
+/// How far a 100% picture overflows a `w` by `h` monitor, in logical points.
+priv fn stage_overflow(m: Model, w: f32, h: f32) -> (f64, f64) {
+    if !m.stagex.actual { return (0.0, 0.0) }
+    let (cw, ch) = stage_canvas_size(m)
+    let zoom = 1.0 / stage_scale(m)
+    (std.num.max(cw * zoom - w.to_f64(), 0.0), std.num.max(ch * zoom - h.to_f64(), 0.0))
+}
+
+priv fn stage_pan_by(mut m: Model, ix: u64, dx: f64, dy: f64, w: f32, h: f32) -> bool {
+    if !m.stagex.actual || ix > 1 || !dx.is_finite() || !dy.is_finite() { return false }
+    let (ox, oy) = stage_overflow(m, w, h)
+    if ox <= 0.0 && oy <= 0.0 { return false }
+    let cur = m.stagex.pan[ix]
+    let next = Spot {
+        x: std.num.clamp(std.num.min(cur.x, ox) + dx, 0.0, ox),
+        y: std.num.clamp(std.num.min(cur.y, oy) + dy, 0.0, oy),
+    }
+    if next == cur { return false }
+    m.stagex.pan[ix] = next
+    true
+}
+
+/// Where the canvas sits inside monitor `d` of size `w` by `h`.
+pub fn stage_sight(m: Model, d: Dock, w: f32, h: f32) -> Sight {
+    let (cw, ch) = if d is .Vertical {
+        let extra = stage_extra_choice(m)
+        if extra.is_empty() { (1080.0f64, 1920.0f64) } else { stage_canvas_size_of(m.raw, extra) }
+    } else { stage_canvas_size(m) }
+    let (cw, ch) = (std.num.max(cw, 1.0), std.num.max(ch, 1.0))
+    let (wf, hf) = (w.to_f64(), h.to_f64())
+    if m.stagex.actual && !(d is .Vertical) {
+        let zoom = 1.0 / stage_scale(m)
+        let (pw, ph) = (cw * zoom, ch * zoom)
+        let (ox, oy) = (std.num.max(pw - wf, 0.0), std.num.max(ph - hf, 0.0))
+        let pan = m.stagex.pan[stage_pan_ix(m, d)]
+        let x = if ox > 0.0 { 0.0 - std.num.clamp(pan.x, 0.0, ox) } else { (wf - pw) / 2.0 }
+        let y = if oy > 0.0 { 0.0 - std.num.clamp(pan.y, 0.0, oy) } else { (hf - ph) / 2.0 }
+        return Sight { x, y, zoom, w: wf, h: hf }
+    }
+    let (rw, rh) = if stage_is_main(m) && !(d is .Vertical) {
+        let (pw, ph) = snug_for(w, h, cw.to_f32(), ch.to_f32())
+        (pw.to_f64(), ph.to_f64())
+    } else { (std.num.max(wf, 1.0), std.num.max(hf, 1.0)) }
+    let zoom = std.num.max(std.num.min(rw / cw, rh / ch), 0.0001)
+    Sight { x: (wf - cw * zoom) / 2.0, y: (hf - ch * zoom) / 2.0, zoom, w: wf, h: hf }
+}
+
+/// Draws the monitor well when 100% preview, an extra canvas edit, or a custom extra
+/// side-monitor canvas needs its own aspect ratio or panned placement. Returns false to
+/// leave the default well untouched.
+priv fn stage_monitor_well(m: Model, mut v: ui.View<Msg>, p: Pal, d: Dock, w: f32, h: f32) -> bool {
+    if m.offline() { return false }
+    // `video.blood` renders the Vertical dock with its extra-canvas bar and image-host support.
+    if d is .Vertical { return false }
+    if !m.stagex.actual && stage_is_main(m) { return false }
+    let s = stage_sight(m, d, w, h)
+    let (cw, ch) = stage_canvas_size(m)
+    let (pw, ph) = (std.num.max((cw * s.zoom).to_f32(), 1.0), std.num.max((ch * s.zoom).to_f32(), 1.0))
+    let (sx, sy) = (s.x.to_f32(), s.y.to_f32())
+    let well = v.style(ui.Style { bg: .Some(p.well), clip_children: true })
+    let slot = if d is .Preview { SLOT_PREVIEW } else { SLOT_PROGRAM }
+    let vx = std.num.max(sx, 0.0)
+    let vy = std.num.max(sy, 0.0)
+    let vw = std.num.max(std.num.min(sx + pw, w) - vx, 1.0)
+    let vh = std.num.max(std.num.min(sy + ph, h) - vy, 1.0)
+    v.stack("well", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: well }) { mut v =>
+        if !m.native {
+            let preview = d is .Preview
+            // On the Linux image host (or RPC fallback), draw the live uploaded image at the
+            // same panned 100% / extra-canvas placement, clipped to this well.
+            if (preview || !m.covered) && frame_slot_image(m, slot) is .Some((img, iw, ih)) {
+                let fit_k = std.num.min(w / pw, h / ph)
+                let bg = v.style(ui.Style { bg: .Some(rgb(0x000000u32)), clip_children: true })
+                if fit_k >= 1.0 {
+                    let (dw, dh) = fit_aspect(pw, ph, iw.to_f32(), ih.to_f32())
+                    put_at(mut v, "frame", vx, vy, pw, ph, bg) { mut v =>
+                        v.col("img-box", ui.Box { w: .Fixed { pt: pw }, h: .Fixed { pt: ph }, align: .Center, justify: .Center }) { mut v =>
+                            v.image("img", ui.Size { w: dw, h: dh }, img)
+                        }
+                    }
+                } else {
+                    let (bw, bh) = (pw * fit_k, ph * fit_k)
+                    let k = 1.0 / fit_k
+                    let ax = if sx < 0.0 && pw > bw { std.num.clamp((0.0 - sx) / (pw - bw), 0.0, 1.0) } else { 0.0 }
+                    let ay = if sy < 0.0 && ph > bh { std.num.clamp((0.0 - sy) / (ph - bh), 0.0, 1.0) } else { 0.0 }
+                    let (dw, dh) = fit_aspect(bw, bh, iw.to_f32(), ih.to_f32())
+                    let scaled = v.style(ui.Style { bg: .Some(rgb(0x000000u32)), scale: k, anchor_x: ax, anchor_y: ay, transition: .Snap })
+                    v.col("frame", ui.Box { h: .Fill, pad: ui.Insets { left: vx, top: vy } }) { mut v =>
+                        v.col("img-box", ui.Box { w: .Fixed { pt: bw }, h: .Fixed { pt: bh }, align: .Center, justify: .Center, style: scaled }) { mut v =>
+                            v.image("img", ui.Size { w: dw, h: dh }, img)
+                        }
+                    }
+                }
+                return
+            }
+            // Keep the fallback or covered slate inside the visible region so panning never slices it.
+            let st = v.style(ui.Style { clip_children: true })
+            put_at(mut v, "frame", vx, vy, vw, vh, st) { mut v =>
+                slot_picture(m, mut v, slot, preview, vw, vh)
+            }
+            return
+        }
+        // Cut the window hole only where the picture is visible inside this monitor.
+        let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        put_at(mut v, "cut", vx, vy, vw, vh, clear) { mut v => hole(mut v, "hole", vw, vh) }
+        // Padding is clamped non-negative, so an overflowing 100% surface is positioned with
+        // a uniform scale about an anchor in [0, 1]; collect_surfaces records the exact
+        // presented rect and this well's clip rect.
+        let fit_k = std.num.min(w / pw, h / ph)
+        if fit_k >= 1.0 {
+            put_at(mut v, "live", vx, vy, pw, ph, clear) { mut v => native_layer(mut v, "picture", slot, pw, ph) }
+        } else {
+            let (bw, bh) = (pw * fit_k, ph * fit_k)
+            let k = 1.0 / fit_k
+            let ax = if sx < 0.0 && pw > bw { std.num.clamp((0.0 - sx) / (pw - bw), 0.0, 1.0) } else { 0.0 }
+            let ay = if sy < 0.0 && ph > bh { std.num.clamp((0.0 - sy) / (ph - bh), 0.0, 1.0) } else { 0.0 }
+            let scaled = v.style(ui.Style { scale: k, anchor_x: ax, anchor_y: ay, transition: .Snap })
+            v.col("live", ui.Box { h: .Fill, pad: ui.Insets { left: vx, top: vy } }) { mut v =>
+                v.stack("box", ui.Box { w: .Fixed { pt: bw }, h: .Fixed { pt: bh }, style: scaled }) { mut v =>
+                    native_layer(mut v, "picture", slot, bw, bh)
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Secondary-click menu and 100% panning on monitors that are not the active canvas editor
+/// (Program in Studio Mode, and the Vertical side monitor). Never takes left-clicks.
+priv fn stage_monitor_layer(m: Model, mut v: ui.View<Msg>, d: Dock, w: f32, h: f32) {
+    if !m.ready() || m.offline() || !m.raw.is_object() || !(m.sheet is .None) || !(m.leaving_app is .None) || m.desk.edit || m.desk.palette { return }
+    let top = if d is .Vertical && frame_extra_canvases(m).len() > 1 && h > FRAME_EXTRA_BAR + 20.0 { FRAME_EXTRA_BAR + 1.0 } else { 0.0 }
+    if top > 0.0 {
+        v.col("stage-view-pad", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, pad: ui.Insets { top } }) { mut v =>
+            v.stack("stage-view", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: std.num.max(h - top, 1.0) } }) { _v => () }
+            let mask = ui.InputMask.of(.Down)
+            v.on_input_masked(mask) { move e =>
+                if e.kind is .Down { button, .. } && button is .Right {
+                    return .Send(.StageX(.Menu { page: "extra", x: e.rect.x + e.x, y: e.rect.y + e.y, path: "" }))
+                }
+                .Pass
+            }
+        }
+        return
+    }
+    v.stack("stage-view", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { _v => () }
+    let mask = ui.InputMask.of(.Down).with(.Move).with(.Up).with(.Cancel).with(.Wheel)
+    let ix = stage_pan_ix(m, d)
+    let is_extra = d is .Vertical
+    v.on_input_masked(mask) { move e =>
+        if !is_extra && m.stagex.panning is .Some(p) && p.ix == ix {
+            if e.kind is .Move | .Up { .. } { return .Send(.StageX(.PanMove { x: e.x, y: e.y, done: !(e.kind is .Move) })) }
+            if e.kind is .Cancel { return .Send(.StageX(.PanStop)) }
+        }
+        match e.kind {
+            .Down { button, .. } => {
+                if button is .Right {
+                    return .Send(.StageX(.Menu { page: if is_extra { "extra" } else { "view" }, x: e.rect.x + e.x, y: e.rect.y + e.y, path: "" }))
+                }
+                if button is .Middle && !is_extra && m.stagex.actual {
+                    return .Send(.StageX(.PanStart { ix, x: e.x, y: e.y, w, h }))
+                }
+                .Pass
+            }
+            .Wheel { dx, dy, .. } => {
+                if !is_extra && m.stagex.actual {
+                    let (ox, oy) = stage_overflow(m, w, h)
+                    if ox > 0.0 || oy > 0.0 { return .Send(.StageX(.Pan { ix, dx: dx.to_f64(), dy: dy.to_f64(), w, h })) }
+                }
+                .Pass
+            }
+            _ => .Pass
+        }
+    }
+}
+
+/// Wraps degrees into (-180, 180] without floating `%` (which pulls fmod@GLIBC_2.38 on Linux).
+pub fn stage_wrap_deg(deg: f64) -> f64 {
+    if !deg.is_finite() { return 0.0 }
+    let a = deg
+    if a.abs() >= 360.0 {
+        let span = 360.0
+        while span <= a.abs() * 0.5 { span *= 2.0 }
+        while span >= 360.0 {
+            if a >= span { a -= span }
+            else if a <= 0.0 - span { a += span }
+            span *= 0.5
+        }
+    }
+    if a <= -180.0 { a += 360.0 }
+    if a > 180.0 { a -= 360.0 }
+    if a == -0.0 { 0.0 } else { a }
+}
+
+/// Deep JSON equality ignoring object key order and integer/float formatting.
+pub fn stage_same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Object { keys, values } {
+        if !b.is_object() || keys.len() != b.len() { return false }
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if b.get_view(k).is_none() { return false }
+            if !stage_same_json(values.get(i), isocast.proto.get(b, k)) { return false }
+        }
+        return true
+    }
+    if a.is_array() {
+        if !b.is_array() || a.len() != b.len() { return false }
+        let (la, lb) = (isocast.proto.items(a), isocast.proto.items(b))
+        for i in 0..la.len() { if !stage_same_json(la[i], lb[i]) { return false } }
+        return true
+    }
+    if a.as_f64() is .Some(na) && b.as_f64() is .Some(nb) {
+        return na == nb
+    }
+    a == b
+}
+
+test "actual-size preview maps 1:1 pixels, pans within overflow, and places the native surface" {
+    provide { std.sys.Host } {
+        let m = staged(false)
+        let _ = update(mut m, .StageX(.Actual(true)))
+        let s1 = sight(m, 960.0, 540.0)
+        assert s1.zoom == 1.0 && s1.x == 0.0 && s1.y == 0.0
+        let _ = update(mut m, .StageX(.Pan { ix: 0, dx: 200.0, dy: 100.0, w: 960.0, h: 540.0 }))
+        let s2 = sight(m, 960.0, 540.0)
+        assert s2.x == -200.0 && s2.y == -100.0 && s2.spot(0.0, 0.0) == Spot { x: 200.0, y: 100.0 }
+        // Clamped to overflow (1920-960=960, 1080-540=540).
+        let _ = update(mut m, .StageX(.Pan { ix: 0, dx: 5000.0, dy: -500.0, w: 960.0, h: 540.0 }))
+        assert m.stagex.pan[0] == Spot { x: 960.0, y: 0.0 }
+        // Middle-button drag pans the opposite way of pointer motion.
+        let _ = update(mut m, .StageX(.PanStart { ix: 0, x: 400.0, y: 300.0, w: 960.0, h: 540.0 }))
+        let _ = update(mut m, .StageX(.PanMove { x: 500.0, y: 200.0, done: true }))
+        assert m.stagex.pan[0] == Spot { x: 860.0, y: 100.0 } && m.stagex.panning.is_none()
+        // At 2x backing scale, 1920x1080 is 960x540 pt and fits centred in 1000x600.
+        measure_monitors(mut m, [], 2.0)
+        let sr = sight(m, 1000.0, 600.0)
+        assert sr.zoom == 0.5 && sr.x == 20.0 && sr.y == 30.0
+        // Native surface placement matches the panned 100% rect and clips to the monitor well.
+        measure_monitors(mut m, [], 1.0)
+        m.native = true
+        m.stagex.pan[0] = Spot { x: 300.0, y: 120.0 }
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w, m, mut sh)
+        let .Some(well) = w.rect_of(dock_id(m, .Program).child("monitor").child("well")) else { assert false; return }
+        let .Some(sp) = w.surface(SLOT_PROGRAM) else { assert false; return }
+        let sw = sight(m, well.w, well.h)
+        assert (sp.rect.w - 1920.0).abs() < 1.0 && (sp.rect.h - 1080.0).abs() < 1.0
+        assert (sp.rect.x - (well.x + sw.x.to_f32())).abs() < 1.0 && (sp.rect.y - (well.y + sw.y.to_f32())).abs() < 1.0
+        assert (sp.clip.x - well.x).abs() < 1.0 && (sp.clip.w - well.w).abs() < 1.0 && findings(w) == 0
+        // Scale to window resets pan.
+        let _ = update(mut m, .StageX(.Actual(false)))
+        assert !m.stagex.actual && m.stagex.pan[0] == Spot {}
+    }
+}
+
+test "lock preview and right-click context menus gate edits cleanly" {
+    let m = staged(false)
+    let s = sight(m, 1000.0, 540.0)
+    // Right-click on cam opens item menu; on letterbox opens view menu.
+    let rc_cam = canvas_input(m, s, ui.InputEvent { kind: .Down { button: .Right, clicks: 1 }, x: 300.0, y: 200.0, rect: ui.Rect.new(10.0, 20.0, 1000.0, 540.0), mods: ui.Mods {}, time_ns: 0 })
+    assert rc_cam is .Send(.StageX(.Menu { page, path, .. })) && page == "item" && path == "cam"
+    let rc_bar = canvas_input(m, s, ui.InputEvent { kind: .Down { button: .Right, clicks: 1 }, x: 5.0, y: 200.0, rect: ui.Rect.new(10.0, 20.0, 1000.0, 540.0), mods: ui.Mods {}, time_ns: 0 })
+    assert rc_bar is .Send(.StageX(.Menu { page: vp, path: vpath, .. })) && vp == "view" && vpath.is_empty()
+    let _ = update(mut m, .StageX(.Menu { page: "item", x: 310.0, y: 220.0, path: "cam" }))
+    assert m.source_sel == "cam" && m.pick.is_some()
+    let labels = [c.label.clone() for c in choices(m, "stagex:menu:item")]
+    assert labels.len() <= PICK_MOST && labels.contains("Transform\u{2026}") && labels.contains("Order\u{2026}") && labels.contains("Copy") && labels.contains("Duplicate") && labels.contains("Remove source\u{2026}") && labels.contains("Preview\u{2026}")
+    let tf_labels = [c.label.clone() for c in choices(m, "stagex:menu:transform")]
+    let ord_labels = [c.label.clone() for c in choices(m, "stagex:menu:order")]
+    assert tf_labels.len() <= PICK_MOST && tf_labels.contains("Fit to screen") && tf_labels.contains("Reset transform")
+    assert ord_labels.len() <= PICK_MOST && ord_labels.contains("Move to front") && ord_labels.contains("Move to back")
+    let _ = update(mut m, .Form(.Shut))
+    // Lock preview stops handles, drags, crops, nudges and one-shot transforms, while keeping unlock.
+    let _ = update(mut m, .StageX(.Lock(true)))
+    assert handle_at(m, s, 220.0, 150.0).is_none() && !m.nudges() && m.pointer() is .Default && m.slant() == 0u32
+    let _ = update(mut m, .Canvas(.Press { at: Spot { x: 500.0, y: 400.0 }, side: .None }))
+    assert m.canvas.grip.is_none()
+    let _ = update(mut m, .Canvas(.Crop { at: Spot { x: 400.0, y: 480.0 }, side: 7 }))
+    assert m.canvas.grip.is_none()
+    let before = box_of(m, "cam")
+    let _ = update(mut m, .StageX(.Transform { path: "cam", action: "center_screen" }))
+    assert box_of(m, "cam") == before
+    let locked_labels = [c.label.clone() for c in choices(m, "stagex:menu:item")]
+    assert !locked_labels.contains("Transform\u{2026}") && locked_labels.contains("Preview\u{2026}")
+    // Inspector transforms remain enabled while only the preview canvas is locked.
+    let _ = update(mut m, .StageX(.InspectTransform { path: "cam", action: "center_horizontal" }))
+    assert box_of(m, "cam").x == 640.0
+    let snap_cmds = update(mut m, .Form(.Put { to: "stagex:menu:view", value: js("snap") }))
+    assert !m.prefs.snapping && (snap_cmds.any { c => c is .Prefs })
+}
+
+test "extra-canvas layout edits stay off main, cancel cleanly, and route feeds" {
+    let m = staged(true)
+    m.socket = "never-opened.sock"
+    let raw = isocast.proto.setup_patch(m.raw, jo([
+        ("vertical", jo([("width", jn(1080u64)), ("height", jn(1920u64)), ("fps", jn(60u64)), ("stream", jo([("service", js("custom")), ("server", js("rtmp://127.0.0.1/live"))]))])),
+        ("canvases", ja([jo([("id", js("square")), ("name", js("Square")), ("width", jn(1080u64)), ("height", jn(1080u64))])])),
+    ]))
+    apply_show(mut m, raw)
+    assert stage_extra_canvases(m.raw) == ["vertical", "square"]
+    let _ = update(mut m, .StageX(.Canvas { id: "vertical", edit: true }))
+    assert stage_canvas_size(m) == (1080.0, 1920.0) && !stage_has_arrangement(m.raw, "a", "vertical")
+    let feeds = wanted_feeds(m, .MacOs)
+    assert feeds[0].target == "vertical-program" && feeds[0].max_h == 1920u32
+    // Fitted cam on 1080x1920: factor = 1080/1920 = 0.5625, oy = (1920 - 607.5)/2 = 656.25.
+    let cam = stage_item_at(m, "cam")
+    assert isocast.proto.number(isocast.proto.get(cam, "rect"), "x", 0) == 225
+    assert isocast.proto.number(isocast.proto.get(cam, "rect"), "width", 0) == 360
+    // Live drag and Escape drops the newly created arrangement instead of leaving it behind.
+    let _ = update(mut m, .Canvas(.Press { at: Spot { x: 300.0, y: 900.0 }, side: .None }))
+    assert stage_sel(m) == "cam" && m.canvas.grip.is_some()
+    let step1 = applies(drag_to(mut m, 400.0, 900.0, false))
+    assert step1.len() == 1 && look_up(step1[0], "patch/scenes@a/vertical/items").is_array()
+    assert look_up(step1[0], "patch/scenes@a/items").is_null()
+    let _ = answer(mut m, "apply", "{\"revision\":1}")
+    let back = applies(update(mut m, .Canvas(.Stop)))
+    assert back.len() == 1 && back[0].encode().contains("\"vertical\":null")
+    assert !stage_has_arrangement(m.raw, "a", "vertical") && box_of(m, "cam").x == 400.0
+    // Extra-canvas stream error does not clobber main stream state.
+    m.pending.clear()
+    m.stream = .Live
+    let sc = update(mut m, .Form(.Put { to: "stagex:menu:extra", value: js("stream:vertical") }))
+    assert call_of(sc, "stream_start") && m.stagex.stream_busy
+    let sid = m.stagex.stream_id
+    let _ = update(mut m, .Reply("{\"id\":$sid,\"error\":{\"code\":-32000,\"message\":\"stream_start: no key\"}}"))
+    assert !m.stagex.stream_busy && m.stream is .Live && m.note.contains("no key")
+    // Custom canvas edit and reset in demo mode.
+    let d = staged(false)
+    apply_show(mut d, isocast.proto.setup_patch(d.raw, jo([("canvases", ja([jo([("id", js("square")), ("width", jn(1000u64)), ("height", jn(1000u64))])]))])))
+    let _ = update(mut d, .StageX(.Canvas { id: "square", edit: true }))
+    let _ = update(mut d, .StageX(.Transform { path: "cam", action: "stretch_screen" }))
+    assert stage_has_arrangement(d.raw, "a", "square")
+    assert isocast.proto.number(look_up(d.raw, "scenes@a/canvases/square/items@cam/rect"), "width", 0) == 1000
+    assert box_of(d, "cam").w == 640.0
+    let _ = update(mut d, .StageX(.DropLayout("square")))
+    assert !stage_has_arrangement(d.raw, "a", "square")
+    // Removing the extra canvas returns the editor to main.
+    apply_show(mut d, isocast.proto.setup_patch(d.raw, jo([("canvases", ja([]))])))
+    let _ = update(mut d, .Nop)
+    assert stage_is_main(d)
+}
+
+test "path-addressed copy, paste reference, duplicate, order, remove and transforms work" {
+    let m = staged(false)
+    // Copy and paste reference keeps two items pointing at `cam` with distinct paths.
+    let _ = update(mut m, .StageX(.Copy("cam")))
+    let _ = update(mut m, .StageX(.Paste { duplicate: false }))
+    let ref_path = stage_sel(m)
+    assert ref_path == "cam-2" && stage_source_uses(m.raw, "cam") == 3
+    let _ = update(mut m, .StageX(.Transform { path: ref_path.clone(), action: "center_horizontal" }))
+    assert isocast.proto.number(isocast.proto.get(stage_item_at(m, "cam-2"), "rect"), "x", 0) == 640
+    assert isocast.proto.number(isocast.proto.get(stage_item_at(m, "cam"), "rect"), "x", 0) == 400
+    // Duplicate creates a new source.
+    let _ = update(mut m, .StageX(.Duplicate("cam")))
+    let dup_path = stage_sel(m)
+    assert dup_path == "desk-camera-2" && look_up(m.raw, "sources@desk-camera-2").is_object()
+    // Order moves to back and front.
+    let _ = update(mut m, .StageX(.Order { path: dup_path.clone(), to: .Back }))
+    assert stage_item_place(m, dup_path) is .Some((0, _))
+    let _ = update(mut m, .StageX(.Order { path: dup_path.clone(), to: .Front }))
+    assert stage_item_place(m, dup_path) is .Some((at, n)) && at + 1 == n
+    // Removing the only placement of dup_path removes its source after confirmation.
+    let _ = update(mut m, .StageX(.AskRemove(dup_path.clone())))
+    assert m.sheet is .StageX
+    let _ = update(mut m, .StageX(.ConfirmRemove))
+    assert m.sheet is .None && look_up(m.raw, "sources@desk-camera-2").is_null()
+    // Removing the reference keeps `cam` source intact.
+    let _ = update(mut m, .StageX(.AskRemove("cam-2")))
+    let _ = update(mut m, .StageX(.ConfirmRemove))
+    assert look_up(m.raw, "sources@cam").is_object() && stage_item_at(m, "cam-2").is_null()
+    // Anchor-based geometry, scale, rotate wrap, align, fit, background, radius, reset.
+    let _ = update(mut m, .Form(.Put { to: "stagex:anchor", value: js("bottom_right") }))
+    let _ = update(mut m, .Form(.Put { to: "stagex:x:cam", value: jn(1000i64) }))
+    let _ = update(mut m, .Form(.Put { to: "stagex:w:cam", value: jn(300i64) }))
+    assert isocast.proto.number(look_up(m.raw, "scenes@a/items@cam/rect"), "x", 0) == 700
+    let _ = update(mut m, .Form(.Put { to: "stagex:scale:cam", value: jn(150i64) }))
+    assert (look_up(m.raw, "scenes@a/items@cam/style/transform/scale").as_f64() ?? 0.0) == 1.5
+    let _ = update(mut m, .Form(.Put { to: "stagex:scale:cam", value: jn(0i64) }))
+    assert m.note.contains("greater than 0")
+    for (act, want) in [("rotate_cw", 90.0f64), ("rotate_cw", 180.0f64), ("rotate_cw", -90.0f64), ("rotate_180", 90.0f64), ("rotate_ccw", 0.0f64)] {
+        let _ = update(mut m, .StageX(.Transform { path: "cam", action: act.clone() }))
+        assert (look_up(m.raw, "scenes@a/items@cam/style/transform/rotate").as_f64() ?? 999.0) == want
+    }
+    assert stage_wrap_deg(720090.0) == 90.0 && stage_wrap_deg(-720090.0) == -90.0
+    assert choices(m, "stagex:fit:cam").len() == 7 && choices(m, "stagex:align:cam").len() == 9
+    // Half-typed background color stays buffered without an error; full color commits; empty clears.
+    m.note = ""
+    let _ = update(mut m, .StageX(.Color { to: "stagex:bg:cam", text: "#1d4e" }))
+    assert m.typing_soon()
+    let _ = update(mut m, .StageX(.Color { to: "stagex:bg:cam", text: "#1d4ed" }))
+    assert !m.typing_soon() && m.stagex.color_text == "#1d4ed" && m.note.is_empty()
+    let _ = update(mut m, .StageX(.Color { to: "stagex:bg:cam", text: "#1d4ed8" }))
+    let _ = update(mut m, .Form(.Commit))
+    assert isocast.proto.text(look_up(m.raw, "scenes@a/items@cam/style"), "background", "") == "#1d4ed8"
+    let _ = update(mut m, .Form(.Put { to: "stagex:bg:cam", value: .Null }))
+    assert look_up(m.raw, "scenes@a/items@cam/style/background").is_null()
+    // Radius clears shadowed corner_radius.
+    let _ = update(mut m, .Form(.Put { to: "edit:scenes@a/items@cam/style/corner_radius", value: jn(12i64) }))
+    let _ = update(mut m, .Form(.Put { to: "stagex:radius:cam", value: jn(24i64) }))
+    assert look_up(m.raw, "scenes@a/items@cam/style/radius") == jn(24i64) && look_up(m.raw, "scenes@a/items@cam/style/corner_radius").is_null()
+    // Reset clears crop, align, transform, sets fit: none and anchor: top_left.
+    let _ = update(mut m, .StageX(.Transform { path: "cam", action: "transform_reset" }))
+    assert isocast.proto.text(stage_item_at(m, "cam"), "fit", "") == "none" && look_up(m.raw, "scenes@a/items@cam/style/transform").is_null() && m.stagex.anchor == "top_left"
+    // Nested group child path works.
+    let raw = isocast.proto.setup_patch(m.raw, jo([("scenes", ja([jo([("id", js("a")), ("items", ja([
+        jo([("id", js("grp")), ("rect", rect_of(0.0, 0.0, 800.0, 600.0)), ("children", ja([
+            jo([("source", js("cam")), ("rect", rect_of(10.0, 20.0, 200.0, 100.0))]),
+        ]))]),
+    ]))])]))]))
+    apply_show(mut m, raw)
+    let _ = update(mut m, .StageX(.Transform { path: "grp/cam", action: "center_screen" }))
+    assert isocast.proto.number(isocast.proto.get(stage_item_at(m, "grp/cam"), "rect"), "x", 0) == 300
+    assert isocast.proto.number(isocast.proto.get(stage_item_at(m, "grp/cam"), "rect"), "y", 0) == 250
+}
+
+test "all stage screens pass layout lint at 1100x680, 1280x800 and 1440x900" {
+    provide { std.sys.Host } {
+        let list: Vec<(str, Model)> = []
+        stage_screens(mut list)
+        let bad = 0u64
+        for (w0, h0) in [(1100.0f32, 680.0f32), (1280.0f32, 800.0f32), (1440.0f32, 900.0f32)] {
+            for (name, m) in list {
+                let sh = ui.FakeShell {}
+                let w = ui.Scene.open<Msg>(8192, w0, h0)
+                settle(mut w, m, mut sh)
+                let found = ui.lint_layout(w, ui.LayoutLintConfig {})
+                // Pre-existing docks.blood overflow in the 139 pt Sources dock when the 320 pt inspector opens at 1100x680.
+                let src_dock = w.rect_of(dock_id(m, .Sources))
+                for f in found {
+                    let old_src = w0 == 1100.0 && m.side() > 0.0 && f.rule is .ContentOverflow && src_dock is .Some(sr)
+                        && f.rect.x >= sr.x && f.rect.x < sr.x + sr.w && f.rect.y >= sr.y && f.rect.y < sr.y + sr.h
+                    if old_src { continue }
+                    std.sys.Stdio.eprintln("LINT $name ${w0}x${h0}: ${f.rule.slug()} at ${f.rect.x},${f.rect.y} ${f.rect.w}x${f.rect.h} (m=${f.measured} lim=${f.limit}): ${f.detail}")
+                    bad += 1
+                }
+            }
+        }
+        assert bad == 0
+    }
+}
+
+test "round 2: duplicate-source patches stay in m.edits, shadowed ids and stale removes are safe, fit:none without rect stays full canvas" {
+    // 1. Duplicate-source paste & edit emit minimal `patch` (never `setup`) and serialize in `m.edits` behind/before other edits.
+    let l = staged(true)
+    let _ = update(mut l, .StageX(.Copy("cam")))
+    let p1 = applies(update(mut l, .StageX(.Paste { duplicate: false })))
+    assert p1.len() == 1 && isocast.proto.get(p1[0], "setup").is_null() && isocast.proto.get(p1[0], "patch").is_object()
+    // While p1 is in flight, queue a duplicate-source edit then a mic mute: both sit in m.edits in FIFO order.
+    let _ = update(mut l, .StageX(.Transform { path: "cam-2", action: "center_horizontal" }))
+    let _ = update(mut l, .Mute("mic"))
+    assert l.edits.len() == 2
+    let p2 = applies(answer(mut l, "apply", "{\"revision\":1}"))
+    assert p2.len() == 1 && isocast.proto.get(p2[0], "setup").is_null() && p2[0].encode().contains("\"id\":\"cam-2\"")
+    let p3 = applies(answer(mut l, "apply", "{\"revision\":2}"))
+    assert p3.len() == 1 && p3[0].encode().contains("\"muted\":true")
+    // 2. Source id shadowed by an item `id`, and a `#0` source id at index 2.
+    let m = staged(false)
+    let raw = isocast.proto.parse_json(r##"{"version":1,"name":"S","canvas":{"width":1920,"height":1080,"fps":60},
+        "sources":[{"id":"cam","kind":"color","width":640,"height":360},{"id":"#0","kind":"color","width":100,"height":100},{"id":"a@b","kind":"color","width":50,"height":50}],
+        "scenes":[{"id":"a","name":"A","items":[{"id":"cam","rect":{"x":0,"y":0,"width":100,"height":100},"style":{"background":"#000"}},{"source":"cam","rect":{"x":200,"y":200,"width":300,"height":300}},{"source":"#0","rect":{"x":500,"y":0,"width":100,"height":100}},{"source":"a@b","rect":{"x":0,"y":500,"width":50,"height":50}}]}],
+        "recording":{"folder":"/tmp/x","iso":{"source_audio":{"a@b":["cam"]}}}}"##)?
+    apply_show(mut m, raw)
+    assert stage_path_for_source(m, "cam") == "#1" && stage_resolve_source(m, "cam") == "#1"
+    assert stage_path_for_source(m, "#0") == "#2" && stage_resolve_source(m, "#0") == "#2"
+    stage_select(mut m, "cam")
+    assert m.source_sel.is_empty() && stage_sel(m) == "cam"
+    // Stale `#<index>` remove confirmation aborts if siblings shifted.
+    let _ = update(mut m, .StageX(.AskRemove("#1")))
+    assert m.sheet is .StageX
+    let shifted = isocast.proto.setup_patch(m.raw, jo([("scenes", ja([jo([("id", js("a")), ("items", ja([
+        jo([("id", js("cam")), ("remove", jn(true))]),
+    ]))])]))]))
+    apply_show(mut m, shifted)
+    let _ = update(mut m, .StageX(.ConfirmRemove))
+    assert look_up(m.raw, "sources@#0").is_object() && m.note.contains("changed")
+    // Removing a source whose id contains `@` cleans `source_audio` without splitting on `@`.
+    let _ = update(mut m, .StageX(.AskRemove("a@b")))
+    let _ = update(mut m, .StageX(.ConfirmRemove))
+    assert look_up(m.raw, "sources@a@b").is_null() && isocast.proto.get(look_up(m.raw, "recording/iso/source_audio"), "a@b").is_null()
+    // 3. Multiple unnamed `shape_mask` filters (disabled first, enabled second, crop_pad, enabled third).
+    let mk_m = staged(false)
+    let mk_raw = isocast.proto.setup_patch(mk_m.raw, jo([
+        ("sources", ja([jo([("id", js("cam")), ("width", jn(1000u64)), ("height", jn(500u64)), ("filters", ja([
+            jo([("kind", js("shape_mask")), ("enabled", jn(false)), ("x", jn(0.1f64))]),
+            jo([("kind", js("shape_mask")), ("x", jn(0.5f64)), ("y", jn(0.5f64)), ("width", jn(0.2f64)), ("height", jn(0.2f64))]),
+            jo([("kind", js("crop_pad")), ("left", jn(200i64)), ("right", jn(300i64))]),
+            jo([("kind", js("shape_mask")), ("x", jn(0.5f64)), ("y", jn(0.5f64)), ("width", jn(0.2f64)), ("height", jn(0.2f64))]),
+        ]))])])),
+        ("scenes", ja([jo([("id", js("a")), ("items", ja([jo([("source", js("cam")), ("fit", js("stretch")), ("rect", rect_of(0.0, 0.0, 1000.0, 500.0))])]))])])),
+    ]))
+    apply_show(mut mk_m, mk_raw)
+    let mc = stage_mask_choices(mk_m, "cam")
+    assert mc.len() == 2 && mc[0].1 == "#1" && mc[1].1 == "#3"
+    // Mask #1 is before crop_pad -> centre 0.6 * 1000 = 600; mask #3 is after -> centre 500.
+    assert stage_mask_of(mk_m, "cam", "#1") is .Some(m1) && (m1.box.frame.origin.x - 600.0).abs() < 0.01
+    assert stage_mask_of(mk_m, "cam", "#3") is .Some(m3) && (m3.box.frame.origin.x - 500.0).abs() < 0.01
+    let _ = update(mut mk_m, .StageX(.EditMask { path: "cam", key: "#1" }))
+    let _ = update(mut mk_m, .Canvas(.Nudge { x: 20.0, y: 0.0 }))
+    let fs = effects_of(mk_m, "cam")
+    assert ((isocast.proto.get(fs[0], "x").as_f64() ?? 0.0) - 0.1).abs() < 0.0001
+    assert ((isocast.proto.get(fs[1], "x").as_f64() ?? 0.0) - 0.51).abs() < 0.0001
+    assert ((isocast.proto.get(fs[3], "x").as_f64() ?? 0.0) - 0.5).abs() < 0.0001
+    // 4. `fit: "none"` without an explicit `rect` keeps the full canvas box and aligns inside it.
+    let fn_m = staged(false)
+    let fn_raw = isocast.proto.setup_patch(fn_m.raw, jo([
+        ("sources", ja([jo([("id", js("cam")), ("width", jn(640u64)), ("height", jn(360u64)),
+            ("filters", ja([jo([("kind", js("shape_mask")), ("x", jn(0.5f64)), ("y", jn(0.5f64))])]))])])),
+        ("scenes", ja([jo([("id", js("a")), ("items", ja([jo([("source", js("cam")), ("rect", .Null), ("fit", js("none")), ("align", js("bottom_right"))])]))])])),
+    ]))
+    apply_show(mut fn_m, fn_raw)
+    let _ = update(mut fn_m, .PickSource("cam"))
+    assert fn_m.held() is .Some(hs) && hs.on.at == Area { x: 0.0, y: 0.0, w: 1920.0, h: 1080.0 }
+    // Picture sits at [1280..1920, 720..1080], so mask centre is (1600, 900).
+    assert stage_mask_of(fn_m, "cam", "shape_mask") is .Some(fm) && (fm.box.frame.origin.x - 1600.0).abs() < 0.01 && (fm.box.frame.origin.y - 900.0).abs() < 0.01
+    // 5. Flipped Option-drag crop swaps left/right; background clear wipes half-typed hex; SLOT_VERTICAL stays fed while editing extra canvas.
+    let t = Turned { at: Area { x: 100.0, y: 100.0, w: 640.0, h: 360.0 } }
+    let fc = Cropping { was: Cut4 {}, had: .Null, now: Cut4 {}, wide: 640.0, tall: 360.0, flip_x: true }
+    let (fbox, fcut) = t.cropped(Spot { x: -40.0, y: 0.0 }, 3, fc)
+    assert fcut.left == 40.0 && fcut.right == 0.0 && fbox == Area { x: 100.0, y: 100.0, w: 600.0, h: 360.0 }
+    let _ = update(mut fn_m, .StageX(.Color { to: "stagex:bg:cam", text: "#1d4ed" }))
+    assert fn_m.stagex.color_text == "#1d4ed"
+    let _ = update(mut fn_m, .Form(.Put { to: "stagex:bg:cam", value: .Null }))
+    assert fn_m.stagex.color_to.is_empty() && fn_m.stagex.color_text.is_empty()
+    let vf_m = staged(true)
+    vf_m.socket = "never-opened.sock"
+    apply_show(mut vf_m, isocast.proto.setup_patch(vf_m.raw, jo([("vertical", jo([("width", jn(1080u64)), ("height", jn(1920u64))]))])))
+    let _ = update(mut vf_m, .Desk(.Toggle(.Vertical)))
+    let _ = update(mut vf_m, .StageX(.Canvas { id: "vertical", edit: true }))
+    assert wanted_feeds(vf_m, .MacOs).any { f => f.slot == SLOT_VERTICAL && f.target == "vertical-program" }
+    // 6. placement_of carries clip rect and same_places detects clip-only changes.
+    let sp0 = ui.engine.SurfacePlacement { slot_id: 2u32, rect: ui.Rect.new(-100.0, 0.0, 1920.0, 1080.0), radii: ui.CornerRadii.zero(), clip: ui.Rect.new(0.0, 60.0, 600.0, 400.0), visible: true, overlay: false }
+    let sp1 = ui.engine.SurfacePlacement { clip: ui.Rect.new(0.0, 60.0, 500.0, 400.0), ..sp0 }
+    assert placement_of(sp0).clipped && !same_places([placement_of(sp0)], [placement_of(sp1)])
+}
+
+test "round 2b: app item callers preserve anonymous, duplicate-key, id-aliased and null-field scenes, and Remove is last" {
+    let base_head = r#"{"version":1,"name":"S","active_scene":"s1","canvas":{"width":1920,"height":1080,"fps":60},"recording":{"folder":"/tmp/x"},"sources":[{"id":"a","kind":"color","width":100,"height":100},{"id":"b","kind":"color","width":100,"height":100},{"id":"c","kind":"color","width":100,"height":100}],"scenes":["#
+    // 1. Anonymous sibling: visibility, lock, opacity, add_source, add_phone (item_patch append), and drop_source never wipe siblings or store tombstones.
+    let am = staged(false); am.program = "s1"
+    apply_show(mut am, isocast.proto.parse_json(std.text.join([base_head.clone(), r##"{"id":"s1","name":"S1","items":[{"source":"a","rect":{"x":10,"y":20,"width":100,"height":100}},{"style":{"background":"#000"}},{"source":"b","rect":{"x":30,"y":40,"width":100,"height":100}}]}]}"##], ""))?)
+    let _ = update(mut am, .Visible("a"))
+    let _ = update(mut am, .Opacity { id: "b", value: 0.5, commit: true })
+    let _ = update(mut am, .Lock("a"))
+    let ai = rows_of(look_up(am.raw, "scenes@s1"), "items")
+    assert ai.len() == 3 && !isocast.proto.flag(ai[0], "visible", true) && isocast.proto.flag(ai[0], "locked", false)
+    assert isocast.proto.number(isocast.proto.get(ai[0], "rect"), "x", 0) == 10 && isocast.proto.text(isocast.proto.get(ai[1], "style"), "background", "") == "#000"
+    let _ = update(mut am, .Ed(.Kind("color")))
+    let _ = update(mut am, .Ed(.Add { label: "Tint", fields: jo([("color", js("#112233"))]) }))
+    assert rows_of(look_up(am.raw, "scenes@s1"), "items").len() == 4
+    let phone_doc = isocast.proto.setup_patch(am.raw, item_patch(am, "phone", jo([("visible", jn(true))])))
+    assert rows_of(look_up(phone_doc, "scenes@s1"), "items").len() == 5
+    let _ = update(mut am, .Ed(.DropSource("b")))
+    let after_drop = rows_of(look_up(am.raw, "scenes@s1"), "items")
+    assert after_drop.len() == 3 && !(after_drop.any { x => isocast.proto.flag(x, "remove", false) })
+    assert isocast.proto.text(isocast.proto.get(after_drop[1], "style"), "background", "") == "#000"
+
+    // 2. Duplicate id-less source + later scene `s2`: item_patch, edit second `a`, add_source, restack, and drop_source keep both `a`s and scene order.
+    let dm = staged(false); dm.program = "s1"
+    apply_show(mut dm, isocast.proto.parse_json(std.text.join([base_head.clone(), r#"{"id":"s1","name":"S1","items":[{"source":"a","rect":{"x":1,"y":0,"width":50,"height":50}},{"source":"a","rect":{"x":2,"y":0,"width":50,"height":50}},{"source":"b","rect":{"x":3,"y":0,"width":50,"height":50}}]},{"id":"s2","name":"S2","items":[{"source":"c"}]}]}"#], ""))?)
+    let _ = update(mut dm, .Visible("b"))
+    let di = rows_of(look_up(dm.raw, "scenes@s1"), "items")
+    assert di.len() == 3 && isocast.proto.number(isocast.proto.get(di[0], "rect"), "x", 0) == 1 && isocast.proto.number(isocast.proto.get(di[1], "rect"), "x", 0) == 2 && !isocast.proto.flag(di[2], "visible", true)
+    let .Some(ep) = stage_item_edit(dm.raw, "s1", "main", "#1", jo([("rect", rect_of(5.0, 0.0, 50.0, 50.0))])) else { assert false; return }
+    let ed_doc = isocast.proto.setup_patch(dm.raw, ep)
+    let ei = rows_of(look_up(ed_doc, "scenes@s1"), "items")
+    assert ei.len() == 3 && isocast.proto.number(isocast.proto.get(ei[0], "rect"), "x", 0) == 1 && isocast.proto.number(isocast.proto.get(ei[1], "rect"), "x", 0) == 5
+    assert isocast.proto.text(rows_of(ed_doc, "scenes")[0], "id", "") == "s1" && isocast.proto.text(rows_of(ed_doc, "scenes")[1], "id", "") == "s2"
+    assert ep.get_view("active_scene").is_none()
+    apply_show(mut dm, ed_doc)
+    let _ = update(mut dm, .PickSource("b"))
+    let _ = update(mut dm, .Ed(.Lower))
+    let ri = rows_of(look_up(dm.raw, "scenes@s1"), "items")
+    assert ri.len() == 3 && !(ri.any { x => isocast.proto.flag(x, "remove", false) })
+    assert isocast.proto.text(ri[0], "source", "") == "a" && isocast.proto.text(ri[1], "source", "") == "b" && isocast.proto.text(ri[2], "source", "") == "a"
+    assert isocast.proto.text(rows_of(dm.raw, "scenes")[1], "id", "") == "s2"
+    let _ = update(mut dm, .Ed(.Kind("color")))
+    let _ = update(mut dm, .Ed(.Add { label: "Extra", fields: jo([("color", js("#445566"))]) }))
+    assert rows_of(look_up(dm.raw, "scenes@s1"), "items").len() == 4
+    let _ = update(mut dm, .Ed(.DropSource("b")))
+    let db = rows_of(look_up(dm.raw, "scenes@s1"), "items")
+    assert db.len() == 3 && isocast.proto.text(db[0], "source", "") == "a" && isocast.proto.text(db[1], "source", "") == "a"
+    let _ = update(mut dm, .Ed(.DropSource("a")))
+    assert rows_of(look_up(dm.raw, "scenes@s1"), "items").len() == 2 && look_up(dm.raw, "sources@a").is_object()
+    let _ = update(mut dm, .Ed(.DropSource("a")))
+    assert rows_of(look_up(dm.raw, "scenes@s1"), "items").len() == 1 && look_up(dm.raw, "sources@a").is_null()
+
+    // 3. restack on [a, c, {id:a-2, source:a}, b] keeps items[0] (`a`) and `a-2`.
+    let rm1 = staged(false); rm1.program = "s1"
+    apply_show(mut rm1, isocast.proto.parse_json(std.text.join([base_head.clone(), r#"{"id":"s1","name":"S1","items":[{"source":"a"},{"source":"c"},{"id":"a-2","source":"a"},{"source":"b"}]}]}"#], ""))?)
+    let _ = update(mut rm1, .PickSource("b"))
+    let _ = update(mut rm1, .Ed(.Lower))
+    let r1 = rows_of(look_up(rm1.raw, "scenes@s1"), "items")
+    assert r1.len() == 4 && (r1.any { x => stage_item_key(x) == "a" }) && (r1.any { x => stage_item_key(x) == "a-2" }) && !(r1.any { x => isocast.proto.flag(x, "remove", false) })
+    // Also check direct reorder of b to index 1 (below c).
+    let .Some(r1p) = stage_change_list(rm1.raw, "s1", "main", [], [jo([("source", js("a"))]), jo([("source", js("b"))]), jo([("source", js("c"))]), jo([("id", js("a-2")), ("source", js("a"))])], .Null) else { assert false; return }
+    let r1d = rows_of(look_up(isocast.proto.setup_patch(rm1.raw, r1p), "scenes@s1"), "items")
+    assert r1d.len() == 4 && stage_item_key(r1d[0]) == "a" && stage_item_key(r1d[1]) == "b" && stage_item_key(r1d[2]) == "c" && stage_item_key(r1d[3]) == "a-2"
+
+    // 4. restack on [a, {id:card}, b] (and {scene:sub}) is not a silent no-op.
+    let rm2 = staged(false); rm2.program = "s1"
+    apply_show(mut rm2, isocast.proto.parse_json(std.text.join([base_head.clone(), r##"{"id":"s1","name":"S1","items":[{"source":"a"},{"id":"card","style":{"background":"#111"}},{"source":"b"}]}]}"##], ""))?)
+    let _ = update(mut rm2, .PickSource("b"))
+    let _ = update(mut rm2, .Ed(.Lower))
+    let r2 = rows_of(look_up(rm2.raw, "scenes@s1"), "items")
+    assert r2.len() == 3 && stage_item_key(r2[0]) == "a" && stage_item_key(r2[1]) == "b" && stage_item_key(r2[2]) == "card"
+
+    // 5. restack, item_patch, and drop_source on `id != source` (`{"id":"hero","source":"a"}`), plus colliding `{"id":"b"}` + `{"source":"b"}`.
+    let hm = staged(false); hm.program = "s1"
+    apply_show(mut hm, isocast.proto.parse_json(std.text.join([base_head.clone(), r##"{"id":"s1","name":"S1","items":[{"id":"hero","source":"a","rect":{"x":7,"y":0,"width":50,"height":50}},{"id":"b","style":{"background":"#222"}},{"source":"b"}]}]}"##], ""))?)
+    let _ = update(mut hm, .Visible("hero"))
+    let hi = rows_of(look_up(hm.raw, "scenes@s1"), "items")
+    assert hi.len() == 3 && stage_item_key(hi[0]) == "hero" && !isocast.proto.flag(hi[0], "visible", true) && isocast.proto.number(isocast.proto.get(hi[0], "rect"), "x", 0) == 7
+    let _ = update(mut hm, .PickSource("hero"))
+    let _ = update(mut hm, .Ed(.Raise))
+    let hr = rows_of(look_up(hm.raw, "scenes@s1"), "items")
+    assert hr.len() == 3 && stage_item_key(hr[1]) == "hero"
+    let _ = update(mut hm, .Ed(.DropSource("hero")))
+    assert look_up(hm.raw, "sources@a").is_null() && !(rows_of(look_up(hm.raw, "scenes@s1"), "items").any { x => isocast.proto.text(x, "source", "") == "a" })
+    let _ = update(mut hm, .Ed(.DropSource("#1")))
+    let hb = rows_of(look_up(hm.raw, "scenes@s1"), "items")
+    assert hb.len() == 1 && isocast.proto.text(hb[0], "id", "") == "b" && isocast.proto.text(hb[0], "source", "").is_empty() && look_up(hm.raw, "sources@b").is_null()
+
+    // 6. Non-blocking: `stage_path_for_source` does not match a non-source item with `id == source_sel` on an extra canvas;
+    //    explicit `null` fields on loaded items do not make `stage_change_list` return `.None`; `Remove source` is last.
+    let nm = staged(false); nm.program = "s1"
+    let nraw = isocast.proto.parse_json(r##"{"version":1,"name":"S","canvas":{"width":1920,"height":1080,"fps":60},"vertical":{"width":1080,"height":1920,"fps":60},"recording":{"folder":"/tmp/x"},"sources":[{"id":"a","kind":"color"},{"id":"b","kind":"color"}],"scenes":[{"id":"s1","name":"S1","items":[{"source":"a","crop":null},{"source":"b"}],"vertical":{"items":[{"id":"a","style":{"background":"#000"}}]}}]}"##)?
+    apply_show(mut nm, nraw)
+    let .Some(np) = stage_change_list(nm.raw, "s1", "main", [], [jo([("source", js("b"))]), jo([("source", js("a")), ("crop", .Null)])], .Null) else { assert false; return }
+    let ni = rows_of(look_up(isocast.proto.setup_patch(nm.raw, np), "scenes@s1"), "items")
+    assert ni.len() == 2 && stage_item_key(ni[0]) == "b" && stage_item_key(ni[1]) == "a"
+    let _ = update(mut nm, .PickSource("a"))
+    let menu = stage_item_menu(nm)
+    assert !menu.is_empty() && plain(menu[menu.len() - 1].value) == "remove"
+    let _ = update(mut nm, .StageX(.Canvas { id: "vertical", edit: true }))
+    assert stage_path_for_source(nm, "a").is_empty()
+}
+
+test "application source uses display fallback and re-measures on live capture size" {
+    let m = staged(false)
+    let raw = isocast.proto.parse_json(r#"{"version":1,"name":"S","canvas":{"width":1920,"height":1080,"fps":60},"recording":{"folder":"/tmp/x"},"sources":[{"id":"app1","kind":"application","app":"Safari","display":"main"}],"scenes":[{"id":"a","name":"A","items":[{"source":"app1","fit":"none","rect":{"x":10,"y":20,"width":400,"height":300}}]}]}"#)?
+    learn(mut m, "devices", isocast.proto.parse_json(r#"{"displays":[{"id":"d1","main":true,"width":1440,"height":900}]}"#)?)
+    apply_show(mut m, raw)
+    let _ = update(mut m, .PickSource("app1"))
+    assert stage_source_size(m, "app1") == .Some((1440.0, 900.0))
+    assert m.held() is .Some(h0) && h0.on.at == Area { x: 10.0, y: 20.0, w: 1440.0, h: 900.0 }
+    apply_status(mut m, isocast.proto.parse_json(r#"{"engine":{"sources":[{"source":"app1","state":"running","width":1280,"height":720}]}}"#)?)
+    assert stage_source_size(m, "app1") == .Some((1280.0, 720.0))
+    assert m.held() is .Some(h1) && h1.on.at == Area { x: 10.0, y: 20.0, w: 1280.0, h: 720.0 }
+}

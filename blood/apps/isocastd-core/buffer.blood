@@ -45,11 +45,11 @@ priv fn buffer_packet(mut buf: Buffer, item: Sample, data: [u8], fps: u32) {
     if item.audio { buf.audio_end = pts+duration } else { buf.video_end = pts+duration }
 }
 
-priv fn mux_replay(buf: Buffer, plan: replay.SavePlan, header: [u8], setup: isocast.proto.Setup)
-    -> std.json.Value needs { Host, mediaio.Storage, std.sys.Fs } fails { Fault } {
+priv fn mux_replay(buf: Buffer, plan: replay.SavePlan, header: [u8], setup: isocast.proto.Setup,
+    pin: mediaio.DirPin, canon_dir: str, person: bool)
+    -> std.json.Value needs { Host, mediaio.Storage } fails { Fault } {
     let dir = setup.recording.folder
     if dir.is_empty() || header.is_empty() { fail fault("replay: missing recording folder or H.264 configuration") }
-    std.sys.Fs.make_dir_all(dir) ?? fail fault("replay: cannot create folder")
     let name = "Replay-${Host.wall()}-${plan.save_id}.mp4"
     let temp = ".$name.partial"
     let path = "$dir/$name"
@@ -59,7 +59,9 @@ priv fn mux_replay(buf: Buffer, plan: replay.SavePlan, header: [u8], setup: isoc
         width: rw, height: rh, fps }
     let a = plan.packets.find_index { p => p.track == 1 } ?? fail fault("replay: no complete audio yet")
     let lead = std.num.max(0i64, -plan.packets[a].pts)/2940
-    let target = sink(dir, fmt, lead.to_u32(), header, .H264)
+    let target = sink(canon_dir, fmt, lead.to_u32(), header, .H264)
+    target.dir_pin = pin
+    target.local_path = person && !pin.is_active()
     defer close_sink(move target)
     let end = std.num.min(buf.audio_end, plan.end_pts)-plan.start_pts
     if end <= 0 { fail fault("replay: waiting for audio") }
@@ -89,8 +91,17 @@ priv fn mux_replay(buf: Buffer, plan: replay.SavePlan, header: [u8], setup: isoc
     if plan.tainted(buf.ring) { fail fault("replay: privacy generation changed") }
     let .Some(fd) = target.file.take() else { fail fault("replay: empty output") }
     let size = mediaio.Storage.size(fd) ?? 0
-    mediaio.Storage.close(move fd) ?? fail fault("replay: close")
-    if !Host.publish("$dir/$temp", path) { fail fault("replay: cannot publish file") }
+    if pin.is_active() {
+        let root_dir = match try mediaio.Storage.open_pinned_dir(pin) {
+            .Ok(d) => move d,
+            .Err(_) => { mediaio.Storage.close(move fd) ?? (); fail fault("replay: cannot open folder") },
+        }
+        defer { mediaio.Storage.close_dir(move root_dir) ?? () }
+        mediaio.Storage.publish_file_at(root_dir, move fd, temp, name, person) ?? fail fault("replay: cannot publish file")
+    } else {
+        mediaio.Storage.close(move fd) ?? fail fault("replay: close")
+        if !Host.publish("$canon_dir/$temp", "$canon_dir/$name") { fail fault("replay: cannot publish file") }
+    }
     let frames = target.mux.frames
     let dur = frames.to_f64()/fps.to_f64()
     let saved = std.json.object()
@@ -104,11 +115,12 @@ priv fn mux_replay(buf: Buffer, plan: replay.SavePlan, header: [u8], setup: isoc
     saved.finish()
 }
 
-priv fn save_replay(mut buf: Buffer, header: [u8], setup: isocast.proto.Setup) -> std.json.Value
-    needs { Host, mediaio.Storage, std.sys.Fs } fails { isocast.proto.RpcError } {
+priv fn save_replay(mut buf: Buffer, header: [u8], setup: isocast.proto.Setup,
+    pin: mediaio.DirPin, canon_dir: str, person: bool) -> std.json.Value
+    needs { Host, mediaio.Storage } fails { isocast.proto.RpcError } {
     let ticks = buf.seconds.to_i64()*mediatime.TICKS_PER_SEC.to_i64()+std.num.max(0i64, buf.video_end-buf.audio_end)
     let plan = buf.ring.snapshot(.Some(ticks)) ?? fail isocast.proto.invalid("replay: waiting for first keyframe")
-    let result = try mux_replay(buf, plan, header, setup)
+    let result = try mux_replay(buf, plan, header, setup, pin, canon_dir, person)
     for token in buf.ring.finish_save(plan.save_id) { let _ = buf.payload.remove(token.bits()) }
     let value = match result { .Ok(v) => v, .Err(e) => fail isocast.proto.invalid(e.message) }
     buf.saves += 1
@@ -124,6 +136,12 @@ priv fn replay_bytes(cfg: std.json.Value) -> u64 fails { isocast.proto.RpcError 
 
 priv fn replay_rpc(mut s: Server, name: str, p: std.json.Value) -> std.json.Value
     needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    replay_rpc_for(mut s, false, name, p)?
+}
+
+priv fn replay_rpc_for(mut s: Server, person: bool, name: str, p: std.json.Value) -> std.json.Value
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let started_now = false
     if name == "replay_start" && s.buffer.is_none() {
         let cfg = isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "recording"), "replay")
         let max_bytes = replay_bytes(cfg)?
@@ -142,15 +160,36 @@ priv fn replay_rpc(mut s: Server, name: str, p: std.json.Value) -> std.json.Valu
         s.engine_retry_at = 0
         s.engine_retry_step = 0
         s.engine_warned = ""
+        started_now = true
     }
     if name == "replay_save" {
+        if s.buffer.is_none() { fail isocast.proto.invalid("replay buffer isn't running") }
+        let dir = s.ctl.setup.recording.folder.clone()
+        if dir.is_empty() {
+            fail isocast.proto.invalid("replay: missing recording folder or H.264 configuration")
+        }
+        let (canon_dir, pin) = match try open_replay_root_handle(mut s, person, dir) {
+            .Ok((c, root_dir)) => {
+                defer { mediaio.Storage.close_dir(move root_dir) ?? () }
+                let rp = mediaio.Storage.pin_dir(root_dir) ?? fail isocast.proto.invalid("replay: cannot pin folder")
+                (c, rp)
+            },
+            .Err(e) => {
+                if person && is_local_unlistable_dir(s, dir) is .Some(c) { (c, mediaio.DirPin.none()) }
+                else { fail e }
+            },
+        }
+        defer unpin_if_active(pin)
         let .Some(buf) = s.buffer.take() else { fail isocast.proto.invalid("replay buffer isn't running") }
-        let result = try save_replay(mut buf, s.header, s.ctl.setup)
+        let result = try save_replay(mut buf, s.header, s.ctl.setup, pin, canon_dir, person)
         s.buffer = .Some(buf)
-        return result?
+        let saved = result?
+        emit_replay_saved(mut s, saved)
+        return saved
     }
     let canvas = isocast.proto.text(p, "canvas", "main")
     if name == "replay_stop" {
+        let was_on = s.buffer.is_some() || s.demand.replaying
         let saves = if s.buffer is .Some(buf) { buf.saves } else { 0u64 }
         let last_saved = if s.buffer is .Some(buf) { buf.last_saved.clone() } else { std.json.Value.Null }
         s.buffer = .None
@@ -158,9 +197,12 @@ priv fn replay_rpc(mut s: Server, name: str, p: std.json.Value) -> std.json.Valu
         let st = build_replay_status(s, canvas)
         st = put_field(st, "saves", isocast.proto.value(saves))
         if !last_saved.is_null() { st = put_field(st, "last_saved", last_saved) }
+        if was_on { emit_replay_status(mut s, st) }
         return st
     }
-    build_replay_status(s, canvas)
+    let st = build_replay_status(s, canvas)
+    if started_now { emit_replay_status(mut s, st) }
+    st
 }
 
 test "replay budget is binary MB, bounded before multiplication" {

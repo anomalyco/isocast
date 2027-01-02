@@ -1,0 +1,271 @@
+namespace isocastd_core
+
+// Methods this feature answers, separated by ", ".
+priv const PREFS_METHODS: str = "plugin_inspect"
+priv struct PrefsX { note: str = "" }
+
+/// A blank scene collection matching Rust's `Collection::blank`: one empty scene
+/// on the active canvas dimensions, with a 300 ms fade transition and no sources.
+priv fn prefs_blank_collection(name: str, width: u32, height: u32) -> std.json.Value {
+    let w = if width == 0 { 1920u32 } else { width }
+    let h = if height == 0 { 1080u32 } else { height }
+    let scene = isocast.proto.object([
+        ("id", isocast.proto.string("scene")),
+        ("name", isocast.proto.string("Scene")),
+        ("items", isocast.proto.array([])),
+    ])
+    let transition = isocast.proto.object([
+        ("kind", isocast.proto.string("fade")),
+        ("duration_ms", isocast.proto.value(300u64)),
+    ])
+    let recording = isocast.proto.object([
+        ("program", isocast.proto.object([("audio", isocast.proto.array([]))])),
+        ("iso", isocast.proto.object([("sources", isocast.proto.array([]))])),
+    ])
+    isocast.proto.object([
+        ("version", isocast.proto.value(1u64)),
+        ("name", isocast.proto.string(name)),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(w)), ("height", isocast.proto.value(h))])),
+        ("sources", isocast.proto.array([])),
+        ("scenes", isocast.proto.array([scene])),
+        ("transition", transition),
+        ("recording", recording),
+    ])
+}
+
+/// Conservative starting frame rate matching Rust's `init::starting_fps`.
+priv fn prefs_starting_fps(s: Server) -> u64 {
+    let info = if s.machine_cache.is_object() { s.machine_cache.clone() } else { s.ctl.snapshot.machine_info.clone() }
+    let mem = isocast.proto.get(info, "memory_gb").as_f64() ?? 0.0
+    let cores = isocast.proto.number(info, "cores", 0)
+    if (mem > 0.0 && mem <= 8.0) || (cores > 0 && cores <= 8) { 30u64 } else { 60u64 }
+}
+
+/// A starter profile matching Rust's `Profile::starter`: default encoder and
+/// folder, no stream, and empty hotkeys. Restricted callers stay pinned to the
+/// configured recording folder so creating a profile never grants new file access.
+priv fn prefs_starter_profile(s: Server, caller: isocast.proto.Caller, name: str) -> std.json.Value {
+    let default_folder = if !s.cfg.home.is_empty() {
+        if s.cfg.os == "macos" { "${s.cfg.home}/Movies/Isocast" } else { "${s.cfg.home}/Videos/Isocast" }
+    } else if !s.ctl.setup.recording.folder.is_empty() {
+        s.ctl.setup.recording.folder.clone()
+    } else if s.cfg.os == "macos" { "~/Movies/Isocast" } else { "~/Videos/Isocast" }
+    let folder = if !(caller is .LocalPerson { .. }) && !s.ctl.setup.recording.folder.is_empty() {
+        s.ctl.setup.recording.folder.clone()
+    } else { default_folder }
+    let codec = if s.cfg.os == "linux" { "h264" } else { "hevc" }
+    let encoder = isocast.proto.object([
+        ("codec", isocast.proto.string(codec)),
+        ("quality", isocast.proto.string("high")),
+        ("container", isocast.proto.string("mov")),
+        ("bit_depth", isocast.proto.value(8u64)),
+    ])
+    let program = isocast.proto.object([
+        ("enabled", isocast.proto.value(true)),
+        ("filename", isocast.proto.string("{date} {time}")),
+        ("encoder", encoder),
+    ])
+    let recording = isocast.proto.object([
+        ("folder", isocast.proto.string(folder)),
+        ("keep_free_gb", isocast.proto.value(1u64)),
+        ("program", program),
+        ("iso", isocast.proto.object([("enabled", isocast.proto.value(true))])),
+    ])
+    isocast.proto.object([
+        ("version", isocast.proto.value(1u64)),
+        ("name", isocast.proto.string(name)),
+        ("canvas", isocast.proto.object([("fps", isocast.proto.value(prefs_starting_fps(s)))])),
+        ("recording", recording),
+        ("hotkeys", isocast.proto.object([])),
+    ])
+}
+
+/// Drop collection-scoped references (cover, virtual_camera, keyframes, and
+/// per-collection recording routing) before merging an imported collection so
+/// stale scene or source ids from the previous collection cannot fail validation.
+priv fn prefs_clear_collection_fields(doc: std.json.Value) -> std.json.Value {
+    let out = doc.clone()
+    for k in ["vertical", "canvases", "sources", "scenes", "transition_presets", "cover", "virtual_camera", "keyframes", "display_outputs"] {
+        out = assigned(out, k, .Null)
+    }
+    let rec = isocast.proto.get(out, "recording")
+    if rec.is_object() {
+        for group in ["program", "iso"] {
+            let g = isocast.proto.get(rec, group)
+            if !g.is_object() { continue }
+            for key in ["audio", "sources", "source_audio"] {
+                if !isocast.proto.get(g, key).is_null() { g = assigned(g, key, .Null) }
+            }
+            rec = assigned(rec, group, g)
+        }
+        out = assigned(out, "recording", rec)
+    }
+    out
+}
+priv fn prefs_missing(path: str, label: str) -> bool needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    !(std.sys.Fs.exists(path) ?? fail isocast.proto.invalid("$label: cannot check existing file"))
+}
+
+/// Persist the outgoing entry on a fresh library before switching away from it,
+/// so switching back never fails with a missing file. When leaving a collection,
+/// also persist the active profile if missing so extra-canvas outputs (fps,
+/// recording, stream) are not stripped when switching back.
+priv fn prefs_preserve_outgoing(dir: str, kind: isocast.library.Kind, old: str, prev_raw: std.json.Value, prof_id: str, prof_name: str)
+    needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    if kind == .Collection {
+        let path = "$dir/collections/$old.toml"
+        if prefs_missing(path, "collection")? {
+            atomic(path, collection_text(prev_raw)) ?? fail isocast.proto.invalid("collection: write failed")
+        }
+        if !prof_id.is_empty() {
+            let ppath = "$dir/profiles/$prof_id.json"
+            if prefs_missing(ppath, "profile")? {
+                let prof = assigned(part(prev_raw, true), "name", isocast.proto.string(prof_name))
+                atomic(ppath, prof.encode()) ?? fail isocast.proto.invalid("profile: cannot write $prof_id.json")
+            }
+        }
+    } else {
+        let path = "$dir/profiles/$old.json"
+        if prefs_missing(path, "profile")? {
+            let prof = assigned(part(prev_raw, true), "name", isocast.proto.string(prof_name))
+            atomic(path, prof.encode()) ?? fail isocast.proto.invalid("profile: cannot write $old.json")
+        }
+    }
+}
+
+priv fn prefs_plugin_inspect(s: Server, caller: isocast.proto.Caller, p: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    if !(caller is .LocalPerson { .. }) {
+        fail isocast.proto.denied("plugin_inspect: requires a local person in Isocast or the CLI")
+    }
+    let .Object { keys, values } = p else { fail isocast.proto.invalid("params: expected an object with path") }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if k != "path" { fail isocast.proto.invalid("params.$k: accepted fields [\"path\"]") }
+        if !values.get(i).is_str() { fail isocast.proto.invalid("params.path: expected a string") }
+    }
+    let path = isocast.proto.text(p, "path", "")
+    if !std.path.is_abs_in(std.path.host_flavor(), path) || path.contains("\u{0}") || isocast.library.has_traversal(path) {
+        fail isocast.proto.invalid("path: expected an absolute plugin directory without traversal")
+    }
+    let ext = manifest_at(path)?
+    let m = ext.manifest
+    let installed = s.extensions.any { item => item.manifest.id == m.id }
+    isocast.proto.object([
+        ("id", isocast.proto.string(m.id)),
+        ("name", isocast.proto.string(m.name)),
+        ("version", isocast.proto.string(m.version)),
+        ("description", isocast.proto.string(m.description)),
+        ("api", isocast.proto.value(m.api)),
+        ("path", isocast.proto.string(path)),
+        ("grant", grant_for(ext)),
+        ("already_installed", isocast.proto.value(installed)),
+        ("has_process", isocast.proto.value(m.process.is_some())),
+        ("audio_filters", isocast.proto.value(ext.filters.len())),
+    ])
+}
+
+priv fn prefs_rpc(mut s: Server, mut _io: reactor.Loop, mut _out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    -> std.json.Value needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    match req.method {
+        "plugin_inspect" => prefs_plugin_inspect(s, caller, req.params)?,
+        _ => fail unavailable("${req.method}: unavailable"),
+    }
+}
+priv fn prefs_pump(mut _s: Server, mut _io: reactor.Loop) { () }
+// Milliseconds until the next pump is due, or -1.
+priv fn prefs_wait(_s: Server) -> i32 { -1 }
+priv fn prefs_status(_s: Server, mut _out: std.json.ObjectBuilder) { () }
+
+test "library_create without copy_of makes a blank collection or starter profile without copying grants" {
+    provide { std.sys.MemFs, mediaio.Sim } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Live","canvas":{"width":1280,"height":720,"fps":50},"sources":[{"id":"web","kind":"browser","file":"/overlay.html"},{"id":"tone","kind":"tone"}],"scenes":[{"id":"desk","items":[{"source":"web"}]}],"recording":{"folder":"/takes","program":{"audio":["tone"],"encoder":{"codec":"h264","container":"mp4"}},"iso":{"enabled":true,"sources":["web"]}},"stream":{"service":"twitch","video_bitrate_kbps":4500},"hotkeys":{"panic":{"keys":"f13","action":"cover.on"}}}"#)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "helper" }
+        for d in ["/book/collections", "/book/profiles", "/takes"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.Fs.write("/overlay.html", [])?
+        let _ = set_browser_file(mut s.page_files, "default", browser_file_key("default", isocast.proto.items(isocast.proto.get(setup.raw, "sources"))[0]), true)
+
+        // Blank collection: no sources, one empty Scene, 300 ms fade, keeps active canvas size and profile, no copied browser grants.
+        let _ = library(mut s, mut out, person, "library_create", isocast.proto.parse_json(r#"{"kind":"collection","name":"Blank"}"#)?)?
+        let raw_col = std.text.from_utf8_slice(mediaio.SimControl.crash_snapshot("/book/collections/blank.toml", [])?) ?? ""
+        let parsed_col = std.json.Value.parse(toml.encode_json(toml.parse(raw_col)?, false))?
+        assert isocast.proto.text(parsed_col, "name", "") == "Blank"
+        assert isocast.proto.items(isocast.proto.get(parsed_col, "sources")).is_empty()
+        let scenes = isocast.proto.items(isocast.proto.get(parsed_col, "scenes"))
+        assert scenes.len() == 1 && isocast.proto.text(scenes[0], "id", "") == "scene" && isocast.proto.text(scenes[0], "name", "") == "Scene"
+        assert isocast.proto.items(isocast.proto.get(scenes[0], "items")).is_empty()
+        assert isocast.proto.number(isocast.proto.get(parsed_col, "canvas"), "width", 0) == 1280
+        assert isocast.proto.number(isocast.proto.get(parsed_col, "canvas"), "fps", 0) == 50
+        assert isocast.proto.text(isocast.proto.get(parsed_col, "transition"), "kind", "") == "fade"
+        assert isocast.proto.number(isocast.proto.get(parsed_col, "transition"), "duration_ms", 0) == 300
+        assert isocast.proto.items(isocast.proto.get(isocast.proto.get(isocast.proto.get(parsed_col, "recording"), "iso"), "sources")).is_empty()
+        assert s.page_files.len() == 1
+
+        // Duplicate collection with copy_of keeps sources and browser grant.
+        let _ = library(mut s, mut out, person, "library_create", isocast.proto.parse_json(r#"{"kind":"collection","name":"Dup","copy_of":"default"}"#)?)?
+        assert s.page_files.len() == 2 && s.page_files[1].collection == "dup"
+
+        // Blank profile for local person: starter defaults, no stream, empty hotkeys, Linux h264/mov and ~/Videos/Isocast.
+        s.machine_cache = isocast.proto.parse_json(r#"{"memory_gb":8.0,"cores":16}"#)?
+        let _ = library(mut s, mut out, person, "library_create", isocast.proto.parse_json(r#"{"kind":"profile","name":"Fresh"}"#)?)?
+        let prof = std.json.Value.parse(std.text.from_utf8_slice(mediaio.SimControl.crash_snapshot("/book/profiles/fresh.json", [])?) ?? "")?
+        assert isocast.proto.text(prof, "name", "") == "Fresh"
+        assert isocast.proto.get(prof, "stream").is_null()
+        assert isocast.proto.number(isocast.proto.get(prof, "canvas"), "fps", 0) == 30
+        let rec = isocast.proto.get(prof, "recording")
+        assert isocast.proto.text(rec, "folder", "") == "/home/u/Videos/Isocast"
+        let enc = isocast.proto.get(isocast.proto.get(rec, "program"), "encoder")
+        assert isocast.proto.text(enc, "codec", "") == "h264" && isocast.proto.text(enc, "container", "") == "mov"
+        assert isocast.proto.get(prof, "hotkeys").encode() == "{}"
+
+        // Restricted caller cannot drop a cover.on hotkey by creating a blank profile.
+        let hk_setup = isocast.proto.parse_setup(r#"{"version":1,"name":"HK","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"tone","kind":"tone"}],"scenes":[{"id":"desk","items":[]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"hotkeys":{"panic":{"keys":"f13","action":"cover.on"}}}"#)?
+        s.ctl = isocast.control.Controller.new(hk_setup)
+        let drop_res = try library(mut s, mut out, mcp, "library_create", isocast.proto.parse_json(r#"{"kind":"profile","name":"DropCover","switch":true}"#)?)
+        assert drop_res is .Err(e) && e.code == isocast.proto.NOT_PERMITTED && e.message.contains("cover.on")
+        // Restricted caller can create a blank profile when no cover.on hotkey or stream is removed, pinned to /takes.
+        let plain_setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Plain","canvas":{"width":1280,"height":720,"fps":30},"sources":[{"id":"tone","kind":"tone"}],"scenes":[{"id":"desk","items":[]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"#)?
+        s.ctl = isocast.control.Controller.new(plain_setup)
+        let _ = library(mut s, mut out, mcp, "library_create", isocast.proto.parse_json(r#"{"kind":"profile","name":"McpBlank"}"#)?)?
+        let mcp_prof = std.json.Value.parse(std.text.from_utf8_slice(mediaio.SimControl.crash_snapshot("/book/profiles/mcpblank.json", [])?) ?? "")?
+        assert isocast.proto.text(isocast.proto.get(mcp_prof, "recording"), "folder", "") == "/takes"
+
+        // plugin_inspect is local-person-only and returns manifest + exact grant.
+        std.sys.Fs.make_dir_all("/plug")?
+        std.sys.write_text("/plug/isocast-plugin.toml", "id = \"demo\"\nname = \"Demo\"\nversion = \"1.0.0\"\napi = 1\n[permissions]\nmethods = [\"status\"]\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n")?
+        let info = prefs_plugin_inspect(s, person, isocast.proto.parse_json(r#"{"path":"/plug"}"#)?)?
+        assert isocast.proto.text(info, "id", "") == "demo" && isocast.proto.strings(isocast.proto.get(isocast.proto.get(info, "grant"), "methods")) == ["status"]
+        assert (try prefs_plugin_inspect(s, mcp, isocast.proto.parse_json(r#"{"path":"/plug"}"#)?)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+
+        // Fresh-library collection switch preserves both collections/default.toml and profiles/default.json (with vertical outputs).
+        let vbook = Book { dir: "/vbook", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        for d in ["/vbook/collections", "/vbook/profiles"] { std.sys.Fs.make_dir_all(d)? }
+        let vsetup = isocast.proto.parse_setup(r#"{"version":1,"name":"Vert","canvas":{"width":1280,"height":720,"fps":30},"vertical":{"width":1080,"height":1920,"fps":60,"stream":{"service":"youtube"},"recording":{"enabled":true}},"sources":[{"id":"bars","kind":"test_pattern"},{"id":"mic","kind":"mic"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"virtual_camera":{"target":"vertical","width":1280,"height":720}}"#)?
+        let vs = Server { local: 1, book: vbook, cfg: s.cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(vsetup) }
+        prefs_preserve_outgoing("/vbook", .Collection, "default", vsetup.raw, "default", "Default")?
+        let saved_p = std.json.Value.parse(std.text.from_utf8_slice(mediaio.SimControl.crash_snapshot("/vbook/profiles/default.json", [])?) ?? "")?
+        assert isocast.proto.text(isocast.proto.get(isocast.proto.get(saved_p, "vertical"), "stream"), "service", "") == "youtube"
+        assert isocast.proto.number(isocast.proto.get(saved_p, "vertical"), "fps", 0) == 60
+        assert !mediaio.SimControl.crash_snapshot("/vbook/collections/default.toml", [])?.is_empty()
+
+        // canvas_remove resets a matching virtual_camera target to program, keeping dimensions.
+        let removed = change_canvas(vsetup.raw, "vertical", "canvas_remove", .Null)?
+        let rvc = isocast.proto.get(removed, "virtual_camera")
+        assert isocast.proto.text(rvc, "target", "") == "program" && isocast.proto.number(rvc, "width", 0) == 1280
+
+        // Stale virtual_camera targets fall back to program in camera_feed; existing audio source still fails.
+        for cfg_json in [r#"{"target":"scene","scene":"gone"}"#, r#"{"target":"source","source":"gone"}"#, r#"{"target":"canvas","canvas":"gone"}"#] {
+            let cf = camera_feed(vs.ctl.setup, isocast.proto.parse_json(cfg_json)?, false)?
+            assert cf.view is .Program && cf.len == 0 && cf.width == 1280 && cf.height == 720
+        }
+        assert (try camera_feed(vs.ctl.setup, isocast.proto.parse_json(r#"{"target":"source","source":"mic"}"#)?, false)).is_err()
+    }
+}

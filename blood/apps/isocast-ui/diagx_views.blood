@@ -1,0 +1,859 @@
+/// The Diagnostics sheet (Checks, Recovery, Errors & Logs, Report a Bug with
+/// paged `report_file` viewer) and the Profiles & Scene Collections sheet.
+namespace isocast_ui
+
+priv const DIAG_W: f32 = 740.0
+priv const DIAG_H: f32 = 600.0
+priv const DIAG_LIB_W: f32 = 640.0
+priv const DIAG_LIB_H: f32 = 580.0
+priv const DIAG_BODY_W: f32 = 698.0
+priv const DIAG_PAIR_W: f32 = 156.0
+priv const DIAG_LOG_PAGE: u64 = 40
+priv const DIAG_FILE_LIMIT: u64 = 8192
+
+priv fn diag_draw_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    if m.diagx.page == "library" {
+        diag_library_sheet(m, mut v, p)
+        return
+    }
+    let page = match m.diagx.page { "recovery" | "errors" | "report" => m.diagx.page.clone(), _ => "checks" }
+    let interrupted = rows_of(m.status_raw, "interrupted").len()
+    let rec_label = if interrupted == 0 { "Recovery" } else { "Recovery ($interrupted)" }
+    tray(mut v, p, DIAG_W, .Fixed { pt: DIAG_H }) { mut v =>
+        sheet_head(mut v, p, "Diagnostics")
+        v.row("tabs", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: 4.0, pad: ui.Insets { left: 16.0, right: 16.0, bottom: 6.0 } }) { mut v =>
+            for (id, label) in [("checks", "Checks"), ("recovery", rec_label.clone()), ("errors", "Errors & Logs"), ("report", "Report a Bug")] {
+                let on = page == id
+                chip(mut v, p, id, label, on, .DiagX(.Tab(id.clone())))
+                v.describe_radio(on)
+            }
+        }
+        hairline(mut v, "top-line", p.line)
+        let scroll_key = if page == "report" && m.diagx.file_page.is_some() { "body-file" } else { "body-$page" }
+        v.scroll(scroll_key, ui.Box { h: .Fill, pad: ui.Insets { left: 20.0, right: 20.0, top: 14.0, bottom: 14.0 } }) { mut v =>
+            match page {
+                "recovery" => diag_recovery_body(m, mut v, p)
+                "errors" => diag_errors_body(m, mut v, p)
+                "report" => diag_report_body(m, mut v, p)
+                _ => diag_checks_body(m, mut v, p)
+            }
+        }
+        hairline(mut v, "bot-line", p.line)
+        v.row("foot", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: GAP, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            match page {
+                "recovery" => {
+                    diag_btn(mut v, p, "refresh", "Refresh", .Plain, .Hug, FIELD_H, m.ready() && !asked(m, "status"), .DiagX(.RefreshStatus))
+                }
+                "errors" => diag_errors_foot(m, mut v, p)
+                "report" => diag_report_foot(m, mut v, p)
+                _ => diag_checks_foot(m, mut v, p)
+            }
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            if m.diagx.from_settings {
+                button(mut v, p, "back", "Back to Settings", .Quiet, .Hug, FIELD_H, true, .DiagX(.BackToSettings))
+            }
+            button(mut v, p, "close", "Close", .Plain, .Hug, FIELD_H, true, .Close)
+        }
+    }
+}
+
+priv fn diag_heading(mut v: ui.View<Msg>, p: Pal, key: str, title: str) {
+    v.row(key, ui.Box { pad: ui.Insets { top: 8.0, bottom: 4.0 } }) { mut v =>
+        fill_text(mut v, "t", title, small_strong(), p.ink)
+    }
+}
+
+priv fn diag_pair(mut v: ui.View<Msg>, p: Pal, key: str, label: str, value: str) {
+    v.row(key, ui.Box { align: .Center, gap: GAP, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+        let st = v.style(ui.Style { font: small(), color: .Some(p.dim) })
+        v.text_box("k", label, .Fixed { pt: DIAG_PAIR_W }, .Hug, st)
+        fill_text(mut v, "v", diag_soft_wrap(value, 68), font(10.0, 16.0, FACE_MONO), p.ink)
+    }
+}
+
+priv fn diag_location(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, path: str) {
+    if path.is_empty() { return }
+    v.row(key, ui.Box { align: .Center, gap: GAP, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+        fill_text(mut v, "p", diag_soft_wrap(path, 62), font(10.0, 16.0, FACE_MONO), p.dim)
+        if diag_can_reveal(m, path) {
+            button(mut v, p, "show", reveal_label(here()), .Plain, .Hug, FIELD_H, true, .DiagX(.Reveal(path.clone())))
+        }
+    }
+}
+
+// Checks tab (matching rune/diagnostics/checks.rs).
+
+priv fn diag_check_group(m: Model, name: str) -> u64 {
+    if (try name.strip_prefix("source: ")) is .Ok(id) {
+        let kind = isocast.proto.text(look_up(m.raw, "sources@$id"), "kind", "")
+        return if !kind.is_empty() && sound_only(kind) { 2 } else { 0 }
+    }
+    let low = std.text.ascii_lower_str(name)
+    if low.starts_with("disk: ") || low.starts_with("recordings: ") { 3 }
+    else if low.contains("encoder") || low.starts_with("codec: ") || low == "software graphics capacity" { 1 }
+    else if low.contains("audio") || low.contains("microphone") || low.contains("pipewire") { 2 }
+    else if low.starts_with("permission: ") || (low is "devices" | "screencast portal" | "virtual camera" | "browser sources" | "folder access" | "media decoders (gstreamer)") { 0 }
+    else { 4 }
+}
+
+priv const DIAG_GROUPS: [str; 5] = ["Capture", "Encoding", "Audio", "Disk", "Engine"]
+
+priv fn diag_check_title(m: Model, name: str) -> str {
+    if (try name.strip_prefix("source: ")) is .Ok(id) {
+        return "Source \u{201c}${diag_clean(diag_source_name(m, id))}\u{201d}"
+    }
+    if (try name.strip_prefix("live media source: ")) is .Ok(id) {
+        return "Live media source \u{201c}${diag_clean(diag_source_name(m, id))}\u{201d}"
+    }
+    let cleaned = diag_clean(name)
+    if cleaned.is_empty() { return cleaned }
+    let first = cleaned.byte(0)
+    if first >= 'a' && first <= 'z' {
+        let out = ""
+        out.push_byte(first - 32u8)
+        out.push(cleaned[1..cleaned.len()])
+        return out
+    }
+    cleaned
+}
+
+priv fn diag_check_summary(name: str, status: str, detail: str) -> str {
+    let ok = status == "ok"
+    if name == "setup" && ok { return "The setup is valid." }
+    if name == "recording metadata publication" && !ok { return "The engine is retrying a take's metadata write." }
+    if name == "recording video recovery" && !ok { return "A take lost video. See Recovery for the affected files." }
+    if name == "recording encoder self-test" && status == "warning" { return "Encoder in use. Refresh after recording stops." }
+    if name == "recording encoder self-test" && status == "problem" { return "The recording encoder couldn't start." }
+    if name.starts_with("permission: ") && ok { return "Allowed." }
+    if name.starts_with("source: ") && detail == "synthetic" { return "Built in." }
+    if name.starts_with("recordings: ") { return "This folder contains interrupted recordings." }
+    let line = if (try std.text.split_once(detail, "\n")) is .Ok(p) { p.before.trim().clone() } else { detail.clone() }
+    if (try std.text.split_once(line, ";")) is .Ok(p) { p.before.trim().clone() } else { line }
+}
+
+priv fn diag_checks_body(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    v.col("checks", ui.Box { gap: 8.0 }) { mut v =>
+        let st = m.status_raw
+        if !m.ready() {
+            fill_text(mut v, "off", if st.is_object() { "Engine disconnected. Showing the last reading." } else { "Engine disconnected." }, body(), p.red_ink)
+        }
+        if st.is_object() {
+            let vals: Vec<str> = []
+            let ver = isocast.proto.text(isocast.proto.get(st, "daemon"), "version", "")
+            if !ver.is_empty() { vals.push("Engine $ver") }
+            if isocast.proto.get(st, "cpu_percent").as_f64() is .Some(cpu) { vals.push("CPU ${diag_fixed(cpu, 1)}%") }
+            let eng = isocast.proto.get(st, "engine")
+            if eng.is_object() {
+                let fps = isocast.proto.get(eng, "fps").as_f64() ?? 0.0
+                let missed = isocast.proto.number(eng, "missed_frames", 0)
+                vals.push("${diag_fixed(fps, 1)} fps \u{00b7} $missed missed")
+            }
+            if isocast.proto.get(st, "recording_free_bytes").as_u64() is .Some(free) {
+                vals.push("${diag_bytes(free)} free")
+            }
+            if !vals.is_empty() {
+                fill_text(mut v, "readout", std.text.join(vals, "  \u{00b7}  "), font(10.0, 16.0, FACE_MONO), p.dim)
+            }
+            let live = isocast.proto.get(st, "live")
+            if live.is_object() {
+                let disk = isocast.proto.get(live, "disk")
+                if isocast.proto.get(disk, "write_bytes_per_second").as_f64() is .Some(bps) {
+                    diag_pair(mut v, p, "disk-rate", "Disk write rate", "${diag_fixed(bps / 1000000.0, 1)} MB/s")
+                }
+                let files = rows_of(live, "files")
+                for i in 0..files.len() {
+                    let f = files[i]
+                    let frames = isocast.proto.number(f, "frames", 0)
+                    let drop = isocast.proto.number(f, "dropped_frames", 0)
+                    let gaps = isocast.proto.number(f, "audio_dropouts", 0)
+                    let enc = isocast.proto.get(f, "encoder")
+                    let backend = isocast.proto.text(enc, "backend", "")
+                    let stats = "${diag_counted(frames, "frame")} \u{00b7} $drop dropped \u{00b7} ${diag_counted(gaps, "audio gap")}${if backend.is_empty() { "" } else { " \u{00b7} $backend" }}"
+                    v.col_at("lf", i, ui.Box { gap: 2.0 }) { mut v =>
+                        diag_pair(mut v, p, "r", diag_source_name(m, isocast.proto.text(f, "source", "")), stats)
+                        let reason = isocast.proto.text(enc, "reason", "")
+                        if !reason.is_empty() { fill_text(mut v, "why", diag_clean(reason), small(), p.dim) }
+                    }
+                }
+            }
+        } else if m.mode is .Live && m.connected {
+            fill_text(mut v, "wait-st", "Reading engine status\u{2026}", small(), p.dim)
+        }
+        if !m.diagx.doctor_error.is_empty() {
+            fill_text(mut v, "err", "Couldn't run the checks: ${m.diagx.doctor_error}", body(), p.red_ink)
+        }
+        let d = m.told("doctor")
+        if asked(m, "doctor") && !d.is_object() {
+            fill_text(mut v, "busy", "Checking\u{2026}", body(), p.dim)
+            return
+        }
+        if !d.is_object() {
+            if m.diagx.doctor_error.is_empty() { fill_text(mut v, "empty", "No checks run yet.", body(), p.dim) }
+            return
+        }
+        let checks = rows_of(d, "checks")
+        let mac = isocast.proto.get(d, "machine")
+        v.col("sum", ui.Box { gap: 2.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            fill_text(mut v, "c", diag_check_counts(checks), strong(), p.ink)
+            if mac.is_object() { fill_text(mut v, "m", diag_machine_line(mac), small(), p.dim) }
+        }
+        for g in 0..DIAG_GROUPS.len {
+            let idxs: Vec<u64> = []
+            for i in 0..checks.len() {
+                if diag_check_group(m, isocast.proto.text(checks[i], "name", "")) == g { idxs.push(i) }
+            }
+            if idxs.is_empty() { continue }
+            v.col_at("grp", g, ui.Box { pad: ui.Insets { top: 6.0 } }) { mut v =>
+                diag_heading(mut v, p, "h", DIAG_GROUPS[g])
+                hairline(mut v, "hl", p.line)
+                for k in 0..idxs.len() {
+                    let ix = idxs[k]
+                    let c = checks[ix]
+                    let raw_name = isocast.proto.text(c, "name", "")
+                    let status = isocast.proto.text(c, "status", "")
+                    let detail = diag_clean(isocast.proto.text(c, "detail", ""))
+                    let fix = diag_clean(isocast.proto.text(c, "fix", ""))
+                    let summary = diag_check_summary(raw_name, status, detail)
+                    let (tag, tone) = diag_check_severity(status, p)
+                    let has_more = !detail.is_empty() && summary != detail
+                    let open = m.diagx.expanded.contains(ix)
+                    v.col_at("row", k, ui.Box { gap: 3.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+                        v.row("main", ui.Box { align: .Center, gap: GAP }) { mut v =>
+                            let tst = v.style(ui.Style { font: font(10.0, 16.0, FACE_MONO), color: .Some(tone) })
+                            v.text_box("tag", tag, .Fixed { pt: 68.0 }, .Hug, tst)
+                            fill_text(mut v, "n", diag_check_title(m, raw_name), body(), p.ink)
+                            if has_more {
+                                button(mut v, p, "more", if open { "Hide details" } else { "Details" }, .Quiet, .Hug, 22.0, true, .DiagX(.ToggleCheck(ix)))
+                            }
+                        }
+                        if !summary.is_empty() || !fix.is_empty() || (has_more && open) {
+                            v.col("sub", ui.Box { gap: 2.0, pad: ui.Insets { left: 68.0 + GAP } }) { mut v =>
+                                if !summary.is_empty() { fill_text(mut v, "s", summary, small(), p.dim) }
+                                if !fix.is_empty() { fill_text(mut v, "f", "Fix: $fix", small(), p.ink) }
+                                if has_more && open { fill_text(mut v, "det", diag_soft_wrap(detail, 76), font(10.0, 16.0, FACE_MONO), p.dim) }
+                            }
+                        }
+                    }
+                    hairline(mut v, "sep$k", p.line)
+                }
+            }
+        }
+    }
+}
+
+priv fn diag_checks_foot(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let busy = asked(m, "doctor")
+    diag_btn(mut v, p, "refresh", if busy { "Checking\u{2026}" } else { "Refresh" }, .Plain, .Hug, FIELD_H, m.ready() && !busy && m.can("doctor"), .DiagX(.RefreshChecks))
+    if m.told("doctor").is_object() {
+        let label = if m.diagx.copied_tag == "checks" { "Copied" } else { "Copy checks" }
+        button(mut v, p, "copy", label, .Plain, .Hug, FIELD_H, true, .DiagX(.CopyChecks))
+    }
+    if !m.diagx.copy_note.is_empty() {
+        say(mut v, "cn", m.diagx.copy_note, small(), p.amber_ink)
+    }
+}
+
+// Recovery tab (matching rune/diagnostics/recovery.rs).
+
+priv fn diag_incident_label(m: Model, inc: std.json.Value) -> str {
+    let id = isocast.proto.text(inc, "owner_id", "")
+    let name = diag_source_name(m, id)
+    let owner = match isocast.proto.text(inc, "scope", "") {
+        "source" => "Source \u{201c}$name\u{201d}"
+        "output" => if id == "program" { "Program file" } else { "$name file" }
+        _ => name
+    }
+    let state = match isocast.proto.text(inc, "state", "") {
+        "interrupted" => "interrupted"
+        "recovering" => "recovering"
+        "resumed" => "resumed"
+        "ended_early" => "ended early"
+        "stopped" => "stopped during recovery"
+        _ => "status unknown"
+    }
+    let fps = isocast.proto.number(inc, "fps", 0)
+    if fps > 0 {
+        let slot = isocast.proto.number(inc, "first_lost_slot", 0)
+        "$owner: $state \u{00b7} gap at ${diag_fixed(slot.to_f64() / fps.to_f64(), 2)} s"
+    } else { "$owner: $state" }
+}
+
+priv fn diag_incidents_view(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, rec: std.json.Value) {
+    if !rec.is_object() { return }
+    let list = rows_of(rec, "incidents")
+    let limited = isocast.proto.flag(rec, "history_limited", false)
+    if list.is_empty() && !limited { return }
+    v.col(key, ui.Box { gap: 4.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+        if limited { fill_text(mut v, "lim", "Only part of the interruption history is available.", small(), p.dim) }
+        for i in 0..list.len() {
+            let inc = list[i]
+            let st = isocast.proto.text(inc, "state", "")
+            let tone = if st == "resumed" { p.ink } else if st is "ended_early" | "stopped" { p.red_ink } else { p.amber_ink }
+            let reason = diag_clean(isocast.proto.text(inc, "reason", ""))
+            v.col_at("inc", i, ui.Box { gap: 1.0 }) { mut v =>
+                fill_text(mut v, "l", diag_incident_label(m, inc), small_strong(), tone)
+                if !reason.is_empty() { fill_text(mut v, "r", reason, small(), p.dim) }
+            }
+        }
+    }
+}
+
+priv fn diag_audio_stops_view(m: Model, mut v: ui.View<Msg>, p: Pal, key: str, stops: [std.json.Value]) {
+    if stops.is_empty() { return }
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..stops.len() {
+            let st = stops[i]
+            let name = diag_source_name(m, isocast.proto.text(st, "source", ""))
+            let at = isocast.proto.get(st, "time_seconds").as_f64() ?? 0.0
+            let resumed = if isocast.proto.get(st, "resumed_seconds").as_f64() is .Some(r) { ", resumed at ${diag_fixed(r, 2)} s" } else { "" }
+            let reason = diag_clean(isocast.proto.text(st, "reason", ""))
+            v.row_at("as", i, ui.Box {}) { mut v =>
+                fill_text(mut v, "t", "$name stopped at ${diag_fixed(at, 2)} s$resumed${if reason.is_empty() { "" } else { ": $reason" }}", small(), p.amber_ink)
+            }
+        }
+    }
+}
+
+priv fn diag_recovery_body(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let st = m.status_raw
+    if !st.is_object() {
+        let msg = if m.mode is .Demo { "No interrupted takes reported." }
+            else if m.connected { "Reading recording status\u{2026}" }
+            else { "Connect to the engine to check recovery." }
+        fill_text(mut v, "empty", msg, body(), p.dim)
+        return
+    }
+    v.col("rec", ui.Box { gap: 10.0 }) { mut v =>
+        if !m.ready() {
+            fill_text(mut v, "off", "Engine disconnected. Showing the last reading.", body(), p.red_ink)
+        }
+        let diag = isocast.proto.get(st, "diagnostics")
+        let pending = isocast.proto.strings(isocast.proto.get(diag, "metadata_pending"))
+        if !pending.is_empty() {
+            v.col("pending", ui.Box { gap: 4.0 }) { mut v =>
+                diag_heading(mut v, p, "h", "Waiting to save take metadata")
+                for i in 0..pending.len() {
+                    v.row_at("p", i, ui.Box {}) { mut v => fill_text(mut v, "t", diag_clean(pending[i]), small(), p.red_ink) }
+                }
+            }
+        }
+        let live = isocast.proto.get(st, "live")
+        if live.is_object() {
+            v.col("live", ui.Box { gap: 4.0 }) { mut v =>
+                diag_heading(mut v, p, "h", "Current take \u{00b7} committed to disk")
+                let files = rows_of(live, "files")
+                for i in 0..files.len() {
+                    let f = files[i]
+                    let val = if isocast.proto.get(f, "committed_seconds").as_f64() is .Some(at) { "${diag_fixed(at, 3)} s" } else { "Not reported by this writer" }
+                    diag_pair(mut v, p, "f$i", diag_source_name(m, isocast.proto.text(f, "source", "")), val)
+                }
+                diag_incidents_view(m, mut v, p, "inc", isocast.proto.get(live, "video_recovery"))
+            }
+            hairline(mut v, "live-hl", p.line)
+        }
+        let interrupted = rows_of(st, "interrupted")
+        let abnormal = rows_of(diag, "previous_abnormal")
+        let any_new = interrupted.any { t => isocast.proto.flag(t, "newly_detected", false) }
+        if !abnormal.is_empty() && !any_new {
+            fill_text(mut v, "abn", "The engine stopped unexpectedly last time. No newly interrupted take was reported.", body(), p.amber_ink)
+        } else if interrupted.is_empty() {
+            fill_text(mut v, "none", "No interrupted takes reported.", body(), p.dim)
+        }
+        for i in 0..interrupted.len() {
+            let entry = interrupted[i]
+            let rec = isocast.proto.get(entry, "recording")
+            let raw_files = rows_of(rec, "files")
+            let kept = 0u64
+            let ordered: Vec<std.json.Value> = []
+            for f in raw_files {
+                if (isocast.proto.get(f, "duration_seconds").as_f64() ?? 0.0) > 0.0 { kept += 1 }
+                if isocast.proto.text(f, "source", "") == "program" { ordered.push(f.clone()) }
+            }
+            for f in raw_files {
+                if isocast.proto.text(f, "source", "") != "program" { ordered.push(f.clone()) }
+            }
+            let when = isocast.proto.text(rec, "started_at", "").replace("T", " ")
+            let head = if isocast.proto.flag(entry, "newly_detected", false) { "Newly detected interruption" } else { "Interrupted take" }
+            let title = if when.is_empty() { head } else { "$head \u{00b7} $when" }
+            v.col_at("take", i, ui.Box { gap: 6.0 }) { mut v =>
+                diag_heading(mut v, p, "h", title)
+                fill_text(mut v, "kept", "Verified media in $kept of ${diag_counted(raw_files.len(), "file")}", small(), p.dim)
+                diag_location(m, mut v, p, "man", isocast.proto.text(entry, "manifest", ""))
+                let fst = v.style(ui.Style { bg: .Some(p.bar), radius: 5.0 })
+                for k in 0..ordered.len() {
+                    let f = ordered[k]
+                    let dur = isocast.proto.get(f, "duration_seconds").as_f64()
+                    let saved = match dur {
+                        .Some(sec) => if sec > 0.0 { "${diag_fixed(sec, 3)} s kept" } else { "No media recovered" }
+                        .None => "Duration unknown"
+                    }
+                    if isocast.proto.get(f, "frames").as_u64() is .Some(fr) {
+                        saved = "$saved \u{00b7} ${diag_counted(fr, "frame")}"
+                    }
+                    v.col_at("file", k, ui.Box { gap: 3.0, pad: ui.Insets.all(8.0), style: fst }) { mut v =>
+                        diag_pair(mut v, p, "s", diag_source_name(m, isocast.proto.text(f, "source", "")), saved)
+                        let fp = isocast.proto.text(f, "path", "")
+                        if !fp.is_empty() { fill_text(mut v, "p", diag_soft_wrap(fp, 78), font(10.0, 16.0, FACE_MONO), p.dim) }
+                        diag_audio_stops_view(m, mut v, p, "stops", rows_of(f, "audio_stops"))
+                        let ferr = isocast.proto.text(isocast.proto.get(f, "part"), "finish_error", "")
+                        if !ferr.is_empty() { fill_text(mut v, "fe", diag_clean(ferr), small(), p.red_ink) }
+                    }
+                }
+                let pauses = rows_of(rec, "pauses")
+                if !pauses.is_empty() {
+                    let lp = pauses[pauses.len() - 1]
+                    if isocast.proto.get(lp, "end_seconds").is_null() {
+                        let pmsg = if isocast.proto.get(lp, "recoverable_seconds_at_pause").as_f64() is .Some(t) {
+                            "All tracks committed through ${diag_fixed(t, 3)} s"
+                        } else { "Commit time unknown" }
+                        diag_pair(mut v, p, "pause", "Paused at interruption", pmsg)
+                    }
+                }
+                diag_incidents_view(m, mut v, p, "inc", isocast.proto.get(rec, "video_recovery"))
+                let errs = isocast.proto.strings(isocast.proto.get(rec, "errors"))
+                for e in 0..errs.len() {
+                    v.row_at("err", e, ui.Box {}) { mut v => fill_text(mut v, "t", diag_clean(errs[e]), small(), p.red_ink) }
+                }
+                hairline(mut v, "hl", p.line)
+            }
+        }
+        let cut_streams = rows_of(st, "interrupted_streams")
+        if !cut_streams.is_empty() {
+            v.col("cut-streams", ui.Box { gap: 4.0 }) { mut v =>
+                diag_heading(mut v, p, "h", "Interrupted streams")
+                for i in 0..cut_streams.len() {
+                    let cs = cut_streams[i]
+                    let who = isocast.proto.text(cs, "id", isocast.proto.text(cs, "service", "stream"))
+                    let msg = isocast.proto.text(cs, "message", "Stream was cut off")
+                    let at = isocast.proto.text(cs, "cut_off_at", "").replace("T", " ")
+                    diag_pair(mut v, p, "cs$i", who, if at.is_empty() { diag_clean(msg) } else { "${diag_clean(msg)} ($at)" })
+                }
+                hairline(mut v, "hl", p.line)
+            }
+        }
+        let last = isocast.proto.get(st, "last")
+        if last.is_object() {
+            let dur = isocast.proto.get(last, "duration_seconds").as_f64() ?? 0.0
+            v.col("last", ui.Box { gap: 4.0 }) { mut v =>
+                diag_heading(mut v, p, "h", "Last finished recording \u{00b7} ${diag_fixed(dur, 2)} s")
+                diag_location(m, mut v, p, "man", isocast.proto.text(last, "manifest", ""))
+                let files = rows_of(last, "files")
+                for i in 0..files.len() {
+                    let f = files[i]
+                    let name = diag_source_name(m, isocast.proto.text(f, "source", ""))
+                    let take_no = isocast.proto.number(f, "take", 1)
+                    let fdur = isocast.proto.get(f, "duration_seconds").as_f64() ?? 0.0
+                    let frames = isocast.proto.number(f, "frames", 0)
+                    let drop = isocast.proto.number(f, "dropped_frames", 0)
+                    let gaps = isocast.proto.number(f, "audio_dropouts", 0)
+                    v.col_at("lf", i, ui.Box { gap: 2.0 }) { mut v =>
+                        diag_pair(mut v, p, "r", "Take $take_no \u{00b7} $name", "${diag_fixed(fdur, 2)} s \u{00b7} ${diag_counted(frames, "frame")} \u{00b7} $drop dropped \u{00b7} ${diag_counted(gaps, "audio gap")}")
+                        diag_audio_stops_view(m, mut v, p, "stops", rows_of(f, "audio_stops"))
+                    }
+                }
+                diag_incidents_view(m, mut v, p, "inc", isocast.proto.get(last, "video_recovery"))
+            }
+        }
+    }
+}
+
+// Errors & Logs tab (matching rune/diagnostics/errors.rs + paged logs).
+
+priv fn diag_push_err(mut out: Vec<(str, str)>, name: str, msg: str) {
+    if !msg.trim().is_empty() { out.push((name.clone(), diag_clean(msg))) }
+}
+
+priv fn diag_current_errors(m: Model) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    diag_push_err(mut out, "Error details", m.diagx.error_arg)
+    diag_push_err(mut out, "Connection", m.engine_why)
+    diag_push_err(mut out, "App", m.problem)
+    let st = m.status_raw
+    if st.is_object() {
+        let sf = isocast.proto.get(st, "setup_file")
+        let le = isocast.proto.get(sf, "load_error")
+        if le.is_str() { diag_push_err(mut out, "Loading the setup", le.as_str() ?? "") }
+        else if le.is_object() { diag_push_err(mut out, "Loading the setup", isocast.proto.text(le, "message", le.encode())) }
+        diag_push_err(mut out, "Saving the setup", isocast.proto.text(sf, "save_error", ""))
+        diag_push_err(mut out, "Setup history", isocast.proto.text(sf, "history_error", ""))
+        diag_push_err(mut out, "Recording", isocast.proto.text(st, "last_error", ""))
+        diag_push_err(mut out, "System load", isocast.proto.text(isocast.proto.get(st, "load_warning"), "message", ""))
+        let eng = isocast.proto.get(st, "engine")
+        for e in isocast.proto.strings(isocast.proto.get(eng, "worker_errors")) { diag_push_err(mut out, "Engine", e) }
+        for src in rows_of(eng, "sources") {
+            let name = diag_source_name(m, isocast.proto.text(src, "source", ""))
+            let err = isocast.proto.text(src, "error", "")
+            if err != "turned off" { diag_push_err(mut out, name, err) }
+            diag_push_err(mut out, name, isocast.proto.text(src, "warning", ""))
+        }
+        let last = isocast.proto.get(st, "last")
+        for e in isocast.proto.strings(isocast.proto.get(last, "errors")) { diag_push_err(mut out, "Last finished recording", e) }
+        for w in isocast.proto.strings(isocast.proto.get(last, "warnings")) { diag_push_err(mut out, "Last finished recording", w) }
+        let dg = isocast.proto.get(st, "diagnostics")
+        diag_push_err(mut out, "Logging", isocast.proto.text(dg, "init_error", ""))
+        for pw in isocast.proto.strings(isocast.proto.get(dg, "plugin_warnings")) { diag_push_err(mut out, "Plugins", pw) }
+        for sr in rows_of(st, "streams") {
+            diag_push_err(mut out, "Stream \u{00b7} ${isocast.proto.text(sr, "id", "main")}", isocast.proto.text(sr, "last_error", ""))
+        }
+        for c in rows_of(st, "canvases") {
+            let cid = isocast.proto.text(c, "id", "")
+            for sr in rows_of(c, "streams") {
+                diag_push_err(mut out, "Stream \u{00b7} $cid:${isocast.proto.text(sr, "id", "main")}", isocast.proto.text(sr, "last_error", ""))
+            }
+        }
+        diag_push_err(mut out, "Replay buffer", isocast.proto.text(isocast.proto.get(st, "replay"), "last_error", ""))
+        diag_push_err(mut out, "Virtual camera", isocast.proto.text(isocast.proto.get(st, "virtual_camera"), "last_error", ""))
+    }
+    let vc_err = isocast.proto.text(m.told("virtual_camera_status"), "last_error", "")
+    if !vc_err.is_empty() && !(out.any { x => x.0 == "Virtual camera" && x.1 == diag_clean(vc_err) }) {
+        diag_push_err(mut out, "Virtual camera", vc_err)
+    }
+    out
+}
+
+/// Extracts `(level, heading, message)` without rendering raw request/response maps.
+priv fn diag_log_entry(rec: std.json.Value) -> (str, str, str) {
+    let level = std.text.ascii_lower_str(isocast.proto.text(rec, "level", "info"))
+    let time = isocast.proto.text(rec, "time", isocast.proto.text(rec, "ts", ""))
+    let comp = isocast.proto.text(rec, "component", "Engine")
+    let msg = isocast.proto.text(rec, "message", isocast.proto.text(rec, "msg", ""))
+    let fields = isocast.proto.get(rec, "fields")
+    let candidates: Vec<str> = [
+        isocast.proto.text(isocast.proto.get(isocast.proto.get(fields, "response"), "error"), "message", ""),
+        isocast.proto.text(fields, "error", ""),
+        isocast.proto.text(fields, "message", ""),
+        isocast.proto.text(isocast.proto.get(fields, "status"), "error", ""),
+        isocast.proto.text(isocast.proto.get(fields, "stream"), "last_error", ""),
+        isocast.proto.text(fields, "reason", ""),
+        isocast.proto.text(fields, "detail", ""),
+    ]
+    let reason = ""
+    for c in candidates { if !c.is_empty() && c != msg { reason = c.clone(); break } }
+    let full = if reason.is_empty() { msg } else if msg.is_empty() { reason } else { "$msg\n$reason" }
+    let head = if time.is_empty() { comp } else { "$time \u{00b7} $comp" }
+    (level, diag_clean(head), diag_clean(full))
+}
+
+priv fn diag_log_folder(m: Model) -> str {
+    isocast.proto.text(m.told("debug_status"), "logs_folder", "")
+}
+
+priv fn diag_errors_body(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    v.col("errs", ui.Box { gap: 10.0 }) { mut v =>
+        let items = diag_current_errors(m)
+        if items.is_empty() {
+            fill_text(mut v, "none", if m.ready() { "No current errors." } else { "Engine disconnected." }, body(), p.dim)
+        } else {
+            diag_heading(mut v, p, "eh", "Current errors")
+            for i in 0..items.len() {
+                v.col_at("e", i, ui.Box { gap: 2.0, pad: ui.Insets.xy(0.0, 3.0) }) { mut v =>
+                    fill_text(mut v, "k", items[i].0, small_strong(), p.red_ink)
+                    fill_text(mut v, "v", diag_soft_wrap(items[i].1, 82), font(10.0, 16.0, FACE_MONO), p.ink)
+                }
+            }
+        }
+        if !m.can("logs") { return }
+        hairline(mut v, "hl", p.line)
+        v.row("log-bar", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: 6.0 }) { mut v =>
+            say(mut v, "h", "Engine log", small_strong(), p.ink)
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            for (lvl, label) in [("error", "Error"), ("warn", "Warn+"), ("info", "Info+"), ("debug", "All")] {
+                let on = m.diagx.log_level == lvl
+                chip(mut v, p, "l-$lvl", label, on, .DiagX(.LogLevel(lvl.clone())))
+                v.describe_radio(on)
+            }
+        }
+        if !m.diagx.log_error.is_empty() {
+            fill_text(mut v, "lerr", "Couldn't read the log: ${m.diagx.log_error}", body(), p.red_ink)
+        } else if m.diagx.log_loading && !m.diagx.log_loaded {
+            fill_text(mut v, "lwait", "Reading log\u{2026}", body(), p.dim)
+        } else if !m.diagx.log_loaded {
+            fill_text(mut v, "lidle", "Press Load log to read recent entries from the engine.", small(), p.dim)
+        } else if m.diagx.log_rows.is_empty() {
+            fill_text(mut v, "lempty", "No matching log entries.", body(), p.dim)
+        } else {
+            let mode_text = if m.diagx.log_paged { "Page ${m.diagx.log_prev.len() + 1} \u{00b7} ${if m.diagx.log_rows.len() == 1 { "1 entry" } else { "${m.diagx.log_rows.len()} entries" }}" }
+                else { "Latest ${if m.diagx.log_rows.len() == 1 { "1 entry" } else { "${m.diagx.log_rows.len()} entries" }} (newest first)" }
+            fill_text(mut v, "lmeta", mode_text, small(), p.dim)
+            let rst = v.style(ui.Style { bg: .Some(p.bar), radius: 4.0 })
+            for i in 0..m.diagx.log_rows.len() {
+                let (lvl, head, msg) = diag_log_entry(m.diagx.log_rows[i])
+                let (tag, tone) = match lvl {
+                    "error" => ("Error", p.red_ink)
+                    "warn" => ("Warning", p.amber_ink)
+                    "debug" => ("Debug", p.dim)
+                    _ => ("Info", p.dim)
+                }
+                v.col_at("lr", i, ui.Box { gap: 2.0, pad: ui.Insets.all(8.0), style: rst }) { mut v =>
+                    fill_text(mut v, "h", "$tag \u{00b7} $head", small_strong(), tone)
+                    if !msg.is_empty() { fill_text(mut v, "m", diag_soft_wrap(msg, 82), font(10.0, 16.0, FACE_MONO), p.ink) }
+                }
+            }
+        }
+    }
+}
+
+priv fn diag_errors_foot(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    if !m.can("logs") { return }
+    let busy = m.diagx.log_loading
+    let label = if busy { "Reading\u{2026}" } else if m.diagx.log_loaded { "Latest" } else { "Load log" }
+    diag_btn(mut v, p, "load", label, .Plain, .Hug, FIELD_H, m.ready() && !busy, .DiagX(.LogLoad))
+    if m.diagx.log_loaded {
+        if m.diagx.log_paged {
+            diag_btn(mut v, p, "prev", "Previous", .Quiet, .Hug, FIELD_H, m.ready() && !busy && !m.diagx.log_prev.is_empty(), .DiagX(.LogPrev))
+            diag_btn(mut v, p, "next", "Next", .Quiet, .Hug, FIELD_H, m.ready() && !busy && m.diagx.log_has_more, .DiagX(.LogNext))
+        } else {
+            diag_btn(mut v, p, "start", "From start", .Quiet, .Hug, FIELD_H, m.ready() && !busy, .DiagX(.LogStart))
+            if m.diagx.log_rows.len() >= m.diagx.log_limit && m.diagx.log_limit < 1000 {
+                diag_btn(mut v, p, "more", "Show more", .Quiet, .Hug, FIELD_H, m.ready() && !busy, .DiagX(.LogMore))
+            }
+        }
+        if !m.diagx.log_rows.is_empty() {
+            let copied = m.diagx.copied_tag == "logs"
+            button(mut v, p, "copy", if copied { "Copied" } else { "Copy log" }, .Quiet, .Hug, FIELD_H, true, .DiagX(.CopyLogs))
+        }
+    }
+    let folder = diag_log_folder(m)
+    if diag_can_reveal(m, folder) {
+        button(mut v, p, "folder", "Open folder", .Quiet, .Hug, FIELD_H, true, .DiagX(.Reveal(folder.clone())))
+    }
+    if !m.diagx.copy_note.is_empty() {
+        say(mut v, "cn", m.diagx.copy_note, small(), p.amber_ink)
+    }
+}
+
+// Report a Bug tab (matching rune/diagnostics/report.rs).
+
+priv fn diag_report_body(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    if m.diagx.file_page is .Some(fp) {
+        let end = fp.offset.saturating_add(fp.content.len())
+        v.col("file-view", ui.Box { gap: 8.0 }) { mut v =>
+            fill_text(mut v, "name", fp.file, strong(), p.ink)
+            fill_text(mut v, "pos", "$end of ${fp.total_bytes} bytes", small(), p.dim)
+            if !m.diagx.report_error.is_empty() { fill_text(mut v, "err", m.diagx.report_error, body(), p.red_ink) }
+            let st = v.style(ui.Style { bg: .Some(p.canvas), radius: 5.0, border_w: 1.0, border: .Some(p.line) })
+            v.col("box", ui.Box { pad: ui.Insets.all(10.0), style: st }) { mut v =>
+                fill_text(mut v, "t", diag_soft_wrap(fp.content, 80), font(10.0, 16.0, FACE_MONO), p.ink)
+            }
+        }
+        return
+    }
+    let rep = m.diagx.report
+    let archive = isocast.proto.text(rep, "archive", "")
+    let busy = !m.diagx.report_busy.is_empty()
+    v.col("report", ui.Box { gap: 10.0 }) { mut v =>
+        if !archive.is_empty() {
+            let title = if m.diagx.report_withheld {
+                if m.remote_engine { "ZIP saved on the remote engine \u{2014} do not share" } else { "ZIP saved on this computer \u{2014} do not share" }
+            } else if m.remote_engine { "ZIP saved on the remote engine" } else { "ZIP saved on this computer" }
+            fill_text(mut v, "saved", title, strong(), if m.diagx.report_withheld { p.red_ink } else { p.green_ink })
+            diag_location(m, mut v, p, "loc", archive)
+            v.row("copy-row", ui.Box { align: .Center, gap: GAP }) { mut v =>
+                let copied = m.diagx.copied_tag == "report-path"
+                button(mut v, p, "copy", if copied { "Copied" } else { "Copy path" }, .Quiet, .Hug, FIELD_H, true, .DiagX(.CopyText { text: archive.clone(), tag: "report-path" }))
+            }
+        } else {
+            let scope = if m.remote_engine { "The remote engine collects the report and saves the ZIP on its computer." }
+                else if !m.ready() { "Connect to the engine to preview and save a diagnostic ZIP." }
+                else { "The private ZIP holds ISSUE.md and report.json with engine version, state, canvas and timing metrics. Nothing is uploaded." }
+            fill_text(mut v, "scope", scope, small(), p.dim)
+            fill_text(mut v, "priv", "Credentials, links and paths are scrubbed or hashed. No media is included.", small(), p.dim)
+            v.col("desc-box", ui.Box { gap: 4.0 }) { mut v =>
+                fill_text(mut v, "l", "What happened (optional)", small_strong(), p.ink)
+                if busy {
+                    fill_text(mut v, "d", if m.diagx.report_desc.is_empty() { "No description" } else { m.diagx.report_desc }, body(), p.dim)
+                } else {
+                    entry(m, mut v, p, "field", "What did you expect, and what happened instead?", m.diagx.report_desc, .Fill, "diagx:report-desc")
+                }
+            }
+        }
+        if !m.diagx.report_error.is_empty() {
+            fill_text(mut v, "err", m.diagx.report_error, body(), p.red_ink)
+        }
+        let issue = isocast.proto.text(rep, "issue_body", "")
+        if !issue.is_empty() {
+            if archive.is_empty() {
+                fill_text(mut v, "note", "Save ZIP collects a fresh snapshot on the engine's computer. It never submits a report.", small(), p.dim)
+            }
+            let split = try std.text.split_once(issue, "\n## Agent triage")
+            let has_triage = split is .Ok(_)
+            let shown = if !m.diagx.report_triage && split is .Ok(pair) { pair.before.trim_end().clone() } else { issue.clone() }
+            v.row("ih", ui.Box { align: .Center, gap: GAP }) { mut v =>
+                fill_text(mut v, "t", "ISSUE.md", small_strong(), p.ink)
+                if has_triage {
+                    button(mut v, p, "triage", if m.diagx.report_triage { "Hide triage" } else { "Show triage" }, .Quiet, .Hug, 22.0, true, .DiagX(.ToggleTriage))
+                }
+            }
+            let bst = v.style(ui.Style { bg: .Some(p.canvas), radius: 5.0, border_w: 1.0, border: .Some(p.line) })
+            v.col("ib", ui.Box { pad: ui.Insets.all(10.0), style: bst }) { mut v =>
+                fill_text(mut v, "t", diag_soft_wrap(shown, 80), font(10.0, 16.0, FACE_MONO), p.ink)
+            }
+            let files = isocast.proto.strings(isocast.proto.get(rep, "files"))
+            let sizes = isocast.proto.get(rep, "file_sizes")
+            let total = 0u64
+            for f in files { total = total.saturating_add(isocast.proto.number(sizes, f, 0)) }
+            let pid = isocast.proto.text(rep, "preview_id", "")
+            let readable = !busy && !pid.is_empty() && !pid.starts_with("app-") && m.can("report_file") && m.ready()
+            v.col("files", ui.Box {}) { mut v =>
+                diag_heading(mut v, p, "h", "${diag_counted(files.len(), "file")} \u{00b7} ${diag_bytes(total)} uncompressed")
+                hairline(mut v, "hl", p.line)
+                for i in 0..files.len() {
+                    let f = files[i]
+                    let sz = isocast.proto.number(sizes, f, 0)
+                    v.row_at("f", i, ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: GAP }) { mut v =>
+                        one_line(mut v, "n", f, DIAG_BODY_W - 180.0, font(10.0, 16.0, FACE_MONO), p.ink)
+                        aside(mut v, "sz", diag_bytes(sz), 72.0, mono(), p.dim)
+                        if readable && sz > 0 {
+                            button(mut v, p, "view", "View", .Quiet, .Hug, 22.0, true, .DiagX(.ReportFile(f.clone())))
+                        }
+                    }
+                    hairline(mut v, "s$i", p.line)
+                }
+            }
+        }
+    }
+}
+
+priv fn diag_report_foot(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    if !m.diagx.report_busy.is_empty() {
+        say(mut v, "busy", m.diagx.report_busy, body(), p.dim)
+        return
+    }
+    if m.diagx.file_page is .Some(fp) {
+        button(mut v, p, "back-rep", "Back to report", .Plain, .Hug, FIELD_H, true, .DiagX(.ReportFileBack))
+        if !fp.previous.is_empty() {
+            diag_btn(mut v, p, "prev", "Previous", .Plain, .Hug, FIELD_H, m.ready(), .DiagX(.ReportFileStep(false)))
+        }
+        if fp.next_offset.is_some() {
+            diag_btn(mut v, p, "next", "Next", .Plain, .Hug, FIELD_H, m.ready(), .DiagX(.ReportFileStep(true)))
+        }
+        return
+    }
+    let rep = m.diagx.report
+    let archive = isocast.proto.text(rep, "archive", "")
+    let has_preview = !isocast.proto.text(rep, "preview_id", "").is_empty() && archive.is_empty()
+    if !archive.is_empty() {
+        button(mut v, p, "new", "New report", .Plain, .Hug, FIELD_H, true, .DiagX(.ReportReset))
+    } else if has_preview {
+        diag_btn(mut v, p, "update", "Update preview", .Plain, .Hug, FIELD_H, m.ready() && m.can("bug_report"), .DiagX(.ReportCollect(true)))
+        diag_btn(mut v, p, "save", "Save ZIP", .Solid, .Hug, FIELD_H, m.ready() && m.can("bug_report"), .DiagX(.ReportCollect(false)))
+        button(mut v, p, "new", "New report", .Quiet, .Hug, FIELD_H, true, .DiagX(.ReportReset))
+    } else {
+        diag_btn(mut v, p, "preview", "Preview report", .Solid, .Hug, FIELD_H, m.ready() && m.can("bug_report"), .DiagX(.ReportCollect(true)))
+    }
+}
+
+// Library manager sheet (matching rune/library.rs).
+
+priv fn diag_library_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let busy = asked(m, "library") || asked(m, "library_create") || asked(m, "library_rename") || asked(m, "library_delete") || asked(m, "library_switch")
+    let lib = m.told("library")
+    tray(mut v, p, DIAG_LIB_W, .Fixed { pt: DIAG_LIB_H }) { mut v =>
+        sheet_head(mut v, p, "Profiles and Scene Collections")
+        hairline(mut v, "top", p.line)
+        v.scroll("list", ui.Box { h: .Fill, pad: ui.Insets.xy(20.0, 12.0) }) { mut v =>
+            v.col("all", ui.Box { gap: 10.0 }) { mut v =>
+                if !m.diagx.lib_error.is_empty() {
+                    fill_text(mut v, "err", m.diagx.lib_error, body(), p.red_ink)
+                }
+                if !m.diagx.lib_naming.is_empty() {
+                    let (kind, rest) = split_to(m.diagx.lib_naming)
+                    let verb = if rest == "+" { "New" } else if rest.starts_with("=") { "Duplicate" } else { "Rename" }
+                    let noun = if kind == "collection" { "scene collection" } else { "profile" }
+                    let ok = diag_lib_valid_name(m.diagx.lib_name)
+                    let bst = v.style(ui.Style { bg: .Some(p.bar), radius: 5.0, border_w: 1.0, border: .Some(p.line) })
+                    v.col("naming", ui.Box { gap: 6.0, pad: ui.Insets.all(10.0), style: bst }) { mut v =>
+                        fill_text(mut v, "h", "$verb $noun", small_strong(), p.ink)
+                        v.row("r", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: GAP }) { mut v =>
+                            entry(m, mut v, p, "field", "Name", m.diagx.lib_name, .Fill, "diagx:lib-name")
+                            v.on_key(.Enter, ui.Mods {}, .DiagX(.LibSave))
+                            diag_btn(mut v, p, "ok", if busy { "Saving\u{2026}" } else { "Save" }, .Solid, .Hug, FIELD_H, ok && !busy && m.ready(), .DiagX(.LibSave))
+                            button(mut v, p, "no", "Cancel", .Quiet, .Hug, FIELD_H, true, .DiagX(.LibCancel))
+                        }
+                        if !ok && !m.diagx.lib_name.trim().is_empty() {
+                            fill_text(mut v, "bad", "Use one line of up to 120 characters.", small(), p.red_ink)
+                        }
+                    }
+                }
+                if !lib.is_object() {
+                    fill_text(mut v, "wait", if busy { "Reading library\u{2026}" } else { "No library loaded." }, body(), p.dim)
+                    return
+                }
+                for (kind, title, noun) in [("profile", "Profiles", "profile"), ("collection", "Scene Collections", "scene collection")] {
+                    let all = diag_lib_entries(m, kind)
+                    v.col(kind, ui.Box {}) { mut v =>
+                        v.row("head", ui.Box { h: .Fixed { pt: 34.0 }, align: .Center, gap: GAP }) { mut v =>
+                            fill_text(mut v, "t", title, small_strong(), p.ink)
+                            let suggested = diag_lib_suggest(all, "Untitled")
+                            diag_btn(mut v, p, "new", "New\u{2026}", .Quiet, .Hug, 24.0, m.ready() && !busy, .DiagX(.LibName { what: "$kind:+", name: suggested }))
+                        }
+                        hairline(mut v, "hl", p.line)
+                        if all.is_empty() {
+                            v.row("empty", ui.Box { h: .Fixed { pt: 36.0 }, align: .Center }) { mut v =>
+                                fill_text(mut v, "t", "No ${noun}s yet", body(), p.dim)
+                            }
+                        }
+                        for i in 0..all.len() {
+                            let e = all[i]
+                            let id = isocast.proto.text(e, "id", "")
+                            let cur = isocast.proto.flag(e, "current", false)
+                            let prob = isocast.proto.text(e, "problem", "")
+                            let sum = isocast.proto.text(e, "summary", "")
+                            let label = diag_lib_label(e, all)
+                            let raw_name = diag_lib_raw_name(e)
+                            let ask_key = "$kind:$id"
+                            let other = all.find { x => isocast.proto.text(x, "id", "") != id && isocast.proto.text(x, "problem", "").is_empty() }
+                            let can_del = !cur || other.is_some()
+                            let rst = v.style(ui.Style { bg: .Some(if cur { p.select } else { ui.Color.clear() }) })
+                            v.col_at("e", i, ui.Box { pad: ui.Insets.xy(8.0, 6.0), gap: 3.0, style: rst }) { mut v =>
+                                if m.diagx.lib_ask == ask_key {
+                                    v.row("ask", ui.Box { h: .Fixed { pt: 30.0 }, align: .Center, gap: GAP }) { mut v =>
+                                        one_line(mut v, "q", "Delete \u{201c}$label\u{201d}?", 390.0, strong(), p.red_ink)
+                                        diag_btn(mut v, p, "yes", "Delete", .Danger, .Hug, FIELD_H, m.ready() && !busy, .DiagX(.LibDelete { kind: kind.clone(), id: id.clone() }))
+                                        button(mut v, p, "no", "Keep", .Quiet, .Hug, FIELD_H, true, .DiagX(.LibAsk("")))
+                                    }
+                                    if cur && other is .Some(nx) {
+                                        fill_text(mut v, "note", "Isocast switches to \u{201c}${diag_lib_label(nx, all)}\u{201d} first.", small(), p.dim)
+                                    }
+                                } else {
+                                    v.row("r", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                                        v.col("info", ui.Box { gap: 1.0 }) { mut v =>
+                                            one_line(mut v, "n", label, 300.0, if cur { strong() } else { body() }, p.ink)
+                                            if !prob.is_empty() { fill_text(mut v, "p", prob, small(), p.red_ink) }
+                                            else if !sum.is_empty() { one_line(mut v, "s", sum, 300.0, small(), p.dim) }
+                                        }
+                                        if cur {
+                                            say(mut v, "cur", "Current", small_strong(), p.green_ink)
+                                        } else if prob.is_empty() {
+                                            diag_btn(mut v, p, "sw", "Switch", .Plain, .Hug, 24.0, m.ready() && !busy, .DiagX(.LibSwitch { kind: kind.clone(), id: id.clone() }))
+                                        }
+                                        if prob.is_empty() {
+                                            let dup_name = diag_lib_suggest(all, raw_name)
+                                            diag_btn(mut v, p, "dup", "Duplicate", .Quiet, .Hug, 24.0, m.ready() && !busy, .DiagX(.LibName { what: "$kind:=$id", name: dup_name }))
+                                            symbol(mut v, p, "ren", .Pencil, p.dim, if m.ready() && !busy { .DiagX(.LibName { what: "$kind:$id", name: raw_name.clone() }) } else { .Nop })
+                                            v.describe_label("Rename $label")
+                                        }
+                                        if can_del {
+                                            symbol(mut v, p, "del", .Trash, p.dim, if m.ready() && !busy { .DiagX(.LibAsk(ask_key.clone())) } else { .Nop })
+                                            v.describe_label("Delete $label")
+                                        }
+                                    }
+                                }
+                            }
+                            hairline(mut v, "s$i", p.line)
+                        }
+                    }
+                }
+            }
+        }
+        hairline(mut v, "bot", p.line)
+        v.row("foot", ui.Box { h: .Fixed { pt: 48.0 }, align: .Center, gap: GAP, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            diag_btn(mut v, p, "refresh", "Refresh", .Quiet, .Hug, FIELD_H, m.ready() && !busy, .DiagX(.LibRefresh))
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            if m.diagx.from_settings {
+                button(mut v, p, "back", "Back to Settings", .Quiet, .Hug, FIELD_H, true, .DiagX(.BackToSettings))
+            }
+            button(mut v, p, "done", "Done", .Solid, .Fixed { pt: 64.0 }, FIELD_H, true, .Close)
+        }
+    }
+}

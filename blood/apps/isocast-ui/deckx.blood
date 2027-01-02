@@ -1,0 +1,1579 @@
+/// State, engine wiring, editing and snapshot screens for Slides.
+namespace isocast_ui
+
+pub const DECK_LINES_PER_PAGE: u64 = 80
+pub const DECK_MAX_LINES: u64 = 4000
+
+@derive(Copy, Eq, Show)
+pub enum DeckPage { None, NewService, Rename, EditItem, Import, SaveFile, OpenFile }
+
+pub struct DeckDraft {
+    pub editing_id: str = ""
+    pub kind: str = "song"
+    pub title: str = ""
+    pub format: str = "chordpro"
+    pub key: str = ""
+    pub artist: str = ""
+    pub copyright: str = ""
+    pub ccli: str = ""
+    pub footer: str = "first"
+    pub arrangement: str = ""
+    pub reference: str = ""
+    pub fields: Vec<ui.TextField> = [ui.TextField {}]
+    pub cursor: u64 = 0
+    pub line_page: u64 = 0
+    pub dirty: bool = false
+}
+
+pub struct DeckState {
+    pub note: str = ""
+    pub revision: u64 = 0
+    pub collection: str = ""
+    pub loading: bool = false
+    pub loaded_once: bool = false
+    pub late: bool = false
+    pub busy: bool = false
+    pub busy_id: u64 = 0
+    pub load_error: str = ""
+    pub save_error: str = ""
+    pub saved_path: str = ""
+    pub page: DeckPage = .None
+    pub form_error: str = ""
+    pub confirm_replace: bool = false
+    pub confirm_discard: bool = false
+    pub confirm_remove: str = ""
+    pub want_paste: bool = false
+    pub paste_line: u64 = 0
+    pub name_draft: str = ""
+    pub import_mode: str = "file"
+    pub import_path: str = ""
+    pub import_format: str = "auto"
+    pub import_title: str = ""
+    pub save_folder: str = ""
+    pub save_name: str = ""
+    pub open_path: str = ""
+    pub draft: DeckDraft = DeckDraft {}
+    pub follow_id: str = ""
+    pub demo_next_id: u64 = 4
+}
+
+pub enum DeckMsg {
+    Open(str),
+    Back,
+    Away,
+    Discard,
+    Refresh,
+    DismissError,
+    NewService,
+    Rename,
+    NameDraft(str),
+    SubmitName,
+    AddItem(str),
+    EditItem(u64),
+    AskRemove(str),
+    ConfirmRemove(str),
+    MoveItem { id: str, delta: i64 },
+    Line { index: u64, text: str },
+    LineChange { index: u64, change: ui.FieldChange },
+    SplitLine(u64),
+    JoinPrev(u64),
+    MoveCursor { from: u64, delta: i64 },
+    RequestPaste(u64),
+    PasteText { index: u64, text: str },
+    InsertLine { after: u64, text: str },
+    RemoveLine(u64),
+    LinePage(i64),
+    SetBody(str),
+    SubmitItem,
+    OpenImport,
+    ChooseImport,
+    SubmitImport,
+    OpenSave,
+    ChooseSaveFolder,
+    SubmitSave(bool),
+    OpenLoad,
+    ChooseOpenFile,
+    SubmitOpen,
+    AddText(str),
+    ToggleOutputs(bool),
+}
+
+priv fn deck_call(mut m: Model, mut out: Vec<Cmd>, method: str, move params: std.json.Value) -> u64 {
+    let id = m.next_id
+    call(mut m, mut out, method, move params)
+    id
+}
+
+priv fn deck_submit_call(mut m: Model, mut out: Vec<Cmd>, method: str, move params: std.json.Value) {
+    if !m.connected {
+        m.deckx.form_error = "The engine is offline"
+        return
+    }
+    if !m.can(method) {
+        m.deckx.form_error = "This engine does not support $method"
+        return
+    }
+    m.deckx.form_error = ""
+    m.deckx.busy = true
+    m.deckx.busy_id = deck_call(mut m, mut out, method, move params)
+}
+
+pub fn deck_request(mut m: Model, mut out: Vec<Cmd>) {
+    if !(m.mode is .Live) || !m.connected || !m.can("slides_get") { return }
+    if (m.pending.find_index { p => p.method == "slides_get" }).is_some() {
+        m.deckx.late = true
+        return
+    }
+    m.deckx.loading = true
+    call(mut m, mut out, "slides_get", no_params())
+}
+
+priv fn deck_kind_label(raw: str) -> str {
+    match raw {
+        "song" => "Song",
+        "scripture" => "Scripture",
+        "announcement" => "Announcement",
+        "blank" => "Blank",
+        "header" => "Header",
+        _ => title_case(raw),
+    }
+}
+
+priv fn deck_role_label(role: str) -> str {
+    match role {
+        "audience" => "Audience text",
+        "lower_third" => "Lower third",
+        "stage" => "Stage text",
+        "footer" => "Slide footer",
+        _ => "Slide text",
+    }
+}
+
+priv fn deck_role_key(role: str) -> str {
+    match role {
+        "audience" => "slides.audience",
+        "lower_third" => "slides.lower_third",
+        "stage" => "slides.stage",
+        "footer" => "slides.audience.footer",
+        _ => "slides.audience",
+    }
+}
+
+priv fn deck_footer_label(f: str) -> str {
+    match f {
+        "first" => "First slide",
+        "last" => "Last slide",
+        "all" => "Every slide",
+        _ => "None",
+    }
+}
+
+priv fn deck_scene_has_role(m: Model, role: str) -> bool {
+    let key = deck_role_key(role)
+    let scene = m.edited()
+    let sc = look_up(m.raw, "scenes@$scene")
+    if sc.is_null() { return false }
+    let sources = rows_of(m.raw, "sources")
+    for it in rows_of(sc, "items") {
+        let sid = isocast.proto.text(it, "source", "")
+        if sid.is_empty() { continue }
+        if (sources.any { s =>
+            let dk = isocast.proto.text(s, "data", "")
+            isocast.proto.text(s, "id", "") == sid && isocast.proto.text(s, "kind", "") == "text" &&
+                (dk == key || (role == "stage" && dk == "slides.stage.current"))
+        }) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn deck_has_display_outputs(m: Model) -> bool {
+    !isocast.proto.items(isocast.proto.get(m.raw, "display_outputs")).is_empty()
+}
+
+priv fn deck_outputs_open_count(m: Model) -> (u64, u64) {
+    let rows = isocast.proto.items(isocast.proto.get(m.raw, "display_outputs"))
+    let open = 0u64
+    for row in rows {
+        let cid = isocast.proto.text(row, "canvas_id", "")
+        let sc = isocast.proto.text(row, "scene", "")
+        let want = if sc.is_empty() { "program" } else { "scene" }
+        if (m.projectors.any { pr =>
+            isocast.proto.text(pr, "canvas", "main") == cid &&
+            isocast.proto.text(pr, "view", "program") == want &&
+            (want != "scene" || isocast.proto.text(pr, "scene", "") == sc)
+        }) {
+            open += 1
+        }
+    }
+    (open, rows.len())
+}
+
+priv fn deck_split_lines(text: str) -> Vec<str> {
+    let norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    let out: Vec<str> = []
+    for raw in std.text.split_views(norm, "\n") {
+        out.push(raw.to_owned())
+    }
+    if out.is_empty() { out.push("") }
+    out
+}
+
+priv fn deck_make_field(text: str, caret: u64) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(text)
+    let at = deck_snap_boundary(f.value, caret)
+    f.select(at, at)
+    f
+}
+
+priv fn deck_fields_from(text: str) -> Vec<ui.TextField> {
+    let out: Vec<ui.TextField> = []
+    for line in deck_split_lines(text) {
+        let f = ui.TextField {}
+        f.set(line)
+        out.push(move f)
+    }
+    if out.is_empty() { out.push(ui.TextField {}) }
+    out
+}
+
+priv fn deck_draft_body(d: DeckDraft) -> str {
+    let copy = [f.value.clone() for f in d.fields]
+    std.text.join(copy, "\n")
+}
+
+priv fn deck_snap_boundary(s: str, at: u64) -> u64 {
+    let pos = std.num.min(at, s.len())
+    while pos > 0 && !s.is_char_boundary(pos) { pos -= 1 }
+    pos
+}
+
+priv fn deck_col_to_byte(s: str, col: u64) -> u64 {
+    let at = 0u64
+    let n = 0u64
+    while at < s.len() && n < col {
+        at = s.next_grapheme(at)
+        n += 1
+    }
+    at
+}
+
+priv fn deck_byte_to_col(s: str, byte: u64) -> u64 {
+    let end = deck_snap_boundary(s, byte)
+    let at = 0u64
+    let n = 0u64
+    while at < end {
+        at = s.next_grapheme(at)
+        n += 1
+    }
+    n
+}
+
+priv fn deck_focus_line(mut m: Model, idx: u64) {
+    let n = m.deckx.draft.fields.len()
+    if n == 0 { return }
+    let at = std.num.min(idx, n - 1)
+    m.deckx.draft.cursor = at
+    m.deckx.draft.line_page = at / DECK_LINES_PER_PAGE
+    m.desk.focus_at = .Some(deck_line_field_id(at))
+}
+
+priv fn deck_join_prev(mut m: Model, i: u64) {
+    if i == 0 || i >= m.deckx.draft.fields.len() { return }
+    let prev = m.deckx.draft.fields[i - 1].value.clone()
+    let cur = m.deckx.draft.fields[i].value.clone()
+    let join_at = prev.len()
+    let merged = "$prev$cur"
+    m.deckx.draft.fields[i - 1] = deck_make_field(merged, join_at)
+    let _ = m.deckx.draft.fields.try_remove(i)
+    m.deckx.draft.dirty = true
+    m.deckx.confirm_discard = false
+    deck_focus_line(mut m, i - 1)
+}
+
+priv fn deck_paste_at(mut m: Model, index: u64, raw: str) {
+    if raw.is_empty() { return }
+    if m.deckx.draft.fields.is_empty() { m.deckx.draft.fields.push(ui.TextField {}) }
+    let i = std.num.min(index, m.deckx.draft.fields.len() - 1)
+    let text = if i == 0 && m.deckx.draft.fields[0].selection.start() == 0 &&
+        raw.len() >= 3 && raw.byte(0) == 0xefu8 && raw.byte(1) == 0xbbu8 && raw.byte(2) == 0xbfu8 {
+        raw[3..].clone()
+    } else { raw.clone() }
+    if text.len() > slides.MAX_TEXT {
+        m.deckx.form_error = "Pasted text exceeds ${slides.MAX_TEXT} bytes."
+        return
+    }
+    let parts = deck_split_lines(text)
+    if parts.len() == 1 {
+        let _ = m.deckx.draft.fields[i].paste(parts[0])
+        m.deckx.draft.dirty = true
+        m.deckx.confirm_discard = false
+        deck_focus_line(mut m, i)
+        return
+    }
+    let cur = m.deckx.draft.fields[i].value.clone()
+    let sel = m.deckx.draft.fields[i].selection
+    let lo = deck_snap_boundary(cur, sel.start())
+    let hi = deck_snap_boundary(cur, sel.end())
+    let head = cur[..lo].clone()
+    let tail = cur[hi..].clone()
+    let room = DECK_MAX_LINES.saturating_sub(m.deckx.draft.fields.len())
+    let extra = std.num.min(parts.len() - 1, room)
+    if extra < parts.len() - 1 {
+        m.deckx.form_error = "Paste truncated at $DECK_MAX_LINES lines."
+    } else {
+        m.deckx.form_error = ""
+    }
+    let first = "$head${parts[0]}"
+    m.deckx.draft.fields[i] = deck_make_field(first, first.len())
+    for k in 1..=extra {
+        let piece = parts[k].clone()
+        let is_last = k == extra
+        let line = if is_last { "$piece$tail" } else { piece.clone() }
+        let caret = if is_last { piece.len() } else { line.len() }
+        m.deckx.draft.fields.insert(i + k, deck_make_field(line, caret)) ?? ()
+    }
+    m.deckx.draft.dirty = true
+    m.deckx.confirm_discard = false
+    deck_focus_line(mut m, i + extra)
+}
+
+/// Receives raw clipboard text (with newlines intact) read by the window loop.
+pub fn deck_take_paste(mut m: Model, clip: Option<str>) {
+    m.deckx.want_paste = false
+    if !(m.sheet is .DeckX && (m.deckx.page is .EditItem | .Import)) { return }
+    let .Some(text) = clip else { return }
+    let line = m.deckx.paste_line
+    deck_paste_at(mut m, line, text)
+}
+
+/// Mirrors the focused editor line and its live caret/selection from the scene
+/// so Enter, Backspace, Up/Down and toolbar inserts act at the real cursor.
+pub fn deck_sync_scene(mut m: Model, scene: ui.Scene<Msg>) -> bool {
+    if !(m.sheet is .DeckX && (m.deckx.page is .EditItem | .Import)) { return false }
+    if m.desk.focus_at.is_some() { return false }
+    let focused = scene.focused()
+    if focused.is_none() { return false }
+    let total = m.deckx.draft.fields.len()
+    if total == 0 { return false }
+    let pages = std.num.max(1u64, (total + DECK_LINES_PER_PAGE - 1) / DECK_LINES_PER_PAGE)
+    let page = std.num.min(m.deckx.draft.line_page, pages - 1)
+    let start = page * DECK_LINES_PER_PAGE
+    let end = std.num.min(start + DECK_LINES_PER_PAGE, total)
+    for i in start..end {
+        if deck_line_field_id(i) != focused { continue }
+        let changed = m.deckx.draft.cursor != i
+        m.deckx.draft.cursor = i
+        let prev = m.deckx.draft.fields[i].selection
+        let was_start = prev.is_empty() && prev.caret == 0
+        let (anchor, caret) = if scene.eph.selection is .Some(sel) && sel.field == focused {
+            (sel.anchor.to_u64(), sel.head.to_u64())
+        } else if scene.eph.caret is .Some(c) && c.field == focused {
+            (c.at.to_u64(), c.at.to_u64())
+        } else {
+            (prev.anchor, prev.caret)
+        }
+        if anchor != prev.anchor || caret != prev.caret {
+            m.deckx.draft.fields[i].select(anchor, caret)
+            let now = m.deckx.draft.fields[i].selection
+            if (now.is_empty() && now.caret == 0) != was_start { return true }
+        }
+        return changed
+    }
+    false
+}
+
+priv fn deck_ui_basename(path: str) -> str {
+    let slash = std.text.rfind(path, "/") ?? path.len()
+    let back = std.text.rfind(path, "\\") ?? path.len()
+    let at = if slash < path.len() && back < path.len() { std.num.max(slash, back) + 1 }
+        else if slash < path.len() { slash + 1 }
+        else if back < path.len() { back + 1 }
+        else { 0u64 }
+    path[at..].clone()
+}
+
+priv fn deck_ui_dirname(path: str) -> str {
+    let slash = std.text.rfind(path, "/") ?? path.len()
+    let back = std.text.rfind(path, "\\") ?? path.len()
+    let at = if slash < path.len() && back < path.len() { std.num.max(slash, back) }
+        else if slash < path.len() { slash }
+        else if back < path.len() { back }
+        else { return "" }
+    if at == 0 { "/" } else { path[..at].clone() }
+}
+
+priv fn deck_ui_slug(name: str) -> str {
+    let out = ""
+    let dash = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            out.push_byte(b); dash = false
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8); dash = false
+        } else if !dash && !out.is_empty() {
+            out.push("-"); dash = true
+        }
+        if out.len() >= 48 { break }
+    }
+    while out.ends_with("-") { out = out[..out.len() - 1].clone() }
+    if out.is_empty() { "service" } else { out }
+}
+
+priv fn deck_line_field_id(ix: u64) -> ui.Id {
+    ui.key("app").child("layer").child("scrim").child("center").child("sheet")
+        .child("body").child("lines-box").child("lines").index(ix).child("f")
+}
+
+priv fn deck_parse_arr_text(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split_views(raw, ",") {
+        let t = part.trim()
+        if !t.is_empty() { out.push(t) }
+    }
+    out
+}
+
+priv fn deck_draft_status(d: DeckDraft) -> (bool, str) {
+    let body = deck_draft_body(d)
+    if d.kind == "song" {
+        if body.trim().is_empty() { return (false, "Add at least one line of lyrics.") }
+        let res = if d.format == "chordpro" { try slides.parse_chordpro(body) } else { try slides.parse(body) }
+        let .Ok(parsed) = res else { return (false, "Could not parse lyrics; check for empty slides or control characters.") }
+        let arr = slides.Arrangement { order: deck_parse_arr_text(d.arrangement) }
+        match try arr.expand(parsed) {
+            .Ok(cues) => {
+                let ids = [s.id.clone() for s in parsed.sections]
+                let n = cues.len()
+                let word = if n == 1 { "slide" } else { "slides" }
+                (true, "$n $word \u{00b7} sections: ${std.text.join(ids, ", ")}")
+            },
+            .Err(.UnknownSection { id, valid }) => (false, "Unknown section '$id'. Valid: ${std.text.join(valid, ", ")}"),
+            .Err(e) => (false, "Invalid song: ${std.text.show(e)}"),
+        }
+    } else if d.kind == "scripture" {
+        let r = d.reference.trim()
+        if r.is_empty() { return (false, "Enter a scripture reference.") }
+        if r.len() > 64 { return (false, "Reference must be at most 64 bytes.") }
+        if body.trim().is_empty() { return (false, "Enter the passage text.") }
+        let pages = (d.fields.len() + 1) / 2
+        (true, "${d.fields.len()} lines \u{00b7} $pages lower-third ${if pages == 1 { "page" } else { "pages" }}")
+    } else {
+        if body.trim().is_empty() { return (false, "Enter the announcement text.") }
+        let pages = (d.fields.len() + 1) / 2
+        (true, "${d.fields.len()} lines \u{00b7} $pages lower-third ${if pages == 1 { "page" } else { "pages" }}")
+    }
+}
+
+priv fn deck_draft_json(d: DeckDraft) -> std.json.Value {
+    let body = deck_draft_body(d)
+    if d.kind == "song" {
+        let arr = [js(x) for x in deck_parse_arr_text(d.arrangement)]
+        let editing = !d.editing_id.is_empty()
+        let pairs: Vec<(str, std.json.Value)> = [
+            ("kind", js("song")),
+            ("format", js(d.format)),
+            ("footer", js(d.footer)),
+            ("arrangement", ja(arr)),
+            ("text", js(body)),
+        ]
+        // On a new song, omit blank metadata fields so inline ChordPro directives survive.
+        if editing || !d.title.trim().is_empty() { pairs.push(("title", js(d.title.trim()))) }
+        if editing || !d.key.trim().is_empty() { pairs.push(("key", js(d.key.trim()))) }
+        if editing || !d.artist.trim().is_empty() { pairs.push(("artist", js(d.artist.trim()))) }
+        if editing || !d.copyright.trim().is_empty() { pairs.push(("copyright", js(d.copyright.trim()))) }
+        if editing || !d.ccli.trim().is_empty() { pairs.push(("ccli", js(d.ccli.trim()))) }
+        jo(pairs)
+    } else if d.kind == "scripture" {
+        jo([
+            ("kind", js("scripture")),
+            ("title", js(d.title.trim())),
+            ("reference", js(d.reference.trim())),
+            ("text", js(body)),
+        ])
+    } else {
+        jo([
+            ("kind", js("announcement")),
+            ("title", js(d.title.trim())),
+            ("text", js(body)),
+        ])
+    }
+}
+
+priv fn deck_item_from_draft(id: str, d: DeckDraft) -> Result<ServiceItem, str> {
+    let body = deck_draft_body(d)
+    if d.kind == "song" {
+        let res = if d.format == "chordpro" { try slides.parse_chordpro(body) } else { try slides.parse(body) }
+        let parsed = match res {
+            .Ok(v) => v,
+            .Err(e) => return .Err("Could not parse song: ${std.text.show(e)}"),
+        }
+        let title = if !d.title.trim().is_empty() { d.title.trim() }
+            else if !parsed.meta.title.trim().is_empty() { parsed.meta.title.trim() }
+            else { "Untitled song" }
+        parsed.meta.title = title.clone()
+        let editing = !d.editing_id.is_empty()
+        if editing || !d.key.trim().is_empty() { parsed.meta.key = d.key.trim() }
+        if editing || !d.artist.trim().is_empty() { parsed.meta.artist = d.artist.trim() }
+        if editing || !d.copyright.trim().is_empty() { parsed.meta.copyright = d.copyright.trim() }
+        if editing || !d.ccli.trim().is_empty() { parsed.meta.ccli = d.ccli.trim() }
+        parsed.footer = slides.parse_footer(d.footer) ?? .First
+        let arr_ids = deck_parse_arr_text(d.arrangement)
+        let arr = slides.Arrangement { order: arr_ids.clone() }
+        let cues = match try arr.expand(parsed) {
+            .Ok(c) => c,
+            .Err(.UnknownSection { id: bad, valid }) => return .Err("Unknown section '$bad'. Valid: ${std.text.join(valid, ", ")}"),
+            .Err(e) => return .Err("Invalid song: ${std.text.show(e)}"),
+        }
+        let cards: Vec<SlideCard> = []
+        for c in cues {
+            let sl = parsed.sections[c.section].slides[c.slide]
+            cards.push(SlideCard { section: sl.section.clone(), text: sl.text.clone() })
+        }
+        let secs = [s.id.clone() for s in parsed.sections]
+        return .Ok(ServiceItem {
+            id: id.clone(), kind: "Song", raw_kind: "song", title, key: parsed.meta.key.clone(),
+            format: d.format.clone(), artist: parsed.meta.artist.clone(), ccli: parsed.meta.ccli.clone(),
+            copyright: parsed.meta.copyright.clone(), footer: slides.footer_name(parsed.footer),
+            has_chords: parsed.has_chords(), arrangement: arr_ids, sections: secs,
+            source: slides.format_body(parsed, d.format == "chordpro"), cards,
+        })
+    }
+    if d.kind == "scripture" {
+        let reference = d.reference.trim()
+        if reference.is_empty() { return .Err("Enter a scripture reference.") }
+        if reference.len() > 64 { return .Err("Reference must be at most 64 bytes.") }
+        if body.trim().is_empty() { return .Err("Enter the passage text.") }
+        let title = if !d.title.trim().is_empty() { d.title.trim() } else { reference.clone() }
+        return .Ok(ServiceItem {
+            id: id.clone(), kind: "Scripture", raw_kind: "scripture", title,
+            reference: reference.clone(), source: body.clone(),
+            cards: [SlideCard { section: reference, text: body }],
+        })
+    }
+    if body.trim().is_empty() { return .Err("Enter the announcement text.") }
+    let first = ""
+    for f in d.fields { if !f.value.trim().is_empty() { first = f.value.trim(); break } }
+    let title = if !d.title.trim().is_empty() { d.title.trim() } else if !first.is_empty() { first } else { "Announcement" }
+    .Ok(ServiceItem {
+        id: id.clone(), kind: "Announcement", raw_kind: "announcement", title,
+        source: body.clone(), cards: [SlideCard { section: "Announcement", text: body }],
+    })
+}
+
+priv fn deck_rebuild_demo(mut m: Model, live_id: str, live_idx: u64, live_slide: u64) {
+    let order = slides.ServiceOrder.new()
+    for it in m.service.items {
+        let built: Result<(), slides.Error> = try {
+            match it.raw_kind {
+                "song" => {
+                    let d = if it.format == "chordpro" { slides.parse_chordpro(it.source)? } else { slides.parse(it.source)? }
+                    d.meta.title = it.title.clone()
+                    d.meta.key = it.key.clone()
+                    d.meta.artist = it.artist.clone()
+                    d.meta.ccli = it.ccli.clone()
+                    d.meta.copyright = it.copyright.clone()
+                    d.footer = slides.parse_footer(it.footer) ?? .First
+                    order.push(.Song(move d, slides.Arrangement { order: it.arrangement.clone() }))?
+                },
+                "scripture" => order.push(.Scripture(it.reference.clone(), it.source.clone()))?,
+                "announcement" => order.push(.Announcement(it.source.clone()))?,
+                "blank" => order.push(.Blank)?,
+                _ => order.push(.Header(it.title.clone()))?,
+            }
+        }
+        if built is .Err(e) { m.service.error = std.text.show(e); return }
+    }
+    if !order.has_playable() {
+        m.service.presenter = .None
+        if m.service.browse >= m.service.items.len() { m.service.browse = 0 }
+        return
+    }
+    let .Ok(p) = try slides.Presenter.new(order.clone()) else { m.service.presenter = .None; return }
+    let want: Option<u64> = if !live_id.is_empty() {
+        m.service.items.find_index { it => it.id == live_id }
+    } else { .None }
+    if want is .Some(ni) && order.slide_count(ni) > 0 {
+        let sl = std.num.min(live_slide, order.slide_count(ni) - 1)
+        p.go(ni, sl) ?? ()
+    } else if order.first_playable_near(live_idx) is .Some(ni) {
+        p.go(ni, 0) ?? ()
+    }
+    p.set_layer(m.service.layer)
+    p.set_chords(m.service.chords, m.service.steps)
+    p.set_stage_message(if m.service.alert.is_empty() { .None } else { .Some(m.service.alert.clone()) })
+    m.service.presenter = .Some(p)
+    if m.service.browse >= m.service.items.len() {
+        m.service.browse = if m.service.items.is_empty() { 0 } else { m.service.items.len() - 1 }
+    }
+}
+
+priv fn deck_demo_anchor(m: Model) -> (str, u64, u64) {
+    let .Some(p) = m.service.presenter else { return ("", 0, 0) }
+    let (i, sl) = p.position()
+    let id = if i < m.service.items.len() { m.service.items[i].id.clone() } else { "" }
+    (id, i, sl)
+}
+
+priv fn deck_open_page(mut m: Model, page: DeckPage) {
+    m.deckx.page = page
+    m.deckx.form_error = ""
+    m.deckx.confirm_replace = false
+    m.deckx.confirm_discard = false
+    m.deckx.confirm_remove = ""
+    m.deckx.want_paste = false
+    m.deckx.busy = false
+    m.sheet = .DeckX
+}
+
+priv fn deck_add_text_demo(mut m: Model, mut out: Vec<Cmd>, role: str) {
+    let key = deck_role_key(role)
+    let label = deck_role_label(role)
+    let scene = m.edited()
+    if deck_scene_has_role(m, role) {
+        m.note = "$label is already in ${m.scene_name(scene)}"
+        return
+    }
+    let (w, h) = canvas_size(m)
+    let (base, size, align, rect) = match role {
+        "lower_third" => ("slides-lower-third", 52u64, "center", rect_of(w * 0.1, h * 0.68, w * 0.8, h * 0.22)),
+        "stage" => ("slides-stage", 48u64, "left", rect_of(w * 0.1, h * 0.1, w * 0.8, h * 0.8)),
+        "footer" => ("slides-footer", 32u64, "center", rect_of(w * 0.1, h * 0.8, w * 0.8, h * 0.1)),
+        _ => ("slides-audience", 72u64, "center", rect_of(w * 0.1, h * 0.1, w * 0.8, h * 0.68)),
+    }
+    let known = (rows_of(m.raw, "sources").find { s =>
+        isocast.proto.text(s, "kind", "") == "text" && isocast.proto.text(s, "data", "") == key
+    })
+    let id = if known is .Some(s) { isocast.proto.text(s, "id", base) } else { unused_id(m, "sources", base) }
+    let p = if known.is_some() { jo([]) } else {
+        jo([("sources", ja([jo([
+            ("id", js(id)), ("kind", js("text")), ("name", js(label)),
+            ("data", js(key)), ("size", jn(size)), ("color", js(if role == "footer" { "#b8b8b8" } else { "#f2f2f2" })),
+            ("align", js(align)),
+        ])]))])
+    }
+    if !look_up(m.raw, "scenes@$scene").is_null() {
+        p = compose(p, nest("scenes@$scene/items", ja([jo([
+            ("source", js(id)), ("fit", js("contain")), ("visible", jn(true)), ("rect", rect),
+        ])])), "")
+    }
+    if edit_now(mut m, mut out, p, "Add $label") {
+        m.note = "Added $label to ${m.scene_name(scene)}"
+    }
+}
+
+priv fn deck_update(mut m: Model, mut out: Vec<Cmd>, move msg: DeckMsg) {
+    match move msg {
+        .Open(x) => { m.deckx.note = x; m.sheet = .Slides; deck_request(mut m, mut out) },
+        .Back => {
+            if m.deckx.page is .EditItem && m.deckx.draft.dirty && !m.deckx.confirm_discard {
+                m.deckx.confirm_discard = true
+                m.deckx.form_error = "Discard unsaved changes?"
+                return
+            }
+            m.deckx.page = .None
+            m.deckx.form_error = ""
+            m.deckx.confirm_replace = false
+            m.deckx.confirm_discard = false
+            m.deckx.want_paste = false
+            m.deckx.busy = false
+            m.sheet = .Slides
+        },
+        .Away => {
+            if m.deckx.page is .EditItem && m.deckx.draft.dirty && !m.deckx.confirm_discard {
+                m.deckx.confirm_discard = true
+                m.deckx.form_error = "Discard unsaved changes?"
+                return
+            }
+            m.deckx.page = .None
+            m.deckx.form_error = ""
+            m.deckx.confirm_replace = false
+            m.deckx.confirm_discard = false
+            m.deckx.want_paste = false
+            m.deckx.busy = false
+            m.sheet = .None
+            m.pick = .None
+        },
+        .Discard => {
+            m.deckx.page = .None
+            m.deckx.form_error = ""
+            m.deckx.confirm_replace = false
+            m.deckx.confirm_discard = false
+            m.deckx.draft.dirty = false
+            m.deckx.want_paste = false
+            m.deckx.busy = false
+            m.sheet = .Slides
+        },
+        .Refresh => { m.service.error = ""; deck_request(mut m, mut out) },
+        .DismissError => { m.service.error = ""; m.deckx.load_error = ""; m.deckx.save_error = "" },
+        .NewService => {
+            m.deckx.name_draft = "Sunday Morning"
+            deck_open_page(mut m, .NewService)
+        },
+        .Rename => {
+            m.deckx.name_draft = m.service.name.clone()
+            deck_open_page(mut m, .Rename)
+        },
+        .NameDraft(t) => m.deckx.name_draft = t,
+        .SubmitName => {
+            let name = m.deckx.name_draft.trim()
+            if name.is_empty() { m.deckx.form_error = "Enter a service name."; return }
+            if m.deckx.page is .Rename {
+                if m.mode is .Live {
+                    deck_submit_call(mut m, mut out, "slides_edit", jo([("op", js("rename")), ("name", js(name))]))
+                } else {
+                    m.service.name = name
+                    m.deckx.page = .None
+                    m.sheet = .Slides
+                }
+            } else if m.mode is .Live {
+                deck_submit_call(mut m, mut out, "slides_load", jo([("new", jn(true)), ("name", js(name))]))
+            } else {
+                m.service = Service { loaded: true, name }
+                m.deckx.page = .None
+                m.sheet = .Slides
+            }
+        },
+        .AddItem(kind) => {
+            let k = if kind is "song" | "scripture" | "announcement" { kind } else { "song" }
+            let fields: Vec<ui.TextField> = if k == "song" { deck_fields_from("[Verse 1]\n") } else { [ui.TextField {}] }
+            let cursor = if k == "song" { 1u64 } else { 0u64 }
+            m.deckx.draft = DeckDraft { kind: k, fields, cursor }
+            deck_open_page(mut m, .EditItem)
+        },
+        .EditItem(i) => {
+            if i >= m.service.items.len() { return }
+            let it = m.service.items[i]
+            if !(it.raw_kind is "song" | "scripture" | "announcement") {
+                m.service.error = "${it.kind} items have no editable text."
+                return
+            }
+            m.deckx.draft = DeckDraft {
+                editing_id: it.id.clone(),
+                kind: it.raw_kind.clone(),
+                title: it.title.clone(),
+                format: if it.format == "chordpro" { "chordpro" } else { "plain" },
+                key: it.key.clone(),
+                artist: it.artist.clone(),
+                copyright: it.copyright.clone(),
+                ccli: it.ccli.clone(),
+                footer: if it.footer.is_empty() { "first" } else { it.footer.clone() },
+                arrangement: std.text.join(it.arrangement, ", "),
+                reference: it.reference.clone(),
+                fields: deck_fields_from(it.source),
+            }
+            deck_open_page(mut m, .EditItem)
+        },
+        .AskRemove(id) => m.deckx.confirm_remove = id,
+        .ConfirmRemove(id) => {
+            m.deckx.confirm_remove = ""
+            if id.is_empty() { return }
+            if m.mode is .Live {
+                if !m.connected { m.service.error = "The engine is offline"; return }
+                let _ = deck_call(mut m, mut out, "slides_edit", jo([("op", js("remove")), ("id", js(id))]))
+            } else if (m.service.items.find_index { it => it.id == id }) is .Some(i) {
+                let (lid, lix, lsl) = deck_demo_anchor(m)
+                let _ = m.service.items.try_remove(i)
+                deck_rebuild_demo(mut m, lid, lix, lsl)
+            }
+        },
+        .MoveItem { id, delta } => {
+            let .Some(from) = (m.service.items.find_index { it => it.id == id }) else { return }
+            let to_i = from.to_i64().saturating_add(delta)
+            if to_i < 0 || to_i >= m.service.items.len().to_i64() { return }
+            let to = to_i.to_u64()
+            if m.mode is .Live {
+                if !m.connected { m.service.error = "The engine is offline"; return }
+                m.deckx.follow_id = id.clone()
+                let _ = deck_call(mut m, mut out, "slides_edit", jo([("op", js("move")), ("id", js(id)), ("to", jn(to))]))
+            } else {
+                let (lid, lix, lsl) = deck_demo_anchor(m)
+                let .Some(it) = m.service.items.try_remove(from) else { return }
+                m.service.items.insert(to, move it) ?? ()
+                m.service.browse = to
+                deck_rebuild_demo(mut m, lid, lix, lsl)
+            }
+        },
+        .Line { index, text } => {
+            if index < m.deckx.draft.fields.len() {
+                m.deckx.draft.fields[index] = deck_make_field(text, text.len())
+                m.deckx.draft.cursor = index
+                m.deckx.draft.dirty = true
+                m.deckx.confirm_discard = false
+            }
+        },
+        .LineChange { index, change } => {
+            if index >= m.deckx.draft.fields.len() { return }
+            m.deckx.draft.cursor = index
+            if (change.operation is .Paste | .Commit | .Type) && (change.text.contains("\n") || change.text.contains("\r")) {
+                m.deckx.draft.fields[index].select(change.selection.anchor, change.selection.caret)
+                deck_paste_at(mut m, index, change.text)
+                return
+            }
+            if change.operation is .Backspace && index > 0 &&
+                change.selection.is_empty() && change.selection.caret == 0 {
+                deck_join_prev(mut m, index)
+                return
+            }
+            let act = m.deckx.draft.fields[index].apply_change(change)
+            if act is .Changed {
+                m.deckx.draft.dirty = true
+                m.deckx.confirm_discard = false
+            }
+        },
+        .SplitLine(i) => {
+            if i >= m.deckx.draft.fields.len() || m.deckx.draft.fields.len() >= DECK_MAX_LINES { return }
+            let cur = m.deckx.draft.fields[i].value.clone()
+            let sel = m.deckx.draft.fields[i].selection
+            let lo = deck_snap_boundary(cur, sel.start())
+            let hi = deck_snap_boundary(cur, sel.end())
+            let head = cur[..lo].clone()
+            let tail = cur[hi..].clone()
+            m.deckx.draft.fields[i] = deck_make_field(head, head.len())
+            m.deckx.draft.fields.insert(i + 1, deck_make_field(tail, 0)) ?? ()
+            m.deckx.draft.dirty = true
+            m.deckx.confirm_discard = false
+            deck_focus_line(mut m, i + 1)
+        },
+        .JoinPrev(i) => deck_join_prev(mut m, i),
+        .MoveCursor { from, delta } => {
+            let n = m.deckx.draft.fields.len()
+            if n == 0 || from >= n { return }
+            let to_i = from.to_i64().saturating_add(delta)
+            if to_i < 0 || to_i >= n.to_i64() { return }
+            let to = to_i.to_u64()
+            let col = deck_byte_to_col(m.deckx.draft.fields[from].value, m.deckx.draft.fields[from].selection.caret)
+            let byte = deck_col_to_byte(m.deckx.draft.fields[to].value, col)
+            m.deckx.draft.fields[to].select(byte, byte)
+            deck_focus_line(mut m, to)
+        },
+        .RequestPaste(i) => {
+            m.deckx.paste_line = i
+            m.deckx.want_paste = true
+        },
+        .PasteText { index, text } => deck_paste_at(mut m, index, text),
+        .InsertLine { after, text } => {
+            if m.deckx.draft.fields.len() == 1 && m.deckx.draft.fields[0].value.is_empty() && !text.is_empty() {
+                m.deckx.draft.fields[0] = deck_make_field(text, text.len())
+                m.deckx.draft.dirty = true
+                m.deckx.confirm_discard = false
+                deck_focus_line(mut m, 0)
+                return
+            }
+            if m.deckx.draft.fields.len() >= DECK_MAX_LINES { return }
+            let at = std.num.min(after.saturating_add(1), m.deckx.draft.fields.len())
+            let caret = text.len()
+            m.deckx.draft.fields.insert(at, deck_make_field(text, caret)) ?? ()
+            m.deckx.draft.dirty = true
+            m.deckx.confirm_discard = false
+            deck_focus_line(mut m, at)
+        },
+        .RemoveLine(i) => {
+            if i >= m.deckx.draft.fields.len() { return }
+            if m.deckx.draft.fields.len() == 1 {
+                m.deckx.draft.fields[0] = ui.TextField {}
+                m.deckx.draft.cursor = 0
+            } else {
+                let _ = m.deckx.draft.fields.try_remove(i)
+                let last = m.deckx.draft.fields.len() - 1
+                if m.deckx.draft.cursor > last { m.deckx.draft.cursor = last }
+                let max_page = last / DECK_LINES_PER_PAGE
+                if m.deckx.draft.line_page > max_page { m.deckx.draft.line_page = max_page }
+            }
+            m.deckx.draft.dirty = true
+            m.deckx.confirm_discard = false
+        },
+        .LinePage(d) => {
+            let pages = std.num.max(1u64, (m.deckx.draft.fields.len() + DECK_LINES_PER_PAGE - 1) / DECK_LINES_PER_PAGE)
+            let next = std.num.clamp(m.deckx.draft.line_page.to_i64().saturating_add(d), 0i64, (pages - 1).to_i64())
+            m.deckx.draft.line_page = next.to_u64()
+        },
+        .SetBody(text) => {
+            m.deckx.draft.fields = deck_fields_from(text)
+            m.deckx.draft.cursor = 0
+            m.deckx.draft.line_page = 0
+            m.deckx.draft.dirty = true
+            m.deckx.confirm_discard = false
+        },
+        .SubmitItem => {
+            let (ok, why) = deck_draft_status(m.deckx.draft)
+            if !ok { m.deckx.form_error = why; return }
+            let editing = m.deckx.draft.editing_id.clone()
+            if m.mode is .Live {
+                let item = deck_draft_json(m.deckx.draft)
+                if editing.is_empty() {
+                    deck_submit_call(mut m, mut out, "slides_edit", jo([("op", js("add")), ("item", item)]))
+                } else {
+                    m.deckx.follow_id = editing.clone()
+                    deck_submit_call(mut m, mut out, "slides_edit", jo([("op", js("update")), ("id", js(editing)), ("item", item)]))
+                }
+            } else {
+                let id = if editing.is_empty() {
+                    let n = m.deckx.demo_next_id
+                    m.deckx.demo_next_id += 1
+                    "item-$n"
+                } else { editing.clone() }
+                match deck_item_from_draft(id, m.deckx.draft) {
+                    .Ok(built) => {
+                        let (lid, lix, lsl) = deck_demo_anchor(m)
+                        if !m.service.loaded { m.service.loaded = true; m.service.name = "Service" }
+                        if editing.is_empty() {
+                            m.service.items.push(move built)
+                            m.service.browse = m.service.items.len() - 1
+                        } else if (m.service.items.find_index { it => it.id == editing }) is .Some(i) {
+                            m.service.items[i] = move built
+                            m.service.browse = i
+                        }
+                        deck_rebuild_demo(mut m, lid, lix, lsl)
+                        m.deckx.page = .None
+                        m.sheet = .Slides
+                    },
+                    .Err(e) => m.deckx.form_error = e,
+                }
+            }
+        },
+        .OpenImport => {
+            m.deckx.import_mode = if m.mode is .Live && !m.remote_engine { "file" } else { "text" }
+            m.deckx.import_path = ""
+            m.deckx.import_format = "auto"
+            m.deckx.import_title = ""
+            m.deckx.draft = DeckDraft { kind: "song", fields: [ui.TextField {}] }
+            deck_open_page(mut m, .Import)
+        },
+        .ChooseImport => {
+            if !m.remote_engine { out.push(.Choose { to: "deckx:import-file", folder: false }) }
+        },
+        .SubmitImport => {
+            let fmt = m.deckx.import_format.clone()
+            let title = m.deckx.import_title.trim()
+            if m.deckx.import_mode == "file" && m.mode is .Live && !m.remote_engine {
+                let path = m.deckx.import_path.trim()
+                if path.is_empty() { m.deckx.form_error = "Choose a ChordPro or text file."; return }
+                let pairs: Vec<(str, std.json.Value)> = [("path", js(path)), ("format", js(fmt))]
+                if !title.is_empty() { pairs.push(("title", js(title))) }
+                deck_submit_call(mut m, mut out, "slides_import", jo(pairs))
+            } else {
+                let body = deck_draft_body(m.deckx.draft)
+                if body.trim().is_empty() { m.deckx.form_error = "Enter at least one line to import."; return }
+                if m.mode is .Live {
+                    let pairs: Vec<(str, std.json.Value)> = [("text", js(body)), ("format", js(fmt))]
+                    if !title.is_empty() { pairs.push(("title", js(title))) }
+                    deck_submit_call(mut m, mut out, "slides_import", jo(pairs))
+                } else {
+                    let use_cp = if fmt == "chordpro" { true } else if fmt == "plain" { false } else { slides.looks_like_chordpro(body) }
+                    let d = DeckDraft { kind: "song", title, format: if use_cp { "chordpro" } else { "plain" }, fields: m.deckx.draft.fields.clone() }
+                    let n = m.deckx.demo_next_id
+                    m.deckx.demo_next_id += 1
+                    match deck_item_from_draft("item-$n", d) {
+                        .Ok(built) => {
+                            let (lid, lix, lsl) = deck_demo_anchor(m)
+                            if !m.service.loaded { m.service.loaded = true; m.service.name = "Service" }
+                            m.service.items.push(move built)
+                            m.service.browse = m.service.items.len() - 1
+                            deck_rebuild_demo(mut m, lid, lix, lsl)
+                            m.deckx.page = .None
+                            m.sheet = .Slides
+                        },
+                        .Err(e) => m.deckx.form_error = e,
+                    }
+                }
+            }
+        },
+        .OpenSave => {
+            if !m.deckx.saved_path.is_empty() {
+                m.deckx.save_folder = deck_ui_dirname(m.deckx.saved_path)
+                m.deckx.save_name = deck_ui_basename(m.deckx.saved_path)
+            } else {
+                if m.deckx.save_folder.is_empty() {
+                    let rec = isocast.proto.text(look_up(m.raw, "recording"), "folder", "")
+                    if rec.starts_with("/") || rec.contains(":\\") { m.deckx.save_folder = rec }
+                }
+                m.deckx.save_name = "${deck_ui_slug(m.service.name)}.slides.json"
+            }
+            deck_open_page(mut m, .SaveFile)
+        },
+        .ChooseSaveFolder => {
+            if !m.remote_engine { out.push(.Choose { to: "deckx:save-folder", folder: true }) }
+        },
+        .SubmitSave(replace) => {
+            let folder = m.deckx.save_folder.trim()
+            let name = m.deckx.save_name.trim()
+            if folder.is_empty() { m.deckx.form_error = "Choose a folder to save into."; return }
+            if name.is_empty() { m.deckx.form_error = "Enter a file name."; return }
+            if m.mode is .Live {
+                m.deckx.confirm_replace = false
+                deck_submit_call(mut m, mut out, "slides_save", jo([
+                    ("folder", js(folder)), ("name", js(name)), ("replace", jn(replace)),
+                ]))
+            } else {
+                m.deckx.form_error = "Saving files requires a live engine."
+            }
+        },
+        .OpenLoad => {
+            m.deckx.open_path = m.deckx.saved_path.clone()
+            deck_open_page(mut m, .OpenFile)
+        },
+        .ChooseOpenFile => {
+            if !m.remote_engine { out.push(.Choose { to: "deckx:open-file", folder: false }) }
+        },
+        .SubmitOpen => {
+            let path = m.deckx.open_path.trim()
+            if path.is_empty() { m.deckx.form_error = "Choose a saved .slides.json file."; return }
+            if m.mode is .Live {
+                deck_submit_call(mut m, mut out, "slides_load", jo([("path", js(path))]))
+            } else {
+                m.deckx.form_error = "Opening files requires a live engine."
+            }
+        },
+        .AddText(role) => {
+            if m.mode is .Live {
+                if !m.connected { m.service.error = "The engine is offline"; return }
+                let scene = m.edited()
+                let pairs: Vec<(str, std.json.Value)> = [("role", js(role))]
+                if !scene.is_empty() { pairs.push(("scene", js(scene))) }
+                let _ = deck_call(mut m, mut out, "slides_add_text", jo(pairs))
+            } else {
+                deck_add_text_demo(mut m, mut out, role)
+            }
+        },
+        .ToggleOutputs(close) => {
+            if m.mode is .Live {
+                if !m.connected { m.service.error = "The engine is offline"; return }
+                if m.remote_engine { m.service.error = "Projector windows open only for a local engine"; return }
+                if !close && !m.projector_unavailable.is_empty() {
+                    m.service.error = m.projector_unavailable.clone()
+                    return
+                }
+                let _ = deck_call(mut m, mut out, "slides_open_outputs", jo([("close", jn(close))]))
+            }
+        },
+    }
+}
+
+priv fn deck_parse_view(v: std.json.Value) -> Option<slides.View> {
+    if !v.is_object() { return .None }
+    let a = isocast.proto.get(v, "audience")
+    let l = isocast.proto.get(v, "lower_third")
+    let s = isocast.proto.get(v, "stage")
+    let layer = slides.parse_layer(isocast.proto.text(a, "layer", "live")) ?? .Live
+    let next_v = isocast.proto.get(s, "next")
+    let msg_v = isocast.proto.get(s, "message")
+    .Some(slides.View {
+        item: isocast.proto.number(v, "item", 0),
+        slide: isocast.proto.number(v, "slide", 0),
+        audience: slides.Audience {
+            layer,
+            text: isocast.proto.text(a, "text", ""),
+            footer: isocast.proto.text(a, "footer", ""),
+        },
+        lower_third: slides.LowerThird {
+            text: isocast.proto.text(l, "text", ""),
+            section: isocast.proto.text(l, "section", ""),
+            page: isocast.proto.number(l, "page", 0),
+            pages: isocast.proto.number(l, "pages", 0),
+        },
+        stage: slides.Stage {
+            visible: isocast.proto.flag(s, "visible", false),
+            current: isocast.proto.text(s, "current", ""),
+            next: if next_v.is_null() { .None } else { next_v.as_str() },
+            section: isocast.proto.text(s, "section", ""),
+            progress: isocast.proto.text(s, "progress", ""),
+            section_progress: isocast.proto.text(s, "section_progress", ""),
+            notes: isocast.proto.text(s, "notes", ""),
+            message: if msg_v.is_null() { .None } else { msg_v.as_str() },
+        },
+    })
+}
+
+pub fn deck_apply_state(mut m: Model, result: std.json.Value, follow_live: bool) {
+    let rev = isocast.proto.number(result, "revision", 0)
+    let col = isocast.proto.text(result, "collection", "")
+    if m.deckx.loaded_once && col == m.deckx.collection && rev < m.deckx.revision { return }
+    let prev_id = if !m.deckx.follow_id.is_empty() {
+        let f = m.deckx.follow_id.clone()
+        m.deckx.follow_id = ""
+        f
+    } else if m.service.browse < m.service.items.len() {
+        m.service.items[m.service.browse].id.clone()
+    } else { "" }
+    let items: Vec<ServiceItem> = []
+    for row in isocast.proto.items(isocast.proto.get(result, "items")) {
+        let rk = isocast.proto.text(row, "kind", "song")
+        let cards: Vec<SlideCard> = []
+        for c in isocast.proto.items(isocast.proto.get(row, "cards")) {
+            cards.push(SlideCard {
+                section: isocast.proto.text(c, "section", ""),
+                text: isocast.proto.text(c, "text", ""),
+            })
+        }
+        let secs: Vec<str> = [isocast.proto.text(sc, "id", "") for sc in isocast.proto.items(isocast.proto.get(row, "sections"))]
+        let source = if rk == "song" { isocast.proto.text(row, "source", "") } else { isocast.proto.text(row, "text", "") }
+        items.push(ServiceItem {
+            id: isocast.proto.text(row, "id", ""),
+            kind: deck_kind_label(rk),
+            raw_kind: rk,
+            title: isocast.proto.text(row, "title", ""),
+            key: isocast.proto.text(row, "key", ""),
+            format: isocast.proto.text(row, "format", "plain"),
+            artist: isocast.proto.text(row, "artist", ""),
+            ccli: isocast.proto.text(row, "ccli", ""),
+            copyright: isocast.proto.text(row, "copyright", ""),
+            footer: isocast.proto.text(row, "footer", "first"),
+            has_chords: isocast.proto.flag(row, "has_chords", false),
+            arrangement: isocast.proto.strings(isocast.proto.get(row, "arrangement")),
+            sections: secs,
+            reference: isocast.proto.text(row, "reference", ""),
+            source,
+            cards,
+        })
+    }
+    let st = isocast.proto.get(result, "state")
+    let view = deck_parse_view(isocast.proto.get(result, "view"))
+    let safe_view: Option<slides.View> = if view is .Some(v) && v.item < items.len() { .Some(v.clone()) } else { .None }
+    m.deckx.revision = rev
+    m.deckx.collection = col
+    m.deckx.loaded_once = true
+    m.deckx.load_error = isocast.proto.text(result, "load_error", "")
+    m.deckx.save_error = isocast.proto.text(result, "save_error", "")
+    m.deckx.saved_path = isocast.proto.text(result, "saved_path", "")
+    m.service.loaded = isocast.proto.flag(result, "loaded", false)
+    m.service.name = isocast.proto.text(result, "name", "")
+    m.service.items = items
+    m.service.presenter = .None
+    m.service.view = safe_view.clone()
+    m.service.steps = std.num.clamp(isocast.proto.get(st, "transpose").as_i64() ?? 0i64, -11i64, 11i64).to_i32()
+    m.service.chords = isocast.proto.flag(st, "chords", true)
+    m.service.layer = slides.parse_layer(isocast.proto.text(st, "layer", "live")) ?? .Live
+    m.service.alert = isocast.proto.text(st, "message", "")
+    if m.service.items.is_empty() {
+        m.service.browse = 0
+    } else if follow_live && safe_view is .Some(v) {
+        m.service.browse = v.item
+    } else if !prev_id.is_empty() && (m.service.items.find_index { it => it.id == prev_id }) is .Some(bi) {
+        m.service.browse = bi
+    } else if safe_view is .Some(v) {
+        m.service.browse = v.item
+    } else {
+        m.service.browse = 0
+    }
+}
+
+/// Sees every reply first. Return true only for calls this feature owns.
+priv fn deck_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, method: str, v: std.json.Value) -> bool {
+    let err = isocast.proto.get(v, "error")
+    if method is "library_switch" | "library_create" | "library_delete" | "library_import" | "library_import_obs" | "template_apply" {
+        if err.is_null() { deck_request(mut m, mut out) }
+        return false
+    }
+    if !method.starts_with("slides_") { return false }
+    let msg = isocast.proto.text(err, "message", "Request failed")
+    let result = isocast.proto.get(v, "result")
+    let was_form = m.deckx.busy && id == m.deckx.busy_id
+    if was_form { m.deckx.busy = false; m.deckx.busy_id = 0 }
+    if method == "slides_get" {
+        m.deckx.loading = false
+        m.deckx.loaded_once = true
+        if !err.is_null() { m.service.error = msg } else { deck_apply_state(mut m, result, false) }
+        if m.deckx.late { m.deckx.late = false; deck_request(mut m, mut out) }
+        return true
+    }
+    if method == "slides_save" {
+        if !err.is_null() {
+            if msg.contains("already exists") && m.sheet is .DeckX {
+                m.deckx.confirm_replace = true
+                m.deckx.form_error = "A file with that name already exists."
+            } else if m.sheet is .DeckX { m.deckx.form_error = msg }
+            else { m.service.error = msg }
+        } else {
+            let path = isocast.proto.text(result, "path", "")
+            if !path.is_empty() {
+                m.deckx.saved_path = path.clone()
+                m.note = "Saved ${deck_ui_basename(path)}"
+            } else {
+                m.note = "Service saved"
+                m.deckx.save_error = ""
+            }
+            m.deckx.form_error = ""
+            m.deckx.confirm_replace = false
+            if m.sheet is .DeckX && m.deckx.page is .SaveFile { m.deckx.page = .None; m.sheet = .Slides }
+        }
+        return true
+    }
+    if method == "slides_add_text" {
+        if !err.is_null() {
+            m.service.error = msg.clone()
+            m.note = msg
+        } else {
+            let already = isocast.proto.flag(result, "already_present", false)
+            let label = deck_role_label(isocast.proto.text(result, "role", "audience"))
+            let sc = isocast.proto.text(result, "scene", "")
+            let sc_name = if m.find_scene(sc).is_some() { m.scene_name(sc) } else { sc }
+            m.note = if already { "$label is already in $sc_name" } else { "Added $label to $sc_name" }
+            m.service.error = ""
+            if !already { ask(mut m, mut out, "get") }
+        }
+        return true
+    }
+    if method == "slides_open_outputs" {
+        if !err.is_null() {
+            m.service.error = msg.clone()
+            m.note = msg
+        } else {
+            projector_list(mut m, result)
+            let notes = isocast.proto.strings(isocast.proto.get(result, "notes"))
+            if !notes.is_empty() { m.note = notes[0].clone() }
+            else if !isocast.proto.items(isocast.proto.get(result, "closed")).is_empty() { m.note = "Closed display outputs" }
+            else { m.note = "Opened display outputs" }
+            m.service.error = ""
+        }
+        return true
+    }
+    if !err.is_null() {
+        m.deckx.follow_id = ""
+        if was_form && m.sheet is .DeckX { m.deckx.form_error = msg } else { m.service.error = msg }
+        return true
+    }
+    let added = isocast.proto.text(result, "added_id", "")
+    if !added.is_empty() { m.deckx.follow_id = added }
+    let follow_live = method is "slides_go" | "slides_next" | "slides_prev" | "slides_load"
+    deck_apply_state(mut m, result, follow_live)
+    m.service.error = ""
+    m.deckx.confirm_remove = ""
+    if was_form && m.sheet is .DeckX {
+        m.deckx.form_error = ""
+        m.deckx.page = .None
+        m.sheet = .Slides
+    }
+    true
+}
+
+/// Sees every event first. Return true only for events this feature owns.
+priv fn deck_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) -> bool {
+    if isocast.proto.text(p, "type", "") != "slides_changed" { return false }
+    let rev = isocast.proto.number(p, "revision", 0)
+    let col = isocast.proto.text(p, "collection", "")
+    if !m.deckx.loaded_once || rev != m.deckx.revision || col != m.deckx.collection {
+        deck_request(mut m, mut out)
+    }
+    true
+}
+
+priv fn deck_hello(mut m: Model, mut out: Vec<Cmd>) {
+    m.deckx.late = false
+    m.deckx.busy = false
+    m.deckx.busy_id = 0
+    m.deckx.revision = 0
+    if m.can("slides_get") {
+        m.deckx.loaded_once = false
+        deck_request(mut m, mut out)
+    } else {
+        m.deckx.loading = false
+        m.deckx.loaded_once = true
+    }
+}
+
+priv fn deck_timers(_m: Model, mut _out: Vec<(str, i64, Msg)>) { () }
+
+/// Fields and chosen files addressed "deckx:...".
+priv fn deck_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) {
+    let text = plain(value)
+    match rest {
+        "name" => m.deckx.name_draft = text,
+        "kind" => {
+            let body = deck_draft_body(m.deckx.draft)
+            if text != "song" && body == "[Verse 1]\n" {
+                m.deckx.draft.fields = [ui.TextField {}]
+                m.deckx.draft.cursor = 0
+            } else if text == "song" && body.is_empty() {
+                m.deckx.draft.fields = deck_fields_from("[Verse 1]\n")
+                m.deckx.draft.cursor = 1
+            }
+            m.deckx.draft.kind = text
+            m.deckx.form_error = ""
+        },
+        "title" => { m.deckx.draft.title = text; m.deckx.draft.dirty = true; m.deckx.confirm_discard = false },
+        "format" => { m.deckx.draft.format = text; m.deckx.draft.dirty = true; m.deckx.form_error = "" },
+        "key" => { m.deckx.draft.key = text; m.deckx.draft.dirty = true; m.deckx.confirm_discard = false },
+        "artist" => { m.deckx.draft.artist = text; m.deckx.draft.dirty = true; m.deckx.confirm_discard = false },
+        "copyright" => { m.deckx.draft.copyright = text; m.deckx.draft.dirty = true; m.deckx.confirm_discard = false },
+        "ccli" => { m.deckx.draft.ccli = text; m.deckx.draft.dirty = true; m.deckx.confirm_discard = false },
+        "footer" => { m.deckx.draft.footer = text; m.deckx.draft.dirty = true; m.deckx.confirm_discard = false },
+        "arrangement" => { m.deckx.draft.arrangement = text; m.deckx.draft.dirty = true; m.deckx.confirm_discard = false },
+        "reference" => { m.deckx.draft.reference = text; m.deckx.draft.dirty = true; m.deckx.confirm_discard = false },
+        "import-mode" => { m.deckx.import_mode = text; m.deckx.form_error = "" },
+        "import-file" => { m.deckx.import_path = text; m.deckx.form_error = "" },
+        "import-format" => m.deckx.import_format = text,
+        "import-title" => m.deckx.import_title = text,
+        "save-folder" => { m.deckx.save_folder = text; m.deckx.confirm_replace = false; m.deckx.form_error = "" },
+        "save-name" => { m.deckx.save_name = text; m.deckx.confirm_replace = false; m.deckx.form_error = "" },
+        "open-file" => { m.deckx.open_path = text; m.deckx.form_error = "" },
+        "add-item" => match text {
+            "import" => deck_update(mut m, mut out, .OpenImport),
+            _ => deck_update(mut m, mut out, .AddItem(text)),
+        },
+        "service-menu" => match text {
+            "new" => deck_update(mut m, mut out, .NewService),
+            "rename" => deck_update(mut m, mut out, .Rename),
+            "import" => deck_update(mut m, mut out, .OpenImport),
+            "open" => deck_update(mut m, mut out, .OpenLoad),
+            "save" => deck_update(mut m, mut out, .OpenSave),
+            _ => {},
+        },
+        "add-text" => deck_update(mut m, mut out, .AddText(text)),
+        _ => {},
+    }
+}
+
+priv fn deck_choices(m: Model, rest: str) -> Vec<Choice> {
+    match rest {
+        "footer" => [
+            choice("First slide", js("first"), js(m.deckx.draft.footer)),
+            choice("Last slide", js("last"), js(m.deckx.draft.footer)),
+            choice("Every slide", js("all"), js(m.deckx.draft.footer)),
+            choice("None", js("none"), js(m.deckx.draft.footer)),
+        ],
+        "add-item" => [
+            Choice { label: "Song", value: js("song") },
+            Choice { label: "Scripture", value: js("scripture") },
+            Choice { label: "Announcement", value: js("announcement") },
+            Choice { label: "Import ChordPro or text\u{2026}", value: js("import") },
+        ],
+        "service-menu" => {
+            let out: Vec<Choice> = [Choice { label: "New service\u{2026}", value: js("new") }]
+            if m.service.loaded { out.push(Choice { label: "Rename\u{2026}", value: js("rename") }) }
+            out.push(Choice { label: "Import ChordPro or text\u{2026}", value: js("import") })
+            if m.mode is .Live && !m.remote_engine {
+                out.push(Choice { label: "Open file\u{2026}", value: js("open") })
+                if m.service.loaded { out.push(Choice { label: "Save file\u{2026}", value: js("save") }) }
+            }
+            out
+        },
+        "add-text" => [
+            Choice { label: "Audience text", value: js("audience"), on: deck_scene_has_role(m, "audience") },
+            Choice { label: "Lower third", value: js("lower_third"), on: deck_scene_has_role(m, "lower_third") },
+            Choice { label: "Stage text", value: js("stage"), on: deck_scene_has_role(m, "stage") },
+            Choice { label: "Slide footer", value: js("footer"), on: deck_scene_has_role(m, "footer") },
+        ],
+        _ => [],
+    }
+}
+
+priv fn deck_live_sample() -> Model {
+    let m = demo()
+    m.mode = .Live
+    m.connected = true
+    m.engine = .Up
+    m.socket = "/tmp/s"
+    m.caps = ["slides_get", "slides_load", "slides_save", "slides_import", "slides_edit", "slides_go",
+        "slides_next", "slides_prev", "slides_layer", "slides_clear", "slides_blackout", "slides_stage",
+        "slides_add_text", "slides_open_outputs", "projector_list", "projector_open", "projector_close"]
+    m.service = Service {}
+    m.deckx = DeckState { loaded_once: true, collection: "default" }
+    m
+}
+
+priv fn deck_screens(mut out: Vec<(str, Model)>) {
+    let empty = deck_live_sample()
+    empty.sheet = .Slides
+    out.push(("slides-empty", empty.clone()))
+
+    let dock_empty = deck_live_sample()
+    reveal(mut dock_empty, .Slides, false)
+    out.push(("slides-dock-empty", move dock_empty))
+
+    let blank_svc = deck_live_sample()
+    blank_svc.service.loaded = true
+    blank_svc.service.name = "Sunday Morning"
+    blank_svc.sheet = .Slides
+    out.push(("slides-empty-service", move blank_svc))
+
+    let edit_song = after([.Slides, .DeckX(.EditItem(0))])
+    out.push(("slides-edit-song", edit_song.clone()))
+    edit_song.desk.daylight = true
+    out.push(("slides-edit-song-daylight", move edit_song))
+
+    let add_scr = after([.Slides, .DeckX(.AddItem("scripture")),
+        .Form(.Put { to: "deckx:reference", value: js("Psalm 100:1-2") }),
+        .DeckX(.SetBody("Make a joyful noise unto the LORD, all ye lands.\nServe the LORD with gladness."))])
+    out.push(("slides-edit-scripture", move add_scr))
+
+    let imp = deck_live_sample()
+    let _ = update(mut imp, .DeckX(.OpenImport))
+    imp.deckx.import_path = "/Users/Shared/Worship/amazing-grace.cho"
+    out.push(("slides-import", move imp))
+
+    let save = deck_live_sample()
+    save.service.loaded = true
+    save.service.name = "Sunday Morning"
+    let _ = update(mut save, .DeckX(.OpenSave))
+    save.deckx.save_folder = "/Users/Shared/Worship"
+    save.deckx.save_name = "sunday-morning.slides.json"
+    save.deckx.confirm_replace = true
+    save.deckx.form_error = "A file with that name already exists."
+    out.push(("slides-save", move save))
+
+    let imp_remote = deck_live_sample()
+    imp_remote.remote_engine = true
+    let _ = update(mut imp_remote, .DeckX(.OpenImport))
+    let _ = update(mut imp_remote, .DeckX(.PasteText { index: 0, text: "{title: Be Thou My Vision}\r\n{key: Eb}\r\n[Verse 1]\r\n[Eb]Be Thou my [Bb]vision, O [Cm]Lord of my [Ab]heart\r\n---\r\n[Bb]Naught be all [Eb]else to me" }))
+    out.push(("slides-import-text", move imp_remote))
+
+    let err = after([.Slides])
+    err.service.error = "data.slides.audience: cannot change data shown while Cover is on; uncover or make the change locally"
+    out.push(("slides-error", move err))
+}
+
+test "slides screens and editor lay out with zero findings at 1100x680, 1280x800 and 1440x900" {
+    provide { std.sys.Host } {
+        let screens: Vec<(str, Model)> = []
+        deck_screens(mut screens)
+        let main_s = after([.Slides, .Slide(.Go { item: 0, slide: 2 }), .Slide(.Preset("Two minutes"))])
+        screens.push(("slides-main", main_s.clone()))
+        main_s.desk.daylight = true
+        screens.push(("slides-main-day", move main_s))
+        let new_s = after([.Slides, .DeckX(.NewService)])
+        screens.push(("slides-new", move new_s))
+        let open_s = deck_live_sample()
+        let _ = update(mut open_s, .DeckX(.OpenLoad))
+        screens.push(("slides-open", move open_s))
+        // Also check Settings > Hotkeys with the new Slides group added.
+        let hk = after([.Settings, .Set(.Page(.Hotkeys))])
+        let acts = rows_of(hk.told("hotkeys_actions"), "actions")
+        acts.push(jo([("id", js("slides.next")), ("label", js("Next slide")), ("group", js("Slides"))]))
+        acts.push(jo([("id", js("slides.prev")), ("label", js("Previous slide")), ("group", js("Slides"))]))
+        learn(mut hk, "hotkeys_actions", jo([("actions", ja(acts))]))
+        screens.push(("keys-with-slides", move hk))
+        for (w0, h0) in [(1100.0f32, 680.0f32), (1280.0f32, 800.0f32), (1440.0f32, 900.0f32)] {
+            for (name, m) in screens {
+                let sh = ui.FakeShell {}
+                let w = ui.Scene.open<Msg>(8192, w0, h0)
+                settle(mut w, m, mut sh)
+                let f = findings(w)
+                if f != 0 { std.sys.Stdio.eprintln("LAYOUT $name at ${w0}x${h0}: $f") }
+                assert f == 0
+            }
+        }
+    }
+}
+
+test "demo slides editing adds, edits, reorders, removes and adds slide text; live wires RPCs and events" {
+    let m = demo()
+    let _ = update(mut m, .DeckX(.AddItem("announcement")))
+    let _ = update(mut m, .Form(.Put { to: "deckx:title", value: js("Youth Night") }))
+    let _ = update(mut m, .DeckX(.SetBody("Friday at 7 pm\nBring a friend")))
+    let _ = update(mut m, .DeckX(.SubmitItem))
+    assert m.sheet is .Slides && m.service.items.len() == 4 && m.service.items[3].title == "Youth Night"
+    let id = m.service.items[3].id.clone()
+    let _ = update(mut m, .DeckX(.MoveItem { id: id.clone(), delta: -1 }))
+    assert m.service.items[2].id == id && m.service.browse == 2
+    let _ = update(mut m, .DeckX(.ConfirmRemove(id)))
+    assert m.service.items.len() == 3
+    let _ = update(mut m, .DeckX(.AddText("lower_third")))
+    assert deck_scene_has_role(m, "lower_third")
+
+    // Live mode: hello requests slides_get; slides_changed re-fetches; errors stay visible.
+    let live = Model { mode: .Live, templates: isocast.templates.list() }
+    live.pending.push(Pending { id: 1, method: "hello" })
+    let after_hello = update(mut live, .Reply(r#"{"id":1,"result":{"capabilities":["slides_get","slides_edit","slides_next","slides_save"]}}"#))
+    assert call_of(after_hello, "slides_get") && !live.service.loaded && live.service.items.is_empty()
+    let gid = live.pending[0].id
+    let _ = update(mut live, .Reply("{\"id\":$gid,\"result\":{\"revision\":2,\"collection\":\"default\",\"loaded\":true,\"name\":\"Evening\",\"items\":[{\"id\":\"item-1\",\"kind\":\"announcement\",\"title\":\"Hi\",\"text\":\"Welcome\",\"cards\":[{\"section\":\"Announcement\",\"text\":\"Welcome\"}]}],\"state\":{\"item\":0,\"slide\":0,\"page\":0,\"layer\":\"live\",\"chords\":true,\"transpose\":0,\"message\":\"\"},\"view\":{\"item\":0,\"slide\":0,\"audience\":{\"layer\":\"live\",\"text\":\"Welcome\",\"footer\":\"\"},\"lower_third\":{\"text\":\"Welcome\",\"section\":\"\",\"page\":0,\"pages\":1},\"stage\":{\"visible\":true,\"current\":\"Welcome\",\"next\":null,\"section\":\"\",\"progress\":\"1/1\",\"section_progress\":\"1/1\",\"notes\":\"\",\"message\":null}}}}"))
+    assert live.service.loaded && live.service.name == "Evening" && live.service.items.len() == 1
+    assert live.slide_view() is .Some(v) && v.audience.text == "Welcome"
+    // Same revision event does not refetch; newer revision does.
+    assert update(mut live, .Reply(r#"{"method":"event","params":{"type":"slides_changed","revision":2,"collection":"default"}}"#)).is_empty()
+    assert call_of(update(mut live, .Reply(r#"{"method":"event","params":{"type":"slides_changed","revision":3,"collection":"default"}}"#)), "slides_get")
+}
+
+test "slides editor supports multiline paste, Enter split, Backspace join, Up/Down, cursor inserts and remote import" {
+    provide { std.sys.Host } {
+        let m = demo()
+        let _ = update(mut m, .DeckX(.AddItem("song")))
+        assert deck_draft_body(m.deckx.draft) == "[Verse 1]\n" && !m.deckx.draft.dirty
+        // Switching kind away from untouched Song clears the seeded [Verse 1].
+        let _ = update(mut m, .Form(.Put { to: "deckx:kind", value: js("scripture") }))
+        assert deck_draft_body(m.deckx.draft) == ""
+        let _ = update(mut m, .Form(.Put { to: "deckx:kind", value: js("song") }))
+        assert deck_draft_body(m.deckx.draft) == "[Verse 1]\n"
+
+        // Paste a multi-line CRLF + BOM song at line 1 via RequestPaste -> deck_take_paste.
+        let _ = update(mut m, .DeckX(.SetBody("")))
+        let _ = update(mut m, .DeckX(.RequestPaste(0)))
+        assert m.deckx.want_paste
+        deck_take_paste(mut m, .Some("\u{feff}{key: D}\r\n[Verse 1]\r\nHello world\r\nSecond line"))
+        assert !m.deckx.want_paste && m.deckx.draft.fields.len() == 4
+        assert m.deckx.draft.fields[0].value == "{key: D}" && m.deckx.draft.fields[2].value == "Hello world"
+        assert m.deckx.draft.cursor == 3
+
+        // Blank metadata on a new song is omitted so inline {key: D} survives.
+        let j = deck_draft_json(m.deckx.draft)
+        assert isocast.proto.get(j, "key").is_null()
+
+        // Up moves cursor from line 3 to line 2 and preserves column; Enter splits mid-line.
+        m.deckx.draft.fields[2].select(5, 5)
+        let _ = update(mut m, .DeckX(.SplitLine(2)))
+        assert m.deckx.draft.fields.len() == 5
+        assert m.deckx.draft.fields[2].value == "Hello" && m.deckx.draft.fields[3].value == " world"
+        assert m.deckx.draft.cursor == 3 && m.deckx.draft.fields[3].selection.caret == 0
+
+        // Backspace at col 0 joins back onto line 2 with caret at 5.
+        let _ = update(mut m, .DeckX(.JoinPrev(3)))
+        assert m.deckx.draft.fields.len() == 4 && m.deckx.draft.fields[2].value == "Hello world"
+        assert m.deckx.draft.cursor == 2 && m.deckx.draft.fields[2].selection.caret == 5
+
+        // Toolbar insert goes after cursor (line 2), not at the end of the song.
+        let _ = update(mut m, .DeckX(.InsertLine { after: m.deckx.draft.cursor, text: "---" }))
+        assert m.deckx.draft.fields[3].value == "---" && m.deckx.draft.fields[4].value == "Second line"
+
+        // Up/Down move cursor and focus through a real ui.Scene; Cmd+V fires RequestPaste; Backspace on empty line joins.
+        let _ = update(mut m, .DeckX(.InsertLine { after: 3, text: "" }))
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w, m, mut sh)
+        let f4 = deck_line_field_id(4)
+        w.input_with(mut m, .Focus { id: f4 }, view, on_msg)
+        settle(mut w, m, mut sh)
+        press(mut w, mut m, mut sh, [ui.Input.Key { key: .Backspace }])
+        assert m.deckx.draft.fields.len() == 5 && m.deckx.draft.cursor == 3
+        let f3 = deck_line_field_id(3)
+        w.input_with(mut m, .Focus { id: f3 }, view, on_msg)
+        settle(mut w, m, mut sh)
+        press(mut w, mut m, mut sh, [ui.Input.Key { key: .Up }])
+        assert m.deckx.draft.cursor == 2
+        let f2 = deck_line_field_id(2)
+        w.input_with(mut m, .Focus { id: f2 }, view, on_msg)
+        settle(mut w, m, mut sh)
+        press(mut w, mut m, mut sh, [ui.Input.Key { key: .Char { ch: 118u32 }, mods: ui.Mods { cmd: true } }])
+        assert m.deckx.want_paste && m.deckx.paste_line == 2
+        // R2-B2: single-line paste keeps caret after pasted text and sets focus_at,
+        // blocking deck_sync_scene from restoring the stale pre-paste scene caret.
+        m.deckx.draft.fields[2].select(5, 5)
+        let _ = w.eph.caret_to(f2, 5u32)
+        m.desk.focus_at = .None
+        deck_take_paste(mut m, .Some(" dear"))
+        assert m.deckx.draft.fields[2].value == "Hello dear world"
+        assert m.deckx.draft.fields[2].selection.caret == 10 && m.desk.focus_at == .Some(f2)
+        assert !deck_sync_scene(mut m, w)
+        assert m.deckx.draft.fields[2].selection.caret == 10
+
+        // Unsaved-draft guard blocks first Close/Back, then Discard returns to Slides.
+        let _ = update(mut m, .Close)
+        assert m.sheet is .DeckX && m.deckx.confirm_discard
+        let _ = update(mut m, .DeckX(.Discard))
+        assert m.sheet is .Slides && !m.deckx.confirm_discard
+
+        // Remote engine defaults Import to Text and submits pasted multi-line text via slides_import.
+        let rem = deck_live_sample()
+        rem.remote_engine = true
+        let _ = update(mut rem, .DeckX(.OpenImport))
+        assert rem.deckx.import_mode == "text"
+        let _ = update(mut rem, .DeckX(.PasteText { index: 0, text: "{title: Hope}\n[G]Sing\n---\n[D]Again" }))
+        let cmds = update(mut rem, .DeckX(.SubmitImport))
+        assert call_of(cmds, "slides_import")
+        let p = params_of(cmds, "slides_import")
+        assert isocast.proto.get(p, "path").is_null() && isocast.proto.text(p, "text", "").contains("\n---\n")
+    }
+}

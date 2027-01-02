@@ -45,11 +45,73 @@ pub fn know_change(mut m: Model, setup: std.json.Value) {
     if ms > 0 { m.fade_len = ms }
 }
 
-/// What the key for it can say, the most first: its name and how long it takes, or less.
+/// Named transition presets stored in `setup.transition_presets`.
+pub fn stage_presets(m: Model) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    if look_up(m.raw, "transition_presets") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let v = values.get(i)
+            if v.is_object() { out.push((keys.get(i).clone(), v.clone())) }
+        }
+    }
+    out
+}
+
+/// The name of the preset matching the current transition, or empty.
+pub fn stage_selected_preset(m: Model) -> str {
+    let now = m.change_now()
+    for (name, preset) in stage_presets(m) {
+        if stage_same_json(preset, now) { return name.clone() }
+    }
+    ""
+}
+
+priv fn stage_change_customized(now: std.json.Value) -> bool {
+    let .Object { keys, .. } = now else { return false }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if !(k is "kind" | "duration_ms" | "file") { return true }
+    }
+    false
+}
+
+/// One-shot Studio Mode take using a named quick transition ("fade" or "black").
+pub fn stage_quick_take(mut m: Model, mut out: Vec<Cmd>, which: str) {
+    if !m.ready() {
+        m.note = if m.engine is .Down { "The engine is offline" } else { "The engine is still starting" }
+        return
+    }
+    if !m.studio || m.preview.is_empty() || m.preview == m.program { return }
+    if !m.typing.is_empty() { commit_typing(mut m, mut out) }
+    m.ed.ask = ""
+    let raw_ms = isocast.proto.number(look_up(m.raw, "transition"), "duration_ms", 0)
+    let ms = if raw_ms > 0 { raw_ms } else if m.fade_len > 0 { m.fade_len } else { 300 }
+    let ms = std.num.clamp(ms, 1u64, CHANGE_MOST.to_u64())
+    let tr = if which == "black" {
+        jo([("kind", js("fade_to_color")), ("color", js("#000000")), ("switch_point", jn(50u64)), ("duration_ms", jn(ms))])
+    } else {
+        jo([("kind", js("fade")), ("duration_ms", jn(ms))])
+    }
+    let old = m.program.clone()
+    m.program = m.preview.clone()
+    m.leaving = old.clone()
+    m.fade_ms = m.now_ms
+    m.preview = old
+    call(mut m, mut out, "take", jo([("transition", tr)]))
+}
+
+/// Studio Mode Fade to Black quick transition.
+pub fn stage_fade_to_black(mut m: Model, mut out: Vec<Cmd>) { stage_quick_take(mut m, mut out, "black") }
+
+/// What the key for it can say, the most first: a matching preset, its name and duration, or less.
 pub fn Model.change_labels(m: Model) -> Vec<str> {
-    let kind = isocast.proto.text(transition(m, true), "kind", "fade")
+    let active = transition(m, true)
+    let kind = isocast.proto.text(active, "kind", "fade")
     let name = change_name(kind)
     let out: Vec<str> = []
+    for (pname, preset) in stage_presets(m) {
+        if stage_same_json(preset, active) { out.push(pname.clone()); break }
+    }
     if kind != "stinger" { out.push("$name ${m.fade_len} ms") }
     out.push(name)
     for (_, short, id) in CHANGES { if id == kind { out.push(short.clone()) } }
@@ -105,11 +167,31 @@ priv fn change_put(mut m: Model, mut out: Vec<Cmd>, field: str, value: std.json.
     let steps = field.split("/")
     let gone = std.json.Value.Null
     let to = match steps[0] {
+        "preset" => {
+            let name = plain(value)
+            m.ed.want = ""
+            let .Some(found) = (stage_presets(m).find { p => p.0 == name }) else { return }
+            if stage_same_json(found.1, now) { return }
+            let p = change_patch(m, found.1)
+            let _ = edit_now(mut m, mut out, p, "Use $name transition")
+            return
+        }
+        "defaults" => {
+            let pairs: Vec<(str, std.json.Value)> = [("kind", js(kind))]
+            if !isocast.proto.get(now, "duration_ms").is_null() { pairs.push(("duration_ms", isocast.proto.get(now, "duration_ms"))) }
+            if !isocast.proto.get(now, "file").is_null() { pairs.push(("file", isocast.proto.get(now, "file"))) }
+            jo(pairs)
+        }
         "kind" => {
             let pick = plain(value)
             m.ed.want = ""
-            if pick == kind { return }
-            if pick == isocast.proto.text(m.change, "kind", "") { m.change.clone() }
+            if (try pick.strip_prefix("preset:")) is .Ok(name) {
+                change_put(mut m, mut out, "preset", js(name))
+                return
+            }
+            let in_preset = !stage_selected_preset(m).is_empty()
+            if pick == kind && !in_preset { return }
+            if !in_preset && pick == isocast.proto.text(m.change, "kind", "") { m.change.clone() }
             else if pick == "stinger" { want_file(mut m, mut out, "$CHANGE/stinger"); return }
             else if pick == "cut" { transition(m, false) } else { jo([("kind", js(pick)), ("duration_ms", jn(m.fade_len))]) }
         }
@@ -150,7 +232,14 @@ priv fn twice(color: str) -> str {
 priv fn change_choices(m: Model, field: str) -> Vec<Choice> {
     let now = m.change_now()
     let kind = isocast.proto.text(now, "kind", "cut")
-    if field == "kind" { return [Choice { label: label.clone(), value: js(id), on: id == if m.ed.want.starts_with(CHANGE) { "stinger" } else { kind } } for (label, _, id) in CHANGES] }
+    if field == "preset" {
+        let cur = if m.ed.want.starts_with(CHANGE) { "" } else { stage_selected_preset(m) }
+        return [Choice { label: name.clone(), value: js(name), on: name == cur } for (name, _) in stage_presets(m)]
+    }
+    if field == "kind" {
+        let shown = if m.ed.want.starts_with(CHANGE) { "stinger" } else { kind }
+        return [Choice { label: label.clone(), value: js(id), on: id == shown } for (label, _, id) in CHANGES]
+    }
     let (list, at): (Vec<(str, str)>, str) = match field {
         "direction" => (HEADINGS.to_vec(), isocast.proto.text(now, "direction", "left")), "pattern" => (PATTERNS.to_vec(), isocast.proto.text(now, "pattern", "horizontal"))
         "easing" => (EASES.to_vec(), ease_kind(isocast.proto.get(now, "easing"))), "easing/position" => (JUMPS.to_vec(), isocast.proto.text(isocast.proto.get(now, "easing"), "position", "end"))
@@ -169,7 +258,16 @@ priv fn change_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
     let now = m.change_now()
     let wants = m.ed.want.starts_with(CHANGE)
     let kind = if wants { "stinger" } else { isocast.proto.text(now, "kind", "cut") }
-    change_pop(m, mut v, p, "kind", "Change by", change_name(kind))
+    let presets = stage_presets(m)
+    if !presets.is_empty() {
+        let cur = if wants { "" } else { stage_selected_preset(m) }
+        side_row(mut v, p, "preset", "Preset") { mut v =>
+            pop(mut v, p, "pick", if cur.is_empty() { "Choose\u{2026}" } else { cur }, SIDE_PICK + 20.0, "change:preset")
+        }
+    }
+    side_row(mut v, p, "kind", "Change by") { mut v =>
+        pop(mut v, p, "pick", change_name(kind), SIDE_PICK + 20.0, "change:kind")
+    }
     if wants { file_row(m, mut v, p, "want-file", ("Video", "Path"), "", "want:"); return }
     if !m.draws("change/$kind") { v.row("undrawn", ui.Box { pad: ui.Insets { left: SIDE_LABEL + GAP, bottom: 6.0 } }) { mut v => fill_text(mut v, "t", "This engine can't draw it yet, and cuts instead", small(), p.amber_ink) } }
     if !(kind is "cut" | "stinger") { side_row(mut v, p, "duration_ms", "Takes") { mut v => number(m, mut v, p, "n", jn(isocast.proto.number(now, "duration_ms", 300)), 60.0, "ms", "change:duration_ms") } }
@@ -211,6 +309,21 @@ priv fn change_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
             } else { side_row(mut v, p, "cut_point_ms", "Cut at") { mut v => number_or(m, mut v, p, "n", "Half", isocast.proto.get(now, "cut_point_ms"), 60.0, "ms", "change:cut_point_ms") } }
         }
         _ => {}
+    }
+    if kind != "cut" && stage_change_customized(now) {
+        side_row(mut v, p, "defaults", "") { mut v =>
+            button(mut v, p, "reset", "Defaults", .Quiet, .Hug, 24.0, true, .StageX(.ResetTransition))
+        }
+    }
+    if m.studio {
+        let ready = !m.preview.is_empty() && m.preview != m.program
+        side_name(mut v, p, "quick", "Quick take")
+        side_row(mut v, p, "quick-row", "To air") { mut v =>
+            v.row("b", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                button(mut v, p, "fade", "Fade", .Plain, .Hug, 24.0, ready, .StageX(.QuickFade))
+                button(mut v, p, "ftb", "Fade to black", .Plain, .Hug, 24.0, ready, .StageX(.FadeToBlack))
+            }
+        }
     }
 }
 
@@ -368,4 +481,38 @@ test "the transition's panel fits beside the desk, whatever it's set to, and its
             }
         }
     }
+}
+
+test "transition presets select, label and reset, and Fade to Black sends fade_to_color" {
+    let m = live_model()
+    m.raw = isocast.proto.setup_patch(m.raw, jo([
+        ("transition_presets", jo([
+            ("Slow Dip", jo([("duration_ms", jn(900u64)), ("kind", js("fade_to_color")), ("color", js("#000000")), ("switch_point", jn(50u64))])),
+            ("Quick Slide", jo([("kind", js("slide")), ("direction", js("up")), ("duration_ms", jn(250u64))])),
+        ])),
+    ]))
+    assert choices(m, "change:kind").len() == 8 && choices(m, "change:preset").len() == 2
+    let _ = update(mut m, .Form(.Put { to: "change:preset", value: js("Slow Dip") }))
+    assert stage_selected_preset(m) == "Slow Dip" && m.change_labels()[0] == "Slow Dip"
+    assert (choices(m, "change:preset").find { c => c.on }) is .Some(c) && c.label == "Slow Dip"
+    assert (choices(m, "change:kind").find { c => c.on }) is .Some(k) && k.label == "Fade to color"
+    // Picking the plain kind leaves the preset with default properties.
+    m.pending.clear()
+    let _ = update(mut m, .Form(.Put { to: "change:kind", value: js("fade_to_color") }))
+    assert stage_selected_preset(m).is_empty() && isocast.proto.get(look_up(m.raw, "transition"), "color").is_null()
+    // Defaults strips extra fields while keeping kind and duration_ms.
+    let _ = update(mut m, .StageX(.Preset("Quick Slide")))
+    assert isocast.proto.text(look_up(m.raw, "transition"), "direction", "") == "up"
+    let _ = update(mut m, .StageX(.ResetTransition))
+    assert isocast.proto.get(look_up(m.raw, "transition"), "direction").is_null() && isocast.proto.number(look_up(m.raw, "transition"), "duration_ms", 0) == 250
+    // Fade to Black works in Studio Mode even when current transition is a 0 ms cut.
+    let _ = update(mut m, .Fades(false))
+    m.pending.clear()
+    m.studio = true
+    m.program = "live"
+    m.preview = "brb"
+    let sent = params_of(update(mut m, .StageX(.FadeToBlack)), "take")
+    let tr = isocast.proto.get(sent, "transition")
+    assert isocast.proto.text(tr, "kind", "") == "fade_to_color" && isocast.proto.text(tr, "color", "") == "#000000" && isocast.proto.number(tr, "duration_ms", 0) == 250
+    assert m.program == "brb" && m.preview == "live" && m.leaving == "live"
 }
