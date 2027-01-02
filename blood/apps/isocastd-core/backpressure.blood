@@ -83,6 +83,7 @@ priv fn bp_note_busy(mut bp: Backpressure, now_us: u64, epoch: u64) -> bool {
 }
 
 priv fn release_input(mut e: Encoder, token: frame.Token) needs { Host, Surfaces } fails { Fault } {
+    if (e.inflight.find_index { t => t == token }) is .Some(i) { let _ = e.inflight.try_remove(i) }
     if token.bank() == e.bank { Surfaces.deactivate(token) ?? fail fault("release ${Host.label(.Surface)}") }
     else { Surfaces.unbind(token) ?? fail fault("unbind capture") }
     let _ = e.pool.release(frame.Token.new(e.bank, token.slot(), token.gen())) ?? fail fault("release generation")
@@ -92,13 +93,15 @@ priv fn drop_picture(mut e: Encoder, token: frame.Token, force: bool)
     needs { Host, Surfaces } fails { Fault } {
     release_input(mut e, token)?
     if force { e.bp.force_next = true }
+    note_dropped_rec_slot(mut e, e.destinations)
     e.bp.dropped += 1
 }
 
-priv fn reclaim_inputs(mut e: Encoder) needs { Host, Surfaces, Codecs } fails { Fault } {
-    while Codecs.released_surface(e.video) is .Some(token) {
-        release_input(mut e, token)?
-    }
+priv fn reclaim_inputs(mut e: Encoder) needs { Host, Surfaces, Codecs, codec.VideoEncoder } fails { Fault } {
+    let .Some(v) = e.video.take() else { return }
+    let outcome: Result<(), Fault> = try reclaim_from_session(mut e, v)
+    put_video_session(mut e, move v)
+    outcome?
 }
 
 priv fn submit_live(mut e: Encoder, token: frame.Token, pts: i64, duration: i64, epoch: u64,
@@ -131,6 +134,10 @@ priv fn submit_live(mut e: Encoder, token: frame.Token, pts: i64, duration: i64,
         let now = micros()
         if bp_note_busy(mut e.bp, now, epoch) {
             release_input(mut e, token)?
+            if e.rec.managed {
+                note_bp_stall_fault(mut e, force)
+                return .Dropped
+            }
             fail fault("${Host.label(.Video)} submit: encoder stalled")
         }
         if now.saturating_sub(began) >= budget { break }
@@ -146,6 +153,10 @@ priv fn submit_live(mut e: Encoder, token: frame.Token, pts: i64, duration: i64,
     if !first { tick_wait_us = tick_wait_us.saturating_sub(micros().saturating_sub(began)) }
     if bp_first_frame(e.bp, epoch) {
         release_input(mut e, token)?
+        if e.rec.managed {
+            note_bp_stall_fault(mut e, force)
+            return .Dropped
+        }
         fail fault("${Host.label(.Video)} submit: encoder stalled")
     }
     if allow_queue { return .Deferred }
@@ -287,7 +298,7 @@ test "submit_live waits on first credit, defers, drops with surface release and 
         let cfg = codec.VideoConfig.h264(640, 360, mediatime.Rate.new(60, 1)?)
         let pool = frame.SlotPool.new(17001, SURFACES)?
         let video = codec.VideoEncoder.open(cfg)?
-        let enc = Encoder { video, config: cfg, session: 1, bank: 17001, pool, iso: false, software: false }
+        let enc = Encoder { video: .Some(move video), config: cfg, session: 1, bank: 17001, pool, iso: false, software: false }
         defer dispose(move enc)
         let wait_us = BP_TICK_WAIT_US
 
@@ -347,7 +358,7 @@ test "finish_one defers composited frames under Quiesce, drains aliases, and ski
         let cfg = codec.VideoConfig.h264(640, 360, mediatime.Rate.new(60, 1)?)
         let pool = frame.SlotPool.new(17001, SURFACES)?
         let video = codec.VideoEncoder.open(cfg)?
-        let enc = Encoder { video, config: cfg, session: 1, bank: 17001, pool, iso: false, software: false }
+        let enc = Encoder { video: .Some(move video), config: cfg, session: 1, bank: 17001, pool, iso: false, software: false }
         defer dispose(move enc)
         bp_accepted(mut enc.bp, 1)
 

@@ -1,0 +1,685 @@
+/// Opt-in window-script replay and JSONL frame/layer tracing for `scripts/motion.sh --live`.
+/// When neither `--trace` nor `--window-script` is passed, `MotionDriver.active` stays false,
+/// no file or native buffer is allocated, and `run_app` calls `Runner.next` directly.
+namespace isocast_ui
+
+pub struct MotionOpts {
+    pub width: f32 = 1280.0
+    pub height: f32 = 800.0
+    pub trace: str = ""
+    pub script: str = ""
+}
+
+pub enum ScriptKind {
+    Move { x: f32, y: f32 }
+    TapDown { key: str, hold_ns: u64 }
+    Key { code: i32 }
+    Mark { name: str }
+}
+
+pub struct ScriptStep {
+    pub t_ns: u64
+    pub kind: ScriptKind
+}
+
+priv struct PendingUp {
+    t_ns: u64
+    key: str
+    x: f32
+    y: f32
+}
+
+pub struct MotionDriver {
+    pub active: bool = false
+    pub started: bool = false
+    pub failed: bool = false
+    pub trace_fd: Option<std.os.Fd> = .None
+    pub buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub t0_ns: u64 = 0
+    pub last_flush_ns: u64 = 0
+    pub steps: Vec<ScriptStep> = []
+    pub next_ix: u64 = 0
+    priv ups: Vec<PendingUp> = []
+    pub awaiting_press: str = ""
+    pub pending_ev: Vec<str> = []
+    pub trace_on: bool = false
+}
+
+priv const TRACE_FLUSH_BYTES: u64 = 262144
+priv const TRACE_IDLE_MS: u64 = 100
+priv const MAX_WIN_DIM: u64 = 16384
+priv const MAX_SCRIPT_SEC: f64 = 86400.0
+priv const MAX_SCRIPT_BYTES: u64 = 1048576
+priv const MAX_SCRIPT_STEPS: u64 = 16384
+
+/// Parses `WxH` in logical points (ASCII digits, each 1..=16384).
+pub fn parse_window_size(s: str) -> Option<(f32, f32)> {
+    let parts = s.split("x")
+    if parts.len() != 2 { return .None }
+    if !motion_ascii_digits(parts[0]) || !motion_ascii_digits(parts[1]) { return .None }
+    let w = std.num.parse_u64(parts[0]) ?? return .None
+    let h = std.num.parse_u64(parts[1]) ?? return .None
+    if w == 0 || h == 0 || w > MAX_WIN_DIM || h > MAX_WIN_DIM { return .None }
+    .Some((w.to_f32(), h.to_f32()))
+}
+
+priv fn motion_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b = std.bytes.of_str(s)
+    let v = b.view_of()
+    for i in 0..v.len() {
+        if v[i] < 48u8 || v[i] > 57u8 { return false }
+    }
+    true
+}
+
+priv fn motion_key_code(name: str) -> Option<i32> {
+    match name {
+        "Tab" => .Some(9)
+        "Enter" | "Return" => .Some(13)
+        "Escape" => .Some(27)
+        "Space" => .Some(32)
+        "Backspace" => .Some(127)
+        "Up" | "ArrowUp" => .Some(63232)
+        "Down" | "ArrowDown" => .Some(63233)
+        "Left" | "ArrowLeft" => .Some(63234)
+        "Right" | "ArrowRight" => .Some(63235)
+        "Insert" => .Some(63271)
+        "Delete" => .Some(63272)
+        "Home" => .Some(63273)
+        "End" => .Some(63275)
+        "PageUp" => .Some(63276)
+        "PageDown" => .Some(63277)
+        _ => .None
+    }
+}
+
+priv fn motion_sec_to_ns(v: std.json.Value) -> Option<u64> {
+    let s = v.as_f64() ?? return .None
+    if !s.is_finite() || s < 0.0 || s > MAX_SCRIPT_SEC { return .None }
+    .Some((s * 1000000000.0).round().to_u64())
+}
+
+priv fn motion_coord_f32(v: std.json.Value) -> Option<f32> {
+    let x = v.as_f64() ?? return .None
+    if !x.is_finite() || x < -32768.0 || x > 32768.0 { return .None }
+    .Some(x.to_f32())
+}
+
+/// Parses the JSON array accepted by `--window-script` and sorts steps stably by `t`.
+pub fn parse_window_script(src: str) -> Result<Vec<ScriptStep>, str> {
+    if src.len() > MAX_SCRIPT_BYTES { return .Err("script exceeds $MAX_SCRIPT_BYTES bytes") }
+    let doc = match try isocast.proto.parse_json(src) {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid JSON: ${e.message}")
+    }
+    if !doc.is_array() { return .Err("expected a JSON array of steps") }
+    let rows = isocast.proto.items(doc)
+    if rows.len() > MAX_SCRIPT_STEPS { return .Err("script exceeds $MAX_SCRIPT_STEPS steps") }
+    let out: Vec<ScriptStep> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if !r.is_object() { return .Err("step $i: expected an object") }
+        let .Some(t_ns) = motion_sec_to_ns(isocast.proto.get(r, "t")) else {
+            return .Err("step $i: 't' must be a finite non-negative number of seconds")
+        }
+        let kind_s = isocast.proto.text(r, "type", "")
+        let kind = match kind_s {
+            "move" => {
+                let .Some(x) = motion_coord_f32(isocast.proto.get(r, "x")) else { return .Err("step $i: move needs finite 'x'") }
+                let .Some(y) = motion_coord_f32(isocast.proto.get(r, "y")) else { return .Err("step $i: move needs finite 'y'") }
+                ScriptKind.Move { x, y }
+            }
+            "tap" => {
+                let key = isocast.proto.text(r, "key", "")
+                if key.is_empty() || key.contains("\n") || key.contains("\r") {
+                    return .Err("step $i: tap needs a single-line non-empty 'key'")
+                }
+                let hv = isocast.proto.get(r, "hold")
+                let hold_ns = if hv.is_null() { 50000000u64 } else {
+                    let .Some(h) = motion_sec_to_ns(hv) else { return .Err("step $i: tap 'hold' must be finite and non-negative") }
+                    h
+                }
+                ScriptKind.TapDown { key, hold_ns }
+            }
+            "key" => {
+                let name = isocast.proto.text(r, "name", "")
+                let .Some(code) = motion_key_code(name) else { return .Err("step $i: unsupported key '$name'") }
+                ScriptKind.Key { code }
+            }
+            "mark" => {
+                let name = isocast.proto.text(r, "name", "")
+                if name.is_empty() || name.contains("\n") || name.contains("\r") {
+                    return .Err("step $i: mark needs a single-line non-empty 'name'")
+                }
+                ScriptKind.Mark { name }
+            }
+            _ => return .Err("step $i: unknown type '$kind_s' (expected move, tap, key or mark)")
+        }
+        let step = ScriptStep { t_ns, kind }
+        // Stable insertion sort by timestamp (scripts are typically already sorted).
+        let pos = out.len()
+        while pos > 0 && out[pos - 1].t_ns > step.t_ns { pos -= 1 }
+        out.insert(pos, move step) ?? ()
+    }
+    .Ok(move out)
+}
+
+/// Formats a nanosecond delta as milliseconds with three fractional digits (microseconds).
+pub fn ns_to_ms_str(ns: u64) -> str {
+    let us = (ns + 500) / 1000
+    let whole = us / 1000
+    let frac = us % 1000
+    if frac < 10 { "$whole.00$frac" }
+    else if frac < 100 { "$whole.0$frac" }
+    else { "$whole.$frac" }
+}
+
+priv fn motion_pt16(v: f32) -> i32 {
+    (std.num.clamp(v, -32768.0, 32768.0) * 16.0).round().to_i32()
+}
+
+/// Maps a `--window-script` control key to its current bounds in `scene`.
+pub fn resolve_script_key(m: Model, scene: ui.Scene<Msg>, key: str) -> Option<ui.Rect> {
+    let id: Option<ui.Id> = if key == "settings" {
+        .Some(at(["app", "main", "title", "right", "settings"]))
+    } else if key == "find" || key == "palette" {
+        .Some(at(["app", "main", "title", "right", "find"]))
+    } else if key == "sources:add" {
+        if m.tree().leaf_of(.Sources).is_some() {
+            .Some(dock_id(m, .Sources).child("list").child("foot").child("add"))
+        } else { .None }
+    } else if key == "scenes:add" {
+        if m.tree().leaf_of(.Scenes).is_some() {
+            let body = dock_id(m, .Scenes)
+            let cols = if scene.rect_of(body) is .Some(br) { scene_columns(br.w) } else { 0u64 }
+            let list = if cols == 0 { body.child("list") } else { body.child("grid").child("list") }
+            .Some(list.child("foot").child("add"))
+        } else { .None }
+    } else if (try key.strip_prefix("scene:")) is .Ok(sid) {
+        if m.tree().leaf_of(.Scenes).is_some() && m.find_scene(sid) is .Some(i) {
+            let body = dock_id(m, .Scenes)
+            let cols = if scene.rect_of(body) is .Some(br) { scene_columns(br.w) } else { 0u64 }
+            if cols == 0 {
+                .Some(body.child("list").index(i))
+            } else {
+                .Some(body.child("grid").child("list").child("r").index(i / cols).index(i % cols))
+            }
+        } else { .None }
+    } else {
+        .None
+    }
+    let .Some(target) = id else { return .None }
+    let .Some(r) = scene.rect_of(target) else { return .None }
+    if r.w <= 0.0 || r.h <= 0.0 { return .None }
+    .Some(r)
+}
+
+/// Opens the trace file and/or parses the input script. Returns an inactive driver when both are empty.
+pub fn motion_open(opts: MotionOpts) -> Result<MotionDriver, str> needs { std.sys.Fs } {
+    if opts.trace.is_empty() && opts.script.is_empty() {
+        return .Ok(MotionDriver {})
+    }
+    let steps: Vec<ScriptStep> = []
+    if !opts.script.is_empty() {
+        let text = std.sys.Fs.read_text(opts.script) ?? return .Err("can't read --window-script '${opts.script}'")
+        match parse_window_script(text) {
+            .Ok(s) => steps = move s
+            .Err(why) => return .Err("bad --window-script '${opts.script}': $why")
+        }
+    }
+    if !opts.trace.is_empty() {
+        if std.path.parent_view(opts.trace) is .Some(dir) {
+            if !dir.is_empty() {
+                if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) {
+                    return .Err("can't create folder for --trace '${opts.trace}': $e")
+                }
+            }
+        }
+        match try std.sys.Fs.open(opts.trace, .Truncate) {
+            .Ok(f) => return .Ok(MotionDriver { active: true, trace_fd: .Some(move f), steps: move steps, trace_on: true })
+            .Err(e) => return .Err("can't open --trace '${opts.trace}': $e")
+        }
+    }
+    .Ok(MotionDriver { active: true, steps: move steps })
+}
+
+/// Anchors the shared script/trace clock once the window is open and attached.
+pub fn motion_start(mut md: MotionDriver, layers: bool, hz: u32, now_ns: u64) needs { UiSurfaceHost } {
+    if !md.active || md.started { return }
+    md.started = true
+    md.t0_ns = now_ns
+    md.last_flush_ns = now_ns
+    if md.trace_on {
+        let rate = if hz > 0u32 { hz } else { 60u32 }
+        let ly = if layers { "true" } else { "false" }
+        md.buf.push_str("{\"type\":\"header\",\"hz\":$rate,\"app\":\"blood\",\"layers\":$ly}\n")
+        UiSurfaceHost.trace_enable(true)
+    }
+}
+
+pub fn motion_flush(mut md: MotionDriver) needs { UiSurfaceHost, std.sys.Fs, std.sys.Stdio } {
+    if md.buf.is_empty() { return }
+    if md.trace_fd is .Some(fd) {
+        if (try std.sys.Fs.write_all(fd, md.buf.view_of())) is .Err(e) {
+            std.sys.Stdio.eprintln("isocast-ui: trace write failed: $e")
+            md.trace_on = false
+            if md.started { UiSurfaceHost.trace_enable(false) }
+        }
+    }
+    md.buf.clear()
+}
+
+/// Pulls queued native video/meter handoff timestamps into the JSONL buffer.
+pub fn motion_drain_native(mut md: MotionDriver) needs { UiSurfaceHost, std.sys.Fs, std.sys.Stdio } {
+    if !md.trace_on || !md.started { return }
+    let raw: [u64; 512] = [0u64; 512]
+    loop {
+        let n = UiSurfaceHost.trace_drain(mut raw)
+        if n == 0u32 { break }
+        let count = std.num.min(n.to_u64(), 256u64)
+        for i in 0..count {
+            let tag = raw[i * 2]
+            let t_ns = raw[i * 2 + 1]
+            if t_ns < md.t0_ns { continue }
+            let kind = tag & 255u64
+            let slot = tag >> 8
+            let t = ns_to_ms_str(t_ns - md.t0_ns)
+            if kind == 1u64 {
+                md.buf.push_str("{\"kind\":\"video\",\"slot\":$slot,\"t\":$t}\n")
+            } else if kind == 2u64 {
+                md.buf.push_str("{\"kind\":\"meter\",\"t\":$t}\n")
+            } else if kind == 3u64 {
+                md.buf.push_str("{\"type\":\"dropped\",\"count\":$slot,\"t\":$t}\n")
+            }
+        }
+        if count < 256u64 { break }
+    }
+    if md.buf.len() >= TRACE_FLUSH_BYTES { motion_flush(mut md) }
+}
+
+priv fn motion_record_frame(mut md: MotionDriver, t0: u64, t1: u64, pressed: bool, rebuild: bool) needs { UiSurfaceHost, std.sys.Fs, std.sys.Stdio } {
+    if !md.trace_on || !md.started {
+        md.pending_ev.clear()
+        return
+    }
+    let at_ns = if t1 >= md.t0_ns { t1 - md.t0_ns } else { 0u64 }
+    let dur_ns = t1.saturating_sub(t0)
+    let t = ns_to_ms_str(at_ns)
+    let d = ns_to_ms_str(dur_ns)
+    let rb = if rebuild { "true" } else { "false" }
+    md.buf.push_str("{\"kind\":\"frame\",\"t\":$t,\"draw_ms\":$d,\"rebuild\":$rb")
+    if pressed {
+        md.buf.push_str(",\"tk\":[[1,\"press\",1]]")
+    }
+    if !md.pending_ev.is_empty() {
+        md.buf.push_str(",\"ev\":[")
+        for i in 0..md.pending_ev.len() {
+            if i > 0 { md.buf.push_str(",") }
+            md.buf.push_str(js(md.pending_ev[i]).encode())
+        }
+        md.buf.push_str("]")
+        md.pending_ev.clear()
+    }
+    md.buf.push_str("}\n")
+    if md.buf.len() >= TRACE_FLUSH_BYTES { motion_flush(mut md) }
+}
+
+priv fn motion_is_bg_msg(msg: Msg) -> bool {
+    match msg {
+        .Readable | .Wake | .Relink | .Clock | .Poll | .Keep | .Nop | .Reply(_) | .ChatRefresh | .Desktop(_) => true
+        .GuideX(.WindowFocus(_)) => true
+        .FrameX(.PollVideo) | .FrameX(.PollMeters) | .FrameX(.DecayMeters)
+        | .FrameX(.PollHotkeys) | .FrameX(.PollProfile) | .FrameX(.PollPermissions) => true
+        _ => false
+    }
+}
+
+priv fn motion_note_msg(mut md: MotionDriver, msg: Msg) {
+    if md.awaiting_press.is_empty() || motion_is_bg_msg(msg) { return }
+    md.pending_ev.push("press ${md.awaiting_press}")
+    md.awaiting_press = ""
+}
+
+priv fn motion_fail(mut md: MotionDriver, why: str) needs { UiSurfaceHost, std.sys.Fs, std.sys.Stdio } {
+    md.failed = true
+    motion_drain_native(mut md)
+    motion_flush(mut md)
+    if (try std.sys.Stdio.write_out("isocast-script-error $why\n")) is .Err(e) {
+        std.sys.Stdio.eprintln("isocast-ui: stdout write failed: $e")
+    }
+}
+
+priv fn motion_earliest_up(ups: [PendingUp]) -> Option<u64> {
+    if ups.is_empty() { return .None }
+    let best = 0u64
+    for i in 1..ups.len() {
+        if ups[i].t_ns < ups[best].t_ns { best = i }
+    }
+    .Some(best)
+}
+
+/// Posts due script events into the window's own event queue and sets the next poll timeout.
+priv fn motion_pump_script(mut md: MotionDriver, a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, UiSurfaceHost, std.sys.Fs, std.sys.Stdio } {
+    if !md.started {
+        r.set_idle_wait_ms(1u64)
+        return
+    }
+    if md.failed {
+        r.set_idle_wait_ms(if md.trace_on { TRACE_IDLE_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS })
+        return
+    }
+    let now = ui.WindowHost.now_ns()
+    let elapsed = now.saturating_sub(md.t0_ns)
+    let posted = false
+    loop {
+        let up_ix = motion_earliest_up(md.ups)
+        let up_due = if up_ix is .Some(i) { md.ups[i].t_ns <= elapsed } else { false }
+        let st_due = md.next_ix < md.steps.len() && md.steps[md.next_ix].t_ns <= elapsed
+        if !up_due && !st_due { break }
+        let do_up = if up_ix is .Some(i) {
+            up_due && (!st_due || md.ups[i].t_ns <= md.steps[md.next_ix].t_ns)
+        } else { false }
+        if do_up {
+            let .Some(i) = up_ix else { break }
+            let u = md.ups.remove(i) ?? break
+            let ok = false
+            let _ = r.with_window(ui.app.MAIN) { w => ok = w.post_event(ui.engine.EV_UP, 0u32, motion_pt16(u.x), motion_pt16(u.y)) }
+            if !ok { motion_fail(mut md, "failed to post pointer up for ${u.key}"); return }
+            md.awaiting_press = u.key
+            posted = true
+            break
+        }
+        let ix = md.next_ix
+        md.next_ix += 1
+        let st_t = md.steps[ix].t_ns
+        match md.steps[ix].kind {
+            .Move { x, y } => {
+                let ok = false
+                let _ = r.with_window(ui.app.MAIN) { w => ok = w.post_event(ui.engine.EV_MOVE, 0u32, motion_pt16(x), motion_pt16(y)) }
+                if !ok { motion_fail(mut md, "failed to post pointer move"); return }
+                posted = true
+            }
+            .TapDown { key, hold_ns } => {
+                let k = key.clone()
+                let found: Option<ui.Rect> = .None
+                if r.find_slot(ui.app.MAIN) is .Some(si) {
+                    if r.take_slot(si) is .Some(lw) {
+                        found = resolve_script_key(a.model, lw.session.scene, k)
+                        r.restore_slot(si, move lw)
+                    }
+                }
+                let .Some(rect) = found else {
+                    motion_fail(mut md, "missing control '$k'")
+                    return
+                }
+                let cx = rect.x + rect.w * 0.5
+                let cy = rect.y + rect.h * 0.5
+                let ok = false
+                let _ = r.with_window(ui.app.MAIN) { w =>
+                    let m_ok = w.post_event(ui.engine.EV_MOVE, 0u32, motion_pt16(cx), motion_pt16(cy))
+                    let d_ok = w.post_event(ui.engine.EV_DOWN, 0u32, motion_pt16(cx), motion_pt16(cy))
+                    ok = m_ok && d_ok
+                }
+                if !ok { motion_fail(mut md, "failed to post pointer down for $k"); return }
+                md.ups.push(PendingUp { t_ns: st_t + hold_ns, key: k, x: cx, y: cy })
+                posted = true
+                // Let the pressed frame route and draw before posting a possibly-overdue release.
+                break
+            }
+            .Key { code } => {
+                let ok = false
+                let _ = r.with_window(ui.app.MAIN) { w => ok = w.post_event(ui.engine.EV_KEY, 0u32, code, 0) }
+                if !ok { motion_fail(mut md, "failed to post key $code"); return }
+                posted = true
+            }
+            .Mark { name } => {
+                let nm = name.clone()
+                motion_drain_native(mut md)
+                motion_flush(mut md)
+                if (try std.sys.Stdio.write_out("isocast-mark $nm\n")) is .Err(e) {
+                    std.sys.Stdio.eprintln("isocast-ui: stdout write failed: $e")
+                }
+            }
+        }
+    }
+    if posted {
+        r.wake_now()
+        return
+    }
+    let cap = if md.trace_on { TRACE_IDLE_MS } else { ui.app.DEFAULT_IDLE_WAIT_MS }
+    let next_ns: Option<u64> = .None
+    if motion_earliest_up(md.ups) is .Some(i) { next_ns = .Some(md.ups[i].t_ns) }
+    if md.next_ix < md.steps.len() {
+        let s_ns = md.steps[md.next_ix].t_ns
+        next_ns = match next_ns { .Some(cur) => .Some(std.num.min(cur, s_ns)), .None => .Some(s_ns) }
+    }
+    let wait_ms = match next_ns {
+        .Some(due) => {
+            let rem = due.saturating_sub(elapsed)
+            let ms = (rem + 999999) / 1000000
+            std.num.clamp(ms, 1u64, cap)
+        }
+        .None => cap
+    }
+    r.set_idle_wait_ms(wait_ms)
+    if md.trace_on && md.steps.is_empty() && now.saturating_sub(md.last_flush_ns) >= 1000000000 {
+        md.last_flush_ns = now
+        motion_drain_native(mut md)
+        motion_flush(mut md)
+    }
+}
+
+priv fn motion_slot_has_work(mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let .Some(lw) = r.take_slot(ix) else { return false }
+    let work = lw.session.has_work() || lw.sh.has_pending_submit()
+    r.restore_slot(ix, move lw)
+    work
+}
+
+priv fn motion_slot_is_pressed(mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return false }
+    let .Some(lw) = r.take_slot(ix) else { return false }
+    let on = !(lw.session.scene.pressed() == ui.Id.none())
+    r.restore_slot(ix, move lw)
+    on
+}
+
+/// Same turn machine as `ui.app.Runner.next`, plus frame-step timing and in-app script replay.
+/// Only called when `md.active` is true.
+@inline
+pub fn motion_next(
+    mut r: ui.app.Runner<ui.app.Main, Msg>,
+    mut state: App,
+    mut md: MotionDriver,
+    shell: |App, mut ui.app.Shell<ui.app.Main, Msg>| -> (),
+    draw: |ui.app.Main, App, mut ui.View<Msg>| -> (),
+    update: |mut App, move Msg, mut ui.Cmds<Msg>| -> (),
+) -> bool from {} needs { ui.WindowHost, UiSurfaceHost, std.sys.Fs, std.sys.Stdio } {
+    if r.should_exit() { return false }
+    let clean = false
+    defer { if !clean { r.abort_turn() } }
+
+    let shell_retries: u8 = 0u8
+    let shell_mode: u8 = 1u8
+    let probe_slot: u64 = 0u64
+    let probe_info = ui.WindowInfo {}
+    let pump = ui.app.TurnPump<Msg>.Done
+    let step_work = false
+    let step_drew = false
+    let step_recorded = false
+    let step_t0 = 0u64
+    loop {
+        if shell_mode != 0u8 {
+            let mode = shell_mode
+            shell_mode = 0u8
+            if mode == 3u8 { r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info) } else { r.sh.clear() }
+            shell(state, mut r.sh)
+            if mode == 1u8 {
+                r.reconcile_windows()
+                // `begin_pre_shell` enters `begin_step` directly once pending shell work drains.
+                if md.trace_on {
+                    step_work = motion_slot_has_work(mut r)
+                    step_drew = false
+                    step_t0 = ui.WindowHost.now_ns()
+                }
+                pump = r.begin_pre_shell()
+            } else if mode == 3u8 {
+                pump = r.finish_shell_change(probe_slot, probe_info)
+            }
+        }
+        match move pump {
+            .Done => {
+                if r.is_post_route() { break }
+                if r.should_exit() { clean = true; return false }
+                if r.take_shell_dirty() {
+                    if shell_retries < 4u8 {
+                        shell_retries += 1u8
+                        shell_mode = 1u8
+                        pump = .Done
+                        continue
+                    }
+                    r.wake_now()
+                }
+                if r.take_shell_then_step() {
+                    if md.trace_on {
+                        step_work = step_work || motion_slot_has_work(mut r)
+                        if step_t0 == 0u64 { step_t0 = ui.WindowHost.now_ns() }
+                    }
+                    let sp = r.begin_step()
+                    if !(sp is .Done) {
+                        pump = move sp
+                        continue
+                    }
+                }
+                if md.trace_on && !step_recorded && (step_work || step_drew) {
+                    step_recorded = true
+                    let t1 = ui.WindowHost.now_ns()
+                    let pressed = motion_slot_is_pressed(mut r)
+                    motion_record_frame(mut md, step_t0, t1, pressed, step_drew)
+                }
+                if r.check_quit_after_step() { clean = true; return false }
+                if r.open_count() == 0u64 { r.sample_clock() }
+                let qp = r.maybe_queue_quit()
+                if !(qp is .Done) {
+                    pump = move qp
+                    continue
+                }
+                r.reconcile_wakes()
+                motion_pump_script(mut md, state, mut r)
+                r.begin_post_route()
+                pump = r.poll_and_begin_route()
+            }
+            .Draw { slot } => {
+                if !r.is_post_route() { step_drew = true }
+                let wid = r.slot_id(slot)
+                let leased = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    draw(wid, state, mut lw.session.scene.draft)
+                }
+                pump = r.after_draw()
+            }
+            .On { slot, msg } => {
+                motion_note_msg(mut md, msg)
+                let sink = r.begin_on_any(slot)
+                update(mut state, move msg, mut sink)
+                if md.trace_on && !r.is_post_route() { step_work = true }
+                pump = r.end_on_any(slot, move sink)
+            }
+            .ShellChange { slot, info } => {
+                probe_slot = slot
+                probe_info = info
+                shell_mode = 3u8
+                pump = .Done
+            }
+        }
+    }
+    // A posted pointer-up that did not fire a control message in this route turn missed.
+    md.awaiting_press = ""
+    clean = true
+    !r.should_exit()
+}
+
+pub fn motion_close(move md: MotionDriver) needs { UiSurfaceHost, std.sys.Fs, std.sys.Stdio } {
+    let d = move md
+    if d.active {
+        if d.started && d.trace_fd.is_some() {
+            if d.trace_on { motion_drain_native(mut d) }
+            UiSurfaceHost.trace_enable(false)
+        }
+        motion_flush(mut d)
+    }
+    let MotionDriver { trace_fd, .. } = move d
+    match move trace_fd {
+        .Some(fd) => { std.sys.Fs.close(move fd) ?? () }
+        .None => {}
+    }
+}
+
+test "window size, ms formatting and script parser validate and sort" {
+    assert parse_window_size("1280x800") == .Some((1280.0f32, 800.0f32))
+    assert parse_window_size("0x800").is_none()
+    assert parse_window_size("1280x").is_none()
+    assert parse_window_size("1280X800").is_none()
+    assert parse_window_size("20000x800").is_none()
+    assert parse_window_size("-10x800").is_none()
+
+    assert ns_to_ms_str(0) == "0.000"
+    assert ns_to_ms_str(5000) == "0.005"
+    assert ns_to_ms_str(42000) == "0.042"
+    assert ns_to_ms_str(16667000) == "16.667"
+
+    let src = "[{\"t\":1.5,\"type\":\"mark\",\"name\":\"end\"},{\"t\":0.5,\"type\":\"move\",\"x\":10,\"y\":20},{\"t\":1.0,\"type\":\"tap\",\"key\":\"settings\",\"hold\":0.05},{\"t\":1.2,\"type\":\"key\",\"name\":\"Escape\"}]"
+    let .Ok(steps) = parse_window_script(src) else { assert false; return }
+    assert steps.len() == 4
+    assert steps[0].t_ns == 500000000 && steps[0].kind is .Move { .. }
+    assert steps[1].t_ns == 1000000000 && steps[1].kind is .TapDown { .. }
+    assert steps[2].t_ns == 1200000000 && steps[2].kind is .Key { code: 27 }
+    assert steps[3].t_ns == 1500000000 && steps[3].kind is .Mark { .. }
+
+    assert parse_window_script("{}").is_err()
+    assert parse_window_script("[{\"t\":-1,\"type\":\"mark\",\"name\":\"x\"}]").is_err()
+    assert parse_window_script("[{\"t\":0,\"type\":\"key\",\"name\":\"Bogus\"}]").is_err()
+    assert parse_window_script("[{\"t\":0,\"type\":\"tap\",\"key\":\"\"}]").is_err()
+    assert parse_window_script("[{\"t\":0,\"type\":\"tap\",\"key\":\"a\\nb\"}]").is_err()
+}
+
+test "script keys resolve against a rendered demo scene" {
+    let m = demo()
+    let sc = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+    defer sc.close()
+    let sh = ui.FakeShell {}
+    let _ = sc.step_outline_with(m, mut sh, ui.OutlineText {}) { st, mut v => view(st, mut v) }
+    assert resolve_script_key(m, sc, "settings").is_some()
+    assert resolve_script_key(m, sc, "find").is_some()
+    assert resolve_script_key(m, sc, "scenes:add").is_some()
+    assert resolve_script_key(m, sc, "sources:add").is_some()
+    assert resolve_script_key(m, sc, "scene:${m.scenes[0].id}").is_some()
+    assert resolve_script_key(m, sc, "scene:does-not-exist").is_none()
+    assert resolve_script_key(m, sc, "unknown").is_none()
+}
+
+test "motion driver writes header and frame rows when enabled" {
+    provide { std.sys.Host, UiSurfaceHost.Noop } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/isocast-ui-motion-${std.time.wall_ns()}"
+        let path = "$dir/trace.jsonl"
+        let .Ok(md) = motion_open(MotionOpts { trace: path.clone() }) else { assert false; return }
+        assert md.active && md.trace_on && !md.started
+        motion_start(mut md, true, 60u32, 1000000000u64)
+        assert md.started && md.trace_on
+        md.pending_ev.push("press settings")
+        motion_record_frame(mut md, 1010000000u64, 1012500000u64, true, true)
+        motion_record_frame(mut md, 1020000000u64, 1021000000u64, false, false)
+        motion_close(move md)
+        let text = std.sys.Fs.read_text(path)?
+        let lines = text.lines()
+        assert lines.len() == 3
+        assert lines[0] == "{\"type\":\"header\",\"hz\":60,\"app\":\"blood\",\"layers\":true}"
+        assert lines[1].contains("\"kind\":\"frame\"") && lines[1].contains("\"t\":12.500") && lines[1].contains("\"draw_ms\":2.500")
+        assert lines[1].contains("\"tk\":[[1,\"press\",1]]") && lines[1].contains("\"ev\":[\"press settings\"]")
+        assert lines[2].contains("\"t\":21.000") && lines[2].contains("\"rebuild\":false")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

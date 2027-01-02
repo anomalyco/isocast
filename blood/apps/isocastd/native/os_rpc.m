@@ -2465,11 +2465,56 @@ static NSDictionary *findAppCall(NSDictionary *args) {
 
 static id awakeActivity = nil;
 
+static atomic_int emergencyWdState = 0; /* 0 = idle, 1 = armed, 2 = disarmed */
+
+static void *emergencyWdMain(void *arg) {
+    uint32_t ms = (uint32_t)(uintptr_t)arg;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    uint64_t end_ns = (uint64_t)start.tv_sec * 1000000000ull + (uint64_t)start.tv_nsec + (uint64_t)ms * 1000000ull;
+    for (;;) {
+        if (atomic_load_explicit(&emergencyWdState, memory_order_acquire) != 1) return NULL;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+        if (now_ns >= end_ns) break;
+        uint64_t rem = end_ns - now_ns;
+        if (rem > 100000000ull) rem = 100000000ull;
+        struct timespec step = { 0, (long)rem };
+        (void)nanosleep(&step, NULL);
+    }
+    if (atomic_load_explicit(&emergencyWdState, memory_order_acquire) == 1) {
+        static const char msg[] = "isocastd: emergency finalization timed out; durable fragments retained\n";
+        ssize_t ignored = write(STDERR_FILENO, msg, sizeof msg - 1);
+        (void)ignored;
+        _exit(70);
+    }
+    return NULL;
+}
+
 uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t len, uint8_t *dst, size_t capacity) {
     @autoreleasepool {
         NSString *method = [[NSString alloc] initWithBytes:name length:n encoding:NSUTF8StringEncoding];
         if ([method isEqual:@"obs_probe_read"]) {
             return iso_obs_probe_read(json, len, dst, capacity);
+        }
+        if ([method isEqual:@"emergency_watchdog"]) {
+            if (len == 3 && json && memcmp(json, "arm", 3) == 0) {
+                int expected = 0;
+                if (atomic_compare_exchange_strong_explicit(&emergencyWdState, &expected, 1,
+                                                            memory_order_acq_rel, memory_order_acquire)) {
+                    pthread_attr_t attr;
+                    if (pthread_attr_init(&attr) == 0) {
+                        (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+                        pthread_t th;
+                        (void)pthread_create(&th, &attr, emergencyWdMain, (void *)(uintptr_t)10000u);
+                        (void)pthread_attr_destroy(&attr);
+                    }
+                }
+            } else {
+                atomic_store_explicit(&emergencyWdState, 2, memory_order_release);
+            }
+            return 0;
         }
         if ([method isEqual:@"vst3_list_cancel"]) {
             atomic_store_explicit(&vstScanCancel, true, memory_order_release);
