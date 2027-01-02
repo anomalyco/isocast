@@ -1,0 +1,729 @@
+/// Byte-span helpers, `pkg/xml`-backed SVG tokenization and entity decoding,
+/// inline CSS `style="..."` reader, and SVG float/length parsers.
+namespace svg
+
+/// Open and close tags each produce an event. This stays strictly above
+/// 2 * MAX_ELEMENT_VISITS + 64, leaving headroom for the root and definition elements.
+priv const MAX_SVG_XML_EVENTS: u64 = 2_097_152
+priv const MAX_SVG_XML_ATTRS: u64 = 4_194_304
+priv const XML_STREAM_CHUNK: u64 = 4096
+
+@derive(Copy, Eq)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn span_empty() -> Span { Span { start: 0, end: 0 } }
+
+@inline
+pub fn Span.len(s: Span) -> u64 { s.end - s.start }
+
+@inline
+pub fn Span.is_empty(s: Span) -> bool { s.end <= s.start }
+
+@inline
+priv fn is_xml_ws(b: u8) -> bool {
+    b <= 32u8 && (b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8)
+}
+
+/// Trims ASCII XML whitespace from both ends of a span.
+priv fn trim_span(data: [u8], s: Span) -> Span {
+    let a = s.start
+    let b = s.end
+    while a < b && is_xml_ws(data[a]) { a += 1 }
+    while b > a && is_xml_ws(data[b - 1]) { b -= 1 }
+    Span { start: a, end: b }
+}
+
+/// Exact byte equality between a span in `data` and an ASCII string literal.
+@inline
+priv fn span_eq(data: [u8], s: Span, lit: str) -> bool {
+    let lb: [u8] = lit
+    if s.end - s.start != lb.len { return false }
+    std.bytes.eq(data[s.start..s.end], lb)
+}
+
+/// Case-insensitive ASCII equality between a span and a lowercase ASCII literal.
+@inline
+priv fn span_eq_ascii_lower(data: [u8], s: Span, lower: str) -> bool {
+    let n = s.end - s.start
+    if n != lower.len() { return false }
+    if n >= 16u64 { return std.bytes.eq_ignore_ascii_case(data, s.start, s.end, lower) }
+    let i: u64 = 0
+    while i < n {
+        let c = data[s.start + i]
+        let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lc != lower.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Returns true if `data[s]` starts with `prefix` (ASCII lowercase match).
+priv fn span_starts_with_lower(data: [u8], s: Span, prefix: str) -> bool {
+    let pn = prefix.len()
+    if s.end - s.start < pn { return false }
+    span_eq_ascii_lower(data, Span { start: s.start, end: s.start + pn }, prefix)
+}
+
+/// Byte equality between two spans in `data`.
+priv fn spans_eq(data: [u8], a: Span, b: Span) -> bool {
+    if a.end - a.start != b.end - b.start { return false }
+    std.bytes.eq(data[a.start..a.end], data[b.start..b.end])
+}
+
+/// Strips an optional XML namespace prefix (e.g. `xlink:href` -> `href`).
+priv fn local_name(data: [u8], s: Span) -> Span {
+    let n = s.end - s.start
+    if n >= 16u64 {
+        let colon = std.bytes.find_byte(data, s.start, s.end, ':')
+        return if colon < s.end { Span { start: colon + 1, end: s.end } } else { s }
+    }
+    let i = s.start
+    while i < s.end {
+        if data[i] == ':' { return Span { start: i + 1, end: s.end } }
+        i += 1
+    }
+    s
+}
+
+/// Returns true if `data[s]` contains an ampersand entity marker.
+priv fn span_has_entity(data: [u8], s: Span) -> bool {
+    std.bytes.find_byte(data, s.start, s.end, '&') < s.end
+}
+
+/// Decodes XML predefined and numeric entities into `out` (clearing `out` first) via `pkg/xml`.
+priv fn decode_entities_into(data: [u8], s: Span, mut out: std.bytes.Bytes) {
+    out.clear()
+    xml.decode_into(data[s.start..s.end], mut out)
+}
+
+/// Returns true if `data` contains the lowercase ASCII `lower` substring, ignoring ASCII case.
+priv fn has_ascii_needle_lower(data: [u8], lower: str) -> bool {
+    let (n, m) = (data.len(), lower.len())
+    if m == 0 || m > n { return false }
+    let (lo, lim) = (lower.byte(0), n - m + 1)
+    let hi = std.text.ascii_upper(lo)
+    let i: u64 = 0
+    while i < lim {
+        let hit = std.bytes.find_byte2(data, i, lim, lo, hi)
+        if hit >= lim { return false }
+        if span_eq_ascii_lower(data, Span { start: hit, end: hit + m }, lower) { return true }
+        i = hit + 1
+    }
+    false
+}
+
+/// Case-matching mode for a property name (XML attributes exact; CSS ASCII case-insensitive).
+@derive(Copy, Eq)
+priv enum KeyCase { Exact, AsciiInsensitive }
+
+@derive(Copy)
+priv struct PropKey { priv span: Span, priv case_mode: KeyCase }
+
+@inline
+priv fn prop_key_eq(data: [u8], k: PropKey, lower: str) -> bool {
+    match k.case_mode {
+        .Exact => span_eq(data, k.span, lower)
+        .AsciiInsensitive => span_eq_ascii_lower(data, k.span, lower)
+    }
+}
+
+/// Which attribute values `decode_event_attrs` decodes into a copy of the source buffer.
+@derive(Copy, Eq)
+priv enum AttrDecodeScope { All, RootViewport }
+
+/// Decodes XML entities in matching `attrs` values once into a copy of `data`, overwriting each
+/// changed span in place (`xml.decode_into` preserves raw bytes and never lengthens a value).
+/// For `.All`, records each replaced `(index, original_span)` in `saved` so callers restore source
+/// spans before dropping the copy. Returns an empty `Vec` when no matching attribute changes.
+priv fn decode_event_attrs(
+    data: [u8],
+    mut attrs: [XmlAttr],
+    scope: AttrDecodeScope,
+    mut saved: Vec<(u64, Span)>,
+    mut scratch: std.bytes.Bytes,
+) -> Vec<u8> {
+    let norm: Vec<u8> = []
+    if attrs.is_empty() { return norm }
+    if scope is .All && !span_has_entity(data, Span { start: 0, end: data.len() }) { return norm }
+    for i in 0..attrs.len() {
+        let v = attrs[i].val
+        if !span_has_entity(data, v) { continue }
+        if scope is .RootViewport {
+            let k = local_name(data, attrs[i].name)
+            if !span_eq(data, k, "width") && !span_eq(data, k, "height") &&
+               !span_eq(data, k, "viewBox") && !span_eq(data, k, "preserveAspectRatio") {
+                continue
+            }
+        }
+        decode_entities_into(data, v, mut scratch)
+        let dec = scratch.view_of()
+        if dec.len() > v.len() { continue }
+        if dec.len() == v.len() && std.bytes.eq(dec, data[v.start..v.end]) { continue }
+        if norm.is_empty() {
+            norm.reserve(data.len())
+            norm.push_bytes(data)
+        }
+        {
+            let dst = norm.slice_mut(v.start, v.start + dec.len())
+            let _ = std.slice.copy_bytes(mut dst, dec)
+        }
+        if scope is .All { saved.push((i, v)) }
+        attrs[i].val = Span { start: v.start, end: v.start + dec.len() }
+    }
+    norm
+}
+
+@derive(Copy)
+pub struct XmlAttr {
+    pub name: Span,
+    pub val: Span,
+}
+
+/// One scanned XML element open/close event with byte spans indexing the input slice.
+@derive(Copy)
+pub enum XmlEvent {
+    Open { name: Span, self_close: bool, attr_start: u64, attr_len: u64 },
+    Close { name: Span },
+}
+
+priv fn xml_scanner_options() -> xml.Options {
+    xml.Options { reject_duplicate_attrs: true }
+}
+
+/// Advances `scanner`, collapsing XML scan errors (including duplicate attributes) into `.Eof`
+/// so callers stop cleanly without failing.
+priv fn xml_next_or_eof(mut scanner: xml.Scanner) -> xml.Step {
+    scanner.next() ?? .Eof
+}
+
+/// Returns the next token while streaming `data` into `scanner` in bounded `XML_STREAM_CHUNK`
+/// slices via `try_push`, stopping with `.None` on EOF or any XML scan or buffer-cap error.
+priv fn xml_stream_next(mut scanner: xml.Scanner, data: [u8], mut pos: u64) -> Option<xml.Token> {
+    loop {
+        match xml_next_or_eof(mut scanner) {
+            .Token { token } => return .Some(token)
+            .Eof => return .None
+            .NeedMore => {
+                if pos >= data.len() { return .None }
+                let rem = data.len() - pos
+                let take = if rem > XML_STREAM_CHUNK { XML_STREAM_CHUNK } else { rem }
+                if !((try scanner.try_push(data[pos..pos + take])) is .Ok(_)) { return .None }
+                pos += take
+                if pos == data.len() { scanner.finish() }
+            }
+        }
+    }
+}
+
+priv fn collect_token_attrs(token: xml.Token, buf: [u8], mut out: Vec<XmlAttr>) fails { Error } {
+    let it = token.attrs(buf)
+    loop {
+        let .Some(a) = it.next(buf) else { break }
+        if out.len() >= MAX_SVG_XML_ATTRS { fail .LimitExceeded }
+        out.push(XmlAttr {
+            name: Span { start: a.name_start, end: a.name_end },
+            val: Span { start: a.value_start, end: a.value_end },
+        })
+    }
+}
+
+/// Tokenizes `data` once with `pkg/xml` into `events` and `attrs` (both cleared first).
+/// Because `data` is pushed in a single call before `finish`, the scanner's base offset stays 0
+/// and every emitted `Span` indexes `data` directly. Stops cleanly on malformed, truncated, or
+/// oversized XML tokens so callers unwind any open state.
+priv fn tokenize_xml(data: [u8], mut events: Vec<XmlEvent>, mut attrs: Vec<XmlAttr>) fails { Error } {
+    let dummy_css = css_sheet_new()
+    let dummy_scratch = std.bytes.Bytes.new()
+    tokenize_xml_with_css(data, mut events, mut attrs, mut dummy_css, mut dummy_scratch)?
+}
+
+priv fn style_type_is_css(buf: [u8], attrs: [XmlAttr]) -> bool {
+    for a in attrs {
+        if span_eq(buf, local_name(buf, a.name), "type") {
+            let v = trim_span(buf, a.val)
+            return v.is_empty() || span_eq_ascii_lower(buf, v, "text/css")
+        }
+    }
+    true
+}
+
+priv fn tokenize_xml_with_css(
+    data: [u8], mut events: Vec<XmlEvent>, mut attrs: Vec<XmlAttr>,
+    mut css: CssSheet, mut scratch: std.bytes.Bytes,
+) fails { Error } {
+    events.clear()
+    attrs.clear()
+    css_sheet_clear(mut css)
+    if data.len() == 0 { return }
+    let scanner = xml.Scanner.with_options(xml_scanner_options())
+    scanner.push(data)
+    scanner.finish()
+    let in_style: u64 = 0
+    let style_is_css = true
+    let block_start: u64 = 0
+    loop {
+        match xml_next_or_eof(mut scanner) {
+            .Token { token } => {
+                let buf = scanner.buffer()
+                match token.kind {
+                    .StartTag | .EmptyTag => {
+                        let self_close = token.kind is .EmptyTag
+                        let name_sp = Span { start: token.name_start, end: token.name_end }
+                        let attr_start = attrs.len()
+                        collect_token_attrs(token, buf, mut attrs)?
+                        let attr_len = attrs.len() - attr_start
+                        if !self_close && span_eq_ascii_lower(buf, local_name(buf, name_sp), "style") {
+                            if in_style == 0 {
+                                style_is_css = style_type_is_css(buf, attrs[attr_start..attr_start + attr_len])
+                                block_start = css.buf.len()
+                            }
+                            in_style += 1
+                        }
+                        if events.len() >= MAX_SVG_XML_EVENTS { fail .LimitExceeded }
+                        events.push(.Open {
+                            name: name_sp,
+                            self_close,
+                            attr_start,
+                            attr_len,
+                        })
+                    }
+                    .EndTag => {
+                        let name_sp = Span { start: token.name_start, end: token.name_end }
+                        if in_style > 0 && span_eq_ascii_lower(buf, local_name(buf, name_sp), "style") {
+                            in_style -= 1
+                            if in_style == 0 && style_is_css && css.buf.len() > block_start {
+                                if css.blocks.len() < MAX_CSS_BLOCKS {
+                                    css.blocks.push(Span { start: block_start, end: css.buf.len() })
+                                } else {
+                                    css.truncated = true
+                                }
+                            }
+                        }
+                        if events.len() >= MAX_SVG_XML_EVENTS { fail .LimitExceeded }
+                        events.push(.Close { name: name_sp })
+                    }
+                    .Text => {
+                        if in_style > 0 && style_is_css {
+                            let content = token.content(buf)
+                            if !content.is_empty() {
+                                if css.buf.len() >= MAX_CSS_BYTES || css.blocks.len() >= MAX_CSS_BLOCKS {
+                                    css.truncated = true
+                                } else {
+                                    let rem = MAX_CSS_BYTES - css.buf.len()
+                                    if !span_has_entity(content, Span { start: 0, end: std.num.min(content.len, rem.saturating_add(1)) }) {
+                                        let take = std.num.min(content.len, rem)
+                                        css.buf.push_bytes(content[0..take])
+                                        if content.len > rem { css.truncated = true }
+                                    } else {
+                                        // Entities shrink at most ~10x (e.g. `&#x10ffff;`); bound decode work once near cap.
+                                        let src_cap = rem.saturating_mul(10u64).saturating_add(16u64)
+                                        let src_len = std.num.min(content.len, src_cap)
+                                        if src_len < content.len { css.truncated = true }
+                                        scratch.clear()
+                                        xml.decode_into(content[0..src_len], mut scratch)
+                                        let dec = scratch.view_of()
+                                        let take = std.num.min(dec.len, rem)
+                                        if take > 0 { css.buf.push_bytes(dec[0..take]) }
+                                        if dec.len > rem { css.truncated = true }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .Cdata => {
+                        if in_style > 0 && style_is_css {
+                            let content = token.content(buf)
+                            if !content.is_empty() {
+                                if css.buf.len() >= MAX_CSS_BYTES || css.blocks.len() >= MAX_CSS_BLOCKS {
+                                    css.truncated = true
+                                } else {
+                                    let rem = MAX_CSS_BYTES - css.buf.len()
+                                    let take = std.num.min(content.len, rem)
+                                    css.buf.push_bytes(content[0..take])
+                                    if content.len > rem { css.truncated = true }
+                                }
+                            }
+                        }
+                    }
+                    .Comment => {}
+                    .Pi => {}
+                    .Declaration => {}
+                }
+            }
+            .NeedMore => break
+            .Eof => break
+        }
+    }
+    if in_style > 0 && style_is_css && css.buf.len() > block_start && css.blocks.len() < MAX_CSS_BLOCKS {
+        css.blocks.push(Span { start: block_start, end: css.buf.len() })
+    }
+    if !css.blocks.is_empty() {
+        parse_css_sheet(mut css)
+    }
+}
+
+priv fn validate_svg_xml_with(data: [u8], max_events: u64, max_attrs: u64) fails { Error } {
+    let scanner = xml.Scanner.with_options(xml_scanner_options())
+    let event_count: u64 = 0u64
+    let attr_count: u64 = 0u64
+    let pos: u64 = 0u64
+    loop {
+        let .Some(token) = xml_stream_next(mut scanner, data, mut pos) else { return }
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                if event_count >= max_events { fail .LimitExceeded }
+                event_count += 1u64
+                if token.attr_count > max_attrs - attr_count { fail .LimitExceeded }
+                attr_count += token.attr_count
+            }
+            .EndTag => {
+                if event_count >= max_events { fail .LimitExceeded }
+                event_count += 1u64
+            }
+            .Text | .Comment | .Cdata | .Pi | .Declaration => {}
+        }
+    }
+}
+
+/// Validates aggregate XML event and attribute counts without materializing them. Two events
+/// need at least seven bytes (<a></a>), so inputs below three bytes per event cannot cross either
+/// ceiling (attributes need at least four bytes each) and keep the single-scan rendering path.
+priv fn validate_svg_xml(data: [u8]) fails { Error } {
+    if data.len() <= MAX_SVG_XML_EVENTS * 3u64 { return }
+    validate_svg_xml_with(data, MAX_SVG_XML_EVENTS, MAX_SVG_XML_ATTRS)?
+}
+
+priv const CSS_SQUOTE: u8 = 39
+
+@derive(Copy, Eq)
+priv enum StylePriority {
+    Normal,
+    Important,
+}
+
+@derive(Copy)
+priv struct StyleDecl {
+    priv name: Span,
+    priv val: Span,
+    priv priority: StylePriority,
+}
+
+/// Skips a CSS comment starting at `pos` (consuming to `end` if unclosed).
+priv fn skip_css_comment(data: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos + 2
+    while i + 1 < end {
+        if data[i] == '*' && data[i + 1] == '/' { return i + 2 }
+        i += 1
+    }
+    end
+}
+
+/// Advances `pos` past ASCII whitespace and CSS comments.
+priv fn skip_css_ws_comments(data: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end {
+        if is_xml_ws(data[i]) {
+            i += 1
+        } else if data[i] == '/' && i + 1 < end && data[i + 1] == '*' {
+            i = skip_css_comment(data, i, end)
+        } else {
+            break
+        }
+    }
+    i
+}
+
+/// Advances past a CSS quoted string starting at `pos` (stopping at unescaped newline).
+priv fn skip_css_string(data: [u8], pos: u64, end: u64) -> u64 {
+    let q = data[pos]
+    let i = pos + 1
+    while i < end {
+        let b = data[i]
+        if b == '\\' {
+            i = if i + 1 < end { i + 2 } else { end }
+        } else if b == q {
+            return i + 1
+        } else if b == '\n' || b == '\r' {
+            return i
+        } else {
+            i += 1
+        }
+    }
+    end
+}
+
+/// If `pos` starts an unquoted `url(...)` token, returns the index right after its closing `)`.
+priv fn skip_css_unquoted_url(data: [u8], pos: u64, end: u64) -> Option<u64> {
+    if end - pos < 4 { return .None }
+    if !span_starts_with_lower(data, Span { start: pos, end }, "url(") { return .None }
+    let i = skip_ws(data, pos + 4, end)
+    if i < end && (data[i] == '"' || data[i] == CSS_SQUOTE) { return .None }
+    while i < end {
+        let b = data[i]
+        if b == '\\' {
+            i = if i + 1 < end { i + 2 } else { end }
+        } else if b == ')' {
+            return .Some(i + 1)
+        } else {
+            i += 1
+        }
+    }
+    .Some(end)
+}
+
+/// Finds the next top-level, unquoted, uncommented `;` in `data[start..end]`, or `end`.
+priv fn find_style_semi(data: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    let depth: u64 = 0
+    while i < end {
+        let b = data[i]
+        if b == ';' && depth == 0 {
+            return i
+        } else if b == '/' && i + 1 < end && data[i + 1] == '*' {
+            i = skip_css_comment(data, i, end)
+        } else if b == '"' || b == CSS_SQUOTE {
+            i = skip_css_string(data, i, end)
+        } else if (b | 32) == 'u' {
+            if skip_css_unquoted_url(data, i, end) is .Some(next) { i = next } else { i += 1 }
+        } else if b == '(' {
+            depth += 1
+            i += 1
+        } else if b == ')' {
+            if depth > 0 { depth -= 1 }
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    end
+}
+
+/// Returns true if `pos` begins `!important` followed only by whitespace and comments.
+priv fn is_trailing_important(data: [u8], pos: u64, end: u64) -> bool {
+    if pos >= end || data[pos] != '!' { return false }
+    let ws = skip_css_ws_comments(data, pos + 1, end)
+    if end - ws < 9 { return false }
+    if !span_eq_ascii_lower(data, Span { start: ws, end: ws + 9 }, "important") { return false }
+    skip_css_ws_comments(data, ws + 9, end) == end
+}
+
+/// Parses one CSS declaration from `data[start..end]`, stripping outer whitespace/comments and
+/// trailing `!important`. Rejects property names split by whitespace or comments.
+priv fn parse_style_decl(data: [u8], start: u64, end: u64) -> Option<StyleDecl> {
+    let i = skip_css_ws_comments(data, start, end)
+    let ks = i
+    let ke = i
+    let saw_gap = false
+    while i < end {
+        let b = data[i]
+        if is_xml_ws(b) {
+            saw_gap = true
+            i += 1
+        } else if b == '/' && i + 1 < end && data[i + 1] == '*' {
+            saw_gap = true
+            i = skip_css_comment(data, i, end)
+        } else if b == ':' {
+            break
+        } else if b == '"' || b == CSS_SQUOTE {
+            return .None
+        } else {
+            if saw_gap && ke > ks { return .None }
+            i += 1
+            ke = i
+        }
+    }
+    if i >= end || data[i] != ':' || ke <= ks { return .None }
+    i = skip_css_ws_comments(data, i + 1, end)
+    let vs = i
+    let ve = i
+    let priority = StylePriority.Normal
+    while i < end {
+        let b = data[i]
+        if is_xml_ws(b) {
+            i += 1
+        } else if b == '/' && i + 1 < end && data[i + 1] == '*' {
+            i = skip_css_comment(data, i, end)
+        } else if b == '!' && is_trailing_important(data, i, end) {
+            priority = .Important
+            break
+        } else if b == '"' || b == CSS_SQUOTE {
+            i = skip_css_string(data, i, end)
+            ve = i
+        } else if (b | 32) == 'u' {
+            if skip_css_unquoted_url(data, i, end) is .Some(next) { i = next } else { i += 1 }
+            ve = i
+        } else {
+            i += 1
+            ve = i
+        }
+    }
+    if ve <= vs { return .None }
+    let name = Span { start: ks, end: ke }
+    let val = Span { start: vs, end: ve }
+    .Some(StyleDecl { name, val, priority })
+}
+
+/// Copies `data[s]` into `out`, replacing unquoted CSS comments with a single space.
+/// Returns true when at least one comment was replaced; otherwise callers read `data[s]`.
+priv fn strip_css_comments_into(data: [u8], s: Span, mut out: std.bytes.Bytes) -> bool {
+    let marker: [u8] = "/*"
+    if std.bytes.find(data, s.start, s.end, marker) >= s.end { return false }
+    out.clear()
+    let replaced = false
+    let i = s.start
+    while i < s.end {
+        let b = data[i]
+        if b == '/' && i + 1 < s.end && data[i + 1] == '*' {
+            out.push_byte(' ')
+            i = skip_css_comment(data, i, s.end)
+            replaced = true
+        } else if b == '"' || b == CSS_SQUOTE {
+            let next = skip_css_string(data, i, s.end)
+            for k in i..next { out.push_byte(data[k]) }
+            i = next
+        } else if (b | 32) == 'u' {
+            if skip_css_unquoted_url(data, i, s.end) is .Some(next) {
+                for k in i..next { out.push_byte(data[k]) }
+                i = next
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    replaced
+}
+
+/// Parses inline CSS declarations (`k: v; ...`) into separate `normal` and `important` lists.
+priv fn parse_style_split_into(data: [u8], s: Span, mut normal: Vec<XmlAttr>, mut important: Vec<XmlAttr>) {
+    normal.clear()
+    important.clear()
+    let i = s.start
+    while i < s.end {
+        let semi = find_style_semi(data, i, s.end)
+        if parse_style_decl(data, i, semi) is .Some(d) {
+            let attr = XmlAttr { name: d.name, val: d.val }
+            match d.priority {
+                .Normal => normal.push(attr)
+                .Important => important.push(attr)
+            }
+        }
+        i = if semi < s.end { semi + 1 } else { s.end }
+    }
+}
+
+/// Parses inline CSS declarations (`k: v; ...`) into `out`, normal before `!important`.
+priv fn parse_style_into(data: [u8], s: Span, mut out: Vec<XmlAttr>) {
+    let imp: Vec<XmlAttr> = []
+    parse_style_split_into(data, s, mut out, mut imp)
+    for d in imp {
+        out.push(d)
+    }
+}
+
+/// Parses an ASCII SVG number prefix starting at `start` within `data[start..end]`.
+/// Returns `.Some((value, next_pos))` for finite values, leaving trailing units or
+/// adjacent packed tokens (such as `-20` in `10-20` or `.5` in `.5.5`) unconsumed.
+@overflow(wrap)
+priv fn parse_f64_at(data: [u8], start: u64, end: u64) -> Option<(f64, u64)> {
+    let i = start
+    if i >= end { return .None }
+    if data[i] == '-' || data[i] == '+' { i += 1 }
+    let d_start = i
+    while i < end && (data[i] - '0') <= 9 { i += 1 }
+    let has_digits = i > d_start
+    if i < end && data[i] == '.' {
+        i += 1
+        let f_start = i
+        while i < end && (data[i] - '0') <= 9 { i += 1 }
+        if i > f_start { has_digits = true }
+    }
+    if !has_digits { return .None }
+    if i < end && (data[i] | 32u8) == 'e' {
+        let save = i
+        i += 1
+        if i < end && (data[i] == '-' || data[i] == '+') { i += 1 }
+        let e_start = i
+        while i < end && (data[i] - '0') <= 9 { i += 1 }
+        if i == e_start { i = save }
+    }
+    // Exact round-to-nearest-even (no double-rounding or truncation past 15 digits).
+    let v = std.num.parse_f64_bytes(data[start..i]) catch { std.Malformed { .. } => return .None }
+    if !v.is_finite() { return .None }
+    .Some((v, i))
+}
+
+@inline
+priv fn skip_ws_comma(data: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && is_xml_ws(data[i]) { i += 1 }
+    if i < end && data[i] == ',' {
+        i += 1
+        while i < end && is_xml_ws(data[i]) { i += 1 }
+    }
+    i
+}
+
+@inline
+priv fn skip_ws(data: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    while i < end && is_xml_ws(data[i]) { i += 1 }
+    i
+}
+
+/// Parses an SVG length/number (supports optional `px`, `pt`, `pc`, `mm`, `cm`, `in`, `%`).
+priv fn parse_length(data: [u8], raw: Span, ref_len: f64, fallback: f64) -> f64 {
+    let s = trim_span(data, raw)
+    let .Some(pair) = parse_f64_at(data, s.start, s.end) else { return fallback }
+    let v = pair.0
+    let rest = trim_span(data, Span { start: pair.1, end: s.end })
+    let rlen: u64 = rest.end - rest.start
+    let res = match rlen {
+        0u64 => v,
+        1u64 => if data[rest.start] == '%' { v * 0.01 * ref_len } else { fallback },
+        2u64 => match std.bytes.load_u16_le(data, rest.start) | 0x2020u16 {
+            0x7870u16 => v,
+            0x7470u16 => v * (96.0 / 72.0),
+            0x6370u16 => v * 16.0,
+            0x6e69u16 => v * 96.0,
+            0x6d63u16 => v * (96.0 / 2.54),
+            0x6d6du16 => v * (96.0 / 25.4),
+            _ => fallback,
+        },
+        _ => fallback,
+    }
+    if res.is_finite() { res } else { fallback }
+}
+
+/// Parses a plain float span, returning `fallback` if invalid.
+priv fn parse_f64_span(data: [u8], raw: Span, fallback: f64) -> f64 {
+    let s = trim_span(data, raw)
+    let .Some(pair) = parse_f64_at(data, s.start, s.end) else { return fallback }
+    if pair.1 != s.end { return fallback }
+    pair.0
+}
+
+/// Parses an SVG `<alpha-value>` (number or percentage with no space before `%`),
+/// clamped to `[0, 1]`, returning `fallback` if invalid or non-finite.
+priv fn parse_opacity_span(data: [u8], raw: Span, fallback: f64) -> f64 {
+    let s = trim_span(data, raw)
+    let .Some(pair) = parse_f64_at(data, s.start, s.end) else { return fallback }
+    let dot = std.bytes.find_byte(data, s.start, pair.1, '.')
+    if dot < pair.1 && (dot + 1 == pair.1 || data[dot + 1] < '0' || data[dot + 1] > '9') {
+        return fallback
+    }
+    let v = if pair.1 == s.end {
+        pair.0
+    } else if pair.1 + 1 == s.end && data[pair.1] == '%' {
+        pair.0 * 0.01
+    } else {
+        return fallback
+    }
+    clamp_f64(v, 0.0, 1.0)
+}

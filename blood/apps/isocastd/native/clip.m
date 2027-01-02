@@ -25,15 +25,35 @@
 #include <time.h>
 
 enum {
-    CLIP_CACHE_SAMPLES = 65536,
+    // Keep a power-of-two ring larger than the trailing-reader history window
+    // so packet overshoot never evicts samples needed by lagging mixers.
+    CLIP_HISTORY_SAMPLES = 65536,
+    CLIP_CACHE_SAMPLES = 131072,
     CLIP_VIDEO_MIN_STEP = 200,
     CLIP_VIDEO_EXCESS_STEPS = 16,
     CLIP_VIDEO_EXCESS_BYTES = 32 * 1024 * 1024,
     CLIP_VIDEO_EXCESS_US = 8000,
     CLIP_AUDIO_WIN_US = 30000,
-    CLIP_AUDIO_WIN_MAX_US = 12000,
-    CLIP_AUDIO_WIN_MAX_STEPS = 64,
-    CLIP_AUDIO_WIN_MAX_BYTES = 4 * 1024 * 1024,
+    CLIP_AUDIO_NORMAL_WAIT_US = 12000,
+    CLIP_AUDIO_OBS_STEPS = 16,
+    CLIP_AUDIO_MIN_AVG_FRAMES = 15,
+    CLIP_AUDIO_OBS_BAD_BYTES = 4 * 1024 * 1024,
+    CLIP_AUDIO_SLOW_WIN_US = 20000,
+    CLIP_AUDIO_HEAVY_PCT = 15,
+    CLIP_AUDIO_TOTAL_PCT = 70,
+    CLIP_AUDIO_LOAD_TTL_US = 100000,
+    CLIP_AUDIO_UNMARK_STEPS = 4,
+    CLIP_AUDIO_UNMARK_FRAMES = 480,
+    CLIP_AUDIO_TH_CLIP_STEPS = 16,
+    CLIP_AUDIO_TH_CLIP_US = 1500,
+    CLIP_AUDIO_TH_CLIP_BYTES = 2 * 1024 * 1024,
+    CLIP_AUDIO_TH_SHARED_STEPS = 48,
+    CLIP_AUDIO_TH_SHARED_US = 4000,
+    CLIP_AUDIO_TH_SHARED_BYTES = 8 * 1024 * 1024,
+    CLIP_AUDIO_DISC_MAX_STEPS = 512,
+    CLIP_AUDIO_DISC_MAX_US = 12000,
+    CLIP_AUDIO_DISC_MAX_BYTES = 4 * 1024 * 1024,
+    CLIP_AUDIO_STALL_US = 5000000,
     CLIP_AUDIO_LOOP_MAX = 96000,
     CLIP_VLOOP_MAX_SAMPLES = 96000,
     CLIP_VLOOP_MAX_FRAMES = 32,
@@ -528,9 +548,18 @@ static IsoClipFile *openClipFile(NSString *name) {
     float *cache;
     int64_t cachedFrom, cachedEnd;
     int64_t audioEpoch, audioMax;
-    uint64_t audioWinStart, audioWinUs;
-    unsigned audioWinSteps;
-    size_t audioWinBytes;
+    BOOL aEnded, aEpochDone, aThrottled, aPendingSlow, aDiscarding, hasAMaxEnd;
+    int64_t aMaxEnd;
+    uint64_t aWaitSinceUs;
+    unsigned aObsSteps;
+    uint64_t aObsFrames, aObsUs, aObsOutUs;
+    size_t aObsBadBytes;
+    uint64_t aSlowUs, aSlowOutUs, aLoadAtUs;
+    unsigned aLoadPct, aHeavyStreak;
+    uint64_t audioWinStart;
+    unsigned aThSteps, aDiscSteps;
+    uint64_t aThUs, aDiscUs;
+    size_t aThBytes, aDiscBytes;
     BOOL vSingleFrame, vPassIncomplete, vWrapWaiting, hasLastRawDue;
     int64_t lastRawDue;
     uint64_t lastSlot;
@@ -589,7 +618,15 @@ static void clipVLoopFree(IsoClip *c) {
 @end
 
 enum { MAX_CLIPS = 16 };
+typedef struct {
+    uint64_t winStartUs;
+    unsigned steps;
+    uint64_t us;
+    size_t bytes;
+} ClipAudioThrottle;
+
 static _Thread_local void *clips[MAX_CLIPS];
+static _Thread_local ClipAudioThrottle gAudioThrottle;
 static IsoClip *clip(uint32_t i) {
     return i < MAX_CLIPS ? (__bridge IsoClip *)clips[i] : nil;
 }
@@ -790,6 +827,14 @@ static int clipPollOpen(IsoClip *c) {
         [c->video prime];
     }
     if (c->audio) {
+        c->aEnded = (c->audio->next == NULL);
+        c->aEpochDone = NO;
+        c->aThrottled = NO;
+        c->aPendingSlow = NO;
+        c->aDiscarding = NO;
+        c->hasAMaxEnd = NO;
+        c->aMaxEnd = 0;
+        c->aWaitSinceUs = 0;
         c->cache = calloc(CLIP_CACHE_SAMPLES, sizeof(float));
         if (!c->cache) { c->openFailed = YES; return -1; }
         if (c->loop && c->length <= CLIP_AUDIO_LOOP_MAX) {
@@ -1158,7 +1203,7 @@ static bool clipAppendBlock(IsoClip *c, CMBlockBufferRef data, int64_t srcOffset
     if (!c->cache || !data || count <= 0) return true;
     int64_t uEnd = uBase + count;
     if (c->cachedEnd > c->cachedFrom && uBase > c->cachedEnd) {
-        if (uBase - c->cachedEnd <= CLIP_CACHE_SAMPLES / 2) {
+        if (uBase - c->cachedEnd <= CLIP_HISTORY_SAMPLES / 2) {
             clipZeroRange(c, c->cachedEnd, uBase);
         } else {
             c->cachedFrom = uBase;
@@ -1195,11 +1240,33 @@ static bool clipAppendBlock(IsoClip *c, CMBlockBufferRef data, int64_t srcOffset
     return true;
 }
 
+static void clipDropAudioTrack(IsoClip *c) {
+    IsoTrack *oldA = c->audio;
+    if (oldA) {
+        [oldA stop];
+        if (oldA->file && (!c->video || oldA->file != c->video->file)) {
+            __atomic_store_n(&oldA->file->cancelled, 1, __ATOMIC_RELEASE);
+        }
+    }
+    c->audio = nil;
+    c->aEnded = NO;
+    c->aEpochDone = NO;
+    c->aWaitSinceUs = 0;
+}
+
+// Release the consumed audio sample and refill the lookahead ring off-thread
+// without populating a->next directly, so the next sample always passes through
+// clipAudioStepNonblock's rate and discard accounting.
+static void clipAudioConsume(IsoTrack *a, BOOL prime) {
+    if (a->next) { CFRelease(a->next); a->next = NULL; }
+    if (prime) [a prime];
+}
+
 static void clipLoopSeal(IsoClip *c) {
     c->loopFilled = c->length;
     c->loopReady = YES;
     clipCancelJob(&c->aJob);
-    c->audio = nil;
+    clipDropAudioTrack(c);
 }
 
 static bool clipLoopRecordSample(IsoClip *c, CMSampleBufferRef sb) {
@@ -1232,7 +1299,7 @@ static bool clipLoopRecordSample(IsoClip *c, CMSampleBufferRef sb) {
 }
 
 static void clipLoopFinishOnEof(IsoClip *c, IsoTrack *a) {
-    if (!c->loopPcm || c->loopReady || c->loopDirty || !a || a->next) return;
+    if (!c->loopPcm || c->loopReady || c->loopDirty || !a || a->pending || a->next || !c->aEnded) return;
     if (a->reader.status == AVAssetReaderStatusFailed) return;
     clipLoopSeal(c);
 }
@@ -1244,7 +1311,7 @@ static void clipAudioMaybePrefetch(IsoClip *c, int64_t rawPos) {
     int64_t filePos = rawPos % c->length;
     int64_t lead = c->length / 2;
     if (lead > CLIP_PREFETCH_LEAD_SAMPLES) lead = CLIP_PREFETCH_LEAD_SAMPLES;
-    if (c->audio->next && filePos + lead < c->length) return;
+    if (!c->aEnded && !c->aEpochDone && filePos + lead < c->length) return;
     c->aJob = clipSubmitRestart(c, YES);
 }
 
@@ -1270,13 +1337,13 @@ static int clipAudioTrySwapRestart(IsoClip *c, BOOL keepCache, int64_t newEpoch,
     }
     if (!ok) {
         c->audioFailed = YES;
-        c->audio = nil;
+        clipDropAudioTrack(c);
         return -1;
     }
     if (keepCache) {
         if (c->cachedEnd > c->cachedFrom && newEpoch == c->audioEpoch + 1) {
             int64_t boundary = newEpoch * c->length;
-            if (boundary > c->cachedEnd && boundary - c->cachedEnd <= CLIP_CACHE_SAMPLES / 2) {
+            if (boundary > c->cachedEnd && boundary - c->cachedEnd <= CLIP_HISTORY_SAMPLES / 2) {
                 clipZeroRange(c, c->cachedEnd, boundary);
             }
         }
@@ -1291,9 +1358,287 @@ static int clipAudioTrySwapRestart(IsoClip *c, BOOL keepCache, int64_t newEpoch,
         c->loopFilled = 0;
         c->loopDirty = NO;
     }
+    clipDropAudioTrack(c);
     c->audio = j->audio;
     j->audio = nil;
+    c->aEnded = (c->audio && c->audio->next == NULL);
+    c->aPendingSlow = NO;
+    c->aDiscarding = NO;
+    c->hasAMaxEnd = NO;
+    c->aMaxEnd = 0;
+    c->aObsSteps = 0;
+    c->aObsFrames = 0;
+    c->aObsUs = 0;
+    c->aObsOutUs = 0;
+    c->aObsBadBytes = 0;
+    c->aSlowUs = 0;
+    c->aSlowOutUs = 0;
+    c->aLoadAtUs = 0;
+    c->aLoadPct = 0;
+    c->aHeavyStreak = 0;
     c->aResetPending = NO;
+    return 1;
+}
+
+static void clipAudioObsClear(IsoClip *c) {
+    c->aObsSteps = 0;
+    c->aObsFrames = 0;
+    c->aObsUs = 0;
+    c->aObsOutUs = 0;
+    c->aObsBadBytes = 0;
+}
+
+static void clipAudioMarkThrottled(IsoClip *c) {
+    c->aThrottled = YES;
+    c->aSlowUs = 0;
+    c->aSlowOutUs = 0;
+    c->aLoadAtUs = 0;
+    c->aLoadPct = 0;
+    c->aHeavyStreak = 0;
+    clipAudioObsClear(c);
+}
+
+static unsigned clipAudioRatioPct(uint64_t us, uint64_t outUs) {
+    if (outUs == 0) return 1000u;
+    if (us / 10u >= outUs) return 1000u;
+    return (unsigned)((us * 100u) / outUs);
+}
+
+static unsigned clipAudioOtherLoadPct(IsoClip *c, uint64_t now) {
+    unsigned sum = 0;
+    for (unsigned k = 0; k < MAX_CLIPS; ++k) {
+        IsoClip *x = (__bridge IsoClip *)clips[k];
+        if (!x || x == c || x->aThrottled || x->audioFailed || x->loopReady ||
+            x->aLoadAtUs == 0 || now < x->aLoadAtUs ||
+            now - x->aLoadAtUs > CLIP_AUDIO_LOAD_TTL_US) {
+            continue;
+        }
+        sum += x->aLoadPct;
+    }
+    return sum;
+}
+
+static uint64_t clipAudioAdvOutUs(uint64_t advFrames, double speed) {
+    if (advFrames == 0 || !(speed > 0.0)) return 0;
+    double us = ((double)advFrames / speed) * (1000000.0 / 48000.0);
+    if (!(us > 0.0)) return 0;
+    if (us >= 10000000.0) return 10000000u;
+    return (uint64_t)us;
+}
+
+static void clipAudioWinBegin(IsoClip *c, uint64_t now) {
+    if (gAudioThrottle.winStartUs == 0 || now < gAudioThrottle.winStartUs ||
+        now - gAudioThrottle.winStartUs >= CLIP_AUDIO_WIN_US) {
+        gAudioThrottle.winStartUs = now ? now : 1u;
+        gAudioThrottle.steps = 0;
+        gAudioThrottle.us = 0;
+        gAudioThrottle.bytes = 0;
+    }
+    if (c->audioWinStart != gAudioThrottle.winStartUs) {
+        c->audioWinStart = gAudioThrottle.winStartUs;
+        c->aThSteps = 0;
+        c->aThUs = 0;
+        c->aThBytes = 0;
+        c->aDiscSteps = 0;
+        c->aDiscUs = 0;
+        c->aDiscBytes = 0;
+    }
+}
+
+static bool clipAudioThrottleExhausted(IsoClip *c) {
+    if (c->aThSteps >= CLIP_AUDIO_TH_CLIP_STEPS ||
+        c->aThUs >= CLIP_AUDIO_TH_CLIP_US ||
+        c->aThBytes >= CLIP_AUDIO_TH_CLIP_BYTES) {
+        return true;
+    }
+    return c->aThSteps >= 1u &&
+           (gAudioThrottle.steps >= CLIP_AUDIO_TH_SHARED_STEPS ||
+            gAudioThrottle.us >= CLIP_AUDIO_TH_SHARED_US ||
+            gAudioThrottle.bytes >= CLIP_AUDIO_TH_SHARED_BYTES);
+}
+
+static bool clipAudioDiscardExhausted(IsoClip *c) {
+    return c->aDiscSteps >= CLIP_AUDIO_DISC_MAX_STEPS ||
+           c->aDiscUs >= CLIP_AUDIO_DISC_MAX_US ||
+           c->aDiscBytes >= CLIP_AUDIO_DISC_MAX_BYTES;
+}
+
+// Leave ordinary clips unrestricted; throttle only clips whose sustained reads
+// average fewer than 15 frames, exceed real-time mixer cost, or stay >= 15%
+// of real time while active clips together exceed 70%.
+static bool clipAudioStepAllow(IsoClip *c, bool checkDiscard, uint64_t *waitOut) {
+    *waitOut = 0;
+    if (!c->aThrottled) {
+        if (c->aPendingSlow) return true;
+        if (checkDiscard && clipAudioDiscardExhausted(c)) return false;
+        *waitOut = CLIP_AUDIO_NORMAL_WAIT_US;
+        return true;
+    }
+    if (clipAudioThrottleExhausted(c)) return false;
+    if (c->aPendingSlow) return true;
+    uint64_t remC = CLIP_AUDIO_TH_CLIP_US > c->aThUs ? (CLIP_AUDIO_TH_CLIP_US - c->aThUs) : 0u;
+    uint64_t remG = CLIP_AUDIO_TH_SHARED_US > gAudioThrottle.us ? (CLIP_AUDIO_TH_SHARED_US - gAudioThrottle.us) : 0u;
+    *waitOut = remC < remG ? remC : remG;
+    return true;
+}
+
+static void clipAudioObserveRead(IsoClip *c, bool wasTh, bool wasPs,
+                                 uint64_t adv, uint64_t dt, size_t bytes,
+                                 bool caughtUp, uint64_t now) {
+    if (adv > 1000000u) adv = 1000000u;
+    uint64_t outUs = clipAudioAdvOutUs(adv, c->speed);
+    if (wasTh) {
+        if (wasPs) return;
+        if (c->aThSteps < 2u && !caughtUp) return;
+        c->aObsSteps++;
+        c->aObsFrames += adv;
+        c->aObsUs += dt;
+        c->aObsOutUs += outUs;
+        unsigned obsPct = clipAudioRatioPct(c->aObsUs, c->aObsOutUs);
+        unsigned other = (obsPct < CLIP_AUDIO_HEAVY_PCT) ? 0u : clipAudioOtherLoadPct(c, now);
+        bool fits = obsPct < CLIP_AUDIO_HEAVY_PCT || other == 0u ||
+                    other + obsPct <= CLIP_AUDIO_TOTAL_PCT;
+        if (fits &&
+            c->aObsFrames >= (uint64_t)c->aObsSteps * CLIP_AUDIO_MIN_AVG_FRAMES &&
+            c->aObsUs <= c->aObsOutUs / 2u &&
+            (c->aObsSteps >= CLIP_AUDIO_OBS_STEPS ||
+             (c->aObsSteps >= CLIP_AUDIO_UNMARK_STEPS &&
+              c->aObsFrames >= CLIP_AUDIO_UNMARK_FRAMES))) {
+            c->aThrottled = NO;
+            c->aSlowUs = 0;
+            c->aSlowOutUs = 0;
+            c->aLoadPct = obsPct;
+            c->aLoadAtUs = now ? now : 1u;
+            c->aHeavyStreak = 0;
+            clipAudioObsClear(c);
+        } else if (c->aObsSteps >= CLIP_AUDIO_OBS_STEPS) {
+            clipAudioObsClear(c);
+        }
+        return;
+    }
+    c->aObsSteps++;
+    c->aObsFrames += adv;
+    if (adv < CLIP_AUDIO_MIN_AVG_FRAMES) c->aObsBadBytes += bytes;
+    if (c->aObsBadBytes >= CLIP_AUDIO_OBS_BAD_BYTES) {
+        clipAudioMarkThrottled(c);
+        return;
+    }
+    if (c->aObsSteps >= CLIP_AUDIO_OBS_STEPS) {
+        bool low = c->aObsFrames < (uint64_t)CLIP_AUDIO_OBS_STEPS * CLIP_AUDIO_MIN_AVG_FRAMES;
+        clipAudioObsClear(c);
+        if (low) {
+            clipAudioMarkThrottled(c);
+            return;
+        }
+    }
+    c->aSlowUs += dt;
+    c->aSlowOutUs += outUs;
+    if (c->aSlowUs >= CLIP_AUDIO_SLOW_WIN_US ||
+        c->aSlowOutUs >= CLIP_AUDIO_SLOW_WIN_US) {
+        unsigned pct = clipAudioRatioPct(c->aSlowUs, c->aSlowOutUs);
+        unsigned other = (pct < CLIP_AUDIO_HEAVY_PCT) ? 0u : clipAudioOtherLoadPct(c, now);
+        if (c->aSlowUs >= CLIP_AUDIO_SLOW_WIN_US && c->aSlowUs > c->aSlowOutUs) {
+            clipAudioMarkThrottled(c);
+            return;
+        }
+        if (pct >= CLIP_AUDIO_HEAVY_PCT && other > 0u &&
+            other + pct > CLIP_AUDIO_TOTAL_PCT) {
+            if (++c->aHeavyStreak >= 2u) {
+                clipAudioMarkThrottled(c);
+                return;
+            }
+        } else {
+            c->aHeavyStreak = 0;
+        }
+        c->aLoadPct = pct;
+        c->aLoadAtUs = now ? now : 1u;
+        c->aSlowUs = 0;
+        c->aSlowOutUs = 0;
+    }
+}
+
+// Poll one off-mixer AVAssetReader audio step. Returns 1 when a sample or EOF
+// landed, 0 when throttled or still pending, -1 on reader failure or stall.
+static int clipAudioStepNonblock(IsoClip *c, IsoTrack *a, int64_t rawPos, bool checkDiscard) {
+    if (!a) return -1;
+    if (c->aEnded || c->aEpochDone) return 1;
+    uint64_t waitUs = 0;
+    if (!clipAudioStepAllow(c, checkDiscard, &waitUs)) return 0;
+    bool wasTh = c->aThrottled ? true : false;
+    bool wasPs = c->aPendingSlow ? true : false;
+    uint64_t t0 = clipNowUs();
+    if (!a->pending && !a->next) [a request];
+    BOOL landed = [a poll:(int64_t)(waitUs * 1000u)];
+    uint64_t t1 = clipNowUs();
+    uint64_t dt = (t1 > t0) ? (t1 - t0) : 0u;
+    if (!landed) {
+        c->aPendingSlow = YES;
+        if (wasTh) {
+            c->aThSteps++;
+            gAudioThrottle.steps++;
+            c->aThUs += dt;
+            gAudioThrottle.us += dt;
+            if (waitUs >= CLIP_AUDIO_TH_CLIP_US) {
+                clipAudioObsClear(c);
+            } else if (!wasPs) {
+                c->aObsUs += dt;
+            }
+        } else if (!wasPs) {
+            c->aSlowUs += dt;
+            if (c->aSlowUs >= CLIP_AUDIO_SLOW_WIN_US) {
+                if (c->aSlowUs > c->aSlowOutUs) {
+                    clipAudioMarkThrottled(c);
+                } else {
+                    c->aSlowUs = 0;
+                    c->aSlowOutUs = 0;
+                }
+            }
+        }
+        if (c->aWaitSinceUs == 0) {
+            c->aWaitSinceUs = t1 ? t1 : 1u;
+        } else if (t1 >= c->aWaitSinceUs && t1 - c->aWaitSinceUs >= CLIP_AUDIO_STALL_US) {
+            return -1;
+        }
+        return 0;
+    }
+    c->aWaitSinceUs = 0;
+    c->aPendingSlow = NO;
+    if (!a->next) {
+        if (a->reader.status == AVAssetReaderStatusFailed) return -1;
+        c->aEnded = YES;
+        return 1;
+    }
+    size_t stepBytes = CMSampleBufferGetTotalSampleSize(a->next);
+    if (wasTh) {
+        c->aThSteps++;
+        gAudioThrottle.steps++;
+        c->aThUs += dt;
+        gAudioThrottle.us += dt;
+        c->aThBytes += stepBytes;
+        gAudioThrottle.bytes += stepBytes;
+    }
+    int64_t pktFrames = (int64_t)CMSampleBufferGetNumSamples(a->next);
+    int64_t newEnd = c->audioEpoch * c->length + samplePos(a->next) + pktFrames;
+    if (c->loop) {
+        int64_t epochEnd = (c->audioEpoch + 1) * c->length;
+        if (newEnd > epochEnd) newEnd = epochEnd;
+    }
+    uint64_t adv = 0;
+    if (c->hasAMaxEnd) {
+        if (newEnd > c->aMaxEnd) adv = (uint64_t)(newEnd - c->aMaxEnd);
+    } else if (pktFrames > 0) {
+        adv = (uint64_t)pktFrames;
+    }
+    if (!c->hasAMaxEnd || newEnd > c->aMaxEnd) {
+        c->aMaxEnd = newEnd;
+        c->hasAMaxEnd = YES;
+    }
+    if (checkDiscard && !wasTh && newEnd <= rawPos) {
+        c->aDiscSteps++;
+        c->aDiscUs += dt;
+        c->aDiscBytes += stepBytes;
+    }
+    clipAudioObserveRead(c, wasTh, wasPs, adv, dt, stepBytes, newEnd > rawPos, t1);
     return 1;
 }
 
@@ -1318,17 +1663,8 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
             return true;
         }
         IsoTrack *a = c->audio;
-        uint64_t callStart = clipNowUs();
-        if (c->audioWinStart == 0 || callStart < c->audioWinStart ||
-            callStart - c->audioWinStart >= CLIP_AUDIO_WIN_US) {
-            c->audioWinStart = callStart;
-            c->audioWinUs = 0;
-            c->audioWinSteps = 0;
-            c->audioWinBytes = 0;
-        }
-        bool discardExhausted = (c->audioWinSteps >= CLIP_AUDIO_WIN_MAX_STEPS ||
-                                 c->audioWinBytes >= CLIP_AUDIO_WIN_MAX_BYTES ||
-                                 c->audioWinUs >= CLIP_AUDIO_WIN_MAX_US);
+        clipAudioWinBegin(c, clipNowUs());
+        bool readBlocked = false;
         int64_t lastRawPos = 0;
 
         for (size_t j = 0; j < n; ++j) {
@@ -1355,6 +1691,7 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                 }
             }
             if (rawPos >= c->cachedFrom && rawPos < c->cachedEnd) {
+                if (rawPos > c->audioMax) c->audioMax = rawPos;
                 dst[j] = c->cache[(uint64_t)rawPos % CLIP_CACHE_SAMPLES];
                 continue;
             }
@@ -1370,11 +1707,11 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                 }
             }
             if (c->audioMax >= 0 && rawPos < c->audioMax) {
-                if (c->audioMax - rawPos <= CLIP_CACHE_SAMPLES) {
+                if (c->audioMax - rawPos <= CLIP_HISTORY_SAMPLES) {
                     dst[j] = 0;
                     continue;
                 }
-                if (discardExhausted) { dst[j] = 0; continue; }
+                if (c->aThrottled && clipAudioThrottleExhausted(c)) { dst[j] = 0; continue; }
                 c->aResetPending = YES;
                 c->aResetPos = rawPos;
                 c->aResetEpoch = targetEpoch;
@@ -1392,39 +1729,34 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
 
             if (targetEpoch > c->audioEpoch) {
                 if (c->loopPcm && !c->loopReady && !c->loopDirty) {
-                    while (a->next && !c->loopReady && !discardExhausted) {
+                    while (!c->loopReady && !readBlocked) {
+                        if (!a->next) {
+                            if (c->aEnded || c->aEpochDone) break;
+                            int pr = clipAudioStepNonblock(c, a, rawPos, true);
+                            if (pr < 0) {
+                                c->audioFailed = YES;
+                                clipDropAudioTrack(c);
+                                return false;
+                            }
+                            if (pr == 0) { readBlocked = true; break; }
+                            if (!a->next) break;
+                        }
                         if (!clipLoopRecordSample(c, a->next)) {
                             c->audioFailed = YES;
-                            c->audio = nil;
+                            clipDropAudioTrack(c);
                             return false;
                         }
                         if (c->loopReady) break;
-                        if (c->audioWinSteps >= CLIP_AUDIO_WIN_MAX_STEPS ||
-                            c->audioWinBytes >= CLIP_AUDIO_WIN_MAX_BYTES ||
-                            c->audioWinUs >= CLIP_AUDIO_WIN_MAX_US) {
-                            discardExhausted = true;
-                            break;
-                        }
-                        uint64_t t0 = clipNowUs();
-                        [a step];
-                        uint64_t t1 = clipNowUs();
-                        if (!a->next && a->reader.status == AVAssetReaderStatusFailed) {
-                            c->audioFailed = YES;
-                            c->audio = nil;
-                            return false;
-                        }
-                        size_t stepBytes = a->next ? CMSampleBufferGetTotalSampleSize(a->next) : 0;
-                        if (t1 > t0) c->audioWinUs += t1 - t0;
-                        c->audioWinSteps++;
-                        c->audioWinBytes += stepBytes;
+                        clipAudioConsume(a, !c->aThrottled);
                     }
                     if (!c->loopReady) clipLoopFinishOnEof(c, a);
                     if (c->loopReady) {
                         dst[j] = c->loopPcm[(uint64_t)rawPos % (uint64_t)c->length];
                         continue;
                     }
+                    if (readBlocked) { dst[j] = 0; continue; }
                 }
-                if (discardExhausted) { dst[j] = 0; continue; }
+                if (c->aThrottled && clipAudioThrottleExhausted(c)) { dst[j] = 0; continue; }
                 int sr = clipAudioTrySwapRestart(c, YES, targetEpoch, rawPos);
                 if (sr < 0) return false;
                 if (sr == 0) { dst[j] = 0; continue; }
@@ -1436,11 +1768,22 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                 }
             }
 
-            while (a->next) {
+            while (!readBlocked) {
+                if (!a->next) {
+                    if (c->aEnded || c->aEpochDone) break;
+                    int pr = clipAudioStepNonblock(c, a, rawPos, c->aDiscarding ? true : false);
+                    if (pr < 0) {
+                        c->audioFailed = YES;
+                        clipDropAudioTrack(c);
+                        return false;
+                    }
+                    if (pr == 0) { readBlocked = true; break; }
+                    if (!a->next) break;
+                }
                 if (c->loopPcm && !c->loopReady && !c->loopDirty) {
                     if (!clipLoopRecordSample(c, a->next)) {
                         c->audioFailed = YES;
-                        c->audio = nil;
+                        clipDropAudioTrack(c);
                         return false;
                     }
                     if (c->loopReady) break;
@@ -1451,7 +1794,12 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                 int64_t uEnd = uBase + num;
                 if (c->loop) {
                     int64_t epochEnd = (c->audioEpoch + 1) * c->length;
-                    if (uBase >= epochEnd) { break; }
+                    if (uBase >= epochEnd) {
+                        CFRelease(a->next);
+                        a->next = NULL;
+                        c->aEpochDone = YES;
+                        break;
+                    }
                     if (uEnd > epochEnd) uEnd = epochEnd;
                 }
                 if (rawPos >= uEnd) {
@@ -1459,43 +1807,21 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                         CMBlockBufferRef data = CMSampleBufferGetDataBuffer(a->next);
                         if (data) {
                             int64_t sliceFrom = (c->cachedEnd > uBase && c->cachedEnd < uEnd) ? c->cachedEnd : uBase;
-                            if (uEnd - sliceFrom > CLIP_CACHE_SAMPLES / 2) sliceFrom = uEnd - CLIP_CACHE_SAMPLES / 2;
+                            if (uEnd - sliceFrom > CLIP_HISTORY_SAMPLES / 2) sliceFrom = uEnd - CLIP_HISTORY_SAMPLES / 2;
                             if (!clipAppendBlock(c, data, sliceFrom - uBase, sliceFrom, uEnd - sliceFrom)) {
                                 c->audioFailed = YES;
-                                c->audio = nil;
+                                clipDropAudioTrack(c);
                                 return false;
                             }
                         }
                     }
-                    if (discardExhausted ||
-                        c->audioWinSteps >= CLIP_AUDIO_WIN_MAX_STEPS ||
-                        c->audioWinBytes >= CLIP_AUDIO_WIN_MAX_BYTES ||
-                        c->audioWinUs >= CLIP_AUDIO_WIN_MAX_US) {
-                        discardExhausted = true;
-                        break;
-                    }
-                    uint64_t t0 = clipNowUs();
-                    [a step];
-                    uint64_t t1 = clipNowUs();
-                    if (!a->next && a->reader.status == AVAssetReaderStatusFailed) {
-                        c->audioFailed = YES;
-                        c->audio = nil;
-                        return false;
-                    }
-                    int64_t newEnd = a->next
-                        ? (c->audioEpoch * c->length + samplePos(a->next) + CMSampleBufferGetNumSamples(a->next))
-                        : (rawPos + 1);
-                    if (c->loop && newEnd > (c->audioEpoch + 1) * c->length) newEnd = (c->audioEpoch + 1) * c->length;
-                    if (rawPos >= newEnd) {
-                        size_t stepBytes = a->next ? CMSampleBufferGetTotalSampleSize(a->next) : 0;
-                        if (t1 > t0) c->audioWinUs += t1 - t0;
-                        c->audioWinSteps++;
-                        c->audioWinBytes += stepBytes;
-                    }
+                    c->aDiscarding = YES;
+                    clipAudioConsume(a, !c->aThrottled);
                     continue;
                 }
+                c->aDiscarding = NO;
                 if (rawPos < uBase) {
-                    if (uBase - rawPos <= CLIP_CACHE_SAMPLES / 2) {
+                    if (uBase - rawPos <= CLIP_HISTORY_SAMPLES / 2) {
                         int64_t fillTo = rawPos + (int64_t)(n - j);
                         if (fillTo > uBase) fillTo = uBase;
                         int64_t fillFrom = (c->cachedEnd > c->cachedFrom && c->cachedEnd <= rawPos) ? c->cachedEnd : rawPos;
@@ -1506,27 +1832,30 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                 CMBlockBufferRef data = CMSampleBufferGetDataBuffer(a->next);
                 if (!data) {
                     c->audioFailed = YES;
-                    c->audio = nil;
+                    clipDropAudioTrack(c);
                     return false;
                 }
                 int64_t fillFrom = (c->cachedEnd > c->cachedFrom && c->cachedEnd > uBase && c->cachedEnd <= rawPos)
                     ? c->cachedEnd : uBase;
                 int64_t fillTo = uEnd;
-                if (fillTo - fillFrom > CLIP_CACHE_SAMPLES / 2) {
+                if (fillTo - fillFrom > CLIP_HISTORY_SAMPLES / 2) {
                     fillTo = rawPos + 16384;
                     if (fillTo > uEnd) fillTo = uEnd;
-                    if (fillTo - fillFrom > CLIP_CACHE_SAMPLES / 2) fillFrom = fillTo - CLIP_CACHE_SAMPLES / 2;
+                    if (fillTo - fillFrom > CLIP_HISTORY_SAMPLES / 2) fillFrom = fillTo - CLIP_HISTORY_SAMPLES / 2;
                 }
                 if (!clipAppendBlock(c, data, fillFrom - uBase, fillFrom, fillTo - fillFrom)) {
                     c->audioFailed = YES;
-                    c->audio = nil;
+                    clipDropAudioTrack(c);
                     return false;
+                }
+                if (fillTo >= uEnd) {
+                    clipAudioConsume(a, !c->aThrottled);
                 }
                 break;
             }
-            if (!c->loopReady && !a->next && a->reader.status == AVAssetReaderStatusFailed) {
+            if (!c->loopReady && c->aEnded && !a->pending && !a->next && a->reader.status == AVAssetReaderStatusFailed) {
                 c->audioFailed = YES;
-                c->audio = nil;
+                clipDropAudioTrack(c);
                 return false;
             }
             if (!c->loopReady) clipLoopFinishOnEof(c, a);
@@ -1534,7 +1863,7 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *dst, size_t n) {
                 dst[j] = c->loopPcm[(uint64_t)rawPos % (uint64_t)c->length];
                 continue;
             }
-            if (!a->next && rawPos >= c->cachedEnd) {
+            if ((c->aEnded || c->aEpochDone) && !a->pending && !a->next && rawPos >= c->cachedEnd) {
                 int64_t fillTo = rawPos + (int64_t)(n - j);
                 if (c->loop) {
                     int64_t epochEnd = (c->audioEpoch + 1) * c->length;

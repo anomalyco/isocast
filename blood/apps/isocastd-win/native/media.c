@@ -18,17 +18,43 @@
 
 extern void iso_random(uint8_t *, size_t);
 
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+
 enum {
     LIMIT = 16,
-    CACHE = 65536,
+    // Keep a power-of-two ring larger than the trailing-reader history window
+    // so packet overshoot never evicts samples needed by lagging mixers.
+    HISTORY = 65536,
+    CACHE = 131072,
     CLIP_VIDEO_MIN_STEP = 200,
     CLIP_VIDEO_EXCESS_STEPS = 16,
     CLIP_VIDEO_EXCESS_BYTES = 32 * 1024 * 1024,
     CLIP_VIDEO_EXCESS_US = 8000,
     CLIP_AUDIO_WIN_US = 30000,
-    CLIP_AUDIO_WIN_MAX_US = 12000,
-    CLIP_AUDIO_WIN_MAX_STEPS = 64,
-    CLIP_AUDIO_WIN_MAX_BYTES = 4 * 1024 * 1024,
+    CLIP_AUDIO_NORMAL_WAIT_US = 12000,
+    CLIP_AUDIO_OBS_STEPS = 16,
+    CLIP_AUDIO_MIN_AVG_FRAMES = 15,
+    CLIP_AUDIO_OBS_BAD_BYTES = 4 * 1024 * 1024,
+    CLIP_AUDIO_SLOW_WIN_US = 20000,
+    CLIP_AUDIO_HEAVY_PCT = 15,
+    CLIP_AUDIO_TOTAL_PCT = 70,
+    CLIP_AUDIO_LOAD_TTL_US = 100000,
+    CLIP_AUDIO_UNMARK_STEPS = 4,
+    CLIP_AUDIO_UNMARK_FRAMES = 480,
+    CLIP_AUDIO_TH_CLIP_STEPS = 16,
+    CLIP_AUDIO_TH_CLIP_US = 1500,
+    CLIP_AUDIO_TH_CLIP_BYTES = 2 * 1024 * 1024,
+    CLIP_AUDIO_TH_SHARED_STEPS = 48,
+    CLIP_AUDIO_TH_SHARED_US = 4000,
+    CLIP_AUDIO_TH_SHARED_BYTES = 8 * 1024 * 1024,
+    CLIP_AUDIO_DISC_MAX_STEPS = 512,
+    CLIP_AUDIO_DISC_MAX_US = 12000,
+    CLIP_AUDIO_DISC_MAX_BYTES = 4 * 1024 * 1024,
+    CLIP_AUDIO_MAX_SAMPLE_BYTES = 16 * 1024 * 1024,
+    CLIP_AUDIO_STALL_US = 5000000,
+    CLIP_AUDIO_MAX_ASYNC_CLOSES = 32,
     CLIP_AUDIO_LOOP_MAX = 96000,
     CLIP_VLOOP_MAX_SAMPLES = 96000,
     CLIP_VLOOP_MAX_FRAMES = 32,
@@ -350,6 +376,8 @@ typedef struct {
     IMFSample *next;
     int64_t at, last;
     bool eof;
+    bool pending;
+    uint64_t wait_since_us;
     bool has_edit;
     Mp4Edit edit;
     bool has_rebase;
@@ -406,9 +434,17 @@ typedef struct {
     ID3D11Texture2D *image;
     float *pcm;
     int64_t audio_epoch, audio_max;
-    uint64_t audio_win_start, audio_win_us;
-    unsigned audio_win_steps;
-    size_t audio_win_bytes;
+    bool a_epoch_done, a_throttled, a_pending_slow, a_discarding, has_a_max_end;
+    int64_t a_max_end;
+    unsigned a_obs_steps;
+    uint64_t a_obs_frames, a_obs_us, a_obs_out_us;
+    size_t a_obs_bad_bytes;
+    uint64_t a_slow_us, a_slow_out_us, a_load_at_us;
+    unsigned a_load_pct, a_heavy_streak;
+    uint64_t audio_win_start;
+    unsigned a_th_steps, a_disc_steps;
+    uint64_t a_th_us, a_disc_us;
+    size_t a_th_bytes, a_disc_bytes;
     bool v_single_frame, v_pass_from_zero, v_pass_incomplete, v_wrap_waiting, has_last_raw_pos;
     int64_t last_raw_pos;
     uint64_t last_slot;
@@ -426,7 +462,17 @@ typedef struct {
     uint64_t a_restart_not_before_us;
 } Clip;
 
+typedef struct {
+    uint64_t win_start_us;
+    unsigned steps;
+    uint64_t us;
+    size_t bytes;
+} AudioThrottle;
+
 static _Thread_local Clip clips[LIMIT];
+static _Thread_local AudioThrottle g_audio_throttle;
+static _Thread_local HANDLE g_audio_timer = NULL;
+static volatile LONG g_async_closes = 0;
 static SRWLOCK g_bg_lock = SRWLOCK_INIT;
 static int g_bg_restarts = 0;
 
@@ -435,6 +481,58 @@ static void close_track(Track *t) {
     if (t->reader) IMFSourceReader_Release(t->reader);
     if (t->read) drop(&t->read->iface);
     *t = (Track){0};
+}
+
+typedef struct {
+    Track track;
+    bool mf_ref;
+} AsyncTrackClose;
+
+static DWORD WINAPI track_close_thread(LPVOID param) {
+    AsyncTrackClose *ac = (AsyncTrackClose *)param;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool com = SUCCEEDED(hr);
+    close_track(&ac->track);
+    if (ac->mf_ref) MFShutdown();
+    if (com) CoUninitialize();
+    free(ac);
+    InterlockedDecrement(&g_async_closes);
+    return 0;
+}
+
+// Release an audio track off the media thread when an async MF read is still
+// in flight, bounded to a fixed number of concurrent detached releases.
+static void close_audio_track(Track *t) {
+    if (t->pending && t->read && WaitForSingleObject(t->read->ready, 0) == WAIT_OBJECT_0) {
+        t->pending = false;
+    }
+    if (!t->pending) {
+        close_track(t);
+        return;
+    }
+    if (InterlockedIncrement(&g_async_closes) > CLIP_AUDIO_MAX_ASYNC_CLOSES) {
+        InterlockedDecrement(&g_async_closes);
+        close_track(t);
+        return;
+    }
+    AsyncTrackClose *ac = calloc(1, sizeof(*ac));
+    if (!ac) {
+        InterlockedDecrement(&g_async_closes);
+        close_track(t);
+        return;
+    }
+    ac->track = *t;
+    *t = (Track){0};
+    ac->mf_ref = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_FULL));
+    HANDLE th = CreateThread(NULL, 0, track_close_thread, ac, 0, NULL);
+    if (th) {
+        CloseHandle(th);
+        return;
+    }
+    close_track(&ac->track);
+    if (ac->mf_ref) MFShutdown();
+    free(ac);
+    InterlockedDecrement(&g_async_closes);
 }
 
 static void job_destroy(ClipJob *j) {
@@ -483,7 +581,7 @@ static void close_clip(Clip *c) {
     vloop_free(c);
     if (c->token) blood_dxgi_unbind(c->token);
     if (c->image) ID3D11Texture2D_Release(c->image);
-    close_track(&c->audio);
+    close_audio_track(&c->audio);
     close_track(&c->video);
     if (c->file) release_file(c->file);
     free(c->pcm);
@@ -496,6 +594,10 @@ static void close_clip(Clip *c) {
 
 void iso_clips_close(void) {
     for (unsigned i = 0; i < LIMIT; i++) close_clip(&clips[i]);
+    if (g_audio_timer) {
+        CloseHandle(g_audio_timer);
+        g_audio_timer = NULL;
+    }
     blood_dxgi_free_bank(19000);
 }
 
@@ -1525,7 +1627,7 @@ static void pcm_append_stereo(Clip *c, int64_t u_base, const BYTE *src, int64_t 
     if (!c->pcm || !src || count <= 0) return;
     int64_t u_end = u_base + count;
     if (c->until > c->from && u_base > c->until) {
-        if (u_base - c->until <= CACHE / 2) {
+        if (u_base - c->until <= HISTORY / 2) {
             pcm_zero_range(c, c->until, u_base);
         } else {
             c->from = u_base;
@@ -1550,8 +1652,9 @@ static void pcm_append_stereo(Clip *c, int64_t u_base, const BYTE *src, int64_t 
 static void loop_seal(Clip *c) {
     c->loop_filled = c->length;
     c->loop_ready = true;
+    c->a_epoch_done = false;
     job_cancel_and_release(&c->a_job);
-    close_track(&c->audio);
+    close_audio_track(&c->audio);
 }
 
 static void loop_record_stereo_buf(Clip *c, int64_t file_base, const BYTE *src, int64_t count) {
@@ -1579,7 +1682,7 @@ static void audio_maybe_prefetch(Clip *c, int64_t raw_pos) {
     int64_t file_pos = raw_pos % c->length;
     int64_t lead = c->length / 2;
     if (lead > CLIP_PREFETCH_LEAD_SAMPLES) lead = CLIP_PREFETCH_LEAD_SAMPLES;
-    if (!c->audio.eof && file_pos + lead < c->length) return;
+    if (!c->audio.eof && !c->a_epoch_done && file_pos + lead < c->length) return;
     c->a_job = win_bg_submit(c, false, true);
 }
 
@@ -1605,14 +1708,14 @@ static int audio_try_swap_restart(Clip *c, bool keep_cache, int64_t new_epoch, i
     }
     if (!ok) {
         c->audio_failed = true;
-        close_track(&c->audio);
+        close_audio_track(&c->audio);
         job_release(j);
         return -1;
     }
     if (keep_cache) {
         if (c->until > c->from && new_epoch == c->audio_epoch + 1) {
             int64_t boundary = new_epoch * c->length;
-            if (boundary > c->until && boundary - c->until <= CACHE / 2) {
+            if (boundary > c->until && boundary - c->until <= HISTORY / 2) {
                 pcm_zero_range(c, c->until, boundary);
             }
         }
@@ -1627,15 +1730,384 @@ static int audio_try_swap_restart(Clip *c, bool keep_cache, int64_t new_epoch, i
         c->loop_filled = 0;
         c->loop_dirty = false;
     }
-    close_track(&c->audio);
+    close_audio_track(&c->audio);
     c->audio = j->audio;
     j->audio = (Track){0};
+    c->a_epoch_done = false;
+    c->a_pending_slow = false;
+    c->a_discarding = false;
+    c->has_a_max_end = false;
+    c->a_max_end = 0;
+    c->a_obs_steps = 0;
+    c->a_obs_frames = 0;
+    c->a_obs_us = 0;
+    c->a_obs_out_us = 0;
+    c->a_obs_bad_bytes = 0;
+    c->a_slow_us = 0;
+    c->a_slow_out_us = 0;
+    c->a_load_at_us = 0;
+    c->a_load_pct = 0;
+    c->a_heavy_streak = 0;
     job_release(j);
     c->a_reset_pending = false;
     return 1;
 }
 
-static bool fill(Clip *c, int64_t raw_pos, uint64_t hard_deadline, bool *discard_exhausted) {
+static bool audio_request(Track *t) {
+    if (!t->reader || !t->read) return false;
+    if (t->eof || t->next || t->pending) return true;
+    if (FAILED(IMFSourceReader_ReadSample(t->reader, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+                                          0, NULL, NULL, NULL, NULL))) {
+        return false;
+    }
+    t->pending = true;
+    return true;
+}
+
+static DWORD audio_wait_ready(HANDLE ready, uint64_t wait_us) {
+    if (wait_us == 0) return WaitForSingleObject(ready, 0);
+    if (WaitForSingleObject(ready, 0) == WAIT_OBJECT_0) return WAIT_OBJECT_0;
+    if (!g_audio_timer) {
+        g_audio_timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                               TIMER_MODIFY_STATE | SYNCHRONIZE);
+    }
+    if (g_audio_timer) {
+        LARGE_INTEGER due;
+        due.QuadPart = -(LONGLONG)(wait_us * 10u);
+        if (SetWaitableTimer(g_audio_timer, &due, 0, NULL, NULL, FALSE)) {
+            HANDLE hs[2] = { ready, g_audio_timer };
+            DWORD cap_ms = (DWORD)((wait_us + 999u) / 1000u) + 2u;
+            DWORD wr = WaitForMultipleObjects(2, hs, FALSE, cap_ms);
+            if (wr == WAIT_OBJECT_0) return WAIT_OBJECT_0;
+            if (wr == WAIT_OBJECT_0 + 1 || wr == WAIT_TIMEOUT) return WAIT_TIMEOUT;
+            return WAIT_FAILED;
+        }
+    }
+    DWORD ms = (DWORD)((wait_us + 999u) / 1000u);
+    return WaitForSingleObject(ready, ms);
+}
+
+// Poll an in-flight async MF audio read with bounded wait_us.
+// Returns 1 when a callback landed (sample, empty, or EOF), 0 while pending, -1 on error/stall.
+static int audio_poll(Track *t, uint64_t wait_us, size_t *bytes_out) {
+    if (bytes_out) *bytes_out = 0;
+    if (!t->pending) return 1;
+    if (!t->reader || !t->read) return -1;
+    DWORD wr = audio_wait_ready(t->read->ready, wait_us);
+    if (wr == WAIT_TIMEOUT) {
+        uint64_t now = clip_now_us();
+        if (t->wait_since_us == 0) {
+            t->wait_since_us = now ? now : 1u;
+        } else if (now >= t->wait_since_us && now - t->wait_since_us >= CLIP_AUDIO_STALL_US) {
+            return -1;
+        }
+        return 0;
+    }
+    if (wr != WAIT_OBJECT_0) return -1;
+    t->pending = false;
+    t->wait_since_us = 0;
+    Completion *r = t->read;
+    if (FAILED(r->status)) return -1;
+    DWORD flags = r->flags;
+    LONGLONG pts = r->pts;
+    t->next = r->sample;
+    r->sample = NULL;
+    if ((flags & MF_SOURCE_READERF_ERROR) ||
+        ((flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) && !checked_format_track(t, false, NULL)) ||
+        pts < -100000000 || pts > (INT64_MAX - 5000000) / 48000) {
+        if (t->next) { IMFSample_Release(t->next); t->next = NULL; }
+        return -1;
+    }
+    t->eof = (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0;
+    int64_t pres_hns = track_presentation_hns(t, false, (int64_t)pts);
+    t->at = hns_to_samples(pres_hns);
+    if (t->next) {
+        DWORD total = 0;
+        if (FAILED(IMFSample_GetTotalLength(t->next, &total)) ||
+            total == 0 || (total % 8u) != 0 || total > CLIP_AUDIO_MAX_SAMPLE_BYTES) {
+            IMFSample_Release(t->next);
+            t->next = NULL;
+            return -1;
+        }
+        if (bytes_out) *bytes_out = (size_t)total;
+    }
+    return 1;
+}
+
+static void audio_obs_clear(Clip *c) {
+    c->a_obs_steps = 0;
+    c->a_obs_frames = 0;
+    c->a_obs_us = 0;
+    c->a_obs_out_us = 0;
+    c->a_obs_bad_bytes = 0;
+}
+
+static void audio_mark_throttled(Clip *c) {
+    c->a_throttled = true;
+    c->a_slow_us = 0;
+    c->a_slow_out_us = 0;
+    c->a_load_at_us = 0;
+    c->a_load_pct = 0;
+    c->a_heavy_streak = 0;
+    audio_obs_clear(c);
+}
+
+static unsigned audio_ratio_pct(uint64_t us, uint64_t out_us) {
+    if (out_us == 0) return 1000u;
+    if (us / 10u >= out_us) return 1000u;
+    return (unsigned)((us * 100u) / out_us);
+}
+
+static unsigned audio_other_load_pct(const Clip *c, uint64_t now) {
+    unsigned sum = 0;
+    for (unsigned k = 0; k < LIMIT; ++k) {
+        const Clip *x = &clips[k];
+        if (x == c || x->a_throttled || x->audio_failed || x->loop_ready ||
+            x->a_load_at_us == 0 || now < x->a_load_at_us ||
+            now - x->a_load_at_us > CLIP_AUDIO_LOAD_TTL_US) {
+            continue;
+        }
+        sum += x->a_load_pct;
+    }
+    return sum;
+}
+
+static uint64_t audio_adv_out_us(uint64_t adv_frames, double speed) {
+    if (adv_frames == 0 || !(speed > 0.0)) return 0;
+    double us = ((double)adv_frames / speed) * (1000000.0 / 48000.0);
+    if (!(us > 0.0)) return 0;
+    if (us >= 10000000.0) return 10000000u;
+    return (uint64_t)us;
+}
+
+static void audio_win_begin(Clip *c, uint64_t now) {
+    if (g_audio_throttle.win_start_us == 0 || now < g_audio_throttle.win_start_us ||
+        now - g_audio_throttle.win_start_us >= CLIP_AUDIO_WIN_US) {
+        g_audio_throttle.win_start_us = now ? now : 1u;
+        g_audio_throttle.steps = 0;
+        g_audio_throttle.us = 0;
+        g_audio_throttle.bytes = 0;
+    }
+    if (c->audio_win_start != g_audio_throttle.win_start_us) {
+        c->audio_win_start = g_audio_throttle.win_start_us;
+        c->a_th_steps = 0;
+        c->a_th_us = 0;
+        c->a_th_bytes = 0;
+        c->a_disc_steps = 0;
+        c->a_disc_us = 0;
+        c->a_disc_bytes = 0;
+    }
+}
+
+static bool audio_throttle_exhausted(const Clip *c) {
+    if (c->a_th_steps >= CLIP_AUDIO_TH_CLIP_STEPS ||
+        c->a_th_us >= CLIP_AUDIO_TH_CLIP_US ||
+        c->a_th_bytes >= CLIP_AUDIO_TH_CLIP_BYTES) {
+        return true;
+    }
+    return c->a_th_steps >= 1u &&
+           (g_audio_throttle.steps >= CLIP_AUDIO_TH_SHARED_STEPS ||
+            g_audio_throttle.us >= CLIP_AUDIO_TH_SHARED_US ||
+            g_audio_throttle.bytes >= CLIP_AUDIO_TH_SHARED_BYTES);
+}
+
+static bool audio_discard_exhausted(const Clip *c) {
+    return c->a_disc_steps >= CLIP_AUDIO_DISC_MAX_STEPS ||
+           c->a_disc_us >= CLIP_AUDIO_DISC_MAX_US ||
+           c->a_disc_bytes >= CLIP_AUDIO_DISC_MAX_BYTES;
+}
+
+// Leave ordinary clips unrestricted; throttle only clips whose sustained reads
+// average fewer than 15 frames, exceed real-time mixer cost, or stay >= 15%
+// of real time while active clips together exceed 70%.
+static bool audio_step_allow(const Clip *c, bool check_discard, uint64_t *wait_out) {
+    *wait_out = 0;
+    if (!c->a_throttled) {
+        if (c->a_pending_slow) return true;
+        if (check_discard && audio_discard_exhausted(c)) return false;
+        *wait_out = CLIP_AUDIO_NORMAL_WAIT_US;
+        return true;
+    }
+    if (audio_throttle_exhausted(c)) return false;
+    if (c->a_pending_slow) return true;
+    uint64_t rem_c = CLIP_AUDIO_TH_CLIP_US > c->a_th_us
+        ? (CLIP_AUDIO_TH_CLIP_US - c->a_th_us) : 0u;
+    uint64_t rem_g = CLIP_AUDIO_TH_SHARED_US > g_audio_throttle.us
+        ? (CLIP_AUDIO_TH_SHARED_US - g_audio_throttle.us) : 0u;
+    *wait_out = rem_c < rem_g ? rem_c : rem_g;
+    return true;
+}
+
+static void audio_note_time(Clip *c, uint64_t dt, bool is_discard) {
+    if (c->a_throttled) {
+        c->a_th_us += dt;
+        g_audio_throttle.us += dt;
+        c->a_obs_us += dt;
+    } else {
+        c->a_slow_us += dt;
+        if (is_discard) c->a_disc_us += dt;
+    }
+}
+
+static void audio_observe_read(Clip *c, bool was_th, bool was_ps,
+                               uint64_t adv, uint64_t dt, size_t bytes,
+                               bool caught_up, uint64_t now) {
+    if (adv > 1000000u) adv = 1000000u;
+    uint64_t out_us = audio_adv_out_us(adv, c->speed);
+    if (was_th) {
+        if (was_ps) return;
+        if (c->a_th_steps < 2u && !caught_up) return;
+        c->a_obs_steps++;
+        c->a_obs_frames += adv;
+        c->a_obs_us += dt;
+        c->a_obs_out_us += out_us;
+        unsigned obs_pct = audio_ratio_pct(c->a_obs_us, c->a_obs_out_us);
+        unsigned other = (obs_pct < CLIP_AUDIO_HEAVY_PCT) ? 0u : audio_other_load_pct(c, now);
+        bool fits = obs_pct < CLIP_AUDIO_HEAVY_PCT || other == 0u ||
+                    other + obs_pct <= CLIP_AUDIO_TOTAL_PCT;
+        if (fits &&
+            c->a_obs_frames >= (uint64_t)c->a_obs_steps * CLIP_AUDIO_MIN_AVG_FRAMES &&
+            c->a_obs_us <= c->a_obs_out_us / 2u &&
+            (c->a_obs_steps >= CLIP_AUDIO_OBS_STEPS ||
+             (c->a_obs_steps >= CLIP_AUDIO_UNMARK_STEPS &&
+              c->a_obs_frames >= CLIP_AUDIO_UNMARK_FRAMES))) {
+            c->a_throttled = false;
+            c->a_slow_us = 0;
+            c->a_slow_out_us = 0;
+            c->a_load_pct = obs_pct;
+            c->a_load_at_us = now ? now : 1u;
+            c->a_heavy_streak = 0;
+            audio_obs_clear(c);
+        } else if (c->a_obs_steps >= CLIP_AUDIO_OBS_STEPS) {
+            audio_obs_clear(c);
+        }
+        return;
+    }
+    c->a_obs_steps++;
+    c->a_obs_frames += adv;
+    if (adv < CLIP_AUDIO_MIN_AVG_FRAMES) c->a_obs_bad_bytes += bytes;
+    if (c->a_obs_bad_bytes >= CLIP_AUDIO_OBS_BAD_BYTES) {
+        audio_mark_throttled(c);
+        return;
+    }
+    if (c->a_obs_steps >= CLIP_AUDIO_OBS_STEPS) {
+        bool low = c->a_obs_frames < (uint64_t)CLIP_AUDIO_OBS_STEPS * CLIP_AUDIO_MIN_AVG_FRAMES;
+        audio_obs_clear(c);
+        if (low) {
+            audio_mark_throttled(c);
+            return;
+        }
+    }
+    c->a_slow_us += dt;
+    c->a_slow_out_us += out_us;
+    if (c->a_slow_us >= CLIP_AUDIO_SLOW_WIN_US ||
+        c->a_slow_out_us >= CLIP_AUDIO_SLOW_WIN_US) {
+        unsigned pct = audio_ratio_pct(c->a_slow_us, c->a_slow_out_us);
+        unsigned other = (pct < CLIP_AUDIO_HEAVY_PCT) ? 0u : audio_other_load_pct(c, now);
+        if (c->a_slow_us >= CLIP_AUDIO_SLOW_WIN_US && c->a_slow_us > c->a_slow_out_us) {
+            audio_mark_throttled(c);
+            return;
+        }
+        if (pct >= CLIP_AUDIO_HEAVY_PCT && other > 0u &&
+            other + pct > CLIP_AUDIO_TOTAL_PCT) {
+            if (++c->a_heavy_streak >= 2u) {
+                audio_mark_throttled(c);
+                return;
+            }
+        } else {
+            c->a_heavy_streak = 0;
+        }
+        c->a_load_pct = pct;
+        c->a_load_at_us = now ? now : 1u;
+        c->a_slow_us = 0;
+        c->a_slow_out_us = 0;
+    }
+}
+
+static int audio_step_nonblock(Clip *c, int64_t raw_pos, bool check_discard) {
+    Track *t = &c->audio;
+    if (t->eof || c->a_epoch_done) return 1;
+    uint64_t wait_us = 0;
+    if (!audio_step_allow(c, check_discard, &wait_us)) return 0;
+    bool was_th = c->a_throttled;
+    bool was_ps = c->a_pending_slow;
+    uint64_t t0 = clip_now_us();
+    if (!t->next && !t->pending && !audio_request(t)) return -1;
+    size_t step_bytes = 0;
+    int pr = audio_poll(t, wait_us, &step_bytes);
+    bool req_ok = true;
+    if (pr == 1 && !t->next && !t->eof) {
+        req_ok = audio_request(t);
+    }
+    uint64_t t1 = clip_now_us();
+    uint64_t dt = (t1 > t0) ? (t1 - t0) : 0u;
+    if (pr < 0 || !req_ok) return -1;
+    if (was_th) {
+        c->a_th_steps++;
+        g_audio_throttle.steps++;
+        c->a_th_us += dt;
+        g_audio_throttle.us += dt;
+        c->a_th_bytes += step_bytes;
+        g_audio_throttle.bytes += step_bytes;
+    }
+    if (pr == 0) {
+        c->a_pending_slow = true;
+        if (was_th) {
+            if (wait_us >= CLIP_AUDIO_TH_CLIP_US) {
+                audio_obs_clear(c);
+            } else if (!was_ps) {
+                c->a_obs_us += dt;
+            }
+        } else if (!was_ps) {
+            c->a_slow_us += dt;
+            if (c->a_slow_us >= CLIP_AUDIO_SLOW_WIN_US) {
+                if (c->a_slow_us > c->a_slow_out_us) {
+                    audio_mark_throttled(c);
+                } else {
+                    c->a_slow_us = 0;
+                    c->a_slow_out_us = 0;
+                }
+            }
+        }
+        return 0;
+    }
+    c->a_pending_slow = false;
+    if (t->next) {
+        int64_t pkt_frames = (int64_t)(step_bytes / 8u);
+        int64_t new_end = c->audio_epoch * c->length + t->at + pkt_frames;
+        if (c->loop) {
+            int64_t epoch_end = (c->audio_epoch + 1) * c->length;
+            if (new_end > epoch_end) new_end = epoch_end;
+        }
+        uint64_t adv = 0;
+        if (c->has_a_max_end) {
+            if (new_end > c->a_max_end) adv = (uint64_t)(new_end - c->a_max_end);
+        } else if (pkt_frames > 0) {
+            adv = (uint64_t)pkt_frames;
+        }
+        if (!c->has_a_max_end || new_end > c->a_max_end) {
+            c->a_max_end = new_end;
+            c->has_a_max_end = true;
+        }
+        if (check_discard && !was_th && new_end <= raw_pos) {
+            c->a_disc_steps++;
+            c->a_disc_us += dt;
+            c->a_disc_bytes += step_bytes;
+        }
+        audio_observe_read(c, was_th, was_ps, adv, dt, step_bytes, new_end > raw_pos, t1);
+    } else if (!t->eof) {
+        audio_observe_read(c, was_th, was_ps, 0, dt, 0, false, t1);
+    }
+    return 1;
+}
+
+static bool sample_length_ok(IMFSample *s) {
+    DWORD total = 0;
+    return SUCCEEDED(IMFSample_GetTotalLength(s, &total)) &&
+           total > 0 && (total % 8u) == 0 && total <= CLIP_AUDIO_MAX_SAMPLE_BYTES;
+}
+
+static bool fill(Clip *c, int64_t raw_pos, bool *read_blocked) {
     Track *t = &c->audio;
     int64_t target_epoch = c->loop ? (raw_pos / c->length) : 0;
 
@@ -1646,54 +2118,82 @@ static bool fill(Clip *c, int64_t raw_pos, uint64_t hard_deadline, bool *discard
 
     if (target_epoch > c->audio_epoch) {
         if (c->loop_pcm && !c->loop_ready && !c->loop_dirty) {
-            while (!c->loop_ready && !*discard_exhausted) {
-                uint64_t t0 = clip_now_us();
-                if (!pull_cancel(t, false, NULL, hard_deadline, NULL)) return false;
-                uint64_t t1 = clip_now_us();
-                if (!t->next || t->at >= c->length) {
+            while (!c->loop_ready && !*read_blocked) {
+                if (!t->next) {
+                    if (t->eof || c->a_epoch_done) break;
+                    int pr = audio_step_nonblock(c, raw_pos, true);
+                    if (pr < 0) return false;
+                    if (pr == 0) {
+                        *read_blocked = true;
+                        return true;
+                    }
+                    if (!t->next) {
+                        if (t->eof) {
+                            loop_seal(c);
+                            return true;
+                        }
+                        continue;
+                    }
+                }
+                if (t->at >= c->length) {
                     loop_seal(c);
                     return true;
                 }
+                uint64_t c0 = clip_now_us();
+                if (!sample_length_ok(t->next)) return false;
                 IMFMediaBuffer *buf = NULL;
                 if (FAILED(IMFSample_ConvertToContiguousBuffer(t->next, &buf))) return false;
                 BYTE *p = NULL;
                 DWORD len = 0;
                 HRESULT hr = IMFMediaBuffer_Lock(buf, &p, NULL, &len);
-                bool ok = SUCCEEDED(hr) && len && len % 8 == 0 && len <= 16 * 1024 * 1024;
+                bool ok = SUCCEEDED(hr) && len && len % 8 == 0 && len <= CLIP_AUDIO_MAX_SAMPLE_BYTES;
                 if (ok) loop_record_stereo_buf(c, t->at, p, (int64_t)(len / 8));
                 if (SUCCEEDED(hr)) IMFMediaBuffer_Unlock(buf);
                 IMFMediaBuffer_Release(buf);
                 if (!ok) return false;
                 if (c->loop_filled >= c->length) {
+                    uint64_t c1 = clip_now_us();
+                    if (c1 > c0) audio_note_time(c, c1 - c0, true);
                     loop_seal(c);
                     return true;
                 }
                 advance(t);
-                if (t1 > t0) c->audio_win_us += t1 - t0;
-                c->audio_win_steps++;
-                c->audio_win_bytes += len;
-                if (c->audio_win_steps >= CLIP_AUDIO_WIN_MAX_STEPS ||
-                    c->audio_win_bytes >= CLIP_AUDIO_WIN_MAX_BYTES ||
-                    c->audio_win_us >= CLIP_AUDIO_WIN_MAX_US) {
-                    *discard_exhausted = true;
-                    break;
-                }
+                bool req_ok = t->eof || audio_request(t);
+                uint64_t c1 = clip_now_us();
+                if (c1 > c0) audio_note_time(c, c1 - c0, true);
+                if (!req_ok) return false;
             }
             if (c->loop_ready) return true;
+            if (!t->next && t->eof) {
+                loop_seal(c);
+                return true;
+            }
         }
-        if (*discard_exhausted) return true;
+        if (c->a_throttled && audio_throttle_exhausted(c)) return true;
         int sr = audio_try_swap_restart(c, true, target_epoch, raw_pos);
         if (sr < 0) return false;
         if (sr == 0) return true;
     }
 
-    for (;;) {
-        uint64_t t0 = clip_now_us();
-        if (!pull_cancel(t, false, NULL, hard_deadline, NULL)) return false;
-        uint64_t t1 = clip_now_us();
+    while (!*read_blocked) {
         if (!t->next) {
-            if (c->loop_pcm && !c->loop_ready && !c->loop_dirty) loop_seal(c);
-            return true;
+            if (t->eof || c->a_epoch_done) {
+                if (!t->next && t->eof && c->loop_pcm && !c->loop_ready && !c->loop_dirty) loop_seal(c);
+                return true;
+            }
+            int pr = audio_step_nonblock(c, raw_pos, c->a_discarding);
+            if (pr < 0) return false;
+            if (pr == 0) {
+                *read_blocked = true;
+                return true;
+            }
+            if (!t->next) {
+                if (t->eof) {
+                    if (c->loop_pcm && !c->loop_ready && !c->loop_dirty) loop_seal(c);
+                    return true;
+                }
+                continue;
+            }
         }
         if (c->loop_pcm && !c->loop_ready && !c->loop_dirty && t->at >= c->length) {
             loop_seal(c);
@@ -1704,16 +2204,19 @@ static bool fill(Clip *c, int64_t raw_pos, uint64_t hard_deadline, bool *discard
         int64_t u_min = c->audio_epoch * c->length + delay_samp;
         if (c->loop && u_base >= (c->audio_epoch + 1) * c->length) {
             advance(t);
+            c->a_epoch_done = true;
             return true;
         }
-        if (raw_pos < (u_base > u_min ? u_base : u_min)) return true;
+        if (raw_pos < (u_base > u_min ? u_base : u_min)) { c->a_discarding = false; return true; }
 
+        uint64_t c0 = clip_now_us();
+        if (!sample_length_ok(t->next)) return false;
         IMFMediaBuffer *buf = NULL;
         if (FAILED(IMFSample_ConvertToContiguousBuffer(t->next, &buf))) return false;
         BYTE *p = NULL;
         DWORD len = 0;
         HRESULT hr = IMFMediaBuffer_Lock(buf, &p, NULL, &len);
-        bool ok = SUCCEEDED(hr) && len && len % 8 == 0 && len <= 16 * 1024 * 1024;
+        bool ok = SUCCEEDED(hr) && len && len % 8 == 0 && len <= CLIP_AUDIO_MAX_SAMPLE_BYTES;
         int64_t u_end = u_base + (int64_t)(len / 8);
         if (c->loop && u_end > (c->audio_epoch + 1) * c->length) u_end = (c->audio_epoch + 1) * c->length;
         if (ok) {
@@ -1726,16 +2229,16 @@ static bool fill(Clip *c, int64_t raw_pos, uint64_t hard_deadline, bool *discard
                 int64_t eff_base = u_base < u_min ? u_min : u_base;
                 int64_t fill_from = (c->until > c->from && c->until > eff_base && c->until <= raw_pos) ? c->until : eff_base;
                 int64_t fill_to = u_end;
-                if (fill_to - fill_from > CACHE / 2) {
+                if (fill_to - fill_from > HISTORY / 2) {
                     fill_to = raw_pos + 16384;
                     if (fill_to > u_end) fill_to = u_end;
-                    if (fill_to - fill_from > CACHE / 2) fill_from = fill_to - CACHE / 2;
+                    if (fill_to - fill_from > HISTORY / 2) fill_from = fill_to - HISTORY / 2;
                 }
                 pcm_append_stereo(c, fill_from, p, fill_from - u_base, fill_to - fill_from);
             } else if (u_end > c->until && u_end > u_min && raw_pos - u_end < CACHE) {
                 int64_t eff_base = u_base < u_min ? u_min : u_base;
                 int64_t slice_from = (c->until > eff_base && c->until < u_end) ? c->until : eff_base;
-                if (u_end - slice_from > CACHE / 2) slice_from = u_end - CACHE / 2;
+                if (u_end - slice_from > HISTORY / 2) slice_from = u_end - HISTORY / 2;
                 pcm_append_stereo(c, slice_from, p, slice_from - u_base, u_end - slice_from);
             }
         }
@@ -1743,22 +2246,23 @@ static bool fill(Clip *c, int64_t raw_pos, uint64_t hard_deadline, bool *discard
         IMFMediaBuffer_Release(buf);
         if (!ok) return false;
         if (c->loop_pcm && !c->loop_ready && !c->loop_dirty && c->loop_filled >= c->length) {
+            uint64_t c1 = clip_now_us();
+            if (c1 > c0) audio_note_time(c, c1 - c0, raw_pos >= u_end);
             loop_seal(c);
             return true;
         }
-        if (raw_pos >= u_end || c->until >= u_end) advance(t);
-        if (raw_pos < u_end) return true;
-        if (t1 > t0) c->audio_win_us += t1 - t0;
-        c->audio_win_steps++;
-        c->audio_win_bytes += len;
-        if (*discard_exhausted ||
-            c->audio_win_steps >= CLIP_AUDIO_WIN_MAX_STEPS ||
-            c->audio_win_bytes >= CLIP_AUDIO_WIN_MAX_BYTES ||
-            c->audio_win_us >= CLIP_AUDIO_WIN_MAX_US) {
-            *discard_exhausted = true;
-            return true;
+        bool req_ok = true;
+        if (raw_pos >= u_end || c->until >= u_end) {
+            advance(t);
+            if (!t->eof && !c->a_epoch_done) req_ok = audio_request(t);
         }
+        uint64_t c1 = clip_now_us();
+        if (c1 > c0) audio_note_time(c, c1 - c0, raw_pos >= u_end);
+        if (!req_ok) return false;
+        if (raw_pos < u_end) { c->a_discarding = false; return true; }
+        c->a_discarding = true;
     }
+    return true;
 }
 
 // The graph uses two planes, the decoder produces interleaved stereo.
@@ -1781,18 +2285,8 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *out, size_t n) {
         }
         return true;
     }
-    uint64_t call_start = clip_now_us();
-    if (c->audio_win_start == 0 || call_start < c->audio_win_start ||
-        call_start - c->audio_win_start >= CLIP_AUDIO_WIN_US) {
-        c->audio_win_start = call_start;
-        c->audio_win_us = 0;
-        c->audio_win_steps = 0;
-        c->audio_win_bytes = 0;
-    }
-    uint64_t hard_deadline = call_start + CLIP_HARD_WAIT_US;
-    bool discard_exhausted = (c->audio_win_steps >= CLIP_AUDIO_WIN_MAX_STEPS ||
-                              c->audio_win_bytes >= CLIP_AUDIO_WIN_MAX_BYTES ||
-                              c->audio_win_us >= CLIP_AUDIO_WIN_MAX_US);
+    audio_win_begin(c, clip_now_us());
+    bool read_blocked = false;
     int64_t last_raw_pos = 0;
 
     for (size_t j = 0; j < 128; j++) {
@@ -1821,12 +2315,12 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *out, size_t n) {
         }
         if (raw_pos < c->from || raw_pos >= c->until) {
             if (c->audio_max >= 0 && raw_pos < c->audio_max) {
-                if (c->audio_max - raw_pos <= CACHE) {
+                if (c->audio_max - raw_pos <= HISTORY) {
                     out[j] = 0;
                     out[128 + j] = 0;
                     continue;
                 }
-                if (discard_exhausted) {
+                if (c->a_throttled && audio_throttle_exhausted(c)) {
                     out[j] = 0;
                     out[128 + j] = 0;
                     continue;
@@ -1844,9 +2338,9 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *out, size_t n) {
                 }
             }
             if (raw_pos > c->audio_max) c->audio_max = raw_pos;
-            if (!discard_exhausted && !fill(c, raw_pos, hard_deadline, &discard_exhausted)) {
+            if (!read_blocked && !fill(c, raw_pos, &read_blocked)) {
                 c->audio_failed = true;
-                close_track(&c->audio);
+                close_audio_track(&c->audio);
                 return false;
             }
             if (c->loop_ready) {
@@ -1855,6 +2349,8 @@ bool iso_clip_pcm(uint32_t i, uint64_t start, float *out, size_t n) {
                 out[128 + j] = c->loop_pcm[idx + 1u];
                 continue;
             }
+        } else if (raw_pos > c->audio_max) {
+            c->audio_max = raw_pos;
         }
         for (unsigned ch = 0; ch < 2; ch++) {
             float value = raw_pos >= c->from && raw_pos < c->until ? c->pcm[2 * ((uint64_t)raw_pos % CACHE) + ch] : 0;

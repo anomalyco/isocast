@@ -1,0 +1,560 @@
+namespace svg
+
+priv const STOPS: str = "<stop stop-color='red'/><stop offset='1' stop-color='blue'/>"
+
+priv const USER: str = "gradientUnits='userSpaceOnUse'"
+
+/// Fully opaque red at zero, blue at one.
+priv fn ramp() -> LinearGradient {
+    let g = linear_gradient_new(span_empty())
+    g.stops.push(GradStop { offset: 0.0, color: rgba(255, 0, 0, 255), opacity: 1.0 })
+    g.stops.push(GradStop { offset: 1.0, color: rgba(0, 0, 255, 255), opacity: 1.0 })
+    g
+}
+
+/// Renders the definitions in a one-pixel viewport and retains their resolved metadata.
+priv fn definitions(body: str) -> Context needs { std.test.Asserts } fails { Error } {
+    let doc = "<svg><defs>${body}</defs></svg>"
+    let ctx = svg_context_new()
+    let _ = draw(doc, 1, 1, mut ctx)?
+    ctx
+}
+
+test "gradient spread handles negative positions and exact period boundaries" {
+    let g = ramp()
+    let shader = grad_shader_new()
+    let bounds = path_bbox(path_data("M2 1H6V3Z"))
+    assert g.units is .ObjectBoundingBox
+    assert g.spread is .Pad
+    assert prepare_linear_gradient(g, tf_identity(), bounds, 1.0, mut shader)
+    assert eval_grad_t(shader, -1.0) == RED
+    assert eval_grad_t(shader, 0.5) == 0xFF80_007F
+    assert eval_grad_t(shader, 2.0) == BLUE
+    g.spread = .Repeat
+    assert prepare_linear_gradient(g, tf_identity(), bounds, 1.0, mut shader)
+    assert eval_grad_t(shader, -0.25) == 0xFFBF_0040
+    assert eval_grad_t(shader, 1.0) == RED
+    assert eval_grad_t(shader, 1e16) == RED
+    g.spread = .Reflect
+    assert prepare_linear_gradient(g, tf_identity(), bounds, 1.0, mut shader)
+    assert eval_grad_t(shader, -0.25) == 0xFF40_00BF
+    assert eval_grad_t(shader, 1.0) == BLUE
+    assert eval_grad_t(shader, 1.25) == 0xFFBF_0040
+    assert eval_grad_t(shader, 2.0) == RED
+    assert grad_lut_index(.Pad, std.f64.NAN) == 0
+    assert grad_lut_index(.Repeat, std.f64.INFINITY) == 0
+    assert eval_grad_t(shader, -1e20) == RED
+    shader.lut.clear()
+    assert eval_grad_t(shader, 0.0) == 0
+    assert prepare_linear_gradient(g, tf_identity(), bounds, 1.0, mut shader)
+    assert shader.lut.len() == 256
+}
+
+test "gradient preparation rejects empty stops and handles collapsed object bounds" {
+    let g = ramp()
+    let shader = grad_shader_new()
+    let empty = linear_gradient_new(span_empty())
+    let box = path_bbox(path_data("M0 0L1 1"))
+    assert !prepare_linear_gradient(empty, tf_identity(), box, 1.0, mut shader)
+    assert !prepare_linear_gradient(g, tf_identity(), bbox_empty(), 1.0, mut shader)
+    for bad in [BBox { min_x: 2.0, ..box }, BBox { max_y: std.f64.NAN, ..box }] {
+        assert !prepare_linear_gradient(g, tf_identity(), bad, 1.0, mut shader)
+    }
+    let tiny = BBox { max_x: 1e-20, ..box }
+    assert prepare_linear_gradient(g, tf_identity(), tiny, 1.0, mut shader)
+    assert !shader.valid
+    assert shader.degenerate_color == BLUE
+    for d in ["M1 1H2", "M1 1V2"] {
+        let flat = path_bbox(path_data(d))
+        assert !prepare_linear_gradient(g, tf_identity(), flat, 1.0, mut shader)
+        let one = ramp()
+        one.stops.truncate(1)
+        assert prepare_linear_gradient(one, tf_identity(), flat, 0.5, mut shader)
+        assert !shader.valid
+        assert shader.degenerate_color == 0x8000_0080
+    }
+    g.units = .UserSpaceOnUse
+    assert prepare_linear_gradient(g, tf_identity(), bbox_empty(), 1.0, mut shader)
+    assert shader.valid
+}
+
+test "stroke gradients use the original path bounds even on axis-aligned lines" {
+    let cases: [(str, str, u32); 3] = [
+        ("", STOPS, 0), ("", "<stop stop-color='red'/>", RED), (USER, STOPS, 0xFF60_009F),
+    ]
+    for (units, stops, want) in cases {
+        let g = "<linearGradient id='a' ${units}>${stops}</linearGradient>"
+        for d in ["M0 2H4", "M2 0V4"] {
+            let path = "<path d='${d}' stroke='url(#a)' stroke-width='2'/>"
+            assert pixel(scene("${g}${path}", 4, 4)?, 1, 1) == want
+        }
+    }
+}
+
+test "object gradients span true curve extrema and tiny positive widths" {
+    let g = "<linearGradient id='g'>${STOPS}</linearGradient>"
+    let q = "<path d='M0 0Q16 4 0 8Z' fill='url(#g)'/>"
+    assert pixel(scene("${g}${q}", 8, 8)?, 4, 4) == 0xFF8F_0070
+    let r = "<rect width='1e-13' height='1' transform='scale(1e14 1)' fill='url(#g)'/>"
+    let img = scene("${g}${r}", 10, 1)?
+    assert pixel(img, 0, 0) == 0xFF0D_00F2
+    assert pixel(img, 9, 0) == 0xFFF2_000D
+}
+
+test "a singular gradient or coincident endpoints paint the final stop" {
+    let g = ramp()
+    let p = path_data("M0 0H3V1H0Z")
+    let canvas = canvas_try_new(3, 1)?
+    let sc = raster_scratch_new(0, 0)
+    let shader = grad_shader_new()
+    for transform in [tf_scale(0.0, 1.0), tf_translate(1e200, 0.0), tf_identity()] {
+        g.transform = transform
+        if transform.a == 1.0 && transform.e == 0.0 { g.x2 = 0.0 }
+        assert prepare_linear_gradient(g, tf_identity(), path_bbox(p), 1.0, mut shader)
+        canvas_clear(mut canvas, RED)
+        raster_fill_gradient(mut canvas, p, tf_identity(), .NonZero, shader, mut sc)
+        assert canvas_pixel(canvas, 1, 0) == BLUE
+    }
+}
+
+test "unsorted stops advance monotonically and the last repeated offset wins" {
+    let g = ramp()
+    g.units = .UserSpaceOnUse
+    g.stops[0].offset = 0.5
+    g.stops[1].offset = -1.0
+    g.stops[1].opacity = 0.5
+    let shader = grad_shader_new()
+    assert prepare_linear_gradient(g, tf_identity(), bbox_empty(), 0.5, mut shader)
+    assert eval_grad_t(shader, 0.49) == 0x8000_0080
+    assert eval_grad_t(shader, 0.5) == 0x4040_0000
+}
+
+test "sorted ties switch at the exact slot and unsorted stops clamp before interpolation" {
+    let red = GradStop { offset: 0.0, color: rgba(255, 0, 0, 255), opacity: 1.0 }
+    let blue = GradStop { color: rgba(0, 0, 255, 255), ..red }
+    let tie = GradStop { offset: 0.6, ..blue }
+    let last = GradStop { offset: 1.0, ..red }
+    let mid = GradStop { color: rgba_black(), ..tie }
+    let sorted = [red, blue, tie, mid, GradStop { offset: 0.6, ..red }, last]
+    let lut: Vec<u32> = []
+    let _ = bake_grad_lut(sorted, 1.0, mut lut)
+    assert lut[0] == BLUE
+    assert lut[152] == BLUE
+    assert lut[153] == RED
+    let first = GradStop { offset: 0.6, ..red }
+    let offsets: [(f64, f64); 2] = [(0.2, 1.0), (0.6, 2.0)]
+    for (offset, end) in offsets {
+        let stops = [first, GradStop { offset, ..blue }, GradStop { offset: end, ..red }]
+        let _ = bake_grad_lut(stops, 1.0, mut lut)
+        assert lut[152] == RED
+        assert lut[153] == BLUE
+        assert lut[187] == 0xFFAA_0055
+        assert lut[255] == RED
+    }
+    let start = GradStop { offset: 0.2, ..red }
+    let middle = GradStop { offset: std.f64.NAN, ..blue }
+    let _ = bake_grad_lut([start, middle, last], 1.0, mut lut)
+    assert lut[50] == RED
+    assert lut[51] == BLUE
+    assert lut[119] == 0xFFAA_0055
+    assert lut[255] == RED
+    let nan = GradStop { offset: std.f64.NAN, ..red }
+    let _ = bake_grad_lut([nan, GradStop { offset: 1.0, ..blue }], 1.0, mut lut)
+    assert lut[0] == RED
+    assert lut[128] == 0xFF80_007F
+    assert lut[255] == BLUE
+}
+
+test "stop and paint opacities clamp independently before scaling translucent colors" {
+    let cases: [(f64, f64, u32); 7] = [
+        (2.0, 2.0, 128), (std.f64.INFINITY, 1.0, 128), (-1.0, -1.0, 0),
+        (0.5, 2.0, 64), (2.0, 0.5, 64), (std.f64.NAN, 1.0, 0), (1.0, std.f64.NAN, 0),
+    ]
+    for (opacity, paint, want) in cases {
+        let a = GradStop { offset: 0.0, color: rgba(255, 0, 0, 128), opacity }
+        let stops = [a, GradStop { offset: 1.0, ..a }]
+        assert sample_stops(stops, 0.5, paint) == (want << 24 | want)
+        assert sample_stops(stops, 1.0, paint) == (want << 24 | want)
+    }
+}
+
+test "stop colors resolve currentColor and explicit inheritance after inline styles" {
+    let head = "<linearGradient id='a' color='red' stop-color='currentColor' stop-opacity='25%'>"
+    let first = "<stop offset='-1' stop-color='inherit' stop-opacity='inherit'/>"
+    let second = "<stop offset='75%' color='blue' style='STOP-color:currentColor'/>"
+    let third = "<stop offset='.2' style='stop-color:rgb(0,/**/255,0);stop-opacity:200%'/>"
+    let end = "<stop offset='2' style='stop-color:red!important;stop-color:blue'/>"
+    let ctx = definitions("${head}${first}${second}${third}${end}</linearGradient>")?
+    assert ctx.gradients.len() == 1
+    let stops: [GradStop] = ctx.gradients[0].stops
+    assert stops.len() == 4
+    assert stops[0].offset == 0.0
+    assert stops[0].color == rgba(255, 0, 0, 255)
+    assert stops[0].opacity == 0.25
+    assert stops[1].offset == 0.75
+    assert stops[1].color == rgba(0, 0, 255, 255)
+    assert stops[2].offset == 0.75
+    assert stops[2].color == rgba(0, 255, 0, 255)
+    assert stops[2].opacity == 1.0
+    assert stops[3].offset == 1.0
+    assert stops[3].color == rgba(255, 0, 0, 255)
+}
+
+test "stop styles resolve symbolic inheritance and keep XML names case sensitive" {
+    let head = "<linearGradient style='COLOR:red;Stop-Color:currentColor;stop-colors:blue'>"
+    let cases: [(str, u32); 9] = [
+        ("stop-color='currentColor' color='blue'", BLUE),
+        ("style='stop-color:red' stop-color='blue'", RED),
+        ("style='color:blue!important;color:red;stop-color:currentColor'", BLUE),
+        ("style='/**/color:red;color:blue;stop-color:inherit'", BLUE),
+        ("color='blue' style='color:inherit;stop-color:inherit'", RED),
+        ("color='blue' style='color:currentColor;stop-color:inherit'", RED),
+        ("style='Stop-Color:currentColor!important;stop-color:blue'", RED),
+        ("style='Stop-Opacity:inherit!important;stop-opacity:.2;stop-color:inherit'", RED),
+        ("STOP-COLOR='red'", BLACK),
+    ]
+    for (attrs, want) in cases {
+        let ctx = definitions("${head}<stop ${attrs}/></linearGradient>")?
+        assert pack_stop(ctx.gradients[0].stops[0], 1.0) == want
+    }
+    let stop = "<stop color='blue' stop-color='inherit' stop-opacity='inherit'/>"
+    let defs = "<defs style='Stop-Color:red;Stop-Opacity:.5'>"
+    let chain = "style='stop-color:inherit;Stop-Opacity:inherit'"
+    let a = "<linearGradient>${stop}</linearGradient>"
+    let b = "<linearGradient ${chain}>${stop}</linearGradient>"
+    let ctx = definitions("${defs}<g ${chain}>${a}${b}</g></defs>")?
+    assert pack_stop(ctx.gradients[0].stops[0], 1.0) == BLACK
+    assert pack_stop(ctx.gradients[1].stops[0], 1.0) == 0x8000_0080
+}
+
+test "currentColor belongs to the defining ancestors even through a gradient reference" {
+    let stop = "<stop stop-color='currentcolor'/></linearGradient>"
+    let plain = definitions("<linearGradient>${stop}")?
+    assert pack_stop(plain.gradients[0].stops[0], 1.0) == BLACK
+
+    let head = "<svg color='blue'><g color='red'><g color='lime'><linearGradient id='a'>"
+    let tail = "</g><linearGradient id='b'>${stop}</g><linearGradient id='c'>${stop}"
+    let child = "<linearGradient id='d' href='#a' color='red'/>"
+    let rect = "<rect color='blue' fill='url(#d)' width='1' height='1'/>"
+    let doc = "${head}${stop}${tail}${child}${rect}"
+    let ctx = svg_context_new()
+    assert canvas_pixel(draw("${doc}</svg>", 1, 1, mut ctx)?, 0, 0) == 0xFF00_FF00
+    assert pack_stop(ctx.gradients[1].stops[0], 1.0) == RED
+    assert pack_stop(ctx.gradients[2].stops[0], 1.0) == BLUE
+}
+
+test "gradient chains inherit each missing attribute while local stops replace the list" {
+    let top = "<linearGradient id='c' xlink:href='#b' x2='75%' y2='bad'/>"
+    let mid = "<linearGradient id='b' href='#a' xlink:href='#missing' spreadMethod='reflect'>"
+    let own = "<stop stop-color='blue'/></linearGradient>"
+    let base = "<linearGradient id='a' gradientUnits='userSpaceOnUse' spreadMethod='repeat'"
+    let coords = " x1='10%' x2='1in' y1='20%' y2='40%' gradientTransform='translate(3)'>"
+    let end = "<stop stop-color='red'/></linearGradient>"
+    let ctx = definitions("${top}${mid}${own}${base}${coords}${end}")?
+    assert ctx.gradients.len() == 3
+    let g = ctx.gradients[0]
+    assert g.units is .UserSpaceOnUse
+    assert g.spread is .Reflect
+    assert g.transform.e == 3.0
+    assert g.x1 == 0.1
+    assert g.y1 == 0.2
+    assert g.x2 == 0.75
+    assert g.y2 == 0.4
+    assert g.pct_mask == 15
+    assert g.stops.len() == 1
+    assert g.stops[0].color == rgba(0, 0, 255, 255)
+    assert ctx.gradients[1].x2 == 96.0
+    assert ctx.gradients[2].spread is .Repeat
+    for bad in ["50%x", "50 %"] {
+        let invalid = "gradientUnits='bad' spreadMethod='bad' x1='?' y1='' x2='${bad}' y2='inf'"
+        let c = definitions("${base}${coords}${end}<linearGradient href='#a' ${invalid}/>")?
+        let h = c.gradients[1]
+        assert h.units is .UserSpaceOnUse
+        assert h.spread is .Repeat
+        assert h.x1 == 0.1
+        assert h.x2 == 96.0
+        assert h.y1 == 0.2
+        assert h.y2 == 0.4
+    }
+}
+
+test "empty linear gradients paint none while unresolved paint servers use fallback" {
+    let pair = "<linearGradient id='a' href='#b'/><linearGradient id='b' href='#a'/>"
+    let unresolved = "<linearGradient id='c' href='#c'/><linearGradient id='d' href='#missing'/>"
+    let radial = "<radialGradient id='r' fx='200%'><stop stop-color='red'/></radialGradient>"
+    let cross = "<linearGradient id='e' href='#r'/><radialGradient id='f' href='#g'/>"
+    let base = "<linearGradient id='g'><stop stop-color='blue'/></linearGradient>"
+    let defs = "<defs>${pair}${unresolved}${radial}${cross}${base}</defs>"
+    let body = defs
+    let ids = ["a", "b", "c", "d", "e", "f", "g", "missing"]
+    for x in 0..ids.len() {
+        let id = ids[x]
+        body.push("<rect x='${x}' width='1' height='1' fill='url(#${id}) red'/>")
+    }
+    let image = scene(body, 8, 1)?
+    for x in 0..4 { assert pixel(image, x, 0) == 0 }
+    // Cross-kind linear <-> radial href inheritance copies stops.
+    assert pixel(image, 4, 0) == RED
+    assert pixel(image, 5, 0) == BLUE
+    assert pixel(image, 6, 0) == BLUE
+    // Unresolved paint server falls back to red.
+    assert pixel(image, 7, 0) == RED
+}
+
+test "gradient inheritance stops at sixty-four hops in either declaration order" {
+    let base = "<linearGradient id='g0' href='#missing' spreadMethod='repeat' x1='.2' x2='.8'>"
+    let sizes: [u64; 3] = [65, 66, 70]
+    for n in sizes {
+        for dir in ["forward", "reverse"] {
+            let doc = "<svg>"
+            for i in 0..n {
+                let k = if dir == "forward" { i } else { n - i - 1 }
+                if k == 0 { doc.push("${base}<stop stop-color='red'/></linearGradient>") }
+                else {
+                    let local = if k == 65 { " y1='.5'" } else { "" }
+                    doc.push("<linearGradient id='g${k}' href='#g${k - 1}'${local}/>")
+                }
+            }
+            doc.push("<linearGradient href='#g63'/><linearGradient href='#g64'/>")
+            doc.push("<rect width='1' height='1' fill='url(#g${n - 1})'/></svg>")
+            let ctx = svg_context_new()
+            let image = draw(doc, 1, 1, mut ctx)?
+            let want: u32 = if n == 65 { RED } else { 0 }
+            assert canvas_pixel(image, 0, 0) == want
+            for i in 0..n {
+                let k = if dir == "forward" { i } else { n - i - 1 }
+                let g = ctx.gradients[i]
+                assert g.has_y1 == (k == 65)
+                assert (g.stops.len() == 1) == (k <= 64)
+                assert (g.spread is .Repeat) == (k <= 64)
+                assert (g.x1 == 0.2) == (k <= 64)
+                assert (g.x2 == 0.8) == (k <= 64)
+            }
+            assert ctx.gradients[n].stops.len() == 1
+            assert ctx.gradients[n + 1].stops.is_empty()
+        }
+    }
+}
+
+test "gradient back edges never inherit from active nodes" {
+    let a = "<linearGradient id='a' href='#b'><stop/></linearGradient>"
+    let ctx = definitions("${a}<linearGradient id='b' href='#a'/>")?
+    assert ctx.gradients[0].stops.len() == 1
+    assert ctx.gradients[1].stops.is_empty()
+    for sink in ["g0", "g67", "missing"] {
+        let defs = ""
+        for i in 0..69 { defs.push("<linearGradient id='g${i}' href='#g${i + 1}'/>") }
+        defs.push("<linearGradient id='g69' href='#${sink}'/>")
+        let cycle = definitions(defs)?
+        assert cycle.gradients.len() == 70
+        for g in cycle.gradients { assert g.stops.is_empty() }
+    }
+}
+
+test "the stop budget admits an exact fit and refuses further inherited lists" {
+    let group = "<linearGradient href='#base'/>"
+    let refs = std.text.repeat(group, 256)
+    let stops = std.text.repeat("<stop/>", 256)
+    let ctx = definitions("<linearGradient id='base'>${stops}</linearGradient>${refs}")?
+    assert ctx.gradients.len() == 257
+    assert ctx.gradients[255].stops.len() == 256
+    assert ctx.gradients[256].stops.is_empty()
+}
+
+test "gradientTransform maps a bounding box ramp into device space" {
+    let g = ramp()
+    g.transform = tf_translate(0.25, 0.0)
+    let p = path_data("M0 0H4V1H0Z")
+    let tf = tf_translate(1.0, 0.0)
+    let shader = grad_shader_new()
+    assert prepare_linear_gradient(g, tf, path_bbox(p), 1.0, mut shader)
+    let canvas = canvas_try_new(6, 1)?
+    let sc = raster_scratch_new(0, 0)
+    raster_fill_gradient(mut canvas, p, tf, .EvenOdd, shader, mut sc)
+    let image = canvas_into_surface(move canvas)
+    assert pixel(image, 0, 0) == 0
+    assert pixel(image, 1, 0) == RED
+    assert pixel(image, 2, 0) == 0xFF20_00DF
+    assert pixel(image, 4, 0) == 0xFF9F_0060
+    assert pixel(image, 5, 0) == 0
+}
+
+test "gradient strokes use the referencing viewport for user-space percentages" {
+    let head = "<linearGradient id='a' ${USER} x1='25%' x2='75%'>${STOPS}</linearGradient>"
+    let line = "<line x2='4' y1='1' y2='1' stroke-width='2' stroke='url(#a)'/>"
+    let image = scene("${head}<svg width='4'>${line}</svg>", 8, 2)?
+    assert pixel(image, 0, 0) == RED
+    assert pixel(image, 1, 0) == 0xFF40_00BF
+    assert pixel(image, 3, 0) == BLUE
+    assert pixel(image, 4, 0) == 0
+}
+
+test "the same opacity reuses the baked table and a new opacity replaces it" {
+    let g = ramp()
+    g.units = .UserSpaceOnUse
+    let sh = grad_shader_new()
+    let box = bbox_empty()
+    let tf = tf_identity()
+    assert prepare_gradient_for(mut g, tf, box, 1.0, 1.0, 0.5, mut sh)
+    assert g.lut[0] == 0x8000_0080
+    g.lut[0] = BLACK // A marker distinguishes a cache hit from a second identical bake.
+    assert prepare_gradient_for(mut g, tf, box, 1.0, 1.0, 0.5, mut sh)
+    assert g.lut[0] == BLACK
+    assert prepare_gradient_for(mut g, tf, box, 1.0, 1.0, 1.0, mut sh)
+    assert g.lut[0] == RED
+}
+
+test "long spans pad, repeat and reflect across the ends of the ramp" {
+    let head = "<linearGradient id='a' ${USER} x1='8' x2='24'"
+    let row = "<rect width='35' height='1' fill='url(#a)'"
+    let rows = "${row} fill-opacity='.5'/>${row} y='1' fill-opacity='.5'/>${row} y='2'/>"
+    let solid = "<rect x='16' width='1' height='3'/>"
+    let image = scene("${head}>${STOPS}</linearGradient>${rows}${solid}", 37, 3)?
+    for y in 0..3 {
+        let alpha: u32 = if y < 2 { 128 } else { 255 }
+        assert pixel(image, 35, y) == 0
+        assert pixel(image, 0, y) == ((alpha << 24) | 255)
+        assert pixel(image, 12, y) >> 24 == alpha
+        assert pixel(image, 16, y) == BLACK
+        assert pixel(image, 34, y) == ((alpha << 24) | 0xFF0000)
+    }
+    assert pixel(image, 8, 2) == 0xFF08_00F7
+    assert pixel(image, 23, 2) == 0xFFF7_0008
+    let modes: [(str, u32); 2] = [("reflect", 0xFF78_0087), ("repeat", 0xFF87_0078)]
+    for (mode, want) in modes {
+        let g = "${head} spreadMethod='${mode}'>${STOPS}</linearGradient>"
+        assert pixel(scene("${g}${row}/>", 37, 1)?, 0, 0) == want
+    }
+}
+
+test "quoted and commented URLs keep fragment boundaries through CSS normalization" {
+    let gradient = "<linearGradient id='a;b'><stop stop-color='blue'/></linearGradient>"
+    let head = "<rect width='1' height='1' fill='red'"
+    for paint in ["url('#a;b')", "url(#a;b)", "url('#a;b'/**/) red", "url('#a;b')/**/none"] {
+        let image = scene("${gradient}${head} style=\"fill:${paint}\"/>", 1, 1)?
+        assert pixel(image, 0, 0) == BLUE
+    }
+}
+
+test "gradient opacity interpolates straight channels before premultiplication" {
+    let g = ramp()
+    g.units = .UserSpaceOnUse
+    g.stops[0].opacity = 0.0
+    let shader = grad_shader_new()
+    assert prepare_linear_gradient(g, tf_identity(), bbox_empty(), 1.0, mut shader)
+    assert eval_grad_t(shader, 0.0) == 0
+    assert eval_grad_t(shader, 0.5) == 0x8040_0040
+    assert eval_grad_t(shader, 1.0) == BLUE
+}
+
+test "vertical user-space gradients preserve phase across clipped rows" {
+    let head = "<linearGradient id='g' ${USER} x2='0' y2='2' spreadMethod='repeat'>"
+    let box = "<svg x='1' y='1' width='19' height='3'><rect width='18' height='5'"
+    let body = "${head}${STOPS}</linearGradient>${box} fill='url(#g)'/></svg>"
+    let image = scene(body, 20, 5)?
+    for x in 1..19 {
+        assert pixel(image, x, 0) == 0
+        assert pixel(image, x, 1) == 0xFF40_00BF
+        assert pixel(image, x, 2) == 0xFFBF_0040
+        assert pixel(image, x, 3) == 0xFF40_00BF
+        assert pixel(image, x, 4) == 0
+    }
+    assert pixel(image, 0, 1) == 0
+    assert pixel(image, 19, 1) == 0
+}
+
+test "duplicate gradient IDs retain the first definition in both lookup modes" {
+    let first = "<linearGradient id='a'><stop stop-color='red'/></linearGradient>"
+    let second = "<linearGradient id='a'><stop stop-color='blue'/></linearGradient>"
+    let box = "<rect width='1' height='1' fill='url(#a)'/>"
+    for extra in ["", std.text.repeat("<linearGradient id='other'/>", 8)] {
+        let image = scene("${first}${extra}${second}${box}", 1, 1)?
+        assert pixel(image, 0, 0) == RED
+    }
+}
+
+test "percentage coordinates and units inherit independently in the referencing viewport" {
+    let base = "<linearGradient id='a' x1='25%' x2='75%'>${STOPS}</linearGradient>"
+    let user = "<linearGradient id='b' ${USER}>${STOPS}</linearGradient>"
+    let c = "<linearGradient id='c' href='#a' ${USER}/>"
+    let d = "<linearGradient id='d' href='#b' x1='25%' x2='75%'/>"
+    for id in ["c", "d"] {
+        let rect = "<rect width='100%' height='100%' fill='url(#${id})'/>"
+        let nested = "<svg y='1' width='4' height='2' viewBox='0 0 2 1'>${rect}</svg>"
+        let img = scene("${base}${user}${c}${d}${rect}${nested}", 8, 3)?
+        assert pixel(img, 1, 0) == RED
+        assert pixel(img, 1, 1) == 0xFF40_00BF
+        assert pixel(img, 3, 1) == BLUE
+    }
+}
+
+test "painting in a nested viewBox preserves the defining viewport for gradient preparation" {
+    let a = "<linearGradient id='a' ${USER}>${STOPS}</linearGradient>"
+    let b = "<linearGradient id='b' href='#a' x2='0' y1='25%' y2='75%'/>"
+    let c = "<linearGradient id='c' href='#a' gradientUnits='objectBoundingBox'/>"
+    let root = "<rect width='100' height='1' fill='url(#a)'/>"
+    let nested = "<svg x='2' y='2' width='8' height='16' viewBox='0 0 4 8'>"
+    let d = "<linearGradient id='d' href='#a'/>"
+    let rect = "<rect x='-2' width='8' height='2' fill='url(#a)'/>"
+    let v = "<rect y='2' width='4' height='4' fill='url(#b)'/>"
+    let ctx = svg_context_new()
+    let doc = "<svg>${a}${b}${c}${root}${nested}${d}${rect}${v}</svg></svg>"
+    let img = draw(doc, 100, 200, mut ctx)?
+    assert canvas_pixel(img, 49, 0) == 0xFF7E_0081
+    assert canvas_pixel(img, 1, 2) == 0
+    assert canvas_pixel(img, 10, 2) == 0
+    assert canvas_pixel(img, 2, 2) == 0xFF10_00EF
+    assert canvas_pixel(img, 9, 2) == 0xFFEF_0010
+    assert canvas_pixel(img, 2, 6) == 0xFF10_00EF
+    assert canvas_pixel(img, 2, 13) == 0xFFEF_0010
+    let box = path_bbox(path_data("M0 0L2 1"))
+    let sh = grad_shader_new()
+    let slopes: [(f64, f64); 4] = [(0.01, 0.0), (0.0, 0.01), (0.5, 0.0), (0.25, 0.0)]
+    for i in 0..4 {
+        assert prepare_linear_gradient(ctx.gradients[i], tf_identity(), box, 1.0, mut sh)
+        near(sh.gx, slopes[i].0)
+        near(sh.gy, slopes[i].1)
+    }
+    let g = ramp()
+    assert g.ref_w == 1.0
+    assert g.ref_h == 1.0
+}
+
+test "unresolved local paint servers apply fallback paint across fill, stroke and inheritance" {
+    let lime: u32 = 0xFF00_FF00
+    let defs = "<defs><rect id='notgrad' width='1' height='1'/><linearGradient id='empty'/></defs>"
+    let cases: [(str, u32); 7] = [
+        ("url(#missing) red", RED),
+        (" URL( '#missing' ) #0f0 ", lime),
+        ("url(#missing) none", 0),
+        ("url(#missing) currentColor", BLUE),
+        ("url(#notgrad) red", RED),
+        ("url(#empty) red", 0),
+        ("url(#later) red", BLUE),
+    ]
+    let later = "<linearGradient id='later'><stop stop-color='blue'/></linearGradient>"
+    for (paint, want) in cases {
+        let r = "<rect width='1' height='1' color='blue' fill=\"${paint}\"/>"
+        assert pixel(scene("${defs}${r}${later}", 1, 1)?, 0, 0) == want
+    }
+    let line = "<line x2='2' y1='1' y2='1' stroke-width='2' stroke='url(#missing) #0f0'/>"
+    assert pixel(scene(line, 2, 2)?, 0, 0) == lime
+    let commented = "<rect width='1' height='1' style=\"fill:url('#missing'/**/)/*c*/red\"/>"
+    assert pixel(scene(commented, 1, 1)?, 0, 0) == RED
+    // Fallback inherits with fill, resets on a new URL without fallback, and tracks currentColor.
+    let c0 = "<rect x='0' width='1' height='1'/>"
+    let c1 = "<rect x='1' width='1' height='1' fill='url(#other)'/>"
+    let c2 = "<rect x='2' width='1' height='1' fill='blue' style='fill:inherit'/>"
+    let c3 = "<rect x='3' width='1' height='1' fill='url(#other) bogus'/>"
+    let grp = "<g fill='url(#missing) red'>${c0}${c1}${c2}${c3}</g>"
+    let img = scene(grp, 4, 1)?
+    assert pixel(img, 0, 0) == RED
+    assert pixel(img, 1, 0) == 0
+    assert pixel(img, 2, 0) == RED
+    assert pixel(img, 3, 0) == RED
+    let cur = "<g color='red' fill='url(#missing) currentColor' opacity='.5'>"
+    let child = "<rect width='1' height='1' color='blue'/></g>"
+    assert pixel(scene("${cur}${child}", 1, 1)?, 0, 0) == 0x80FF_0000
+    let used = "<defs><rect id='r' width='1' height='1'/></defs>"
+    assert pixel(scene("${used}<use href='#r' fill='url(#missing) red'/>", 1, 1)?, 0, 0) == RED
+}

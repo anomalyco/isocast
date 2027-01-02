@@ -1,0 +1,1643 @@
+/// Bounded SVG 1.1 / Filter Effects Level 1 CPU filter pipeline:
+/// `feGaussianBlur`, `feDropShadow`, `feOffset`, `feFlood`, `feColorMatrix`,
+/// `feComposite`, `feMerge` (`feMergeNode`), and `feBlend`.
+/// Operates on tight device-pixel filter regions with sRGB/linearRGB color
+/// interpolation and strict memory, primitive, radius, and cycle caps.
+namespace svg
+
+priv const MAX_FILTER_DEPTH: u64 = 4
+priv const MAX_FILTER_DEFS: u64 = 16_384
+priv const MAX_FILTER_PRIMITIVES: u64 = 64
+priv const MAX_FILTER_MERGE_NODES: u64 = 32
+priv const MAX_TOTAL_FILTER_PRIMS: u64 = 16_384
+priv const MAX_TOTAL_FILTER_MERGE_NODES: u64 = 65_536
+priv const MAX_FILTER_OPS: u64 = 256
+priv const MAX_FILTER_REGION_BYTES: u64 = 64 * 1024 * 1024
+priv const MAX_BLUR_SIGMA: f64 = 256.0
+
+/// IEC 61966-2-1 sRGB u8 -> linearRGB u8 lookup table (matches `resvg`).
+priv const SRGB_TO_LINEAR_LUT: [u8; 256] = [
+    0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+    4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7,
+    8, 8, 8, 8, 9, 9, 9, 10, 10, 10, 11, 11, 12, 12, 12, 13,
+    13, 13, 14, 14, 15, 15, 16, 16, 17, 17, 17, 18, 18, 19, 19, 20,
+    20, 21, 22, 22, 23, 23, 24, 24, 25, 25, 26, 27, 27, 28, 29, 29,
+    30, 30, 31, 32, 32, 33, 34, 35, 35, 36, 37, 37, 38, 39, 40, 41,
+    41, 42, 43, 44, 45, 45, 46, 47, 48, 49, 50, 51, 51, 52, 53, 54,
+    55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70,
+    71, 72, 73, 74, 76, 77, 78, 79, 80, 81, 82, 84, 85, 86, 87, 88,
+    90, 91, 92, 93, 95, 96, 97, 99, 100, 101, 103, 104, 105, 107, 108, 109,
+    111, 112, 114, 115, 116, 118, 119, 121, 122, 124, 125, 127, 128, 130, 131, 133,
+    134, 136, 138, 139, 141, 142, 144, 146, 147, 149, 151, 152, 154, 156, 157, 159,
+    161, 163, 164, 166, 168, 170, 171, 173, 175, 177, 179, 181, 183, 184, 186, 188,
+    190, 192, 194, 196, 198, 200, 202, 204, 206, 208, 210, 212, 214, 216, 218, 220,
+    222, 224, 226, 229, 231, 233, 235, 237, 239, 242, 244, 246, 248, 250, 253, 255,
+]
+
+/// IEC 61966-2-1 linearRGB u8 -> sRGB u8 lookup table (matches `resvg`).
+priv const LINEAR_TO_SRGB_LUT: [u8; 256] = [
+    0, 13, 22, 28, 34, 38, 42, 46, 50, 53, 56, 59, 61, 64, 66, 69,
+    71, 73, 75, 77, 79, 81, 83, 85, 86, 88, 90, 92, 93, 95, 96, 98,
+    99, 101, 102, 104, 105, 106, 108, 109, 110, 112, 113, 114, 115, 117, 118, 119,
+    120, 121, 122, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135, 136,
+    137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148, 148, 149, 150, 151,
+    152, 153, 154, 155, 155, 156, 157, 158, 159, 159, 160, 161, 162, 163, 163, 164,
+    165, 166, 167, 167, 168, 169, 170, 170, 171, 172, 173, 173, 174, 175, 175, 176,
+    177, 178, 178, 179, 180, 180, 181, 182, 182, 183, 184, 185, 185, 186, 187, 187,
+    188, 189, 189, 190, 190, 191, 192, 192, 193, 194, 194, 195, 196, 196, 197, 197,
+    198, 199, 199, 200, 200, 201, 202, 202, 203, 203, 204, 205, 205, 206, 206, 207,
+    208, 208, 209, 209, 210, 210, 211, 212, 212, 213, 213, 214, 214, 215, 215, 216,
+    216, 217, 218, 218, 219, 219, 220, 220, 221, 221, 222, 222, 223, 223, 224, 224,
+    225, 226, 226, 227, 227, 228, 228, 229, 229, 230, 230, 231, 231, 232, 232, 233,
+    233, 234, 234, 235, 235, 236, 236, 237, 237, 238, 238, 238, 239, 239, 240, 240,
+    241, 241, 242, 242, 243, 243, 244, 244, 245, 245, 246, 246, 246, 247, 247, 248,
+    248, 249, 249, 250, 250, 251, 251, 251, 252, 252, 253, 253, 254, 254, 255, 255,
+]
+
+@derive(Copy, Eq)
+priv enum ColorInterp {
+    LinearRgb,
+    Srgb,
+}
+
+@derive(Copy, Eq)
+priv enum FilterCompOp {
+    Over,
+    In,
+    Out,
+    Atop,
+    Xor,
+    Arithmetic,
+}
+
+@derive(Copy, Eq)
+priv enum FilterBlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Darken,
+    Lighten,
+    Overlay,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+@derive(Copy, Eq)
+priv enum FilterColorMatrixKind {
+    Matrix,
+    Saturate,
+    HueRotate,
+    LuminanceToAlpha,
+}
+
+@derive(Copy, Eq)
+priv enum FilterPrimKind {
+    GaussianBlur,
+    DropShadow,
+    Offset,
+    Flood,
+    ColorMatrix,
+    Composite,
+    Merge,
+    Blend,
+}
+
+@derive(Copy)
+priv struct FilterDim {
+    priv val: f64,
+    priv is_pct: bool,
+    priv set: bool,
+}
+
+priv fn filter_dim_unset(default_val: f64, is_pct: bool) -> FilterDim {
+    FilterDim { val: default_val, is_pct, set: false }
+}
+
+priv struct FilterPrim {
+    priv kind: FilterPrimKind,
+    priv color_interp: ColorInterp,
+    priv in1: Span,
+    priv in2: Span,
+    priv result: Span,
+    priv x: FilterDim,
+    priv y: FilterDim,
+    priv w: FilterDim,
+    priv h: FilterDim,
+    // GaussianBlur / DropShadow / Offset
+    priv sx: f64 = 0.0,
+    priv sy: f64 = 0.0,
+    priv dx: f64 = 0.0,
+    priv dy: f64 = 0.0,
+    // Flood / DropShadow
+    priv flood_color: Rgba8 = Rgba8 { r: 0, g: 0, b: 0, a: 255 },
+    priv flood_opacity: f64 = 1.0,
+    // ColorMatrix
+    priv cm_kind: FilterColorMatrixKind = .Matrix,
+    priv cm_scalar: f64 = 1.0,
+    priv cm_matrix: [f64; 20] = [
+        1.0, 0.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0, 0.0,
+    ],
+    // Composite
+    priv comp_op: FilterCompOp = .Over,
+    priv k1: f64 = 0.0,
+    priv k2: f64 = 0.0,
+    priv k3: f64 = 0.0,
+    priv k4: f64 = 0.0,
+    // Blend
+    priv blend_mode: FilterBlendMode = .Normal,
+    // Merge inputs
+    priv merge_ins: Vec<Span>,
+}
+
+priv struct FilterDef {
+    priv id: Span,
+    priv filter_units: GradUnits,
+    priv prim_units: GradUnits,
+    priv color_interp: ColorInterp,
+    priv x: FilterDim,
+    priv y: FilterDim,
+    priv w: FilterDim,
+    priv h: FilterDim,
+    priv prims: Vec<FilterPrim>,
+    priv valid: bool,
+    priv has_unsupported: bool,
+    priv over_limit: bool,
+}
+
+priv fn filter_def_new(id: Span) -> FilterDef {
+    FilterDef {
+        id,
+        filter_units: .ObjectBoundingBox,
+        prim_units: .UserSpaceOnUse,
+        color_interp: .LinearRgb,
+        x: filter_dim_unset(-0.1, true),
+        y: filter_dim_unset(-0.1, true),
+        w: filter_dim_unset(1.2, true),
+        h: filter_dim_unset(1.2, true),
+        prims: Vec.with_capacity<FilterPrim>(0),
+        valid: true,
+        has_unsupported: false,
+        over_limit: false,
+    }
+}
+
+priv fn parse_filter_dim(data: [u8], raw: Span) -> Option<FilterDim> {
+    let s = trim_span(data, raw)
+    if s.is_empty() { return .None }
+    let is_pct = data[s.end - 1] == '%'
+    let v = if is_pct {
+        parse_length(data, s, 1.0, std.f64.NAN)
+    } else {
+        parse_length(data, s, 0.0, std.f64.NAN)
+    }
+    if !v.is_finite() { return .None }
+    .Some(FilterDim { val: v, is_pct, set: true })
+}
+
+priv fn parse_color_interp(data: [u8], raw: Span) -> Option<ColorInterp> {
+    let s = trim_span(data, raw)
+    if span_eq_ascii_lower(data, s, "srgb") { .Some(.Srgb) }
+    else if span_eq_ascii_lower(data, s, "linearrgb") || span_eq_ascii_lower(data, s, "auto") { .Some(.LinearRgb) }
+    else { .None }
+}
+
+priv fn parse_opt_number_pair(data: [u8], raw: Span) -> Option<(f64, f64)> {
+    let s = trim_span(data, raw)
+    let .Some((v0, p1)) = parse_f64_at(data, s.start, s.end) else { return .None }
+    if !v0.is_finite() { return .None }
+    let p2 = skip_ws_comma(data, p1, s.end)
+    if p2 >= s.end { return .Some((v0, v0)) }
+    let .Some((v1, p3)) = parse_f64_at(data, p2, s.end) else { return .None }
+    if !v1.is_finite() || skip_ws(data, p3, s.end) != s.end { return .None }
+    .Some((v0, v1))
+}
+
+priv fn parse_filter_elem(data: [u8], attrs: [XmlAttr]) -> FilterDef {
+    let id = find_attr(data, attrs, "id") ?? span_empty()
+    let f = filter_def_new(id)
+    if find_attr(data, attrs, "filterUnits") is .Some(us) {
+        let tu = trim_span(data, us)
+        if span_eq(data, tu, "userSpaceOnUse") { f.filter_units = .UserSpaceOnUse }
+        else if span_eq(data, tu, "objectBoundingBox") { f.filter_units = .ObjectBoundingBox }
+    }
+    if find_attr(data, attrs, "primitiveUnits") is .Some(pu) {
+        let tp = trim_span(data, pu)
+        if span_eq(data, tp, "objectBoundingBox") { f.prim_units = .ObjectBoundingBox }
+        else if span_eq(data, tp, "userSpaceOnUse") { f.prim_units = .UserSpaceOnUse }
+    }
+    if find_attr(data, attrs, "color-interpolation-filters") is .Some(ci) {
+        if parse_color_interp(data, ci) is .Some(m) { f.color_interp = m }
+    }
+    if find_attr(data, attrs, "x") is .Some(s) {
+        if parse_filter_dim(data, s) is .Some(d) { f.x = d }
+    }
+    if find_attr(data, attrs, "y") is .Some(s) {
+        if parse_filter_dim(data, s) is .Some(d) { f.y = d }
+    }
+    if find_attr(data, attrs, "width") is .Some(s) {
+        if parse_filter_dim(data, s) is .Some(d) { f.w = d }
+    }
+    if find_attr(data, attrs, "height") is .Some(s) {
+        if parse_filter_dim(data, s) is .Some(d) { f.h = d }
+    }
+    f
+}
+
+priv fn filter_prim_base(
+    data: [u8], attrs: [XmlAttr], kind: FilterPrimKind,
+    default_ci: ColorInterp, flood_col: Rgba8, flood_op: f64,
+) -> FilterPrim {
+    let ci = default_ci
+    let in1 = match find_attr(data, attrs, "in") {
+        .Some(s) => trim_span(data, s)
+        .None => span_empty()
+    }
+    let in2 = match find_attr(data, attrs, "in2") {
+        .Some(s) => trim_span(data, s)
+        .None => span_empty()
+    }
+    let result = match find_attr(data, attrs, "result") {
+        .Some(s) => trim_span(data, s)
+        .None => span_empty()
+    }
+    let x = filter_dim_unset(0.0, false)
+    let y = filter_dim_unset(0.0, false)
+    let w = filter_dim_unset(0.0, false)
+    let h = filter_dim_unset(0.0, false)
+    if find_attr(data, attrs, "x") is .Some(s) { if parse_filter_dim(data, s) is .Some(d) { x = d } }
+    if find_attr(data, attrs, "y") is .Some(s) { if parse_filter_dim(data, s) is .Some(d) { y = d } }
+    if find_attr(data, attrs, "width") is .Some(s) { if parse_filter_dim(data, s) is .Some(d) { w = d } }
+    if find_attr(data, attrs, "height") is .Some(s) { if parse_filter_dim(data, s) is .Some(d) { h = d } }
+    FilterPrim {
+        kind,
+        color_interp: ci,
+        in1, in2, result,
+        x, y, w, h,
+        flood_color: flood_col,
+        flood_opacity: flood_op,
+        merge_ins: Vec.with_capacity<Span>(0),
+    }
+}
+
+priv fn parse_filter_primitive(
+    data: [u8], tag: Span, attrs: [XmlAttr],
+    default_ci: ColorInterp, flood_col: Rgba8, flood_op: f64,
+) -> Option<FilterPrim> {
+    if span_eq(data, tag, "feGaussianBlur") {
+        let p = filter_prim_base(data, attrs, .GaussianBlur, default_ci, flood_col, flood_op)
+        if find_attr(data, attrs, "stdDeviation") is .Some(s) {
+            if parse_opt_number_pair(data, s) is .Some((sx, sy)) {
+                p.sx = if sx > 0.0 { sx } else { 0.0 }
+                p.sy = if sy > 0.0 { sy } else { 0.0 }
+            }
+        }
+        return .Some(move p)
+    }
+    if span_eq(data, tag, "feDropShadow") {
+        let p = filter_prim_base(data, attrs, .DropShadow, default_ci, flood_col, flood_op)
+        p.dx = 2.0; p.dy = 2.0; p.sx = 2.0; p.sy = 2.0
+        if find_attr(data, attrs, "dx") is .Some(s) { p.dx = parse_f64_span(data, s, 2.0) }
+        if find_attr(data, attrs, "dy") is .Some(s) { p.dy = parse_f64_span(data, s, 2.0) }
+        if find_attr(data, attrs, "stdDeviation") is .Some(s) {
+            if parse_opt_number_pair(data, s) is .Some((sx, sy)) {
+                p.sx = if sx > 0.0 { sx } else { 0.0 }
+                p.sy = if sy > 0.0 { sy } else { 0.0 }
+            }
+        }
+        return .Some(move p)
+    }
+    if span_eq(data, tag, "feOffset") {
+        let p = filter_prim_base(data, attrs, .Offset, default_ci, flood_col, flood_op)
+        if find_attr(data, attrs, "dx") is .Some(s) { p.dx = parse_f64_span(data, s, 0.0) }
+        if find_attr(data, attrs, "dy") is .Some(s) { p.dy = parse_f64_span(data, s, 0.0) }
+        return .Some(move p)
+    }
+    if span_eq(data, tag, "feFlood") {
+        return .Some(filter_prim_base(data, attrs, .Flood, default_ci, flood_col, flood_op))
+    }
+    if span_eq(data, tag, "feColorMatrix") {
+        let p = filter_prim_base(data, attrs, .ColorMatrix, default_ci, flood_col, flood_op)
+        if find_attr(data, attrs, "type") is .Some(ts) {
+            let t = trim_span(data, ts)
+            if span_eq(data, t, "saturate") { p.cm_kind = .Saturate; p.cm_scalar = 1.0 }
+            else if span_eq(data, t, "hueRotate") { p.cm_kind = .HueRotate; p.cm_scalar = 0.0 }
+            else if span_eq(data, t, "luminanceToAlpha") { p.cm_kind = .LuminanceToAlpha }
+            else { p.cm_kind = .Matrix }
+        }
+        if find_attr(data, attrs, "values") is .Some(vs) {
+            match p.cm_kind {
+                .Saturate => { p.cm_scalar = parse_f64_span(data, vs, 1.0) }
+                .HueRotate => { p.cm_scalar = parse_f64_span(data, vs, 0.0) }
+                .LuminanceToAlpha => {}
+                .Matrix => {
+                    let s = trim_span(data, vs)
+                    let pos = s.start
+                    let vals = [0.0f64; 20]
+                    let cnt: u64 = 0
+                    while pos < s.end && cnt < 20 {
+                        pos = skip_ws_comma(data, pos, s.end)
+                        if pos >= s.end { break }
+                        let .Some((v, next)) = parse_f64_at(data, pos, s.end) else { break }
+                        if !v.is_finite() { break }
+                        vals[cnt] = v
+                        cnt += 1
+                        pos = next
+                    }
+                    if cnt == 20 && skip_ws(data, pos, s.end) == s.end {
+                        p.cm_matrix = vals
+                    }
+                }
+            }
+        }
+        return .Some(move p)
+    }
+    if span_eq(data, tag, "feComposite") {
+        let p = filter_prim_base(data, attrs, .Composite, default_ci, flood_col, flood_op)
+        if find_attr(data, attrs, "operator") is .Some(os) {
+            let o = trim_span(data, os)
+            if span_eq(data, o, "in") { p.comp_op = .In }
+            else if span_eq(data, o, "out") { p.comp_op = .Out }
+            else if span_eq(data, o, "atop") { p.comp_op = .Atop }
+            else if span_eq(data, o, "xor") { p.comp_op = .Xor }
+            else if span_eq(data, o, "arithmetic") { p.comp_op = .Arithmetic }
+            else { p.comp_op = .Over }
+        }
+        if find_attr(data, attrs, "k1") is .Some(s) { p.k1 = parse_f64_span(data, s, 0.0) }
+        if find_attr(data, attrs, "k2") is .Some(s) { p.k2 = parse_f64_span(data, s, 0.0) }
+        if find_attr(data, attrs, "k3") is .Some(s) { p.k3 = parse_f64_span(data, s, 0.0) }
+        if find_attr(data, attrs, "k4") is .Some(s) { p.k4 = parse_f64_span(data, s, 0.0) }
+        return .Some(move p)
+    }
+    if span_eq(data, tag, "feMerge") {
+        return .Some(filter_prim_base(data, attrs, .Merge, default_ci, flood_col, flood_op))
+    }
+    if span_eq(data, tag, "feBlend") {
+        let p = filter_prim_base(data, attrs, .Blend, default_ci, flood_col, flood_op)
+        if find_attr(data, attrs, "mode") is .Some(ms) {
+            let m = trim_span(data, ms)
+            if span_eq(data, m, "multiply") { p.blend_mode = .Multiply }
+            else if span_eq(data, m, "screen") { p.blend_mode = .Screen }
+            else if span_eq(data, m, "darken") { p.blend_mode = .Darken }
+            else if span_eq(data, m, "lighten") { p.blend_mode = .Lighten }
+            else if span_eq(data, m, "overlay") { p.blend_mode = .Overlay }
+            else if span_eq(data, m, "color-dodge") { p.blend_mode = .ColorDodge }
+            else if span_eq(data, m, "color-burn") { p.blend_mode = .ColorBurn }
+            else if span_eq(data, m, "hard-light") { p.blend_mode = .HardLight }
+            else if span_eq(data, m, "soft-light") { p.blend_mode = .SoftLight }
+            else if span_eq(data, m, "difference") { p.blend_mode = .Difference }
+            else if span_eq(data, m, "exclusion") { p.blend_mode = .Exclusion }
+            else if span_eq(data, m, "hue") { p.blend_mode = .Hue }
+            else if span_eq(data, m, "saturation") { p.blend_mode = .Saturation }
+            else if span_eq(data, m, "color") { p.blend_mode = .Color }
+            else if span_eq(data, m, "luminosity") { p.blend_mode = .Luminosity }
+            else { p.blend_mode = .Normal }
+        }
+        return .Some(move p)
+    }
+    .None
+}
+
+// --- Filter pixel operations ---
+
+priv struct FilterImg {
+    priv w: u64,
+    priv h: u64,
+    priv ci: ColorInterp,
+    priv pixels: Vec<u8>,
+}
+
+priv fn filter_img_new(w: u64, h: u64, ci: ColorInterp) -> FilterImg {
+    FilterImg { w, h, ci, pixels: Vec.filled<u8>(w * h * 4, 0u8) }
+}
+
+priv fn filter_img_clone(src: FilterImg) -> FilterImg {
+    FilterImg { w: src.w, h: src.h, ci: src.ci, pixels: src.pixels.clone() }
+}
+
+/// Converts premultiplied RGBA8 pixels in `img` between sRGB and linearRGB in place.
+priv fn filter_convert_cs(mut img: FilterImg, target: ColorInterp) {
+    if img.ci == target { return }
+    let to_lin = target is .LinearRgb
+    let px = img.pixels.slice_mut(0, img.pixels.len())
+    let i: u64 = 0
+    while i + 4 <= px.len {
+        let a = px[i + 3].to_u32()
+        if a > 0u32 {
+            let sr: u64 = if a == 255u32 { px[i].to_u64() } else { std.num.min((px[i].to_u32() * UNPREMUL_SCALE[a.to_u64()] + 32768u32) >> 16u32, 255u32).to_u64() }
+            let sg: u64 = if a == 255u32 { px[i + 1].to_u64() } else { std.num.min((px[i + 1].to_u32() * UNPREMUL_SCALE[a.to_u64()] + 32768u32) >> 16u32, 255u32).to_u64() }
+            let sb: u64 = if a == 255u32 { px[i + 2].to_u64() } else { std.num.min((px[i + 2].to_u32() * UNPREMUL_SCALE[a.to_u64()] + 32768u32) >> 16u32, 255u32).to_u64() }
+            let tr = (if to_lin { SRGB_TO_LINEAR_LUT[sr] } else { LINEAR_TO_SRGB_LUT[sr] }).to_u32()
+            let tg = (if to_lin { SRGB_TO_LINEAR_LUT[sg] } else { LINEAR_TO_SRGB_LUT[sg] }).to_u32()
+            let tb = (if to_lin { SRGB_TO_LINEAR_LUT[sb] } else { LINEAR_TO_SRGB_LUT[sb] }).to_u32()
+            if a == 255u32 {
+                px[i] = tr.to_u8()
+                px[i + 1] = tg.to_u8()
+                px[i + 2] = tb.to_u8()
+            } else {
+                px[i] = div255(tr * a).to_u8()
+                px[i + 1] = div255(tg * a).to_u8()
+                px[i + 2] = div255(tb * a).to_u8()
+            }
+        }
+        i += 4
+    }
+    img.ci = target
+}
+
+/// Computes 5-pass box widths matching `resvg` 0.48.1/0.50.0 `box_blur.rs` (`+ 1.0` outside `sqrt`).
+priv fn compute_box_widths_5(sigma: f64) -> [u64; 5] {
+    if !sigma.is_finite() || !(sigma > 0.0) { return [1u64; 5] }
+    let s = clamp_f64(sigma, 0.0, MAX_BLUR_SIGMA)
+    let w_ideal = std.f64.sqrt((12.0 * s * s) / 5.0) + 1.0
+    let wl = std.f64.floor(w_ideal).to_i64()
+    if (wl & 1i64) == 0i64 { wl -= 1i64 }
+    if wl < 1i64 { wl = 1i64 }
+    let wu = wl + 2i64
+    let wlf = wl.to_f64()
+    let m_ideal = (12.0 * s * s - 5.0 * wlf * wlf - 20.0 * wlf - 15.0) / (-4.0 * wlf - 4.0)
+    let m = clamp_f64(m_ideal + 0.5, 0.0, 5.0).to_i64()
+    let out = [1u64; 5]
+    for k in 0..5u64 {
+        out[k] = (if k.to_i64() < m { wl } else { wu }).to_u64()
+    }
+    out
+}
+
+/// One horizontal sliding-window box blur pass with radius `r` (zero-padded outside `[0, w)`).
+/// Strictly O(w * h) regardless of radius `r`.
+priv fn box_blur_h_rgba(src: [u8], mut dst: [u8], w: u64, h: u64, r: u64) {
+    if r == 0 || w == 0 || h == 0 {
+        let _ = std.slice.copy_bytes(mut dst, src)
+        return
+    }
+    let diam = (r * 2 + 1).to_i64()
+    let half = diam / 2i64
+    let wi = w.to_i64()
+    let ri = r.to_i64()
+    let stride = w * 4
+    for y in 0..h {
+        let row = y * stride
+        let sr: i64 = 0; let sg: i64 = 0; let sb: i64 = 0; let sa: i64 = 0
+        let init_hi = std.num.min(ri + 1i64, wi)
+        for k in 0i64..init_hi {
+            let o = row + k.to_u64() * 4
+            sr += src[o].to_i64()
+            sg += src[o + 1].to_i64()
+            sb += src[o + 2].to_i64()
+            sa += src[o + 3].to_i64()
+        }
+        for x in 0i64..wi {
+            let doff = row + x.to_u64() * 4
+            dst[doff] = std.num.min((sr + half) / diam, 255i64).to_u8()
+            dst[doff + 1] = std.num.min((sg + half) / diam, 255i64).to_u8()
+            dst[doff + 2] = std.num.min((sb + half) / diam, 255i64).to_u8()
+            dst[doff + 3] = std.num.min((sa + half) / diam, 255i64).to_u8()
+            let rem_x = x - ri
+            if rem_x >= 0i64 && rem_x < wi {
+                let o = row + rem_x.to_u64() * 4
+                sr -= src[o].to_i64()
+                sg -= src[o + 1].to_i64()
+                sb -= src[o + 2].to_i64()
+                sa -= src[o + 3].to_i64()
+            }
+            let add_x = x + ri + 1i64
+            if add_x >= 0i64 && add_x < wi {
+                let o = row + add_x.to_u64() * 4
+                sr += src[o].to_i64()
+                sg += src[o + 1].to_i64()
+                sb += src[o + 2].to_i64()
+                sa += src[o + 3].to_i64()
+            }
+        }
+    }
+}
+
+/// One vertical sliding-window box blur pass with radius `r` (zero-padded outside `[0, h)`).
+/// Strictly O(w * h) regardless of radius `r`.
+priv fn box_blur_v_rgba(src: [u8], mut dst: [u8], w: u64, h: u64, r: u64) {
+    if r == 0 || w == 0 || h == 0 {
+        let _ = std.slice.copy_bytes(mut dst, src)
+        return
+    }
+    let diam = (r * 2 + 1).to_i64()
+    let half = diam / 2i64
+    let hi = h.to_i64()
+    let ri = r.to_i64()
+    let stride = w * 4
+    for x in 0..w {
+        let col = x * 4
+        let sr: i64 = 0; let sg: i64 = 0; let sb: i64 = 0; let sa: i64 = 0
+        let init_hi = std.num.min(ri + 1i64, hi)
+        for k in 0i64..init_hi {
+            let o = k.to_u64() * stride + col
+            sr += src[o].to_i64()
+            sg += src[o + 1].to_i64()
+            sb += src[o + 2].to_i64()
+            sa += src[o + 3].to_i64()
+        }
+        for y in 0i64..hi {
+            let doff = y.to_u64() * stride + col
+            dst[doff] = std.num.min((sr + half) / diam, 255i64).to_u8()
+            dst[doff + 1] = std.num.min((sg + half) / diam, 255i64).to_u8()
+            dst[doff + 2] = std.num.min((sb + half) / diam, 255i64).to_u8()
+            dst[doff + 3] = std.num.min((sa + half) / diam, 255i64).to_u8()
+            let rem_y = y - ri
+            if rem_y >= 0i64 && rem_y < hi {
+                let o = rem_y.to_u64() * stride + col
+                sr -= src[o].to_i64()
+                sg -= src[o + 1].to_i64()
+                sb -= src[o + 2].to_i64()
+                sa -= src[o + 3].to_i64()
+            }
+            let add_y = y + ri + 1i64
+            if add_y >= 0i64 && add_y < hi {
+                let o = add_y.to_u64() * stride + col
+                sr += src[o].to_i64()
+                sg += src[o + 1].to_i64()
+                sb += src[o + 2].to_i64()
+                sa += src[o + 3].to_i64()
+            }
+        }
+    }
+}
+
+/// Exact 1D Gaussian kernel blur for small sigma (`<= 2.5`, radius <= 8).
+priv fn small_gauss_h_rgba(src: [u8], mut dst: [u8], w: u64, h: u64, sigma: f64) {
+    let rad = std.num.min(std.f64.ceil(sigma * 3.0).to_u64(), 8u64)
+    if rad == 0 {
+        let _ = std.slice.copy_bytes(mut dst, src)
+        return
+    }
+    let kern = [0.0f64; 17]
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma)
+    let ksum = 0.0
+    let klen = rad * 2 + 1
+    for i in 0..klen {
+        let d = i.to_i64() - rad.to_i64()
+        let wt = std.f64.exp(-(d * d).to_f64() * inv2s2)
+        kern[i] = wt
+        ksum += wt
+    }
+    for i in 0..klen { kern[i] /= ksum }
+    let wi = w.to_i64()
+    let ri = rad.to_i64()
+    let stride = w * 4
+    for y in 0..h {
+        let row = y * stride
+        for x in 0i64..wi {
+            let rr = 0.0; let gg = 0.0; let bb = 0.0; let aa = 0.0
+            for k in 0..klen {
+                let sx = x + k.to_i64() - ri
+                if sx >= 0i64 && sx < wi {
+                    let wt = kern[k]
+                    let o = row + sx.to_u64() * 4
+                    rr += src[o].to_f64() * wt
+                    gg += src[o + 1].to_f64() * wt
+                    bb += src[o + 2].to_f64() * wt
+                    aa += src[o + 3].to_f64() * wt
+                }
+            }
+            let doff = row + x.to_u64() * 4
+            dst[doff] = clamp_f64(rr + 0.5, 0.0, 255.0).to_u8()
+            dst[doff + 1] = clamp_f64(gg + 0.5, 0.0, 255.0).to_u8()
+            dst[doff + 2] = clamp_f64(bb + 0.5, 0.0, 255.0).to_u8()
+            dst[doff + 3] = clamp_f64(aa + 0.5, 0.0, 255.0).to_u8()
+        }
+    }
+}
+
+priv fn small_gauss_v_rgba(src: [u8], mut dst: [u8], w: u64, h: u64, sigma: f64) {
+    let rad = std.num.min(std.f64.ceil(sigma * 3.0).to_u64(), 8u64)
+    if rad == 0 {
+        let _ = std.slice.copy_bytes(mut dst, src)
+        return
+    }
+    let kern = [0.0f64; 17]
+    let inv2s2 = 1.0 / (2.0 * sigma * sigma)
+    let ksum = 0.0
+    let klen = rad * 2 + 1
+    for i in 0..klen {
+        let d = i.to_i64() - rad.to_i64()
+        let wt = std.f64.exp(-(d * d).to_f64() * inv2s2)
+        kern[i] = wt
+        ksum += wt
+    }
+    for i in 0..klen { kern[i] /= ksum }
+    let hi = h.to_i64()
+    let ri = rad.to_i64()
+    let stride = w * 4
+    for x in 0..w {
+        let col = x * 4
+        for y in 0i64..hi {
+            let rr = 0.0; let gg = 0.0; let bb = 0.0; let aa = 0.0
+            for k in 0..klen {
+                let sy = y + k.to_i64() - ri
+                if sy >= 0i64 && sy < hi {
+                    let wt = kern[k]
+                    let o = sy.to_u64() * stride + col
+                    rr += src[o].to_f64() * wt
+                    gg += src[o + 1].to_f64() * wt
+                    bb += src[o + 2].to_f64() * wt
+                    aa += src[o + 3].to_f64() * wt
+                }
+            }
+            let doff = y.to_u64() * stride + col
+            dst[doff] = clamp_f64(rr + 0.5, 0.0, 255.0).to_u8()
+            dst[doff + 1] = clamp_f64(gg + 0.5, 0.0, 255.0).to_u8()
+            dst[doff + 2] = clamp_f64(bb + 0.5, 0.0, 255.0).to_u8()
+            dst[doff + 3] = clamp_f64(aa + 0.5, 0.0, 255.0).to_u8()
+        }
+    }
+}
+
+/// Applies separable Gaussian blur using caller-provided scratch buffer `tmp` (same byte length as `img.pixels`).
+priv fn filter_gaussian_blur_with_tmp(mut img: FilterImg, raw_sx: f64, raw_sy: f64, mut tmp: Vec<u8>) {
+    let sx = clamp_f64(raw_sx, 0.0, MAX_BLUR_SIGMA)
+    let sy = clamp_f64(raw_sy, 0.0, MAX_BLUR_SIGMA)
+    if sx <= 1e-4 && sy <= 1e-4 { return }
+    let w = img.w
+    let h = img.h
+    if w == 0 || h == 0 || tmp.len() < img.pixels.len() { return }
+    // Horizontal blur
+    if sx > 1e-4 {
+        if sx <= 2.5 {
+            small_gauss_h_rgba(img.pixels.view_of(), mut tmp.slice_mut(0, tmp.len()), w, h, sx)
+            let _ = std.slice.copy_bytes(mut img.pixels.slice_mut(0, img.pixels.len()), tmp.view_of())
+        } else {
+            let widths = compute_box_widths_5(sx)
+            for k in 0..5u64 {
+                let rad = (widths[k] - 1) / 2
+                if rad > 0 {
+                    box_blur_h_rgba(img.pixels.view_of(), mut tmp.slice_mut(0, tmp.len()), w, h, rad)
+                    let _ = std.slice.copy_bytes(mut img.pixels.slice_mut(0, img.pixels.len()), tmp.view_of())
+                }
+            }
+        }
+    }
+    // Vertical blur
+    if sy > 1e-4 {
+        if sy <= 2.5 {
+            small_gauss_v_rgba(img.pixels.view_of(), mut tmp.slice_mut(0, tmp.len()), w, h, sy)
+            let _ = std.slice.copy_bytes(mut img.pixels.slice_mut(0, img.pixels.len()), tmp.view_of())
+        } else {
+            let widths = compute_box_widths_5(sy)
+            for k in 0..5u64 {
+                let rad = (widths[k] - 1) / 2
+                if rad > 0 {
+                    box_blur_v_rgba(img.pixels.view_of(), mut tmp.slice_mut(0, tmp.len()), w, h, rad)
+                    let _ = std.slice.copy_bytes(mut img.pixels.slice_mut(0, img.pixels.len()), tmp.view_of())
+                }
+            }
+        }
+    }
+}
+
+priv fn filter_gaussian_blur(mut img: FilterImg, raw_sx: f64, raw_sy: f64) {
+    let sx = clamp_f64(raw_sx, 0.0, MAX_BLUR_SIGMA)
+    let sy = clamp_f64(raw_sy, 0.0, MAX_BLUR_SIGMA)
+    if (sx <= 1e-4 && sy <= 1e-4) || img.w == 0 || img.h == 0 { return }
+    let tmp = Vec.filled<u8>(img.pixels.len(), 0u8)
+    filter_gaussian_blur_with_tmp(mut img, sx, sy, mut tmp)
+}
+
+/// Clamps a floating-point pixel offset into `[-limit, limit]` before `to_i64()` (B2).
+priv fn clamp_filter_offset_px(raw: f64, limit: u64) -> i64 {
+    if raw.is_nan() { return 0i64 }
+    let lim = limit.to_f64()
+    let c = clamp_f64(raw, -lim, lim)
+    std.f64.floor(c + 0.5).to_i64()
+}
+
+priv fn filter_offset_into(src: FilterImg, dx: i64, dy: i64, mut out_px: Vec<u8>) {
+    let wi = src.w.to_i64()
+    let hi = src.h.to_i64()
+    // B2: return early when shifted completely off-region so `y - dy` and `wi + dx` cannot overflow.
+    if wi == 0i64 || hi == 0i64 || dx >= wi || dx <= -wi || dy >= hi || dy <= -hi { return }
+    let stride = src.w * 4
+    let sv = src.pixels.view_of()
+    let dv = out_px.slice_mut(0, out_px.len())
+    let x0 = std.num.max(0i64, dx)
+    let x1 = std.num.min(wi, wi + dx)
+    if x0 >= x1 { return }
+    let len = (x1 - x0).to_u64() * 4
+    let src_x_off = (x0 - dx).to_u64() * 4
+    let dst_x_off = x0.to_u64() * 4
+    for y in 0i64..hi {
+        let sy = y - dy
+        if sy < 0i64 || sy >= hi { continue }
+        let src_off = sy.to_u64() * stride + src_x_off
+        let dst_off = y.to_u64() * stride + dst_x_off
+        let _ = std.slice.copy_bytes(mut dv[dst_off..dst_off + len], sv[src_off..src_off + len])
+    }
+}
+
+priv fn filter_offset(src: FilterImg, dx: i64, dy: i64) -> FilterImg {
+    let out = filter_img_new(src.w, src.h, src.ci)
+    filter_offset_into(src, dx, dy, mut out.pixels)
+    out
+}
+
+priv fn filter_flood_into(mut out_px: Vec<u8>, ci: ColorInterp, col: Rgba8, opacity: f64) {
+    let c = col
+    if ci is .LinearRgb {
+        c = Rgba8 {
+            r: SRGB_TO_LINEAR_LUT[col.r.to_u64()],
+            g: SRGB_TO_LINEAR_LUT[col.g.to_u64()],
+            b: SRGB_TO_LINEAR_LUT[col.b.to_u64()],
+            a: col.a,
+        }
+    }
+    let packed = pack_premul(c, opacity)
+    let dv = out_px.slice_mut(0, out_px.len())
+    let i: u64 = 0
+    while i + 4 <= dv.len {
+        std.bytes.store_u32_le_slice(mut dv, i, packed)
+        i += 4
+    }
+}
+
+priv fn filter_flood(w: u64, h: u64, ci: ColorInterp, col: Rgba8, opacity: f64) -> FilterImg {
+    let out = filter_img_new(w, h, ci)
+    filter_flood_into(mut out.pixels, ci, col, opacity)
+    out
+}
+
+priv fn filter_color_matrix(mut img: FilterImg, kind: FilterColorMatrixKind, scalar: f64, mat_in: [f64; 20]) {
+    let m = mat_in
+    let use_luma = false
+    match kind {
+        .Matrix => {}
+        .Saturate => {
+            let s = if scalar > 0.0 { scalar } else { 0.0 }
+            m = [
+                0.213 + 0.787 * s, 0.715 - 0.715 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+                0.213 - 0.213 * s, 0.715 + 0.285 * s, 0.072 - 0.072 * s, 0.0, 0.0,
+                0.213 - 0.213 * s, 0.715 - 0.715 * s, 0.072 + 0.928 * s, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ]
+        }
+        .HueRotate => {
+            let rad = scalar * (std.f64.PI / 180.0)
+            let c = std.f64.cos(rad)
+            let s = std.f64.sin(rad)
+            m = [
+                0.213 + 0.787 * c - 0.213 * s, 0.715 - 0.715 * c - 0.715 * s, 0.072 - 0.072 * c + 0.928 * s, 0.0, 0.0,
+                0.213 - 0.213 * c + 0.143 * s, 0.715 + 0.285 * c + 0.140 * s, 0.072 - 0.072 * c - 0.283 * s, 0.0, 0.0,
+                0.213 - 0.213 * c - 0.787 * s, 0.715 - 0.715 * c + 0.715 * s, 0.072 + 0.928 * c + 0.072 * s, 0.0, 0.0,
+                0.0, 0.0, 0.0, 1.0, 0.0,
+            ]
+        }
+        .LuminanceToAlpha => { use_luma = true }
+    }
+    let px = img.pixels.slice_mut(0, img.pixels.len())
+    let i: u64 = 0
+    while i + 4 <= px.len {
+        let a_u = px[i + 3].to_u32()
+        let (r, g, b, a): (f64, f64, f64, f64) = if a_u == 0u32 {
+            (0.0, 0.0, 0.0, 0.0)
+        } else if a_u == 255u32 {
+            (px[i].to_f64() / 255.0, px[i + 1].to_f64() / 255.0, px[i + 2].to_f64() / 255.0, 1.0)
+        } else {
+            let af = a_u.to_f64() / 255.0
+            let inv_a = 1.0 / a_u.to_f64()
+            (clamp_f64(px[i].to_f64() * inv_a, 0.0, 1.0),
+             clamp_f64(px[i + 1].to_f64() * inv_a, 0.0, 1.0),
+             clamp_f64(px[i + 2].to_f64() * inv_a, 0.0, 1.0),
+             af)
+        }
+        if use_luma {
+            let na = clamp_f64(r * 0.2125 + g * 0.7154 + b * 0.0721, 0.0, 1.0)
+            px[i] = 0u8; px[i + 1] = 0u8; px[i + 2] = 0u8
+            px[i + 3] = (na * 255.0 + 0.5).to_u8()
+        } else {
+            let nr = clamp_f64(r * m[0] + g * m[1] + b * m[2] + a * m[3] + m[4], 0.0, 1.0)
+            let ng = clamp_f64(r * m[5] + g * m[6] + b * m[7] + a * m[8] + m[9], 0.0, 1.0)
+            let nb = clamp_f64(r * m[10] + g * m[11] + b * m[12] + a * m[13] + m[14], 0.0, 1.0)
+            let na = clamp_f64(r * m[15] + g * m[16] + b * m[17] + a * m[18] + m[19], 0.0, 1.0)
+            let au = (na * 255.0 + 0.5).to_u32()
+            if au == 0u32 {
+                px[i] = 0u8; px[i + 1] = 0u8; px[i + 2] = 0u8; px[i + 3] = 0u8
+            } else {
+                let ru = (nr * 255.0 + 0.5).to_u32()
+                let gu = (ng * 255.0 + 0.5).to_u32()
+                let bu = (nb * 255.0 + 0.5).to_u32()
+                px[i] = div255(ru * au).to_u8()
+                px[i + 1] = div255(gu * au).to_u8()
+                px[i + 2] = div255(bu * au).to_u8()
+                px[i + 3] = au.to_u8()
+            }
+        }
+        i += 4
+    }
+}
+
+priv fn filter_composite_over_into(mut dst_img: FilterImg, src: FilterImg) {
+    let sv = src.pixels.view_of()
+    let dv = dst_img.pixels.slice_mut(0, dst_img.pixels.len())
+    let i: u64 = 0
+    while i + 4 <= dv.len {
+        let sp = std.bytes.load_u32_le(sv, i)
+        if sp != 0u32 {
+            let dp = std.bytes.load_u32_le(dv, i)
+            std.bytes.store_u32_le_slice(mut dv, i, blend_over(dp, sp))
+        }
+        i += 4
+    }
+}
+
+priv fn filter_composite_into(src1: FilterImg, src2: FilterImg, op: FilterCompOp, k1: f64, k2: f64, k3: f64, k4: f64, mut out_px: Vec<u8>) {
+    let s1 = src1.pixels.view_of()
+    let s2 = src2.pixels.view_of()
+    let dst = out_px.slice_mut(0, out_px.len())
+    let i: u64 = 0
+    while i + 4 <= dst.len {
+        let p1 = std.bytes.load_u32_le(s1, i)
+        let p2 = std.bytes.load_u32_le(s2, i)
+        let res: u32 = match op {
+            .Over => blend_over(p2, p1)
+            .In => {
+                let da = (p2 >> 24u32) & 0xFFu32
+                if da == 0u32 { 0u32 } else if da == 255u32 { p1 } else { scale_premul(p1, da) }
+            }
+            .Out => {
+                let inv_da = 255u32 - ((p2 >> 24u32) & 0xFFu32)
+                if inv_da == 0u32 { 0u32 } else if inv_da == 255u32 { p1 } else { scale_premul(p1, inv_da) }
+            }
+            .Atop => {
+                let sa = (p1 >> 24u32) & 0xFFu32
+                let da = (p2 >> 24u32) & 0xFFu32
+                let inv_sa = 255u32 - sa
+                let r = std.num.min(div255((p1 & 0xFFu32) * da + (p2 & 0xFFu32) * inv_sa), 255u32)
+                let g = std.num.min(div255(((p1 >> 8u32) & 0xFFu32) * da + ((p2 >> 8u32) & 0xFFu32) * inv_sa), 255u32)
+                let b = std.num.min(div255(((p1 >> 16u32) & 0xFFu32) * da + ((p2 >> 16u32) & 0xFFu32) * inv_sa), 255u32)
+                r | (g << 8u32) | (b << 16u32) | (da << 24u32)
+            }
+            .Xor => {
+                let sa = (p1 >> 24u32) & 0xFFu32
+                let da = (p2 >> 24u32) & 0xFFu32
+                let inv_sa = 255u32 - sa
+                let inv_da = 255u32 - da
+                let r = std.num.min(div255((p1 & 0xFFu32) * inv_da + (p2 & 0xFFu32) * inv_sa), 255u32)
+                let g = std.num.min(div255(((p1 >> 8u32) & 0xFFu32) * inv_da + ((p2 >> 8u32) & 0xFFu32) * inv_sa), 255u32)
+                let b = std.num.min(div255(((p1 >> 16u32) & 0xFFu32) * inv_da + ((p2 >> 16u32) & 0xFFu32) * inv_sa), 255u32)
+                let a = std.num.min(div255(sa * inv_da + da * inv_sa), 255u32)
+                r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+            }
+            .Arithmetic => {
+                let a1 = s1[i + 3].to_f64() / 255.0
+                let a2 = s2[i + 3].to_f64() / 255.0
+                let na = clamp_f64(k1 * a1 * a2 + k2 * a1 + k3 * a2 + k4, 0.0, 1.0)
+                if na <= 1e-6 {
+                    0u32
+                } else {
+                    let r1 = s1[i].to_f64() / 255.0; let r2 = s2[i].to_f64() / 255.0
+                    let g1 = s1[i + 1].to_f64() / 255.0; let g2 = s2[i + 1].to_f64() / 255.0
+                    let b1 = s1[i + 2].to_f64() / 255.0; let b2 = s2[i + 2].to_f64() / 255.0
+                    let nr = clamp_f64(k1 * r1 * r2 + k2 * r1 + k3 * r2 + k4, 0.0, na)
+                    let ng = clamp_f64(k1 * g1 * g2 + k2 * g1 + k3 * g2 + k4, 0.0, na)
+                    let nb = clamp_f64(k1 * b1 * b2 + k2 * b1 + k3 * b2 + k4, 0.0, na)
+                    (nr * 255.0 + 0.5).to_u32() |
+                    ((ng * 255.0 + 0.5).to_u32() << 8u32) |
+                    ((nb * 255.0 + 0.5).to_u32() << 16u32) |
+                    ((na * 255.0 + 0.5).to_u32() << 24u32)
+                }
+            }
+        }
+        std.bytes.store_u32_le_slice(mut dst, i, res)
+        i += 4
+    }
+}
+
+@inline
+priv fn blend_sep_channel(mode: FilterBlendMode, s: f64, d: f64) -> f64 {
+    match mode {
+        .Normal => s
+        .Multiply => s * d
+        .Screen => s + d - s * d
+        .Darken => if s < d { s } else { d }
+        .Lighten => if s > d { s } else { d }
+        .Overlay => if d < 0.5 { 2.0 * s * d } else { 1.0 - 2.0 * (1.0 - s) * (1.0 - d) }
+        .ColorDodge => if d <= 0.0 { 0.0 } else if s >= 1.0 { 1.0 } else { std.f64.min(1.0, d / (1.0 - s)) }
+        .ColorBurn => if d >= 1.0 { 1.0 } else if s <= 0.0 { 0.0 } else { 1.0 - std.f64.min(1.0, (1.0 - d) / s) }
+        .HardLight => if s < 0.5 { 2.0 * s * d } else { 1.0 - 2.0 * (1.0 - s) * (1.0 - d) }
+        .SoftLight => {
+            if s <= 0.5 {
+                d - (1.0 - 2.0 * s) * d * (1.0 - d)
+            } else {
+                let g = if d <= 0.25 { ((16.0 * d - 12.0) * d + 4.0) * d } else { std.f64.sqrt(d) }
+                d + (2.0 * s - 1.0) * (g - d)
+            }
+        }
+        .Difference => std.f64.abs(d - s)
+        .Exclusion => d + s - 2.0 * d * s
+        _ => s
+    }
+}
+
+priv fn hsl_lum(r: f64, g: f64, b: f64) -> f64 { 0.3 * r + 0.59 * g + 0.11 * b }
+
+priv fn hsl_sat(r: f64, g: f64, b: f64) -> f64 {
+    std.f64.max(r, std.f64.max(g, b)) - std.f64.min(r, std.f64.min(g, b))
+}
+
+priv fn hsl_clip_color(r_in: f64, g_in: f64, b_in: f64) -> (f64, f64, f64) {
+    let l = hsl_lum(r_in, g_in, b_in)
+    let n = std.f64.min(r_in, std.f64.min(g_in, b_in))
+    let x = std.f64.max(r_in, std.f64.max(g_in, b_in))
+    let r = r_in; let g = g_in; let b = b_in
+    if n < 0.0 && l != n {
+        let f = l / (l - n)
+        r = l + (r - l) * f
+        g = l + (g - l) * f
+        b = l + (b - l) * f
+    }
+    if x > 1.0 && x != l {
+        let f = (1.0 - l) / (x - l)
+        r = l + (r - l) * f
+        g = l + (g - l) * f
+        b = l + (b - l) * f
+    }
+    (clamp_f64(r, 0.0, 1.0), clamp_f64(g, 0.0, 1.0), clamp_f64(b, 0.0, 1.0))
+}
+
+priv fn hsl_set_lum(r: f64, g: f64, b: f64, l: f64) -> (f64, f64, f64) {
+    let d = l - hsl_lum(r, g, b)
+    hsl_clip_color(r + d, g + d, b + d)
+}
+
+priv fn hsl_set_sat(r_in: f64, g_in: f64, b_in: f64, s: f64) -> (f64, f64, f64) {
+    let c = [r_in, g_in, b_in]
+    // Order indices so c[lo] <= c[mid] <= c[hi]
+    let lo: u64 = 0; let mid: u64 = 1; let hi: u64 = 2
+    if c[lo] > c[mid] { let t = lo; lo = mid; mid = t }
+    if c[mid] > c[hi] { let t = mid; mid = hi; hi = t }
+    if c[lo] > c[mid] { let t = lo; lo = mid; mid = t }
+    if c[hi] > c[lo] {
+        c[mid] = ((c[mid] - c[lo]) * s) / (c[hi] - c[lo])
+        c[hi] = s
+    } else {
+        c[mid] = 0.0
+        c[hi] = 0.0
+    }
+    c[lo] = 0.0
+    (c[0], c[1], c[2])
+}
+
+priv fn filter_blend_into(src: FilterImg, dst_img: FilterImg, mode: FilterBlendMode, mut out_px: Vec<u8>) {
+    if mode is .Normal {
+        filter_composite_into(src, dst_img, .Over, 0.0, 0.0, 0.0, 0.0, mut out_px)
+        return
+    }
+    let sv = src.pixels.view_of()
+    let dv = dst_img.pixels.view_of()
+    let ov = out_px.slice_mut(0, out_px.len())
+    let is_nonsep = mode is .Hue || mode is .Saturation || mode is .Color || mode is .Luminosity
+    let i: u64 = 0
+    while i + 4 <= ov.len {
+        let sp = std.bytes.load_u32_le(sv, i)
+        let dp = std.bytes.load_u32_le(dv, i)
+        if sp == 0u32 {
+            std.bytes.store_u32_le_slice(mut ov, i, dp)
+        } else if dp == 0u32 {
+            std.bytes.store_u32_le_slice(mut ov, i, sp)
+        } else {
+            let sa = sv[i + 3].to_f64() / 255.0
+            let da = dv[i + 3].to_f64() / 255.0
+            let csr = sv[i].to_f64() / 255.0
+            let csg = sv[i + 1].to_f64() / 255.0
+            let csb = sv[i + 2].to_f64() / 255.0
+            let cdr = dv[i].to_f64() / 255.0
+            let cdg = dv[i + 1].to_f64() / 255.0
+            let cdb = dv[i + 2].to_f64() / 255.0
+            let sr = if sa > 0.0 { clamp_f64(csr / sa, 0.0, 1.0) } else { 0.0 }
+            let sg = if sa > 0.0 { clamp_f64(csg / sa, 0.0, 1.0) } else { 0.0 }
+            let sb = if sa > 0.0 { clamp_f64(csb / sa, 0.0, 1.0) } else { 0.0 }
+            let dr = if da > 0.0 { clamp_f64(cdr / da, 0.0, 1.0) } else { 0.0 }
+            let dg = if da > 0.0 { clamp_f64(cdg / da, 0.0, 1.0) } else { 0.0 }
+            let db = if da > 0.0 { clamp_f64(cdb / da, 0.0, 1.0) } else { 0.0 }
+            let (br, bg, bb): (f64, f64, f64) = if !is_nonsep {
+                (blend_sep_channel(mode, sr, dr),
+                 blend_sep_channel(mode, sg, dg),
+                 blend_sep_channel(mode, sb, db))
+            } else {
+                match mode {
+                    .Hue => {
+                        let (tr, tg, tb) = hsl_set_sat(sr, sg, sb, hsl_sat(dr, dg, db))
+                        hsl_set_lum(tr, tg, tb, hsl_lum(dr, dg, db))
+                    }
+                    .Saturation => {
+                        let (tr, tg, tb) = hsl_set_sat(dr, dg, db, hsl_sat(sr, sg, sb))
+                        hsl_set_lum(tr, tg, tb, hsl_lum(dr, dg, db))
+                    }
+                    .Color => hsl_set_lum(sr, sg, sb, hsl_lum(dr, dg, db))
+                    .Luminosity => hsl_set_lum(dr, dg, db, hsl_lum(sr, sg, sb))
+                    _ => (sr, sg, sb)
+                }
+            }
+            let sada = sa * da
+            let inv_da = 1.0 - da
+            let inv_sa = 1.0 - sa
+            let oa = clamp_f64(sa + da - sada, 0.0, 1.0)
+            let or_ = clamp_f64(inv_da * csr + inv_sa * cdr + sada * br, 0.0, oa)
+            let og_ = clamp_f64(inv_da * csg + inv_sa * cdg + sada * bg, 0.0, oa)
+            let ob_ = clamp_f64(inv_da * csb + inv_sa * cdb + sada * bb, 0.0, oa)
+            ov[i] = (or_ * 255.0 + 0.5).to_u8()
+            ov[i + 1] = (og_ * 255.0 + 0.5).to_u8()
+            ov[i + 2] = (ob_ * 255.0 + 0.5).to_u8()
+            ov[i + 3] = (oa * 255.0 + 0.5).to_u8()
+        }
+        i += 4
+    }
+}
+
+priv fn filter_blend(src: FilterImg, dst_img: FilterImg, mode: FilterBlendMode) -> FilterImg {
+    let out = filter_img_new(src.w, src.h, src.ci)
+    filter_blend_into(src, dst_img, mode, mut out.pixels)
+    out
+}
+
+priv fn filter_extract_alpha_into(src: FilterImg, mut out_px: Vec<u8>) {
+    let sv = src.pixels.view_of()
+    let dv = out_px.slice_mut(0, out_px.len())
+    let i: u64 = 0
+    while i + 4 <= dv.len {
+        let a = sv[i + 3].to_u32()
+        std.bytes.store_u32_le_slice(mut dv, i, a << 24u32)
+        i += 4
+    }
+}
+
+priv fn filter_apply_subregion(mut img: FilterImg, x0: u64, y0: u64, x1: u64, y1: u64) {
+    let w = img.w; let h = img.h
+    if x0 == 0 && y0 == 0 && x1 >= w && y1 >= h { return }
+    let stride = w * 4
+    let px = img.pixels.slice_mut(0, img.pixels.len())
+    for y in 0..h {
+        let row = y * stride
+        if y < y0 || y >= y1 {
+            for k in row..row + stride { px[k] = 0u8 }
+        } else {
+            if x0 > 0 {
+                let lim = std.num.min(x0, w) * 4
+                for k in row..row + lim { px[k] = 0u8 }
+            }
+            if x1 < w {
+                let st = x1 * 4
+                for k in row + st..row + stride { px[k] = 0u8 }
+            }
+        }
+    }
+}
+
+priv fn resolve_filter_dim(d: FilterDim, units: GradUnits, origin: f64, span: f64, ref_len: f64) -> f64 {
+    match units {
+        .ObjectBoundingBox => origin + d.val * span
+        .UserSpaceOnUse => if d.is_pct { d.val * ref_len } else { d.val }
+    }
+}
+
+priv fn resolve_filter_size(d: FilterDim, units: GradUnits, span: f64, ref_len: f64) -> f64 {
+    match units {
+        .ObjectBoundingBox => d.val * span
+        .UserSpaceOnUse => if d.is_pct { d.val * ref_len } else { d.val }
+    }
+}
+
+/// Per-filter buffer pool enforcing exact live-memory, cumulative-allocation, and
+/// idle-pool-eviction bounds across every working buffer in `apply_filter_to_layer`.
+priv struct FilterBufPool {
+    priv free: Vec<Vec<u8>>,
+    priv region_bytes: u64,
+    priv live_bufs: u64,
+    priv live_limit: u64,
+}
+
+priv fn fb_take(mut pool: FilterBufPool, mut ctx: Context, zero: bool) -> Option<Vec<u8>> {
+    let fn_len = pool.free.len()
+    if fn_len > 0 {
+        let buf = std.mem.replace(mut pool.free[fn_len - 1], Vec.with_capacity<u8>(0))
+        pool.free.truncate(fn_len - 1)
+        if zero {
+            let s = buf.slice_mut(0, buf.len())
+            let i: u64 = 0
+            while i + 4 <= s.len {
+                std.bytes.store_u32_le_slice(mut s, i, 0u32)
+                i += 4
+            }
+        }
+        return .Some(move buf)
+    }
+    let rb = pool.region_bytes
+    if ctx.layer_bytes > pool.live_limit { return .None }
+    let avail_live = pool.live_limit - ctx.layer_bytes
+    let next_live = pool.live_bufs.saturating_add(1u64).saturating_mul(rb)
+    if next_live > avail_live { return .None }
+    if ctx.layer_alloc_bytes > MAX_RENDER_LAYER_ALLOC_BYTES ||
+       rb > MAX_RENDER_LAYER_ALLOC_BYTES - ctx.layer_alloc_bytes {
+        return .None
+    }
+    evict_pools_for(next_live, pool.live_limit, mut ctx)
+    let buf = Vec.filled<u8>(rb, 0u8)
+    pool.live_bufs += 1
+    ctx.layer_alloc_bytes += rb
+    .Some(move buf)
+}
+
+priv fn fb_put(mut pool: FilterBufPool, move buf: Vec<u8>) {
+    if buf.len() == pool.region_bytes && pool.free.len() < 4 {
+        pool.free.push(move buf)
+    } else if pool.live_bufs > 0 && buf.len() == pool.region_bytes {
+        pool.live_bufs -= 1
+    }
+}
+
+priv fn fb_clone_img(src: FilterImg, mut pool: FilterBufPool, mut ctx: Context) -> Option<FilterImg> {
+    let .Some(buf) = fb_take(mut pool, mut ctx, false) else { return .None }
+    let _ = std.slice.copy_bytes(mut buf.slice_mut(0, buf.len()), src.pixels.view_of())
+    .Some(FilterImg { w: src.w, h: src.h, ci: src.ci, pixels: move buf })
+}
+
+priv fn fb_new_img(w: u64, h: u64, ci: ColorInterp, zero: bool, mut pool: FilterBufPool, mut ctx: Context) -> Option<FilterImg> {
+    let .Some(buf) = fb_take(mut pool, mut ctx, zero) else { return .None }
+    .Some(FilterImg { w, h, ci, pixels: move buf })
+}
+
+priv fn filter_result_used_from(doc: [u8], prims: [FilterPrim], from_idx: u64, name: Span) -> bool {
+    if name.is_empty() { return false }
+    for i in from_idx..prims.len {
+        let p = prims[i]
+        if !p.in1.is_empty() && spans_eq(doc, p.in1, name) { return true }
+        if !p.in2.is_empty() && spans_eq(doc, p.in2, name) { return true }
+        for mi in 0..p.merge_ins.len() {
+            let ms = p.merge_ins[mi]
+            if !ms.is_empty() && spans_eq(doc, ms, name) { return true }
+        }
+    }
+    false
+}
+
+priv fn resolve_filter_input_pooled(
+    doc: [u8], name: Span,
+    src_graphic: FilterImg,
+    prev_opt: Option<FilterImg>,
+    named_keys: [Span], named_imgs: [FilterImg],
+    target_ci: ColorInterp,
+    mut pool: FilterBufPool, mut ctx: Context,
+) -> Option<FilterImg> {
+    let base_opt: Option<FilterImg> = if name.is_empty() {
+        match prev_opt {
+            .Some(prev) => fb_clone_img(prev, mut pool, mut ctx)
+            .None => fb_clone_img(src_graphic, mut pool, mut ctx)
+        }
+    } else if span_eq(doc, name, "SourceGraphic") {
+        fb_clone_img(src_graphic, mut pool, mut ctx)
+    } else if span_eq(doc, name, "SourceAlpha") {
+        let .Some(buf) = fb_take(mut pool, mut ctx, false) else { return .None }
+        filter_extract_alpha_into(src_graphic, mut buf)
+        return .Some(FilterImg { w: src_graphic.w, h: src_graphic.h, ci: target_ci, pixels: move buf })
+    } else {
+        // Search backwards so later primitives overwriting the same `result` name win.
+        let found: Option<u64> = .None
+        let k = named_keys.len
+        while k > 0 {
+            k -= 1
+            if !named_imgs[k].pixels.is_empty() && spans_eq(doc, named_keys[k], name) {
+                found = .Some(k)
+                break
+            }
+        }
+        match found {
+            .Some(idx) => fb_clone_img(named_imgs[idx], mut pool, mut ctx)
+            .None => match prev_opt {
+                .Some(prev) => fb_clone_img(prev, mut pool, mut ctx)
+                .None => fb_clone_img(src_graphic, mut pool, mut ctx)
+            }
+        }
+    }
+    let .Some(base) = base_opt else { return .None }
+    filter_convert_cs(mut base, target_ci)
+    .Some(move base)
+}
+
+/// Applies `fdef` to the premultiplied RGBA8 pixels of `layer` in place, writing the filtered
+/// output back into the tight device-pixel filter region (intersected with `clip_rect`) and
+/// clearing pixels outside it. Leaves `layer` unfiltered if the filter exceeds limits or
+/// contains only unsupported primitives (B9).
+priv fn apply_filter_to_layer(
+    doc: [u8], fdef: FilterDef, bbox: BBox, ctm: Transform, ref_w: f64, ref_h: f64,
+    clip_rect: ClipRect,
+    mut layer: Canvas, mut dirty_min: u64, mut dirty_max: u64, mut ctx: Context,
+) {
+    if !fdef.valid || fdef.over_limit || fdef.prims.len() > MAX_FILTER_PRIMITIVES {
+        return
+    }
+    if fdef.prims.is_empty() {
+        // B9: a filter with only unsupported primitives leaves the element unfiltered;
+        // an explicitly empty `<filter/>` produces transparent output per SVG 1.1.
+        if fdef.has_unsupported { return }
+        if dirty_min < dirty_max { canvas_clear_rows(mut layer, dirty_min, dirty_max, 0u32) }
+        dirty_min = layer.height; dirty_max = 0
+        return
+    }
+    if ctx.filter_ops >= MAX_FILTER_OPS || ctx.layer_work_bytes >= MAX_RENDER_LAYER_WORK_BYTES {
+        return
+    }
+    ctx.filter_ops += 1
+    let cw = layer.width
+    let ch = layer.height
+    if cw == 0 || ch == 0 { return }
+
+    // Resolve filter region in user coordinates.
+    let (bw, bh, bx, by): (f64, f64, f64, f64) = if bbox.valid {
+        (bbox.max_x - bbox.min_x, bbox.max_y - bbox.min_y, bbox.min_x, bbox.min_y)
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    }
+    if fdef.filter_units is .ObjectBoundingBox && (!bbox.valid || !(bw > 0.0) || !(bh > 0.0)) {
+        if dirty_min < dirty_max { canvas_clear_rows(mut layer, dirty_min, dirty_max, 0u32) }
+        dirty_min = ch; dirty_max = 0
+        return
+    }
+    let rx = resolve_filter_dim(fdef.x, fdef.filter_units, bx, bw, ref_w)
+    let ry = resolve_filter_dim(fdef.y, fdef.filter_units, by, bh, ref_h)
+    let rw = resolve_filter_size(fdef.w, fdef.filter_units, bw, ref_w)
+    let rh = resolve_filter_size(fdef.h, fdef.filter_units, bh, ref_h)
+    if !rx.is_finite() || !ry.is_finite() || !rw.is_finite() || !rh.is_finite() || rw <= 0.0 || rh <= 0.0 {
+        if dirty_min < dirty_max { canvas_clear_rows(mut layer, dirty_min, dirty_max, 0u32) }
+        dirty_min = ch; dirty_max = 0
+        return
+    }
+    // Project 4 filter region corners through CTM into device space and intersect with canvas and `clip_rect`.
+    let p0 = ctm.apply(rx, ry)
+    let p1 = ctm.apply(rx + rw, ry)
+    let p2 = ctm.apply(rx, ry + rh)
+    let p3 = ctm.apply(rx + rw, ry + rh)
+    if !p0.x.is_finite() || !p0.y.is_finite() || !p1.x.is_finite() || !p1.y.is_finite() ||
+       !p2.x.is_finite() || !p2.y.is_finite() || !p3.x.is_finite() || !p3.y.is_finite() {
+        return
+    }
+    let min_x = fmin_fin(fmin_fin(p0.x, p1.x), fmin_fin(p2.x, p3.x))
+    let max_x = fmax_fin(fmax_fin(p0.x, p1.x), fmax_fin(p2.x, p3.x))
+    let min_y = fmin_fin(fmin_fin(p0.y, p1.y), fmin_fin(p2.y, p3.y))
+    let max_y = fmax_fin(fmax_fin(p0.y, p1.y), fmax_fin(p2.y, p3.y))
+    let fx0 = std.num.max(clamp_clip_lo(min_x, cw), std.num.min(clip_rect.x0, cw))
+    let fy0 = std.num.max(clamp_clip_lo(min_y, ch), std.num.min(clip_rect.y0, ch))
+    let fx1 = std.num.min(clamp_clip_hi(max_x, cw), std.num.min(clip_rect.x1, cw))
+    let fy1 = std.num.min(clamp_clip_hi(max_y, ch), std.num.min(clip_rect.y1, ch))
+    if fx0 >= fx1 || fy0 >= fy1 {
+        if dirty_min < dirty_max { canvas_clear_rows(mut layer, dirty_min, dirty_max, 0u32) }
+        dirty_min = ch; dirty_max = 0
+        return
+    }
+    let fw = fx1 - fx0
+    let fh = fy1 - fy0
+    if fw > MAX_CANVAS_DIM || fh > MAX_CANVAS_DIM || fh > MAX_FILTER_REGION_BYTES / 4u64 ||
+       fw > (MAX_FILTER_REGION_BYTES / 4u64) / fh {
+        return
+    }
+    let region_bytes = fw * fh * 4u64
+    let live_limit = fx_live_limit(ctx)
+    let pool = FilterBufPool {
+        free: Vec.with_capacity<Vec<u8>>(4),
+        region_bytes,
+        live_bufs: 0,
+        live_limit,
+    }
+    let .Some(src_graphic) = fb_new_img(fw, fh, .Srgb, false, mut pool, mut ctx) else { return }
+
+    // Extract SourceGraphic crop [fx0..fx1, fy0..fy1) from `layer`.
+    let layer_stride = cw * 4
+    let crop_stride = fw * 4
+    let lv = layer.pixels.view_of()
+    let sv = src_graphic.pixels.slice_mut(0, src_graphic.pixels.len())
+    for y in 0..fh {
+        let lo = (fy0 + y) * layer_stride + fx0 * 4
+        let so = y * crop_stride
+        let _ = std.slice.copy_bytes(mut sv[so..so + crop_stride], lv[lo..lo + crop_stride])
+    }
+
+    // Scale factors from primitive units -> device pixels (matches `resvg` `Transform::get_scale`).
+    let ctm_sx = std.f64.sqrt(ctm.a * ctm.a + ctm.b * ctm.b)
+    let ctm_sy = std.f64.sqrt(ctm.c * ctm.c + ctm.d * ctm.d)
+    if !ctm_sx.is_finite() { ctm_sx = 1.0 }
+    if !ctm_sy.is_finite() { ctm_sy = 1.0 }
+    let prim_sx = match fdef.prim_units {
+        .ObjectBoundingBox => bw * ctm_sx
+        .UserSpaceOnUse => ctm_sx
+    }
+    let prim_sy = match fdef.prim_units {
+        .ObjectBoundingBox => bh * ctm_sy
+        .UserSpaceOnUse => ctm_sy
+    }
+
+    let named_keys: Vec<Span> = []
+    let named_imgs: Vec<FilterImg> = []
+    let prev_opt: Option<FilterImg> = .None
+    let prims = fdef.prims.view_of()
+    let prim_count = prims.len
+    let work_step = std.num.max(region_bytes, MIN_LAYER_WORK_BYTES)
+
+    for pi in 0..prim_count {
+        if ctx.layer_work_bytes >= MAX_RENDER_LAYER_WORK_BYTES { return }
+        ctx.layer_work_bytes = ctx.layer_work_bytes.saturating_add(work_step)
+        let p = prims[pi]
+        let out_img: FilterImg = match p.kind {
+            .GaussianBlur => {
+                let .Some(img) = resolve_filter_input_pooled(
+                    doc, p.in1, src_graphic, prev_opt,
+                    named_keys.view_of(), named_imgs.view_of(), p.color_interp,
+                    mut pool, mut ctx,
+                ) else { return }
+                let bsx = clamp_f64(p.sx * prim_sx, 0.0, MAX_BLUR_SIGMA)
+                let bsy = clamp_f64(p.sy * prim_sy, 0.0, MAX_BLUR_SIGMA)
+                if bsx > 1e-4 || bsy > 1e-4 {
+                    let .Some(tmp) = fb_take(mut pool, mut ctx, false) else { return }
+                    filter_gaussian_blur_with_tmp(mut img, bsx, bsy, mut tmp)
+                    fb_put(mut pool, move tmp)
+                }
+                move img
+            }
+            .Offset => {
+                let .Some(img) = resolve_filter_input_pooled(
+                    doc, p.in1, src_graphic, prev_opt,
+                    named_keys.view_of(), named_imgs.view_of(), p.color_interp,
+                    mut pool, mut ctx,
+                ) else { return }
+                let dx_px = clamp_filter_offset_px(p.dx * prim_sx, fw)
+                let dy_px = clamp_filter_offset_px(p.dy * prim_sy, fh)
+                let .Some(out_px) = fb_take(mut pool, mut ctx, true) else { return }
+                filter_offset_into(img, dx_px, dy_px, mut out_px)
+                fb_put(mut pool, move img.pixels)
+                FilterImg { w: fw, h: fh, ci: p.color_interp, pixels: move out_px }
+            }
+            .Flood => {
+                let .Some(out_px) = fb_take(mut pool, mut ctx, false) else { return }
+                filter_flood_into(mut out_px, p.color_interp, p.flood_color, p.flood_opacity)
+                FilterImg { w: fw, h: fh, ci: p.color_interp, pixels: move out_px }
+            }
+            .DropShadow => {
+                let .Some(orig) = resolve_filter_input_pooled(
+                    doc, p.in1, src_graphic, prev_opt,
+                    named_keys.view_of(), named_imgs.view_of(), p.color_interp,
+                    mut pool, mut ctx,
+                ) else { return }
+                let .Some(alpha_px) = fb_take(mut pool, mut ctx, false) else { return }
+                filter_extract_alpha_into(orig, mut alpha_px)
+                let alpha_img = FilterImg { w: fw, h: fh, ci: p.color_interp, pixels: move alpha_px }
+                let bsx = clamp_f64(p.sx * prim_sx, 0.0, MAX_BLUR_SIGMA)
+                let bsy = clamp_f64(p.sy * prim_sy, 0.0, MAX_BLUR_SIGMA)
+                if bsx > 1e-4 || bsy > 1e-4 {
+                    let .Some(tmp) = fb_take(mut pool, mut ctx, false) else { return }
+                    filter_gaussian_blur_with_tmp(mut alpha_img, bsx, bsy, mut tmp)
+                    fb_put(mut pool, move tmp)
+                }
+                let dx_px = clamp_filter_offset_px(p.dx * prim_sx, fw)
+                let dy_px = clamp_filter_offset_px(p.dy * prim_sy, fh)
+                let .Some(sh_px) = fb_take(mut pool, mut ctx, true) else { return }
+                filter_offset_into(alpha_img, dx_px, dy_px, mut sh_px)
+                fb_put(mut pool, move alpha_img.pixels)
+                let shifted = FilterImg { w: fw, h: fh, ci: p.color_interp, pixels: move sh_px }
+                let fc = if p.color_interp is .LinearRgb {
+                    Rgba8 {
+                        r: SRGB_TO_LINEAR_LUT[p.flood_color.r.to_u64()],
+                        g: SRGB_TO_LINEAR_LUT[p.flood_color.g.to_u64()],
+                        b: SRGB_TO_LINEAR_LUT[p.flood_color.b.to_u64()],
+                        a: p.flood_color.a,
+                    }
+                } else {
+                    p.flood_color
+                }
+                let fop = clamp_f64(p.flood_opacity, 0.0, 1.0) * (fc.a.to_f64() / 255.0)
+                let sp = shifted.pixels.slice_mut(0, shifted.pixels.len())
+                let j: u64 = 0
+                while j + 4 <= sp.len {
+                    let ba = sp[j + 3].to_u32()
+                    if ba != 0u32 {
+                        let sa = (ba.to_f64() * fop + 0.5).to_u32()
+                        let clamped_a = std.num.min(sa, 255u32)
+                        sp[j] = div255(fc.r.to_u32() * clamped_a).to_u8()
+                        sp[j + 1] = div255(fc.g.to_u32() * clamped_a).to_u8()
+                        sp[j + 2] = div255(fc.b.to_u32() * clamped_a).to_u8()
+                        sp[j + 3] = clamped_a.to_u8()
+                    }
+                    j += 4
+                }
+                filter_composite_over_into(mut shifted, orig)
+                fb_put(mut pool, move orig.pixels)
+                move shifted
+            }
+            .ColorMatrix => {
+                let .Some(img) = resolve_filter_input_pooled(
+                    doc, p.in1, src_graphic, prev_opt,
+                    named_keys.view_of(), named_imgs.view_of(), p.color_interp,
+                    mut pool, mut ctx,
+                ) else { return }
+                filter_color_matrix(mut img, p.cm_kind, p.cm_scalar, p.cm_matrix)
+                move img
+            }
+            .Composite => {
+                let .Some(img1) = resolve_filter_input_pooled(
+                    doc, p.in1, src_graphic, prev_opt,
+                    named_keys.view_of(), named_imgs.view_of(), p.color_interp,
+                    mut pool, mut ctx,
+                ) else { return }
+                let .Some(img2) = resolve_filter_input_pooled(
+                    doc, p.in2, src_graphic, prev_opt,
+                    named_keys.view_of(), named_imgs.view_of(), p.color_interp,
+                    mut pool, mut ctx,
+                ) else { return }
+                if p.comp_op is .Over {
+                    filter_composite_over_into(mut img2, img1)
+                    fb_put(mut pool, move img1.pixels)
+                    move img2
+                } else {
+                    let .Some(out_px) = fb_take(mut pool, mut ctx, false) else { return }
+                    filter_composite_into(img1, img2, p.comp_op, p.k1, p.k2, p.k3, p.k4, mut out_px)
+                    fb_put(mut pool, move img1.pixels)
+                    fb_put(mut pool, move img2.pixels)
+                    FilterImg { w: fw, h: fh, ci: p.color_interp, pixels: move out_px }
+                }
+            }
+            .Merge => {
+                let .Some(acc) = fb_new_img(fw, fh, p.color_interp, true, mut pool, mut ctx) else { return }
+                let mcnt = std.num.min(p.merge_ins.len(), MAX_FILTER_MERGE_NODES)
+                for mi in 0..mcnt {
+                    if mi > 0 {
+                        if ctx.layer_work_bytes >= MAX_RENDER_LAYER_WORK_BYTES { return }
+                        ctx.layer_work_bytes = ctx.layer_work_bytes.saturating_add(work_step)
+                    }
+                    let .Some(node_img) = resolve_filter_input_pooled(
+                        doc, p.merge_ins[mi], src_graphic, prev_opt,
+                        named_keys.view_of(), named_imgs.view_of(), p.color_interp,
+                        mut pool, mut ctx,
+                    ) else { return }
+                    filter_composite_over_into(mut acc, node_img)
+                    fb_put(mut pool, move node_img.pixels)
+                }
+                move acc
+            }
+            .Blend => {
+                let .Some(img1) = resolve_filter_input_pooled(
+                    doc, p.in1, src_graphic, prev_opt,
+                    named_keys.view_of(), named_imgs.view_of(), p.color_interp,
+                    mut pool, mut ctx,
+                ) else { return }
+                let .Some(img2) = resolve_filter_input_pooled(
+                    doc, p.in2, src_graphic, prev_opt,
+                    named_keys.view_of(), named_imgs.view_of(), p.color_interp,
+                    mut pool, mut ctx,
+                ) else { return }
+                if p.blend_mode is .Normal {
+                    filter_composite_over_into(mut img2, img1)
+                    fb_put(mut pool, move img1.pixels)
+                    move img2
+                } else {
+                    let .Some(out_px) = fb_take(mut pool, mut ctx, false) else { return }
+                    filter_blend_into(img1, img2, p.blend_mode, mut out_px)
+                    fb_put(mut pool, move img1.pixels)
+                    fb_put(mut pool, move img2.pixels)
+                    FilterImg { w: fw, h: fh, ci: p.color_interp, pixels: move out_px }
+                }
+            }
+        }
+        // Release previous result buffer before storing the new one.
+        if prev_opt is .Some(old_prev) {
+            fb_put(mut pool, move old_prev.pixels)
+            prev_opt = .None
+        }
+        // Release any named results no longer referenced by later primitives.
+        for nk in 0..named_keys.len() {
+            if !named_imgs[nk].pixels.is_empty() &&
+               !filter_result_used_from(doc, prims, pi + 1, named_keys[nk]) {
+                let dead = std.mem.replace(mut named_imgs[nk].pixels, Vec.with_capacity<u8>(0))
+                fb_put(mut pool, move dead)
+            }
+        }
+        // Apply optional primitive subregion clip.
+        if p.x.set || p.y.set || p.w.set || p.h.set {
+            let px0_u = if p.x.set { resolve_filter_dim(p.x, fdef.prim_units, bx, bw, ref_w) } else { rx }
+            let py0_u = if p.y.set { resolve_filter_dim(p.y, fdef.prim_units, by, bh, ref_h) } else { ry }
+            let pw_u = if p.w.set { resolve_filter_size(p.w, fdef.prim_units, bw, ref_w) } else { rw }
+            let ph_u = if p.h.set { resolve_filter_size(p.h, fdef.prim_units, bh, ref_h) } else { rh }
+            if !px0_u.is_finite() || !py0_u.is_finite() || !pw_u.is_finite() || !ph_u.is_finite() ||
+               pw_u <= 0.0 || ph_u <= 0.0 {
+                filter_apply_subregion(mut out_img, 0, 0, 0, 0)
+            } else {
+                let q0 = ctm.apply(px0_u, py0_u)
+                let q1 = ctm.apply(px0_u + pw_u, py0_u)
+                let q2 = ctm.apply(px0_u, py0_u + ph_u)
+                let q3 = ctm.apply(px0_u + pw_u, py0_u + ph_u)
+                if q0.x.is_finite() && q0.y.is_finite() && q1.x.is_finite() && q1.y.is_finite() &&
+                   q2.x.is_finite() && q2.y.is_finite() && q3.x.is_finite() && q3.y.is_finite() {
+                    let qmin_x = fmin_fin(fmin_fin(q0.x, q1.x), fmin_fin(q2.x, q3.x))
+                    let qmax_x = fmax_fin(fmax_fin(q0.x, q1.x), fmax_fin(q2.x, q3.x))
+                    let qmin_y = fmin_fin(fmin_fin(q0.y, q1.y), fmin_fin(q2.y, q3.y))
+                    let qmax_y = fmax_fin(fmax_fin(q0.y, q1.y), fmax_fin(q2.y, q3.y))
+                    let sx0 = clamp_clip_lo(qmin_x - fx0.to_f64(), fw)
+                    let sy0 = clamp_clip_lo(qmin_y - fy0.to_f64(), fh)
+                    let sx1 = clamp_clip_hi(qmax_x - fx0.to_f64(), fw)
+                    let sy1 = clamp_clip_hi(qmax_y - fy0.to_f64(), fh)
+                    filter_apply_subregion(mut out_img, sx0, sy0, sx1, sy1)
+                }
+            }
+        }
+        if !p.result.is_empty() && filter_result_used_from(doc, prims, pi + 1, p.result) {
+            let .Some(saved_img) = fb_clone_img(out_img, mut pool, mut ctx) else { return }
+            let existing: Option<u64> = for nk in 0..named_keys.len() {
+                if spans_eq(doc, named_keys[nk], p.result) { break .Some(nk) }
+            } else { .None }
+            match existing {
+                .Some(nk) => {
+                    let old = std.mem.replace(mut named_imgs[nk], move saved_img)
+                    if !old.pixels.is_empty() { fb_put(mut pool, move old.pixels) }
+                }
+                .None => {
+                    if named_imgs.len() < MAX_FILTER_PRIMITIVES {
+                        named_keys.push(p.result)
+                        named_imgs.push(move saved_img)
+                    } else {
+                        return
+                    }
+                }
+            }
+        }
+        prev_opt = .Some(move out_img)
+    }
+
+    // Clear old dirty rows of `layer`, convert final result back to sRGB, and copy into filter region.
+    if dirty_min < dirty_max {
+        canvas_clear_rows(mut layer, dirty_min, dirty_max, 0u32)
+    }
+    if prev_opt is .Some(final_img) {
+        filter_convert_cs(mut final_img, .Srgb)
+        let fv = final_img.pixels.view_of()
+        let dst = layer.pixels.slice_mut(0, layer.pixels.len())
+        for y in 0..fh {
+            let lo = (fy0 + y) * layer_stride + fx0 * 4
+            let so = y * crop_stride
+            let _ = std.slice.copy_bytes(mut dst[lo..lo + crop_stride], fv[so..so + crop_stride])
+        }
+        dirty_min = fy0
+        dirty_max = fy1
+    } else {
+        dirty_min = ch
+        dirty_max = 0
+    }
+}
+
+test "filter primitives: blur, offset, flood, color matrix, composite, blend, huge radius bound" {
+    let img = filter_img_new(32, 32, .Srgb)
+    let px = img.pixels.slice_mut(0, img.pixels.len())
+    for y in 8u64..24u64 {
+        for x in 8u64..24u64 {
+            let o = (y * 32 + x) * 4
+            px[o] = 255u8; px[o + 1] = 0u8; px[o + 2] = 0u8; px[o + 3] = 255u8
+        }
+    }
+    let blurred = filter_img_clone(img)
+    filter_gaussian_blur(mut blurred, 3.0, 3.0)
+    // Blur spreads red outside the original [8..24) box
+    assert blurred.pixels[(16 * 32 + 6) * 4 + 3] > 20u8
+    // Huge radius clamps cleanly and completes fast
+    let huge = filter_img_clone(img)
+    filter_gaussian_blur(mut huge, 999999.0, 999999.0)
+    assert huge.w == 32 && huge.h == 32
+
+    // Offset shifts pixels by (+4, +2), and extreme i64::MAX / i64::MIN offsets never overflow (B2).
+    let off = filter_offset(img, 4, 2)
+    assert off.pixels[(10 * 32 + 12) * 4] == 255u8
+    assert off.pixels[(8 * 32 + 8) * 4 + 3] == 0u8
+    let off_max = filter_offset(img, std.i64.MAX, std.i64.MIN)
+    assert off_max.pixels[(16 * 32 + 16) * 4 + 3] == 0u8
+    assert clamp_filter_offset_px(1e30, 32) == 32i64
+    assert clamp_filter_offset_px(-1e30, 32) == -32i64
+    assert clamp_filter_offset_px(std.f64.NAN, 32) == 0i64
+
+    // Flood fills with solid color
+    let fl = filter_flood(16, 16, .Srgb, rgba(0, 200, 100, 255), 0.5)
+    assert fl.pixels[3] == 128u8 && fl.pixels[1] == 100u8
+
+    // ColorMatrix saturate(0) turns pure red gray
+    let gray = filter_img_clone(img)
+    let id_m = [0.0f64; 20]
+    filter_color_matrix(mut gray, .Saturate, 0.0, id_m)
+    let go = (16 * 32 + 16) * 4
+    assert gray.pixels[go] == gray.pixels[go + 1] && gray.pixels[go + 1] == gray.pixels[go + 2]
+
+    // Blend multiply
+    let blue = filter_flood(32, 32, .Srgb, rgba(255, 128, 0, 255), 1.0)
+    let mult = filter_blend(img, blue, .Multiply)
+    assert mult.pixels[go] == 255u8 && mult.pixels[go + 1] == 0u8
+}
