@@ -9,6 +9,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -20,6 +22,7 @@
 #include <sys/event.h>
 #include "recv_bytes.h"
 #else
+#include <linux/sock_diag.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #endif
@@ -42,9 +45,9 @@ typedef struct {
 } Event;
 
 typedef struct {
-    int fd, kind, local, armed, want, turn, backoff;
+    int fd, kind, local, armed, want, turn, backoff, cut_need_query;
     int64_t retry;
-    uint64_t id;
+    uint64_t id, cut_bytes, cut_pkts;
     struct sockaddr_un path;
     struct stat node;
 } Slot;
@@ -404,11 +407,141 @@ int blood_reactor_send(uint64_t key, uint64_t id, const Address *addr, const voi
     return 0;
 }
 
+static int fd_poll_readable(int fd, int *has) {
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
+    int pr;
+    do { pr = poll(&pfd, 1, 0); } while (pr < 0 && errno == EINTR);
+    if (pr < 0) return status(errno);
+    *has = pr > 0 && (pfd.revents & POLLIN) != 0;
+    return 0;
+}
+
+static int mark_stream_slot(Slot *s) {
+    int avail = 0;
+    if (ioctl(s->fd, FIONREAD, &avail) < 0) {
+        s->cut_need_query = 1;
+        return status(errno);
+    }
+    s->cut_bytes = avail > 0 ? (uint64_t)avail : 0;
+    s->cut_pkts = 0;
+    s->cut_need_query = 0;
+    return 0;
+}
+
+int blood_reactor_rx_mark(uint64_t key, uint64_t id, int *pending) {
+    Slot *s = slot(lookup(key), id);
+    if (!s) return INVALID;
+    if (!pending) return BAD;
+    if (s->kind == DIAL) { *pending = 0; return 0; }
+    if (s->kind == STREAM) {
+        int rc = mark_stream_slot(s);
+        if (rc) return rc;
+        *pending = s->cut_bytes > 0 ? 1 : 0;
+        return 0;
+    }
+    if (s->kind == UDP) {
+#ifdef __APPLE__
+        int avail = 0;
+        if (ioctl(s->fd, FIONREAD, &avail) < 0) return status(errno);
+        if (avail <= 0) {
+            s->cut_bytes = 0;
+            s->cut_pkts = 0;
+        } else {
+            int rcv = 0;
+            socklen_t rlen = sizeof(rcv);
+            if (getsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, &rcv, &rlen) < 0) return status(errno);
+            s->cut_bytes = (uint64_t)avail;
+            s->cut_pkts = (rcv > 0 ? (uint64_t)rcv / 32u : 2048u) + 1u;
+        }
+#else
+        uint32_t info[SK_MEMINFO_VARS] = {0};
+        socklen_t ilen = sizeof(info);
+        if (getsockopt(s->fd, SOL_SOCKET, SO_MEMINFO, info, &ilen) < 0) return status(errno);
+        if (ilen < sizeof(uint32_t)) return BAD;
+        uint64_t rmem = info[SK_MEMINFO_RMEM_ALLOC];
+        s->cut_bytes = rmem;
+        s->cut_pkts = rmem ? (rmem / 256u + 1u) : 0;
+#endif
+        s->cut_need_query = 0;
+        *pending = s->cut_bytes > 0 ? 1 : 0;
+        return 0;
+    }
+    if (s->kind == LISTEN) {
+        int has = 0;
+        int rc = fd_poll_readable(s->fd, &has);
+        if (rc) return rc;
+        if (!has) {
+            s->cut_pkts = 0;
+        } else {
+            uint64_t limit = SOMAXCONN > 0 && SOMAXCONN <= 4096 ? (uint64_t)SOMAXCONN : 4096u;
+#ifndef __APPLE__
+            if (!s->local) {
+                struct tcp_info ti;
+                socklen_t tlen = sizeof(ti);
+                if (getsockopt(s->fd, IPPROTO_TCP, TCP_INFO, &ti, &tlen) == 0 && ti.tcpi_unacked > 0)
+                    limit = (uint64_t)ti.tcpi_unacked;
+            }
+#endif
+            s->cut_pkts = limit;
+        }
+        s->cut_need_query = 0;
+        *pending = s->cut_pkts > 0 ? 1 : 0;
+        return 0;
+    }
+    return BAD;
+}
+
+int blood_reactor_rx_pending(uint64_t key, uint64_t id, int *pending) {
+    Slot *s = slot(lookup(key), id);
+    if (!s) return INVALID;
+    if (!pending) return BAD;
+    if (s->kind == DIAL) { *pending = 0; return 0; }
+    if (s->kind == STREAM) {
+        if (s->cut_need_query) {
+            int rc = mark_stream_slot(s);
+            if (rc) return rc;
+        }
+        *pending = s->cut_bytes > 0 ? 1 : 0;
+        return 0;
+    }
+    if (s->kind == UDP) {
+        if (s->cut_bytes > 0) {
+#ifdef __APPLE__
+            int avail = 0;
+            if (ioctl(s->fd, FIONREAD, &avail) < 0) return status(errno);
+            if (avail <= 0) { s->cut_bytes = 0; s->cut_pkts = 0; }
+#else
+            uint32_t info[SK_MEMINFO_VARS] = {0};
+            socklen_t ilen = sizeof(info);
+            if (getsockopt(s->fd, SOL_SOCKET, SO_MEMINFO, info, &ilen) < 0) return status(errno);
+            if (ilen < sizeof(uint32_t)) return BAD;
+            if (info[SK_MEMINFO_RMEM_ALLOC] == 0) { s->cut_bytes = 0; s->cut_pkts = 0; }
+#endif
+        }
+        *pending = s->cut_bytes > 0 ? 1 : 0;
+        return 0;
+    }
+    if (s->kind == LISTEN) {
+        if (s->cut_pkts > 0) {
+            int has = 0;
+            int rc = fd_poll_readable(s->fd, &has);
+            if (rc) return rc;
+            if (!has) s->cut_pkts = 0;
+        }
+        *pending = s->cut_pkts > 0 ? 1 : 0;
+        return 0;
+    }
+    return BAD;
+}
+
 int blood_reactor_recv(uint64_t key, uint64_t id, int udp, Address *addr, void *dst, size_t cap, uint64_t *count) {
     Slot *s = slot(lookup(key), id);
     if (!s) return INVALID;
     if (s->kind == DIAL) return BLOCK;
     if (s->kind != (udp ? UDP : STREAM)) return BAD;
+    /* Stop a stream read at the marked boundary so pre- and post-edge bytes
+     * are never mixed into the same read result. */
+    if (!udp && s->cut_bytes > 0 && cap > s->cut_bytes) cap = (size_t)s->cut_bytes;
     Name x = {0};
     struct iovec v = {dst, cap};
     struct msghdr msg = {.msg_iov = &v, .msg_iovlen = 1};
@@ -419,10 +552,29 @@ int blood_reactor_recv(uint64_t key, uint64_t id, int udp, Address *addr, void *
     else
 #endif
         n = recvmsg(s->fd, &msg, 0);
-    if (n < 0) return status(errno);
+    if (n < 0) {
+        int rc = status(errno);
+        if (rc == BLOCK) { s->cut_bytes = 0; s->cut_pkts = 0; }
+        return rc;
+    }
+    if (udp && s->cut_bytes > 0) {
+        uint64_t used = (msg.msg_flags & MSG_TRUNC) ? (uint64_t)cap : (uint64_t)n;
+#ifndef __APPLE__
+        /* Each Linux sk_buff adds >256 bytes of metadata to sk_rmem_alloc, so
+         * subtracting used + 256 stays strictly <= truesize while bounding
+         * empty/tiny datagrams. */
+        used += 256u;
+#endif
+        s->cut_bytes = s->cut_bytes > used ? s->cut_bytes - used : 0;
+        if (s->cut_pkts) --s->cut_pkts;
+        if (!s->cut_bytes || !s->cut_pkts) { s->cut_bytes = 0; s->cut_pkts = 0; }
+    }
     if (msg.msg_flags & MSG_TRUNC) return TOO_LARGE;
     if (udp) decode(&x, addr);
-    else if (!n && cap) return END;
+    else if (!n && cap) { s->cut_bytes = 0; return END; }
+    else if (s->cut_bytes > 0) {
+        s->cut_bytes = s->cut_bytes > (uint64_t)n ? s->cut_bytes - (uint64_t)n : 0;
+    }
     *count = (uint64_t)n;
     return 0;
 }
@@ -500,10 +652,13 @@ static int ready(Loop *q, uint64_t id, int mask, int hup, int error, Event *ev) 
         if (fd < 0) {
             /* One accept per readiness record. The next record retries
              * an interrupted accept or a connection lost in the backlog. */
-            if (status(errno) != BLOCK && errno != ECONNRESET && errno != ECONNABORTED)
+            if (status(errno) == BLOCK) s->cut_pkts = 0;
+            else if (errno != ECONNRESET && errno != ECONNABORTED)
                 defer_accept(q, s);
             return BLOCK;
         }
+        int pre_cut = s->cut_pkts > 0;
+        if (s->cut_pkts) --s->cut_pkts;
         rlim_t headroom = s->local ? 8 : 24;
         if (low_headroom(q, fd, headroom)) {
             close(fd);
@@ -526,6 +681,7 @@ static int ready(Loop *q, uint64_t id, int mask, int hup, int error, Event *ev) 
         client->fd = fd; client->kind = STREAM; client->local = s->local;
         rc = arm(q, client, READ);
         if (rc) { retire(client); defer_accept(q, s); return BLOCK; }
+        if (pre_cut) (void)mark_stream_slot(client);
         s->backoff = 0;
         ev->tag = ACCEPTED; ev->listener = id; ev->conn = client->id; ev->local = s->local;
         return 0;
