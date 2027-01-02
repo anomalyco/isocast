@@ -15,6 +15,8 @@ extern bool iso_relay_start(const char *folder, size_t folder_len, const char *e
 extern void iso_relay_stop(void);
 extern void iso_relay_write_orig(const char *msg, size_t len);
 extern size_t iso_relay_health_json(char *dst, size_t cap);
+extern void iso_pointer_stop(void);
+extern NSDictionary *iso_pointer_rpc(NSDictionary *args);
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <os/lock.h>
@@ -1430,6 +1432,7 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
     @autoreleasepool {
         NSString *method = [[NSString alloc] initWithBytes:name length:n encoding:NSUTF8StringEncoding];
         if ([method isEqual:@"os_close"]) {
+            iso_pointer_stop();
             iso_relay_stop();
             stopCamera();
             if (vstGroup) dispatch_group_wait(vstGroup, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
@@ -1528,6 +1531,7 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
             }
             result = usage;
         }
+        else if ([method isEqual:@"pointer_sample"]) result = iso_pointer_rpc(args);
         else if ([method isEqual:@"find_app"]) result = findAppCall(args);
         else if ([method hasPrefix:@"virtual_camera_"]) result = cameraCall(method, args);
         else if ([method hasPrefix:@"vst3_"]) result = vstCall(method, args);

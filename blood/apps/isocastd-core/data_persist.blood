@@ -1,0 +1,1697 @@
+namespace isocastd_core
+
+// Per-collection data store persistence (`collections/<id>.data.json`),
+// writer provenance, binding-authority sync, debounced background writes,
+// role/prefix-filtered `data_changed` events, and `status.data` reporting.
+
+priv const DATA_SAVE_QUIET_MS: u64 = 300
+priv const DATA_SAVE_AT_MOST_MS: u64 = 1000
+priv const DATA_SAVE_RETRY_MS: u64 = 1000
+priv const DATA_EVENT_INTERVAL_MS: u64 = 50
+priv const DATA_FILE_LIMIT: u64 = 4194304
+priv const DATA_STORE_LIMIT: u64 = 245760
+priv const DATA_WRITER_MAX_STR_WRITE: u64 = 256
+priv const DATA_WRITER_MAX_STR_READ: u64 = 1024
+priv const DATA_WRITER_MAX_PREFIXES_WRITE: u64 = 128
+priv const DATA_WRITER_MAX_PREFIXES_READ: u64 = 256
+priv const DATA_MAX_BINDINGS: u64 = 16384
+priv const DATA_BINDINGS_BYTES: u64 = 1048576
+priv const DATA_MAX_PENDING_RETRIES: u32 = 5
+priv const DATA_TIMING_CAP: u64 = 1000
+
+@derive(std.Json)
+priv struct DataWriter {
+    kind: str = "local",
+    id: str = "",
+    name: str = "",
+    data_write: Vec<str> = [],
+    data_read: Vec<str> = [],
+}
+
+priv fn same_str_list(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn same_data_writer(a: DataWriter, b: DataWriter) -> bool {
+    a.kind == b.kind && a.id == b.id && a.name == b.name &&
+        same_str_list(a.data_write.view_of(), b.data_write.view_of()) &&
+        same_str_list(a.data_read.view_of(), b.data_read.view_of())
+}
+
+priv fn truncate_utf8_bytes(raw: str, limit: u64) -> str {
+    if raw.len() <= limit { return raw.clone() }
+    let end = limit
+    while end > 0 && (raw.byte(end) & 0xc0u8) == 0x80u8 {
+        end -= 1
+    }
+    raw[0..end].clone()
+}
+
+priv struct DataKeyMeta {
+    key: str,
+    persist: bool = false,
+    writer: DataWriter = DataWriter {},
+}
+
+priv struct OverflowKey {
+    key: str,
+    value_json: str,
+    writer: DataWriter = DataWriter {},
+}
+
+priv struct SavedBinding {
+    slot: str,
+    key: str,
+    plugin: str,
+}
+
+priv struct DataPersist {
+    collection: str = "default",
+    gen: u64 = 0,
+    write_seq: u64 = 0,
+    meta: Vec<DataKeyMeta> = [],
+    preserved_overflow: Vec<OverflowKey> = [],
+    dirty: bool = false,
+    touched: bool = false,
+    first_dirty_ms: u64 = 0,
+    save_at: u64 = 0,
+    writing: bool = false,
+    writing_gen: u64 = 0,
+    in_flight_seq: u64 = 0,
+    in_flight_data: Option<(str, str)> = .None,
+    deleted_write_seqs: Vec<u64> = [],
+    last_written_path: str = "",
+    last_written_hash: str = "",
+    save_error: str = "",
+    pending_flush: Vec<(str, str)> = [],
+    pending_retry_at: u64 = 0,
+    pending_retries: u32 = 0,
+    event_keys: Vec<str> = [],
+    event_at: u64 = 0,
+    events_sent: u64 = 0,
+    timings_us: Vec<u32> = [],
+    next_timing: u64 = 0,
+}
+
+@derive(Copy)
+priv enum PersistKind {
+    Data,
+    Projectors,
+}
+
+priv struct PersistJob {
+    kind: PersistKind,
+    gen: u64,
+    seq: u64,
+    path: str,
+    bytes: str,
+    hash: str,
+}
+
+priv struct PersistDone {
+    kind: PersistKind,
+    gen: u64,
+    seq: u64,
+    path: str,
+    hash: str,
+    error: str,
+}
+
+priv struct PersistBus {
+    jobs: std.sync.Channel<PersistJob> = std.sync.Channel.new<PersistJob>(8),
+    done: std.sync.Channel<PersistDone> = std.sync.Channel.new<PersistDone>(8),
+}
+
+priv fn release_persist(move bus: PersistBus) {
+    let PersistBus { jobs, done } = move bus
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+
+priv fn valid_data_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 128 || key.ends_with(".") { return false }
+    isocast.library.valid_data_prefix(key)
+}
+
+priv fn data_file_path(dir: str, collection: str) -> str {
+    if dir.is_empty() || collection.is_empty() { return "" }
+    "$dir/collections/$collection.data.json"
+}
+
+priv fn matching_prefixes_for_key(prefixes: [str], key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in prefixes {
+        if out.len() >= DATA_WRITER_MAX_PREFIXES_WRITE { break }
+        if isocast.library.data_key_under(key, p) && !out.contains(p) {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn writer_for_caller_key(s: Server, caller: isocast.proto.Caller, key: str) -> DataWriter {
+    match caller {
+        .LocalPerson { by, .. } => DataWriter { kind: "local", id: truncate_utf8_bytes(by, DATA_WRITER_MAX_STR_WRITE) },
+        .LocalMcp { client, .. } => DataWriter { kind: "mcp", id: truncate_utf8_bytes(client, DATA_WRITER_MAX_STR_WRITE) },
+        .RemotePeer { id, name, .. } => DataWriter {
+            kind: "remote",
+            id: truncate_utf8_bytes(id, DATA_WRITER_MAX_STR_WRITE),
+            name: truncate_utf8_bytes(name, DATA_WRITER_MAX_STR_WRITE),
+        },
+        .ObsWebsocket { id, .. } => DataWriter { kind: "obs_websocket", id: truncate_utf8_bytes(id, DATA_WRITER_MAX_STR_WRITE) },
+        .Plugin { id, .. } => {
+            if live_plugin(s, caller) is .Some(ext) {
+                DataWriter {
+                    kind: "plugin",
+                    id: truncate_utf8_bytes(ext.manifest.id, DATA_WRITER_MAX_STR_WRITE),
+                    data_write: matching_prefixes_for_key(ext.manifest.permissions.data_write.view_of(), key),
+                    data_read: matching_prefixes_for_key(ext.manifest.permissions.data_read.view_of(), key),
+                }
+            } else {
+                DataWriter { kind: "plugin", id: truncate_utf8_bytes(id, DATA_WRITER_MAX_STR_WRITE) }
+            }
+        },
+    }
+}
+
+priv fn find_data_meta(dp: DataPersist, key: str) -> Option<u64> {
+    for i in 0..dp.meta.len() {
+        if dp.meta[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_key_persisted(dp: DataPersist, key: str) -> bool {
+    if find_data_meta(dp, key) is .Some(i) { dp.meta[i].persist } else { false }
+}
+
+priv fn key_writer(dp: DataPersist, key: str) -> Option<DataWriter> {
+    if find_data_meta(dp, key) is .Some(i) { .Some(dp.meta[i].writer.clone()) } else { .None }
+}
+
+priv fn set_data_meta(mut dp: DataPersist, key: str, persist: bool, writer: DataWriter) {
+    if find_data_meta(dp, key) is .Some(i) {
+        dp.meta[i].persist = persist
+        dp.meta[i].writer = writer.clone()
+    } else {
+        dp.meta.push(DataKeyMeta { key: key.clone(), persist, writer: writer.clone() })
+    }
+}
+
+priv fn delete_data_meta(mut dp: DataPersist, key: str) -> bool {
+    if find_data_meta(dp, key) is .Some(i) {
+        let was_kept = dp.meta[i].persist
+        let _ = dp.meta.try_remove(i)
+        return was_kept
+    }
+    false
+}
+
+priv fn remove_overflow_key(mut dp: DataPersist, key: str) -> bool {
+    if (dp.preserved_overflow.find_index { row => row.key == key }) is .Some(i) {
+        let _ = dp.preserved_overflow.try_remove(i)
+        return true
+    }
+    false
+}
+
+priv fn mark_data_dirty(mut s: Server) {
+    if s.book.dir.is_empty() { return }
+    s.data_persist.dirty = true
+    s.data_persist.touched = true
+}
+
+priv fn note_binding_grants_changed(mut s: Server) {
+    if s.book.dir.is_empty() { return }
+    let has_kept = (s.data_persist.meta.any { m => m.persist }) || !s.data_persist.preserved_overflow.is_empty()
+    let has_grants = s.binding_grants.any { g => g.collection == s.book.collection }
+    let had_file = !s.data_persist.last_written_hash.is_empty() || s.data_persist.writing || s.data_persist.dirty
+    if has_kept || has_grants || had_file {
+        mark_data_dirty(mut s)
+    }
+}
+
+// When the full store exceeds the 4 KiB live demand buffer, pack only the keys
+// currently referenced by scene/source text bindings so bound text stays live.
+priv fn bound_data_json(s: Server, cap: u64) -> str {
+    let bindings = isocast.proto.data_bindings(s.ctl.setup.raw) ?? []
+    let seen = std.BTreeSet.new<str>()
+    let out = "{"
+    for b in bindings {
+        if !seen.insert(b.key.clone()) { continue }
+        let .Some(val_json) = s.data.get(b.key) else { continue }
+        let entry = "${std.json.encode(b.key)}:$val_json"
+        let sep = if out.len() > 1 { 1u64 } else { 0u64 }
+        if out.len() + sep + entry.len() + 1 > cap { continue }
+        if sep == 1 { out.push(",") }
+        out.push(entry)
+    }
+    out.push("}")
+    out
+}
+
+priv fn sync_data_demand(mut s: Server) {
+    let encoded_store = s.data.to_json()
+    let payload = if encoded_store.len() <= s.demand.values.len() {
+        encoded_store
+    } else {
+        bound_data_json(s, s.demand.values.len())
+    }
+    s.demand.data_version += 1
+    s.demand.data_len = 0
+    if payload.len() <= s.demand.values.len() {
+        for i in 0..payload.len() { s.demand.values[i] = payload.byte(i) }
+        s.demand.data_len = payload.len()
+    }
+}
+
+priv fn sync_data_demand_for_setup(mut s: Server) {
+    if s.data.to_json().len() > s.demand.values.len() {
+        sync_data_demand(mut s)
+    }
+}
+
+priv fn queue_data_event(mut s: Server, keys: [str]) {
+    for k in keys {
+        if !s.data_persist.event_keys.contains(k) {
+            s.data_persist.event_keys.push(k.clone())
+        }
+    }
+}
+
+priv fn record_data_set_us(mut dp: DataPersist, elapsed_us: u64) {
+    let v = std.num.min(elapsed_us, 4294967295u64).to_u32()
+    if dp.timings_us.len() < DATA_TIMING_CAP {
+        dp.timings_us.push(v)
+    } else {
+        let idx = dp.next_timing % DATA_TIMING_CAP
+        dp.timings_us[idx] = v
+    }
+    dp.next_timing = (dp.next_timing + 1) % DATA_TIMING_CAP
+}
+
+priv fn encode_writer_value(w: DataWriter) -> std.json.Value {
+    let obj = std.json.object()
+    obj.push("kind", isocast.proto.string(w.kind))
+    if !w.id.is_empty() { obj.push("id", isocast.proto.string(truncate_utf8_bytes(w.id, DATA_WRITER_MAX_STR_WRITE))) }
+    if !w.name.is_empty() { obj.push("name", isocast.proto.string(truncate_utf8_bytes(w.name, DATA_WRITER_MAX_STR_WRITE))) }
+    if !w.data_write.is_empty() {
+        let capped: Vec<str> = []
+        for p in w.data_write {
+            if capped.len() >= DATA_WRITER_MAX_PREFIXES_WRITE { break }
+            capped.push(p.clone())
+        }
+        obj.push("data_write", isocast.proto.value(capped))
+    }
+    if !w.data_read.is_empty() {
+        let capped: Vec<str> = []
+        for p in w.data_read {
+            if capped.len() >= DATA_WRITER_MAX_PREFIXES_WRITE { break }
+            capped.push(p.clone())
+        }
+        obj.push("data_read", isocast.proto.value(capped))
+    }
+    obj.finish()
+}
+
+priv fn parse_writer_value(v: std.json.Value) -> Option<DataWriter> {
+    if !v.is_object() { return .None }
+    let kind = isocast.proto.text(v, "kind", "")
+    let ok_kind = match kind {
+        "local" | "mcp" | "remote" | "obs_websocket" | "plugin" | "imported" => true,
+        _ => false,
+    }
+    if !ok_kind { return .None }
+    let id = isocast.proto.text(v, "id", "")
+    let name = isocast.proto.text(v, "name", "")
+    if id.len() > DATA_WRITER_MAX_STR_READ || name.len() > DATA_WRITER_MAX_STR_READ { return .None }
+    let dw_val = isocast.proto.get(v, "data_write")
+    let dw: Vec<str> = []
+    if !dw_val.is_null() {
+        if !dw_val.is_array() { return .None }
+        dw = isocast.proto.strings(dw_val)
+        if dw.len() != dw_val.len() || dw.len() > DATA_WRITER_MAX_PREFIXES_READ { return .None }
+    }
+    let dr_val = isocast.proto.get(v, "data_read")
+    let dr: Vec<str> = []
+    if !dr_val.is_null() {
+        if !dr_val.is_array() { return .None }
+        dr = isocast.proto.strings(dr_val)
+        if dr.len() != dr_val.len() || dr.len() > DATA_WRITER_MAX_PREFIXES_READ { return .None }
+    }
+    .Some(DataWriter { kind, id, name, data_write: dw, data_read: dr })
+}
+
+priv fn sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    let i = 1u64
+    while i < n {
+        let cur = xs[i].clone()
+        let j = i
+        while j > 0 && xs[j - 1] > cur {
+            xs[j] = xs[j - 1].clone()
+            j -= 1
+        }
+        xs[j] = cur
+        i += 1
+    }
+}
+
+priv fn binding_less(a: SavedBinding, b: SavedBinding) -> bool {
+    if a.slot != b.slot { return a.slot < b.slot }
+    if a.key != b.key { return a.key < b.key }
+    a.plugin < b.plugin
+}
+
+priv fn sort_saved_bindings(mut xs: Vec<SavedBinding>) {
+    let n = xs.len()
+    let i = 1u64
+    while i < n {
+        let cur = xs[i].clone()
+        let j = i
+        while j > 0 && binding_less(cur, xs[j - 1]) {
+            xs[j] = xs[j - 1].clone()
+            j -= 1
+        }
+        xs[j] = cur
+        i += 1
+    }
+}
+
+priv fn encode_bounded_bindings(grants: [BindingGrant], collection: str) -> Vec<std.json.Value> {
+    let bindings: Vec<SavedBinding> = []
+    for g in grants {
+        if g.collection != collection { continue }
+        if g.slot.is_empty() || g.key.is_empty() || g.plugin.is_empty() ||
+            g.slot.len() > 8192 || g.key.len() > 128 || g.plugin.len() > 64 {
+            continue
+        }
+        if bindings.len() >= DATA_MAX_BINDINGS { break }
+        let dup = bindings.any { b => b.slot == g.slot && b.key == g.key && b.plugin == g.plugin }
+        if !dup {
+            bindings.push(SavedBinding { slot: g.slot.clone(), key: g.key.clone(), plugin: g.plugin.clone() })
+        }
+    }
+    sort_saved_bindings(mut bindings)
+    let rows: Vec<std.json.Value> = []
+    let used = 0u64
+    for b in bindings {
+        let row = isocast.proto.object([
+            ("slot", isocast.proto.string(b.slot)),
+            ("key", isocast.proto.string(b.key)),
+            ("plugin", isocast.proto.string(b.plugin)),
+        ])
+        used += row.encode().len() + 1
+        if used > DATA_BINDINGS_BYTES { break }
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn encode_collection_data_parts(
+    store: isocast.cues.DataStore,
+    dp: DataPersist,
+    grants: [BindingGrant],
+    collection: str,
+) -> str {
+    let kept_keys: Vec<str> = []
+    for row in store.list() {
+        if is_key_persisted(dp, row.key) {
+            kept_keys.push(row.key.clone())
+        }
+    }
+    for ov in dp.preserved_overflow {
+        if !kept_keys.contains(ov.key) {
+            kept_keys.push(ov.key.clone())
+        }
+    }
+    sort_strings(mut kept_keys)
+
+    let vals = std.json.object()
+    let writers = std.json.object()
+    let has_writers = false
+    for k in kept_keys {
+        if store.get(k) is .Some(raw_json) {
+            let .Ok(parsed) = (try std.json.Value.parse(raw_json)) else { continue }
+            vals.push(k, parsed)
+            if key_writer(dp, k) is .Some(w) {
+                writers.push(k, encode_writer_value(w))
+                has_writers = true
+            }
+        } else {
+            for ov in dp.preserved_overflow {
+                if ov.key != k { continue }
+                if (try std.json.Value.parse(ov.value_json)) is .Ok(parsed) {
+                    vals.push(k, parsed)
+                    writers.push(k, encode_writer_value(ov.writer))
+                    has_writers = true
+                }
+                break
+            }
+        }
+    }
+
+    let binding_rows = encode_bounded_bindings(grants, collection)
+
+    let root = std.json.object()
+    root.push("version", isocast.proto.value(1u64))
+    root.push("values", vals.finish())
+    if has_writers {
+        root.push("writers", writers.finish())
+    }
+    if !binding_rows.is_empty() {
+        root.push("bindings", isocast.proto.array(binding_rows))
+    }
+    let compact = root.finish().encode()
+    "$compact\n"
+}
+
+priv fn encode_collection_data(s: Server, collection: str) -> str {
+    encode_collection_data_parts(s.data, s.data_persist, s.binding_grants.view_of(), collection)
+}
+
+priv fn check_candidate_data_file_limit(
+    store: isocast.cues.DataStore,
+    dp: DataPersist,
+    grants: [BindingGrant],
+    collection: str,
+) fails { isocast.proto.RpcError } {
+    // Fast lower-bound shortcut: when values + overflow + grants are tiny, skip full encode.
+    let est = 64u64 + store.to_json().len()
+    for ov in dp.preserved_overflow { est += ov.key.len() + ov.value_json.len() + 64 }
+    for m in dp.meta {
+        if !m.persist { continue }
+        est += m.key.len() + m.writer.id.len() + m.writer.name.len() + 96
+        for p in m.writer.data_write { est += p.len() + 4 }
+        for p in m.writer.data_read { est += p.len() + 4 }
+    }
+    for g in grants {
+        if g.collection == collection { est += g.slot.len() + g.key.len() + g.plugin.len() + 48 }
+    }
+    if est <= DATA_FILE_LIMIT / 2 { return }
+    let encoded = encode_collection_data_parts(store, dp, grants, collection)
+    if encoded.len() > DATA_FILE_LIMIT {
+        fail isocast.proto.invalid("values: persisted data file exceeds size limit")
+    }
+}
+
+priv struct ParsedDataFile {
+    values: Vec<(str, str)> = [],
+    writers: Vec<(str, DataWriter)> = [],
+    bindings: Vec<SavedBinding> = [],
+    notes: Vec<str> = [],
+}
+
+priv fn parse_data_file(text: str) -> Option<ParsedDataFile> {
+    let doc = std.json.Value.parse(text) ?? return .None
+    let .Object { keys: top_keys, values: top_vals } = doc else { return .None }
+    let has_version = false
+    let version = 0u64
+    let values_node = std.json.Value.Null
+    let writers_node = std.json.Value.Null
+    let bindings_node = std.json.Value.Null
+    for i in 0..top_keys.len() {
+        let k = top_keys.get(i)
+        let v = top_vals.get(i)
+        match k {
+            "version" => {
+                let .Some(n) = v.as_u64() else { return .None }
+                has_version = true
+                version = n
+            },
+            "values" => {
+                if !v.is_object() { return .None }
+                values_node = v.clone()
+            },
+            "writers" => {
+                if !v.is_null() && !v.is_object() { return .None }
+                writers_node = v.clone()
+            },
+            "bindings" => {
+                if !v.is_null() && !v.is_array() { return .None }
+                bindings_node = v.clone()
+            },
+            _ => return .None,
+        }
+    }
+    if !has_version || version != 1 { return .None }
+
+    let out = ParsedDataFile {}
+    if writers_node is .Object { keys: wkeys, values: wvals } {
+        for i in 0..wkeys.len() {
+            let k = wkeys.get(i)
+            if parse_writer_value(wvals.get(i)) is .Some(w) {
+                out.writers.push((k.clone(), w))
+            } else {
+                // Degrade a bad writer entry to `imported` instead of rejecting the file.
+                out.writers.push((k.clone(), DataWriter { kind: "imported", id: "" }))
+                out.notes.push("ignored invalid writer metadata for '$k'")
+            }
+        }
+    }
+    if bindings_node.is_array() {
+        let items = isocast.proto.items(bindings_node)
+        for row in items {
+            if out.bindings.len() >= DATA_MAX_BINDINGS {
+                out.notes.push("ignored extra bindings")
+                break
+            }
+            if !row.is_object() {
+                out.notes.push("ignored invalid binding")
+                continue
+            }
+            let slot = isocast.proto.text(row, "slot", "")
+            let key = isocast.proto.text(row, "key", "")
+            let plugin = isocast.proto.text(row, "plugin", "")
+            if slot.is_empty() || key.is_empty() || plugin.is_empty() ||
+                slot.len() > 8192 || key.len() > 128 || plugin.len() > 64 {
+                out.notes.push("ignored invalid binding")
+                continue
+            }
+            out.bindings.push(SavedBinding { slot, key, plugin })
+        }
+    }
+    if values_node is .Object { keys: vkeys, values: vvals } {
+        for i in 0..vkeys.len() {
+            let k = vkeys.get(i)
+            let enc = vvals.get(i).encode()
+            if !valid_data_key(k) {
+                out.notes.push("skipped invalid key '$k'")
+                continue
+            }
+            if enc.len() > 65536 {
+                out.notes.push("skipped '$k': value exceeds 64 KB limit")
+                continue
+            }
+            out.values.push((k.clone(), enc))
+        }
+    }
+    .Some(out)
+}
+
+priv fn read_regular_text_bounded(path: str, limit: u64) -> Option<str> needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? return .None
+    if !(info.kind is .File) || info.len > limit { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? return .None
+    if (try std.text.from_utf8_slice(bytes.view_of())) is .Ok(text) { .Some(text) } else { .None }
+}
+
+priv fn preserve_damaged_data_file(path: str) needs { std.sys.Fs } {
+    let info = std.sys.Fs.lstat(path) ?? return
+    if !(info.kind is .File) { return }
+    let aside = std.path.with_extension_in(std.path.host_flavor(), path, "broken.json") ?? ""
+    if !aside.is_empty() && !(std.sys.Fs.exists(aside) ?? true) {
+        if (try std.sys.Fs.rename(path, aside)).is_ok() { return }
+    }
+    preserve_damaged_file(path)
+}
+
+priv fn find_parsed_writer(parsed: ParsedDataFile, key: str) -> DataWriter {
+    for row in parsed.writers {
+        if row.0 == key { return row.1.clone() }
+    }
+    DataWriter { kind: "imported", id: "" }
+}
+
+priv fn pending_flush_lookup(dp: DataPersist, path: str) -> Option<str> {
+    let i = dp.pending_flush.len()
+    while i > 0 {
+        i -= 1
+        if dp.pending_flush[i].0 == path {
+            return .Some(dp.pending_flush[i].1.clone())
+        }
+    }
+    if dp.in_flight_data is .Some(flight) && flight.0 == path {
+        return .Some(flight.1.clone())
+    }
+    .None
+}
+
+priv fn queue_pending_flush(mut dp: DataPersist, path: str, bytes: str) {
+    if path.is_empty() { return }
+    dp.pending_flush = [row.clone() for row in dp.pending_flush if row.0 != path]
+    dp.pending_flush.push((path.clone(), bytes.clone()))
+}
+
+priv fn merge_collection_binding_grants(mut s: Server, collection: str, bindings: [SavedBinding]) -> bool {
+    let added = false
+    for b in bindings {
+        let exists_grant = s.binding_grants.any { g =>
+            g.collection == collection && g.slot == b.slot && g.key == b.key && g.plugin == b.plugin
+        }
+        if !exists_grant {
+            s.binding_grants.push(BindingGrant {
+                collection: collection.clone(),
+                slot: b.slot.clone(),
+                key: b.key.clone(),
+                plugin: b.plugin.clone(),
+            })
+            added = true
+        }
+    }
+    if added {
+        s.binding_grants_dirty = true
+        refresh_binding_views(mut s)
+    }
+    added
+}
+
+priv fn apply_loaded_data(mut s: Server, collection: str, parsed: ParsedDataFile, path: str, source_hash: str, emit_events: bool) -> Vec<str> {
+    let changed: Vec<str> = []
+
+    // Capture previous kept and unkept entries before rebuilding the store.
+    let old_kept: Vec<(str, str)> = []
+    let old_ephemeral: Vec<(str, str, DataWriter)> = []
+    for row in s.data.list() {
+        let kept = is_key_persisted(s.data_persist, row.key)
+        if kept {
+            old_kept.push((row.key.clone(), row.value_json.clone()))
+        } else {
+            let w = key_writer(s.data_persist, row.key) ?? DataWriter {}
+            old_ephemeral.push((row.key.clone(), row.value_json.clone(), w))
+        }
+    }
+
+    // Load the new collection's kept keys first so unkept keys can never crowd them out.
+    let store = isocast.cues.DataStore.new()
+    let next_meta: Vec<DataKeyMeta> = []
+    let next_overflow: Vec<OverflowKey> = []
+    let skipped = parsed.notes.clone()
+    for row in parsed.values {
+        let key = row.0
+        let enc = row.1
+        let writer = find_parsed_writer(parsed, key)
+        let trial = store.clone()
+        if (try trial.set(key, enc)).is_err() || trial.to_json().len() > DATA_STORE_LIMIT {
+            next_overflow.push(OverflowKey { key: key.clone(), value_json: enc.clone(), writer })
+            skipped.push("$path: kept '$key' left on disk (over active store limit)")
+            continue
+        }
+        store = trial
+        next_meta.push(DataKeyMeta { key: key.clone(), persist: true, writer })
+        let had_old_same = old_kept.any { ok => ok.0 == key && ok.1 == enc } ||
+            old_ephemeral.any { ep => ep.0 == key && ep.1 == enc }
+        if !had_old_same && !changed.contains(key) {
+            changed.push(key.clone())
+        }
+    }
+
+    // Re-insert unkept keys that aren't shadowed by kept keys and fit within capacity.
+    for ep in old_ephemeral {
+        if store.get(ep.0).is_some() { continue }
+        let trial = store.clone()
+        if (try trial.set(ep.0, ep.1)).is_err() || trial.to_json().len() > DATA_STORE_LIMIT {
+            if !changed.contains(ep.0) { changed.push(ep.0.clone()) }
+            skipped.push("evicted unpersisted key '${ep.0}' to load collection kept data")
+            continue
+        }
+        store = trial
+        next_meta.push(DataKeyMeta { key: ep.0.clone(), persist: false, writer: ep.2.clone() })
+    }
+
+    for ok in old_kept {
+        if store.get(ok.0).is_none() && !changed.contains(ok.0) {
+            changed.push(ok.0.clone())
+        }
+    }
+
+    // Reconcile per-collection binding grants when data-bindings.json was missing or damaged.
+    if !s.binding_grants_loaded {
+        let _ = merge_collection_binding_grants(mut s, collection, parsed.bindings.view_of())
+    }
+
+    s.data = store
+    s.data_persist.collection = collection.clone()
+    s.data_persist.meta = next_meta
+    s.data_persist.preserved_overflow = next_overflow
+    s.data_persist.gen += 1
+    s.data_persist.dirty = false
+    s.data_persist.touched = false
+    s.data_persist.first_dirty_ms = 0
+    s.data_persist.save_at = 0
+    s.data_persist.save_error = ""
+    if !source_hash.is_empty() {
+        s.data_persist.last_written_path = path.clone()
+        s.data_persist.last_written_hash = source_hash.clone()
+    } else {
+        s.data_persist.last_written_path = ""
+        s.data_persist.last_written_hash = ""
+    }
+
+    if !changed.is_empty() {
+        sync_data_demand(mut s)
+        if emit_events { queue_data_event(mut s, changed.view_of()) }
+    } else if s.demand.data_len == 0 && !s.data.list().is_empty() {
+        sync_data_demand(mut s)
+    }
+    skipped
+}
+
+priv fn load_collection_data_quiet(mut s: Server, collection: str, emit_events: bool) -> Vec<str> needs { std.sys.Fs } {
+    let notes: Vec<str> = []
+    let path = data_file_path(s.book.dir, collection)
+    if path.is_empty() {
+        let _ = apply_loaded_data(mut s, collection, ParsedDataFile {}, "", "", emit_events)
+        return notes
+    }
+    if pending_flush_lookup(s.data_persist, path) is .Some(mem_text) {
+        if parse_data_file(mem_text) is .Some(parsed) {
+            let hash = std.enc.hex_32(std.crypto.sha256(mem_text))
+            return apply_loaded_data(mut s, collection, parsed, path, hash, emit_events)
+        }
+    }
+    match try std.sys.Fs.lstat(path) {
+        .Err(e) => {
+            if e.kind is .NotFound {
+                return apply_loaded_data(mut s, collection, ParsedDataFile {}, path, "", emit_events)
+            }
+            notes.push("the kept data keys in $path could not be inspected; starting empty")
+            return apply_loaded_data(mut s, collection, ParsedDataFile {}, path, "", emit_events)
+        },
+        .Ok(_) => {},
+    }
+    let .Some(text) = read_regular_text_bounded(path, DATA_FILE_LIMIT) else {
+        preserve_damaged_data_file(path)
+        notes.push("the kept data keys in $path could not be read; preserving damaged copy")
+        return apply_loaded_data(mut s, collection, ParsedDataFile {}, path, "", emit_events)
+    }
+    let .Some(parsed) = parse_data_file(text) else {
+        preserve_damaged_data_file(path)
+        notes.push("the kept data keys in $path were damaged; preserving damaged copy")
+        return apply_loaded_data(mut s, collection, ParsedDataFile {}, path, "", emit_events)
+    }
+    let hash = std.enc.hex_32(std.crypto.sha256(text))
+    apply_loaded_data(mut s, collection, parsed, path, hash, emit_events)
+}
+
+priv fn load_collection_data(mut s: Server) needs { std.sys.Fs, std.sys.Stdio, mediaio.Storage } {
+    for note in load_collection_data_quiet(mut s, s.book.collection.clone(), false) {
+        std.sys.Stdio.eprintln("isocastd: $note")
+    }
+    // When data-bindings.json was missing or damaged at startup, recover binding
+    // grants from every collection in the library before saving the repaired file.
+    if !s.binding_grants_loaded && !s.book.dir.is_empty() {
+        for entry in s.book.lib.list(.Collection) {
+            if entry.id == s.book.collection { continue }
+            let path = data_file_path(s.book.dir, entry.id)
+            let .Some(text) = read_regular_text_bounded(path, DATA_FILE_LIMIT) else { continue }
+            let .Some(parsed) = parse_data_file(text) else { continue }
+            let _ = merge_collection_binding_grants(mut s, entry.id, parsed.bindings.view_of())
+        }
+        if s.binding_grants_dirty {
+            save_binding_grants(mut s)
+            if !s.binding_grants_dirty { s.binding_grants_loaded = true }
+        }
+    }
+}
+
+priv fn write_bytes_if_changed(path: str, bytes: str) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
+    if read_regular_text_bounded(path, DATA_FILE_LIMIT) is .Some(existing) && existing == bytes {
+        return
+    }
+    atomic(path, bytes)?
+}
+
+priv fn flush_data_sync(mut s: Server) needs { std.sys.Fs, mediaio.Storage } {
+    if !s.data_persist.dirty || s.book.dir.is_empty() { return }
+    let col = if s.data_persist.collection.is_empty() { s.book.collection.clone() } else { s.data_persist.collection.clone() }
+    let path = data_file_path(s.book.dir, col)
+    if path.is_empty() { return }
+    let bytes = encode_collection_data(s, col)
+    let hash = std.enc.hex_32(std.crypto.sha256(bytes))
+    // Skip hash comparison while a write is still in flight so A->B->A never leaves B on disk.
+    if !s.data_persist.writing && s.data_persist.pending_flush.is_empty() &&
+        s.data_persist.last_written_path == path && s.data_persist.last_written_hash == hash {
+        s.data_persist.dirty = false
+        s.data_persist.touched = false
+        s.data_persist.first_dirty_ms = 0
+        s.data_persist.save_at = 0
+        s.data_persist.save_error = ""
+        return
+    }
+    if s.data_persist.writing || !s.data_persist.pending_flush.is_empty() {
+        queue_pending_flush(mut s.data_persist, path, bytes)
+        s.data_persist.dirty = false
+        s.data_persist.touched = false
+        s.data_persist.first_dirty_ms = 0
+        s.data_persist.save_at = 0
+        return
+    }
+    match try write_bytes_if_changed(path, bytes) {
+        .Ok(_) => {
+            s.data_persist.dirty = false
+            s.data_persist.touched = false
+            s.data_persist.first_dirty_ms = 0
+            s.data_persist.save_at = 0
+            s.data_persist.last_written_path = path
+            s.data_persist.last_written_hash = hash
+            s.data_persist.save_error = ""
+        },
+        .Err(e) => {
+            // Preserve unsaved snapshot in pending_flush for background retry across switches.
+            queue_pending_flush(mut s.data_persist, path, bytes)
+            s.data_persist.dirty = false
+            s.data_persist.touched = false
+            s.data_persist.first_dirty_ms = 0
+            s.data_persist.save_at = 0
+            s.data_persist.save_error = e.message.clone()
+        },
+    }
+}
+
+// The store a switch would leave: kept keys first, then unkept keys that still fit.
+priv fn store_after_switch(s: Server, parsed: ParsedDataFile) -> isocast.cues.DataStore {
+    let store = isocast.cues.DataStore.new()
+    for row in parsed.values {
+        let trial = store.clone()
+        if (try trial.set(row.0, row.1)).is_ok() && trial.to_json().len() <= DATA_STORE_LIMIT { store = trial }
+    }
+    for row in s.data.list() {
+        if is_key_persisted(s.data_persist, row.key) || store.get(row.key).is_some() { continue }
+        let trial = store.clone()
+        if (try trial.set(row.key, row.value_json)).is_ok() && trial.to_json().len() <= DATA_STORE_LIMIT { store = trial }
+    }
+    store
+}
+
+// Single Cover-data authorization gate for every collection switch path
+// (`library_switch`, `library_create(switch: true)`, `library_import(switch: true)`).
+// `fresh_empty == true` indicates a brand-new collection with no kept values.
+priv fn check_cover_switch_data(s: Server, caller: isocast.proto.Caller, target_col: str, fresh_empty: bool)
+    needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    if !s.ctl.cover.on || caller is .LocalPerson { .. } { return }
+    if !fresh_empty && target_col == s.book.collection { return }
+    let .Some(protected) = isocast.proto.cover_data_keys(s.ctl.setup) else {
+        fail isocast.proto.denied("data: cannot verify Cover data dependencies while Cover is on; uncover or make the change locally")
+    }
+    if protected.is_empty() { return }
+    let parsed = ParsedDataFile {}
+    if !fresh_empty {
+        let path = data_file_path(s.book.dir, target_col)
+        if !path.is_empty() {
+            let text_opt: Option<str> = if pending_flush_lookup(s.data_persist, path) is .Some(t) { .Some(t) } else { read_regular_text_bounded(path, DATA_FILE_LIMIT) }
+            if text_opt is .Some(text) && parse_data_file(text) is .Some(loaded) {
+                parsed = loaded
+            }
+        }
+    }
+    let affected: Vec<str> = []
+    let next = store_after_switch(s, parsed)
+    for key in protected {
+        if next.get(key) != s.data.get(key) { affected.push(key.clone()) }
+    }
+    isocast.proto.authorize_cover_data(caller, s.ctl.cover.on, s.ctl.setup, affected)?
+}
+
+priv fn switch_collection_data(mut s: Server, prev_col: str, next_col: str) -> Vec<str> needs { std.sys.Fs, mediaio.Storage } {
+    if prev_col == next_col { return [] }
+    if s.data_persist.collection != prev_col && !prev_col.is_empty() {
+        s.data_persist.collection = prev_col.clone()
+    }
+    flush_data_sync(mut s)
+    load_collection_data_quiet(mut s, next_col, true)
+}
+
+priv fn summarize_switch_notes(notes: [str]) -> Vec<str> {
+    let overflow = 0u64
+    let evicted = 0u64
+    let other = 0u64
+    for n in notes {
+        if n.contains("left on disk") { overflow += 1 }
+        else if n.starts_with("evicted unpersisted key ") { evicted += 1 }
+        else { other += 1 }
+    }
+    let out: Vec<str> = []
+    if overflow > 0 { out.push("$overflow kept data key(s) left on disk (over active store limit)") }
+    if evicted > 0 { out.push("evicted $evicted unpersisted data key(s) to load collection kept data") }
+    if other > 0 { out.push("$other data notice(s) on collection switch") }
+    out
+}
+
+// Central collection-switch commit helper: enforces Cover data guard and swaps kept data.
+priv fn commit_collection_switch(mut s: Server, caller: isocast.proto.Caller, prev_col: str, next_col: str)
+    -> Vec<str> needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    if prev_col == next_col { return [] }
+    check_cover_switch_data(s, caller, next_col, false)?
+    let notes = switch_collection_data(mut s, prev_col, next_col)
+    if caller is .Plugin { .. } | .RemotePeer { .. } | .ObsWebsocket { .. } {
+        return summarize_switch_notes(notes.view_of())
+    }
+    notes
+}
+
+priv fn clear_leftover_collection_data(mut s: Server, col: str) needs { std.sys.Fs } {
+    let path = data_file_path(s.book.dir, col)
+    if path.is_empty() { return }
+    s.data_persist.pending_flush = [row.clone() for row in s.data_persist.pending_flush if row.0 != path]
+    if s.data_persist.in_flight_data is .Some(flight) && flight.0 == path && s.data_persist.in_flight_seq != 0 {
+        if !s.data_persist.deleted_write_seqs.contains(s.data_persist.in_flight_seq) {
+            s.data_persist.deleted_write_seqs.push(s.data_persist.in_flight_seq)
+        }
+        s.data_persist.in_flight_data = .None
+    }
+    std.sys.Fs.remove(path) ?? ()
+    std.sys.Fs.remove("$path.bak") ?? ()
+}
+
+priv fn copy_collection_data(mut s: Server, from_col: str, to_col: str) needs { std.sys.Fs, mediaio.Storage } {
+    if s.book.dir.is_empty() || from_col.is_empty() || to_col.is_empty() { return }
+    clear_leftover_collection_data(mut s, to_col)
+    let dst = data_file_path(s.book.dir, to_col)
+    if from_col == s.book.collection {
+        flush_data_sync(mut s)
+        let has_kept = (s.data_persist.meta.any { m => m.persist }) || !s.data_persist.preserved_overflow.is_empty()
+        let has_grants = s.binding_grants.any { g => g.collection == to_col || g.collection == from_col }
+        let src = data_file_path(s.book.dir, from_col)
+        if has_kept || has_grants || (std.sys.Fs.exists(src) ?? false) {
+            let bytes = encode_collection_data(s, from_col)
+            if s.data_persist.writing || !s.data_persist.pending_flush.is_empty() {
+                queue_pending_flush(mut s.data_persist, dst, bytes)
+            } else {
+                write_bytes_if_changed(dst, bytes) catch { e => { s.data_persist.save_error = e.message.clone() } }
+            }
+        }
+        return
+    }
+    let src = data_file_path(s.book.dir, from_col)
+    let text_opt: Option<str> = if pending_flush_lookup(s.data_persist, src) is .Some(t) { .Some(t) } else { read_regular_text_bounded(src, DATA_FILE_LIMIT) }
+    if text_opt is .Some(text) && parse_data_file(text).is_some() {
+        if s.data_persist.writing || !s.data_persist.pending_flush.is_empty() {
+            queue_pending_flush(mut s.data_persist, dst, text)
+        } else {
+            write_bytes_if_changed(dst, text) catch { e => { s.data_persist.save_error = e.message.clone() } }
+        }
+    }
+}
+
+priv fn delete_collection_data(mut s: Server, col: str) needs { std.sys.Fs } {
+    clear_leftover_collection_data(mut s, col)
+}
+
+priv fn note_collection_bindings_saved(mut s: Server, collection_id: str) needs { std.sys.Fs, mediaio.Storage } {
+    if s.book.dir.is_empty() || collection_id.is_empty() { return }
+    if collection_id == s.book.collection {
+        note_binding_grants_changed(mut s)
+        return
+    }
+    let jrows = encode_bounded_bindings(s.binding_grants.view_of(), collection_id)
+    if jrows.is_empty() { return }
+    let doc = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)),
+        ("values", isocast.proto.object([])),
+        ("bindings", isocast.proto.array(jrows)),
+    ]).encode()
+    let dst = data_file_path(s.book.dir, collection_id)
+    if s.data_persist.writing || !s.data_persist.pending_flush.is_empty() {
+        queue_pending_flush(mut s.data_persist, dst, "$doc\n")
+    } else {
+        write_bytes_if_changed(dst, "$doc\n") catch { e => { s.data_persist.save_error = e.message.clone() } }
+    }
+}
+
+priv fn data_percentile_us(samples: [u32], q_num: u64, q_den: u64) -> f64 {
+    if samples.is_empty() { return 0.0 }
+    let sorted = samples.to_vec()
+    let n = sorted.len()
+    let i = 1u64
+    while i < n {
+        let cur = sorted[i]
+        let j = i
+        while j > 0 && sorted[j - 1] > cur {
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        }
+        sorted[j] = cur
+        i += 1
+    }
+    let idx = ((n - 1) * q_num + q_den / 2) / q_den
+    sorted[std.num.min(idx, n - 1)].to_f64()
+}
+
+priv fn build_data_status(s: Server) -> std.json.Value {
+    let rows = s.data.list()
+    let bytes = 0u64
+    let persisted = 0u64
+    for row in rows {
+        bytes += row.key.len() + row.value_json.len()
+        if is_key_persisted(s.data_persist, row.key) { persisted += 1 }
+    }
+    let out = std.json.object()
+    out.push("revision", isocast.proto.value(s.demand.data_version))
+    out.push("keys", isocast.proto.value(rows.len()))
+    out.push("bytes", isocast.proto.value(bytes))
+    out.push("persisted", isocast.proto.value(persisted))
+    out.push("writes", isocast.proto.value(s.data_writes))
+    out.push("events", isocast.proto.value(s.data_persist.events_sent))
+    let p50 = data_percentile_us(s.data_persist.timings_us.view_of(), 50, 100)
+    let p99 = data_percentile_us(s.data_persist.timings_us.view_of(), 99, 100)
+    out.push("set_us", isocast.proto.object([
+        ("p50", isocast.proto.value(p50)),
+        ("p99", isocast.proto.value(p99)),
+    ]))
+    let path = data_file_path(s.book.dir, s.book.collection)
+    if !path.is_empty() {
+        out.push("file", isocast.proto.string(path))
+    }
+    if !s.data_persist.save_error.is_empty() {
+        out.push("save_error", isocast.proto.string(s.data_persist.save_error))
+    }
+    out.finish()
+}
+
+priv fn pump_data_events(mut s: Server) needs { Host } {
+    if s.data_persist.event_keys.is_empty() { return }
+    let now = Host.wall()
+    if s.data_persist.event_at > 0 && now < s.data_persist.event_at { return }
+    let keys = std.mem.replace(mut s.data_persist.event_keys, [])
+    sort_strings(mut keys)
+    s.data_persist.event_at = now + DATA_EVENT_INTERVAL_MS
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    isocast.control.emit(s.ctl, mut out, "data_changed", isocast.proto.object([
+        ("revision", isocast.proto.value(s.demand.data_version)),
+        ("keys", isocast.proto.value(keys)),
+    ]))
+    queue_events(mut s, out.events)
+    s.data_persist.events_sent += 1
+}
+
+// Background persistence worker shared by per-collection data and projectors.
+// Never blocks the control loop; skips disk writes when bytes already match.
+priv fn persist_worker(bus: PersistBus, wake: reactor.Waker)
+    needs { std.sys.Fs, mediaio.Storage, reactor.Reactor } {
+    while (try bus.jobs.recv()) is .Ok(job) {
+        let error = match try write_bytes_if_changed(job.path, job.bytes) {
+            .Ok(_) => "",
+            .Err(e) => e.message.clone(),
+        }
+        let _ = bus.done.try_send(PersistDone {
+            kind: job.kind,
+            gen: job.gen,
+            seq: job.seq,
+            path: job.path,
+            hash: job.hash,
+            error,
+        })
+        reactor.Reactor.signal(wake) ?? ()
+    }
+}
+
+priv fn persist_timeout(s: Server, timeout: i32) -> i32 needs { Host } {
+    let best = timeout
+    let now = Host.wall()
+    if s.data_persist.touched || s.proj_persist.touched { return 0 }
+    if !s.data_persist.pending_flush.is_empty() && !s.data_persist.writing {
+        if s.data_persist.pending_retry_at <= now { return 0 }
+        let left = std.num.min(2147483647u64, s.data_persist.pending_retry_at - now).to_i32()
+        if best < 0 || left < best { best = left }
+    }
+    if !s.data_persist.writing && s.data_persist.pending_flush.is_empty() && s.data_persist.save_at > 0 {
+        let left = std.num.min(2147483647u64, s.data_persist.save_at.saturating_sub(now)).to_i32()
+        if best < 0 || left < best { best = left }
+    }
+    if !s.proj_persist.writing && s.proj_persist.save_at > 0 {
+        let left = std.num.min(2147483647u64, s.proj_persist.save_at.saturating_sub(now)).to_i32()
+        if best < 0 || left < best { best = left }
+    }
+    if !s.data_persist.event_keys.is_empty() {
+        let left = if s.data_persist.event_at > now {
+            std.num.min(2147483647u64, s.data_persist.event_at - now).to_i32()
+        } else { 0i32 }
+        if best < 0 || left < best { best = left }
+    }
+    best
+}
+
+priv fn pump_persist(mut s: Server, bus: PersistBus) needs { Host, std.sys.Fs, std.sys.Stdio } {
+    let now = Host.wall()
+    while bus.done.try_recv() is .Ok(done) {
+        match done.kind {
+            .Data => {
+                let prev_flight = s.data_persist.in_flight_data.take()
+                s.data_persist.writing = false
+                s.data_persist.in_flight_seq = 0
+                if s.data_persist.deleted_write_seqs.contains(done.seq) {
+                    s.data_persist.deleted_write_seqs = [q for q in s.data_persist.deleted_write_seqs if q != done.seq]
+                    std.sys.Fs.remove(done.path) ?? ()
+                    std.sys.Fs.remove("${done.path}.bak") ?? ()
+                } else if done.error.is_empty() {
+                    if done.gen == 0 {
+                        s.data_persist.pending_retries = 0
+                        s.data_persist.pending_retry_at = 0
+                    } else if done.gen == s.data_persist.gen {
+                        s.data_persist.last_written_path = done.path
+                        s.data_persist.last_written_hash = done.hash
+                        s.data_persist.save_error = ""
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("isocastd: could not save ${done.path}: ${done.error}")
+                    if done.gen == 0 {
+                        if s.data_persist.pending_retries < DATA_MAX_PENDING_RETRIES {
+                            if prev_flight is .Some(item) && !(s.data_persist.pending_flush.any { row => row.0 == item.0 }) {
+                                s.data_persist.pending_flush.push(item)
+                                s.data_persist.pending_retries += 1
+                                s.data_persist.pending_retry_at = now + DATA_SAVE_RETRY_MS
+                            }
+                        } else {
+                            s.data_persist.pending_retries = 0
+                            s.data_persist.pending_retry_at = 0
+                        }
+                    } else if done.gen == s.data_persist.gen {
+                        s.data_persist.save_error = done.error
+                        s.data_persist.dirty = true
+                        s.data_persist.save_at = now + DATA_SAVE_RETRY_MS
+                    }
+                }
+            },
+            .Projectors => {
+                s.proj_persist.writing = false
+                if done.error.is_empty() {
+                    if done.gen == s.proj_persist.gen {
+                        s.proj_persist.last_written_path = done.path
+                        s.proj_persist.last_written_hash = done.hash
+                    }
+                } else {
+                    std.sys.Stdio.eprintln("isocastd: could not save ${done.path}: ${done.error}")
+                    if done.gen == s.proj_persist.gen {
+                        s.proj_persist.dirty = true
+                        s.proj_persist.save_at = now + DATA_SAVE_RETRY_MS
+                    }
+                }
+            },
+        }
+    }
+
+    // Arm debounce timers for recent mutations (300 ms quiet, 1000 ms max).
+    if s.data_persist.touched {
+        s.data_persist.touched = false
+        if s.data_persist.dirty {
+            if s.data_persist.first_dirty_ms == 0 { s.data_persist.first_dirty_ms = now }
+            let quiet = now + DATA_SAVE_QUIET_MS
+            let max_due = s.data_persist.first_dirty_ms + DATA_SAVE_AT_MOST_MS
+            s.data_persist.save_at = std.num.min(quiet, max_due)
+        }
+    }
+    if s.proj_persist.touched {
+        s.proj_persist.touched = false
+        if s.proj_persist.dirty {
+            if s.proj_persist.first_dirty_ms == 0 { s.proj_persist.first_dirty_ms = now }
+            let quiet = now + DATA_SAVE_QUIET_MS
+            let max_due = s.proj_persist.first_dirty_ms + DATA_SAVE_AT_MOST_MS
+            s.proj_persist.save_at = std.num.min(quiet, max_due)
+        }
+    }
+
+    // Drain queued previous-collection snapshots first so writes stay ordered.
+    if !s.data_persist.writing && !s.data_persist.pending_flush.is_empty() && now >= s.data_persist.pending_retry_at {
+        if s.data_persist.pending_flush.try_remove(0) is .Some(item) {
+            let hash = std.enc.hex_32(std.crypto.sha256(item.1))
+            s.data_persist.write_seq += 1
+            let seq = s.data_persist.write_seq
+            let job = PersistJob {
+                kind: .Data,
+                gen: 0,
+                seq,
+                path: item.0.clone(),
+                bytes: item.1.clone(),
+                hash,
+            }
+            if bus.jobs.try_send(job).is_ok() {
+                s.data_persist.writing = true
+                s.data_persist.in_flight_seq = seq
+                s.data_persist.in_flight_data = .Some((item.0.clone(), item.1.clone()))
+            } else {
+                s.data_persist.pending_flush.push(item)
+            }
+        }
+    }
+
+    if !s.data_persist.writing && s.data_persist.pending_flush.is_empty() &&
+        s.data_persist.dirty && s.data_persist.save_at > 0 && now >= s.data_persist.save_at {
+        let col = if s.data_persist.collection.is_empty() { s.book.collection.clone() } else { s.data_persist.collection.clone() }
+        let path = data_file_path(s.book.dir, col)
+        if !path.is_empty() {
+            let bytes = encode_collection_data(s, col)
+            let hash = std.enc.hex_32(std.crypto.sha256(bytes))
+            if s.data_persist.last_written_path == path && s.data_persist.last_written_hash == hash {
+                s.data_persist.dirty = false
+                s.data_persist.first_dirty_ms = 0
+                s.data_persist.save_at = 0
+                s.data_persist.save_error = ""
+            } else {
+                s.data_persist.write_seq += 1
+                let seq = s.data_persist.write_seq
+                let flight_path = path.clone()
+                let flight_bytes = bytes.clone()
+                let job = PersistJob {
+                    kind: .Data,
+                    gen: s.data_persist.gen,
+                    seq,
+                    path,
+                    bytes,
+                    hash,
+                }
+                if bus.jobs.try_send(job).is_ok() {
+                    s.data_persist.dirty = false
+                    s.data_persist.first_dirty_ms = 0
+                    s.data_persist.save_at = 0
+                    s.data_persist.writing = true
+                    s.data_persist.writing_gen = s.data_persist.gen
+                    s.data_persist.in_flight_seq = seq
+                    s.data_persist.in_flight_data = .Some((flight_path, flight_bytes))
+                }
+            }
+        } else {
+            s.data_persist.dirty = false
+            s.data_persist.first_dirty_ms = 0
+            s.data_persist.save_at = 0
+        }
+    }
+
+    if !s.proj_persist.writing && s.proj_persist.dirty && s.proj_persist.save_at > 0 && now >= s.proj_persist.save_at {
+        let path = projectors_file_path(s.book.dir)
+        if !path.is_empty() {
+            let bytes = encode_projectors_saved(s)
+            let hash = std.enc.hex_32(std.crypto.sha256(bytes))
+            if s.proj_persist.last_written_path == path && s.proj_persist.last_written_hash == hash {
+                s.proj_persist.dirty = false
+                s.proj_persist.first_dirty_ms = 0
+                s.proj_persist.save_at = 0
+            } else {
+                let job = PersistJob {
+                    kind: .Projectors,
+                    gen: s.proj_persist.gen,
+                    seq: 0,
+                    path,
+                    bytes,
+                    hash,
+                }
+                if bus.jobs.try_send(job).is_ok() {
+                    s.proj_persist.dirty = false
+                    s.proj_persist.first_dirty_ms = 0
+                    s.proj_persist.save_at = 0
+                    s.proj_persist.writing = true
+                }
+            }
+        } else {
+            s.proj_persist.dirty = false
+            s.proj_persist.first_dirty_ms = 0
+            s.proj_persist.save_at = 0
+        }
+    }
+}
+
+priv fn flush_all_persist(mut s: Server, bus: PersistBus) {
+    // Queue every unsaved item onto the background worker before joining it.
+    let pending = std.mem.replace(mut s.data_persist.pending_flush, [])
+    let had_pending = !pending.is_empty()
+    for item in pending {
+        let hash = std.enc.hex_32(std.crypto.sha256(item.1))
+        s.data_persist.write_seq += 1
+        let _ = bus.jobs.send(PersistJob { kind: .Data, gen: 0, seq: s.data_persist.write_seq, path: item.0.clone(), bytes: item.1.clone(), hash })
+    }
+    if s.data_persist.dirty && !s.book.dir.is_empty() {
+        let col = if s.data_persist.collection.is_empty() { s.book.collection.clone() } else { s.data_persist.collection.clone() }
+        let path = data_file_path(s.book.dir, col)
+        if !path.is_empty() {
+            let bytes = encode_collection_data(s, col)
+            let hash = std.enc.hex_32(std.crypto.sha256(bytes))
+            // Never skip while a write is in flight or pending (A->B->A revert).
+            if s.data_persist.writing || had_pending || s.data_persist.last_written_path != path || s.data_persist.last_written_hash != hash {
+                s.data_persist.write_seq += 1
+                let _ = bus.jobs.send(PersistJob { kind: .Data, gen: s.data_persist.gen, seq: s.data_persist.write_seq, path, bytes, hash })
+            }
+        }
+        s.data_persist.dirty = false
+    }
+    if s.proj_persist.dirty && !s.book.dir.is_empty() {
+        let path = projectors_file_path(s.book.dir)
+        if !path.is_empty() {
+            let bytes = encode_projectors_saved(s)
+            let hash = std.enc.hex_32(std.crypto.sha256(bytes))
+            // Never skip while a projector write is in flight (A->B->A revert).
+            if s.proj_persist.writing || s.proj_persist.last_written_path != path || s.proj_persist.last_written_hash != hash {
+                let _ = bus.jobs.send(PersistJob { kind: .Projectors, gen: s.proj_persist.gen, seq: 0, path, bytes, hash })
+            }
+        }
+        s.proj_persist.dirty = false
+    }
+}
+
+test "per-collection data persists values, writers, and binding authority across restarts and collection switches" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        let base_doc = r##"{"version":1,"name":"Show","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"source":"bg"},{"id":"score_lbl","content":{"kind":"text","data":"score.home","size":24},"rect":{"x":0,"y":0,"width":200,"height":40}}]}]}"##
+        let s = hotkeys_test_server(base_doc)?
+        let person = isocast.proto.Caller.LocalPerson { by: "ctl" }
+        let m = isocast.library.PluginManifest.parse(r#"{"id":"board","name":"Board","version":"1.0.0","api":1,"permissions":{"methods":["apply","data_get","data_set","data_delete"],"data_read":["score"],"data_write":["score"]}}"#)?
+        s.extensions.push(Extension { manifest: m, recordings: "", filters: [], enabled: true })
+        let plugin = isocast.proto.Caller.Plugin { id: "board", scopes: ["apply", "data_get", "data_set", "data_delete"], limits: isocast.proto.InstallLimits { data_read: ["score"] } }
+
+        // Local person writes persisted scalar/nested keys and one ephemeral key; plugin writes a persisted score key.
+        let r1 = data_rpc(mut s, person, "data_set", isocast.proto.parse_json(r#"{"values":{"title":"Finals","meta.nested":{"ok":true,"arr":[1,2.5,null]}},"persist":true}"#)?)?
+        assert isocast.proto.strings(isocast.proto.get(r1, "changed")).contains("title")
+        let _ = data_rpc(mut s, person, "data_set", isocast.proto.parse_json(r#"{"values":{"temp.note":"ephemeral"}}"#)?)?
+        let _ = data_rpc(mut s, plugin, "data_set", isocast.proto.parse_json(r#"{"values":{"score.home":7},"persist":true}"#)?)?
+
+        // Record plugin binding grant tied to score.home.
+        s.binding_grants.push(BindingGrant { collection: "default", slot: "live/main/score_lbl", key: "score.home", plugin: "board" })
+        note_binding_grants_changed(mut s)
+
+        // Updating an already-persisted key without `persist` keeps it persisted and updates writer.
+        let _ = data_rpc(mut s, person, "data_set", isocast.proto.parse_json(r#"{"values":{"title":"Grand Finals"}}"#)?)?
+        assert is_key_persisted(s.data_persist, "title")
+        assert is_key_persisted(s.data_persist, "score.home")
+        assert !is_key_persisted(s.data_persist, "temp.note")
+
+        let got = data_rpc(mut s, person, "data_get", isocast.proto.parse_json(r#"{"keys":["title","score.home","temp.note","nope"]}"#)?)?
+        assert isocast.proto.strings(isocast.proto.get(got, "persisted")) == ["score.home", "title"] ||
+            isocast.proto.strings(isocast.proto.get(got, "persisted")) == ["title", "score.home"]
+        assert isocast.proto.strings(isocast.proto.get(got, "missing")) == ["nope"]
+
+        // Flush to collections/default.data.json and verify on-disk file has values, writers, and bindings.
+        flush_data_sync(mut s)
+        let saved_bytes = mediaio.SimControl.crash_snapshot("/book/collections/default.data.json", [])?
+        std.sys.Fs.write("/book/collections/default.data.json", saved_bytes)?
+        let on_disk = std.sys.Fs.read_text("/book/collections/default.data.json")?
+        let disk_json = std.json.Value.parse(on_disk)?
+        assert isocast.proto.number(disk_json, "version", 0) == 1
+        assert isocast.proto.text(isocast.proto.get(disk_json, "values"), "title", "") == "Grand Finals"
+        assert isocast.proto.number(isocast.proto.get(disk_json, "values"), "score.home", 0) == 7
+        assert isocast.proto.get(isocast.proto.get(disk_json, "values"), "temp.note").is_null()
+        assert isocast.proto.text(isocast.proto.get(isocast.proto.get(disk_json, "writers"), "score.home"), "kind", "") == "plugin"
+        assert isocast.proto.text(isocast.proto.get(isocast.proto.get(disk_json, "writers"), "score.home"), "id", "") == "board"
+        assert isocast.proto.text(isocast.proto.get(isocast.proto.get(disk_json, "writers"), "title"), "kind", "") == "local"
+        assert isocast.proto.items(isocast.proto.get(disk_json, "bindings")).len() == 1
+
+        // Also seed a second collection with a plugin binding grant to test multi-collection recovery on damaged data-bindings.json.
+        let lib_entries: Vec<isocast.library.LibraryEntry> = [
+            isocast.library.LibraryEntry { id: "default", kind: .Collection, name: "Default", current: true, document: isocast.proto.object([]) },
+            isocast.library.LibraryEntry { id: "other", kind: .Collection, name: "Other", current: false, document: isocast.proto.object([]) },
+            isocast.library.LibraryEntry { id: "default", kind: .Profile, name: "Default", current: true, document: isocast.proto.object([]) },
+        ]
+        std.sys.write_text("/book/collections/other.data.json", r#"{"version":1,"values":{"title":"Other Show"},"bindings":[{"slot":"live/main/other_lbl","key":"score.away","plugin":"board"}]}"#)?
+
+        // Simulate restart with missing/damaged data-bindings.json: persisted values, writers,
+        // and binding grants across ALL collections are restored and live demand buffer is synced.
+        let s2 = hotkeys_test_server(base_doc)?
+        s2.book.lib = isocast.library.Library.from_json(isocast.proto.object([("entries", isocast.proto.value(lib_entries))]).encode())?
+        load_collection_data(mut s2)
+        assert s2.data.get("title") == .Some("\"Grand Finals\"")
+        assert s2.data.get("meta.nested") == .Some(r#"{"ok":true,"arr":[1,2.5,null]}"#)
+        assert s2.data.get("score.home") == .Some("7")
+        assert s2.data.get("temp.note").is_none()
+        assert s2.demand.data_len > 0
+        assert key_writer(s2.data_persist, "score.home") is .Some(w) && w.kind == "plugin" && w.id == "board"
+        assert s2.binding_grants.len() == 2
+        assert s2.binding_grants.any { g => g.collection == "default" && g.key == "score.home" && g.plugin == "board" }
+        assert s2.binding_grants.any { g => g.collection == "other" && g.key == "score.away" && g.plugin == "board" }
+        // Plugin is not installed on s2 -> its restored binding grant blanks score_lbl.
+        assert build_text_doc(s2, person, "live", "").boxes[0].spans[0].text == ""
+
+        // Adding another key after restart preserves the earlier plugin writer metadata.
+        let _ = data_rpc(mut s2, person, "data_set", isocast.proto.parse_json(r#"{"values":{"round":2},"persist":true}"#)?)?
+        flush_data_sync(mut s2)
+        let saved2 = mediaio.SimControl.crash_snapshot("/book/collections/default.data.json", [])?
+        std.sys.Fs.write("/book/collections/default.data.json", saved2)?
+        let disk2 = std.json.Value.parse(std.sys.Fs.read_text("/book/collections/default.data.json")?)?
+        assert isocast.proto.text(isocast.proto.get(isocast.proto.get(disk2, "writers"), "score.home"), "id", "") == "board"
+        assert isocast.proto.number(isocast.proto.get(disk2, "values"), "round", 0) == 2
+
+        // Switching collections replaces persisted keys while keeping ephemeral keys.
+        let _ = data_rpc(mut s2, person, "data_set", isocast.proto.parse_json(r#"{"values":{"live.flag":true}}"#)?)?
+        let _ = switch_collection_data(mut s2, "default", "other")
+        assert s2.data.get("title") == .Some("\"Other Show\"")
+        assert s2.data.get("score.home").is_none()
+        assert s2.data.get("live.flag") == .Some("true")
+        assert key_writer(s2.data_persist, "title") is .Some(iw) && iw.kind == "imported"
+
+        // Turning off persist removes the key from disk on flush.
+        let _ = data_rpc(mut s2, person, "data_set", isocast.proto.parse_json(r#"{"values":{"title":"Other Show"},"persist":false}"#)?)?
+        assert !is_key_persisted(s2.data_persist, "title")
+        flush_data_sync(mut s2)
+        let saved_other = mediaio.SimControl.crash_snapshot("/book/collections/other.data.json", [])?
+        std.sys.Fs.write("/book/collections/other.data.json", saved_other)?
+        let disk_other = std.json.Value.parse(std.sys.Fs.read_text("/book/collections/other.data.json")?)?
+        assert isocast.proto.get(isocast.proto.get(disk_other, "values"), "title").is_null()
+
+        // Damaged data file never fails startup and is preserved aside.
+        std.sys.write_text("/book/collections/broken.data.json", "{not-json")?
+        let s3 = hotkeys_test_server(base_doc)?
+        s3.book.collection = "broken"
+        load_collection_data(mut s3)
+        assert s3.data.list().is_empty()
+        assert std.sys.Fs.exists("/book/collections/broken.data.broken.json")? ||
+            std.sys.Fs.exists("/book/collections/broken.data.json.damaged-1")?
+    }
+}
+
+test "B3 roundtrip limits, bad writer degradation, kept-over-unkept switch, overflow preservation, and >4KB live demand" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        std.sys.Fs.make_dir_all("/book/collections")?
+        let base_doc = r##"{"version":1,"name":"Show","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"source":"bg"},{"id":"score_lbl","content":{"kind":"text","data":"score.home","size":24},"rect":{"x":0,"y":0,"width":200,"height":40}}]}]}"##
+        let s = hotkeys_test_server(base_doc)?
+
+        // 1. Plugin with 100 data_write/data_read prefixes (> old 64 limit) + long caller label (> 256 bytes) + deeply nested 32-level array.
+        let prefs: Vec<str> = []
+        for i in 0u64..100 { prefs.push("p$i") }
+        let manifest_json = isocast.proto.object([
+            ("id", isocast.proto.string("big")),
+            ("name", isocast.proto.string("Big")),
+            ("version", isocast.proto.string("1.0.0")),
+            ("api", isocast.proto.value(1u64)),
+            ("permissions", isocast.proto.object([
+                ("methods", isocast.proto.array([isocast.proto.string("data_get"), isocast.proto.string("data_set")])),
+                ("data_read", isocast.proto.value(prefs.clone())),
+                ("data_write", isocast.proto.value(prefs)),
+            ])),
+        ]).encode()
+        let m = isocast.library.PluginManifest.parse(manifest_json)?
+        s.extensions.push(Extension { manifest: m, recordings: "", filters: [], enabled: true })
+        let plugin = isocast.proto.Caller.Plugin { id: "big", scopes: ["data_get", "data_set"] }
+        let _ = data_rpc(mut s, plugin, "data_set", isocast.proto.parse_json(r#"{"values":{"p65.val":"ok"},"persist":true}"#)?)?
+
+        let long_by = "u".repeat(400)
+        let long_person = isocast.proto.Caller.LocalPerson { by: long_by }
+        let deep = "${"[".repeat(32)}${"\"0123456789abcdef\",".repeat(3000)}0${"]".repeat(32)}"
+        let _ = data_rpc(mut s, long_person, "data_set", isocast.proto.parse_json("{\"values\":{\"score.home\":\"42\",\"deep.arr\":$deep},\"persist\":true}")?)?
+        // Over 4 KiB store still delivers bound key `score.home` into live demand buffer!
+        assert s.data.to_json().len() > 4096
+        assert s.demand.data_len > 0
+        let live_vals = std.json.Value.parse(std.text.from_utf8_slice(s.demand.values[0..s.demand.data_len]) ?? "{}")?
+        assert isocast.proto.text(live_vals, "score.home", "") == "42"
+
+        flush_data_sync(mut s)
+        let saved = mediaio.SimControl.crash_snapshot("/book/collections/default.data.json", [])?
+        assert saved.len() < 100000
+        std.sys.Fs.write("/book/collections/default.data.json", saved)?
+
+        let s_reload = hotkeys_test_server(base_doc)?
+        load_collection_data(mut s_reload)
+        assert s_reload.data.get("p65.val") == .Some("\"ok\"")
+        assert s_reload.data.get("score.home") == .Some("\"42\"")
+        assert s_reload.data.get("deep.arr").is_some()
+        assert s_reload.demand.data_len > 0
+
+        // 2. Bad individual writer row degrades to `imported` instead of rejecting the file.
+        std.sys.write_text("/book/collections/badw.data.json", r#"{"version":1,"values":{"a":1,"b":2},"writers":{"a":{"kind":"bogus"},"b":{"kind":"local","id":"ok"}}}"#)?
+        let s_badw = hotkeys_test_server(base_doc)?
+        s_badw.book.collection = "badw"
+        load_collection_data(mut s_badw)
+        assert s_badw.data.get("a") == .Some("1") && s_badw.data.get("b") == .Some("2")
+        assert key_writer(s_badw.data_persist, "a") is .Some(wa) && wa.kind == "imported"
+        assert key_writer(s_badw.data_persist, "b") is .Some(wb) && wb.kind == "local"
+
+        // 3. Switch with 100 unkept keys into a collection with 200 kept keys: all 200 kept keys load and survive edits.
+        let s_sw = hotkeys_test_server(base_doc)?
+        let person = isocast.proto.Caller.LocalPerson { by: "ctl" }
+        for i in 0u64..100 {
+            let _ = data_rpc(mut s_sw, person, "data_set", isocast.proto.object([
+                ("values", isocast.proto.object([("ep.k$i", isocast.proto.value(i))])),
+            ]))?
+        }
+        let kept_obj = std.json.object()
+        for i in 0u64..200 { kept_obj.push("k.v$i", isocast.proto.value(i)) }
+        let kept_file = isocast.proto.object([("version", isocast.proto.value(1u64)), ("values", kept_obj.finish())]).encode()
+        std.sys.write_text("/book/collections/big200.data.json", "$kept_file\n")?
+        let notes = switch_collection_data(mut s_sw, "default", "big200")
+        assert !notes.is_empty()
+        for i in 0u64..200 { assert s_sw.data.get("k.v$i") == .Some("$i") }
+        let _ = data_rpc(mut s_sw, person, "data_set", isocast.proto.parse_json(r#"{"values":{"k.v0":999},"persist":true}"#)?)?
+        flush_data_sync(mut s_sw)
+        let saved200 = mediaio.SimControl.crash_snapshot("/book/collections/big200.data.json", [])?
+        let disk200 = std.json.Value.parse(std.text.from_utf8_slice(saved200.view_of())?)?
+        assert isocast.proto.number(isocast.proto.get(disk200, "values"), "k.v0", 0) == 999
+        assert isocast.proto.number(isocast.proto.get(disk200, "values"), "k.v199", 0) == 199
+
+        // 4. Overflow kept keys (> 256 limit) are preserved on disk across edits instead of erased.
+        let over_obj = std.json.object()
+        for i in 0u64..260 { over_obj.push("ov.k$i", isocast.proto.value(i)) }
+        let over_file = isocast.proto.object([("version", isocast.proto.value(1u64)), ("values", over_obj.finish())]).encode()
+        std.sys.write_text("/book/collections/over260.data.json", "$over_file\n")?
+        let ov_notes = switch_collection_data(mut s_sw, "big200", "over260")
+        // 4 overflow kept keys preserved on disk + 56 remaining unkept keys evicted cleanly.
+        assert ov_notes.len() == 60 && s_sw.data_persist.preserved_overflow.len() == 4
+        let _ = data_rpc(mut s_sw, person, "data_set", isocast.proto.parse_json(r#"{"values":{"ov.k0":777},"persist":true}"#)?)?
+        flush_data_sync(mut s_sw)
+        let saved260 = mediaio.SimControl.crash_snapshot("/book/collections/over260.data.json", [])?
+        let disk260 = std.json.Value.parse(std.text.from_utf8_slice(saved260.view_of())?)?
+        let vals260 = isocast.proto.get(disk260, "values")
+        assert isocast.proto.number(vals260, "ov.k0", 0) == 777
+        assert isocast.proto.number(vals260, "ov.k259", 0) == 259
+    }
+}
+
+test "debounced persistence coalesces rapid updates, preserves A-B-A reverts, avoids timeout spin, and keeps Rust data_changed" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, reactor.Reactor.Disabled } {
+        std.sys.Fs.make_dir_all("/book/collections")?
+        let base_doc = r##"{"version":1,"name":"Show","canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"source":"bg"}]}]}"##
+        let s = hotkeys_test_server(base_doc)?
+        let person = isocast.proto.Caller.LocalPerson { by: "ctl" }
+        let bus = PersistBus {}
+        defer release_persist(move bus)
+
+        // Rapid burst of 50 updates marks dirty once without blocking or emitting a job yet.
+        for i in 0u64..50 {
+            let _ = data_rpc(mut s, person, "data_set", isocast.proto.object([
+                ("values", isocast.proto.object([("score.home", isocast.proto.value(i))])),
+                ("persist", isocast.proto.value(true)),
+            ]))?
+        }
+        assert s.data_persist.dirty && s.data_persist.touched
+        pump_persist(mut s, bus)
+        assert !s.data_persist.writing && bus.jobs.try_recv().is_err()
+
+        // Coalesced data_changed matches Rust: watch-only plugins keep receiving key names.
+        let m_watch_only = isocast.library.PluginManifest.parse(r#"{"id":"wo","name":"WO","version":"1.0.0","api":1,"permissions":{"methods":["watch"]}}"#)?
+        s.extensions.push(Extension { manifest: m_watch_only, recordings: "", filters: [], listener: 101, enabled: true })
+        s.clients.push(Client { fd: 20, scope: 101, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(4096)? })
+        for fd in [10u64, 20u64] {
+            s.ctl.watchers.push(isocast.control.Watcher { client: fd, kinds: ["data_changed"], except: [] })
+        }
+        let _ = data_rpc(mut s, person, "data_set", isocast.proto.parse_json(r#"{"values":{"other.secret":"x"}}"#)?)?
+        assert persist_timeout(s, -1) == 0
+        pump_data_events(mut s)
+        assert s.data_persist.events_sent == 1 && s.data_persist.event_keys.is_empty()
+        let t10 = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        let t20 = std.text.from_utf8_slice(s.clients[1].out.peek()) ?? ""
+        assert t10.contains("score.home") && t10.contains("other.secret")
+        assert t20.contains("score.home") && t20.contains("other.secret")
+        assert s.data_persist.save_at == DATA_SAVE_QUIET_MS
+        assert persist_timeout(s, -1) == DATA_SAVE_QUIET_MS.to_i32()
+
+        // While a data write is in flight or waiting behind pending_flush retry, save_at does not spin timeout to 0.
+        s.data_persist.writing = true
+        s.data_persist.save_at = 1
+        assert persist_timeout(s, 500) == 500
+        s.data_persist.writing = false
+        s.data_persist.pending_flush.push(("/book/collections/other.data.json", "{}"))
+        s.data_persist.pending_retry_at = 1000
+        assert persist_timeout(s, -1) == 1000
+        s.data_persist.pending_flush.clear()
+        s.data_persist.pending_retry_at = 0
+
+        // Flush on exit sends one job with value 49.
+        flush_all_persist(mut s, bus)
+        let .Ok(job) = bus.jobs.try_recv() else { assert false; return }
+        assert job.path == "/book/collections/default.data.json"
+        assert job.bytes.contains("\"score.home\":49")
+        assert bus.jobs.try_recv().is_err()
+
+        // Identical hash skips a second flush when idle...
+        s.data_persist.last_written_path = job.path.clone()
+        s.data_persist.last_written_hash = job.hash.clone()
+        s.data_persist.dirty = true
+        s.data_persist.writing = false
+        flush_all_persist(mut s, bus)
+        assert bus.jobs.try_recv().is_err()
+
+        // ...but NEVER skips while another write (B) is still in flight (A -> B -> A lost update fix)!
+        s.data_persist.dirty = true
+        s.data_persist.writing = true
+        flush_all_persist(mut s, bus)
+        let .Ok(job_aba) = bus.jobs.try_recv() else { assert false; return }
+        assert job_aba.hash == job.hash
+    }
+}
+
+test "R1 eviction Cover check, R2 bounded plugin bindings, delete-recreate during write, and redacted switch notes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        let base_doc = r##"{"version":1,"name":"Show","canvas":{"width":320,"height":180,"fps":20},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"},{"id":"lbl","kind":"text","data":"cover.line"}],"scenes":[{"id":"safe","items":[{"source":"bg"},{"source":"lbl"}]}],"cover":{"scene":"safe"}}"##
+        let s = hotkeys_test_server(base_doc)?
+        let person = isocast.proto.Caller.LocalPerson { by: "ctl" }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "mcp" }
+        let plugin = isocast.proto.Caller.Plugin { id: "p", scopes: ["library_switch"], limits: isocast.proto.InstallLimits { data_read: ["score"] } }
+
+        // R1: Target collection B has 256 kept keys; current collection has unkept cover.line with Cover on.
+        let full_obj = std.json.object()
+        for i in 0u64..256 { full_obj.push("k.v$i", isocast.proto.value(i)) }
+        let full_file = isocast.proto.object([("version", isocast.proto.value(1u64)), ("values", full_obj.finish())]).encode()
+        std.sys.write_text("/book/collections/full256.data.json", "$full_file\n")?
+
+        let _ = data_rpc(mut s, person, "data_set", isocast.proto.parse_json(r#"{"values":{"cover.line":"Stay Safe"}}"#)?)?
+        assert !is_key_persisted(s.data_persist, "cover.line")
+        s.ctl.cover.on = true
+
+        // MCP switch into full256 would evict unkept cover.line -> refused, value untouched.
+        assert (try check_cover_switch_data(s, mcp, "full256", false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert (try commit_collection_switch(mut s, mcp, "default", "full256")) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert s.data.get("cover.line") == .Some("\"Stay Safe\"")
+
+        // Local person succeeds; Note #3: plugin switch notes return counts without key names or paths.
+        s.ctl.cover.on = false
+        let plug_notes = commit_collection_switch(mut s, plugin, "default", "full256")?
+        assert plug_notes.len() == 1 && plug_notes[0].contains("1 unpersisted") && !plug_notes[0].contains("cover.line") && !plug_notes[0].contains("/book")
+
+        // R2: Person sets kept key; plugin adds oversized key (>128 chars), oversized slot (>8192 bytes),
+        // and 520 labels with an 8100-byte group id (>1 MiB total) -> saved file stays bounded and reloads cleanly.
+        let s2 = hotkeys_test_server(base_doc)?
+        let _ = data_rpc(mut s2, person, "data_set", isocast.proto.parse_json(r#"{"values":{"title":"Keep Me"},"persist":true}"#)?)?
+        let long_key = "score.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let long_slot = "safe/main/gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg"
+        s2.binding_grants.push(BindingGrant { collection: "default", slot: "safe/main/a", key: long_key, plugin: "p" })
+        s2.binding_grants.push(BindingGrant { collection: "default", slot: long_slot, key: "score.ok", plugin: "p" })
+        let grp = "g".repeat(8050)
+        for i in 0u64..520 {
+            s2.binding_grants.push(BindingGrant { collection: "default", slot: "safe/$grp/l$i", key: "score.ok", plugin: "p" })
+        }
+        note_binding_grants_changed(mut s2)
+        flush_data_sync(mut s2)
+        let saved_r2 = mediaio.SimControl.crash_snapshot("/book/collections/default.data.json", [])?
+        assert saved_r2.len() <= DATA_FILE_LIMIT
+        std.sys.Fs.write("/book/collections/default.data.json", saved_r2)?
+
+        let s2_reload = hotkeys_test_server(base_doc)?
+        load_collection_data(mut s2_reload)
+        assert s2_reload.data.get("title") == .Some("\"Keep Me\"")
+
+        // Bad individual binding rows in file are skipped rather than discarding kept values.
+        std.sys.write_text("/book/collections/badb.data.json", r#"{"version":1,"values":{"title":"Safe"},"bindings":[42,{"slot":"","key":"a","plugin":"p"},{"slot":"s","key":"score.ok","plugin":"p"}]}"#)?
+        let s_badb = hotkeys_test_server(base_doc)?
+        s_badb.book.collection = "badb"
+        load_collection_data(mut s_badb)
+        assert s_badb.data.get("title") == .Some("\"Safe\"")
+        let badb_grants = [g.clone() for g in s_badb.binding_grants if g.collection == "badb"]
+        assert badb_grants.len() == 1 && badb_grants[0].key == "score.ok"
+
+        // Note #1: Deleting & recreating a collection during an in-flight write clears in_flight_data
+        // and queues the copy behind the in-flight write in pending_flush.
+        let s3 = hotkeys_test_server(base_doc)?
+        s3.data_persist.writing = true
+        s3.data_persist.in_flight_seq = 7
+        s3.data_persist.in_flight_data = .Some(("/book/collections/recreated.data.json", r#"{"version":1,"values":{"old.key":1}}"#))
+        clear_leftover_collection_data(mut s3, "recreated")
+        assert s3.data_persist.in_flight_data.is_none()
+        assert s3.data_persist.deleted_write_seqs.contains(7)
+        assert pending_flush_lookup(s3.data_persist, "/book/collections/recreated.data.json").is_none()
+        let _ = data_rpc(mut s3, person, "data_set", isocast.proto.parse_json(r#"{"values":{"new.key":2},"persist":true}"#)?)?
+        copy_collection_data(mut s3, "default", "recreated")
+        assert pending_flush_lookup(s3.data_persist, "/book/collections/recreated.data.json") is .Some(txt) && txt.contains("new.key")
+    }
+}
