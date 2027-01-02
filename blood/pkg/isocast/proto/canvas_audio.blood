@@ -295,13 +295,22 @@ pub fn setup_has_stingers(setup: Setup) -> bool {
     false
 }
 
+@derive(std.Eq)
+priv struct CanvasSceneMask {
+    active: u32, vod: u32, on_air: u32,
+    deleg_live: Vec<str>, deleg_vod: Vec<str>,
+}
+
 priv fn canvas_scene_audio_mask(setup: Setup, scene_id: str, canvas_id: str,
-    placed: [str], names: [str], raw_sources: [std.json.Value], covered: bool, cover_mute: bool) -> (u32, u32) {
+    placed: [str], names: [str], raw_sources: [std.json.Value], covered: bool, cover_mute: bool) -> CanvasSceneMask {
     let shown = visible_sources_on(setup, scene_id, canvas_id)
     let cov_allowed: Vec<str> = if covered && (try cover_media(setup)) is .Ok(v) { v } else { [] }
     let slots = audio_slot_indices(setup)
     let active_mask = 0u32
+    let vod_mask = 0u32
     let on_air_mask = 0u32
+    let deleg_live_ids: Vec<str> = []
+    let deleg_vod_ids: Vec<str> = []
     for k in 0..slots.len() {
         if k >= MAX_AUDIO_SLOTS { break }
         let i = slots[k]
@@ -325,14 +334,24 @@ priv fn canvas_scene_audio_mask(setup: Setup, scene_id: str, canvas_id: str,
         }
         let suppressed = i < raw_sources.len() && ingest_audio_muted(raw_sources[i])
         let direct = on_air && (names.any { id => id == src.id })
-        let delegated = !covered && (src.kind != "media" || on_air) &&
-            ingest_audio_delegated_on(raw_sources, names, shown.view_of(), src.id)
-        let active = enabled && !suppressed && mode != "monitor_only" && (direct || delegated)
+        let route_ok = enabled && !suppressed && mode != "monitor_only"
+        let (deleg_live, deleg_vod) = if route_ok && !covered && on_air && !direct {
+            // Record eligible delegator identities per target and bus (ignoring
+            // mute) so distinct delegators cannot share a mix across a hold or
+            // delayed scene cut, and encoder admission reserves the split.
+            let (dl, dv) = ingest_audio_delegators(raw_sources, names, shown.view_of(), src.id)
+            for did in dl { deleg_live_ids.push("$k:$did") }
+            if src.vod {
+                for did in dv { deleg_vod_ids.push("$k:$did") }
+            }
+            ingest_audio_delegation(raw_sources, names, shown.view_of(), src.id, [], false)
+        } else { (false, false) }
         let bit = 1u32 << k.to_u32()
-        if active { active_mask |= bit }
+        if route_ok && (direct || deleg_live) { active_mask |= bit }
+        if route_ok && src.vod && (direct || deleg_vod) { vod_mask |= bit }
         if enabled && !suppressed && on_air { on_air_mask |= bit }
     }
-    (active_mask, on_air_mask)
+    CanvasSceneMask { active: active_mask, vod: vod_mask, on_air: on_air_mask, deleg_live: deleg_live_ids, deleg_vod: deleg_vod_ids }
 }
 
 /// True when `canvas_id` always sounds identical to `main` across every scene,
@@ -579,4 +598,92 @@ test "vertical follow_main reads either form and stream audio bitrate keeps 64..
     assert valid_stream_audio_bitrate(64) && valid_stream_audio_bitrate(224) && valid_stream_audio_bitrate(320)
     assert !valid_stream_audio_bitrate(0) && !valid_stream_audio_bitrate(63) && !valid_stream_audio_bitrate(321)
     assert nearest_windows_aac_kbps(224) == 192
+}
+
+test "canvas_shares_main_audio separates canvases with divergent delegated VOD or muted delegator" {
+    let vod_div = parse_setup(r#"{
+        "version":1,"name":"V","canvas":{"width":320,"height":180,"fps":30},
+        "vertical":{"width":180,"height":320,"fps":30,"follow_main":true},
+        "sources":[
+            {"id":"p_main","kind":"whip","audio_source":"mic","audio":{"follow_scene":true}},
+            {"id":"p_vert","kind":"whip","audio_source":"mic","audio":{"follow_scene":true,"leave_out_of_vod":true}},
+            {"id":"mic","kind":"mic"}
+        ],
+        "scenes":[{"id":"live","items":[{"source":"p_main"}],"vertical":{"items":[{"source":"p_vert"}]}}],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"},"audio":["p_main","p_vert"]}}
+    }"#)?
+    assert !canvas_shares_main_audio(vod_div, "vertical")
+
+    let muted_div = parse_setup(r#"{
+        "version":1,"name":"M","canvas":{"width":320,"height":180,"fps":30},
+        "vertical":{"width":180,"height":320,"fps":30,"follow_main":true},
+        "sources":[
+            {"id":"p_vert","kind":"whip","audio_source":"mic","audio":{"follow_scene":true,"muted":true}},
+            {"id":"mic","kind":"mic"}
+        ],
+        "scenes":[{"id":"live","items":[],"vertical":{"items":[{"source":"p_vert"}]}}],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"},"audio":["p_vert"]}}
+    }"#)?
+    assert !canvas_shares_main_audio(muted_div, "vertical")
+
+    // Distinct muted delegators to the same target must not share a mix (even when
+    // scene B shows neither), while a direct route or identical delegator may share.
+    let distinct_muted = parse_setup(r#"{
+        "version":1,"name":"DM","canvas":{"width":320,"height":180,"fps":30},
+        "vertical":{"width":180,"height":320,"fps":30,"follow_main":true},
+        "sources":[
+            {"id":"a","kind":"whip","audio_source":"tone","audio":{"follow_scene":true,"muted":true}},
+            {"id":"b","kind":"whip","audio_source":"tone","audio":{"follow_scene":true,"muted":true}},
+            {"id":"tone","kind":"tone"}
+        ],
+        "scenes":[
+            {"id":"A","items":[{"source":"a"}],"vertical":{"items":[{"source":"b"}]}},
+            {"id":"B","items":[]}
+        ],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"},"audio":["a","b"]}}
+    }"#)?
+    assert !canvas_shares_main_audio(distinct_muted, "vertical")
+    let same_deleg = parse_setup(r#"{
+        "version":1,"name":"SD","canvas":{"width":320,"height":180,"fps":30},
+        "vertical":{"width":180,"height":320,"fps":30,"follow_main":true},
+        "sources":[
+            {"id":"a","kind":"whip","audio_source":"tone","audio":{"follow_scene":true,"muted":true}},
+            {"id":"tone","kind":"tone"}
+        ],
+        "scenes":[{"id":"A","items":[{"source":"a"}],"vertical":{"items":[{"source":"a"}]}}],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"},"audio":["a"]}}
+    }"#)?
+    assert canvas_shares_main_audio(same_deleg, "vertical")
+    let direct_override = parse_setup(r#"{
+        "version":1,"name":"DO","canvas":{"width":320,"height":180,"fps":30},
+        "vertical":{"width":180,"height":320,"fps":30,"follow_main":true},
+        "sources":[
+            {"id":"a","kind":"whip","audio_source":"tone","audio":{"follow_scene":true,"muted":true}},
+            {"id":"b","kind":"whip","audio_source":"tone","audio":{"follow_scene":true,"muted":true}},
+            {"id":"tone","kind":"tone"}
+        ],
+        "scenes":[{"id":"A","items":[{"source":"a"}],"vertical":{"items":[{"source":"b"}]}}],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"},"audio":["a","b","tone"]}}
+    }"#)?
+    assert canvas_shares_main_audio(direct_override, "vertical")
+
+    // Delegated media targets receive mixer-slot priority in audio_routed_media_ids.
+    let srcs: Vec<std.json.Value> = [
+        object([("id", string("phone")), ("kind", string("whip")), ("audio_source", string("m32")),
+            ("audio", object([("muted", value(true))]))]),
+    ]
+    for i in 0u64..33 {
+        srcs.push(object([("id", string("m$i")), ("kind", string("media")), ("files", array([string("/tmp/m$i.mp4")]))]))
+    }
+    let mdoc = from_setup(object([
+        ("version", value(1u64)), ("name", string("MP")),
+        ("canvas", object([("width", value(320u32)), ("height", value(180u32)), ("fps", value(30u32))])),
+        ("sources", array(srcs)),
+        ("recording", object([("folder", string("out")), ("program", object([
+            ("encoder", object([("codec", string("h264"))])),
+            ("audio", array([string("phone")])),
+        ]))])),
+    ]))?
+    assert audio_routed_media_ids(mdoc).contains("m32")
+    assert audio_slot_indices(mdoc).any { idx => mdoc.sources[idx].id == "m32" }
 }

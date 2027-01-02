@@ -1411,15 +1411,20 @@ static const uint32_t vstStartBackoffMs[6] = { 50, 150, 400, 800, 1200, 1600 };
     float dry[vstDelay][vstFrames * 2], playing[vstFrames * 2];
     uint64_t epoch, next, serial, lastUsedNs;
     unsigned pos, buffered;
-    bool started, reset, silentUntilReady, no_worker, cap_wait;
+    uint8_t silentMode;
+    unsigned bypassRun;
+    bool started, reset, everWet, no_worker, cap_wait;
 }
 @end
 @implementation IsoVstAudio
 @end
 
 static IsoVstAudio *mixers[vstBuses][maxHosts];
-static bool pendingSilent[vstBuses][maxHosts];
+enum { vstSilentNone = 0, vstSilentSoft = 1, vstSilentHard = 2, vstSoftMaxBypass = 8 };
+static uint8_t vstMaxMode(uint8_t a, uint8_t b) { return a > b ? a : b; }
+static uint8_t pendingSilent[vstBuses][maxHosts];
 static bool pendingReopen[vstBuses][maxHosts];
+static bool slotReserved[vstBuses][maxHosts];
 static uint64_t capSince[vstBuses][maxHosts];
 static uint32_t vstDemand[vstBuses] = { 0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu };
 static dispatch_group_t vstGroup;
@@ -1448,6 +1453,47 @@ static void retireAudio(IsoVstAudio *stream) {
     });
 }
 
+static bool vstIsAdmitted(IsoVstAudio *s) {
+    return s && !s->no_worker && atomic_load(&s->counted) && !atomic_load(&s->failed);
+}
+
+static unsigned vstReservedCount(void) {
+    unsigned n = 0;
+    for (uint32_t b = 0; b < vstBuses; b++) {
+        if (b == 5) continue;
+        for (uint32_t i = 0; i < maxHosts; i++) {
+            if (slotReserved[b][i]) n++;
+        }
+    }
+    return n;
+}
+
+static bool vstAtCap(uint32_t bus, uint32_t id) {
+    unsigned w = atomic_load(&vstWorkers);
+    if (w >= maxHosts) return true;
+    if (bus != 5 && slotReserved[bus][id]) return false;
+    return w + vstReservedCount() >= maxHosts;
+}
+
+static void retireVstSlot(uint32_t id, uint32_t bus, bool hard, bool knownWet) {
+    IsoVstAudio *s = mixers[bus][id];
+    uint8_t cur = vstMaxMode(pendingSilent[bus][id], s ? s->silentMode : vstSilentNone);
+    uint8_t next = vstSilentNone;
+    if (hard || cur == vstSilentHard) {
+        next = vstSilentHard;
+    } else if (knownWet || cur == vstSilentSoft || (s && s->everWet)) {
+        next = vstSilentSoft;
+    }
+    bool demanded = (vstDemand[bus] & (1u << id)) != 0;
+    bool keepRes = demanded && (slotReserved[bus][id] || vstIsAdmitted(s));
+    retireAudio(s);
+    mixers[bus][id] = nil;
+    pendingSilent[bus][id] = next;
+    pendingReopen[bus][id] = (next != vstSilentNone);
+    slotReserved[bus][id] = keepRes;
+    capSince[bus][id] = 0;
+}
+
 static bool evictIdleAudio(uint32_t skipBus, uint32_t skipId) {
     uint32_t bestB = 0, bestI = 0;
     uint64_t bestNs = UINT64_MAX;
@@ -1469,7 +1515,9 @@ static bool evictIdleAudio(uint32_t skipBus, uint32_t skipId) {
     }
     if (!found) return false;
     IsoVstAudio *victim = mixers[bestB][bestI];
-    if (victim->silentUntilReady) pendingSilent[bestB][bestI] = true;
+    uint8_t cur = vstMaxMode(pendingSilent[bestB][bestI], victim->silentMode);
+    if (cur == vstSilentHard) pendingSilent[bestB][bestI] = vstSilentHard;
+    else if (cur == vstSilentSoft || victim->everWet) pendingSilent[bestB][bestI] = vstSilentSoft;
     pendingReopen[bestB][bestI] = true;
     retireAudio(victim);
     mixers[bestB][bestI] = nil;
@@ -1478,23 +1526,35 @@ static bool evictIdleAudio(uint32_t skipBus, uint32_t skipId) {
 
 void iso_vst_retire(uint32_t id, uint32_t bus) {
     if (id >= maxHosts || bus >= vstBuses || bus == 5) return;
-    retireAudio(mixers[bus][id]);
-    mixers[bus][id] = nil;
-    pendingSilent[bus][id] = true;
-    pendingReopen[bus][id] = true;
-    capSince[bus][id] = 0;
+    retireVstSlot(id, bus, true, false);
+}
+
+void iso_vst_restart(uint32_t id, uint32_t bus, bool knownWet) {
+    if (id >= maxHosts || bus >= vstBuses || bus == 5) return;
+    retireVstSlot(id, bus, false, knownWet);
 }
 
 bool iso_vst_latched(uint32_t id, uint32_t bus) {
     if (id >= maxHosts || bus >= vstBuses || bus == 5) return false;
-    if (pendingSilent[bus][id]) return true;
+    if (pendingSilent[bus][id] == vstSilentHard) return true;
     IsoVstAudio *s = mixers[bus][id];
-    return s != nil && s->silentUntilReady;
+    return s != nil && s->silentMode == vstSilentHard;
+}
+
+bool iso_vst_was_wet(uint32_t id, uint32_t bus) {
+    if (id >= maxHosts || bus >= vstBuses || bus == 5) return false;
+    if (pendingSilent[bus][id] == vstSilentSoft) return true;
+    IsoVstAudio *s = mixers[bus][id];
+    return s != nil && (s->everWet || s->silentMode == vstSilentSoft);
 }
 
 void iso_vst_demand(uint32_t bus, uint32_t mask) {
     if (bus >= vstBuses || bus == 5) return;
-    vstDemand[bus] = mask & 0xffffu;
+    uint32_t m = mask & 0xffffu;
+    vstDemand[bus] = m;
+    for (unsigned i = 0; i < maxHosts; i++) {
+        if ((m & (1u << i)) == 0) slotReserved[bus][i] = false;
+    }
 }
 
 void iso_vst_close(uint32_t bus) {
@@ -1504,8 +1564,9 @@ void iso_vst_close(uint32_t bus) {
         for (unsigned i = 0; i < maxHosts; i++) {
             retireAudio(mixers[j][i]);
             mixers[j][i] = nil;
-            pendingSilent[j][i] = false;
+            pendingSilent[j][i] = vstSilentNone;
             pendingReopen[j][i] = false;
+            slotReserved[j][i] = false;
             capSince[j][i] = 0;
         }
     }
@@ -1605,28 +1666,30 @@ bool iso_vst_pcm(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t at, const u
     if (s && s->started && bus != 5 && epoch != s->epoch) {
         // Privacy boundary: retire the old helper process off the media thread
         // and rebuild from saved configuration once it exits; stay silent until wet.
-        retireAudio(s);
-        mixers[bus][id] = nil;
+        retireVstSlot(id, bus, true, false);
         s = nil;
-        pendingSilent[bus][id] = true;
-        pendingReopen[bus][id] = true;
-        capSince[bus][id] = 0;
     }
     bool capGrace = false;
     if (!s || s->cap_wait) {
-        bool ps = (bus != 5) && (pendingSilent[bus][id] || (s && s->silentUntilReady));
+        uint8_t pm = (bus != 5) ? vstMaxMode(pendingSilent[bus][id], s ? s->silentMode : vstSilentNone)
+                                : vstSilentNone;
         if (atomic_load(&slotRetiring[bus][id]) > 0) {
-            fillUnready(block, n, ps);
+            fillUnready(block, n, pm != vstSilentNone);
             return true;
         }
-        if (atomic_load(&vstWorkers) >= maxHosts) {
+        if (vstAtCap(bus, id)) {
             bool draining = atomic_load(&vstRetiring) > 0;
             if (!draining && evictIdleAudio(bus, id)) draining = true;
             if (capSince[bus][id] == 0) capSince[bus][id] = now;
             capGrace = draining || (now - capSince[bus][id] < vstCapGraceNs);
-            if (ps) {
+            if (pm == vstSilentHard || (pm == vstSilentSoft && capGrace)) {
                 fillUnready(block, n, true);
                 return capGrace;
+            }
+            if (pm == vstSilentSoft) {
+                pendingSilent[bus][id] = vstSilentNone;
+                slotReserved[bus][id] = false;
+                if (s) s->silentMode = vstSilentNone;
             }
             if (!s) {
                 // Keep the dry delay ring running even when all 16 worker slots are busy
@@ -1646,14 +1709,15 @@ bool iso_vst_pcm(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t at, const u
             }
         } else {
             capSince[bus][id] = 0;
-            bool retryStart = ps || pendingReopen[bus][id];
-            pendingSilent[bus][id] = false;
+            bool retryStart = (pm != vstSilentNone) || pendingReopen[bus][id];
+            pendingSilent[bus][id] = vstSilentNone;
             pendingReopen[bus][id] = false;
+            slotReserved[bus][id] = false;
             if (!s) {
                 s = [IsoVstAudio new];
                 s->bus = bus;
                 s->slotId = id;
-                s->silentUntilReady = ps;
+                s->silentMode = pm;
                 s->started = true;
                 s->epoch = epoch;
                 s->next = at;
@@ -1662,7 +1726,8 @@ bool iso_vst_pcm(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t at, const u
                 s->stopSem = dispatch_semaphore_create(0);
                 mixers[bus][id] = s;
             } else {
-                s->silentUntilReady = ps;
+                s->silentMode = pm;
+                s->bypassRun = 0;
             }
             launchVstWorker(s, bus, json, len, retryStart);
         }
@@ -1678,12 +1743,14 @@ bool iso_vst_pcm(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t at, const u
         s->reset = true;
     }
     s->next = at + 128;
-    if (s->silentUntilReady) {
+    if (s->silentMode != vstSilentNone) {
         if (atomic_load(&s->failed)) {
-            memset(block, 0, n * sizeof(float));
-            return false;
-        }
-        if (!atomic_load(&s->ready)) {
+            if (s->silentMode == vstSilentHard) {
+                memset(block, 0, n * sizeof(float));
+                return false;
+            }
+            s->silentMode = vstSilentNone;
+        } else if (!atomic_load(&s->ready)) {
             memset(block, 0, n * sizeof(float));
             s->pos = s->buffered = 0;
             s->reset = true;
@@ -1695,14 +1762,23 @@ bool iso_vst_pcm(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t at, const u
         if (!s->pos && s->buffered == vstDelay) {
             uint64_t wanted = s->serial - vstDelay + 1;
             VstSlot *slot = &s->ring[(wanted - 1) % vstDepth];
-            bool wet = !atomic_load(&slot->busy) && !memcmp(slot->reply.number, &wanted, 8) && !slot->reply.flags;
+            bool hasReply = !atomic_load(&slot->busy) && !memcmp(slot->reply.number, &wanted, 8);
+            bool wet = hasReply && !slot->reply.flags;
+            bool byp = hasReply && (slot->reply.flags & 1u) != 0;
             if (wet) {
-                s->silentUntilReady = false;
+                s->everWet = true;
+                s->silentMode = vstSilentNone;
+                s->bypassRun = 0;
                 memcpy(s->playing, slot->reply.main, sizeof(s->playing));
-            } else if (s->silentUntilReady) {
-                memset(s->playing, 0, sizeof(s->playing));
             } else {
-                memcpy(s->playing, s->dry[k], sizeof(s->playing));
+                if (byp && s->silentMode == vstSilentSoft && ++s->bypassRun >= vstSoftMaxBypass) {
+                    s->silentMode = vstSilentNone;
+                }
+                if (s->silentMode != vstSilentNone) {
+                    memset(s->playing, 0, sizeof(s->playing));
+                } else {
+                    memcpy(s->playing, s->dry[k], sizeof(s->playing));
+                }
             }
         }
         for (unsigned ch = 0; ch < 2; ch++) {
