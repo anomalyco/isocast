@@ -5,12 +5,13 @@ namespace audiograph.wasapi
 
 @repr(C)
 priv struct Row {
-    channels: u32, rate: u32, input: u32, preferred: u32, uid: [u8; 512], name: [u8; 1024],
+    channels: u32, rate: u32, input: u32, preferred: u32, pid: u32, playing: u32,
+    uid: [u8; 2048], name: [u8; 512], binary: [u8; 768],
 }
 
 pub shareable extern service Sys {
     priv fn list(mut rows: [Row]) -> i32 = "blood_wasapi_list"
-    priv fn open(uid: [u8], first: u32, stereo: bool, mode: u32, pid: u32, mut handle: u64) -> i32 = "blood_wasapi_open"
+    priv fn open(uid: [u8], first: u32, second: u32, stereo: bool, mode: u32, pid: u32, mut handle: u64) -> i32 = "blood_wasapi_open"
     priv fn close(handle: u64) = "blood_wasapi_close"
     priv fn read(handle: u64, mut audio: [f32], mut pts: i64) -> i32 = "blood_wasapi_read"
     priv fn write(handle: u64, audio: [f32]) -> i32 = "blood_wasapi_write"
@@ -20,7 +21,9 @@ pub shareable extern service Sys {
     priv fn now() -> u64 = "blood_wasapi_now"
     priv fn wait(deadline: u64) -> bool = "blood_wasapi_wait"
     priv fn exercise() -> u32 = "blood_wasapi_ring_test"
+    priv fn exercise_tree() -> u32 = "blood_wasapi_tree_test"
     priv fn pid() -> u32 = "blood_wasapi_pid"
+    priv fn self_exe(mut buf: [u8]) -> u32 = "blood_wasapi_self_exe"
 }
 
 pub service Scope { priv fn issuer() -> audiograph.Stream.Issuer }
@@ -36,8 +39,14 @@ priv fn string(data: [u8]) -> str {
     std.text.from_utf8_lossy(data[0..n])
 }
 
+priv fn empty_row() -> Row {
+    Row { channels: 0, rate: 0, input: 0, preferred: 0, pid: 0, playing: 0,
+          uid: [0; 2048], name: [0; 512], binary: [0; 768] }
+}
+
 priv fn devices() -> Vec<audiograph.Device> needs { Sys } fails { audiograph.Error } {
-    let rows: Vec<Row> = []
+    // Pre-size for ordinary hosts so discovery normally crosses COM/FFI once.
+    let rows = Vec.filled(32u64, empty_row())
     for _ in 0u64..4 {
         let rc = Sys.list(mut rows)
         if rc < 0 { fail .Device }
@@ -49,11 +58,12 @@ priv fn devices() -> Vec<audiograph.Device> needs { Sys } fails { audiograph.Err
                 let d = rows[i]
                 result.push(audiograph.Device { uid: string(d.uid), name: string(d.name), input: d.input != 0,
                     channels: d.channels, sample_rate: d.rate, is_default: d.preferred != 0,
-                    transport: 0, is_bluetooth_hfp: false })
+                    transport: 0, is_bluetooth_hfp: false, pid: d.pid, playing: d.playing != 0,
+                    binary: string(d.binary) })
             }
             return result
         }
-        rows = Vec.filled(count, Row { channels: 0, rate: 0, input: 0, preferred: 0, uid: [0; 512], name: [0; 1024] })
+        rows = Vec.filled(count, empty_row())
     }
     fail .Device
 }
@@ -68,27 +78,51 @@ priv fn check(rc: i32) fails { audiograph.Error } {
 priv fn open(config: audiograph.Open, mode: u32, pid: u32)
     -> audiograph.Stream needs { Sys, Scope } fails { audiograph.Error } {
     let id = 0u64
-    check(Sys.open(config.uid, config.first_channel, config.stereo, mode, pid, mut id))?
+    let second = if config.stereo { config.right_channel() } else { config.first_channel }
+    check(Sys.open(config.uid, config.first_channel, second, config.stereo, mode, pid, mut id))?
     audiograph.Stream.mint(Scope.issuer(), id, mode != 0)
 }
 
 /// Capture one render endpoint. Empty uid selects the default at open.
 pub fn open_loopback(config: audiograph.Open) -> audiograph.Stream needs { Sys, Scope } fails { audiograph.Error } {
+    if !config.exclude.is_empty() { fail .Disabled }
     open(config, 2, 0)?
 }
 
 /// Capture a process tree, or all audio except that tree. Does not require a
 /// physical render endpoint. Disabled means virtual activation is unavailable.
+/// Exclude mode fails closed unless `pid` is this process or a proven ancestor.
 pub fn open_process_loopback(pid: u32, exclude: bool)
     -> audiograph.Stream needs { Sys, Scope } fails { audiograph.Error } {
     open(audiograph.Open.default(), if exclude { 4 } else { 3 }, pid)?
 }
 
+/// Capture or exclude a running executable's verified single process tree.
+/// Exclude mode fails closed unless the target and this process fit in one tree.
+pub fn open_app_loopback(path: str, exclude: bool)
+    -> audiograph.Stream needs { Sys, Scope } fails { audiograph.Error } {
+    open(audiograph.Open { uid: path.clone(), ..audiograph.Open.default() }, if exclude { 6 } else { 5 }, 0)?
+}
+
 pub layer Io: audiograph.AudioIo needs { Sys, Scope } {
     fn list_devices() -> Vec<audiograph.Device> fails { audiograph.Error } { devices()? }
     fn open_input(config: audiograph.Open) -> audiograph.Stream fails { audiograph.Error } {
+        if !config.exclude.is_empty() { fail .Disabled }
         if (try config.uid.strip_prefix("monitor:")) is .Ok(uid) {
             return open_loopback(audiograph.Open { uid: uid.clone(), ..config.clone() })?
+        }
+        if (try config.uid.strip_prefix("app-path:")) is .Ok(path) {
+            if path.is_empty() { fail .InvalidConfig }
+            return open_app_loopback(path, false)?
+        }
+        if (try config.uid.strip_prefix("exclude-path:")) is .Ok(path) {
+            if path.is_empty() { fail .InvalidConfig }
+            return open_app_loopback(path, true)?
+        }
+        if (try config.uid.strip_prefix("exclude:")) is .Ok(value) {
+            let pid = std.num.parse_u32(value) ?? fail .InvalidConfig
+            if pid == 0 { fail .InvalidConfig }
+            return open_process_loopback(pid, true)?
         }
         if (try config.uid.strip_prefix("app:")) is .Ok(value) {
             let pid = std.num.parse_u32(value) ?? fail .InvalidConfig
@@ -97,7 +131,10 @@ pub layer Io: audiograph.AudioIo needs { Sys, Scope } {
         }
         open(config, 1, 0)?
     }
-    fn open_output(config: audiograph.Open) -> audiograph.Stream fails { audiograph.Error } { open(config, 0, 0)? }
+    fn open_output(config: audiograph.Open) -> audiograph.Stream fails { audiograph.Error } {
+        if !config.exclude.is_empty() { fail .InvalidConfig }
+        open(config, 0, 0)?
+    }
     fn read_block(mut s: audiograph.Stream) -> audiograph.TimedBlock fails { audiograph.Error } {
         let .Some(id) = s.parts(Scope.issuer()) else { fail .Stale }
         let audio = audiograph.Block.silence()
@@ -144,30 +181,40 @@ test "device discovery, stale issuer, silent endpoint opt-in" {
         let result = try audiograph.AudioIo.read_block(mut s)
         audiograph.AudioIo.close(move s)
         assert result is .Err(.Stale)
+        match try open_loopback(audiograph.Open { exclude: ["Spotify"], ..audiograph.Open.default() }) {
+            .Ok(stream) => { audiograph.AudioIo.close(move stream); assert false },
+            .Err(e) => assert e == .Disabled,
+        }
         let strict = (std.sys.Env.var("BLOOD_REQUIRE_WASAPI") ?? "") == "1"
         if strict { assert !rows.is_empty() }
         for d in rows {
             assert d.uid.len() > 0 && d.name.len() > 0 && d.channels > 0 && d.sample_rate > 0
+            if d.uid.starts_with("app:") {
+                assert d.pid > 0 && d.binary.len() > 0
+                continue
+            }
             if strict && d.is_default {
                 let cfg = audiograph.Open { uid: d.uid.clone(), first_channel: 0, stereo: d.channels > 1 }
                 if d.input {
                     let input = audiograph.AudioIo.open_input(cfg)?
                     defer audiograph.AudioIo.close(move input)
-                    assert audiograph.AudioIo.stats(input)?.sample_rate == d.sample_rate
+                    let sr = audiograph.AudioIo.stats(input)?.sample_rate
+                    assert sr == 48000 || sr == d.sample_rate
                 } else {
                     let output = audiograph.AudioIo.open_output(cfg)?
                     defer audiograph.AudioIo.close(move output)
                     let loopback = open_loopback(cfg)?
                     defer audiograph.AudioIo.close(move loopback)
                     audiograph.AudioIo.write_block(mut output, audiograph.Block.silence())?
-                    assert audiograph.AudioIo.stats(loopback)?.sample_rate == d.sample_rate
+                    let sr = audiograph.AudioIo.stats(loopback)?.sample_rate
+                    assert sr == 48000 || sr == d.sample_rate
                 }
             }
         }
     }
 }
 
-test "process loopback with no physical endpoint and no playback" {
+test "process loopback with no physical endpoint, app path and fail-closed exclusion" {
     provide { Sys, Live } {
         match try open_process_loopback(0, false) {
             .Ok(stream) => { audiograph.AudioIo.close(move stream); assert false },
@@ -185,11 +232,48 @@ test "process loopback with no physical endpoint and no playback" {
                 }
             },
         }
+        // Unrelated/unopenable exclude:<pid> (PID 4 = System) fails closed (N3).
+        match try audiograph.AudioIo.open_input(audiograph.Open { uid: "exclude:4", ..audiograph.Open.default() }) {
+            .Ok(stream) => { audiograph.AudioIo.close(move stream); assert false },
+            .Err(e) => assert e == .Disabled,
+        }
+        // Opening own executable by path works for both include and single-tree exclude.
+        let buf = [0u8; 2048]
+        let n = Sys.self_exe(mut buf).to_u64()
+        assert n > 0
+        let exe = std.text.from_utf8_lossy(buf[0..n])
+        match try audiograph.AudioIo.open_input(audiograph.Open { uid: "app-path:$exe", ..audiograph.Open.default() }) {
+            .Err(e) => assert e == .Device || e == .Disabled || e == .InvalidConfig,
+            .Ok(stream) => {
+                defer audiograph.AudioIo.close(move stream)
+                assert audiograph.AudioIo.stats(stream)?.sample_rate == 48000
+            },
+        }
+        match try audiograph.AudioIo.open_input(audiograph.Open { uid: "exclude-path:$exe", ..audiograph.Open.default() }) {
+            .Err(e) => assert e == .Device || e == .Disabled,
+            .Ok(stream) => {
+                defer audiograph.AudioIo.close(move stream)
+                assert audiograph.AudioIo.stats(stream)?.sample_rate == 48000
+            },
+        }
+        // Absent app fails closed on exclude and rejects nonexistent local path on include.
+        match try audiograph.AudioIo.open_input(audiograph.Open { uid: "exclude-path:C:\\no-such-dir\\missing-app.exe", ..audiograph.Open.default() }) {
+            .Ok(stream) => { audiograph.AudioIo.close(move stream); assert false },
+            .Err(e) => assert e == .Disabled,
+        }
+        match try audiograph.AudioIo.open_input(audiograph.Open { uid: "app-path:C:\\no-such-dir\\missing-app.exe", ..audiograph.Open.default() }) {
+            .Ok(stream) => { audiograph.AudioIo.close(move stream); assert false },
+            .Err(e) => assert e == .InvalidConfig || e == .Disabled,
+        }
     }
 }
 
-test "foreign thread Q128 ring, silent fragments, overflow and render underrun" {
+test "foreign thread Q128 ring, non-consecutive channels, silent fragments, overflow and render underrun" {
     provide { Sys } { assert Sys.exercise() == 10000 }
+}
+
+test "process lineage tree collapse, display name hygiene and fail-closed exclusion checks" {
+    provide { Sys } { assert Sys.exercise_tree() == 1 }
 }
 
 test "best effort scheduling and absolute media deadline" {

@@ -2,6 +2,44 @@ namespace isocastd_core
 
 priv const OS_METHODS: str = "permissions, request_permissions, open_permission_settings, screen_pick, virtual_camera_install, virtual_camera_remove, virtual_camera_start, virtual_camera_status, virtual_camera_stop, vst3_list, vst3_params, vst3_set_param, vst3_open_editor, vst3_close_editor, refresh_browser"
 
+priv const VST_LIST_LOCAL_TTL_MS: u64 = 2000
+priv const VST_LIST_REMOTE_TTL_MS: u64 = 5000
+priv const VST_LIST_MAX_WAITERS: u64 = 16
+
+@derive(Copy)
+priv struct VstListJob {
+    local: bool,
+    rescan: bool,
+}
+
+priv struct VstListDone {
+    local: bool,
+    rescan: bool,
+    ok: bool,
+    payload: str = "",
+    err_code: i64 = 0,
+    err_message: str = "",
+}
+
+priv struct VstListBus {
+    jobs: std.sync.Channel<VstListJob> = std.sync.Channel.new<VstListJob>(1),
+    done: std.sync.Channel<VstListDone> = std.sync.Channel.new<VstListDone>(1),
+}
+
+priv fn release_vst_list(move bus: VstListBus) {
+    let VstListBus { jobs, done } = move bus
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move done)
+}
+
+priv struct VstListWaiter {
+    client: u64,
+    req_id_json: str,
+    params_json: str,
+    local: bool,
+    rescan: bool,
+}
+
 priv struct OsProbeCache {
     vcam_at: u64 = 0,
     vcam_active: bool = false,
@@ -9,6 +47,17 @@ priv struct OsProbeCache {
     vst3_at: u64 = 0,
     vst3_local: bool = false,
     vst3_result: std.json.Value = .Null,
+    vst_worker_active: bool = false,
+    vst_inflight: bool = false,
+    vst_inflight_local: bool = false,
+    vst_inflight_rescan: bool = false,
+    vst_want_run: bool = false,
+    vst_want_local: bool = false,
+    vst_want_rescan: bool = false,
+    vst_want_notify_rescan: bool = false,
+    vst_cancel_sent: bool = false,
+    vst_active_waiters: Vec<VstListWaiter> = [],
+    vst_queued_waiters: Vec<VstListWaiter> = [],
 }
 
 priv fn os_failed(message: str) -> isocast.proto.RpcError {
@@ -207,6 +256,215 @@ priv fn vst_filters(row: std.json.Value) -> Vec<std.json.Value> {
     isocast.proto.items(isocast.proto.get(row, "audio_filters"))
 }
 
+priv fn cached_vst3_result(s: Server, local: bool, rescan: bool) -> Option<std.json.Value> needs { Host } {
+    if rescan || s.os_cache.vst3_at == 0 || !s.os_cache.vst3_result.is_object() { return .None }
+    if local && !s.os_cache.vst3_local { return .None }
+    let now = std.num.max(1u64, micros()/1000)
+    let ttl = if local { VST_LIST_LOCAL_TTL_MS } else { VST_LIST_REMOTE_TTL_MS }
+    if now.saturating_sub(s.os_cache.vst3_at) < ttl {
+        return .Some(s.os_cache.vst3_result.clone())
+    }
+    .None
+}
+
+priv fn unwrap_vst3_answer(answer: std.json.Value) -> (std.json.Value, bool) {
+    let incomplete = isocast.proto.flag(answer, "incomplete", false)
+    if answer.get_view("incomplete").is_some() {
+        return (isocast.proto.merge_patch(answer, isocast.proto.object([("incomplete", .Null)])), incomplete)
+    }
+    (answer.clone(), incomplete)
+}
+
+priv fn clear_vst3_cache(mut s: Server) {
+    s.os_cache.vst3_at = 0
+    s.os_cache.vst3_local = false
+    s.os_cache.vst3_result = .Null
+}
+
+priv fn store_vst3_cache(mut s: Server, local: bool, answer: std.json.Value) needs { Host } {
+    let finished = std.num.max(1u64, micros()/1000)
+    if local || !s.os_cache.vst3_local || finished.saturating_sub(s.os_cache.vst3_at) >= VST_LIST_LOCAL_TTL_MS {
+        s.os_cache.vst3_at = finished
+        s.os_cache.vst3_local = local
+        s.os_cache.vst3_result = answer.clone()
+    }
+}
+
+priv fn vst_list_worker(bus: VstListBus, wake: reactor.Waker) needs { Host, reactor.Reactor } {
+    while (try bus.jobs.recv()) is .Ok(job) {
+        let params = isocast.proto.object([("rescan", isocast.proto.value(job.rescan))])
+        let args = isocast.proto.object([("local", isocast.proto.value(job.local)), ("params", params)])
+        let done = match try os_call("vst3_list", args) {
+            .Ok(v) => VstListDone { local: job.local, rescan: job.rescan, ok: true, payload: v.encode() },
+            .Err(e) => VstListDone { local: job.local, rescan: job.rescan, ok: false, err_code: e.code, err_message: e.message },
+        }
+        let _ = bus.done.try_send(done)
+        reactor.Reactor.signal(wake) ?? ()
+    }
+}
+
+priv fn recompute_vst_list_demand(mut s: Server) {
+    let want_run = s.os_cache.vst_want_notify_rescan
+    let want_local = s.os_cache.vst_want_notify_rescan
+    let want_rescan = s.os_cache.vst_want_notify_rescan
+    for w in s.os_cache.vst_queued_waiters {
+        want_run = true
+        if w.local { want_local = true }
+        if w.rescan && w.local { want_rescan = true }
+    }
+    s.os_cache.vst_want_run = want_run
+    s.os_cache.vst_want_local = want_local
+    s.os_cache.vst_want_rescan = want_rescan
+}
+
+priv fn drop_vst_list_waiters(mut s: Server, fd: u64) {
+    s.os_cache.vst_active_waiters = [w.clone() for w in s.os_cache.vst_active_waiters if w.client != fd]
+    s.os_cache.vst_queued_waiters = [w.clone() for w in s.os_cache.vst_queued_waiters if w.client != fd]
+    recompute_vst_list_demand(mut s)
+}
+
+priv fn cancel_vst_list(mut s: Server) -> bool needs { Host } {
+    s.os_cache.vst_want_notify_rescan = false
+    s.os_cache.vst_want_run = false
+    s.os_cache.vst_want_local = false
+    s.os_cache.vst_want_rescan = false
+    if !s.os_cache.vst_cancel_sent {
+        s.os_cache.vst_cancel_sent = true
+        let _ = Host.os_rpc("vst3_list_cancel", "{}")
+    }
+    let err = wrong_state("shutdown: engine is stopping")
+    let delivered = false
+    let active = std.mem.replace(mut s.os_cache.vst_active_waiters, [])
+    for w in active {
+        let req_id = std.json.Value.parse(w.req_id_json) ?? .Null
+        let params = std.json.Value.parse(w.params_json) ?? .Null
+        queue_deferred_error(mut s, w.client, req_id, "vst3_list", params, err)
+        delivered = true
+    }
+    let queued = std.mem.replace(mut s.os_cache.vst_queued_waiters, [])
+    for w in queued {
+        let req_id = std.json.Value.parse(w.req_id_json) ?? .Null
+        let params = std.json.Value.parse(w.params_json) ?? .Null
+        queue_deferred_error(mut s, w.client, req_id, "vst3_list", params, err)
+        delivered = true
+    }
+    delivered
+}
+
+priv fn pump_vst_list(mut s: Server, bus: VstListBus) -> bool needs { Host } {
+    let delivered = false
+    let stopping = s.ctl.shutdown_requested || s.exit
+    while bus.done.try_recv() is .Ok(done) {
+        s.os_cache.vst_inflight = false
+        s.os_cache.vst_inflight_local = false
+        s.os_cache.vst_inflight_rescan = false
+        let waiting = std.mem.replace(mut s.os_cache.vst_active_waiters, [])
+        if done.ok {
+            let value = std.json.Value.parse(done.payload) ?? .Null
+            if value.is_object() {
+                let (clean, incomplete) = unwrap_vst3_answer(value)
+                if !incomplete && !stopping {
+                    store_vst3_cache(mut s, done.local, clean)
+                } else if incomplete && done.local {
+                    clear_vst3_cache(mut s)
+                }
+                for w in waiting {
+                    let req_id = std.json.Value.parse(w.req_id_json) ?? .Null
+                    let params = std.json.Value.parse(w.params_json) ?? .Null
+                    queue_deferred_result(mut s, w.client, req_id, "vst3_list", params, clean)
+                    delivered = true
+                }
+            } else {
+                let err = os_failed("vst3_list: malformed platform response")
+                for w in waiting {
+                    let req_id = std.json.Value.parse(w.req_id_json) ?? .Null
+                    let params = std.json.Value.parse(w.params_json) ?? .Null
+                    queue_deferred_error(mut s, w.client, req_id, "vst3_list", params, err)
+                    delivered = true
+                }
+            }
+        } else {
+            let err = isocast.proto.RpcError { code: done.err_code, message: done.err_message }
+            for w in waiting {
+                let req_id = std.json.Value.parse(w.req_id_json) ?? .Null
+                let params = std.json.Value.parse(w.params_json) ?? .Null
+                queue_deferred_error(mut s, w.client, req_id, "vst3_list", params, err)
+                delivered = true
+            }
+        }
+    }
+    if stopping {
+        if cancel_vst_list(mut s) { delivered = true }
+        return delivered
+    }
+    if s.os_cache.vst_want_run && !s.os_cache.vst_inflight {
+        let job_local = s.os_cache.vst_want_local
+        let job_rescan = s.os_cache.vst_want_rescan
+        if bus.jobs.try_send(VstListJob { local: job_local, rescan: job_rescan }).is_ok() {
+            s.os_cache.vst_inflight = true
+            s.os_cache.vst_inflight_local = job_local
+            s.os_cache.vst_inflight_rescan = job_rescan
+            s.os_cache.vst_want_notify_rescan = false
+            s.os_cache.vst_want_run = false
+            s.os_cache.vst_want_local = false
+            s.os_cache.vst_want_rescan = false
+            let queued = std.mem.replace(mut s.os_cache.vst_queued_waiters, [])
+            for w in queued { s.os_cache.vst_active_waiters.push(w.clone()) }
+        }
+    }
+    delivered
+}
+
+// Keep VST3 discovery and catalog assembly off the control thread while
+// coalescing overlapping requests and serving fresh snapshots directly.
+priv fn dispatch_vst3_list(mut s: Server, id: u64, caller: isocast.proto.Caller, req: isocast.proto.Request) -> bool
+    needs { Host } {
+    if isocast.proto.authorize(caller, "vst3_list", req.params).is_err() {
+        return false
+    }
+    if s.ctl.shutdown_requested || s.exit || (try os_params("vst3_list", req.params)).is_err() {
+        return false
+    }
+    let local = caller is .LocalPerson { .. }
+    let rescan = isocast.proto.flag(req.params, "rescan", false)
+    if req.notification && !rescan { return true }
+    if s.cfg.os != "macos" && s.cfg.os != "linux" && s.cfg.os != "windows" { return false }
+    if cached_vst3_result(s, local, rescan).is_some() { return false }
+    if !s.os_cache.vst_worker_active { return false }
+    if !local && !rescan && s.os_cache.vst_inflight && s.os_cache.vst3_at != 0 && s.os_cache.vst3_result.is_object() {
+        queue_deferred_result(mut s, id, req.id, "vst3_list", req.params, s.os_cache.vst3_result.clone())
+        return true
+    }
+    let total_waiters = s.os_cache.vst_active_waiters.len() + s.os_cache.vst_queued_waiters.len()
+    if !req.notification && total_waiters >= VST_LIST_MAX_WAITERS {
+        if !rescan && (!local || s.os_cache.vst3_local) && s.os_cache.vst3_at != 0 && s.os_cache.vst3_result.is_object() {
+            queue_deferred_result(mut s, id, req.id, "vst3_list", req.params, s.os_cache.vst3_result.clone())
+            return true
+        }
+        queue(mut s, id, finalize_reply_error(s, is_client_restricted(s, id), req.id,
+            isocast.proto.invalid("vst3_list: scan busy; retry shortly")))
+        return true
+    }
+    let waiter = VstListWaiter {
+        client: id,
+        req_id_json: req.id.encode(),
+        params_json: req.params.encode(),
+        local,
+        rescan,
+    }
+    if s.os_cache.vst_inflight && !rescan && (s.os_cache.vst_inflight_local || !local) {
+        if !req.notification { s.os_cache.vst_active_waiters.push(waiter) }
+    } else {
+        if req.notification {
+            if local && rescan { s.os_cache.vst_want_notify_rescan = true }
+        } else {
+            s.os_cache.vst_queued_waiters.push(waiter)
+        }
+        recompute_vst_list_demand(mut s)
+    }
+    true
+}
+
 priv fn vst_rpc(mut s: Server, mut out: isocast.control.Outcome, local: bool, method: str, p: std.json.Value)
     -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
     let args = isocast.proto.object([("local", isocast.proto.value(local)), ("params", p.clone())])
@@ -215,19 +473,16 @@ priv fn vst_rpc(mut s: Server, mut out: isocast.control.Outcome, local: bool, me
             return isocast.proto.object([("folders", isocast.proto.array([])), ("available", isocast.proto.value(false)), ("plugins", isocast.proto.array([]))])
         }
         let rescan = isocast.proto.flag(p, "rescan", false)
-        let now = std.num.max(1u64, micros()/1000)
-        let ttl = if local { 2000u64 } else { 5000u64 }
-        if !rescan && (!local || s.os_cache.vst3_local) && s.os_cache.vst3_at != 0 &&
-            now.saturating_sub(s.os_cache.vst3_at) < ttl && s.os_cache.vst3_result.is_object() {
-            return s.os_cache.vst3_result.clone()
+        if cached_vst3_result(s, local, rescan) is .Some(cached) {
+            return cached
         }
-        let answer = os_call(method, args)?
-        if local || !s.os_cache.vst3_local || now.saturating_sub(s.os_cache.vst3_at) >= 2000 {
-            s.os_cache.vst3_at = now
-            s.os_cache.vst3_local = local
-            s.os_cache.vst3_result = answer.clone()
+        let (clean, incomplete) = unwrap_vst3_answer(os_call(method, args)?)
+        if !incomplete {
+            store_vst3_cache(mut s, local, clean)
+        } else if local {
+            clear_vst3_cache(mut s)
         }
-        return answer
+        return clean
     }
     let id = isocast.proto.text(p, "source", "")
     let key = isocast.proto.text(p, "filter", "")
@@ -503,7 +758,7 @@ priv fn os_rpc(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.
     let method = req.method
     let p = req.params
     isocast.proto.authorize(caller, method, p)?
-    if s.ctl.shutdown_requested { fail wrong_state("shutdown: engine is stopping") }
+    if s.ctl.shutdown_requested || s.exit { fail wrong_state("shutdown: engine is stopping") }
     os_params(method, p)?
     let local = caller is .LocalPerson { .. }
     if caller is .Plugin { .. } && (method == "vst3_open_editor" || method == "vst3_close_editor") {
@@ -561,5 +816,115 @@ test "read-only OS status notifications skip probes and repeated calls reuse cac
         let vcam_req = isocast.proto.Request { id: isocast.proto.value(3u64), method: "virtual_camera_status", params: .Null }
         let vcam = os_rpc(mut s, mut out, caller, mut vcam_req)?
         assert isocast.proto.text(vcam, "state", "") == "stopped"
+    }
+}
+
+test "vst3_list offloads scans, coalesces waiters, keeps local/remote isolation and cleans up closed clients" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim } {
+        let s = hotkeys_test_server(r##"{"version":1,"name":"Vst","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#000000"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"##)?
+        s.os_cache.vst_worker_active = true
+        let bus = VstListBus {}
+        defer release_vst_list(move bus)
+        let mcp = isocast.proto.Caller.LocalMcp { client: "mcp" }
+        let local = isocast.proto.Caller.LocalPerson { by: "local" }
+
+        // Read-only notification does not start a scan or queue waiters.
+        let note = isocast.proto.Request { method: "vst3_list", params: .Null, notification: true, client_id: 10 }
+        assert dispatch_vst3_list(mut s, 10, mcp, note)
+        assert !s.os_cache.vst_want_run && s.os_cache.vst_queued_waiters.is_empty()
+
+        // Cold non-local read queues a non-local job.
+        let mcp_req = isocast.proto.Request { id: isocast.proto.value(1u64), method: "vst3_list", params: .Null, client_id: 10 }
+        assert dispatch_vst3_list(mut s, 10, mcp, mcp_req)
+        assert s.os_cache.vst_want_run && !s.os_cache.vst_want_local && s.os_cache.vst_queued_waiters.len() == 1
+        assert !pump_vst_list(mut s, bus)
+        assert s.os_cache.vst_inflight && !s.os_cache.vst_inflight_local && s.os_cache.vst_active_waiters.len() == 1
+        assert bus.jobs.try_recv() is .Ok(VstListJob { local: false, rescan: false })
+
+        // A local rescan arriving during a non-local scan queues a follow-up local job instead of joining it.
+        let rescan_params = isocast.proto.object([("rescan", isocast.proto.value(true))])
+        let local_req = isocast.proto.Request { id: isocast.proto.value(2u64), method: "vst3_list", params: rescan_params.clone(), client_id: 10 }
+        assert dispatch_vst3_list(mut s, 10, local, local_req)
+        assert s.os_cache.vst_active_waiters.len() == 1 && s.os_cache.vst_queued_waiters.len() == 1
+        assert s.os_cache.vst_want_run && s.os_cache.vst_want_local && s.os_cache.vst_want_rescan
+
+        // Finishing the non-local job answers the first waiter and immediately launches the queued local rescan.
+        assert bus.done.try_send(VstListDone {
+            local: false, rescan: false, ok: true,
+            payload: r#"{"folders":[],"available":true,"plugins":[],"failed":[]}"#,
+        }).is_ok()
+        assert pump_vst_list(mut s, bus)
+        assert s.os_cache.vst_inflight && s.os_cache.vst_inflight_local && s.os_cache.vst_inflight_rescan
+        assert s.os_cache.vst_active_waiters.len() == 1 && s.os_cache.vst_queued_waiters.is_empty()
+        assert bus.jobs.try_recv() is .Ok(VstListJob { local: true, rescan: true })
+
+        // While the local rescan is running, a warm non-local read hits the cache synchronously,
+        // and a cold non-local read coalesces into the inflight local scan.
+        assert !dispatch_vst3_list(mut s, 10, mcp, mcp_req)
+        assert s.os_cache.vst_active_waiters.len() == 1
+        s.os_cache.vst3_at = 0
+        s.os_cache.vst3_result = .Null
+        assert dispatch_vst3_list(mut s, 10, mcp, mcp_req)
+        assert s.os_cache.vst_active_waiters.len() == 2
+
+        // Finishing the local rescan caches a local result and answers the local waiter.
+        assert bus.done.try_send(VstListDone {
+            local: true, rescan: true, ok: true,
+            payload: r#"{"folders":["/vst3"],"available":true,"plugins":[{"name":"Gain"}],"failed":[]}"#,
+        }).is_ok()
+        assert pump_vst_list(mut s, bus)
+        assert !s.os_cache.vst_inflight && s.os_cache.vst_active_waiters.is_empty()
+        assert s.os_cache.vst3_local && s.os_cache.vst3_at > 0
+        // Warm local cache serves subsequent non-rescan reads synchronously without launching a worker job.
+        let warm_local = isocast.proto.Request { id: isocast.proto.value(3u64), method: "vst3_list", params: .Null, client_id: 10 }
+        assert !dispatch_vst3_list(mut s, 10, local, warm_local)
+        assert !dispatch_vst3_list(mut s, 10, mcp, mcp_req)
+
+        // Disconnecting a client removes its pending VST3 list waiters and clears abandoned demand.
+        s.os_cache.vst3_at = 0
+        assert dispatch_vst3_list(mut s, 10, local, local_req)
+        assert s.os_cache.vst_queued_waiters.len() == 1 && s.os_cache.vst_want_run && s.os_cache.vst_want_rescan
+        drop_client_pending_work(mut s, 10)
+        assert s.os_cache.vst_queued_waiters.is_empty()
+        assert !s.os_cache.vst_want_run && !s.os_cache.vst_want_local && !s.os_cache.vst_want_rescan
+
+        // Restricted rescan requests and notifications are refused before queueing.
+        let mcp_rescan = isocast.proto.Request { id: isocast.proto.value(4u64), method: "vst3_list", params: rescan_params.clone(), client_id: 10 }
+        let mcp_rescan_note = isocast.proto.Request { method: "vst3_list", params: rescan_params.clone(), notification: true, client_id: 10 }
+        assert !dispatch_vst3_list(mut s, 10, mcp, mcp_rescan)
+        assert !dispatch_vst3_list(mut s, 10, mcp, mcp_rescan_note)
+        assert !s.os_cache.vst_want_run && s.os_cache.vst_queued_waiters.is_empty()
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        assert (try os_rpc(mut s, mut out, mcp, mut mcp_rescan)).is_err()
+
+        // Incomplete local results are stripped of the internal flag, are not cached as complete,
+        // and invalidate any pre-scan cached snapshot so stale answers are not served.
+        s.os_cache.vst3_at = 1
+        s.os_cache.vst3_local = false
+        s.os_cache.vst3_result = isocast.proto.object([("folders", isocast.proto.array([])), ("available", isocast.proto.value(true)), ("plugins", isocast.proto.array([]))])
+        assert dispatch_vst3_list(mut s, 10, local, warm_local)
+        assert !pump_vst_list(mut s, bus)
+        assert bus.jobs.try_recv() is .Ok(VstListJob { local: true, rescan: false })
+        assert bus.done.try_send(VstListDone {
+            local: true, rescan: false, ok: true,
+            payload: r#"{"folders":["/vst3"],"available":true,"plugins":[],"failed":[{"path":"","error":"incomplete"}],"incomplete":true}"#,
+        }).is_ok()
+        assert pump_vst_list(mut s, bus)
+        assert s.os_cache.vst3_at == 0 && !s.os_cache.vst3_local && s.os_cache.vst3_result.is_null()
+
+        // Fire-and-forget local rescan notification survives client disconnect until shutdown clears it.
+        let local_note = isocast.proto.Request { method: "vst3_list", params: rescan_params, notification: true, client_id: 10 }
+        assert dispatch_vst3_list(mut s, 10, local, local_note)
+        drop_client_pending_work(mut s, 10)
+        assert s.os_cache.vst_want_run && s.os_cache.vst_want_local && s.os_cache.vst_want_rescan
+
+        // Shutdown prevents queueing or starting a pending rescan and rejects queued waiters.
+        assert dispatch_vst3_list(mut s, 10, local, warm_local)
+        s.ctl.shutdown_requested = true
+        assert pump_vst_list(mut s, bus)
+        assert !s.os_cache.vst_inflight && !s.os_cache.vst_want_run && !s.os_cache.vst_want_notify_rescan
+        assert s.os_cache.vst_queued_waiters.is_empty() && s.os_cache.vst_cancel_sent
+        assert bus.jobs.try_recv().is_err()
+        assert !dispatch_vst3_list(mut s, 10, local, warm_local)
     }
 }

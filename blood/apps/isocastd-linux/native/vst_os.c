@@ -214,12 +214,12 @@ uint64_t iso_vst_cache_get(uint8_t *out, size_t cap) {
     return n;
 }
 
-void iso_vst_cache_set(const uint8_t *data, size_t len) {
-    if (len > VST_MAX_FRAME) return;
+bool iso_vst_cache_set(const uint8_t *data, size_t len) {
+    if (len > VST_MAX_FRAME) return false;
     uint8_t *copy = NULL;
     if (len) {
         copy = malloc(len);
-        if (!copy) return;
+        if (!copy) return false;
         memcpy(copy, data, len);
     }
     pthread_mutex_lock(&cache_mu);
@@ -227,6 +227,17 @@ void iso_vst_cache_set(const uint8_t *data, size_t len) {
     cache_blob = copy;
     cache_len = len;
     pthread_mutex_unlock(&cache_mu);
+    return true;
+}
+
+static _Atomic bool vst_scan_cancel = false;
+
+void iso_vst_scan_cancel(bool cancel) {
+    atomic_store_explicit(&vst_scan_cancel, cancel, memory_order_release);
+}
+
+bool iso_vst_scan_cancelled(void) {
+    return atomic_load_explicit(&vst_scan_cancel, memory_order_acquire);
 }
 
 // ---------------------------------------------------------------------------
@@ -978,7 +989,7 @@ uint64_t iso_vst3_probe(const uint8_t *exe, size_t elen, const uint8_t *dir, siz
                         uint64_t timeout_ms, uint8_t *out, size_t cap) {
     char prog[PATH_MAX], tmpdir[PATH_MAX];
     bool has_dir = copy_cstr(tmpdir, sizeof tmpdir, dir, dlen);
-    if (tlen != 32 || !has_dir || !copy_cstr(prog, sizeof prog, exe, elen)) {
+    if (tlen != 32 || !has_dir || !copy_cstr(prog, sizeof prog, exe, elen) || iso_vst_scan_cancelled()) {
         if (has_dir) (void)rmdir(tmpdir);
         return 0;
     }

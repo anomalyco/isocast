@@ -13,6 +13,7 @@ uint word(uint i) {
     return uint(pixels[i]) | (uint(pixels[i + 1]) << 8);
 }
 
+#ifdef ISO_SOFT_HALF
 // Decode IEEE-754 binary16 in integer/float32 math instead of unpackHalf2x16.
 // Mesa 22.3 lavapipe on aarch64 (LLVM 15) miscompiles or aborts in JIT
 // instruction selection (fp_extend of v4i16) when lowering unpackHalf2x16.
@@ -30,6 +31,7 @@ float half_to_float(uint h) {
     }
     return uintBitsToFloat(s | ((e + 112u) << 23) | (m << 13));
 }
+#endif
 
 vec4 fetchPixel(ivec2 xy, ivec2 size, bool second) {
     uvec2 q = uvec2(clamp(xy, ivec2(0), size - 1));
@@ -48,8 +50,14 @@ vec4 fetchPixel(ivec2 xy, ivec2 size, bool second) {
     }
     if (l.kind == 6) {
         i += q.x * 8;
+#ifdef ISO_SOFT_HALF
         return vec4(half_to_float(word(i)), half_to_float(word(i + 2)),
                     half_to_float(word(i + 4)), half_to_float(word(i + 6)));
+#else
+        // The software decoder slows lavapipe's JIT on x86_64.
+        return vec4(unpackHalf2x16(word(i) | (word(i + 2) << 16)),
+                    unpackHalf2x16(word(i + 4) | (word(i + 6) << 16)));
+#endif
     }
     return vec4(ten ? float(word(i + q.x * 2)) / 64.0 : float(uint(pixels[i + q.x])));
 }
