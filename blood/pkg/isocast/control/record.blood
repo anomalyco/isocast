@@ -235,7 +235,9 @@ priv fn prepare_with_devices(s: isocast.proto.Setup, devices: std.json.Value, id
         started_at: isocast.proto.timestamp(ms), host_time_ns: host }
     let r = s.recording
     let program = isocast.proto.get(isocast.proto.get(s.raw, "recording"), "program")
-    if r.enabled { add_file(mut m, s, devices, "program", "program", r.width, r.height, s.canvas.fps, r, program, isocast.proto.get(program, "audio"))? }
+    let has_prog_audio = !isocast.proto.strings(isocast.proto.get(program, "audio")).is_empty() || isocast.proto.setup_has_stingers(s)
+    let main_audio = if has_prog_audio { isocast.proto.array([isocast.proto.string("program")]) } else { isocast.proto.array([]) }
+    if r.enabled { add_file(mut m, s, devices, "program", "program", r.width, r.height, s.canvas.fps, r, program, main_audio)? }
     let ids = isocast.proto.strings(isocast.proto.get(r.iso, "sources"))
     let rows = isocast.proto.items(isocast.proto.get(s.raw, "sources"))
     for i in 0..s.sources.len() {
@@ -253,8 +255,10 @@ priv fn prepare_with_devices(s: isocast.proto.Setup, devices: std.json.Value, id
     for extra in s.canvases {
         let v = extra.recording
         if v.is_object() && isocast.proto.flag(v, "enabled", true) {
+            let route_id = if isocast.proto.canvas_shares_main_audio(s, extra.id) { "program" } else { "${extra.id}-program" }
+            let extra_audio = if has_prog_audio { isocast.proto.array([isocast.proto.string(route_id)]) } else { isocast.proto.array([]) }
             add_file(mut m, s, devices, "${extra.id}-program", "program", isocast.proto.dimension(v, "width", extra.width),
-                isocast.proto.dimension(v, "height", extra.height), extra.fps, file_output(r, isocast.proto.get(v, "encoder"))?, v, isocast.proto.get(v, "audio"))?
+                isocast.proto.dimension(v, "height", extra.height), extra.fps, file_output(r, isocast.proto.get(v, "encoder"))?, v, extra_audio)?
         }
     }
     if m.files.is_empty() { fail isocast.proto.invalid("recording: enable the program or at least one ISO") }
@@ -264,10 +268,7 @@ priv fn prepare_with_devices(s: isocast.proto.Setup, devices: std.json.Value, id
 priv fn initial_scenes(mut m: isocast.proto.Manifest, c: Controller) {
     if c.cover.on { m.covers.push(isocast.proto.CoverSpan { start_seconds: 0.0, reason: c.cover.reason.clone() }) }
     m.scenes.push(isocast.proto.SceneChange { scene: c.scene.clone(), time_seconds: 0.0 })
-    if (c.setup.canvases.any { sc => sc.id == "vertical" }) {
-        let active = if c.vertical.is_empty() { c.scene.clone() } else { c.vertical.clone() }
-        m.vertical_scenes.push(isocast.proto.SceneChange { scene: active, time_seconds: 0.0 })
-    }
+    initial_canvas_scenes(mut m, c)
 }
 
 priv fn start(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, params: std.json.Value, tick: i64, ms: u64) -> std.json.Value fails { isocast.proto.RpcError } {
@@ -287,12 +288,18 @@ priv fn start(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller,
             else if !setup.scenes.is_empty() { setup.scenes[0].id.clone() } else { "" }
         if !main_scene.is_empty() { shown.push((main_scene.clone(), "main")) }
         for cv in setup.canvases {
-            let sid = if cv.id == "vertical" && !c.vertical.is_empty() { c.vertical.clone() } else { main_scene.clone() }
+            let chosen = canvas_scene_of(c, cv.id)
+            let sid = if !chosen.is_empty() { chosen } else { main_scene.clone() }
             if !sid.is_empty() { shown.push((sid, cv.id.clone())) }
         }
         if c.cover.on {
             let cov = isocast.proto.text(setup.cover, "scene", "")
-            if !cov.is_empty() { shown.push((cov, "main")) }
+            if !cov.is_empty() {
+                shown.push((cov.clone(), "main"))
+                for cv in setup.canvases {
+                    if !cv.id.is_empty() && cv.id != "main" { shown.push((cov.clone(), cv.id.clone())) }
+                }
+            }
         }
         isocast.proto.validate_shown(setup, shown)
     }
@@ -507,7 +514,12 @@ priv fn complete(mut c: Controller, mut out: Outcome, report: Report, splitting:
     stopped.push("folder", isocast.proto.string(s.manifest.folder))
     stopped.push("session", isocast.proto.string(report.session))
     stopped.push("error", .Null)
-    if by_itself { stopped.push("by_itself", isocast.proto.value(true)) }
+    if by_itself {
+        stopped.push("by_itself", isocast.proto.value(true))
+        let rc = if !report.reason_code.is_empty() { report.reason_code.clone() } else if !report.errors.is_empty() { "failed" } else { "stopped" }
+        stopped.push("reason_code", isocast.proto.string(rc))
+        if !report.stop_id.is_empty() { stopped.push("stop_id", isocast.proto.string(report.stop_id)) }
+    }
     emit(c, mut out, "stopped", stopped.finish())
     if c.shutdown_requested { out.effects.push(.Exit) }
 }

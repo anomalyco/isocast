@@ -393,7 +393,7 @@ static NSArray *mac_replace_on_main(const IsoHkKey *keys, size_t count, uint64_t
                     warning = @"key is unsupported on macOS; focused input remains available";
                 }
             } else {
-                warning = @"media keys need Input Monitoring for Isocast Dev (System Settings > Privacy & Security > Input Monitoring), then restart the daemon; no permission is requested automatically. Focused input remains available; system media behavior is not suppressed";
+                warning = @"media keys need Input Monitoring for Isocast (System Settings > Privacy & Security > Input Monitoring), then restart the daemon; no permission is requested automatically. Focused input remains available; system media behavior is not suppressed";
             }
         } else if (installed != noErr) {
             warning = [NSString stringWithFormat:@"Carbon event handler failed (%d); focused input remains available", (int)installed];

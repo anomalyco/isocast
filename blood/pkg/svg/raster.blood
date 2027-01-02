@@ -1666,3 +1666,215 @@ priv fn canvas_apply_luma_mask_rect(
         }
     }
 }
+
+@inline
+priv fn wrap_coord_u64(v: i64, n: u64) -> u64 {
+    let ni = n.to_i64()
+    if v >= 0i64 && v < ni { return v.to_u64() }
+    let r = v - (v / ni) * ni
+    if r < 0i64 { (r + ni).to_u64() } else { r.to_u64() }
+}
+
+@inline
+priv fn clamp_coord_u64(v: i64, n: u64) -> u64 {
+    if v <= 0i64 { 0u64 } else if v >= n.to_i64() { n - 1u64 } else { v.to_u64() }
+}
+
+@inline
+priv fn sample_pixmap_premul(
+    src: [u8], sw: u64, sh: u64, u: f64, v: f64, repeat: bool, bilinear: bool,
+) -> u32 {
+    if !u.is_finite() || !v.is_finite() { return 0u32 }
+    let swf = sw.to_f64()
+    let shf = sh.to_f64()
+    let uu = if repeat { clamp_f64(u - std.f64.floor(u / swf) * swf, 0.0, swf) } else { u }
+    let vv = if repeat { clamp_f64(v - std.f64.floor(v / shf) * shf, 0.0, shf) } else { v }
+    if !uu.is_finite() || !vv.is_finite() { return 0u32 }
+    if !repeat && (uu < 0.0 || vv < 0.0 || uu >= swf || vv >= shf) { return 0u32 }
+    if !bilinear {
+        let ix = std.num.min(std.f64.floor(clamp_f64(uu, 0.0, swf - 1.0)).to_u64(), sw - 1u64)
+        let iy = std.num.min(std.f64.floor(clamp_f64(vv, 0.0, shf - 1.0)).to_u64(), sh - 1u64)
+        return std.bytes.load_u32_le(src, (iy * sw + ix) << 2)
+    }
+    let fx = uu - 0.5
+    let fy = vv - 0.5
+    let x0f = std.f64.floor(fx)
+    let y0f = std.f64.floor(fy)
+    let tx = (clamp_f64(fx - x0f, 0.0, 1.0) * 256.0 + 0.5).to_u32()
+    let ty = (clamp_f64(fy - y0f, 0.0, 1.0) * 256.0 + 0.5).to_u32()
+    let x0i = x0f.to_i64()
+    let y0i = y0f.to_i64()
+    let (x0, x1, y0, y1) = if repeat {
+        (wrap_coord_u64(x0i, sw), wrap_coord_u64(x0i + 1i64, sw),
+         wrap_coord_u64(y0i, sh), wrap_coord_u64(y0i + 1i64, sh))
+    } else {
+        (clamp_coord_u64(x0i, sw), clamp_coord_u64(x0i + 1i64, sw),
+         clamp_coord_u64(y0i, sh), clamp_coord_u64(y0i + 1i64, sh))
+    }
+    let c00 = std.bytes.load_u32_le(src, (y0 * sw + x0) << 2)
+    if tx == 0u32 && ty == 0u32 { return c00 }
+    let c10 = std.bytes.load_u32_le(src, (y0 * sw + x1) << 2)
+    let c01 = std.bytes.load_u32_le(src, (y1 * sw + x0) << 2)
+    let c11 = std.bytes.load_u32_le(src, (y1 * sw + x1) << 2)
+    let itx = 256u32 - tx
+    let ity = 256u32 - ty
+    let w00 = itx * ity
+    let w10 = tx * ity
+    let w01 = itx * ty
+    let w11 = tx * ty
+    let r = ((c00 & 0xffu32) * w00 + (c10 & 0xffu32) * w10 + (c01 & 0xffu32) * w01 + (c11 & 0xffu32) * w11 + 32768u32) >> 16
+    let g = (((c00 >> 8) & 0xffu32) * w00 + ((c10 >> 8) & 0xffu32) * w10 + ((c01 >> 8) & 0xffu32) * w01 + ((c11 >> 8) & 0xffu32) * w11 + 32768u32) >> 16
+    let b = (((c00 >> 16) & 0xffu32) * w00 + ((c10 >> 16) & 0xffu32) * w10 + ((c01 >> 16) & 0xffu32) * w01 + ((c11 >> 16) & 0xffu32) * w11 + 32768u32) >> 16
+    let a = ((c00 >> 24) * w00 + (c10 >> 24) * w10 + (c01 >> 24) * w01 + (c11 >> 24) * w11 + 32768u32) >> 16
+    r | (g << 8) | (b << 16) | (a << 24)
+}
+
+@inline
+priv fn write_pixmap_px(mut pixels: [u8], off: u64, col: u32, cov: u32, op_u: u32) {
+    if col == 0u32 { return }
+    let eff = if op_u == 255u32 { cov } else { div255(cov * op_u) }
+    if eff == 0u32 { return }
+    write_grad_px(mut pixels, off, col, eff, false)
+}
+
+@overflow(wrap)
+priv fn raster_fill_pixmap_rows(
+    mut pixels: [u8], mut heads: [u32], mut edges: [Edge], mut active: Vec<u32>, mut delta: [i32],
+    src: [u8], sw: u64, sh: u64, inv: Transform, op_u: u32, repeat: bool, bilinear: bool,
+    min_y: u64, max_y: u64, w: u64, dst_stride: u64, base_off: u64, even_odd: bool,
+    x_off: f64, y_off: f64,
+) {
+    let wf = w.to_i32().to_f32()
+    let row_off = base_off + min_y * dst_stride
+    for y in min_y..max_y {
+        let (left_wind, raw_min, rmax_raw) = step_scanline_edges_fast(mut heads, mut edges, mut active, mut delta, y, w, wf)
+        let rmin = if left_wind != 0 { 0u64 } else { raw_min }
+        let rmax = if rmax_raw <= delta.len { rmax_raw } else { delta.len }
+        if rmin < rmax || left_wind != 0 {
+            let py_dev = y_off + y.to_i32().to_f64() + 0.5
+            let row_u0 = inv.c * py_dev + inv.e + inv.a * (x_off + 0.5)
+            let row_v0 = inv.d * py_dev + inv.f + inv.b * (x_off + 0.5)
+            let acc = left_wind
+            let x = rmin
+            let cur_cov = coverage_u32(acc, even_odd)
+            while x < rmax {
+                let d = delta[x]
+                if d != 0 {
+                    delta[x] = 0
+                    acc += d
+                    cur_cov = coverage_u32(acc, even_odd)
+                    if cur_cov > 0u32 {
+                        let xf = x.to_i32().to_f64()
+                        let col = sample_pixmap_premul(src, sw, sh, row_u0 + inv.a * xf, row_v0 + inv.b * xf, repeat, bilinear)
+                        write_pixmap_px(mut pixels, row_off + (x << 2u32), col, cur_cov, op_u)
+                    }
+                    x += 1
+                } else {
+                    let run_end = scan_zero_delta(delta, x + 1, rmax)
+                    if cur_cov > 0u32 {
+                        let xf = x.to_i32().to_f64()
+                        let u = row_u0 + inv.a * xf
+                        let v = row_v0 + inv.b * xf
+                        let off = row_off + (x << 2u32)
+                        let rem = run_end - x
+                        if off <= pixels.len && rem <= ((pixels.len - off) >> 2u32) {
+                            while rem > 0 {
+                                let col = sample_pixmap_premul(src, sw, sh, u, v, repeat, bilinear)
+                                write_pixmap_px(mut pixels, off, col, cur_cov, op_u)
+                                u += inv.a; v += inv.b; off += 4; rem -= 1
+                            }
+                        }
+                    }
+                    x = run_end
+                }
+            }
+            if rmax < w && cur_cov > 0u32 {
+                let xf = rmax.to_i32().to_f64()
+                let u = row_u0 + inv.a * xf
+                let v = row_v0 + inv.b * xf
+                let off = row_off + (rmax << 2u32)
+                let rem = w - rmax
+                if off <= pixels.len && rem <= ((pixels.len - off) >> 2u32) {
+                    while rem > 0 {
+                        let col = sample_pixmap_premul(src, sw, sh, u, v, repeat, bilinear)
+                        write_pixmap_px(mut pixels, off, col, cur_cov, op_u)
+                        u += inv.a; v += inv.b; off += 4; rem -= 1
+                    }
+                }
+            }
+        }
+        row_off += dst_stride
+    }
+}
+
+/// Fills `path` with a premultiplied RGBA8 pixmap (`repeat = true` for `<pattern>`,
+/// `repeat = false` for `<image>`), clipped to `clip`.
+priv fn raster_fill_pixmap_clipped(
+    mut canvas: Canvas, path: PathBuf, tf: Transform, rule: FillRule,
+    src: [u8], sw: u64, sh: u64, dev_to_src: Transform, opacity: f64,
+    repeat: bool, bilinear: bool, clip: ClipRect, mut sc: RasterScratch,
+) {
+    if sw == 0u64 || sh == 0u64 || src.len < sw.saturating_mul(sh).saturating_mul(4u64) { return }
+    let op_u = (clamp_f64(opacity, 0.0, 1.0) * 255.0 + 0.5).to_u32()
+    if op_u == 0u32 { return }
+    let .Some(target) = prepare_clipped_edges(canvas, path, tf, clip, mut sc) else { return }
+    let pixels = canvas.pixels.slice_mut(0, canvas.pixels.len())
+    let heads = sc.heads.slice_mut(0, target.height)
+    let edges = sc.edges.slice_mut(0, sc.edges.len())
+    let delta = sc.delta.slice_mut(0, target.width + 1)
+    raster_fill_pixmap_rows(
+        mut pixels, mut heads, mut edges, mut sc.active, mut delta,
+        src, sw, sh, dev_to_src, op_u, repeat, bilinear,
+        sc.min_y, sc.max_y, target.width, target.dst_stride, target.base_off,
+        rule is .EvenOdd, clip.x0.to_f64(), clip.y0.to_f64(),
+    )
+    sc.min_y += clip.y0
+    sc.max_y += clip.y0
+}
+
+/// Returns the clipped device `ClipRect` (with 1 px antialias padding) and its exact byte
+/// count (`w * h * 4`) for `bb` transformed by `tf` and intersected with `clip` and `[0, cw) x [0, ch)`.
+/// Callers pass the returned `ClipRect` directly to the rasterizer so scanlines cannot paint past
+/// the charged area.
+priv fn clipped_bbox_paint_rect(bb: BBox, tf: Transform, clip: ClipRect, cw: u64, ch: u64) -> Option<(ClipRect, u64)> {
+    if !bb.valid || cw == 0u64 || ch == 0u64 || !tf.is_finite() { return .None }
+    let p0 = tf.apply(bb.min_x, bb.min_y)
+    let p1 = tf.apply(bb.max_x, bb.min_y)
+    let p2 = tf.apply(bb.min_x, bb.max_y)
+    let p3 = tf.apply(bb.max_x, bb.max_y)
+    if !p0.x.is_finite() || !p0.y.is_finite() || !p1.x.is_finite() || !p1.y.is_finite() ||
+       !p2.x.is_finite() || !p2.y.is_finite() || !p3.x.is_finite() || !p3.y.is_finite() {
+        return .None
+    }
+    let min_x = fmin_fin(fmin_fin(p0.x, p1.x), fmin_fin(p2.x, p3.x)) - 1.0
+    let max_x = fmax_fin(fmax_fin(p0.x, p1.x), fmax_fin(p2.x, p3.x)) + 1.0
+    let min_y = fmin_fin(fmin_fin(p0.y, p1.y), fmin_fin(p2.y, p3.y)) - 1.0
+    let max_y = fmax_fin(fmax_fin(p0.y, p1.y), fmax_fin(p2.y, p3.y)) + 1.0
+    let x0 = std.num.max(clamp_clip_lo(min_x, cw), std.num.min(clip.x0, cw))
+    let y0 = std.num.max(clamp_clip_lo(min_y, ch), std.num.min(clip.y0, ch))
+    let x1 = std.num.min(clamp_clip_hi(max_x, cw), std.num.min(clip.x1, cw))
+    let y1 = std.num.min(clamp_clip_hi(max_y, ch), std.num.min(clip.y1, ch))
+    if x0 >= x1 || y0 >= y1 { return .None }
+    let bytes = (x1 - x0).saturating_mul(y1 - y0).saturating_mul(4u64)
+    .Some((ClipRect { x0, y0, x1, y1 }, bytes))
+}
+
+/// Composites rows `[sy0, sy1)` of premultiplied `src` onto `dst` starting at `(dx0, dy0)`.
+priv fn composite_subcanvas_at(mut dst: Canvas, src: Canvas, dx0: u64, dy0: u64, sy0: u64, sy1: u64) {
+    if dx0 >= dst.width || dy0 >= dst.height || sy0 >= sy1 { return }
+    let cw = std.num.min(src.width, dst.width - dx0)
+    let y_end = std.num.min(std.num.min(sy1, src.height), dst.height - dy0)
+    if cw == 0u64 || sy0 >= y_end { return }
+    let d_stride = dst.width * 4u64
+    let s_stride = src.width * 4u64
+    let row_bytes = cw * 4u64
+    let ds = dst.pixels.slice_mut(0, dst.pixels.len())
+    let ss = src.pixels.view_of()
+    for sy in sy0..y_end {
+        let doff = (dy0 + sy) * d_stride + dx0 * 4u64
+        let soff = sy * s_stride
+        if doff + row_bytes <= ds.len && soff + row_bytes <= ss.len {
+            composite_layer_slice(mut ds[doff..doff + row_bytes], ss[soff..soff + row_bytes], 255u32)
+        }
+    }
+}

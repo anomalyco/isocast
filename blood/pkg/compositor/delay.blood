@@ -7,8 +7,24 @@ pub const MAX_DELAY_BYTES: u64 = 1024 * 1024 * 1024
 /// Maximum spare `render_delay` canvases kept per delay pass for reuse.
 pub const MAX_DELAY_SPARES: u64 = 2
 
-/// Maximum concurrent delay texture slots per engine.
-pub const MAX_DELAY_SLOTS: u32 = 512
+/// Maximum concurrent delay and temporal ring texture slots per engine.
+/// Fits MAX_TOTAL_HISTORY_FRAMES (1200) plus frozen snapshots and render_delay.
+pub const MAX_DELAY_SLOTS: u32 = 1280
+
+/// Maximum per-source temporal ring depth in frames (10 s at 60 fps).
+pub const MAX_TEMPORAL_HISTORY: u32 = 600
+
+/// Maximum per-item temporal delay in milliseconds (10 s).
+pub const MAX_TEMPORAL_DELAY_MS: u32 = 10000
+
+/// Maximum concurrent per-item temporal playback cursors per engine.
+/// Beyond this cap the least-recently-used cursor is evicted (releasing its
+/// frozen slot if no longer referenced).
+pub const MAX_TEMPORAL_CURSORS: u64 = 128
+
+/// Sub-millisecond tolerance for sample-and-hold lookups so integer nanosecond
+/// rounding (e.g. 1_000_000_000 / 60) never steps backward by 1 ns.
+priv const HOLD_EPSILON_NS: i64 = 100_000
 
 /// Native backend slot allocation/resize/free instruction (1-based slot index).
 /// `width == 0 || height == 0` retires the slot.
@@ -21,7 +37,7 @@ pub struct DelaySpec {
     pub pad0: u32 = 0,
 }
 
-/// Planned metadata for a `render_delay` stage in `FramePlan.stages`.
+/// Planned metadata for a `render_delay` or temporal stage in `FramePlan.stages`.
 @derive(Copy, std.Eq)
 pub struct DelayPassMeta {
     pub stage_index: u32,
@@ -29,6 +45,12 @@ pub struct DelayPassMeta {
     pub delay_ms: u32,
     pub width: u32,
     pub height: u32,
+    pub history_frames: u32 = 0,
+    pub item_id: u64 = 0,
+    pub feed_id: u64 = 0,
+    pub freeze: bool = false,
+    pub record_only: bool = false,
+    pub speed: f32 = 1.0,
 }
 
 @derive(Copy)
@@ -52,8 +74,25 @@ priv struct DeferredSlot {
     bytes: u64,
 }
 
+priv struct TemporalCursor {
+    item_id: u64,
+    feed_id: u64,
+    ring_id: u64,
+    activated_at: i64,
+    last_used_ns: i64 = 0,
+    last_used_seq: u64 = 0,
+    delay_ms: u32,
+    freeze: bool,
+    freeze_failed: bool = false,
+    speed_bits: u32,
+    frozen_slot: u32 = 0,
+    frozen_w: u32 = 0,
+    frozen_h: u32 = 0,
+}
+
 priv struct DelayQueue {
     delay_id: u64,
+    temporal: bool = false,
     held: Vec<HeldFrame> = [],
     spare: Vec<SpareSlot> = [],
 }
@@ -62,13 +101,43 @@ priv struct DelayCache {
     initialized: bool = false,
     epoch: u64 = 0,
     next_slot: u32 = 1,
+    cursor_seq: u64 = 0,
     free_slots: Vec<u32> = [],
     deferred_free: Vec<DeferredSlot> = [],
+    frozen_refs: Vec<u32> = [],
     queues: Vec<DelayQueue> = [],
+    cursors: Vec<TemporalCursor> = [],
 }
 
 priv fn delay_bytes(w: u32, h: u32) -> u64 {
     w.to_u64().saturating_mul(h.to_u64()).saturating_mul(4u64)
+}
+
+priv fn is_frozen_slot(cache: DelayCache, slot: u32) -> bool {
+    slot >= 1 && slot <= MAX_DELAY_SLOTS && !cache.frozen_refs.is_empty() &&
+        cache.frozen_refs[(slot - 1).to_u64()] > 0
+}
+
+priv fn inc_frozen(mut cache: DelayCache, slot: u32) {
+    if slot < 1 || slot > MAX_DELAY_SLOTS { return }
+    if cache.frozen_refs.is_empty() {
+        cache.frozen_refs = Vec.filled(MAX_DELAY_SLOTS.to_u64(), 0u32)
+    }
+    let idx = (slot - 1).to_u64()
+    cache.frozen_refs[idx] = cache.frozen_refs[idx].saturating_add(1u32)
+}
+
+/// Decrement a slot's frozen-cursor refcount; returns true when the last ref dropped.
+priv fn dec_frozen(mut cache: DelayCache, slot: u32) -> bool {
+    if slot < 1 || slot > MAX_DELAY_SLOTS || cache.frozen_refs.is_empty() { return false }
+    let idx = (slot - 1).to_u64()
+    if cache.frozen_refs[idx] == 0 { return false }
+    cache.frozen_refs[idx] -= 1
+    cache.frozen_refs[idx] == 0
+}
+
+priv fn is_held_slot(cache: DelayCache, slot: u32) -> bool {
+    slot != 0 && (cache.queues.any { q => q.held.any { f => f.slot == slot } })
 }
 
 priv fn queue_bytes(q: DelayQueue) -> u64 {
@@ -82,6 +151,21 @@ priv fn total_delay_bytes(cache: DelayCache) -> u64 {
     let total = 0u64
     for q in cache.queues { total = total.saturating_add(queue_bytes(q)) }
     for d in cache.deferred_free { total = total.saturating_add(d.bytes) }
+    if cache.cursors.is_empty() { return total }
+    // Count each unique frozen slot that has already aged out of every ring once, in O(N).
+    let seen = Vec.filled(MAX_DELAY_SLOTS.to_u64(), false)
+    for q in cache.queues {
+        for f in q.held {
+            if f.slot >= 1 && f.slot <= MAX_DELAY_SLOTS { seen[(f.slot - 1).to_u64()] = true }
+        }
+    }
+    for c in cache.cursors {
+        let s = c.frozen_slot
+        if s >= 1 && s <= MAX_DELAY_SLOTS && !seen[(s - 1).to_u64()] {
+            seen[(s - 1).to_u64()] = true
+            total = total.saturating_add(delay_bytes(c.frozen_w, c.frozen_h))
+        }
+    }
     total
 }
 
@@ -105,13 +189,78 @@ priv fn pop_front_held(mut held: Vec<HeldFrame>) -> Option<HeldFrame> {
     pop_held_at(mut held, 0)
 }
 
-priv fn pop_oldest_unpinned_held(mut held: Vec<HeldFrame>, pinned: [bool]) -> Option<HeldFrame> {
+priv fn find_oldest_evictable_held(cache: DelayCache, qi: u64, pinned: [bool]) -> Option<u64> {
+    let held = cache.queues[qi].held.view_of()
     for i in 0..held.len() {
-        if !is_pinned(pinned, held[i].slot) {
-            return pop_held_at(mut held, i)
+        let s = held[i].slot
+        if !is_pinned(pinned, s) && !is_frozen_slot(cache, s) {
+            return .Some(i)
         }
     }
     .None
+}
+
+/// Drop the least-recently-used frozen slot from a cursor not pinned or touched
+/// in the current tick `at`, marking `freeze_failed` so it stays blank instead
+/// of silently jumping to a newer frame.
+priv fn evict_lru_frozen_cursor(mut cache: DelayCache, pinned: [bool], at: i64) -> Option<(u32, u32, u32, bool)> {
+    let victim: Option<u64> = .None
+    let best_seq = std.u64.MAX
+    for i in 0..cache.cursors.len() {
+        let c = cache.cursors[i]
+        if c.frozen_slot == 0 || is_pinned(pinned, c.frozen_slot) || c.last_used_ns == at { continue }
+        if victim.is_none() || c.last_used_seq < best_seq {
+            victim = .Some(i)
+            best_seq = c.last_used_seq
+        }
+    }
+    let .Some(vi) = victim else { return .None }
+    let slot = cache.cursors[vi].frozen_slot
+    let fw = cache.cursors[vi].frozen_w
+    let fh = cache.cursors[vi].frozen_h
+    cache.cursors[vi].frozen_slot = 0
+    cache.cursors[vi].frozen_w = 0
+    cache.cursors[vi].frozen_h = 0
+    cache.cursors[vi].freeze_failed = true
+    let last = dec_frozen(mut cache, slot)
+    let freed_now = last && !is_held_slot(cache, slot)
+    .Some((slot, fw, fh, freed_now))
+}
+
+priv fn i64_abs_diff(a: i64, b: i64) -> u64 {
+    if a >= b { a.to_u64().wrapping_sub(b.to_u64()) } else { b.to_u64().wrapping_sub(a.to_u64()) }
+}
+
+priv fn sample_closest_held(held: [HeldFrame], target_ns: i64) -> Option<HeldFrame> {
+    if held.is_empty() { return .None }
+    let lo = 0u64
+    let hi = held.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if held[mid].at_ns < target_ns { lo = mid + 1 } else { hi = mid }
+    }
+    let chosen = if lo == 0 {
+        0u64
+    } else if lo >= held.len() {
+        held.len() - 1
+    } else {
+        let dp = i64_abs_diff(target_ns, held[lo - 1].at_ns)
+        let dn = i64_abs_diff(held[lo].at_ns, target_ns)
+        if dp <= dn { lo - 1 } else { lo }
+    }
+    .Some(held[chosen])
+}
+
+priv fn sample_hold_held(held: [HeldFrame], target_ns: i64) -> Option<HeldFrame> {
+    if held.is_empty() { return .None }
+    let limit_ns = target_ns.saturating_add(HOLD_EPSILON_NS)
+    let lo = 0u64
+    let hi = held.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if held[mid].at_ns <= limit_ns { lo = mid + 1 } else { hi = mid }
+    }
+    .Some(held[lo.saturating_sub(1)])
 }
 
 priv fn take_unpinned_spare(mut spare: Vec<SpareSlot>, pinned: [bool]) -> Option<SpareSlot> {
@@ -155,20 +304,175 @@ priv fn retire_slot(mut cache: DelayCache, mut specs: Vec<DelaySpec>, pinned: [b
     release_slot(mut cache, mut specs, slot)
 }
 
+priv fn drop_frozen_ref(mut cache: DelayCache, mut specs: Vec<DelaySpec>, pinned: [bool], slot: u32, w: u32, h: u32) {
+    if dec_frozen(mut cache, slot) && !is_held_slot(cache, slot) {
+        retire_slot(mut cache, mut specs, pinned, slot, delay_bytes(w, h))
+    }
+}
+
+priv fn drop_held_frame(mut cache: DelayCache, qi: u64, old: HeldFrame, mut specs: Vec<DelaySpec>,
+    pinned: [bool], allow_spare: bool) {
+    // A slot retained by a frozen temporal cursor stays alive until the cursor
+    // drops it or an epoch (Cover) cut clears all state.
+    if is_frozen_slot(cache, old.slot) { return }
+    if allow_spare && !is_pinned(pinned, old.slot) {
+        cache.queues[qi].spare.push(SpareSlot { slot: old.slot, width: old.width, height: old.height })
+    } else {
+        retire_slot(mut cache, mut specs, pinned, old.slot, delay_bytes(old.width, old.height))
+    }
+}
+
+priv fn clear_cursors_for_ring(mut cache: DelayCache, ring_id: u64, mut specs: Vec<DelaySpec>, pinned: [bool]) {
+    let kept: Vec<TemporalCursor> = []
+    let dropped: Vec<(u32, u32, u32)> = []
+    for c in cache.cursors {
+        if c.ring_id == ring_id {
+            if c.frozen_slot != 0 { dropped.push((c.frozen_slot, c.frozen_w, c.frozen_h)) }
+        } else {
+            kept.push(c.clone())
+        }
+    }
+    cache.cursors = kept
+    for (slot, w, h) in dropped { drop_frozen_ref(mut cache, mut specs, pinned, slot, w, h) }
+}
+
+priv fn clear_mismatched_freezes(mut cache: DelayCache, ring_id: u64, w: u32, h: u32,
+    mut specs: Vec<DelaySpec>, pinned: [bool]) {
+    let dropped: Vec<(u32, u32, u32)> = []
+    for i in 0..cache.cursors.len() {
+        let slot = cache.cursors[i].frozen_slot
+        let fw = cache.cursors[i].frozen_w
+        let fh = cache.cursors[i].frozen_h
+        if cache.cursors[i].ring_id == ring_id && slot != 0 && (fw != w || fh != h) {
+            dropped.push((slot, fw, fh))
+            cache.cursors[i].frozen_slot = 0
+            cache.cursors[i].frozen_w = 0
+            cache.cursors[i].frozen_h = 0
+        }
+    }
+    for (slot, fw, fh) in dropped { drop_frozen_ref(mut cache, mut specs, pinned, slot, fw, fh) }
+}
+
 priv fn clear_queue(mut cache: DelayCache, qi: u64, mut specs: Vec<DelaySpec>, pinned: [bool]) {
     let held = cache.queues[qi].held.clone()
     let spare = cache.queues[qi].spare.clone()
     cache.queues[qi].held.clear()
     cache.queues[qi].spare.clear()
-    for f in held { retire_slot(mut cache, mut specs, pinned, f.slot, delay_bytes(f.width, f.height)) }
+    for f in held {
+        if !is_frozen_slot(cache, f.slot) {
+            retire_slot(mut cache, mut specs, pinned, f.slot, delay_bytes(f.width, f.height))
+        }
+    }
     for s in spare { retire_slot(mut cache, mut specs, pinned, s.slot, delay_bytes(s.width, s.height)) }
 }
 
 priv fn clear_all_delays(mut cache: DelayCache, mut specs: Vec<DelaySpec>, pinned: [bool]) {
+    // Clear queues while frozen_refs is intact so shared slots are retired once below.
     for qi in 0..cache.queues.len() {
         clear_queue(mut cache, qi, mut specs, pinned)
     }
     cache.queues.clear()
+    let old_cursors = std.mem.take(mut cache.cursors)
+    for c in old_cursors {
+        if c.frozen_slot != 0 {
+            drop_frozen_ref(mut cache, mut specs, pinned, c.frozen_slot, c.frozen_w, c.frozen_h)
+        }
+    }
+}
+
+priv fn evict_oldest_cursor(mut cache: DelayCache, mut specs: Vec<DelaySpec>, pinned: [bool]) {
+    if cache.cursors.is_empty() { return }
+    let victim = 0u64
+    let victim_pinned = is_pinned(pinned, cache.cursors[0].frozen_slot)
+    let victim_seq = cache.cursors[0].last_used_seq
+    for i in 1..cache.cursors.len() {
+        let cp = is_pinned(pinned, cache.cursors[i].frozen_slot)
+        let cs = cache.cursors[i].last_used_seq
+        if (victim_pinned && !cp) || (victim_pinned == cp && cs < victim_seq) {
+            victim = i
+            victim_pinned = cp
+            victim_seq = cs
+        }
+    }
+    let .Ok(old) = (try cache.cursors.swap_remove(victim)) else { return }
+    if old.frozen_slot != 0 {
+        drop_frozen_ref(mut cache, mut specs, pinned, old.frozen_slot, old.frozen_w, old.frozen_h)
+    }
+}
+
+priv fn sample_temporal_cursor(mut cache: DelayCache, qi: u64, dm: DelayPassMeta, at: i64,
+    mut specs: Vec<DelaySpec>, pinned: [bool]) -> u32 {
+    if dm.record_only || dm.item_id == 0 { return 0u32 }
+    cache.cursor_seq = cache.cursor_seq.wrapping_add(1u64)
+    let seq = cache.cursor_seq
+    let spd_bits = f32_canon_bits(dm.speed)
+    let ci = match (cache.cursors.find_index { c => c.item_id == dm.item_id }) {
+        .Some(i) => {
+            let same = cache.cursors[i].ring_id == dm.delay_id && cache.cursors[i].delay_ms == dm.delay_ms &&
+                cache.cursors[i].freeze == dm.freeze && cache.cursors[i].speed_bits == spd_bits
+            if !same {
+                let old_slot = cache.cursors[i].frozen_slot
+                let old_w = cache.cursors[i].frozen_w
+                let old_h = cache.cursors[i].frozen_h
+                cache.cursors[i] = TemporalCursor {
+                    item_id: dm.item_id, feed_id: dm.feed_id, ring_id: dm.delay_id,
+                    activated_at: at, last_used_ns: at, last_used_seq: seq,
+                    delay_ms: dm.delay_ms, freeze: dm.freeze, speed_bits: spd_bits,
+                }
+                drop_frozen_ref(mut cache, mut specs, pinned, old_slot, old_w, old_h)
+            } else {
+                cache.cursors[i].feed_id = dm.feed_id
+                cache.cursors[i].last_used_ns = at
+                cache.cursors[i].last_used_seq = seq
+            }
+            i
+        },
+        .None => {
+            while cache.cursors.len() >= MAX_TEMPORAL_CURSORS {
+                evict_oldest_cursor(mut cache, mut specs, pinned)
+            }
+            let i = cache.cursors.len()
+            cache.cursors.push(TemporalCursor {
+                item_id: dm.item_id, feed_id: dm.feed_id, ring_id: dm.delay_id,
+                activated_at: at, last_used_ns: at, last_used_seq: seq,
+                delay_ms: dm.delay_ms, freeze: dm.freeze, speed_bits: spd_bits,
+            })
+            i
+        },
+    }
+    let delay_ns = dm.delay_ms.to_i64() * 1_000_000
+    let activated = cache.cursors[ci].activated_at
+    if dm.freeze || dm.speed == 0.0f32 {
+        if cache.cursors[ci].frozen_slot == 0 && !cache.cursors[ci].freeze_failed {
+            let target = activated.saturating_sub(delay_ns)
+            let picked = if dm.freeze {
+                sample_closest_held(cache.queues[qi].held.view_of(), target)
+            } else {
+                sample_hold_held(cache.queues[qi].held.view_of(), target)
+            }
+            if picked is .Some(f) {
+                cache.cursors[ci].frozen_slot = f.slot
+                cache.cursors[ci].frozen_w = f.width
+                cache.cursors[ci].frozen_h = f.height
+                inc_frozen(mut cache, f.slot)
+            } else {
+                cache.cursors[ci].freeze_failed = true
+            }
+        }
+        return cache.cursors[ci].frozen_slot
+    }
+    let held = cache.queues[qi].held.view_of()
+    let picked = if (dm.speed - 1.0f32).abs() < 1.0e-6f32 {
+        sample_closest_held(held, at.saturating_sub(delay_ns))
+    } else {
+        let start_ns = activated.saturating_sub(delay_ns)
+        let elapsed_ns = std.num.max(0i64, at.saturating_sub(activated))
+        let adv_f = (elapsed_ns.to_f64() * dm.speed.to_f64()).floor()
+        let advance_ns = if !adv_f.is_finite() || adv_f <= 0.0 { 0i64 }
+            else if adv_f >= 9.0e18 { std.i64.MAX } else { adv_f.to_i64() }
+        sample_hold_held(held, start_ns.saturating_add(advance_ns))
+    }
+    if picked is .Some(f) { f.slot } else { 0u32 }
 }
 
 priv fn alloc_delay_slot(mut cache: DelayCache, pinned: [bool]) -> u32 {
@@ -194,15 +498,21 @@ priv fn has_free_slot(cache: DelayCache, pinned: [bool]) -> bool {
 }
 
 pub fn Engine.has_delays(e: Engine) -> bool {
-    !e.delays.queues.is_empty() || !e.delays.deferred_free.is_empty()
+    !e.delays.queues.is_empty() || !e.delays.deferred_free.is_empty() || !e.delays.cursors.is_empty()
 }
 
-/// Update `render_delay` ring state for `plan`, returning backend slot
-/// allocation/release instructions and stages with `delay_write`/`delay_read`
-/// filled in. Epoch changes wipe all held history immediately (privacy boundary).
-/// Slots assigned as a read or write within this frame are pinned so later
-/// stages in the same frame never resize or release them.
+/// Update `render_delay` and temporal ring state for `plan`, returning backend
+/// slot allocation/release instructions and stages with `delay_write`/`delay_read`
+/// filled in. Epoch changes wipe all held history and frozen snapshots
+/// immediately (privacy boundary). Slots assigned as a read or write within
+/// this frame are pinned so later stages in the same frame never resize or
+/// release them.
 pub fn Engine.prepare_delays(mut e: Engine, plan: FramePlan) -> (Vec<DelaySpec>, Vec<CanvasPass>) {
+    if !e.has_delays() && plan.stage_delays.is_empty() {
+        e.delays.epoch = plan.epoch
+        e.delays.initialized = true
+        return ([], plan.stages.clone())
+    }
     let specs: Vec<DelaySpec> = []
     let stages = plan.stages.clone()
     let pinned = Vec.filled(MAX_DELAY_SLOTS.to_u64(), false)
@@ -220,6 +530,19 @@ pub fn Engine.prepare_delays(mut e: Engine, plan: FramePlan) -> (Vec<DelaySpec>,
     e.delays.initialized = true
 
     if plan.active_delays is .Some(active) {
+        if !e.delays.cursors.is_empty() {
+            let kept_c: Vec<TemporalCursor> = []
+            let dropped_c: Vec<(u32, u32, u32)> = []
+            for c in e.delays.cursors {
+                if active.contains(c.ring_id) {
+                    kept_c.push(c.clone())
+                } else if c.frozen_slot != 0 {
+                    dropped_c.push((c.frozen_slot, c.frozen_w, c.frozen_h))
+                }
+            }
+            e.delays.cursors = kept_c
+            for (slot, fw, fh) in dropped_c { drop_frozen_ref(mut e.delays, mut specs, pinned.view_of(), slot, fw, fh) }
+        }
         let kept: Vec<DelayQueue> = []
         for qi in 0..e.delays.queues.len() {
             let id = e.delays.queues[qi].delay_id
@@ -232,6 +555,34 @@ pub fn Engine.prepare_delays(mut e: Engine, plan: FramePlan) -> (Vec<DelaySpec>,
         e.delays.queues = kept
     }
 
+    if plan.active_temporal_feeds is .Some(feeds) && !e.delays.cursors.is_empty() {
+        let kept_c: Vec<TemporalCursor> = []
+        let dropped_c: Vec<(u32, u32, u32)> = []
+        for c in e.delays.cursors {
+            if feeds.contains(c.feed_id) {
+                kept_c.push(c.clone())
+            } else if c.frozen_slot != 0 {
+                dropped_c.push((c.frozen_slot, c.frozen_w, c.frozen_h))
+            }
+        }
+        e.delays.cursors = kept_c
+        for (slot, fw, fh) in dropped_c { drop_frozen_ref(mut e.delays, mut specs, pinned.view_of(), slot, fw, fh) }
+    }
+
+    if plan.prune_temporal_feed != 0 && !e.delays.cursors.is_empty() {
+        let kept_c: Vec<TemporalCursor> = []
+        let dropped_c: Vec<(u32, u32, u32)> = []
+        for c in e.delays.cursors {
+            if c.feed_id == plan.prune_temporal_feed && !plan.active_temporal.contains(c.item_id) {
+                if c.frozen_slot != 0 { dropped_c.push((c.frozen_slot, c.frozen_w, c.frozen_h)) }
+            } else {
+                kept_c.push(c.clone())
+            }
+        }
+        e.delays.cursors = kept_c
+        for (slot, fw, fh) in dropped_c { drop_frozen_ref(mut e.delays, mut specs, pinned.view_of(), slot, fw, fh) }
+    }
+
     if plan.stage_delays.is_empty() || (plan.path is .SkipStatic | .Passthrough) {
         return (specs, stages)
     }
@@ -240,10 +591,12 @@ pub fn Engine.prepare_delays(mut e: Engine, plan: FramePlan) -> (Vec<DelaySpec>,
     for dm in plan.stage_delays {
         let st_idx = dm.stage_index.to_u64()
         if st_idx >= stages.len() { continue }
+        let is_temporal = dm.history_frames > 0
         let w = dm.width
         let h = dm.height
         let slot_bytes = delay_bytes(w, h)
         if slot_bytes == 0 || slot_bytes > MAX_DELAY_BYTES {
+            if is_temporal { clear_cursors_for_ring(mut e.delays, dm.delay_id, mut specs, pinned.view_of()) }
             if (e.delays.queues.find_index { q => q.delay_id == dm.delay_id }) is .Some(qi) {
                 clear_queue(mut e.delays, qi, mut specs, pinned.view_of())
                 let kept: Vec<DelayQueue> = []
@@ -259,11 +612,15 @@ pub fn Engine.prepare_delays(mut e: Engine, plan: FramePlan) -> (Vec<DelaySpec>,
             .Some(i) => i,
             .None => {
                 let i = e.delays.queues.len()
-                e.delays.queues.push(DelayQueue { delay_id: dm.delay_id })
+                e.delays.queues.push(DelayQueue { delay_id: dm.delay_id, temporal: is_temporal })
                 i
             },
         }
+        e.delays.queues[qi].temporal = is_temporal
 
+        if is_temporal {
+            clear_mismatched_freezes(mut e.delays, dm.delay_id, w, h, mut specs, pinned.view_of())
+        }
         let size_mismatch = e.delays.queues[qi].held.any { f => f.width != w || f.height != h }
         if size_mismatch {
             clear_queue(mut e.delays, qi, mut specs, pinned.view_of())
@@ -279,12 +636,17 @@ pub fn Engine.prepare_delays(mut e: Engine, plan: FramePlan) -> (Vec<DelaySpec>,
         }
 
         let due = at.saturating_sub(dm.delay_ms.to_i64() * 1_000_000)
-        while e.delays.queues[qi].held.len() > 1 && e.delays.queues[qi].held[1].at_ns <= due {
-            if pop_front_held(mut e.delays.queues[qi].held) is .Some(old) {
-                if is_pinned(pinned.view_of(), old.slot) {
-                    retire_slot(mut e.delays, mut specs, pinned.view_of(), old.slot, delay_bytes(old.width, old.height))
-                } else {
-                    e.delays.queues[qi].spare.push(SpareSlot { slot: old.slot, width: old.width, height: old.height })
+        let cap = if is_temporal { std.num.clamp(dm.history_frames, 1u32, MAX_TEMPORAL_HISTORY).to_u64() } else { 0u64 }
+        if is_temporal {
+            while e.delays.queues[qi].held.len() > cap {
+                if pop_front_held(mut e.delays.queues[qi].held) is .Some(old) {
+                    drop_held_frame(mut e.delays, qi, old, mut specs, pinned.view_of(), true)
+                }
+            }
+        } else {
+            while e.delays.queues[qi].held.len() > 1 && e.delays.queues[qi].held[1].at_ns <= due {
+                if pop_front_held(mut e.delays.queues[qi].held) is .Some(old) {
+                    drop_held_frame(mut e.delays, qi, old, mut specs, pinned.view_of(), true)
                 }
             }
         }
@@ -293,6 +655,13 @@ pub fn Engine.prepare_delays(mut e: Engine, plan: FramePlan) -> (Vec<DelaySpec>,
         let need_push = held_len == 0 || e.delays.queues[qi].held[held_len - 1].at_ns < at
         let write_slot = 0u32
         if need_push {
+            if is_temporal {
+                while e.delays.queues[qi].held.len() >= cap {
+                    if pop_front_held(mut e.delays.queues[qi].held) is .Some(old) {
+                        drop_held_frame(mut e.delays, qi, old, mut specs, pinned.view_of(), true)
+                    }
+                }
+            }
             if take_unpinned_spare(mut e.delays.queues[qi].spare, pinned.view_of()) is .Some(reused) {
                 write_slot = reused.slot
             } else {
@@ -309,13 +678,13 @@ pub fn Engine.prepare_delays(mut e: Engine, plan: FramePlan) -> (Vec<DelaySpec>,
                     } else { false }
                     if dropped_spare { continue }
 
-                    // Pick the largest queue that still has an unpinned held frame
-                    // (tie-break by highest delay_id, matching Rust).
+                    // Pick the largest queue that still has an unpinned, unfrozen
+                    // held frame (tie-break by highest delay_id, matching Rust).
                     let victim: Option<u64> = .None
                     let victim_bytes = 0u64
                     let victim_id = 0u64
                     for k in 0..e.delays.queues.len() {
-                        if !(e.delays.queues[k].held.any { f => !is_pinned(pinned.view_of(), f.slot) }) { continue }
+                        if !(e.delays.queues[k].held.any { f => !is_pinned(pinned.view_of(), f.slot) && !is_frozen_slot(e.delays, f.slot) }) { continue }
                         let kb = queue_bytes(e.delays.queues[k])
                         let kid = e.delays.queues[k].delay_id
                         if victim.is_none() || kb > victim_bytes || (kb == victim_bytes && kid > victim_id) {
@@ -324,11 +693,27 @@ pub fn Engine.prepare_delays(mut e: Engine, plan: FramePlan) -> (Vec<DelaySpec>,
                             victim_id = kid
                         }
                     }
-                    let .Some(vk) = victim else { break }
-                    if pop_oldest_unpinned_held(mut e.delays.queues[vk].held, pinned.view_of()) is .Some(evicted) {
-                        if e.delays.queues[vk].held.len() > 1 && e.delays.queues[vk].held[0].at_ns < evicted.at_ns {
+                    let .Some(vk) = victim else {
+                        // Every slot is pinned or frozen: reclaim the LRU unpinned
+                        // frozen cursor from an earlier tick so orphaned freezes
+                        // cannot permanently starve the pool.
+                        let .Some((fslot, fw, fh, freed_now)) = evict_lru_frozen_cursor(mut e.delays, pinned.view_of(), at) else { break }
+                        if freed_now {
+                            total = total.saturating_sub(delay_bytes(fw, fh))
+                            if fw == w && fh == h && total.saturating_add(slot_bytes) <= MAX_DELAY_BYTES {
+                                recycled = fslot
+                                break
+                            }
+                            release_slot(mut e.delays, mut specs, fslot)
+                        }
+                        continue
+                    }
+                    let .Some(eidx) = find_oldest_evictable_held(e.delays, vk, pinned.view_of()) else { break }
+                    if pop_held_at(mut e.delays.queues[vk].held, eidx) is .Some(evicted) {
+                        if !e.delays.queues[vk].temporal && e.delays.queues[vk].held.len() > 1 &&
+                           e.delays.queues[vk].held[0].at_ns < evicted.at_ns {
                             if pop_front_held(mut e.delays.queues[vk].held) is .Some(old) {
-                                retire_slot(mut e.delays, mut specs, pinned.view_of(), old.slot, delay_bytes(old.width, old.height))
+                                drop_held_frame(mut e.delays, vk, old, mut specs, pinned.view_of(), false)
                             }
                         }
                         total = total.saturating_sub(delay_bytes(evicted.width, evicted.height))
@@ -356,12 +741,10 @@ pub fn Engine.prepare_delays(mut e: Engine, plan: FramePlan) -> (Vec<DelaySpec>,
             }
         }
 
-        while e.delays.queues[qi].held.len() > 1 && e.delays.queues[qi].held[1].at_ns <= due {
-            if pop_front_held(mut e.delays.queues[qi].held) is .Some(old) {
-                if is_pinned(pinned.view_of(), old.slot) {
-                    retire_slot(mut e.delays, mut specs, pinned.view_of(), old.slot, delay_bytes(old.width, old.height))
-                } else {
-                    e.delays.queues[qi].spare.push(SpareSlot { slot: old.slot, width: old.width, height: old.height })
+        if !is_temporal {
+            while e.delays.queues[qi].held.len() > 1 && e.delays.queues[qi].held[1].at_ns <= due {
+                if pop_front_held(mut e.delays.queues[qi].held) is .Some(old) {
+                    drop_held_frame(mut e.delays, qi, old, mut specs, pinned.view_of(), true)
                 }
             }
         }
@@ -373,7 +756,9 @@ pub fn Engine.prepare_delays(mut e: Engine, plan: FramePlan) -> (Vec<DelaySpec>,
             }
         }
 
-        let read_slot = if !e.delays.queues[qi].held.is_empty() {
+        let read_slot = if is_temporal {
+            sample_temporal_cursor(mut e.delays, qi, dm, at, mut specs, pinned.view_of())
+        } else if !e.delays.queues[qi].held.is_empty() {
             e.delays.queues[qi].held[0].slot
         } else {
             0u32
@@ -558,4 +943,213 @@ test "VRAM-saturated delay queues advance smoothly without freezing on the first
     check_delay_progress([(2560, 1440, 500, 721), (2560, 1440, 500, 722), (2560, 1440, 500, 723)], 120, 600)?
     check_delay_progress([(1920, 1080, 500, 731), (1920, 1080, 500, 732), (1920, 1080, 500, 733),
         (1920, 1080, 500, 734), (1920, 1080, 500, 735)], 120, 600)?
+}
+
+test "temporal rings support record-only, delay, half-speed, freeze past wrap, pruning, 600-frame depth and Cover wipe" {
+    let issuer = Engine.Issuer.next()
+    let e = Engine.mint(issuer, 1, 1)
+    defer e.abandon()
+    let caps = BackendCaps.apple_metal()
+    let out = OutputSpec.new(1, 32, 32, .Bgra8, frame.ColorInfo.bt709(), frame.Token.new(1, 0, 1))
+    let slots = Vec.filled(MAX_DELAY_SLOTS.to_u64(), (0u32, 0u32))
+    let slot_ts = Vec.filled(MAX_DELAY_SLOTS.to_u64(), -1i64)
+    let step_ns = 100_000_000i64 // 10 fps
+
+    // 1. Pre-fill ring 900 (cap=6) with record-only ticks 0..5 (0..400 ms).
+    for k in 0i64..5i64 {
+        let s = Scene.new(32, 32, 1)
+        s.time_ns = k * step_ns
+        s.active_delays = .Some([900])
+        let l = Layer.solid(1, Rgba.black(), Rect.full(32, 32), 0)
+        l.add_temporal_record([32, 32], 900, 6)
+        s.layers.push(l)
+        let (sp, st) = e.prepare_delays(plan(s, [out.clone()], 1, .None, caps)?)
+        sim_native_step(mut slots, sp.view_of(), st.view_of())
+        assert st[1].delay_write != 0 && st[1].delay_read == 0
+        slot_ts[(st[1].delay_write - 1).to_u64()] = k * step_ns
+    }
+
+    // 2. At t=500..900 ms: delay=200ms (item 1), speed=0.5 from delay=200ms (item 2),
+    //    and two freeze items (items 3 and 4) sharing frame t=300ms even after cap=6 wraps.
+    let frozen_slot = 0u32
+    for k in 5i64..15i64 {
+        let now = k * step_ns
+        let s = Scene.new(32, 32, 1)
+        s.time_ns = now
+        s.active_delays = .Some([900])
+        s.prune_temporal_feed = 10
+        s.active_temporal = [1, 2, 3, 4]
+        let l1 = Layer.solid(1, Rgba.black(), Rect.new(0.0, 0.0, 8.0, 8.0), 0)
+        l1.add_temporal([32, 32], 900, 6, 10, 1, 200, false, 1.0)
+        let l2 = Layer.solid(2, Rgba.black(), Rect.new(8.0, 0.0, 8.0, 8.0), 1)
+        l2.add_temporal([32, 32], 900, 6, 10, 2, 200, false, 0.5)
+        let l3 = Layer.solid(3, Rgba.black(), Rect.new(16.0, 0.0, 8.0, 8.0), 2)
+        l3.add_temporal([32, 32], 900, 6, 10, 3, 200, true, 1.0)
+        let l4 = Layer.solid(4, Rgba.black(), Rect.new(24.0, 0.0, 8.0, 8.0), 3)
+        l4.add_temporal([32, 32], 900, 6, 10, 4, 200, true, 1.0)
+        s.layers.push(l1); s.layers.push(l2); s.layers.push(l3); s.layers.push(l4)
+        let (sp, st) = e.prepare_delays(plan(s, [out.clone()], 1, .None, caps)?)
+        sim_native_step(mut slots, sp.view_of(), st.view_of())
+        let reads: Vec<u32> = []
+        let writes = 0u32
+        for pass in st {
+            if pass.op.head[0] != 13.0 { continue }
+            if pass.delay_write != 0 {
+                writes += 1
+                slot_ts[(pass.delay_write - 1).to_u64()] = now
+            }
+            reads.push(pass.delay_read)
+        }
+        assert writes == 1 && reads.len() == 4
+        // Delay 200 ms trails live by 2 frames.
+        assert slot_ts[(reads[0] - 1).to_u64()] == (k - 2) * step_ns
+        // Half-speed anchored at t=500ms-200ms=300ms: at k=5..9 -> 300,300,400,400,500 ms.
+        if k <= 9 {
+            let want_half = (3 + (k - 5) / 2) * step_ns
+            assert slot_ts[(reads[1] - 1).to_u64()] == want_half
+        }
+        // Both frozen items keep exact t=300ms slot even after ring wraps at k=14.
+        if k == 5 { frozen_slot = reads[2] }
+        assert reads[2] == frozen_slot && reads[3] == frozen_slot
+        assert slot_ts[(frozen_slot - 1).to_u64()] == 3 * step_ns
+    }
+
+    // 3. Prune item 3 only: item 4 still keeps frozen_slot alive. Then prune item 4: released.
+    let p_drop3 = Scene.new(32, 32, 1)
+    p_drop3.time_ns = 14 * step_ns
+    p_drop3.active_delays = .Some([900])
+    p_drop3.prune_temporal_feed = 10
+    p_drop3.active_temporal = [4]
+    let (sp_d3, _) = e.prepare_delays(plan(p_drop3, [out.clone()], 1, .None, caps)?)
+    assert !(sp_d3.any { sp => sp.slot == frozen_slot && sp.width == 0 })
+    // Another feed pruning must not drop feed 10's item 4.
+    let p_other = Scene.new(32, 32, 1)
+    p_other.prune_temporal_feed = 20
+    let (sp_o, _) = e.prepare_delays(plan(p_other, [out.clone()], 1, .None, caps)?)
+    assert sp_o.is_empty()
+    // Re-activating item 3 after pruning re-anchors it at the new tick.
+    let p_re = Scene.new(32, 32, 1)
+    p_re.time_ns = 15 * step_ns
+    p_re.active_delays = .Some([900])
+    p_re.prune_temporal_feed = 10
+    p_re.active_temporal = [3]
+    let lre = Layer.solid(1, Rgba.black(), Rect.full(32, 32), 0)
+    lre.add_temporal([32, 32], 900, 6, 10, 3, 0, true, 1.0)
+    p_re.layers.push(lre)
+    let (sp_re, st_re) = e.prepare_delays(plan(p_re, [out.clone()], 1, .None, caps)?)
+    sim_native_step(mut slots, sp_re.view_of(), st_re.view_of())
+    assert st_re[1].delay_write != 0 && st_re[1].delay_read == st_re[1].delay_write
+    slot_ts[(st_re[1].delay_write - 1).to_u64()] = 15 * step_ns
+
+    // 4. Cover epoch cut wipes both ring history and frozen snapshots; post-cut
+    //    delayed/frozen items can only read the new post-cut frame.
+    let cut = Scene.new(32, 32, 2)
+    cut.time_ns = 16 * step_ns
+    cut.active_delays = .Some([900])
+    let lc = Layer.solid(1, Rgba.black(), Rect.full(32, 32), 0)
+    lc.add_temporal([32, 32], 900, 6, 10, 1, 5000, false, 1.0)
+    cut.layers.push(lc)
+    let (sp_cut, st_cut) = e.prepare_delays(plan(cut, [out.clone()], 2, .None, caps)?)
+    sim_native_step(mut slots, sp_cut.view_of(), st_cut.view_of())
+    assert st_cut[1].delay_write != 0 && st_cut[1].delay_read == st_cut[1].delay_write
+    assert e.delays.queues.len() == 1 && e.delays.queues[0].held.len() == 1
+
+    // 5. 600-frame history fits past the old 512-slot cap and stays within MAX_DELAY_BYTES.
+    let e2 = Engine.mint(issuer, 2, 1)
+    defer e2.abandon()
+    let slots2 = Vec.filled(MAX_DELAY_SLOTS.to_u64(), (0u32, 0u32))
+    for k in 0i64..605i64 {
+        let s = Scene.new(16, 16, 1)
+        s.time_ns = k * 16_000_000
+        s.active_delays = .Some([901])
+        let l = Layer.solid(1, Rgba.black(), Rect.full(16, 16), 0)
+        l.add_temporal([16, 16], 901, 600, 10, 99, 9000, false, 1.0)
+        s.layers.push(l)
+        let (sp, st) = e2.prepare_delays(plan(s, [out.clone()], 1, .None, caps)?)
+        sim_native_step(mut slots2, sp.view_of(), st.view_of())
+        assert total_delay_bytes(e2.delays) <= MAX_DELAY_BYTES
+    }
+    assert e2.delays.queues[0].held.len() == 600
+
+    // 6. Shared 1 GiB budget between a 4K temporal ring (with a frozen item) and render_delay.
+    let e3 = Engine.mint(issuer, 3, 1)
+    defer e3.abandon()
+    let slots3 = Vec.filled(MAX_DELAY_SLOTS.to_u64(), (0u32, 0u32))
+    let out4k = OutputSpec.new(1, 3840, 2160, .Bgra8, frame.ColorInfo.bt709(), frame.Token.new(1, 0, 1))
+    let fz4k = 0u32
+    for k in 0i64..40i64 {
+        let s = Scene.new(3840, 2160, 1)
+        s.time_ns = k * 16_666_667
+        s.active_delays = .Some([910, 911])
+        let lt = Layer.solid(1, Rgba.black(), Rect.new(0.0, 0.0, 1920.0, 2160.0), 0)
+        lt.add_temporal([3840, 2160], 910, 60, 10, 50, 0, true, 1.0)
+        let lr = Layer.solid(2, Rgba.black(), Rect.new(1920.0, 0.0, 1920.0, 2160.0), 1)
+        lr.add_render_delay([3840, 2160], 500, 911)
+        s.layers.push(lt); s.layers.push(lr)
+        let (sp, st) = e3.prepare_delays(plan(s, [out4k.clone()], 1, .None, caps)?)
+        sim_native_step(mut slots3, sp.view_of(), st.view_of())
+        if k == 0 { fz4k = st[1].delay_read }
+        assert st[1].delay_read == fz4k && fz4k != 0
+        if k > 0 { assert st[1].delay_write != fz4k && st[3].delay_write != fz4k }
+        assert total_delay_bytes(e3.delays) <= MAX_DELAY_BYTES
+    }
+
+    // 7. Cursor cap (MAX_TEMPORAL_CURSORS), inactive-feed pruning, LRU frozen
+    //    eviction under 1 GiB saturation, and delay_read == 0 on same-frame exhaustion.
+    let e4 = Engine.mint(issuer, 4, 1)
+    defer e4.abandon()
+    let slots4 = Vec.filled(MAX_DELAY_SLOTS.to_u64(), (0u32, 0u32))
+    for k in 0u64..200u64 {
+        let s = Scene.new(16, 16, 1)
+        s.time_ns = (k.to_i64() + 1) * 10_000_000
+        s.active_delays = .Some([920])
+        let l = Layer.solid(1, Rgba.black(), Rect.full(16, 16), 0)
+        l.add_temporal([16, 16], 920, 1, 2, 1000 + k, 0, true, 1.0)
+        s.layers.push(l)
+        let (sp, st) = e4.prepare_delays(plan(s, [out.clone()], 1, .None, caps)?)
+        sim_native_step(mut slots4, sp.view_of(), st.view_of())
+        assert e4.delays.cursors.len() <= MAX_TEMPORAL_CURSORS
+    }
+    // Dropping feed 2 via active_temporal_feeds releases all its cursors and frozen slots.
+    let drop_f2 = Scene.new(16, 16, 1)
+    drop_f2.active_delays = .Some([920])
+    drop_f2.active_temporal_feeds = .Some([1])
+    let (sp_f2, _) = e4.prepare_delays(plan(drop_f2, [out.clone()], 1, .None, caps)?)
+    sim_native_step(mut slots4, sp_f2.view_of(), [])
+    assert e4.delays.cursors.is_empty()
+
+    // 33 distinct 4K frozen items (33 * 33,177,600 = 1,094,860,800 > 1 GiB) in one frame:
+    // the 33rd cannot allocate and gets delay_write == 0 && delay_read == 0 (never live).
+    let e5 = Engine.mint(issuer, 5, 1)
+    defer e5.abandon()
+    let slots5 = Vec.filled(MAX_DELAY_SLOTS.to_u64(), (0u32, 0u32))
+    let s33 = Scene.new(3840, 2160, 1)
+    s33.time_ns = 100_000_000
+    let act33: Vec<u64> = []
+    for k in 0u64..33u64 {
+        let rid = 950 + k
+        act33.push(rid)
+        let l = Layer.solid(k + 1, Rgba.black(), Rect.new(k.to_f32() * 10.0, 0.0, 8.0, 8.0), k.to_i32())
+        l.add_temporal([3840, 2160], rid, 1, 2, 2000 + k, 0, true, 1.0)
+        s33.layers.push(l)
+    }
+    s33.active_delays = .Some(act33.clone())
+    let (sp33, st33) = e5.prepare_delays(plan(s33, [out4k.clone()], 1, .None, caps)?)
+    sim_native_step(mut slots5, sp33.view_of(), st33.view_of())
+    assert total_delay_bytes(e5.delays) <= MAX_DELAY_BYTES
+    let last_st = st33[st33.len() - 1]
+    assert last_st.delay_write == 0 && last_st.delay_read == 0
+    // On a later tick, a new 4K temporal item reclaims the LRU frozen slot from tick 100ms
+    // instead of being permanently starved.
+    let s_next = Scene.new(3840, 2160, 1)
+    s_next.time_ns = 200_000_000
+    act33.push(999)
+    s_next.active_delays = .Some(act33)
+    let ln = Layer.solid(1, Rgba.black(), Rect.full(3840, 2160), 0)
+    ln.add_temporal([3840, 2160], 999, 1, 1, 3000, 100, false, 1.0)
+    s_next.layers.push(ln)
+    let (spn, stn) = e5.prepare_delays(plan(s_next, [out4k], 1, .None, caps)?)
+    sim_native_step(mut slots5, spn.view_of(), stn.view_of())
+    assert stn[1].delay_write != 0 && stn[1].delay_read == stn[1].delay_write
+    assert total_delay_bytes(e5.delays) <= MAX_DELAY_BYTES
 }

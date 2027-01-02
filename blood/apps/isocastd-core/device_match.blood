@@ -9,6 +9,7 @@ priv struct DeviceIdentity {
     id: str,
     name: str,
     model: str,
+    device_screen: bool = false,
 }
 
 @derive(std.Eq, Copy)
@@ -37,14 +38,20 @@ priv fn match_primary(devices: [DeviceIdentity], query: str) -> PrimaryMatch {
     if by_id.len() == 1 { return .Unique(by_id[0].clone()) }
     if by_id.len() > 1 { return .Ambiguous }
 
+    // Match Rust match_microphone: a muxed iPhone/iPad screen matches only by
+    // exact id (above) or exact whole name, and after every real microphone.
     let lower = std.text.ascii_lower_str(query)
-    let by_name: Vec<DeviceIdentity> = [d.clone() for d in devices if std.text.ascii_lower_str(d.name) == lower]
+    let by_name: Vec<DeviceIdentity> = [d.clone() for d in devices if !d.device_screen && std.text.ascii_lower_str(d.name) == lower]
     if by_name.len() == 1 { return .Unique(by_name[0].clone()) }
     if by_name.len() > 1 { return .Ambiguous }
 
-    let by_sub: Vec<DeviceIdentity> = [d.clone() for d in devices if std.text.ascii_lower_str(d.name).contains(lower)]
+    let by_sub: Vec<DeviceIdentity> = [d.clone() for d in devices if !d.device_screen && std.text.ascii_lower_str(d.name).contains(lower)]
     if by_sub.len() == 1 { return .Unique(by_sub[0].clone()) }
     if by_sub.len() > 1 { return .Ambiguous }
+
+    let by_screen: Vec<DeviceIdentity> = [d.clone() for d in devices if d.device_screen && std.text.ascii_lower_str(d.name) == lower]
+    if by_screen.len() == 1 { return .Unique(by_screen[0].clone()) }
+    if by_screen.len() > 1 { return .Ambiguous }
     .None
 }
 
@@ -135,7 +142,9 @@ priv fn resolve_device(
         .Ambiguous => {
             let plural = if kind is .Camera { "cameras" } else { "microphones" }
             let lower = std.text.ascii_lower_str(query)
-            let hits: Vec<DeviceIdentity> = [d.clone() for d in candidates if d.id == query || std.text.ascii_lower_str(d.name).contains(lower)]
+            let hits: Vec<DeviceIdentity> = [d.clone() for d in candidates if d.id == query ||
+                (!d.device_screen && std.text.ascii_lower_str(d.name).contains(lower)) ||
+                (d.device_screen && std.text.ascii_lower_str(d.name) == lower)]
             return .Error("multiple $plural match \"$query\" (ambiguous): ${format_candidates(hits.view_of())}")
         },
         .None => {},
@@ -146,6 +155,9 @@ priv fn resolve_device(
 
     let matching: Vec<DeviceIdentity> = []
     for d in candidates {
+        // Match Rust microphone_identities: muxed iPhone/iPad screens are never
+        // eligible for saved name/model fallback.
+        if kind is .Microphone && d.device_screen { continue }
         let hit = if !sname.is_empty() && !smodel.is_empty() {
             eq_ascii_ci(d.name, sname) && d.model == smodel
         } else if !sname.is_empty() {
@@ -175,15 +187,30 @@ priv fn resolve_device(
     .Error("no $label matches \"$query\"; ${available.len()} $plural match $desc (ambiguous): ${format_candidates(available.view_of())}")
 }
 
+priv fn is_device_screen_id(devices: std.json.Value, id: str) -> bool {
+    if isocast.proto.strings(isocast.proto.get(devices, "_device_screen_mics")).contains(id) {
+        return true
+    }
+    for cam in isocast.proto.items(isocast.proto.get(devices, "cameras")) {
+        if isocast.proto.text(cam, "kind", "") == "device_screen" && isocast.proto.text(cam, "id", "") == id {
+            return true
+        }
+    }
+    false
+}
+
 priv fn identities_from_group(devices: std.json.Value, group: str) -> Vec<DeviceIdentity> {
     let out: Vec<DeviceIdentity> = []
+    let is_mics = group == "microphones"
     for row in isocast.proto.items(isocast.proto.get(devices, group)) {
         let id = isocast.proto.text(row, "id", "")
         if id.is_empty() { continue }
+        let ds = is_mics && is_device_screen_id(devices, id)
         out.push(DeviceIdentity {
             id,
             name: isocast.proto.text(row, "name", ""),
             model: isocast.proto.text(row, "model", ""),
+            device_screen: ds,
         })
     }
     out
@@ -193,7 +220,7 @@ priv fn audio_device_identities(devices: [audiograph.Device]) -> Vec<DeviceIdent
     let out: Vec<DeviceIdentity> = []
     for d in devices {
         if !d.input || d.uid.starts_with("monitor:") || d.uid.starts_with("app:") { continue }
-        out.push(DeviceIdentity { id: d.uid.clone(), name: d.name.clone(), model: d.model.clone() })
+        out.push(DeviceIdentity { id: d.uid.clone(), name: d.name.clone(), model: d.model.clone(), device_screen: d.is_device_screen })
     }
     out
 }
@@ -280,7 +307,7 @@ priv fn remember_device_identities(
             }
         } else if device_changed && dn.is_empty() && dm.is_empty() && !dev.is_empty() && dev != "default" {
             let list = if is_cam { cameras } else { mics }
-            if primary_match(list, dev) is .Some(found) {
+            if primary_match(list, dev) is .Some(found) && (is_cam || !found.device_screen) {
                 if !found.name.is_empty() {
                     next_row = assigned(next_row, "device_name", isocast.proto.string(found.name))
                     changed = true
@@ -511,4 +538,21 @@ test "replugged camera and microphone fallback matches Rust device_match semanti
     // Ambiguous primary selector returns an error instead of silently picking the first match (N5).
     let r_amb = resolve_device(.Camera, DeviceQuery { source_id: "cam", query: "Elgato" }, two, base, [])
     assert r_amb is .Error(msg) && msg.contains("ambiguous")
+
+    // A muxed iPhone/iPad screen never takes a real microphone's place (matches Rust match_microphone).
+    let mics_and_screen = [
+        DeviceIdentity { id: "mac", name: "MacBook Mic", model: "" },
+        DeviceIdentity { id: "mic", name: "Ryan iPhone Microphone", model: "" },
+        DeviceIdentity { id: "screen", name: "Ryan iPhone", model: "", device_screen: true },
+    ]
+    assert resolve_device(.Microphone, DeviceQuery { source_id: "m", query: "iPhone" }, mics_and_screen, base, []) is .Matched { device_id: "mic", .. }
+    assert resolve_device(.Microphone, DeviceQuery { source_id: "m", query: "Ryan iPhone" }, mics_and_screen, base, []) is .Matched { device_id: "mic", .. }
+    assert resolve_device(.Microphone, DeviceQuery { source_id: "m", query: "screen" }, mics_and_screen, base, []) is .Matched { device_id: "screen", .. }
+    let no_phone_mic = [
+        DeviceIdentity { id: "mac", name: "MacBook Mic", model: "" },
+        DeviceIdentity { id: "screen", name: "Ryan iPhone", model: "", device_screen: true },
+    ]
+    assert resolve_device(.Microphone, DeviceQuery { source_id: "m", query: "iPhone" }, no_phone_mic, base, []) is .Passthrough
+    assert resolve_device(.Microphone, DeviceQuery { source_id: "m", query: "ryan iphone" }, no_phone_mic, base, []) is .Matched { device_id: "screen", .. }
+    assert resolve_device(.Microphone, DeviceQuery { source_id: "m", query: "screen" }, no_phone_mic, base, []) is .Matched { device_id: "screen", .. }
 }

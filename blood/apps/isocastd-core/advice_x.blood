@@ -1,14 +1,1544 @@
 namespace isocastd_core
 
 // Methods this feature answers, separated by ", ".
-priv const ADVICE_METHODS: str = ""
-priv struct AdviceX { note: str = "" }
+priv const ADVICE_METHODS: str = "advice_list, advice_apply, advice_undo, advice_dismiss, advice_restore"
+priv const ADVICE_MAX_UNDO: u64 = 20
+priv const ADVICE_MAX_DISMISSED: u64 = 256
+priv const ADVICE_MAX_DISMISSED_BYTES: u64 = 65536
+priv const ADVICE_PEAK_HOLD_MS: u64 = 5000
+priv const ADVICE_PEAK_STALE_MS: u64 = 10000
+priv const ADVICE_POWER_TTL_MS: u64 = 5000
+priv const ADVICE_VOL_TTL_MS: u64 = 30000
+priv const ADVICE_MIN_SPLIT_INTERVAL_MS: u64 = 30000
+priv const ADVICE_SPLIT_WARN_AFTER_MS: u64 = 30000
+priv const ADVICE_AWAKE_POLL_MS: u64 = 50
+priv const ADVICE_MAX_PLAN_CACHE: u64 = 128
 
-priv fn advice_rpc(mut _s: Server, mut _io: reactor.Loop, mut _out: isocast.control.Outcome, _caller: isocast.proto.Caller, req: isocast.proto.Request)
-    -> std.json.Value fails { isocast.proto.RpcError } {
-    fail unavailable("${req.method}: unavailable")
+@derive(Copy)
+priv struct AdvicePeak { present: bool = false, peak: f32 = 0.0, at_ms: u64 = 0 }
+
+priv struct AdviceUndo {
+    id: str, key: str, label: str, by: str, collection: str,
+    projector_id: str = "", prev_keep: bool = false,
+    after_rev: u64 = 0, before_doc: std.json.Value = .Null,
 }
-priv fn advice_pump(mut _s: Server, mut _io: reactor.Loop) { () }
+
+priv struct AdviceX {
+    next_undo: u64 = 1,
+    undo: Vec<AdviceUndo> = [],
+    dismissed_loaded: bool = false,
+    dismissed: Vec<(str, Vec<str>)> = [],
+    upload_kbps: u64 = 0,
+    peaks: [AdvicePeak; 32] = [AdvicePeak {}; 32],
+    peak_version: u64 = 0,
+    peak_epoch: u64 = 0,
+    committed_session: str = "",
+    committed_take: u64 = 0,
+    committed_bytes: u64 = 0,
+    split_session: str = "",
+    split_take: u64 = 0,
+    split_last_ms: u64 = 0,
+    split_retry_ms: u64 = 0,
+    split_fail_session: str = "",
+    split_fail_take: u64 = 0,
+    split_fail_since_ms: u64 = 0,
+    split_warned_session: str = "",
+    split_warned_take: u64 = 0,
+    awake_want: bool = false,
+    awake_active: bool = false,
+    awake_pending: bool = false,
+    awake_poll_ms: u64 = 0,
+    awake_error: str = "",
+    vol_folder: str = "",
+    vol_at_ms: u64 = 0,
+    vol_valid: bool = false,
+    vol_free: Option<u64> = .None,
+    vol_fat32: bool = false,
+    vol_path: isocast.advisor.PathKind = .Local,
+    plan_sig: str = "",
+    plan_cache: Vec<(str, bool, str)> = [],
+    power_at_ms: u64 = 0,
+    battery: bool = false,
+    low_power: bool = false,
+    throttled: bool = false,
+}
+
+priv fn advice_limiter_db(setup: isocast.proto.Setup) -> Option<f32> {
+    let v = isocast.proto.get(isocast.proto.get(setup.raw, "audio"), "limiter_db")
+    if !(v is .Number { .. }) { return .None }
+    let db_val = v.as_f64() ?? return .None
+    if !db_val.is_finite() || db_val < -60.0 || db_val > 0.0 { return .None }
+    .Some(db_val.to_f32())
+}
+
+priv fn advice_split_bytes(setup: isocast.proto.Setup) -> u64 {
+    let v = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "split_bytes")
+    let .Number { value } = v else { return 0 }
+    if value.text.contains(".") || value.text.contains("e") || value.text.contains("E") { return 0 }
+    let n = v.as_i64() ?? return 0
+    if n > 0 && n.to_u64() >= isocast.proto.MIN_SPLIT_BYTES { n.to_u64() } else { 0 }
+}
+
+priv fn advice_note_upload(mut s: Server, kbps: u64) {
+    if kbps > 0 { s.advice_x.upload_kbps = kbps }
+}
+
+priv fn advice_note_committed(mut s: Server, take: u64, bytes: u64) {
+    let sid = if s.ctl.session is .Some(cur) { cur.manifest.session.clone() } else { "" }
+    s.advice_x.committed_session = sid
+    s.advice_x.committed_take = take
+    s.advice_x.committed_bytes = bytes
+}
+
+priv fn advice_note_levels(mut s: Server) needs { Host } {
+    if s.ctl.cover.on || !s.demand.running {
+        s.advice_x.peaks = [AdvicePeak {}; 32]
+        return
+    }
+    if s.advice_x.peak_version != s.demand.version || s.advice_x.peak_epoch != s.demand.epoch {
+        s.advice_x.peaks = [AdvicePeak {}; 32]
+        s.advice_x.peak_version = s.demand.version
+        s.advice_x.peak_epoch = s.demand.epoch
+    }
+    let now = Host.wall()
+    for j in 0u64..32 {
+        let m = s.levels[j]
+        if !m.present { continue }
+        let cur = s.advice_x.peaks[j]
+        if !cur.present || now.saturating_sub(cur.at_ms) > ADVICE_PEAK_HOLD_MS || m.peak >= cur.peak {
+            s.advice_x.peaks[j] = AdvicePeak { present: true, peak: m.peak, at_ms: now }
+        }
+    }
+}
+
+priv fn advice_raw_capture_clipped(s: Server, setup: isocast.proto.Setup, id: str) -> bool {
+    if s.ctl.cover.on || !s.demand.running ||
+        s.advice_x.peak_version != s.demand.version || s.advice_x.peak_epoch != s.demand.epoch { return false }
+    let j = 0u64
+    for src in setup.sources {
+        if !sound_kind(src.kind) { continue }
+        if j >= 32 { break }
+        if src.id == id {
+            let p = s.advice_x.peaks[j]
+            return p.present && p.peak > 1e-6 && db(p.peak) >= -0.1
+        }
+        j += 1
+    }
+    false
+}
+
+priv fn advice_awake_needed(s: Server) -> bool {
+    s.ctl.session.is_some() || s.demand.record || s.demand.broadcast || s.demand.live ||
+        s.demand.portrait || s.demand.portrait_live || !s.projectors.entries.is_empty()
+}
+
+priv fn advice_awake_want(s: Server) -> bool {
+    // Keep the computer awake by default while recording, streaming or projecting.
+    let configured = isocast.proto.flag(s.ctl.setup.raw, "inhibit_sleep", true)
+    configured && advice_awake_needed(s) && !s.exit && !s.ctl.shutdown_requested
+}
+
+priv fn advice_apply_awake_reply(mut s: Server, raw: str, want: bool) needs { Host } {
+    let parsed = if raw.is_empty() { std.json.Value.Null } else { std.json.Value.parse(raw) ?? .Null }
+    let pending = isocast.proto.flag(parsed, "pending", false)
+    s.advice_x.awake_pending = pending
+    s.advice_x.awake_poll_ms = if pending { Host.wall().saturating_add(ADVICE_AWAKE_POLL_MS) } else { 0 }
+    if !want {
+        if !pending { s.advice_x.awake_active = false }
+        s.advice_x.awake_error = ""
+        return
+    }
+    let ok = isocast.proto.flag(parsed, "active", false)
+    s.advice_x.awake_active = ok
+    s.advice_x.awake_error = if ok || pending { "" } else {
+        let why = isocast.proto.text(parsed, "reason", "")
+        if why.is_empty() { "The operating system could not block idle sleep here." } else { why }
+    }
+}
+
+priv fn advice_call_awake(mut s: Server, on: bool) needs { Host } {
+    s.advice_x.awake_want = on
+    let raw = Host.os_rpc("keep_awake", if on { "{\"on\":true}" } else { "{\"on\":false}" })
+    advice_apply_awake_reply(mut s, raw, on)
+}
+
+priv fn advice_sync_awake(mut s: Server) needs { Host } {
+    let want = advice_awake_want(s)
+    if want != s.advice_x.awake_want {
+        advice_call_awake(mut s, want)
+        return
+    }
+    if !want && !s.advice_x.awake_error.is_empty() {
+        s.advice_x.awake_error = ""
+    }
+    if s.advice_x.awake_pending && Host.wall() >= s.advice_x.awake_poll_ms {
+        let raw = Host.os_rpc("keep_awake", "{\"poll\":true}")
+        advice_apply_awake_reply(mut s, raw, want)
+    }
+}
+
+priv fn advice_refresh_power(mut s: Server) needs { Host } {
+    let now = Host.wall()
+    if s.advice_x.power_at_ms != 0 && now.saturating_sub(s.advice_x.power_at_ms) < ADVICE_POWER_TTL_MS { return }
+    s.advice_x.power_at_ms = if now == 0 { 1u64 } else { now }
+    let raw = Host.os_rpc("power_state", "{}")
+    if raw.is_empty() { return }
+    let parsed = std.json.Value.parse(raw) ?? return
+    if !parsed.is_object() { return }
+    s.advice_x.battery = isocast.proto.flag(parsed, "battery", false)
+    s.advice_x.low_power = isocast.proto.flag(parsed, "low_power", false)
+    s.advice_x.throttled = isocast.proto.flag(parsed, "throttled", false)
+}
+
+priv fn advice_split_ready(s: Server) -> bool {
+    let limit = advice_split_bytes(s.ctl.setup)
+    if limit == 0 { return false }
+    if !(s.ctl.rec_state is .Recording) || !s.demand.record || s.demand.paused ||
+        s.demand.split_at != 0 || s.splitting.is_some() || s.starting.is_some() { return false }
+    let .Some(cur) = s.ctl.session else { return false }
+    if cur.next.is_some() { return false }
+    let take = cur.manifest.take_index
+    let sid = cur.manifest.session
+    if s.advice_x.committed_session != sid || s.advice_x.committed_take != take { return false }
+    // Count estimated container index bytes toward the threshold.
+    let used = s.advice_x.committed_bytes.saturating_add(s.index_bytes)
+    if used < limit { return false }
+    !(s.advice_x.split_session == sid && s.advice_x.split_take == take)
+}
+
+priv fn advice_note_split_fail(mut s: Server, sid: str, take: u64, now: u64) needs { std.sys.Fs, mediaio.Storage } {
+    s.advice_x.split_retry_ms = now.saturating_add(1000)
+    if s.advice_x.split_fail_session != sid || s.advice_x.split_fail_take != take {
+        s.advice_x.split_fail_session = sid.clone()
+        s.advice_x.split_fail_take = take
+        s.advice_x.split_fail_since_ms = now
+        developer_log(s.cfg, "recording.split_bytes: auto-split deferred for take $take; retrying\n")
+        return
+    }
+    // Only surface a user-visible warning if auto-split stays blocked past 30 s.
+    if now.saturating_sub(s.advice_x.split_fail_since_ms) >= ADVICE_SPLIT_WARN_AFTER_MS &&
+        !(s.advice_x.split_warned_session == sid && s.advice_x.split_warned_take == take) {
+        s.advice_x.split_warned_session = sid.clone()
+        s.advice_x.split_warned_take = take
+        let warn = isocast.control.Outcome { reply: .Immediate("") }
+        isocast.control.emit(s.ctl, mut warn, "warning", isocast.proto.object([
+            ("message", isocast.proto.string("Auto-split delayed"))]))
+        queue_events(mut s, warn.events)
+    }
+}
+
+priv fn advice_pump_split(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
+    if !advice_split_ready(s) { return }
+    let .Some(cur) = s.ctl.session else { return }
+    let take = cur.manifest.take_index
+    let sid = cur.manifest.session.clone()
+    let now = Host.wall()
+    if now < s.advice_x.split_retry_ms { return }
+    if s.advice_x.split_session == sid && s.advice_x.split_last_ms != 0 &&
+        now.saturating_sub(s.advice_x.split_last_ms) < ADVICE_MIN_SPLIT_INTERVAL_MS { return }
+    let pulse_limit = std.num.max(250u64, 18000u64 / std.num.max(1u64, s.ctl.setup.canvas.fps.to_u64()))
+    if now.saturating_sub(s.progress_at) > pulse_limit {
+        s.advice_x.split_retry_ms = now.saturating_add(250)
+        return
+    }
+    let saved = s.ctl.clone()
+    let req = isocast.proto.Request { method: "split", notification: true }
+    let out = isocast.control.handle_rpc(mut s.ctl, .LocalPerson { by: "auto-split" }, req, ticks(), now)
+    if !(out.effects.any { e => e is .SplitRecording(_) }) {
+        s.ctl = saved
+        advice_note_split_fail(mut s, sid, take, now)
+        return
+    }
+    let applied = try handle_method(mut s, 0, "split", out)
+    if applied.is_err() || s.demand.split_at == 0 {
+        s.ctl = saved
+        advice_note_split_fail(mut s, sid, take, now)
+        return
+    }
+    s.advice_x.split_session = sid
+    s.advice_x.split_take = take
+    s.advice_x.split_last_ms = if now == 0 { 1u64 } else { now }
+    s.advice_x.split_retry_ms = 0
+    s.advice_x.split_fail_session = ""
+    s.advice_x.split_fail_take = 0
+    s.advice_x.split_fail_since_ms = 0
+    if s.ctl.show.is_some() { s.show_dirty = true }
+}
+
+priv fn advice_dismissed_path(s: Server) -> str {
+    if s.book.dir.is_empty() { "" } else { "${s.book.dir}/advice-dismissed.json" }
+}
+
+priv fn advice_valid_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 256 { return false }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn advice_load_dismissed(mut s: Server) needs { std.sys.Fs, mediaio.Storage } {
+    if s.advice_x.dismissed_loaded { return }
+    s.advice_x.dismissed_loaded = true
+    let path = advice_dismissed_path(s)
+    if path.is_empty() { return }
+    let info = std.sys.Fs.lstat(path) ?? return
+    if !(info.kind is .File) || info.len == 0 || info.len > ADVICE_MAX_DISMISSED_BYTES { return }
+    let fd = mediaio.Storage.open(path, .{ mode: .ReadOnly, no_follow: true }) ?? return
+    defer mediaio.Storage.close(move fd) ?? ()
+    let buf = Vec.zeroed_u8(info.len)
+    if (mediaio.Storage.read_at(fd, 0, mut buf) ?? 0) != info.len { return }
+    let doc = std.json.Value.parse(std.text.from_utf8_slice(buf) ?? return) ?? return
+    let .Object { keys, values } = doc else { return }
+    let loaded: Vec<(str, Vec<str>)> = []
+    for i in 0..std.num.min(keys.len(), 64u64) {
+        let col = keys.get(i)
+        if col.is_empty() || col.len() > 128 { continue }
+        let list: Vec<str> = []
+        for item in isocast.proto.strings(values.get(i)) {
+            if list.len() >= ADVICE_MAX_DISMISSED { break }
+            if advice_valid_key(item) && !list.contains(item) { list.push(item.clone()) }
+        }
+        if !list.is_empty() { loaded.push((col.clone(), list)) }
+    }
+    s.advice_x.dismissed = loaded
+}
+
+priv fn advice_save_dismissed(s: Server) needs { mediaio.Storage } fails { isocast.proto.RpcError } {
+    let path = advice_dismissed_path(s)
+    if path.is_empty() { return }
+    let out = std.json.object()
+    for (col, list) in s.advice_x.dismissed {
+        if !list.is_empty() { out.push(col, isocast.proto.value(list)) }
+    }
+    let text = out.finish().encode()
+    if text.len() > ADVICE_MAX_DISMISSED_BYTES {
+        fail isocast.proto.invalid("advice_dismiss: dismissed list exceeds 64 KiB; restore older items first")
+    }
+    atomic(path, text) ?? fail wrong_state("advice: could not save dismissed findings")
+}
+
+priv fn advice_dismissed_for(s: Server) -> Vec<str> {
+    if (s.advice_x.dismissed.find_index { r => r.0 == s.book.collection }) is .Some(i) {
+        s.advice_x.dismissed[i].1.clone()
+    } else { [] }
+}
+
+priv fn advice_set_dismissed(mut s: Server, list: Vec<str>) {
+    let col = s.book.collection.clone()
+    if (s.advice_x.dismissed.find_index { r => r.0 == col }) is .Some(i) {
+        if list.is_empty() { let _ = s.advice_x.dismissed.try_remove(i) }
+        else { s.advice_x.dismissed[i] = (col, list.clone()) }
+    } else if !list.is_empty() {
+        if s.advice_x.dismissed.len() >= 64 { let _ = s.advice_x.dismissed.try_remove(0) }
+        s.advice_x.dismissed.push((col, list.clone()))
+    }
+}
+
+priv fn advice_hz_rate(hz: f64) -> isocast.advisor.Rate {
+    if !hz.is_finite() || hz <= 0.0 || hz > 1000.0 { return isocast.advisor.Rate { num: 0 } }
+    if (hz - 59.94).abs() < 0.03 { return isocast.advisor.Rate { num: 60000, den: 1001 } }
+    if (hz - 29.97).abs() < 0.02 { return isocast.advisor.Rate { num: 30000, den: 1001 } }
+    if (hz - 23.976).abs() < 0.02 { return isocast.advisor.Rate { num: 24000, den: 1001 } }
+    if (hz - hz.round()).abs() < 0.05 { return isocast.advisor.Rate { num: hz.round().to_u32(), den: 1 } }
+    isocast.advisor.Rate { num: (hz * 100.0).round().to_u32(), den: 100 }
+}
+
+priv fn advice_has_hw(m: isocast.advisor.Machine, c: isocast.advisor.Codec) -> bool {
+    match c { .H264 => m.h264, .Hevc => m.hevc, .Av1 => m.av1, .ProRes => false }
+}
+
+priv fn advice_codec_of(name: str) -> isocast.advisor.Codec {
+    match name { "av1" => .Av1, "h264" => .H264, "hevc" => .Hevc, _ => .ProRes }
+}
+
+priv fn advice_rc_of(name: str) -> isocast.advisor.RateControl {
+    match name { "cbr" => .Cbr, "vbr" => .Vbr, "cqp" => .Cqp, "qvbr" => .Qvbr, _ => .Quality }
+}
+
+priv fn advice_service_of(name: str) -> isocast.advisor.Service {
+    match name { "twitch" => .Twitch, "youtube" => .YouTube, "facebook" => .Facebook, "kick" => .Kick, _ => .Custom }
+}
+
+priv fn advice_push_id(mut list: Vec<str>, id: str) {
+    if !id.is_empty() && !list.contains(id) { list.push(id.clone()) }
+}
+
+priv fn advice_walk_filters(filters: std.json.Value, raw_scenes: [std.json.Value], raw_sources: [std.json.Value],
+    only_visible: bool, mut seen: Vec<str>, mut visited_scenes: Vec<str>, depth: u64) {
+    if depth > 16 { return }
+    for f in isocast.proto.items(filters) {
+        if only_visible && !isocast.proto.flag(f, "enabled", true) { continue }
+        let ms = isocast.proto.text(f, "mask_source", "")
+        if !ms.is_empty() { advice_push_id(mut seen, ms) }
+        let msc = isocast.proto.text(f, "mask_scene", "")
+        if !msc.is_empty() {
+            advice_walk_scene(msc, raw_scenes, raw_sources, only_visible, mut seen, mut visited_scenes, depth + 1)
+        }
+    }
+}
+
+priv fn advice_walk_items(rows: std.json.Value, raw_scenes: [std.json.Value], raw_sources: [std.json.Value],
+    only_visible: bool, mut seen: Vec<str>, mut visited_scenes: Vec<str>, depth: u64) {
+    if !rows.is_array() || depth > 16 { return }
+    for it in isocast.proto.items(rows) {
+        if only_visible && !isocast.proto.flag(it, "visible", true) { continue }
+        let sid = isocast.proto.text(it, "source", "")
+        if !sid.is_empty() {
+            advice_push_id(mut seen, sid)
+            if (raw_sources.find_index { r => isocast.proto.text(r, "id", "") == sid }) is .Some(i) {
+                advice_walk_filters(isocast.proto.get(raw_sources[i], "filters"), raw_scenes, raw_sources, only_visible, mut seen, mut visited_scenes, depth + 1)
+            }
+        }
+        let sc = isocast.proto.text(it, "scene", "")
+        if !sc.is_empty() {
+            advice_walk_scene(sc, raw_scenes, raw_sources, only_visible, mut seen, mut visited_scenes, depth + 1)
+        }
+        advice_walk_filters(isocast.proto.get(it, "filters"), raw_scenes, raw_sources, only_visible, mut seen, mut visited_scenes, depth + 1)
+        advice_walk_items(isocast.proto.get(it, "children"), raw_scenes, raw_sources, only_visible, mut seen, mut visited_scenes, depth + 1)
+    }
+}
+
+priv fn advice_walk_scene(id: str, raw_scenes: [std.json.Value], raw_sources: [std.json.Value],
+    only_visible: bool, mut seen: Vec<str>, mut visited_scenes: Vec<str>, depth: u64) {
+    if id.is_empty() || depth > 16 || visited_scenes.contains(id) { return }
+    let .Some(i) = (raw_scenes.find_index { sc => isocast.proto.text(sc, "id", "") == id }) else { return }
+    visited_scenes.push(id.clone())
+    let sc = raw_scenes[i]
+    advice_walk_filters(isocast.proto.get(sc, "filters"), raw_scenes, raw_sources, only_visible, mut seen, mut visited_scenes, depth + 1)
+    advice_walk_items(isocast.proto.get(sc, "items"), raw_scenes, raw_sources, only_visible, mut seen, mut visited_scenes, depth + 1)
+    let vert = isocast.proto.get(sc, "vertical")
+    if vert.is_object() {
+        advice_walk_items(isocast.proto.get(vert, "items"), raw_scenes, raw_sources, only_visible, mut seen, mut visited_scenes, depth + 1)
+    }
+    if isocast.proto.get(sc, "canvases") is .Object { values, .. } {
+        for k in 0..values.len() {
+            advice_walk_items(isocast.proto.get(values.get(k), "items"), raw_scenes, raw_sources, only_visible, mut seen, mut visited_scenes, depth + 1)
+        }
+    }
+}
+
+priv fn advice_device_rate(devices: std.json.Value, group: str, query: str) -> u32 {
+    let rows = isocast.proto.items(isocast.proto.get(devices, group))
+    let want_default = query.is_empty() || query == "default"
+    for row in rows {
+        let id = isocast.proto.text(row, "id", "")
+        if group == "microphones" && want_default && is_device_screen_id(devices, id) { continue }
+        if (want_default && isocast.proto.flag(row, "default", false)) || (!want_default && id == query) {
+            let hz = isocast.proto.number(row, "sample_rate", 0)
+            return if hz <= 384000 { hz.to_u32() } else { 0 }
+        }
+    }
+    0
+}
+
+priv fn advice_probe_storage(mut s: Server, setup: isocast.proto.Setup, live_setup: bool) -> isocast.advisor.Storage
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    let folder = setup.recording.folder
+    let st = isocast.advisor.Storage { rollover_bytes: advice_split_bytes(setup) }
+    if live_setup && s.ctl.session is .Some(sess) {
+        if s.demand.limit > 0 && setup.canvas.fps > 0 {
+            let secs = s.demand.limit / setup.canvas.fps.to_u64()
+            st.planned_minutes = secs.saturating_add(30) / 60
+        } else if sess.deadline is .Some(dl) && dl > sess.origin {
+            let secs = (dl - sess.origin).to_u64().saturating_add(mediatime.TICKS_PER_SEC / 2) / mediatime.TICKS_PER_SEC
+            st.planned_minutes = secs.saturating_add(30) / 60
+        }
+    }
+    if folder.is_empty() { return st }
+    let expanded = expand_home_path(s, folder)
+    let now = Host.wall()
+    if live_setup && s.advice_x.vol_valid && s.advice_x.vol_folder == expanded {
+        let fresh = now.saturating_sub(s.advice_x.vol_at_ms) < ADVICE_VOL_TTL_MS
+        // While recording, avoid synchronous stat/probe_volume on the reactor;
+        // the writer refreshes s.net.free off-thread every 500 ms.
+        if fresh || s.ctl.session.is_some() {
+            st.fat32 = s.advice_x.vol_fat32
+            st.path = s.advice_x.vol_path
+            st.free_bytes = if s.ctl.session.is_some() && s.net.free.is_some() { s.net.free } else { s.advice_x.vol_free }
+            return st
+        }
+    }
+    if mediaio.cloud_synced_hint(expanded) { st.path = .Synced }
+    let probe = expanded.clone()
+    let flavor = std.path.host_flavor()
+    for _ in 0u64..16 {
+        if std.sys.Fs.exists(probe) ?? false { break }
+        let parent = std.path.parent_in(flavor, probe) ?? break
+        if parent.is_empty() || parent == probe { break }
+        probe = parent
+    }
+    if (try mediaio.Storage.probe_volume(probe)) is .Ok(vol) {
+        st.free_bytes = .Some(vol.avail_bytes)
+        st.fat32 = vol.fs_kind is .Fat32 || (vol.max_file_bytes is .Some(m) && m <= 4294967295u64)
+        if vol.is_network { st.path = .Network }
+        else if vol.is_cloud_synced_hint { st.path = .Synced }
+        if live_setup {
+            s.advice_x.vol_folder = expanded
+            s.advice_x.vol_at_ms = if now == 0 { 1u64 } else { now }
+            s.advice_x.vol_valid = true
+            s.advice_x.vol_free = st.free_bytes
+            s.advice_x.vol_fat32 = st.fat32
+            s.advice_x.vol_path = st.path
+        }
+    } else if live_setup {
+        st.free_bytes = s.net.free
+    }
+    st
+}
+
+priv fn advice_machine(mut s: Server) -> isocast.advisor.Machine needs { Host } {
+    let info = cached_machine_info(mut s)
+    let hw = isocast.proto.strings(isocast.proto.get(info, "hardware_encoders"))
+    let h264 = false
+    let hevc = false
+    let av1 = false
+    for name in hw {
+        let low = std.text.ascii_lower_str(name)
+        if low.contains("h.264") || low.contains("h264") || low.contains("avc") { h264 = true }
+        if low.contains("hevc") || low.contains("h.265") || low.contains("h265") { hevc = true }
+        if low.contains("av1") { av1 = true }
+    }
+    let chip = isocast.proto.text(info, "chip", "")
+    let ten_bit = hevc && s.cfg.os == "macos" && chip.starts_with("Apple M")
+    let uhd60 = s.calibration.pixels >= 3840.0 * 2160.0 * 60.0
+    isocast.advisor.Machine { h264, hevc, av1, ten_bit, uhd60, mix_hz: 48000, independent_stream_fps: false }
+}
+
+priv fn advice_snapshot(mut s: Server, setup: isocast.proto.Setup, live_setup: bool) -> isocast.advisor.Snapshot
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    if live_setup { advice_refresh_power(mut s) }
+    let machine = advice_machine(mut s)
+    let storage = advice_probe_storage(mut s, setup, live_setup)
+    let snap = isocast.advisor.Snapshot {
+        machine, storage,
+        network: isocast.advisor.Network { upload_kbps: s.advice_x.upload_kbps },
+    }
+    // Canvases (only main canvas.bit_depth is read by the engine, for FP16 transitions).
+    snap.canvases.push(isocast.advisor.Canvas {
+        id: "main", width: setup.canvas.width, height: setup.canvas.height,
+        fps: isocast.advisor.Rate { num: setup.canvas.fps },
+        precision: if setup.canvas.bit_depth > 8 { .Fp16 } else { .Rgba8 },
+    })
+    for c in setup.canvases {
+        snap.canvases.push(isocast.advisor.Canvas {
+            id: c.id.clone(), width: c.width, height: c.height,
+            fps: isocast.advisor.Rate { num: c.fps }, precision: .Rgba8,
+        })
+    }
+    // Displays from cached inventory only (never trigger a device scan or TCC prompt here).
+    let dev_displays = isocast.proto.items(isocast.proto.get(s.ctl.snapshot.devices, "displays"))
+    let disp_rows = if !dev_displays.is_empty() { dev_displays } else { s.projectors.displays.clone() }
+    let main_disp = ""
+    for d in disp_rows {
+        let id = isocast.proto.text(d, "id", "")
+        if id.is_empty() { continue }
+        if main_disp.is_empty() || isocast.proto.flag(d, "main", false) { main_disp = id.clone() }
+        let hz = isocast.proto.get(d, "refresh_rate").as_f64() ?? 0.0
+        snap.displays.push(isocast.advisor.Display {
+            id, width: isocast.proto.dimension(d, "width", 0), height: isocast.proto.dimension(d, "height", 0),
+            refresh: advice_hz_rate(hz),
+        })
+    }
+    // Source visibility and full-screen placement.
+    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let active_scene = if live_setup { on_air(s.ctl) } else { setup.active_scene.clone() }
+    let visible_ids: Vec<str> = []
+    let vis_scenes: Vec<str> = []
+    advice_walk_scene(active_scene, raw_scenes, raw_sources, true, mut visible_ids, mut vis_scenes, 0)
+    if live_setup {
+        if !s.ctl.preview.is_empty() { advice_walk_scene(s.ctl.preview, raw_scenes, raw_sources, true, mut visible_ids, mut vis_scenes, 0) }
+        if !s.ctl.vertical.is_empty() { advice_walk_scene(s.ctl.vertical, raw_scenes, raw_sources, true, mut visible_ids, mut vis_scenes, 0) }
+        for p in s.projectors.entries {
+            let view = isocast.proto.text(p, "view", "program")
+            if view == "source" { advice_push_id(mut visible_ids, isocast.proto.text(p, "source", "")) }
+            if view == "scene" { advice_walk_scene(isocast.proto.text(p, "scene", ""), raw_scenes, raw_sources, true, mut visible_ids, mut vis_scenes, 0) }
+        }
+    }
+    let placed_ids: Vec<str> = []
+    let all_scenes: Vec<str> = []
+    for sc in raw_scenes {
+        advice_walk_scene(isocast.proto.text(sc, "id", ""), raw_scenes, raw_sources, false, mut placed_ids, mut all_scenes, 0)
+    }
+    let fullscreen_ids: Vec<str> = []
+    if (setup.scenes.find_index { sc => sc.id == active_scene }) is .Some(si) {
+        let cw = setup.canvas.width.to_f64()
+        let ch = setup.canvas.height.to_f64()
+        for it in setup.scenes[si].items {
+            if it.visible && !it.source.is_empty() && cw > 0.0 && ch > 0.0 && it.w >= cw * 0.95 && it.h >= ch * 0.95 {
+                advice_push_id(mut fullscreen_ids, it.source)
+            }
+        }
+    }
+    let iso_on = isocast.proto.flag(setup.recording.iso, "enabled", false)
+    let iso_ids = isocast.proto.strings(isocast.proto.get(setup.recording.iso, "sources"))
+    let prog_audio = isocast.proto.strings(isocast.proto.get(isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program"), "audio"))
+    let monitor_dev = isocast.proto.text(isocast.proto.get(setup.raw, "audio"), "monitoring_device", "default")
+    if monitor_dev.is_empty() { monitor_dev = "default" }
+    let monitor_blocked = live_setup && (s.inputs.any { row => row.0 == "audio.monitoring_device" && row.1 == 8 })
+    let any_monitored = false
+    let any_live_mic = false
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        let row = if i < raw_sources.len() { raw_sources[i].clone() } else { std.json.Value.Null }
+        if !mic_kind(src.kind) || !isocast.proto.flag(row, "enabled", true) { continue }
+        let mode = isocast.proto.text(isocast.proto.get(row, "audio"), "monitor", "off")
+        if mode != "monitor_only" && prog_audio.contains(src.id) && !src.muted { any_live_mic = true }
+    }
+    let first_mic = true
+    let desktop_in_vod = false
+    let now = Host.wall()
+    let peaks_ok = live_setup && !s.ctl.cover.on && s.demand.running &&
+        s.advice_x.peak_version == s.demand.version && s.advice_x.peak_epoch == s.demand.epoch
+    let sound_idx = 0u64
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        let row = if i < raw_sources.len() { raw_sources[i].clone() } else { std.json.Value.Null }
+        let enabled = isocast.proto.flag(row, "enabled", true)
+        if sound_kind(src.kind) {
+            let slot = sound_idx
+            sound_idx += 1
+            if enabled {
+                let mode = isocast.proto.text(isocast.proto.get(row, "audio"), "monitor", "off")
+                if mode == "monitor_only" || mode == "monitor_and_output" { any_monitored = true }
+                let routed = mode != "monitor_only" && prog_audio.contains(src.id)
+                let akind: isocast.advisor.AudioKind = if mic_kind(src.kind) { .Mic }
+                    else if desktop_kind(src.kind) || app_kind(src.kind) { .Desktop }
+                    else { .Other }
+                let primary = if akind is .Mic && first_mic { first_mic = false; !any_live_mic || (routed && !src.muted) } else { false }
+                if akind is .Desktop && routed && !src.muted && src.vod { desktop_in_vod = true }
+                let sr = if akind is .Mic { advice_device_rate(devices_with_screen_mics(s), "microphones", src.device) }
+                    else if desktop_kind(src.kind) { advice_device_rate(s.ctl.snapshot.devices, "audio_outputs", src.device) }
+                    else { 0u32 }
+                let dev_id = if desktop_kind(src.kind) {
+                    if monitor_blocked { monitor_dev.clone() }
+                    else if src.device.is_empty() { "default" }
+                    else { src.device.clone() }
+                } else { src.device.clone() }
+                let lv = isocast.advisor.Levels {}
+                let silent = false
+                if peaks_ok && slot < 32 {
+                    let pk = s.advice_x.peaks[slot]
+                    if live_sound(src.kind) {
+                        silent = s.microphones.any { w => w.id == src.id && w.kind == "dead_mic" }
+                    }
+                    if pk.present && now.saturating_sub(pk.at_ms) <= ADVICE_PEAK_STALE_MS && pk.peak > 1e-6 {
+                        let raw_db = db(pk.peak)
+                        let has_fx = isocast.proto.items(isocast.proto.get(row, "audio_filters")).any { f => isocast.proto.flag(f, "enabled", true) }
+                        let eff_db = if live_sound(src.kind) && !has_fx { raw_db + src.gain_db } else { raw_db }
+                        if !live_sound(src.kind) || !has_fx || raw_db >= -0.1 {
+                            lv.peak = .Some(std.num.clamp((eff_db * 10.0).round(), -1200.0, 600.0).to_i32())
+                        }
+                    }
+                }
+                let active_in = if akind is .Mic { true } else { routed }
+                snap.audio_inputs.push(isocast.advisor.AudioInput {
+                    id: src.id.clone(), kind: akind, active: active_in, device_id: dev_id,
+                    sample_rate: sr, primary, muted: src.muted, silent,
+                    speech: akind is .Mic, stereo: !src.mono,
+                    exclude_self: !desktop_kind(src.kind), routed, monitor_only: mode == "monitor_only", levels: lv,
+                })
+            }
+        }
+        if !enabled || isocast.control.audio_only(src.kind) { continue }
+        if src.kind == "media" {
+            let files = isocast.proto.strings(isocast.proto.get(row, "files"))
+            if files.len() == 1 && std.text.ascii_lower_str(files[0]).ends_with(".wav") { continue }
+        }
+        let kind: isocast.advisor.SourceKind = match src.kind {
+            "display" => .Display, "window" => .Window, "camera" => .Camera,
+            "browser" => .Browser, "media" => .Media, _ => .Other,
+        }
+        let is_iso = src.iso || (iso_on && iso_ids.contains(src.id))
+        let cap_id = match kind {
+            .Display => if !src.device.is_empty() { src.device.clone() } else { isocast.proto.text(row, "display", "main") },
+            .Window => {
+                let app = isocast.proto.text(row, "app", "")
+                if app.is_empty() { "" } else {
+                    isocast.proto.array([isocast.proto.string(app), isocast.proto.string(isocast.proto.text(row, "title", ""))]).encode()
+                }
+            },
+            _ => src.device.clone(),
+        }
+        let has_w = !isocast.proto.get(row, "width").is_null()
+        let has_h = !isocast.proto.get(row, "height").is_null()
+        let (sw, sh) = if has_w && has_h {
+            (isocast.proto.dimension(row, "width", 0), isocast.proto.dimension(row, "height", 0))
+        } else if kind is .Browser {
+            (800u32, 600u32)
+        } else if kind is .Display {
+            let want = if cap_id == "main" && !main_disp.is_empty() { main_disp.clone() } else { cap_id.clone() }
+            if (snap.displays.find { d => d.id == want }) is .Some(d) { (d.width, d.height) } else { (0u32, 0u32) }
+        } else if src.kind is "test_pattern" | "ramp10" | "color" | "solid" {
+            (setup.canvas.width, setup.canvas.height)
+        } else { (0u32, 0u32) }
+        let sfps = if !isocast.proto.get(row, "fps").is_null() {
+            isocast.advisor.Rate { num: isocast.proto.dimension(row, "fps", 0) }
+        } else if kind is .Browser {
+            isocast.advisor.Rate { num: 30 }
+        } else if src.kind is "test_pattern" | "ramp10" {
+            isocast.advisor.Rate { num: setup.canvas.fps }
+        } else {
+            isocast.advisor.Rate { num: 0 }
+        }
+        let depth = if src.kind == "ramp10" { 10u32 }
+            else if src.kind is "test_pattern" | "color" | "solid" | "image" | "slideshow" | "text" | "browser" | "chat" { 8u32 }
+            else { 0u32 }
+        let active = visible_ids.contains(src.id) || is_iso
+        let keep_hot = !active && placed_ids.contains(src.id) && (kind is .Camera | .Browser) &&
+            !isocast.proto.flag(row, "shutdown_when_hidden", false)
+        let disp_cap = if kind is .Display && cap_id == "main" && !main_disp.is_empty() { main_disp.clone() } else { cap_id }
+        snap.sources.push(isocast.advisor.Source {
+            id: src.id.clone(), canvas_id: "main", kind, capture_id: disp_cap,
+            active, fullscreen: fullscreen_ids.contains(src.id), keep_hot,
+            static_overlay: src.kind is "color" | "solid" | "image" | "text" | "chat",
+            width: sw, height: sh, fps: sfps, bit_depth: depth,
+        })
+    }
+    snap.audio_buses.push(isocast.advisor.AudioBus {
+        id: "program", program: true,
+        limiter: advice_limiter_db(setup).is_some(),
+        monitor_device_id: if any_monitored { monitor_dev } else { "" },
+    })
+    // Recording outputs.
+    let r = setup.recording
+    let fps = isocast.advisor.Rate { num: setup.canvas.fps }
+    let has_extra_rec = (setup.canvases.any { c => c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true) }) ||
+        (setup.sources.any { src => !isocast.control.audio_only(src.kind) && (src.iso || (iso_on && iso_ids.contains(src.id))) })
+    if r.enabled {
+        let codec = advice_codec_of(r.codec)
+        let rc = advice_rc_of(r.rate_control)
+        let kbps = if rc is .Cbr | .Vbr {
+            if r.bitrate_kbps > 0 { r.bitrate_kbps } else if r.width > 1920 { 35000u64 } else { 6000u64 }
+        } else if live_setup && s.ctl.session.is_some() && !has_extra_rec && s.net.recording_kbps > 0.0 {
+            s.net.recording_kbps.round().to_u64()
+        } else { 0u64 }
+        snap.outputs.push(isocast.advisor.Output {
+            id: "program", canvas_id: "main", kind: .Recording,
+            hardware: advice_has_hw(machine, codec), audio_kbps: r.audio_bitrate_kbps,
+            video: isocast.advisor.Video {
+                width: r.width, height: r.height, fps, codec, rate_control: rc,
+                kbps, keyint_sec: r.keyint_sec, b_frames: 0, bit_depth: r.bit_depth,
+            },
+        })
+    }
+    let iso_fmt = isocast.control.file_output(r, isocast.proto.get(r.iso, "encoder")) ?? r.clone()
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        let row = if i < raw_sources.len() { raw_sources[i].clone() } else { std.json.Value.Null }
+        if !isocast.proto.flag(row, "enabled", true) || isocast.control.audio_only(src.kind) { continue }
+        if !(src.iso || (iso_on && iso_ids.contains(src.id))) { continue }
+        let codec = advice_codec_of(iso_fmt.codec)
+        let rc = advice_rc_of(isocast.proto.rate_mode(iso_fmt.encoder))
+        let iso_rate = isocast.proto.number(iso_fmt.encoder, "bitrate_kbps", isocast.proto.number(iso_fmt.encoder, "target_kbps", 0))
+        let kbps = if rc is .Cbr | .Vbr {
+            if iso_rate > 0 { iso_rate } else if src.width > 1920 { 35000u64 } else { 6000u64 }
+        } else { 0u64 }
+        snap.outputs.push(isocast.advisor.Output {
+            id: "iso-${src.id}", canvas_id: "main", kind: .Iso,
+            hardware: advice_has_hw(machine, codec), audio_kbps: iso_fmt.audio_bitrate_kbps,
+            video: isocast.advisor.Video {
+                width: src.width, height: src.height, fps, codec, rate_control: rc,
+                kbps, keyint_sec: iso_fmt.keyint_sec, b_frames: 0, bit_depth: iso_fmt.bit_depth,
+            },
+        })
+    }
+    for c in setup.canvases {
+        if !c.recording.is_object() || !isocast.proto.flag(c.recording, "enabled", true) { continue }
+        let parsed_fmt = try isocast.control.file_output(r, isocast.proto.get(c.recording, "encoder"))
+        let .Ok(fmt) = parsed_fmt else { continue }
+        let cw = isocast.proto.dimension(c.recording, "width", c.width)
+        let ch = isocast.proto.dimension(c.recording, "height", c.height)
+        let codec = advice_codec_of(fmt.codec)
+        let rc = advice_rc_of(isocast.proto.rate_mode(fmt.encoder))
+        let c_rate = isocast.proto.number(fmt.encoder, "bitrate_kbps", isocast.proto.number(fmt.encoder, "target_kbps", 0))
+        let kbps = if rc is .Cbr | .Vbr {
+            if c_rate > 0 { c_rate } else if cw > 1920 { 35000u64 } else { 6000u64 }
+        } else { 0u64 }
+        snap.outputs.push(isocast.advisor.Output {
+            id: "${c.id}-program", canvas_id: c.id.clone(), kind: .Recording,
+            hardware: advice_has_hw(machine, codec), audio_kbps: fmt.audio_bitrate_kbps,
+            video: isocast.advisor.Video {
+                width: cw, height: ch, fps, codec, rate_control: rc,
+                kbps, keyint_sec: fmt.keyint_sec, b_frames: 0, bit_depth: fmt.bit_depth,
+            },
+        })
+    }
+    // Stream outputs (main, destinations, extra canvases).
+    let streams = advice_enabled_streams(setup)
+    let has_stream = !streams.is_empty()
+    for (cid, did, spec) in streams {
+        let oid = if cid == "main" && did == "main" { "main" } else { "$cid:$did" }
+        let rtmp = !spec.server.starts_with("srt://")
+        let is_hevc = cid == "main" && did == "main" && stream_hevc(setup)
+        let codec: isocast.advisor.Codec = if is_hevc { .Hevc } else { .H264 }
+        let rc: isocast.advisor.RateControl = if spec.rate_control == "average" { .Vbr } else { .Cbr }
+        let enc_id = if cid == "main" && (did == "main" || (setup.stream.enabled && !different_video(setup.stream, spec))) {
+            ""
+        } else { "enc:$oid" }
+        snap.outputs.push(isocast.advisor.Output {
+            id: oid, canvas_id: cid.clone(), kind: .Stream, encoder_id: enc_id,
+            hardware: advice_has_hw(machine, codec), audio_kbps: spec.audio_bitrate_kbps,
+            split_vod: !desktop_in_vod,
+            ingest: isocast.advisor.Ingest {
+                service: advice_service_of(spec.service), rtmp,
+                codec: if !rtmp { codec } else { .H264 },
+            },
+            video: isocast.advisor.Video {
+                width: spec.width, height: spec.height, fps, codec, rate_control: rc,
+                kbps: spec.video_bitrate_kbps, keyint_sec: spec.keyint_sec, b_frames: 0,
+            },
+        })
+    }
+    // Real open projectors (never setup.display_outputs).
+    if live_setup {
+        for p in s.projectors.entries {
+            let pid = isocast.proto.text(p, "id", "")
+            if pid.is_empty() { continue }
+            let cid = isocast.proto.text(p, "canvas", "main")
+            let view = isocast.proto.text(p, "view", "program")
+            let pl = isocast.proto.get(p, "placement")
+            let fs = isocast.proto.flag(pl, "fullscreen", false)
+            let disp = isocast.proto.text(pl, "display", "")
+            let shown = isocast.proto.flag(p, "shown", false)
+            let keep = isocast.proto.flag(p, "keep_running_when_hidden", false)
+            let (pw, ph) = if fs && !disp.is_empty() {
+                if (snap.displays.find { d => d.id == disp }) is .Some(d) { (d.width, d.height) } else { (0u32, 0u32) }
+            } else {
+                let fr = isocast.proto.get(pl, "frame")
+                let fw = (isocast.proto.get(fr, "width").as_f64() ?? 0.0).round()
+                let fh = (isocast.proto.get(fr, "height").as_f64() ?? 0.0).round()
+                if fw >= 1.0 && fh >= 1.0 && fw <= 16384.0 && fh <= 16384.0 { (fw.to_u32(), fh.to_u32()) } else { (0u32, 0u32) }
+            }
+            let captured = fs && !disp.is_empty() && (snap.sources.any { src =>
+                src.active && src.kind is .Display && (src.capture_id == disp || (src.capture_id == "main" && disp == main_disp))
+            })
+            snap.outputs.push(isocast.advisor.Output {
+                id: pid, canvas_id: cid, kind: .Projector, display_id: disp,
+                hidden: !shown, captured, keep_running_when_hidden: keep,
+                intentional_fit: view != "program" || !fs,
+                video: isocast.advisor.Video { width: pw, height: ph, fps },
+            })
+        }
+    }
+    let rec_active = live_setup && (s.ctl.session.is_some() || s.demand.record)
+    let str_active = live_setup && (s.demand.broadcast || s.demand.live || s.demand.portrait || s.demand.portrait_live)
+    let proj_active = live_setup && !s.projectors.entries.is_empty()
+    let live = rec_active || str_active
+    let awake_cfg = isocast.proto.flag(setup.raw, "inhibit_sleep", true)
+    let active_any = rec_active || str_active || proj_active
+    let sleep_inhibited = if active_any { s.advice_x.awake_active } else { awake_cfg }
+    let sleep_supported = !(active_any && !s.advice_x.awake_active && !s.advice_x.awake_error.is_empty())
+    let frame_us = if live_setup && s.demand.running && s.metrics.frames > 0 {
+        std.num.max(s.metrics.render_p50_us, s.metrics.gpu_p50_ns / 1000)
+    } else { 0u64 }
+    snap.telemetry = isocast.advisor.Telemetry {
+        live, pre_live: !live && has_stream, frame_us,
+        battery: live_setup && s.advice_x.battery,
+        low_power: live_setup && s.advice_x.low_power,
+        throttled: live_setup && s.advice_x.throttled,
+        sleep_inhibited, sleep_supported, dnd: true,
+        governor_enabled: isocast.proto.flag(isocast.proto.get(setup.raw, "governor"), "enabled", false),
+    }
+    snap
+}
+
+priv fn advice_doctor_checks(mut s: Server, setup: isocast.proto.Setup, live_setup: bool) -> Vec<std.json.Value>
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    if live_setup { advice_sync_awake(mut s) }
+    let snap = advice_snapshot(mut s, setup, live_setup)
+    let report = isocast.advisor.analyze(snap, isocast.advisor.Options {})
+    let rows: Vec<std.json.Value> = []
+    for f in report.findings {
+        if f.severity is .Suggestion { continue }
+        let status = if f.severity is .Critical { "problem" } else { "warning" }
+        let fix = if f.fixes.is_empty() { "" } else { f.fixes[0].label.clone() }
+        rows.push(make_check(CheckEntry { name: f.title.clone(), status, detail: f.why.clone(), fix }))
+    }
+    rows
+}
+
+priv fn advice_severity_name(v: isocast.advisor.Severity) -> str {
+    match v { .Critical => "critical", .Warning => "warning", .Suggestion => "suggestion" }
+}
+
+priv fn advice_category_name(v: isocast.advisor.Category) -> str {
+    match v {
+        .Canvas => "canvas", .Encoding => "encoding", .Color => "color",
+        .Pacing => "pacing", .Audio => "audio", .Storage => "storage",
+        .Network => "network", .Load => "load", .Projection => "projection",
+    }
+}
+
+priv fn advice_top_undo(s: Server) -> Option<AdviceUndo> {
+    if s.advice_x.undo.is_empty() { return .None }
+    let top = s.advice_x.undo[s.advice_x.undo.len() - 1].clone()
+    if top.collection != s.book.collection { return .None }
+    if top.projector_id.is_empty() {
+        if top.after_rev != s.ctl.revision { return .None }
+    } else if !(s.projectors.entries.any { p => isocast.proto.text(p, "id", "") == top.projector_id }) {
+        return .None
+    }
+    .Some(top)
+}
+
+priv fn advice_undo_json(u: AdviceUndo) -> std.json.Value {
+    isocast.proto.object([
+        ("id", isocast.proto.string(u.id)),
+        ("key", isocast.proto.string(u.key)),
+        ("label", isocast.proto.string(u.label)),
+        ("by", isocast.proto.string(u.by)),
+        ("kind", isocast.proto.string(if u.projector_id.is_empty() { "setup" } else { "projector" })),
+        ("revision", isocast.proto.value(u.after_rev)),
+    ])
+}
+
+priv fn advice_caller_tag(caller: isocast.proto.Caller) -> str {
+    match caller {
+        .LocalPerson { .. } => "person",
+        .LocalMcp { .. } => "mcp",
+        .RemotePeer { can_apply, .. } => if can_apply { "remote:w" } else { "remote:r" },
+        .ObsWebsocket { .. } => "obsws",
+        .Plugin { id, scopes, .. } => "plugin:$id:${scopes.contains("apply")}",
+    }
+}
+
+priv fn advice_plan_sig(s: Server, caller: isocast.proto.Caller) -> str {
+    let rec = s.ctl.session.is_some() || s.demand.record
+    let live = s.demand.broadcast || s.demand.live || s.demand.portrait || s.demand.portrait_live
+    let proj = std.enc.hex_32(std.crypto.sha256(isocast.proto.array(s.projectors.entries).encode()))
+    let wait = s.projectors.waiting.len()
+    let feeds = 0u64
+    for f in s.demand.feeds { if f.owner != 0 { feeds = feeds.saturating_add(f.generation.saturating_add(1)) } }
+    "${s.ctl.revision}|${s.demand.version}|${s.book.collection}|$rec|$live|${s.ctl.cover.on}|${s.demand.camera_out.generation}|$proj|$wait|$feeds|${s.plan.info.len()}|${s.zoomed_ids.len()}|${s.advice_x.upload_kbps}|${advice_caller_tag(caller)}"
+}
+
+priv fn advice_cached_plan(mut s: Server, caller: isocast.proto.Caller, key: str, j: u64, opt: isocast.advisor.FixOption) -> (bool, str)
+    needs { std.sys.Fs } {
+    if !opt.applicable {
+        return (false, if opt.reason.is_empty() { opt.tradeoff.clone() } else { opt.reason.clone() })
+    }
+    let ck = "$key#$j#${std.json.encode(opt.fix)}"
+    if (s.advice_x.plan_cache.find_index { row => row.0 == ck }) is .Some(i) {
+        return (s.advice_x.plan_cache[i].1, s.advice_x.plan_cache[i].2.clone())
+    }
+    let (applicable, reason) = match advice_plan_fix(mut s, caller, opt) {
+        .Advice(why) => (false, scrub(s, why)),
+        _ => (true, ""),
+    }
+    if s.advice_x.plan_cache.len() < ADVICE_MAX_PLAN_CACHE {
+        s.advice_x.plan_cache.push((ck, applicable, reason.clone()))
+    }
+    (applicable, reason)
+}
+
+priv fn advice_report_json(mut s: Server, caller: isocast.proto.Caller, suggestions: bool, include_dismissed: bool) -> std.json.Value
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    advice_load_dismissed(mut s)
+    advice_sync_awake(mut s)
+    let sig = advice_plan_sig(s, caller)
+    if s.advice_x.plan_sig != sig {
+        s.advice_x.plan_sig = sig
+        s.advice_x.plan_cache.clear()
+    }
+    let dismissed = advice_dismissed_for(s)
+    let snap = advice_snapshot(mut s, s.ctl.setup.clone(), true)
+    let iso_count = 0u64
+    for o in snap.outputs { if o.kind is .Iso { iso_count += 1 } }
+    let report = isocast.advisor.analyze(snap, isocast.advisor.Options { suggestions })
+    let rows: Vec<std.json.Value> = []
+    let hidden = 0u64
+    for f in report.findings {
+        let key = isocast.advisor.finding_key(f)
+        let is_dismissed = dismissed.contains(key) || dismissed.contains(f.id)
+        if is_dismissed {
+            hidden += 1
+            if !include_dismissed { continue }
+        }
+        let fixes: Vec<std.json.Value> = []
+        for j in 0..f.fixes.len() {
+            let opt = f.fixes[j]
+            let (applicable, reason) = advice_cached_plan(mut s, caller, key, j, opt)
+            let tradeoff = if iso_count > 1 && f.subject_id.starts_with("iso-") && opt.fix is .SetOutputVideo { .. } {
+                "Applies to all ISO files."
+            } else { opt.tradeoff.clone() }
+            fixes.push(isocast.proto.object([
+                ("option", isocast.proto.value(j)),
+                ("label", isocast.proto.string(opt.label)),
+                ("tradeoff", isocast.proto.string(tradeoff)),
+                ("applicable", isocast.proto.value(applicable)),
+                ("reason", isocast.proto.string(reason)),
+                ("impact", isocast.proto.value(opt.impact)),
+                ("fix", isocast.proto.value(opt.fix)),
+            ]))
+        }
+        rows.push(isocast.proto.object([
+            ("key", isocast.proto.string(key)),
+            ("id", isocast.proto.string(f.id)),
+            ("subject_id", isocast.proto.string(f.subject_id)),
+            ("severity", isocast.proto.string(advice_severity_name(f.severity))),
+            ("category", isocast.proto.string(advice_category_name(f.category))),
+            ("title", isocast.proto.string(f.title)),
+            ("why", isocast.proto.string(f.why)),
+            ("impact", isocast.proto.value(f.impact)),
+            ("score", isocast.proto.value(f.score)),
+            ("dismissed", isocast.proto.value(is_dismissed)),
+            ("fixes", isocast.proto.array(fixes)),
+        ]))
+    }
+    let top = advice_top_undo(s)
+    let can_undo = if top is .Some(u) {
+        if caller is .LocalPerson { .. } { true }
+        else if !u.projector_id.is_empty() { false }
+        else { u.by == sanitize_author(scrub(s, caller_author(s, caller, .Null))) }
+    } else { false }
+    isocast.proto.object([
+        ("revision", isocast.proto.value(s.ctl.revision)),
+        ("findings", isocast.proto.array(rows)),
+        ("dismissed", isocast.proto.value(dismissed)),
+        ("dismissed_count", isocast.proto.value(hidden)),
+        ("can_undo", isocast.proto.value(can_undo)),
+        ("last_applied", if top is .Some(u) { advice_undo_json(u) } else { .Null }),
+        ("sleep_inhibited", isocast.proto.value(s.advice_x.awake_active)),
+        ("sleep_error", isocast.proto.string(s.advice_x.awake_error)),
+    ])
+}
+
+priv fn advice_check_keys(method: str, p: std.json.Value, allowed: [str]) fails { isocast.proto.RpcError } {
+    if p.is_null() { return }
+    let .Object { keys, .. } = p else { fail isocast.proto.invalid("$method: params must be an object") }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if !(allowed.any { a => a == k }) {
+            let names: Vec<str> = [a.clone() for a in allowed]
+            fail isocast.proto.invalid("$method.$k: unexpected field; allowed: ${std.text.join(names, ", ")}")
+        }
+    }
+}
+
+priv fn advice_require_writer(caller: isocast.proto.Caller, method: str) fails { isocast.proto.RpcError } {
+    if caller is .ObsWebsocket { .. } || caller is .RemotePeer { can_apply: false, .. } {
+        fail isocast.proto.denied("$method: requires apply permission")
+    }
+    if caller is .Plugin { scopes, .. } && (method == "advice_apply" || method == "advice_undo") && !scopes.contains("apply") {
+        fail isocast.proto.denied("$method: plugin needs an apply grant")
+    }
+}
+
+priv fn advice_check_bool(method: str, p: std.json.Value, field: str, fallback: bool) -> bool fails { isocast.proto.RpcError } {
+    let v = isocast.proto.get(p, field)
+    if v.is_null() { return fallback }
+    v.as_bool() ?? fail isocast.proto.invalid("$method.$field: expected true or false")
+}
+
+priv fn advice_check_rev(s: Server, method: str, p: std.json.Value) fails { isocast.proto.RpcError } {
+    let v = isocast.proto.get(p, "revision")
+    if v.is_null() { return }
+    let rev = v.as_u64() ?? fail isocast.proto.invalid("$method.revision: expected a nonnegative integer")
+    if rev != s.ctl.revision { fail isocast.proto.conflict(rev, s.ctl.revision) }
+}
+
+priv fn advice_emit(s: Server, mut out: isocast.control.Outcome, reason: str, key: str) {
+    isocast.control.emit(s.ctl, mut out, "advice_changed", isocast.proto.object([
+        ("revision", isocast.proto.value(s.ctl.revision)),
+        ("reason", isocast.proto.string(reason)),
+        ("key", isocast.proto.string(key)),
+    ]))
+}
+
+priv fn advice_push_undo(mut s: Server, move entry: AdviceUndo) {
+    if s.advice_x.undo.len() >= ADVICE_MAX_UNDO { let _ = s.advice_x.undo.try_remove(0) }
+    s.advice_x.undo.push(move entry)
+}
+
+priv fn advice_rpc(mut s: Server, mut io: reactor.Loop, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    -> std.json.Value needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    advice_rpc_inner(mut s, mut io, mut out, caller, req) catch {
+        e => fail isocast.proto.RpcError { code: e.code, message: scrub(s, e.message) }
+    }
+}
+
+priv fn advice_rpc_inner(mut s: Server, mut _io: reactor.Loop, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    -> std.json.Value needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let method = req.method
+    let p = req.params
+    let actor = isocast.proto.attributed(caller, req.by)
+    if !(actor is .LocalPerson { .. }) && method != "advice_list" {
+        let _ = restore_redacted_value(.Null, p, method, "")?
+    }
+    match method {
+        "advice_list" => {
+            advice_check_keys(method, p, ["suggestions", "include_dismissed"])?
+            let suggestions = advice_check_bool(method, p, "suggestions", true)?
+            let include_dismissed = advice_check_bool(method, p, "include_dismissed", false)?
+            advice_report_json(mut s, actor, suggestions, include_dismissed)
+        },
+        "advice_apply" => {
+            advice_require_writer(actor, method)?
+            advice_check_keys(method, p, ["key", "option", "revision", "message"])?
+            let key = isocast.proto.get(p, "key").as_str() ?? fail isocast.proto.invalid("advice_apply.key: expected a finding key like id@subject")
+            if !advice_valid_key(key) { fail isocast.proto.invalid("advice_apply.key: invalid finding key") }
+            let opt_v = isocast.proto.get(p, "option")
+            let opt_ix = if opt_v.is_null() { 0u64 } else { opt_v.as_u64() ?? fail isocast.proto.invalid("advice_apply.option: expected a nonnegative integer") }
+            let msg_v = isocast.proto.get(p, "message")
+            if !msg_v.is_null() && ((msg_v.as_str() ?? fail isocast.proto.invalid("advice_apply.message: expected a string")).len() > 500) {
+                fail isocast.proto.invalid("advice_apply.message: maximum 500 bytes")
+            }
+            advice_check_rev(s, method, p)?
+            if s.book.settle != 0 { history_timer(mut s, true) }
+            advice_sync_awake(mut s)
+            let snap = advice_snapshot(mut s, s.ctl.setup.clone(), true)
+            let report = isocast.advisor.analyze(snap, isocast.advisor.Options {})
+            let .Some(fi) = (report.findings.find_index { f => isocast.advisor.finding_key(f) == key })
+                else { fail wrong_state("advice_apply.key: finding '$key' is no longer active; call advice_list") }
+            let f = report.findings[fi]
+            if opt_ix >= f.fixes.len() {
+                fail isocast.proto.invalid("advice_apply.option: expected 0..${f.fixes.len()}")
+            }
+            let choice = f.fixes[opt_ix].clone()
+            if !(actor is .LocalPerson { .. }) {
+                match choice.fix {
+                    .SetProjectorPolicy { .. } => fail isocast.proto.denied("projectors: local viewer required"),
+                    .RouteMic { .. } | .UnmuteMic { .. } =>
+                        fail isocast.proto.denied("advice_apply: requires a local person to make a mic audible"),
+                    _ => {},
+                }
+            }
+            let plan = advice_plan_fix(mut s, actor, choice)
+            let by = sanitize_author(scrub(s, caller_author(s, actor, p)))
+            let uid = "advice-${s.advice_x.next_undo}"
+            let changes = isocast.proto.array([])
+            let notes: Vec<std.json.Value> = []
+            match plan {
+                .Advice(why) => fail unavailable("advice_apply: $why"),
+                .Projector { id, keep } => {
+                    if !(actor is .LocalPerson { .. }) { fail isocast.proto.denied("projectors: local viewer required") }
+                    let .Some(pi) = (s.projectors.entries.find_index { row => isocast.proto.text(row, "id", "") == id })
+                        else { fail wrong_state("advice_apply: projector '$id' is no longer open") }
+                    let prev_keep = isocast.proto.flag(s.projectors.entries[pi], "keep_running_when_hidden", false)
+                    let _ = projectors(mut s, "projector_set_policy", isocast.proto.object([
+                        ("id", isocast.proto.string(id)), ("keep_running_when_hidden", isocast.proto.value(keep))]))?
+                    s.advice_x.next_undo += 1
+                    advice_push_undo(mut s, AdviceUndo {
+                        id: uid.clone(), key: key.clone(), label: choice.label.clone(), by,
+                        collection: s.book.collection.clone(), projector_id: id, prev_keep,
+                        after_rev: s.ctl.revision,
+                    })
+                },
+                .Setup { doc, check_awake } => {
+                    let before_doc = s.ctl.setup.raw.clone()
+                    let before_ctl = s.ctl.clone()
+                    let staged = isocast.control.Outcome { reply: .Immediate("") }
+                    if isocast.proto.cover_mutes(s.ctl.setup.cover) &&
+                        !isocast.proto.cover_mutes(isocast.proto.get(doc, "cover")) {
+                        fail isocast.proto.denied("advice_apply: advisor fixes cannot turn off cover.mute")
+                    }
+                    check_sources(mut s, actor, doc, true)?
+                    let checked = target_caller(s, actor, doc)?
+                    let next_setup = isocast.proto.from_setup(doc)?
+                    isocast.proto.authorize_cover_commit(checked, s.ctl.cover.on, s.ctl.setup, next_setup)?
+                    let applied = isocast.control.apply_document(mut s.ctl, mut staged, checked, doc, false)?
+                    if check_awake && advice_awake_needed(s) {
+                        advice_call_awake(mut s, true)
+                        if !s.advice_x.awake_active {
+                            let why = s.advice_x.awake_error.clone()
+                            s.advice_x.awake_want = false
+                            s.ctl = before_ctl
+                            fail unavailable("advice_apply: $why")
+                        }
+                    }
+                    for eff in move staged.effects { out.effects.push(move eff) }
+                    for ev in move staged.events { out.events.push(move ev) }
+                    // Drop stale pre-fix peak readings immediately so the reply reflects the new setup.
+                    s.advice_x.peaks = [AdvicePeak {}; 32]
+                    changes = isocast.proto.get(applied, "changes")
+                    notes = isocast.proto.items(isocast.proto.get(applied, "notes"))
+                    if choice.fix is .SplitVodTrack { .. } && s.demand.broadcast && !s.demand.vod {
+                        notes.push(isocast.proto.string("An archive track will be added at the next stream start"))
+                    }
+                    s.advice_x.next_undo += 1
+                    advice_push_undo(mut s, AdviceUndo {
+                        id: uid.clone(), key: key.clone(), label: choice.label.clone(), by,
+                        collection: s.book.collection.clone(), after_rev: s.ctl.revision, before_doc,
+                    })
+                },
+            }
+            advice_emit(s, mut out, "applied", key)
+            let rep = advice_report_json(mut s, actor, true, false)
+            isocast.proto.merge_patch(rep, isocast.proto.object([
+                ("applied", isocast.proto.value(true)),
+                ("key", isocast.proto.string(key)),
+                ("option", isocast.proto.value(opt_ix)),
+                ("label", isocast.proto.string(choice.label)),
+                ("undo_id", isocast.proto.string(uid)),
+                ("changes", changes),
+                ("notes", isocast.proto.array(notes)),
+            ]))
+        },
+        "advice_undo" => {
+            advice_require_writer(actor, method)?
+            advice_check_keys(method, p, ["id", "revision", "message"])?
+            let want_id = isocast.proto.get(p, "id")
+            if !want_id.is_null() && !want_id.is_str() { fail isocast.proto.invalid("advice_undo.id: expected a string") }
+            let msg_v = isocast.proto.get(p, "message")
+            if !msg_v.is_null() && ((msg_v.as_str() ?? fail isocast.proto.invalid("advice_undo.message: expected a string")).len() > 500) {
+                fail isocast.proto.invalid("advice_undo.message: maximum 500 bytes")
+            }
+            advice_check_rev(s, method, p)?
+            if s.book.settle != 0 { history_timer(mut s, true) }
+            if s.advice_x.undo.is_empty() { fail wrong_state("advice_undo: no advisor fix to undo") }
+            let .Some(top) = advice_top_undo(s)
+                else { fail wrong_state("advice_undo: setup changed since the fix was applied; use history_undo or history_restore") }
+            if want_id.as_str() is .Some(id) && !id.is_empty() && id != top.id {
+                fail wrong_state("advice_undo.id: '$id' is not the latest advisor fix (${top.id})")
+            }
+            let by = sanitize_author(scrub(s, caller_author(s, actor, .Null)))
+            if !(actor is .LocalPerson { .. }) && top.by != by {
+                fail isocast.proto.denied("advice_undo: restricted callers can only undo their own advisor fixes")
+            }
+            let notes: Vec<str> = []
+            if !top.projector_id.is_empty() {
+                if !(actor is .LocalPerson { .. }) { fail isocast.proto.denied("projectors: local viewer required") }
+                let _ = projectors(mut s, "projector_set_policy", isocast.proto.object([
+                    ("id", isocast.proto.string(top.projector_id)),
+                    ("keep_running_when_hidden", isocast.proto.value(top.prev_keep))]))?
+            } else {
+                // Keep live developer diagnostics (debug_set does not bump revision).
+                let restored = assigned(top.before_doc, "developer", isocast.proto.get(s.ctl.setup.raw, "developer"))
+                if advice_exposes_audio(s.ctl.setup.raw, restored, "") {
+                    fail isocast.proto.denied("advice_undo: cannot make a muted or unrouted audio source audible")
+                }
+                let next = preserve_hidden_for(s, actor, restored, false, mut notes)?
+                check_sources(mut s, actor, next, true)?
+                let checked = target_caller(s, actor, next)?
+                let _ = isocast.control.apply_saved(mut s.ctl, mut out, checked, next, false)?
+                s.advice_x.peaks = [AdvicePeak {}; 32]
+                advice_sync_awake(mut s)
+            }
+            if !s.advice_x.undo.is_empty() { let _ = s.advice_x.undo.try_remove(s.advice_x.undo.len() - 1) }
+            advice_emit(s, mut out, "undone", top.key)
+            let rep = advice_report_json(mut s, actor, true, false)
+            isocast.proto.merge_patch(rep, isocast.proto.object([
+                ("undone", isocast.proto.value(true)),
+                ("id", isocast.proto.string(top.id)),
+                ("key", isocast.proto.string(top.key)),
+                ("label", isocast.proto.string(top.label)),
+                ("notes", isocast.proto.value(notes)),
+            ]))
+        },
+        "advice_dismiss" => {
+            advice_require_writer(actor, method)?
+            advice_check_keys(method, p, ["key"])?
+            let key = isocast.proto.get(p, "key").as_str() ?? fail isocast.proto.invalid("advice_dismiss.key: expected a finding key")
+            if !advice_valid_key(key) { fail isocast.proto.invalid("advice_dismiss.key: invalid finding key") }
+            advice_load_dismissed(mut s)
+            let prev = s.advice_x.dismissed.clone()
+            let list = advice_dismissed_for(s)
+            if !list.contains(key) {
+                if list.len() >= ADVICE_MAX_DISMISSED { fail isocast.proto.invalid("advice_dismiss: at most 256 dismissed findings per collection") }
+                list.push(key.clone())
+                advice_set_dismissed(mut s, list)
+                if (try advice_save_dismissed(s)) is .Err(e) {
+                    s.advice_x.dismissed = prev
+                    fail e
+                }
+            }
+            advice_emit(s, mut out, "dismissed", key)
+            let rep = advice_report_json(mut s, actor, true, false)
+            assigned(rep, "dismissed_key", isocast.proto.string(key))
+        },
+        "advice_restore" => {
+            advice_require_writer(actor, method)?
+            advice_check_keys(method, p, ["key", "all"])?
+            let all = advice_check_bool(method, p, "all", false)?
+            let key_v = isocast.proto.get(p, "key")
+            let key = if key_v.is_null() { "" } else { key_v.as_str() ?? fail isocast.proto.invalid("advice_restore.key: expected a string") }
+            if !all && key.is_empty() { fail isocast.proto.invalid("advice_restore: supply key or all: true") }
+            advice_load_dismissed(mut s)
+            let prev = s.advice_x.dismissed.clone()
+            let list: Vec<str> = if all { [] } else { [k.clone() for k in advice_dismissed_for(s) if k != key] }
+            advice_set_dismissed(mut s, list)
+            if (try advice_save_dismissed(s)) is .Err(e) {
+                s.advice_x.dismissed = prev
+                fail e
+            }
+            advice_emit(s, mut out, "restored", if all { "*" } else { key })
+            advice_report_json(mut s, actor, true, false)
+        },
+        _ => fail unavailable("${req.method}: unavailable"),
+    }
+}
+
+priv fn advice_pump(mut s: Server, mut _io: reactor.Loop) needs { Host, std.sys.Fs, mediaio.Storage } {
+    if s.ctl.cover.on || !s.demand.running {
+        if s.advice_x.peak_version != 0 || s.advice_x.peak_epoch != 0 {
+            s.advice_x.peaks = [AdvicePeak {}; 32]
+            s.advice_x.peak_version = 0
+            s.advice_x.peak_epoch = 0
+        }
+    }
+    advice_sync_awake(mut s)
+    advice_pump_split(mut s)
+}
+
 // Milliseconds until the next pump is due, or -1.
-priv fn advice_wait(_s: Server) -> i32 { -1 }
-priv fn advice_status(_s: Server, mut _out: std.json.ObjectBuilder) { () }
+priv fn advice_wait(s: Server) -> i32 {
+    if advice_awake_want(s) != s.advice_x.awake_want { return 0 }
+    if s.advice_x.awake_pending { return ADVICE_AWAKE_POLL_MS.to_i32() }
+    if advice_split_ready(s) {
+        if s.advice_x.split_retry_ms == 0 && s.advice_x.split_last_ms == 0 { return 0 }
+        return 250
+    }
+    -1
+}
+
+priv fn advice_status(s: Server, mut out: std.json.ObjectBuilder) {
+    if s.advice_x.awake_active || !isocast.proto.get(s.ctl.setup.raw, "inhibit_sleep").is_null() {
+        out.push("sleep_inhibited", isocast.proto.value(s.advice_x.awake_active))
+    }
+}
+
+test "advice fields survive collection and profile split, and master limiter caps bus peak" {
+    let doc = isocast.proto.parse_json(r#"{"version":1,"name":"Main","canvas":{"width":640,"height":360,"fps":30},"inhibit_sleep":true,"audio":{"limiter_db":-1.0},"recording":{"folder":"/takes","split_bytes":3221225472,"program":{"audio":["tone"],"encoder":{"codec":"h264"}}},"sources":[{"id":"tone","kind":"tone"}],"scenes":[{"id":"main","items":[]}]}"#)?
+    let col = part(doc, false)
+    let prof = part(doc, true)
+    assert isocast.proto.get(col, "inhibit_sleep").is_null()
+    assert isocast.proto.flag(prof, "inhibit_sleep", false)
+    assert isocast.proto.get(isocast.proto.get(prof, "audio"), "limiter_db").as_f64() == .Some(-1.0)
+    assert isocast.proto.number(isocast.proto.get(prof, "recording"), "split_bytes", 0) == 3221225472u64
+    let joined = join_parts(col, prof)
+    assert isocast.proto.flag(joined, "inhibit_sleep", false)
+    assert isocast.proto.number(isocast.proto.get(joined, "recording"), "split_bytes", 0) == 3221225472u64
+    let setup = isocast.proto.from_setup(joined)?
+    let m = mixer(setup, [], 0)?
+    let hot = [2.0f32; 256]
+    m.graph.push_input(0, 1, 0.0, hot)?
+    m.graph.process(1, 0)
+    let .Some(bus) = m.graph.bus(0) else { assert false; return }
+    let cap = std.f64.pow(10.0, -1.0 / 20.0)
+    for sample in bus.samples { assert sample.abs().to_f64() <= cap + 1e-6 }
+    assert bus.samples[0] > 0.88f32
+}
+
+test "advice RPCs serve real findings, apply, undo with MCP ownership, and persist dismissals" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, reactor.Reactor.Disabled, ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        std.sys.Fs.make_dir_all("/book/history/objects")?
+        std.sys.Fs.make_dir_all("/takes")?
+        let raw = r#"{"version":1,"name":"Test","canvas":{"width":3840,"height":2160,"fps":60},"recording":{"folder":"/takes","program":{"enabled":true,"width":1920,"height":1080,"encoder":{"codec":"h264","rate_control":"cbr","bitrate_kbps":6000}}},"stream":{"service":"twitch","width":1920,"height":1080,"video_bitrate_kbps":9000,"keyframe_interval_seconds":4,"rate_control":"average"},"sources":[{"id":"bars","kind":"test_pattern"},{"id":"mic","kind":"mic"},{"id":"desk","kind":"system_audio"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}]}"#
+        let s = hotkeys_test_server(raw)?
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "mcp:agent" }
+        let rep = advice_rpc(mut s, mut io, mut out, person, isocast.proto.Request { method: "advice_list" })?
+        let keys = [isocast.proto.text(f, "key", "") for f in isocast.proto.items(isocast.proto.get(rep, "findings"))]
+        assert keys.contains("canvas.oversized@main")
+        assert keys.contains("encode.cbr_recording@program")
+        assert keys.contains("encode.exceeds_service_cap@main")
+        assert keys.contains("encode.keyint_mismatch@main")
+        assert keys.contains("encode.vbr_stream@main")
+        assert keys.contains("audio.missing_limiter@program")
+        assert keys.contains("audio.unrouted_mic@mic")
+        // MCP cannot add a mic to the mix (local person only).
+        assert (try advice_rpc(mut s, mut io, mut out, mcp, isocast.proto.Request {
+            method: "advice_apply", params: isocast.proto.object([("key", isocast.proto.string("audio.unrouted_mic@mic"))]) })) is .Err(_)
+        // Apply RouteMic as local person -> writes recording.program.audio, NOT audio_buses.
+        let r1 = advice_rpc(mut s, mut io, mut out, person, isocast.proto.Request {
+            method: "advice_apply", params: isocast.proto.object([("key", isocast.proto.string("audio.unrouted_mic@mic"))]) })?
+        assert isocast.proto.flag(r1, "applied", false)
+        assert isocast.proto.get(s.ctl.setup.raw, "audio_buses").is_null()
+        let pa = isocast.proto.strings(isocast.proto.get(isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "recording"), "program"), "audio"))
+        assert pa == ["mic"]
+        // MCP cannot undo a local person's fix.
+        assert (try advice_rpc(mut s, mut io, mut out, mcp, isocast.proto.Request { method: "advice_undo" })) is .Err(_)
+        // Local person can undo it.
+        let u1 = advice_rpc(mut s, mut io, mut out, person, isocast.proto.Request { method: "advice_undo" })?
+        assert isocast.proto.flag(u1, "undone", false)
+        let pa2 = isocast.proto.strings(isocast.proto.get(isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "recording"), "program"), "audio"))
+        assert pa2.is_empty()
+        // Dismiss and restore.
+        let d1 = advice_rpc(mut s, mut io, mut out, person, isocast.proto.Request {
+            method: "advice_dismiss", params: isocast.proto.object([("key", isocast.proto.string("audio.missing_limiter@program"))]) })?
+        assert isocast.proto.number(d1, "dismissed_count", 0) == 1
+        let dkeys = [isocast.proto.text(f, "key", "") for f in isocast.proto.items(isocast.proto.get(d1, "findings"))]
+        assert !dkeys.contains("audio.missing_limiter@program")
+        let rs = advice_rpc(mut s, mut io, mut out, person, isocast.proto.Request {
+            method: "advice_restore", params: isocast.proto.object([("all", isocast.proto.value(true))]) })?
+        assert isocast.proto.number(rs, "dismissed_count", 0) == 0
+        // Doctor omits suggestions (encode.cbr_recording is a Suggestion).
+        let dchecks = advice_doctor_checks(mut s, s.ctl.setup.clone(), true)
+        assert !(dchecks.any { c => isocast.proto.text(c, "name", "") == "Recording uses fixed bitrate" })
+    }
+}
+
+test "advice round 2 guards: B1-B6, N5 split threshold and interval, N7-N12" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, reactor.Reactor.Disabled, ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        std.sys.Fs.make_dir_all("/book/history/objects")?
+        std.sys.Fs.make_dir_all("/takes")?
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "mcp:agent" }
+        let peer = isocast.proto.Caller.RemotePeer { id: "r1", name: "peer", can_apply: true }
+        let plug_no = isocast.proto.Caller.Plugin { id: "p1", scopes: ["advice_apply", "advice_undo"] }
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+
+        // B1: monitor_only source must never be flipped to off by DisableMonitorLoop.
+        let b1_raw = r#"{"version":1,"name":"B1","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"enabled":true,"audio":["desk","tb"],"encoder":{"codec":"h264"}}},"sources":[{"id":"desk","kind":"system_audio"},{"id":"tb","kind":"mic","audio":{"monitor":"monitor_only"}}],"scenes":[{"id":"main","items":[]}]}"#
+        let s1 = hotkeys_test_server(b1_raw)?
+        let r1 = advice_rpc(mut s1, mut io, mut out, person, isocast.proto.Request { method: "advice_list" })?
+        let f1 = isocast.proto.items(isocast.proto.get(r1, "findings"))
+        let .Some(mi) = (f1.find_index { f => isocast.proto.text(f, "key", "") == "audio.monitor_feedback_loop@program" }) else { assert false; return }
+        assert !isocast.proto.flag(isocast.proto.items(isocast.proto.get(f1[mi], "fixes"))[0], "applicable", true)
+        assert (try advice_rpc(mut s1, mut io, mut out, person, isocast.proto.Request {
+            method: "advice_apply", params: isocast.proto.object([("key", isocast.proto.string("audio.monitor_feedback_loop@program"))]) })) is .Err(_)
+        // B2: monitor_only mic is also left alone by unrouted/muted rules.
+        assert !(f1.any { f => isocast.proto.text(f, "subject_id", "") == "tb" })
+
+        // B2: Add to mix on a muted unrouted mic routes WITHOUT unmuting.
+        let b2_raw = r#"{"version":1,"name":"B2","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"enabled":true,"encoder":{"codec":"h264"}}},"stream":{"service":"twitch","video_bitrate_kbps":2000},"sources":[{"id":"mic","kind":"mic","audio":{"muted":true}}],"scenes":[{"id":"main","items":[]}]}"#
+        let s2 = hotkeys_test_server(b2_raw)?
+        let _ = advice_rpc(mut s2, mut io, mut out, person, isocast.proto.Request {
+            method: "advice_apply", params: isocast.proto.object([("key", isocast.proto.string("audio.unrouted_mic@mic"))]) })?
+        assert s2.ctl.setup.sources[0].muted
+        // Unmute is a separate key and denied for MCP/remote.
+        assert (try advice_rpc(mut s2, mut io, mut out, mcp, isocast.proto.Request {
+            method: "advice_apply", params: isocast.proto.object([("key", isocast.proto.string("audio.muted_or_silent_mic@mic"))]) })) is .Err(_)
+        assert (try advice_rpc(mut s2, mut io, mut out, peer, isocast.proto.Request {
+            method: "advice_apply", params: isocast.proto.object([("key", isocast.proto.string("audio.muted_or_silent_mic@mic"))]) })) is .Err(_)
+        let _ = advice_rpc(mut s2, mut io, mut out, person, isocast.proto.Request {
+            method: "advice_apply", params: isocast.proto.object([("key", isocast.proto.string("audio.muted_or_silent_mic@mic"))]) })?
+        assert !s2.ctl.setup.sources[0].muted
+
+        // B3: projector policy via advice_apply/advice_undo is LocalPerson-only.
+        let b3_raw = r#"{"version":1,"name":"B3","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"enabled":true,"encoder":{"codec":"h264"}}},"sources":[{"id":"d1","kind":"display","display":"main"}],"scenes":[{"id":"main","items":[{"source":"d1"}]}]}"#
+        let s3 = hotkeys_test_server(b3_raw)?
+        s3.projectors.entries.push(isocast.proto.parse_json(r#"{"id":"projector-1","view":"program","canvas":"main","shown":false,"keep_running_when_hidden":false,"placement":{"fullscreen":true,"display":"main"}}"#)?)
+        for other in [mcp.clone(), peer.clone()] {
+            let er = try advice_rpc(mut s3, mut io, mut out, other, isocast.proto.Request {
+                method: "advice_apply", params: isocast.proto.object([("key", isocast.proto.string("proj.occluded_paused@projector-1"))]) })
+            assert er is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        }
+        let _ = advice_rpc(mut s3, mut io, mut out, person, isocast.proto.Request {
+            method: "advice_apply", params: isocast.proto.object([("key", isocast.proto.string("proj.occluded_paused@projector-1"))]) })?
+        assert (try advice_rpc(mut s3, mut io, mut out, peer, isocast.proto.Request { method: "advice_undo" })) is .Err(_)
+
+        // B4: is_install_method includes advice_apply and advice_undo.
+        assert is_install_method("advice_apply") && is_install_method("advice_undo")
+
+        // B5: merge refused when referenced by virtual_camera, hotkeys, or active cue; window "|" does not collide.
+        let b5_raw = r#"{"version":1,"name":"B5","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"enabled":true,"encoder":{"codec":"h264"}}},"virtual_camera":{"target":"source","source":"d2"},"sources":[{"id":"d1","kind":"display","display":"main"},{"id":"d2","kind":"display","display":"main"},{"id":"w1","kind":"window","app":"a|b","title":"c"},{"id":"w2","kind":"window","app":"a","title":"b|c"}],"scenes":[{"id":"main","items":[{"source":"d1"},{"source":"d2"},{"source":"w1"},{"source":"w2"}]}]}"#
+        let s5 = hotkeys_test_server(b5_raw)?
+        assert advice_merge_capture(s5, s5.ctl.setup, "d2", "d1") is .Err(_)
+        assert advice_merge_capture(s5, s5.ctl.setup, "w2", "w1") is .Err(_)
+        let snap5 = advice_snapshot(mut s5, s5.ctl.setup.clone(), true)
+        assert snap5.sources[2].capture_id != snap5.sources[3].capture_id
+
+        // B6: default-on inhibit_sleep makes advice_wait return 0 on transition in and out.
+        assert advice_wait(s3) == 0 || s3.advice_x.awake_want
+        s3.advice_x.awake_want = true
+        s3.projectors.entries.clear()
+        assert advice_wait(s3) == 0
+        s3.advice_x.awake_want = false
+        assert advice_wait(s3) == -1
+
+        // N5: 64 MiB min + index_bytes counted + 30 s cooldown check.
+        let n5_raw = r#"{"version":1,"name":"N5","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","split_bytes":67108864,"program":{"enabled":true,"encoder":{"codec":"h264"}}},"sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}]}"#
+        let s6 = hotkeys_test_server(n5_raw)?
+        assert advice_split_bytes(s6.ctl.setup) == 67108864u64
+        let st_out = isocast.control.handle_rpc(mut s6.ctl, person, isocast.proto.Request { method: "start" }, 0, 1000)
+        assert (st_out.effects.any { e => e is .StartRecording { .. } })
+        s6.ctl.rec_state = .Recording
+        s6.demand.record = true
+        s6.advice_x.awake_want = true
+        let sid = if s6.ctl.session is .Some(cs) { cs.manifest.session.clone() } else { "" }
+        s6.advice_x.committed_session = sid.clone()
+        s6.advice_x.committed_take = 1
+        s6.advice_x.committed_bytes = 67000000
+        s6.index_bytes = 50000
+        assert !advice_split_ready(s6)
+        s6.index_bytes = 200000
+        assert advice_split_ready(s6) && advice_wait(s6) == 0
+        // Cooldown prevents immediate re-split (Host.Disabled wall() is 0, so set split_last_ms = 1).
+        s6.advice_x.split_session = sid
+        s6.advice_x.split_take = 0
+        s6.advice_x.split_last_ms = 1
+        assert advice_wait(s6) == 250
+        advice_pump_split(mut s6)
+        assert s6.demand.split_at == 0
+
+        // N8: extra canvas named iso-cam routes iso-cam-program to canvas recording, not recording.iso.
+        let n8_raw = r#"{"version":1,"name":"N8","canvas":{"width":640,"height":360,"fps":30},"canvases":[{"id":"iso-cam","width":640,"height":360,"recording":{"enabled":true,"encoder":{"codec":"h264","rate_control":"cbr","bitrate_kbps":4000}}}],"recording":{"folder":"/takes","program":{"enabled":true,"encoder":{"codec":"h264"}}},"sources":[],"scenes":[{"id":"main","items":[]}]}"#
+        let s8 = isocast.proto.parse_setup(n8_raw)?
+        let p8 = advice_output_video_patch(s8, "iso-cam-program", isocast.advisor.Video { width: 640, height: 360, fps: isocast.advisor.Rate { num: 30 }, rate_control: .Quality }, 30)
+        assert p8 is .Ok(v8) && isocast.proto.get(v8, "canvases").is_array() && isocast.proto.get(v8, "recording").is_null()
+
+        // N9: DecoupleVodAndStream preserves HEVC on main SRT stream.
+        let n9_raw = r#"{"version":1,"name":"N9","canvas":{"width":1920,"height":1080,"fps":60},"recording":{"folder":"/takes","program":{"enabled":true,"encoder":{"codec":"h264","rate_control":"cbr","bitrate_kbps":6000}}},"stream":{"service":"custom","server":"srt://127.0.0.1:9000","codec":"hevc","video_bitrate_kbps":6000},"sources":[],"scenes":[{"id":"main","items":[]}]}"#
+        let s9 = hotkeys_test_server(n9_raw)?
+        let opt9 = isocast.advisor.FixOption { label: "Use 1080p quality", tradeoff: "", fix: .DecoupleVodAndStream {
+            canvas_id: "main", rec_output_id: "program", stream_output_id: "main",
+            rec_w: 1920, rec_h: 1080, rec_bit_depth: 8, rec_codec: .H264, rec_rc: .Quality,
+            stream_w: 1920, stream_h: 1080, stream_kbps: 6000, fps: isocast.advisor.Rate {}, stream_fps: isocast.advisor.Rate {},
+            recording_hardware: false, stream_hardware: false } }
+        assert advice_raw_plan(s9, s9.ctl.setup, opt9) is .Setup { doc, .. } &&
+            isocast.proto.text(isocast.proto.get(doc, "stream"), "codec", "") == "hevc"
+
+        // N10: plugin without apply grant is denied advice_apply.
+        assert (try advice_rpc(mut s2, mut io, mut out, plug_no, isocast.proto.Request {
+            method: "advice_apply", params: isocast.proto.object([("key", isocast.proto.string("audio.missing_limiter@program"))]) })) is .Err(_)
+
+        // N12: advice_undo preserves developer.enabled set by debug_set.
+        let _ = advice_rpc(mut s2, mut io, mut out, person, isocast.proto.Request {
+            method: "advice_apply", params: isocast.proto.object([("key", isocast.proto.string("audio.missing_limiter@program"))]) })?
+        s2.ctl.setup.raw = isocast.proto.merge_patch(s2.ctl.setup.raw, isocast.proto.parse_json(r#"{"developer":{"enabled":true}}"#)?)
+        let _ = advice_rpc(mut s2, mut io, mut out, person, isocast.proto.Request { method: "advice_undo" })?
+        assert isocast.proto.flag(isocast.proto.get(s2.ctl.setup.raw, "developer"), "enabled", false)
+    }
+}
+
+test "advice_pump_split backs off when writer is stalled before first split" {
+    let sim = std.sync.Shared.new_mutex(SimHostState {})
+    defer std.sync.Shared.release_mutex(move sim)
+    provide { std.sys.MemFs, mediaio.Sim, SimHost(move sim.share()), reactor.Reactor.Disabled, ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        std.sys.Fs.make_dir_all("/book/history/objects")?
+        std.sys.Fs.make_dir_all("/takes")?
+        let raw = r#"{"version":1,"name":"Stall","canvas":{"width":640,"height":360,"fps":60},"recording":{"folder":"/takes","split_bytes":67108864,"program":{"enabled":true,"encoder":{"codec":"h264"}}},"sources":[{"id":"bars","kind":"test_pattern"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}]}"#
+        let s = hotkeys_test_server(raw)?
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let st_out = isocast.control.handle_rpc(mut s.ctl, person, isocast.proto.Request { method: "start" }, 0, 1000)
+        assert (st_out.effects.any { e => e is .StartRecording { .. } })
+        s.ctl.rec_state = .Recording
+        s.demand.record = true
+        s.advice_x.awake_want = true
+        let sid = if s.ctl.session is .Some(cs) { cs.manifest.session.clone() } else { "" }
+        s.advice_x.committed_session = sid
+        s.advice_x.committed_take = 1
+        s.advice_x.committed_bytes = 67108864
+        s.progress_at = 100
+        sim.with_mutex { mut st => st.now_ms = 1000 }
+        // First auto-split is due while writer is 900 ms behind (pulse_limit is 300 ms at 60 fps).
+        assert s.advice_x.split_last_ms == 0 && s.advice_x.split_retry_ms == 0
+        assert advice_split_ready(s) && advice_wait(s) == 0
+        advice_pump_split(mut s)
+        assert s.demand.split_at == 0
+        assert s.advice_x.split_last_ms == 0
+        assert s.advice_x.split_retry_ms == 1250
+        assert advice_wait(s) == 250
+        // Still stalled after the backoff elapses: extends backoff instead of spinning.
+        sim.with_mutex { mut st => st.now_ms = 1300 }
+        advice_pump_split(mut s)
+        assert s.demand.split_at == 0
+        assert s.advice_x.split_retry_ms == 1550
+        assert advice_wait(s) == 250
+    }
+}

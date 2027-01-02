@@ -1,0 +1,3196 @@
+namespace isocastd_core
+
+// Per-canvas recursive audio routing, single-pass source filtering with
+// per-canvas gating, sticky share-or-own output lifetime, and per-destination
+// AAC bitrate encoding. Keeps audio.blood untouched while preserving
+// source-identity and graph-generation binding across all nine canvases.
+
+priv const MAX_CANVASES: u64 = 9
+priv const MAX_STREAM_AUDIO: u64 = 16
+priv const MAX_AUDIO_SESSIONS: u64 = 32
+
+@derive(Copy)
+priv struct CanvasAudio {
+    id_lo: u64 = 0,
+    id_hi: u64 = 0,
+    scene: u64 = 0,
+    graph_gen: u64 = 0,
+    active_mask: u32 = 0,
+    cover_safe_mask: u32 = 0,
+    on_air_mask: u32 = 0,
+    follow_main: bool = true,
+    shares_main: bool = true,
+    assigned: bool = false,
+}
+
+@derive(Copy)
+priv struct StreamAudioNeed {
+    canvas_idx: u8 = 0,
+    bitrate_kbps: u16 = 0,
+    vod: bool = false,
+    live: bool = false,
+}
+
+@derive(Copy)
+priv struct VoicePan {
+    id_lo: u64 = 0,
+    id_hi: u64 = 0,
+    left: f32 = 1.0,
+    right: f32 = 1.0,
+}
+
+@derive(Copy)
+priv struct VoiceLast {
+    id_lo: u64 = 0,
+    id_hi: u64 = 0,
+    sample: f32 = 0.0,
+}
+
+@derive(Copy)
+priv struct VoiceAudience {
+    id_lo: u64 = 0,
+    id_hi: u64 = 0,
+    safe_for: u16 = 0xffffu16,
+    wasm_epoch: u64 = 0,
+}
+
+@derive(Copy)
+priv struct StreamAacSlot {
+    session: u64 = 0,
+    enc_gen: u64 = 1,
+    clean_from: i64 = 0,
+    skip_le_pts: i64 = 0,
+    last_pts: i64 = 0,
+    kbps: u16 = 0,
+    owner: u8 = 0,
+    archive: bool = false,
+    has_skip: bool = false,
+    has_last: bool = false,
+}
+
+@derive(Copy)
+priv struct FailedStreamAac {
+    kbps: u16 = 0,
+    owner: u8 = 0,
+    archive: bool = false,
+}
+
+@derive(Copy)
+priv struct SplitSeed {
+    last_pts: i64 = 0,
+    kbps: u16 = 0,
+    has_last: bool = false,
+}
+
+// Dedicated post-filter summing and AAC framing state for one extra canvas.
+// Bound permanently to (canvas_idx, id_lo, id_hi) for the life of its output;
+// never reassigned to or merged with another canvas.
+priv struct CanvasMixOut {
+    canvas_idx: u8 = 0,
+    id_lo: u64 = 0,
+    id_hi: u64 = 0,
+    frame: audiograph.Framer,
+    frame_gen: u64 = 1,
+    epoch: u64 = 0,
+    tail: f32 = 0.0,
+    last: Vec<VoiceLast> = [],
+    rec_session: Option<u64> = .None,
+    rec_gen: u64 = 1,
+    rec_has_skip: bool = false,
+    rec_skip_le_pts: i64 = 0,
+    rec_failed: bool = false,
+    split_seeds: Vec<SplitSeed> = [],
+}
+
+priv struct StreamBusState {
+    shared_mask: u16 = 0,
+    owned_mask: u16 = 0,
+    join_from: [i64; 9] = [0; 9],
+    outs: Vec<CanvasMixOut> = [],
+    main_gen: u64 = 1,
+    next_gen: u64 = 2,
+    main_active: bool = false,
+    main_has_last: bool = false,
+    main_last_pts: i64 = 0,
+    aud: Vec<VoiceAudience> = [],
+}
+
+priv struct CanvasAudioBank {
+    main_stream_kbps: u16 = 160,
+    rec_kbps: u16 = 160,
+    pans: Vec<VoicePan> = [],
+    rec_shared_mask: u16 = 0,
+    rec_owned_mask: u16 = 0,
+    rec_failed_mask: u16 = 0,
+    reported_rec_take: u64 = 0,
+    reported_rec_owned: u16 = 0,
+    reported_rec_failed: u16 = 0,
+    rec_outs: Vec<CanvasMixOut> = [],
+    rec_aud: Vec<VoiceAudience> = [],
+    air: StreamBusState = StreamBusState {},
+    vod: StreamBusState = StreamBusState {},
+    stream_encs: Vec<StreamAacSlot> = [],
+    failed_stream_encs: Vec<FailedStreamAac> = [],
+    wasm_epoch: u64 = 0,
+    wasm_aud: Vec<(str, u16, u64)> = [],
+}
+
+@inline
+priv fn effective_aac_kbps(os: str, kbps: u64) -> u64 {
+    if os == "windows" { isocast.proto.nearest_windows_aac_kbps(kbps) } else { kbps }
+}
+
+@inline
+priv fn canvas_bit(ci: u64) -> u16 {
+    if ci < MAX_CANVASES { 1u16 << ci.to_u16() } else { 0u16 }
+}
+
+@inline
+priv fn clean_mix_sample(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() < 1e-18f32 { 0.0f32 } else { x.clamp(-64.0f32, 64.0f32) }
+}
+
+priv fn logical_canvas_ids(setup: isocast.proto.Setup) -> Vec<str> {
+    let out: Vec<str> = ["main"]
+    for c in setup.canvases {
+        if c.id.is_empty() || out.contains(c.id) { continue }
+        if out.len() >= MAX_CANVASES { break }
+        out.push(c.id.clone())
+    }
+    out
+}
+
+priv fn named_extra_canvas_count(setup: isocast.proto.Setup) -> u64 {
+    let seen: Vec<str> = []
+    for c in setup.canvases {
+        if c.id.is_empty() || c.id == "main" || seen.contains(c.id) { continue }
+        seen.push(c.id.clone())
+    }
+    seen.len()
+}
+
+/// Resolve a logical canvas id to `0..MAX_CANVASES`. Never falls back to `main`
+/// on an unknown or out-of-range canvas id.
+priv fn canvas_index_for(setup: isocast.proto.Setup, canvas_id: str) -> Option<u64> {
+    if canvas_id == "main" { return .Some(0u64) }
+    if canvas_id.is_empty() { return .None }
+    let ids = logical_canvas_ids(setup)
+    ids.find_index { id => id == canvas_id }
+}
+
+priv fn canvas_bit_for(setup: isocast.proto.Setup, canvas_id: str) -> u16 {
+    if canvas_index_for(setup, canvas_id) is .Some(idx) { canvas_bit(idx) } else { 0u16 }
+}
+
+priv fn canvas_bit_for_sink(d: Demand, source: str) -> u16 {
+    if source == "program" { return 1u16 }
+    if !source.ends_with("-program") || source.len() <= 8 { return 0u16 }
+    let cid = source[0..(source.len() - 8)]
+    let (lo, hi) = sound_id_digest(cid)
+    if lo == 0 && hi == 0 { return 0u16 }
+    let limit = std.num.min(d.canvas_count.to_u64(), MAX_CANVASES)
+    for ci in 0..limit {
+        let ca = d.canvas_audio[ci]
+        if ca.assigned && ca.id_lo == lo && ca.id_hi == hi {
+            return canvas_bit(ci)
+        }
+    }
+    0u16
+}
+
+/// Every canvas uses `recording.program.audio` as its source list.
+priv fn program_audio_list(setup: isocast.proto.Setup) -> Vec<str> {
+    let program = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program")
+    isocast.proto.strings(isocast.proto.get(program, "audio"))
+}
+
+/// Single source of truth for a canvas's uncovered scene across picture,
+/// audio, status, and output commands. Reads `c.canvas_scenes` for named
+/// independent canvases.
+priv fn canvas_shares_for(setup: isocast.proto.Setup, canvas_id: str, follow: bool, live_stinger: bool) -> bool {
+    if follow { isocast.proto.canvas_shares_main_audio_with(setup, canvas_id, live_stinger) }
+    else { isocast.proto.independent_canvas_shares_main_audio(setup, canvas_id, live_stinger) }
+}
+
+priv fn has_explicit_vertical_scene(c: isocast.control.Controller) -> bool {
+    isocast.control.chosen_canvas_scene(c, "vertical").is_some()
+}
+
+priv fn canvas_uncovered_scene(c: isocast.control.Controller, canvas_id: str) -> str {
+    isocast.control.canvas_scene_of(c, canvas_id)
+}
+
+priv fn compute_canvas_masks(setup: isocast.proto.Setup, raw_sources: [std.json.Value],
+    placed: [str], names: [str], scene_id: str, cover_scene: str, canvas_id: str,
+    covered: bool, cover_mute: bool) -> (u32, u32, u32) {
+    let shown = isocast.proto.visible_sources_on(setup, scene_id, canvas_id)
+    let cov_allowed: Vec<str> = if !cover_scene.is_empty() && (try isocast.proto.cover_media(setup)) is .Ok(v) { v } else { [] }
+    let cov_shown = if cov_allowed.is_empty() { [] } else { isocast.proto.visible_sources_on(setup, cover_scene, canvas_id) }
+    let slots = isocast.proto.audio_slot_indices(setup)
+    let active_mask = 0u32
+    let cover_mask = 0u32
+    let on_air_mask = 0u32
+    for k in 0..slots.len() {
+        if k >= isocast.proto.MAX_AUDIO_SLOTS { break }
+        let i = slots[k]
+        let src = setup.sources[i]
+        let routing = if i < raw_sources.len() { isocast.proto.get(raw_sources[i], "audio") } else { std.json.Value.Null }
+        let mode = isocast.proto.text(routing, "monitor", "off")
+        let enabled = if i < raw_sources.len() { isocast.proto.flag(raw_sources[i], "enabled", true) } else { true }
+        let follows = isocast.proto.flag(routing, "follow_scene", false)
+        let is_visible = shown.contains(src.id)
+        let on_air = !follows || is_visible
+        let cover_safe = false
+        if src.kind == "media" {
+            let is_placed = placed.any { id => id == src.id }
+            let media_restart = if i < raw_sources.len() { isocast.proto.flag(raw_sources[i], "restart_on_activate", true) } else { true }
+            cover_safe = cov_shown.contains(src.id) && cov_allowed.contains(src.id)
+            if covered {
+                on_air = on_air && cover_safe
+            } else if media_restart {
+                on_air = on_air && (is_visible || !is_placed)
+            }
+        } else if cover_blocks_kind(covered, cover_mute, src.kind) {
+            on_air = false
+        }
+        let active = enabled && mode != "monitor_only" && on_air && (names.any { id => id == src.id })
+        let bit = 1u32 << k.to_u32()
+        if active { active_mask |= bit }
+        if cover_safe { cover_mask |= bit }
+        if enabled && on_air { on_air_mask |= bit }
+    }
+    (active_mask, cover_mask, on_air_mask)
+}
+
+priv fn apply_main_sound_masks(mut d: Demand, setup: isocast.proto.Setup, raw_sources: [std.json.Value],
+    placed: [str], eff_scene: str, active_mask: u32, cover_safe_mask: u32, graph_gen: u64,
+    covered: bool, update_cover_safe: bool) {
+    let main_shown = isocast.proto.visible_sources_on(setup, eff_scene, "main")
+    let slots = isocast.proto.audio_slot_indices(setup)
+    for k in 0..slots.len() {
+        if k >= d.sounds.len() { break }
+        let i = slots[k]
+        let src = setup.sources[i]
+        if !sound_matches(d.sounds[k], src.id) || d.sounds[k].graph_gen != graph_gen {
+            if !update_cover_safe { d.sounds[k] = Sound {} }
+            continue
+        }
+        let bit = 1u32 << k.to_u32()
+        d.sounds[k].active = (active_mask & bit) != 0u32
+        if update_cover_safe { d.sounds[k].cover_safe = (cover_safe_mask & bit) != 0u32 }
+        let routing = if i < raw_sources.len() { isocast.proto.get(raw_sources[i], "audio") } else { std.json.Value.Null }
+        let mode = isocast.proto.text(routing, "monitor", "off")
+        let enabled = if i < raw_sources.len() { isocast.proto.flag(raw_sources[i], "enabled", true) } else { true }
+        let mon = enabled && !covered && (mode == "monitor_only" || mode == "monitor_and_output")
+        if src.kind == "media" {
+            let is_placed = placed.any { id => id == src.id }
+            let media_restart = if i < raw_sources.len() { isocast.proto.flag(raw_sources[i], "restart_on_activate", true) } else { true }
+            if media_restart { mon = mon && (main_shown.contains(src.id) || !is_placed) }
+        }
+        d.sounds[k].monitor = mon
+    }
+}
+
+/// Populate source-level and per-canvas sound controls using recursive
+/// placement, inherited visibility, and the exact scene each canvas renders.
+priv fn canvas_sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Vec<WasmSpec>) {
+    sound_controls(mut d, c, filters)
+    let setup = c.setup
+    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let placed = isocast.proto.placed_sources_anywhere(setup)
+    let cover_scene = isocast.proto.text(setup.cover, "scene", "")
+    let names = program_audio_list(setup)
+    let graph_gen = sound_graph_gen(setup)
+    let live_stinger = d.tr.kind == TR_STINGER
+    let ids = logical_canvas_ids(setup)
+    d.canvas_audio = [CanvasAudio {}; 9]
+    for ci in 0..ids.len() {
+        let cid = ids[ci]
+        let follow = ci == 0 || isocast.control.canvas_follows_main(setup, cid)
+        let shares = ci == 0 || canvas_shares_for(setup, cid, follow, live_stinger)
+        let uncovered = canvas_uncovered_scene(c, cid)
+        let scene_idx = setup.scenes.find_index { sc => sc.id == uncovered } ?? 0
+        let drawn_id = if scene_idx < setup.scenes.len() { setup.scenes[scene_idx].id } else { "" }
+        let eff_scene = if c.cover.on { cover_scene } else { drawn_id }
+        let (active_mask, cover_safe_mask, on_air_mask) = compute_canvas_masks(setup, raw_sources.view_of(),
+            placed.view_of(), names.view_of(), eff_scene, cover_scene, cid, c.cover.on, c.cover.mute)
+        let (id_lo, id_hi) = sound_id_digest(cid)
+        d.canvas_audio[ci] = CanvasAudio {
+            id_lo, id_hi, scene: scene_idx, graph_gen,
+            active_mask, cover_safe_mask, on_air_mask,
+            follow_main: follow, shares_main: shares,
+            assigned: (id_lo != 0 || id_hi != 0) && graph_gen != 0,
+        }
+        if cid == "vertical" { d.vertical = scene_idx }
+        if ci == 0 {
+            apply_main_sound_masks(mut d, setup, raw_sources.view_of(), placed.view_of(),
+                eff_scene, active_mask, cover_safe_mask, graph_gen, c.cover.on, true)
+        }
+    }
+    d.canvas_count = ids.len().to_u8()
+    resolve_audible_keys(mut d, setup, filters, c.cover.on)
+}
+
+/// Hold both the rendered scene index and audio masks of `main` and every
+/// `follow_main` canvas during a delayed uncovered scene cut, leaving
+/// independent canvases, source identities, graph generation, hotkey hold
+/// gains, and filter slots intact.
+priv fn retarget_canvas_sounds(mut d: Demand, setup: isocast.proto.Setup, scene_id: str, scene_idx: u64) {
+    if d.covered { return }
+    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let placed = isocast.proto.placed_sources_anywhere(setup)
+    let cover_scene = isocast.proto.text(setup.cover, "scene", "")
+    let names = program_audio_list(setup)
+    let graph_gen = sound_graph_gen(setup)
+    let ids = logical_canvas_ids(setup)
+    let limit = std.num.min(ids.len(), std.num.min(d.canvas_count.to_u64(), MAX_CANVASES))
+    for ci in 0..limit {
+        let ca = d.canvas_audio[ci]
+        if !ca.assigned || ca.graph_gen != graph_gen {
+            d.canvas_audio[ci] = CanvasAudio {}
+            continue
+        }
+        if ci != 0 && !ca.follow_main { continue }
+        let cid = ids[ci]
+        d.canvas_audio[ci].scene = scene_idx
+        if cid == "vertical" { d.vertical = scene_idx }
+        let (active_mask, cover_safe_mask, on_air_mask) = compute_canvas_masks(setup, raw_sources.view_of(),
+            placed.view_of(), names.view_of(), scene_id, cover_scene, cid, false, true)
+        d.canvas_audio[ci].active_mask = active_mask
+        d.canvas_audio[ci].on_air_mask = on_air_mask
+        if ci == 0 {
+            apply_main_sound_masks(mut d, setup, raw_sources.view_of(), placed.view_of(),
+                scene_id, active_mask, cover_safe_mask, graph_gen, false, false)
+        }
+    }
+    resolve_retarget_keys(mut d, setup, [])
+}
+
+/// After `hold_delayed_extra_scenes` holds any independent extra canvas's
+/// rendered scene on a delayed cut, recompute that canvas's audio masks so
+/// picture and audio stay on the exact same scene across all 9 canvases.
+priv fn sync_held_extra_canvas_sounds(mut d: Demand, setup: isocast.proto.Setup) -> bool {
+    if d.covered || d.extra_scene_count == 0 { return false }
+    let ids = logical_canvas_ids(setup)
+    let limit = std.num.min(ids.len(), std.num.min(d.canvas_count.to_u64(), MAX_CANVASES))
+    let graph_gen = sound_graph_gen(setup)
+    let needs_sync = for ci in 1..limit {
+        let ca = d.canvas_audio[ci]
+        if ca.assigned && ca.graph_gen == graph_gen && selected_canvas_scene(d, ids[ci]) != ca.scene {
+            break true
+        }
+    } else { false }
+    if !needs_sync { return false }
+    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let placed = isocast.proto.placed_sources_anywhere(setup)
+    let cover_scene = isocast.proto.text(setup.cover, "scene", "")
+    let names = program_audio_list(setup)
+    for ci in 1..limit {
+        let ca = d.canvas_audio[ci]
+        if !ca.assigned || ca.graph_gen != graph_gen { continue }
+        let cid = ids[ci]
+        let want = selected_canvas_scene(d, cid)
+        if want == ca.scene { continue }
+        d.canvas_audio[ci].scene = want
+        let sid = if want < setup.scenes.len() { setup.scenes[want].id } else { "" }
+        let (active_mask, _, on_air_mask) = compute_canvas_masks(setup, raw_sources.view_of(),
+            placed.view_of(), names.view_of(), sid, cover_scene, cid, false, true)
+        d.canvas_audio[ci].active_mask = active_mask
+        d.canvas_audio[ci].on_air_mask = on_air_mask
+    }
+    true
+}
+
+/// Produce a fail-closed Demand snapshot carrying `canvas_idx`'s active,
+/// cover_safe, and sidechain-key authorization on every identity-bound slot.
+priv fn canvas_demand(d: Demand, canvas_idx: u64) -> Demand {
+    let out = d.clone()
+    if canvas_idx >= MAX_CANVASES || canvas_idx >= d.canvas_count.to_u64() {
+        out.sounds = [Sound {}; 32]
+        return out
+    }
+    let ca = d.canvas_audio[canvas_idx]
+    if !ca.assigned || ca.graph_gen == 0 {
+        out.sounds = [Sound {}; 32]
+        return out
+    }
+    for j in 0u64..32 {
+        let ctl = out.sounds[j]
+        if ctl.assigned && ctl.graph_gen == ca.graph_gen {
+            let bit = 1u32 << j.to_u32()
+            out.sounds[j].active = (ca.active_mask & bit) != 0u32
+            out.sounds[j].cover_safe = (ca.cover_safe_mask & bit) != 0u32
+            out.sounds[j].key = ctl.key && !d.covered && (ca.on_air_mask & bit) != 0u32
+        } else {
+            out.sounds[j] = Sound {}
+        }
+    }
+    out
+}
+
+priv fn voice_key_targets(v: Voice, n: u64) -> u32 {
+    let mask = 0u32
+    for k in v.keys {
+        if k < n { mask |= 1u32 << k.to_u32() }
+    }
+    for ins in v.inserts {
+        match ins {
+            .Builtin { key: .Some(k), .. } => if k < n { mask |= 1u32 << k.to_u32() },
+            .Vst { key: .Some(k), .. } => if k < n { mask |= 1u32 << k.to_u32() },
+            _ => (),
+        }
+    }
+    for tap in v.guests {
+        if tap.key is .Some(k) && k < n { mask |= 1u32 << k.to_u32() }
+    }
+    mask
+}
+
+/// Compute per-voice public audience bitmasks and a `Demand` authorized
+/// strictly by the actually active output canvases in `canvases`.
+/// A sidechain key is enabled on a shared filter pass only when it is on air
+/// on every active canvas that hears any of its active consumers.
+priv fn compute_bus_routing(m: Mixer, d: Demand, canvases: u16, archive: bool,
+    include_monitor_keys: bool) -> (Demand, [u16; 32]) {
+    let out = d.clone()
+    out.sounds = [Sound {}; 32]
+    let direct_aud = [0u16; 32]
+    let on_air_aud = [0u16; 32]
+    let any_active = [false; 32]
+    let any_cover_safe = [false; 32]
+    let n = std.num.min(m.voices.len(), 32u64)
+    let climit = std.num.min(d.canvas_count.to_u64(), MAX_CANVASES)
+    for j in 0..n {
+        let ctl = voice_control(m, d, j)
+        if !ctl.assigned { continue }
+        let bit = 1u32 << j.to_u32()
+        for ci in 0..climit {
+            let cbit = canvas_bit(ci)
+            if (canvases & cbit) == 0u16 { continue }
+            let ca = d.canvas_audio[ci]
+            if !ca.assigned || ca.graph_gen != ctl.graph_gen { continue }
+            if (ca.on_air_mask & bit) != 0u32 { on_air_aud[j] |= cbit }
+            if (ca.active_mask & bit) != 0u32 {
+                any_active[j] = true
+                if (ca.cover_safe_mask & bit) != 0u32 { any_cover_safe[j] = true }
+                if ctl.gain != 0.0 && (!archive || ctl.vod) {
+                    direct_aud[j] |= cbit
+                }
+            }
+        }
+        let next = ctl
+        next.active = any_active[j]
+        next.cover_safe = any_cover_safe[j]
+        next.key = false
+        out.sounds[j] = next
+    }
+    let aud = direct_aud
+    if !d.covered {
+        let key_req = [0u16; 32]
+        let key_ok = [false; 32]
+        for k in 0..n {
+            key_ok[k] = voice_control(m, d, k).key
+        }
+        // Propagate consumer audiences along sidechain edges, then disable any
+        // key that is off air on at least one canvas hearing its consumer.
+        for _ in 0..n {
+            let changed = false
+            for u in 0..n {
+                let u_aud = direct_aud[u] | (if key_ok[u] { key_req[u] } else { 0u16 })
+                if u_aud == 0u16 { continue }
+                let deps = voice_key_targets(m.voices[u], n)
+                if deps == 0u32 { continue }
+                for k in 0..n {
+                    if !key_ok[k] || (deps & (1u32 << k.to_u32())) == 0u32 { continue }
+                    let merged = key_req[k] | u_aud
+                    if merged != key_req[k] { key_req[k] = merged; changed = true }
+                }
+            }
+            for k in 0..n {
+                if key_ok[k] && key_req[k] != 0u16 && (key_req[k] & (0xffffu16 ^ on_air_aud[k])) != 0u16 {
+                    key_ok[k] = false
+                    changed = true
+                }
+            }
+            if !changed { break }
+        }
+        // Recompute clean transitive audience using only surviving keys.
+        aud = direct_aud
+        let used = [false; 32]
+        for _ in 0..n {
+            let changed = false
+            for u in 0..n {
+                if aud[u] == 0u16 { continue }
+                let deps = voice_key_targets(m.voices[u], n)
+                if deps == 0u32 { continue }
+                for k in 0..n {
+                    if !key_ok[k] || (deps & (1u32 << k.to_u32())) == 0u32 { continue }
+                    if !used[k] { used[k] = true; changed = true }
+                    let merged = aud[k] | aud[u]
+                    if merged != aud[k] { aud[k] = merged; changed = true }
+                }
+            }
+            if !changed { break }
+        }
+        for k in 0..n {
+            if used[k] {
+                out.sounds[k].key = true
+            } else if include_monitor_keys && key_ok[k] && key_used(m, d, k, true, false) {
+                let main_ca = d.canvas_audio[0]
+                if main_ca.assigned && main_ca.graph_gen == out.sounds[k].graph_gen &&
+                    (main_ca.on_air_mask & (1u32 << k.to_u32())) != 0u32 {
+                    out.sounds[k].key = true
+                }
+            }
+        }
+    }
+    (out, aud)
+}
+
+priv fn active_output_demand(m: Mixer, d: Demand, canvases: u16, archive: bool,
+    include_monitor_keys: bool) -> Demand {
+    compute_bus_routing(m, d, canvases, archive, include_monitor_keys).0
+}
+
+/// Union of all draining and continuing public canvases that can read the
+/// shared public Wasm cache across a flush boundary.
+priv fn all_public_wasm_canvases(bank: CanvasAudioBank, previous: Demand, current: Demand) -> u16 {
+    realized_rec_mask(bank) |
+        active_stream_canvas_mask(previous, false) |
+        active_stream_canvas_mask(previous, true) |
+        active_stream_canvas_mask(current, false) |
+        active_stream_canvas_mask(current, true) |
+        (if previous.remote > 0 || current.remote > 0 { 1u16 } else { 0u16 })
+}
+
+/// Build a public-only Wasm flush demand for `drain_mask` whose shared
+/// sidechain keys are authorized only when every draining and continuing
+/// consumer in `all_pub_mask` permits them under both `flush_d` and `cur_d`.
+/// Private ISO demand is cleared here and flushed separately.
+priv fn shared_wasm_flush_demand(m: Mixer, flush_d: Demand, cur_d: Demand,
+    drain_mask: u16, all_pub_mask: u16) -> Demand {
+    let out = active_output_demand(m, flush_d, drain_mask, false, false)
+    let union_prev = active_output_demand(m, flush_d, all_pub_mask, false, false)
+    let union_cur = active_output_demand(m, cur_d, all_pub_mask, false, false)
+    let n = std.num.min(m.voices.len(), 32u64)
+    for k in 0..n {
+        out.sounds[k].key = out.sounds[k].key && union_prev.sounds[k].key && union_cur.sounds[k].key
+        out.sounds[k].isolated = false
+    }
+    out
+}
+
+/// Flush the recording bus's Wasm tail on stop, split, or pause, keeping the
+/// shared public cache flush (fenced against all draining and continuing
+/// consumers) separate from the private filtered-ISO flush.
+priv fn flush_rec_wasm(b: Bridge, setup: isocast.proto.Setup, previous: Demand, current: Demand,
+    flush_d: Demand, ports: Vec<Endpoint>, slot: i64, due: i64, fps: u32, tail_end: u64,
+    mut bank: CanvasAudioBank, mut pub_feed: Mixer, mut iso_feed: Mixer, mix: Mixer, air: Mixer)
+    needs { Host, reactor.Reactor } fails { Fault } {
+    let drain_mask = realized_rec_mask(bank)
+    if drain_mask != 0u16 {
+        let all_pub = all_public_wasm_canvases(bank, previous, current)
+        fence_wasm_canvas_privacy_at(b.wasm, mix, flush_d, all_pub, false, mut bank, samples(slot.to_u64(), fps).to_i64())
+        let rec_wd = shared_wasm_flush_demand(mix, flush_d, current, drain_mask, all_pub)
+        wasm_flush_to(b, setup, rec_wd, ports, slot, due, fps, true,
+            mix.origin + mix.cursor, mix.origin + tail_end, 0, 0, false,
+            mut pub_feed, mut iso_feed, mix, air)?
+    }
+    if mix.filtered {
+        wasm_flush_to(b, setup, flush_d, ports, slot, due, fps, true,
+            0, 0, mix.cursor, tail_end, true,
+            mut pub_feed, mut iso_feed, mix, air)?
+    }
+}
+
+/// True when `source_id` is currently routed and audible on `canvas_id`.
+priv fn canvas_routes_source(setup: isocast.proto.Setup, d: Demand, canvas_id: str, source_id: str) -> bool {
+    let .Some(ci) = canvas_index_for(setup, canvas_id) else { return false }
+    if ci >= d.canvas_count.to_u64() || ci >= MAX_CANVASES || !d.canvas_audio[ci].assigned { return false }
+    let ca = d.canvas_audio[ci]
+    let slots = isocast.proto.audio_slot_indices(setup)
+    for k in 0..slots.len() {
+        if k >= isocast.proto.MAX_AUDIO_SLOTS { break }
+        let src = setup.sources[slots[k]]
+        if src.id == source_id {
+            return sound_matches(d.sounds[k], source_id) &&
+                d.sounds[k].graph_gen == ca.graph_gen &&
+                ((ca.active_mask & (1u32 << k.to_u32())) != 0u32)
+        }
+    }
+    false
+}
+
+/// Remap per-canvas masks through `retained` slots after a failed live remix,
+/// preserving source-identity and graph-generation binding across all canvases.
+priv fn retained_canvas_controls(m: Mixer, slots: Vec<Option<u64>>, mut d: Demand, previous: Demand) {
+    let cur_sounds = d.sounds
+    let cur_ca = d.canvas_audio
+    d.sounds = retained_controls(m, slots, cur_sounds, previous.sounds)
+    let limit = std.num.min(d.canvas_count.to_u64(), MAX_CANVASES)
+    let vlimit = std.num.min(slots.len(), std.num.min(m.voices.len(), 32u64))
+    for ci in 0..limit {
+        let ca = cur_ca[ci]
+        if !ca.assigned { continue }
+        let next_active = 0u32
+        let next_cover = 0u32
+        let next_on_air = 0u32
+        for i in 0..vlimit {
+            if slots[i] is .Some(j) && j < 32 {
+                let ctl = cur_sounds[j]
+                if !sound_matches(ctl, m.voices[i].name) || ctl.graph_gen != ca.graph_gen { continue }
+                let old_bit = 1u32 << j.to_u32()
+                let new_bit = 1u32 << i.to_u32()
+                if (ca.active_mask & old_bit) != 0u32 { next_active |= new_bit }
+                if (ca.cover_safe_mask & old_bit) != 0u32 { next_cover |= new_bit }
+                if (ca.on_air_mask & old_bit) != 0u32 { next_on_air |= new_bit }
+            }
+        }
+        d.canvas_audio[ci].active_mask = next_active
+        d.canvas_audio[ci].cover_safe_mask = next_cover
+        d.canvas_audio[ci].on_air_mask = next_on_air
+        d.canvas_audio[ci].graph_gen = m.graph_gen
+    }
+}
+
+/// Align previous per-canvas masks onto `m`'s voice layout for stop, split,
+/// pause, and stream-stop flushes across live remixes.
+priv fn align_canvas_flush_demand(previous: Demand, current: Demand, m: Mixer, remixed: bool,
+    old_sigs: Vec<(str, str)>, retained: Vec<Option<u64>>) -> Demand {
+    let out = align_flush_demand(previous, current, m, remixed, old_sigs, retained)
+    let limit = std.num.min(previous.canvas_count.to_u64(), MAX_CANVASES)
+    let vlimit = std.num.min(m.voices.len(), 32u64)
+    for ci in 0..limit {
+        let prev_ca = previous.canvas_audio[ci]
+        if !prev_ca.assigned {
+            out.canvas_audio[ci] = CanvasAudio {}
+            continue
+        }
+        let next_active = 0u32
+        let next_cover = 0u32
+        let next_on_air = 0u32
+        for i in 0..vlimit {
+            let v = m.voices[i]
+            if v.name.is_empty() { continue }
+            if !retained.is_empty() {
+                if i >= retained.len() || retained[i].is_none() { continue }
+                if sound_matches(previous.sounds[i], v.name) && previous.sounds[i].graph_gen == m.graph_gen && prev_ca.graph_gen == m.graph_gen {
+                    let bit = 1u32 << i.to_u32()
+                    if (prev_ca.active_mask & bit) != 0u32 { next_active |= bit }
+                    if (prev_ca.cover_safe_mask & bit) != 0u32 { next_cover |= bit }
+                    if (prev_ca.on_air_mask & bit) != 0u32 { next_on_air |= bit }
+                }
+                continue
+            }
+            if !remixed {
+                if sound_matches(previous.sounds[i], v.name) && previous.sounds[i].graph_gen == m.graph_gen && prev_ca.graph_gen == m.graph_gen {
+                    let bit = 1u32 << i.to_u32()
+                    if (prev_ca.active_mask & bit) != 0u32 { next_active |= bit }
+                    if (prev_ca.cover_safe_mask & bit) != 0u32 { next_cover |= bit }
+                    if (prev_ca.on_air_mask & bit) != 0u32 { next_on_air |= bit }
+                }
+                continue
+            }
+            if !(old_sigs.any { row => row.0 == v.name && row.1 == v.source_sig }) { continue }
+            for p in 0u64..32 {
+                if !sound_matches(previous.sounds[p], v.name) || previous.sounds[p].graph_gen != prev_ca.graph_gen { continue }
+                let old_bit = 1u32 << p.to_u32()
+                let new_bit = 1u32 << i.to_u32()
+                if (prev_ca.active_mask & old_bit) != 0u32 { next_active |= new_bit }
+                if (prev_ca.cover_safe_mask & old_bit) != 0u32 { next_cover |= new_bit }
+                if (prev_ca.on_air_mask & old_bit) != 0u32 { next_on_air |= new_bit }
+                break
+            }
+        }
+        out.canvas_audio[ci].active_mask = next_active
+        out.canvas_audio[ci].cover_safe_mask = next_cover
+        out.canvas_audio[ci].on_air_mask = next_on_air
+        out.canvas_audio[ci].graph_gen = m.graph_gen
+    }
+    if cover_tightened(previous, current) {
+        apply_flush_cover_gate(mut out, current, m)
+    }
+    out
+}
+
+/// True when Cover engages, starts muting microphones, or enters a new covered
+/// epoch between `previous` and `current`.
+priv fn cover_tightened(previous: Demand, current: Demand) -> bool {
+    current.covered && (!previous.covered || (current.cover_mute && !previous.cover_mute) || current.epoch != previous.epoch)
+}
+
+/// Apply `current`'s public Cover gate to a pre-stop/pause/split flush demand
+/// so blocks captured after Cover cannot reach program or extra-canvas outputs,
+/// while leaving private ISO routing (`isolated`) intact.
+priv fn apply_flush_cover_gate(mut out: Demand, current: Demand, m: Mixer) {
+    out.covered = true
+    out.cover_mute = current.cover_mute
+    out.epoch = current.epoch
+    if current.edge > out.edge { out.edge = current.edge }
+    let vlimit = std.num.min(m.voices.len(), 32u64)
+    for i in 0..vlimit {
+        let v = m.voices[i]
+        if v.name.is_empty() { continue }
+        let cur_safe = if sound_matches(current.sounds[i], v.name) && current.sounds[i].graph_gen == m.graph_gen {
+            current.sounds[i].cover_safe
+        } else { false }
+        let safe = out.sounds[i].cover_safe && cur_safe
+        out.sounds[i].cover_safe = safe
+        out.sounds[i].monitor = false
+        let allowed = if v.media { safe } else { !cover_blocks_voice(out, v) }
+        if !allowed {
+            out.sounds[i].active = false
+            out.sounds[i].key = false
+        }
+    }
+    let climit = std.num.min(out.canvas_count.to_u64(), MAX_CANVASES)
+    let cur_climit = std.num.min(current.canvas_count.to_u64(), MAX_CANVASES)
+    for ci in 0..climit {
+        if !out.canvas_audio[ci].assigned { continue }
+        let cur_cov_mask = if ci < cur_climit && current.canvas_audio[ci].assigned && current.canvas_audio[ci].graph_gen == m.graph_gen {
+            current.canvas_audio[ci].cover_safe_mask
+        } else { 0u32 }
+        let cov_mask = out.canvas_audio[ci].cover_safe_mask & cur_cov_mask
+        let keep = 0u32
+        for i in 0..vlimit {
+            let v = m.voices[i]
+            if v.name.is_empty() { continue }
+            let bit = 1u32 << i.to_u32()
+            let allowed = if v.media { (cov_mask & bit) != 0u32 } else { !cover_blocks_voice(out, v) }
+            if allowed { keep |= bit }
+        }
+        out.canvas_audio[ci].cover_safe_mask = cov_mask
+        out.canvas_audio[ci].active_mask &= keep
+        out.canvas_audio[ci].on_air_mask &= keep
+    }
+}
+
+/// Update an active take's manifest if a live edit causes a previously shared
+/// extra canvas to split onto its own mix for the remainder of the take.
+priv fn sync_manifest_canvas_audio(mut s: Server) {
+    let .Some(session) = s.ctl.session.take() else { return }
+    for i in 0..session.manifest.files.len() {
+        let f = session.manifest.files[i]
+        if f.kind == "iso" || f.source == "program" || f.audio.len() != 1 || f.audio[0].source != "program" { continue }
+        if !f.source.ends_with("-program") || f.source.len() <= 8 { continue }
+        let cid = f.source[0..(f.source.len() - 8)]
+        if canvas_index_for(s.ctl.setup, cid) is .Some(ci) && ci < s.demand.canvas_count.to_u64() {
+            let ca = s.demand.canvas_audio[ci]
+            if ca.assigned && !ca.shares_main {
+                session.manifest.files[i].audio[0].source = f.source.clone()
+                s.dirty = true
+            }
+        }
+    }
+    s.ctl.session = .Some(session)
+}
+
+priv fn add_stream_audio_need(mut list: [StreamAudioNeed; 16], mut len: u8,
+    canvas_idx: u8, kbps: u16, vod: bool, live: bool) {
+    if kbps == 0 || canvas_idx.to_u64() >= MAX_CANVASES { return }
+    let n = len.to_u64()
+    for i in 0..n {
+        if list[i].canvas_idx == canvas_idx && list[i].bitrate_kbps == kbps {
+            list[i].vod = list[i].vod || vod
+            list[i].live = list[i].live || live
+            return
+        }
+    }
+    if n < MAX_STREAM_AUDIO {
+        list[n] = StreamAudioNeed { canvas_idx, bitrate_kbps: kbps, vod, live }
+        len += 1
+    }
+}
+
+/// Synchronize active `(canvas, effective_bitrate_kbps, vod, live)` streaming
+/// and replay consumers onto `s.demand` before publishing to the media thread.
+/// When the final live consumer stops, omit draining routes so the media thread
+/// flushes the held-back tail immediately; during a partial stop, keep draining
+/// routes listed until their transport completes so holdback catches up.
+priv fn sync_stream_audio_demand(mut s: Server) {
+    let list = [StreamAudioNeed {}; 16]
+    let len = 0u8
+    let keep_draining = s.demand.live || s.demand.replaying || s.demand.portrait_live
+    let active_bits = 0u16
+    for d in s.net.routes {
+        if d.done || d.audio_failed { continue }
+        let .Some(ci) = canvas_index_for(s.ctl.setup, d.canvas) else { continue }
+        active_bits |= canvas_bit(ci)
+        if !d.live || (d.stop && !keep_draining) { continue }
+        let kbps = effective_aac_kbps(s.cfg.os, d.spec.audio_bitrate_kbps).to_u16()
+        add_stream_audio_need(mut list, mut len, ci.to_u8(), kbps, d.vod, true)
+    }
+    if s.demand.replaying {
+        let kbps = effective_aac_kbps(s.cfg.os, s.ctl.setup.stream.audio_bitrate_kbps).to_u16()
+        add_stream_audio_need(mut list, mut len, 0u8, kbps, false, true)
+        active_bits |= 1u16
+    }
+    if s.portrait.is_some() && s.demand.portrait_live {
+        if portrait_stream(s.ctl.setup) is .Some(pst) {
+            if canvas_index_for(s.ctl.setup, "vertical") is .Some(ci) {
+                let kbps = effective_aac_kbps(s.cfg.os, pst.audio_bitrate_kbps).to_u16()
+                add_stream_audio_need(mut list, mut len, ci.to_u8(), kbps, false, true)
+                active_bits |= canvas_bit(ci)
+            }
+        }
+    }
+    if s.link.is_some() && s.demand.live {
+        let kbps = effective_aac_kbps(s.cfg.os, s.ctl.setup.stream.audio_bitrate_kbps).to_u16()
+        add_stream_audio_need(mut list, mut len, 0u8, kbps, s.demand.vod, true)
+        active_bits |= 1u16
+    }
+    // Latch owned stream canvases for accurate session-budget admission.
+    s.net.owned_canvases &= active_bits
+    let climit = std.num.min(s.demand.canvas_count.to_u64(), MAX_CANVASES)
+    for ci in 1..climit {
+        let bit = canvas_bit(ci)
+        if (active_bits & bit) != 0u16 {
+            let ca = s.demand.canvas_audio[ci]
+            if !ca.assigned || !ca.shares_main { s.net.owned_canvases |= bit }
+        }
+    }
+    // Reset per-take recording AAC ownership on take boundaries; sticky owned
+    // bits come only from media-confirmed RecAudioOwners notices (never from
+    // control-only edits, e.g. while paused).
+    if s.ctl.session.is_some() || s.demand.record {
+        let take = if s.ctl.session is .Some(sess) { sess.manifest.take_index } else { s.demand.take }
+        if take != s.net.rec_take {
+            s.net.rec_owned_canvases = 0
+            s.net.rec_failed_canvases = 0
+            s.net.rec_take = take
+        }
+    } else {
+        s.net.rec_owned_canvases = 0
+        s.net.rec_failed_canvases = 0
+        s.net.rec_take = 0
+    }
+    s.demand.stream_audio = list
+    s.demand.stream_audio_len = len
+}
+
+/// Fail only the stream routes whose extra AAC encoder could not be opened or
+/// failed at runtime, leaving any recording and unrelated streams running.
+priv fn fail_stream_audio_routes(mut s: Server, canvas_mask: u16, kbps: u16, archive: bool) {
+    let kind = if archive { "VOD archive" } else { "live" }
+    let msg = "Stream $kind AAC encoder at $kbps kb/s unavailable; affected destination stopped"
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(msg))]))
+    queue_events(mut s, out.events)
+    for d in mut s.net.routes {
+        if d.done { continue }
+        let eff = effective_aac_kbps(s.cfg.os, d.spec.audio_bitrate_kbps).to_u16()
+        if (d.canvas_bit & canvas_mask) == 0u16 || eff != kbps || (archive && !d.vod) { continue }
+        d.audio_failed = true
+        d.stop = true
+        d.state = "failed"
+        if d.up.take() is .Some(u) {
+            u.failed = true
+            d.up = .Some(u)
+        }
+    }
+    if !archive && s.portrait.is_some() {
+        let vbit = canvas_bit_for(s.ctl.setup, "vertical")
+        let vkbps = if portrait_stream(s.ctl.setup) is .Some(ps) { effective_aac_kbps(s.cfg.os, ps.audio_bitrate_kbps).to_u16() } else { 0u16 }
+        if (vbit & canvas_mask) != 0u16 && vkbps == kbps {
+            s.demand.portrait = false
+            s.demand.portrait_live = false
+            if s.portrait.take() is .Some(u) {
+                u.failed = true
+                s.portrait = .Some(u)
+            }
+        }
+    }
+    sync_stream_audio_demand(mut s)
+}
+
+/// Count `(video, audio)` encoder sessions needed for `setup` plus the active
+/// stream routes and optional `pending` routes being admitted.
+/// Counts only AAC sessions that will actually open (or are already sticky
+/// owned on the active recording/stream); if a later live edit or stinger
+/// splits a shared canvas when the backend is full, the isolated failure path
+/// retires or stops only that output.
+priv fn apply_rec_audio_owners(mut net: Network, cur_take: u64, take: u64, owned: u16, failed: u16) {
+    if take != cur_take { return }
+    if net.rec_take != take {
+        net.rec_owned_canvases = 0
+        net.rec_failed_canvases = 0
+        net.rec_take = take
+    }
+    net.rec_failed_canvases |= failed
+    net.rec_owned_canvases = owned & (0xffffu16 ^ net.rec_failed_canvases)
+}
+
+priv fn report_rec_audio_owners(b: Bridge, mut bank: CanvasAudioBank, take: u64) needs { reactor.Reactor } {
+    let live_owned = bank.rec_owned_mask & (0xffffu16 ^ bank.rec_failed_mask)
+    if bank.reported_rec_take != take || bank.reported_rec_owned != live_owned || bank.reported_rec_failed != bank.rec_failed_mask {
+        bank.reported_rec_take = take
+        bank.reported_rec_owned = live_owned
+        bank.reported_rec_failed = bank.rec_failed_mask
+        notice(b, .RecAudioOwners { take, owned: live_owned, failed: bank.rec_failed_mask })
+    }
+}
+
+priv fn count_encoder_sessions(setup: isocast.proto.Setup, os: str, active_monitors: u64,
+    recording: bool, streaming: bool, replaying: bool, owned_canvases: u16,
+    rec_owned_canvases: u16, rec_failed_canvases: u16, count_pending_rec: bool,
+    explicit_vertical: bool,
+    existing: [Publish], pending: [Publish], legacy_portrait: bool) -> (u64, u64) {
+    let video = 1u64
+    let raw_stream = isocast.proto.get(setup.raw, "stream")
+    let has_main_dest = false
+    let extra_main_video = 0u64
+    for row in setup.stream.destinations {
+        let spec = isocast.proto.stream(stream_row(raw_stream, row), setup.canvas)
+        if !spec.enabled { continue }
+        has_main_dest = true
+        if different_video(setup.stream, spec) { extra_main_video += 1 }
+    }
+    let live_stream = streaming || replaying || setup.stream.enabled || has_main_dest ||
+        isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "replay").is_object()
+    if live_stream { video += 1 }
+    video += extra_main_video
+    let iso = setup.recording.iso
+    let ids = isocast.proto.strings(isocast.proto.get(iso, "sources"))
+    let iso_on = isocast.proto.flag(iso, "enabled", false)
+    let has_source_iso = false
+    for src in setup.sources {
+        if isocast.control.audio_only(src.kind) { continue }
+        if src.iso || (iso_on && ids.contains(src.id)) {
+            video += 1
+            has_source_iso = true
+        }
+    }
+    let rec_extras = 0u64
+    for c in setup.canvases {
+        if c.id.is_empty() { continue }
+        if c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true) {
+            video += 1
+            let bit = canvas_bit_for(setup, c.id)
+            let follow = !(c.id == "vertical" && explicit_vertical) && isocast.proto.canvas_follow_main(setup, c.id)
+            if (rec_failed_canvases & bit) == 0u16 &&
+                ((rec_owned_canvases & bit) != 0u16 || (count_pending_rec && !canvas_shares_for(setup, c.id, follow, false))) {
+                rec_extras += 1
+            }
+        }
+        if c.stream.is_object() {
+            let dests = isocast.proto.items(isocast.proto.get(c.stream, "destinations"))
+            if isocast.proto.flag(c.stream, "enabled", true) || (dests.any { d => isocast.proto.flag(d, "enabled", true) }) {
+                video += 1
+            }
+        }
+    }
+    video += active_monitors
+    if visual_only(setup) { return (video, 0u64) }
+    let audio = 3u64 + (if has_source_iso { isocast.control.iso_inputs(setup).len() } else { 0u64 })
+    if recording { audio += rec_extras }
+    let main_kbps = effective_aac_kbps(os, setup.stream.audio_bitrate_kbps).to_u16()
+    let keys: Vec<(u8, bool, u16)> = []
+    for batch in [existing, pending] {
+        for r in batch {
+            if r.done || r.audio_failed { continue }
+            let .Some(ci) = canvas_index_for(setup, r.canvas) else { continue }
+            let follow = !(r.canvas == "vertical" && explicit_vertical) && isocast.proto.canvas_follow_main(setup, r.canvas)
+            let owned = ci > 0 && (((owned_canvases & canvas_bit(ci)) != 0u16) ||
+                !canvas_shares_for(setup, r.canvas, follow, false))
+            let owner = if owned { ci.to_u8() } else { 0u8 }
+            let kbps = effective_aac_kbps(os, r.spec.audio_bitrate_kbps).to_u16()
+            let live_key = (owner, false, kbps)
+            if !(owner == 0 && kbps == main_kbps) && !keys.contains(live_key) { keys.push(live_key) }
+            if r.vod {
+                let vod_key = (owner, true, kbps)
+                if !(owner == 0 && kbps == main_kbps) && !keys.contains(vod_key) { keys.push(vod_key) }
+            }
+        }
+    }
+    if legacy_portrait {
+        if portrait_stream(setup) is .Some(ps) && canvas_index_for(setup, "vertical") is .Some(ci) {
+            let vfollow = !explicit_vertical && isocast.proto.canvas_follow_main(setup, "vertical")
+            let owned = ((owned_canvases & canvas_bit(ci)) != 0u16) || !canvas_shares_for(setup, "vertical", vfollow, false)
+            let owner = if owned { ci.to_u8() } else { 0u8 }
+            let kbps = effective_aac_kbps(os, ps.audio_bitrate_kbps).to_u16()
+            let k = (owner, false, kbps)
+            if !(owner == 0 && kbps == main_kbps) && !keys.contains(k) { keys.push(k) }
+        }
+    }
+    (video, audio + keys.len())
+}
+
+priv fn check_stream_session_budget(s: Server, pending: [Publish], legacy_portrait: bool) fails { isocast.proto.RpcError } {
+    let active_monitors = 0u64
+    for m in s.demand.monitors { if m.viewers > 0 { active_monitors += 1 } }
+    let recording = s.ctl.session.is_some() || s.demand.record
+    let (video, audio) = count_encoder_sessions(s.ctl.setup, s.cfg.os, active_monitors,
+        recording, true, s.demand.replaying, s.net.owned_canvases,
+        s.net.rec_owned_canvases, s.net.rec_failed_canvases, !s.demand.paused,
+        has_explicit_vertical_scene(s.ctl),
+        s.net.routes.view_of(), pending, legacy_portrait || s.portrait.is_some())
+    if s.cfg.os == "windows" {
+        let total = video + audio
+        if total > MAX_ENCODER_SESSIONS {
+            fail wrong_state("stream: requires $total encoder sessions (maximum $MAX_ENCODER_SESSIONS on Windows); stop another output or share audio bitrates")
+        }
+    } else if audio > MAX_AUDIO_SESSIONS || video > MAX_ENCODER_SESSIONS {
+        fail wrong_state("stream: requires $video video and $audio audio encoder sessions (maximum $MAX_ENCODER_SESSIONS each); stop another output or share audio bitrates")
+    }
+}
+
+priv fn active_stream_canvas_mask(d: Demand, archive: bool) -> u16 {
+    let mask = 0u16
+    let n = std.num.min(d.stream_audio_len.to_u64(), MAX_STREAM_AUDIO)
+    for i in 0..n {
+        let entry = d.stream_audio[i]
+        if !entry.live || (archive && !entry.vod) { continue }
+        mask |= canvas_bit(entry.canvas_idx.to_u64())
+    }
+    mask
+}
+
+priv fn bitrates_for_mask(d: Demand, mask: u16, archive: bool) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if mask == 0u16 { return out }
+    let n = std.num.min(d.stream_audio_len.to_u64(), MAX_STREAM_AUDIO)
+    for i in 0..n {
+        let entry = d.stream_audio[i]
+        if !entry.live || (archive && !entry.vod) { continue }
+        if (mask & canvas_bit(entry.canvas_idx.to_u64())) == 0u16 { continue }
+        if !out.contains(entry.bitrate_kbps) { out.push(entry.bitrate_kbps) }
+    }
+    out
+}
+
+priv fn recorded_canvas_mask(setup: isocast.proto.Setup, views: Vec<View>) -> u16 {
+    let mask = if setup.recording.enabled { 1u16 } else { 0u16 }
+    for v in views {
+        if !v.stream && !v.monitor && !v.canvas.is_empty() {
+            mask |= canvas_bit_for(setup, v.canvas)
+        }
+    }
+    mask
+}
+
+/// Active recording canvases that have not failed or been retired.
+priv fn realized_rec_mask(bank: CanvasAudioBank) -> u16 {
+    let mask = (bank.rec_shared_mask | bank.rec_owned_mask) & (0xffffu16 ^ bank.rec_failed_mask)
+    for out in bank.rec_outs {
+        if out.rec_failed { mask &= 0xffffu16 ^ canvas_bit(out.canvas_idx.to_u64()) }
+    }
+    mask
+}
+
+/// Drop `bits` from tracked recording and Wasm audiences so a later reopened
+/// sink is always fenced as a new audience.
+priv fn revoke_canvas_audience(mut bank: CanvasAudioBank, bits: u16) {
+    if bits == 0u16 { return }
+    let keep = 0xffffu16 ^ bits
+    for row in mut bank.rec_aud { row.safe_for &= keep }
+    for row in mut bank.wasm_aud { row.1 &= keep }
+}
+
+priv fn sync_failed_rec_mask(mut bank: CanvasAudioBank) {
+    let newly_failed = 0u16
+    for out in bank.rec_outs {
+        if out.rec_failed {
+            let bit = canvas_bit(out.canvas_idx.to_u64())
+            if (bank.rec_failed_mask & bit) == 0u16 { newly_failed |= bit }
+        }
+    }
+    if newly_failed != 0u16 {
+        bank.rec_failed_mask |= newly_failed
+        revoke_canvas_audience(mut bank, newly_failed)
+    }
+}
+
+priv fn refresh_bank_pans(mut bank: CanvasAudioBank, setup: isocast.proto.Setup) fails { Fault } {
+    let law = pan_law(setup)?
+    let pans: Vec<VoicePan> = []
+    for si in isocast.proto.audio_slot_indices(setup) {
+        if pans.len() >= isocast.proto.MAX_AUDIO_SLOTS { break }
+        let src = setup.sources[si]
+        let (id_lo, id_hi) = sound_id_digest(src.id)
+        let (left, right) = audiograph.balance(law, src.pan.to_f32())
+        pans.push(VoicePan { id_lo, id_hi, left, right })
+    }
+    bank.pans = pans
+}
+
+priv fn remix_outs_tails(mut outs: Vec<CanvasMixOut>, m: Mixer) {
+    for out in mut outs {
+        let kept: Vec<VoiceLast> = []
+        for row in out.last {
+            if (m.voices.any { v => v.id_lo == row.id_lo && v.id_hi == row.id_hi }) {
+                kept.push(row)
+            } else {
+                out.tail += row.sample
+            }
+        }
+        out.last = kept
+    }
+}
+
+priv fn on_bank_remix(mut bank: CanvasAudioBank, setup: isocast.proto.Setup, mix: Mixer, air: Mixer, clean: Mixer, refresh: bool) fails { Fault } {
+    refresh_bank_pans(mut bank, setup)?
+    remix_outs_tails(mut bank.rec_outs, mix)
+    remix_outs_tails(mut bank.air.outs, air)
+    remix_outs_tails(mut bank.vod.outs, clean)
+    if refresh {
+        // Host.vst_close(6) closed all native VST helpers; keep builtin/denoise
+        // audience tracking intact because remix_with carries suppressors.
+        for v in mix.voices {
+            if (v.inserts.any { ins => ins is .Vst { .. } }) && v.suppressors.is_empty() && v.effects.is_empty() && v.guests.is_empty() && v.comp_latency == 0 {
+                bank.rec_aud.retain { a => !(a.id_lo == v.id_lo && a.id_hi == v.id_hi) }
+                bank.air.aud.retain { a => !(a.id_lo == v.id_lo && a.id_hi == v.id_hi) }
+                bank.vod.aud.retain { a => !(a.id_lo == v.id_lo && a.id_hi == v.id_hi) }
+            }
+        }
+    }
+}
+
+/// Fence shared Wasm filter history whenever a new output canvas gains access
+/// to a voice whose VM already processed samples for a narrower audience (or
+/// for private headphone monitoring alone).
+priv fn fence_wasm_canvas_privacy(bus: WasmBus, m: Mixer, d: Demand, pub_canvases: u16,
+    listening: bool, mut bank: CanvasAudioBank) {
+    fence_wasm_canvas_privacy_at(bus, m, d, pub_canvases, listening, mut bank, NO_CAPTURE_FLOOR)
+}
+
+priv fn raise_wasm_pub_floor(mut ms: WasmMediaState, j: u64, boundary_frame: i64) {
+    if boundary_frame != NO_CAPTURE_FLOOR && j < 32 {
+        ms.voices[j].pub_min_frame = std.num.max(ms.voices[j].pub_min_frame, boundary_frame)
+    }
+}
+
+priv fn fence_wasm_canvas_privacy_at(bus: WasmBus, m: Mixer, d: Demand, pub_canvases: u16,
+    listening: bool, mut bank: CanvasAudioBank, boundary_frame: i64) {
+    if !bus.has_specs.load(.Acquire) && bus.ready.load(.Acquire) == 0 { return }
+    if bank.wasm_epoch != d.epoch {
+        bank.wasm_aud.clear()
+        bank.wasm_epoch = d.epoch
+    }
+    let (_, auds) = compute_bus_routing(m, d, pub_canvases, false, false)
+    let n = std.num.min(m.voices.len(), 32u64)
+    let next_aud: Vec<(str, u16, u64)> = []
+    bus.media.with { mut ms =>
+        remap_wasm_voices_locked(mut ms, m)
+        for j in 0..n {
+            if m.voices[j].guests.is_empty() { continue }
+            let name = m.voices[j].name
+            if name.is_empty() { continue }
+            let cur_gen = ms.voices[j].priv_gen
+            let ctl = voice_control(m, d, j)
+            let aud = auds[j]
+            let mon_fed = listening && ctl.assigned && (ctl.monitor || (!d.covered && ctl.key && key_used(m, d, j, true, false)))
+            let prior = bank.wasm_aud.find_index { row => row.0 == name }
+            if prior is .Some(pi) {
+                let (_, safe_for, last_gen) = bank.wasm_aud[pi]
+                if cur_gen != last_gen {
+                    if aud != 0u16 {
+                        raise_wasm_pub_floor(mut ms, j, boundary_frame)
+                        next_aud.push((name.clone(), aud, cur_gen))
+                    } else if mon_fed {
+                        ms.voices[j].pub_min_frame = NO_CAPTURE_FLOOR
+                        next_aud.push((name.clone(), 0u16, cur_gen))
+                    }
+                } else if aud != 0u16 {
+                    if (aud & (0xffffu16 ^ safe_for)) != 0u16 {
+                        let bumped = next_wasm_priv_gen(mut ms)
+                        ms.voices[j].priv_gen = bumped
+                        ms.voices[j].was_mon_only = false
+                        ms.voices[j].was_non_direct = false
+                        ms.voices[j].pub_primed = false
+                        ms.voices[j].pub_audible = false
+                        invalidate_wasm_voice_caches(mut ms, m.voices[j])
+                        raise_wasm_pub_floor(mut ms, j, boundary_frame)
+                        next_aud.push((name.clone(), aud, bumped))
+                    } else {
+                        next_aud.push((name.clone(), safe_for & aud, cur_gen))
+                    }
+                } else if mon_fed {
+                    ms.voices[j].pub_min_frame = NO_CAPTURE_FLOOR
+                    next_aud.push((name.clone(), 0u16, cur_gen))
+                } else {
+                    next_aud.push((name.clone(), safe_for, cur_gen))
+                }
+            } else if aud != 0u16 {
+                if boundary_frame > 0 { raise_wasm_pub_floor(mut ms, j, boundary_frame) }
+                next_aud.push((name.clone(), aud, cur_gen))
+            } else if mon_fed {
+                ms.voices[j].pub_min_frame = NO_CAPTURE_FLOOR
+                next_aud.push((name.clone(), 0u16, cur_gen))
+            }
+        }
+    }
+    bank.wasm_aud = next_aud
+}
+
+/// Reset a voice's public stateful filters, Wasm public dry-delay lines, and
+/// public latency-alignment buffers without touching private ISO state.
+priv fn reset_voice_public_state(mut v: Voice, epoch: u64) {
+    for fx in mut v.effects { fx.reset() }
+    for sup in mut v.suppressors {
+        suppressor_reset(mut sup)
+        sup.epoch = epoch
+    }
+    for tap in mut v.guests {
+        tap.public.next_abs = .None
+        tap.public.head = 0
+        tap.public.epoch = 0
+        for x in mut tap.public.pcm { x = 0.0f32 }
+        tap.pub_wet_id = 0
+        tap.pub_wet_epoch = 0
+        tap.pub_fade = false
+    }
+    v.pub_align.next_abs = .None
+    v.pub_align.prime.clear()
+    v.pub_align.tail = audiograph.Block.silence()
+    v.pub_align.reset = true
+    v.pub_align.compensated = false
+}
+
+/// Reset all public builtin, suppression, Wasm-delay, and alignment state on a
+/// bus whenever its audience tracking is cleared.
+priv fn reset_bus_public_state(mut m: Mixer, mut tracked: Vec<VoiceAudience>, epoch: u64) {
+    for v in mut m.voices {
+        reset_voice_public_state(mut v, epoch)
+    }
+    m.tail = 0.0
+    m.mute.fades.clear()
+    tracked.clear()
+}
+
+priv fn snapshot_wasm_priv_gens(bus: WasmBus) -> [u64; 32] {
+    let gens = [0u64; 32]
+    if !bus.has_specs.load(.Acquire) && bus.ready.load(.Acquire) == 0 { return gens }
+    bus.media.with { mut ms =>
+        for j in 0u64..32 { gens[j] = ms.voices[j].priv_gen }
+    }
+    gens
+}
+
+/// Pure core of `fence_bus_filter_privacy`; returns true when the caller must
+/// close the bus's native VST helpers.
+priv fn fence_bus_filter_privacy_with(mut m: Mixer, mut tracked: Vec<VoiceAudience>,
+    auds: [u16; 32], wasm_gens: [u64; 32], epoch: u64) -> bool {
+    let n = std.num.min(m.voices.len(), 32u64)
+    let close_vst = false
+    for j in 0..n {
+        if m.voices[j].inserts.is_empty() && m.voices[j].guests.is_empty() { continue }
+        let aud = auds[j]
+        if aud == 0u16 { continue }
+        let lo = m.voices[j].id_lo
+        let hi = m.voices[j].id_hi
+        if lo == 0 && hi == 0 { continue }
+        let has_vst = m.voices[j].inserts.any { ins => ins is .Vst { .. } }
+        let has_wasm = !m.voices[j].guests.is_empty()
+        let stateful = has_vst || has_wasm || !m.voices[j].effects.is_empty() || !m.voices[j].suppressors.is_empty()
+        if !stateful { continue }
+        let cur_wep = if has_wasm { wasm_eff_epoch(epoch, wasm_gens[j]) } else { 0u64 }
+        if (tracked.find_index { row => row.id_lo == lo && row.id_hi == hi }) is .Some(ti) {
+            let safe_for = tracked[ti].safe_for
+            let expanded = (aud & (0xffffu16 ^ safe_for)) != 0u16
+            let gen_changed = has_wasm && tracked[ti].wasm_epoch != cur_wep
+            if expanded || gen_changed {
+                reset_voice_public_state(mut m.voices[j], epoch)
+                if expanded && has_vst { close_vst = true }
+                tracked[ti].safe_for = if expanded { aud } else { safe_for & aud }
+            } else {
+                tracked[ti].safe_for = safe_for & aud
+            }
+            tracked[ti].wasm_epoch = cur_wep
+        } else {
+            tracked.push(VoiceAudience { id_lo: lo, id_hi: hi, safe_for: aud, wasm_epoch: cur_wep })
+        }
+    }
+    if close_vst {
+        for j in 0..n {
+            if !(m.voices[j].inserts.any { ins => ins is .Vst { .. } }) { continue }
+            if !m.voices[j].effects.is_empty() || !m.voices[j].suppressors.is_empty() ||
+                !m.voices[j].guests.is_empty() || m.voices[j].comp_latency > 0 { continue }
+            let lo = m.voices[j].id_lo
+            let hi = m.voices[j].id_hi
+            if auds[j] == 0u16 {
+                tracked.retain { row => !(row.id_lo == lo && row.id_hi == hi) }
+            } else if (tracked.find_index { row => row.id_lo == lo && row.id_hi == hi }) is .Some(ti) {
+                tracked[ti].safe_for = auds[j]
+            }
+        }
+    }
+    close_vst
+}
+
+/// Fence per-bus stateful filters (builtin dynamics/EQ, noise suppression, Wasm
+/// public alignment/delay state, and native VST helpers) whenever a voice's
+/// active canvas audience on `bus` expands or its effective Wasm public
+/// generation changes.
+priv fn fence_bus_filter_privacy(wasm: WasmBus, mut m: Mixer, mut tracked: Vec<VoiceAudience>,
+    auds: [u16; 32], bus: u32, epoch: u64) needs { Host } {
+    let gens = snapshot_wasm_priv_gens(wasm)
+    if fence_bus_filter_privacy_with(mut m, mut tracked, auds, gens, epoch) {
+        let latched: Vec<u32> = []
+        for s in 0u32..16 {
+            if Host.vst_latched(s, bus) { latched.push(s) }
+        }
+        Host.vst_close(bus)
+        clear_vst_privacy_bus(mut m)
+        for s in latched { Host.vst_retire(s, bus) }
+    }
+}
+
+priv fn new_aligned_framer(cursor: u64, gen: u64) -> audiograph.Framer fails { Fault } {
+    let rate = mediatime.Rate.new(48000, 1) ?? fail fault("AAC clock")
+    let aligned = (cursor / 1024) * 1024
+    let f = audiograph.Framer.new(1024, rate, (aligned * 2940).to_i64(), gen) ?? fail fault("AAC framer")
+    let silence = audiograph.Block.silence()
+    let pos = aligned
+    while pos + 128 <= cursor {
+        let _ = f.push(gen, (pos * 2940).to_i64(), silence) ?? fail fault("AAC framer align")
+        pos += 128
+    }
+    f
+}
+
+priv fn align_existing_framer(mut f: audiograph.Framer, cursor: u64, gen: u64) fails { Fault } {
+    let aligned = (cursor / 1024) * 1024
+    f.reset((aligned * 2940).to_i64(), gen) ?? fail fault("AAC framer reset")
+    let silence = audiograph.Block.silence()
+    let pos = aligned
+    while pos + 128 <= cursor {
+        let _ = f.push(gen, (pos * 2940).to_i64(), silence) ?? fail fault("AAC framer align")
+        pos += 128
+    }
+}
+
+priv fn open_extra_aac(mut extra_aac: Vec<Option<codec.AudioSession>>, kbps: u16)
+    -> Result<u64, codec.Error> needs { Codecs, codec.AudioEncoder } {
+    let opened = try audio_session(kbps.to_u64())
+    let session = match move opened {
+        .Ok(s) => move s,
+        .Err(e) => return .Err(e),
+    }
+    for i in 0..extra_aac.len() {
+        if extra_aac[i].is_none() {
+            if std.mem.replace(mut extra_aac[i], .Some(move session)) is .Some(old) {
+                codec.AudioEncoder.close(move old)
+            }
+            return .Ok(i)
+        }
+    }
+    let idx = extra_aac.len()
+    extra_aac.push_linear(.Some(move session))
+    .Ok(idx)
+}
+
+priv fn close_extra_aac(mut extra_aac: Vec<Option<codec.AudioSession>>, idx: u64) needs { codec.AudioEncoder } {
+    if idx < extra_aac.len() {
+        if extra_aac[idx].take() is .Some(enc) { codec.AudioEncoder.close(move enc) }
+    }
+}
+
+priv fn close_all_extra_aac(move extra_aac: Vec<Option<codec.AudioSession>>) needs { codec.AudioEncoder } {
+    Vec.drain_with(move extra_aac) { move entry =>
+        if move entry is .Some(enc) { codec.AudioEncoder.close(move enc) }
+    }
+}
+
+priv fn drain_discard_aac(mut session: codec.AudioSession) needs { codec.AudioEncoder, Codecs } {
+    if (try codec.AudioEncoder.flush(mut session)).is_err() { return }
+    loop {
+        match try codec.AudioEncoder.poll(mut session) {
+            .Ok(.Some(pkt)) => Codecs.release_audio_packet(pkt.token),
+            _ => break,
+        }
+    }
+}
+
+priv fn canvas_send_audio_packet(b: Bridge, mut route: Router, p: frame.PacketDesc,
+    disk: bool, archive: bool, canvas_mask: u16, kbps: u16, pts_shift: i64, gen: u64)
+    needs { Host, reactor.Reactor, Codecs } fails { Fault } {
+    if canvas_mask == 0u16 {
+        Codecs.release_audio_packet(p.token)
+        return
+    }
+    let item = Sample {
+        track: 0u32, slot: gen, monitor: false, token: p.token, len: p.len,
+        pts: p.pts + pts_shift,
+        epoch: p.epoch, key: p.kind is .Key, config: p.kind is .Config,
+        audio: true, output: 0, archive, portrait: false,
+        audio_canvas_mask: canvas_mask, audio_bitrate_kbps: kbps,
+    }
+    let _ = route.audio.insert(p.token)
+    if !disk {
+        if route.wire_audio < WIRE_AUDIO_LIMIT && b.wire.try_send(item).is_ok() {
+            route.wire_audio += 1
+            reactor.Reactor.signal(b.wake) ?? ()
+            return
+        }
+        if !item.config {
+            if archive { let _ = b.archive_audio_drops.fetch_add(1, .AcqRel) }
+            else { let _ = b.stream_audio_drops.fetch_add(1, .AcqRel) }
+        }
+        route.lost += 1
+        recycle(mut route, p.token, true)
+        return
+    }
+    let start = Host.mark()
+    let _ = b.queued.fetch_add(1, .AcqRel)
+    let sent = enqueue_write(b, .Data(item))
+    Host.span(6, start)
+    if sent { return }
+    let _ = b.queued.fetch_sub(1, .AcqRel)
+    recycle(mut route, p.token, false)
+    fail fault("recording writer queue full")
+}
+
+priv fn filter_join_mask(mask: u16, join_from: [i64; 9], pts: i64) -> u16 {
+    let out = mask
+    for ci in 0..MAX_CANVASES {
+        let bit = canvas_bit(ci)
+        if (out & bit) != 0u16 && join_from[ci] != 0 && pts < join_from[ci] {
+            out &= 0xffffu16 ^ bit
+        }
+    }
+    out
+}
+
+priv fn poll_stream_aac(b: Bridge, mut route: Router, mut session: codec.AudioSession,
+    archive: bool, canvas_mask: u16, join_from: [i64; 9], use_join: bool, kbps: u16,
+    clean_from: i64, has_skip: bool, skip_le_pts: i64, pts_shift: i64, epoch: u64, gen: u64,
+    mut has_last: bool, mut last_pts: i64) -> bool
+    needs { Host, codec.AudioEncoder, reactor.Reactor, Codecs } {
+    loop {
+        let res = try codec.AudioEncoder.poll(mut session)
+        let .Ok(item) = res else { return false }
+        let .Some(p) = item else { return true }
+        if p.kind is .Config { Codecs.release_audio_packet(p.token); continue }
+        if (clean_from != 0 && p.pts < clean_from) || (has_skip && p.pts <= skip_le_pts) {
+            Codecs.release_audio_packet(p.token)
+            continue
+        }
+        let eff_mask = if use_join { filter_join_mask(canvas_mask, join_from, p.pts) } else { canvas_mask }
+        has_last = true
+        last_pts = p.pts
+        p.epoch = epoch
+        if (try canvas_send_audio_packet(b, mut route, p, false, archive, eff_mask, kbps, pts_shift, gen)).is_err() {
+            return false
+        }
+    }
+}
+
+priv fn poll_rec_aac(b: Bridge, mut route: Router, mut session: codec.AudioSession,
+    canvas_mask: u16, has_skip: bool, skip_le_pts: i64, epoch: u64, gen: u64, track_main: bool) -> bool
+    needs { Host, codec.AudioEncoder, reactor.Reactor, Codecs } fails { Fault } {
+    loop {
+        let res = try codec.AudioEncoder.poll(mut session)
+        let .Ok(item) = res else { return false }
+        let .Some(p) = item else { return true }
+        if p.kind is .Config { Codecs.release_audio_packet(p.token); continue }
+        if has_skip && p.pts <= skip_le_pts {
+            Codecs.release_audio_packet(p.token)
+            continue
+        }
+        if track_main {
+            route.main_rec_emitted += 1
+            route.main_rec_has_last = true
+            route.main_rec_last_pts = p.pts
+        }
+        p.epoch = epoch
+        canvas_send_audio_packet(b, mut route, p, true, false, canvas_mask, 0u16, 0i64, gen)?
+    }
+}
+
+priv fn canvas_has_cover_safe(m: Mixer, d: Demand, ci: u64) -> bool {
+    if ci >= MAX_CANVASES || ci >= d.canvas_count.to_u64() { return false }
+    let ca = d.canvas_audio[ci]
+    if !ca.assigned || ca.graph_gen == 0 { return false }
+    let n = std.num.min(m.voices.len(), 32u64)
+    for j in 0..n {
+        let ctl = voice_control(m, d, j)
+        let bit = 1u32 << j.to_u32()
+        if ctl.assigned && ctl.graph_gen == ca.graph_gen &&
+            (ca.active_mask & bit) != 0u32 && (ca.cover_safe_mask & bit) != 0u32 {
+            return true
+        }
+    }
+    false
+}
+
+@inline
+priv fn canvas_voice_allowed(m: Mixer, d: Demand, ci: u64, j: u64, archive: bool, at: i64) -> bool {
+    if ci >= MAX_CANVASES || ci >= d.canvas_count.to_u64() || j >= 32 || j >= m.voices.len() { return false }
+    let ca = d.canvas_audio[ci]
+    if !ca.assigned || ca.graph_gen == 0 { return false }
+    let ctl = voice_control(m, d, j)
+    if !ctl.assigned || ctl.graph_gen != ca.graph_gen || ctl.gain == 0.0 || (archive && !ctl.vod) { return false }
+    if !m.voices[j].audible { return false }
+    let bit = 1u32 << j.to_u32()
+    if (ca.active_mask & bit) == 0u32 { return false }
+    let past = at >= m.floor && at - ctl.offset >= m.floor
+    (ca.cover_safe_mask & bit) != 0u32 || past
+}
+
+priv fn pan_for_voice(pans: [VoicePan], lo: u64, hi: u64) -> (f32, f32) {
+    for p in pans {
+        if p.id_lo == lo && p.id_hi == hi { return (p.left, p.right) }
+    }
+    (1.0f32, 1.0f32)
+}
+
+priv fn set_voice_last(mut rows: Vec<VoiceLast>, lo: u64, hi: u64, sample: f32) {
+    if lo == 0 && hi == 0 { return }
+    for i in 0..rows.len() {
+        if rows[i].id_lo == lo && rows[i].id_hi == hi {
+            rows[i].sample = sample
+            return
+        }
+    }
+    if rows.len() < 32 { rows.push(VoiceLast { id_lo: lo, id_hi: hi, sample }) }
+}
+
+priv fn sum_owned_canvas_block(m: Mixer, d: Demand, pans: [VoicePan], wet: [audiograph.Block],
+    mut out: CanvasMixOut, archive: bool, at: i64, has_stinger: bool, stinger: audiograph.Block) -> audiograph.Block {
+    let mixed = audiograph.Block.silence()
+    let ci = out.canvas_idx.to_u64()
+    if d.covered { out.tail = 0.0 }
+    if ci < MAX_CANVASES && ci < d.canvas_count.to_u64() {
+        let ca = d.canvas_audio[ci]
+        if ca.assigned && ca.id_lo == out.id_lo && ca.id_hi == out.id_hi {
+            let n = std.num.min(m.voices.len(), wet.len())
+            for j in 0..n {
+                let lo = m.voices[j].id_lo
+                let hi = m.voices[j].id_hi
+                if !canvas_voice_allowed(m, d, ci, j, archive, at) {
+                    set_voice_last(mut out.last, lo, hi, 0.0f32)
+                    continue
+                }
+                let (pl, pr) = pan_for_voice(pans, lo, hi)
+                let src = wet[j]
+                for i in 0u64..128 {
+                    mixed.samples[i] += clean_mix_sample(src.samples[i] * pl)
+                    mixed.samples[128 + i] += clean_mix_sample(src.samples[128 + i] * pr)
+                }
+                set_voice_last(mut out.last, lo, hi, src.samples[127])
+            }
+            if out.tail != 0.0f32 {
+                let tail = out.tail
+                for i in 0u64..128 {
+                    let fade = tail * (1.0f32 - (i + 1).to_f32() / 128.0f32)
+                    mixed.samples[i] += fade
+                    mixed.samples[128 + i] += fade
+                }
+                out.tail = 0.0f32
+            }
+            for s in mut mixed.samples { s = clean_mix_sample(s) }
+            if has_stinger && !d.covered && ca.follow_main {
+                for i in 0u64..256 { mixed.samples[i] += stinger.samples[i] }
+            }
+            return mixed
+        }
+    }
+    out.tail = 0.0f32
+    mixed
+}
+
+priv fn block_is_audible(blk: audiograph.Block) -> bool {
+    for sample in blk.samples {
+        if sample > 0.0001f32 || sample < -0.0001f32 { return true }
+    }
+    false
+}
+
+/// Process each source's filters once for a single 128-sample quantum of `m`,
+/// returning the post-fader blocks and applying main's gated mix to `m.graph`.
+priv fn filter_quantum_once(b: Bridge, mut m: Mixer, bus_d: Demand, d: Demand,
+    ports: Vec<Endpoint>, bus: u32, disk: bool, archive: bool, running: bool,
+    end_limit: Option<u64>) -> (Vec<audiograph.Block>, audiograph.Block, bool, audiograph.Block)
+    needs { Host, reactor.Reactor } fails { Fault } {
+    if disk { for tr in mut m.isos { tr.block = audiograph.Block.silence() } }
+    source_blocks_until(mut m, bus_d, ports, running, disk, false, archive, end_limit)?
+    let at = m.cursor.to_i64()
+    let wet: Vec<audiograph.Block> = []
+    if d.covered { m.tail = 0.0 }
+    for j in 0..m.voices.len() {
+        if disk && voice_control(m, bus_d, j).isolated {
+            let raw = if m.filtered { inserts(b, mut m, j, bus_d, 5) } else { m.voices[j].iso_raw.clone() }
+            for tr in mut m.isos { if tr.id == m.voices[j].name { tr.block = raw.clone() } }
+        }
+        let blk = mix_block(b, mut m, j, bus_d, bus)
+        if attack_ready(m, bus_d, j) {
+            for i in 0u64..128 {
+                let t = (i + 1).to_f32() / 128.0f32
+                blk.samples[i] *= t
+                blk.samples[128 + i] *= t
+            }
+            m.voices[j].attack = false
+        }
+        let main_blk = if canvas_voice_allowed(m, d, 0, j, archive, at) { blk.clone() } else { audiograph.Block.silence() }
+        if j == 0 && m.tail != 0.0 {
+            for i in 0u64..128 {
+                let fade = m.tail * (1.0f32 - (i + 1).to_f32() / 128.0f32)
+                main_blk.samples[i] += fade
+                main_blk.samples[128 + i] += fade
+            }
+            m.tail = 0.0
+        }
+        m.voices[j].last = main_blk.samples[127]
+        m.graph.push_input(j.to_u16(), d.epoch, m.cursor.to_f64(), main_blk.samples) ?? fail fault("audio input")
+        wet.push(move blk)
+    }
+    m.graph.process(d.epoch, 0)
+    let main_mixed = m.graph.bus(0) ?? fail fault("program bus")
+    let stinger = audiograph.Block.silence()
+    let has_stinger = !d.covered && m.stinger_cur.is_some()
+    if has_stinger {
+        mix_stinger_cues(m, mut stinger)
+        for i in 0u64..256 { main_mixed.samples[i] += stinger.samples[i] }
+    }
+    (wet, main_mixed, has_stinger, stinger)
+}
+
+// --- Recording bus (mix, bus 0) ---
+
+priv fn retire_canvas_sink(b: Bridge, mut s: Sink, take: u64, index: u64)
+    needs { Host, mediaio.Storage, reactor.Reactor } {
+    if s.sealed { return }
+    if (try drain_video_queued(mut s, false)).is_err() {
+        s.mux.video_queued = std.VecDeque.new<PendingVideo>()
+    }
+    // Discard queued video frames that have no covering AAC after encoder failure.
+    s.mux.video_queued = std.VecDeque.new<PendingVideo>()
+    if s.mux.frames > 0 {
+        let need = samples(s.mux.frames, s.format.fps) + s.mux.delay
+        let avail = s.mux.samples + available(s.mux) * 1024
+        if avail >= need {
+            if (try finalize_sink(mut s)).is_err() { s.mux.ops.clear(); s.mux.payload.clear() }
+        }
+        if s.file.take() is .Some(fd) { mediaio.Storage.close(move fd) ?? () }
+    }
+    s.sealed = true
+    for q in mut s.mux.queued { q = std.VecDeque.new<Vec<u8>>() }
+    notice(b, .Retired { take, index, row: counts(s), reason: 4 })
+}
+
+priv fn fail_rec_out(b: Bridge, mut extra_aac: Vec<Option<codec.AudioSession>>,
+    mut out: CanvasMixOut, why: str) needs { Host, codec.AudioEncoder, reactor.Reactor } {
+    if out.rec_session is .Some(sess) {
+        close_extra_aac(mut extra_aac, sess)
+        out.rec_session = .None
+    }
+    if !out.rec_failed {
+        out.rec_failed = true
+        notice(b, warn_notice("Extra canvas recording audio stopped: $why"))
+        let _ = enqueue_write(b, .RetireCanvas { canvas_bit: canvas_bit(out.canvas_idx.to_u64()) })
+    }
+}
+
+priv fn submit_rec_out_chunk(b: Bridge, mut route: Router, mut extra_aac: Vec<Option<codec.AudioSession>>,
+    mut out: CanvasMixOut, pcm: [f32], pts: i64, epoch: u64)
+    needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor } fails { Fault } {
+    if out.rec_failed { return }
+    let .Some(sess) = out.rec_session else { return }
+    let .Some(enc) = extra_aac[sess].take() else {
+        fail_rec_out(b, mut extra_aac, mut out, "AAC session missing")
+        return
+    }
+    let sub = try Codecs.submit_pcm(mut enc, pcm, 1024, 2, pts, out.rec_gen)
+    if sub is .Err(e) {
+        codec.AudioEncoder.close(move enc)
+        out.rec_session = .None
+        fail_rec_out(b, mut extra_aac, mut out, "AAC submit: $e")
+        return
+    }
+    let polled = try poll_rec_aac(b, mut route, mut enc, canvas_bit(out.canvas_idx.to_u64()),
+        out.rec_has_skip, out.rec_skip_le_pts, epoch, out.rec_gen, false)
+    match move polled {
+        .Err(err) => {
+            codec.AudioEncoder.close(move enc)
+            out.rec_session = .None
+            fail err.clone()
+        },
+        .Ok(false) => {
+            codec.AudioEncoder.close(move enc)
+            out.rec_session = .None
+            fail_rec_out(b, mut extra_aac, mut out, "AAC poll failed")
+        },
+        .Ok(true) => {
+            if std.mem.replace(mut extra_aac[sess], .Some(move enc)) is .Some(old) {
+                codec.AudioEncoder.close(move old)
+            }
+        },
+    }
+}
+
+priv fn reset_rec_bank(mut bank: CanvasAudioBank, mut m: Mixer, mut route: Router,
+    mut extra_aac: Vec<Option<codec.AudioSession>>, clear_aud: bool, epoch: u64) needs { codec.AudioEncoder } {
+    sync_failed_rec_mask(mut bank)
+    let failed = bank.rec_failed_mask
+    if failed != 0u16 { revoke_canvas_audience(mut bank, failed) }
+    for out in mut bank.rec_outs {
+        if out.rec_session is .Some(sess) {
+            close_extra_aac(mut extra_aac, sess)
+            out.rec_session = .None
+        }
+    }
+    bank.rec_outs.clear()
+    bank.rec_shared_mask = 0
+    bank.rec_owned_mask = 0
+    bank.rec_failed_mask = 0
+    bank.reported_rec_take = 0
+    bank.reported_rec_owned = 0
+    bank.reported_rec_failed = 0
+    route.main_rec_emitted = 0
+    route.main_rec_has_last = false
+    route.main_rec_last_pts = 0
+    if clear_aud { reset_bus_public_state(mut m, mut bank.rec_aud, epoch) }
+}
+
+priv fn reconcile_rec_membership(b: Bridge, mut route: Router, mut bank: CanvasAudioBank,
+    mut extra_aac: Vec<Option<codec.AudioSession>>, setup: isocast.proto.Setup,
+    views: Vec<View>, d: Demand, mix: Mixer)
+    needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor } fails { Fault } {
+    let wanted = recorded_canvas_mask(setup, views)
+    let climit = std.num.min(d.canvas_count.to_u64(), MAX_CANVASES)
+    for ci in 0..MAX_CANVASES {
+        let bit = canvas_bit(ci)
+        if (wanted & bit) == 0u16 { continue }
+        if ci == 0 {
+            bank.rec_shared_mask |= 1u16
+            continue
+        }
+        let ca = if ci < climit { d.canvas_audio[ci] } else { CanvasAudio {} }
+        if (bank.rec_owned_mask & bit) != 0u16 {
+            // Once owned for a take, never merge back or reassign to another canvas.
+            if (bank.rec_outs.find_index { o => o.canvas_idx.to_u64() == ci }) is .Some(oi) {
+                if bank.rec_outs[oi].id_lo != ca.id_lo || bank.rec_outs[oi].id_hi != ca.id_hi {
+                    fail_rec_out(b, mut extra_aac, mut bank.rec_outs[oi], "canvas identity changed")
+                }
+            }
+            continue
+        }
+        let was_shared = (bank.rec_shared_mask & bit) != 0u16
+        if ca.assigned && ca.shares_main {
+            bank.rec_shared_mask |= bit
+            continue
+        }
+        // Either starting divergent at frame 0 or splitting off mid-take from main.
+        bank.rec_shared_mask &= 0xffffu16 ^ bit
+        bank.rec_owned_mask |= bit
+        // Reuse a session carried across a take split when identity matches.
+        if !was_shared && (bank.rec_outs.find_index { o => o.canvas_idx.to_u64() == ci }) is .Some(oi) {
+            if bank.rec_outs[oi].id_lo == ca.id_lo && bank.rec_outs[oi].id_hi == ca.id_hi &&
+                !bank.rec_outs[oi].rec_failed && bank.rec_outs[oi].rec_session.is_some() {
+                continue
+            }
+            if bank.rec_outs[oi].rec_session is .Some(old_s) { close_extra_aac(mut extra_aac, old_s) }
+            let _ = bank.rec_outs.try_remove(oi)
+        }
+        let frame = new_aligned_framer(mix.cursor, 1u64)?
+        let out = CanvasMixOut {
+            canvas_idx: ci.to_u8(), id_lo: ca.id_lo, id_hi: ca.id_hi,
+            frame, frame_gen: 1, epoch: d.epoch, rec_gen: 1,
+            rec_has_skip: was_shared && route.main_rec_has_last,
+            rec_skip_le_pts: if was_shared { route.main_rec_last_pts } else { 0i64 },
+        }
+        match open_extra_aac(mut extra_aac, bank.rec_kbps) {
+            .Ok(sess) => {
+                out.rec_session = .Some(sess)
+                // If the shared encoder had buffered chunks not yet emitted before
+                // the split, pad with silent chunks so the sink's sample count stays exact.
+                let aligned_chunks = mix.cursor / 1024
+                if was_shared && route.main_rec_emitted < aligned_chunks {
+                    let zeros = Vec.filled(2048, 0.0f32)
+                    for k in route.main_rec_emitted..aligned_chunks {
+                        submit_rec_out_chunk(b, mut route, mut extra_aac, mut out,
+                            zeros.view_of(), (k * 1024 * 2940).to_i64(), d.epoch)?
+                    }
+                }
+            },
+            .Err(e) => fail_rec_out(b, mut extra_aac, mut out, "AAC open: $e"),
+        }
+        bank.rec_outs.push(move out)
+    }
+    sync_failed_rec_mask(mut bank)
+    report_rec_audio_owners(b, mut bank, d.take)
+}
+
+priv fn encode_rec_bus(b: Bridge, mut route: Router, mut m: Mixer,
+    mut aac: Vec<codec.AudioSession>, mut extra_aac: Vec<Option<codec.AudioSession>>,
+    mut bank: CanvasAudioBank, mut shm: ipc.Region, ports: Vec<Endpoint>,
+    d: Demand, end: u64, drain: bool, final: bool, keep_for_split: bool, next_d: Demand)
+    needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor, ipc.Shm } fails { Fault } {
+    sync_failed_rec_mask(mut bank)
+    let active_mask = realized_rec_mask(bank)
+    if m.epoch != d.epoch { reset_bus_public_state(mut m, mut bank.rec_aud, d.epoch) }
+    let (bus_d, auds) = compute_bus_routing(m, d, active_mask, false, false)
+    fence_bus_filter_privacy(b.wasm, mut m, mut bank.rec_aud, auds, 0u32, d.epoch)
+    // Fast path when every recorded canvas shares main (no owned extra outputs).
+    if bank.rec_owned_mask == 0u16 {
+        route.main_rec_mask = bank.rec_shared_mask & (0xffffu16 ^ bank.rec_failed_mask)
+        let main_d = if route.main_rec_mask != 0u16 {
+            let md = canvas_demand(d, 0)
+            for k in 0u64..32 { md.sounds[k].key = md.sounds[k].key && bus_d.sounds[k].key }
+            md
+        } else { bus_d }
+        audio_to_mode(b, mut route, mut m, mut aac, mut shm, ports, main_d, PROGRAM, end, drain, final)?
+        if final { reset_rec_bank(mut bank, mut m, mut route, mut extra_aac, !keep_for_split, d.epoch) }
+        return
+    }
+    mute_gate_sync(b, mut m, bus_d)
+    if m.epoch != d.epoch {
+        let safe = canvas_has_cover_safe(m, d, 0)
+        if !safe || m.cursor.to_i64() > m.floor { m.frame.silence_pending() }
+        m.tail = 0.0
+        m.epoch = d.epoch
+        clear_stinger_cues(mut m)
+        retire_private_vsts(mut m, 0u32, d.epoch)
+    }
+    for out in mut bank.rec_outs {
+        if out.epoch != d.epoch {
+            let safe = canvas_has_cover_safe(m, d, out.canvas_idx.to_u64())
+            if !safe || m.cursor.to_i64() > m.floor { out.frame.silence_pending() }
+            out.tail = 0.0
+            out.last.clear()
+            out.epoch = d.epoch
+        }
+    }
+    let target = audio_target(m, bus_d, ports, PROGRAM, end, drain, final)
+    let end_limit: Option<u64> = if final || drain { .Some(end) } else { .None }
+    while m.cursor < target {
+        let at = m.cursor.to_i64()
+        let (wet, main_mixed, has_stinger, stinger) = filter_quantum_once(
+            b, mut m, bus_d, d, ports, 0u32, true, false, m.cursor < end, end_limit)?
+        if bank.rec_shared_mask != 0u16 {
+            if !m.audible && block_is_audible(main_mixed) { m.audible = true }
+            let chunks = m.frame.push(m.generation, at * 2940, main_mixed) ?? fail fault("AAC framing")
+            for chunk in chunks {
+                Codecs.submit_pcm(mut aac[0], chunk.samples, 1024, 2, chunk.pts, m.generation) catch { e => fail fault("AAC submit: $e") }
+                if !poll_rec_aac(b, mut route, mut aac[0], bank.rec_shared_mask, false, 0, d.epoch, m.generation, true)? {
+                    fail fault("AAC poll")
+                }
+            }
+        }
+        for oi in 0..bank.rec_outs.len() {
+            if bank.rec_outs[oi].rec_failed { continue }
+            let c_mixed = sum_owned_canvas_block(m, d, bank.pans.view_of(), wet.view_of(),
+                mut bank.rec_outs[oi], false, at, has_stinger, stinger)
+            if bank.rec_shared_mask == 0u16 && !m.audible && block_is_audible(c_mixed) { m.audible = true }
+            let gen = bank.rec_outs[oi].frame_gen
+            let chunks = bank.rec_outs[oi].frame.push(gen, at * 2940, c_mixed) ?? fail fault("AAC framing")
+            for chunk in chunks {
+                submit_rec_out_chunk(b, mut route, mut extra_aac, mut bank.rec_outs[oi],
+                    chunk.samples, chunk.pts, d.epoch)?
+            }
+        }
+        for k in 0..m.isos.len() {
+            let block = m.isos[k].block.clone()
+            submit_iso_audio(b, mut route, mut aac[3 + k], mut m.isos[k], block, m.cursor, m.generation, ISO_AUDIO + k, d.epoch)?
+        }
+        m.cursor += 128
+        advance_stinger_cues(mut m)
+    }
+    sync_failed_rec_mask(mut bank)
+    report_rec_audio_owners(b, mut bank, d.take)
+    if drain && !final { clear_align(mut m) }
+    let n = audiograph.encode_shm_frame(m.graph.snapshot(), mut m.bytes) ?? fail fault("meter encoding")
+    ipc.Shm.publish(mut shm, d.epoch, m.bytes[0..n]) ?? fail fault("meter publish")
+    if final {
+        if bank.rec_shared_mask != 0u16 {
+            codec.AudioEncoder.flush(mut aac[0]) ?? fail fault("AAC drain")
+            if !poll_rec_aac(b, mut route, mut aac[0], bank.rec_shared_mask, false, 0, d.epoch, m.generation, true)? {
+                fail fault("AAC poll")
+            }
+        }
+        for oi in 0..bank.rec_outs.len() {
+            if bank.rec_outs[oi].rec_failed { continue }
+            let .Some(sess) = bank.rec_outs[oi].rec_session else { continue }
+            let .Some(enc) = extra_aac[sess].take() else { continue }
+            let flushed = (try codec.AudioEncoder.flush(mut enc)).is_ok()
+            if !flushed {
+                codec.AudioEncoder.close(move enc)
+                bank.rec_outs[oi].rec_session = .None
+                fail_rec_out(b, mut extra_aac, mut bank.rec_outs[oi], "AAC drain failed")
+                continue
+            }
+            let polled = try poll_rec_aac(b, mut route, mut enc, canvas_bit(bank.rec_outs[oi].canvas_idx.to_u64()),
+                bank.rec_outs[oi].rec_has_skip, bank.rec_outs[oi].rec_skip_le_pts, d.epoch, bank.rec_outs[oi].rec_gen, false)
+            match move polled {
+                .Err(err) => {
+                    codec.AudioEncoder.close(move enc)
+                    bank.rec_outs[oi].rec_session = .None
+                    fail err.clone()
+                },
+                .Ok(false) => {
+                    codec.AudioEncoder.close(move enc)
+                    bank.rec_outs[oi].rec_session = .None
+                    fail_rec_out(b, mut extra_aac, mut bank.rec_outs[oi], "AAC drain failed")
+                },
+                .Ok(true) => {
+                    if std.mem.replace(mut extra_aac[sess], .Some(move enc)) is .Some(old) {
+                        codec.AudioEncoder.close(move old)
+                    }
+                },
+            }
+        }
+        for k in 0..m.isos.len() {
+            codec.AudioEncoder.flush(mut aac[3 + k]) ?? fail fault("ISO AAC drain")
+            audio_out(b, mut route, mut aac[3 + k], ISO_AUDIO + k, d.epoch, m.generation)?
+            m.isos[k].frame.reset(0, m.generation + 1) ?? fail fault("reset ISO audio clock")
+        }
+        m.generation += 1
+        m.public_from = 0
+        m.cursor = 0
+        for v in mut m.voices { v.active = false }
+        clear_stinger_cues(mut m)
+        clear_align(mut m)
+        m.frame.reset(0, m.generation) ?? fail fault("reset audio clock")
+        sync_failed_rec_mask(mut bank)
+        if keep_for_split {
+            let failed = bank.rec_failed_mask
+            if failed != 0u16 { revoke_canvas_audience(mut bank, failed) }
+            let old_outs = std.mem.replace(mut bank.rec_outs, [])
+            let kept: Vec<CanvasMixOut> = []
+            let nlimit = std.num.min(next_d.canvas_count.to_u64(), MAX_CANVASES)
+            for out in move old_outs {
+                let ci = out.canvas_idx.to_u64()
+                let still_owned = !out.rec_failed && out.rec_session.is_some() && ci < nlimit &&
+                    next_d.canvas_audio[ci].assigned && !next_d.canvas_audio[ci].shares_main &&
+                    next_d.canvas_audio[ci].id_lo == out.id_lo && next_d.canvas_audio[ci].id_hi == out.id_hi
+                if still_owned {
+                    out.frame_gen += 1
+                    out.rec_gen += 1
+                    out.rec_has_skip = false
+                    out.rec_skip_le_pts = 0
+                    out.frame.reset(0, out.frame_gen) ?? fail fault("reset canvas audio clock")
+                    kept.push(move out)
+                } else if out.rec_session is .Some(sess) {
+                    close_extra_aac(mut extra_aac, sess)
+                }
+            }
+            bank.rec_outs = kept
+            bank.rec_shared_mask = 0
+            bank.rec_owned_mask = 0
+            bank.rec_failed_mask = 0
+            route.main_rec_emitted = 0
+            route.main_rec_has_last = false
+            route.main_rec_last_pts = 0
+        } else {
+            reset_rec_bank(mut bank, mut m, mut route, mut extra_aac, true, d.epoch)
+        }
+    }
+}
+
+// --- Stream & VOD buses (air = bus 1, clean = bus 2) ---
+
+priv fn mark_bank_epoch(mut bank: CanvasAudioBank, air: Mixer, clean: Mixer) {
+    let air_pts = (air.cursor * 2940).to_i64()
+    let vod_pts = (clean.cursor * 2940).to_i64()
+    for e in mut bank.stream_encs {
+        e.clean_from = if e.archive { vod_pts } else { air_pts }
+    }
+}
+
+priv fn record_stream_aac_failure(b: Bridge, mut failed: Vec<FailedStreamAac>,
+    owner: u8, archive: bool, kbps: u16, canvas_mask: u16) needs { reactor.Reactor } {
+    if !(failed.any { f => f.owner == owner && f.archive == archive && f.kbps == kbps }) {
+        failed.push(FailedStreamAac { owner, archive, kbps })
+        notice(b, .StreamAudioFailed { canvas_mask, kbps, archive })
+    }
+}
+
+priv fn ensure_stream_slot(b: Bridge, mut stream_encs: Vec<StreamAacSlot>,
+    mut failed: Vec<FailedStreamAac>, mut extra_aac: Vec<Option<codec.AudioSession>>,
+    mut next_gen: u64, owner: u8, archive: bool, kbps: u16, canvas_mask: u16,
+    has_skip: bool, skip_le_pts: i64) -> Option<u64>
+    needs { Codecs, codec.AudioEncoder, reactor.Reactor } {
+    if (stream_encs.find_index { e => e.owner == owner && e.archive == archive && e.kbps == kbps }) is .Some(i) {
+        return .Some(i)
+    }
+    if (failed.any { f => f.owner == owner && f.archive == archive && f.kbps == kbps }) {
+        return .None
+    }
+    match open_extra_aac(mut extra_aac, kbps) {
+        .Ok(sess) => {
+            let idx = stream_encs.len()
+            let enc_gen = next_gen
+            next_gen += 1
+            stream_encs.push(StreamAacSlot {
+                session: sess, enc_gen, kbps, owner, archive,
+                has_skip, skip_le_pts,
+            })
+            .Some(idx)
+        },
+        .Err(_) => {
+            record_stream_aac_failure(b, mut failed, owner, archive, kbps, canvas_mask)
+            .None
+        },
+    }
+}
+
+priv fn flush_and_close_stream_slot(b: Bridge, mut route: Router,
+    mut extra_aac: Vec<Option<codec.AudioSession>>, slot: StreamAacSlot,
+    emit: bool, canvas_mask: u16, join_from: [i64; 9], use_join: bool, epoch: u64)
+    needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor } {
+    if slot.session >= extra_aac.len() { return }
+    let .Some(enc) = extra_aac[slot.session].take() else { return }
+    if emit && canvas_mask != 0u16 {
+        if (try codec.AudioEncoder.flush(mut enc)).is_ok() {
+            let hl = slot.has_last
+            let lp = slot.last_pts
+            let shift = if slot.archive { 0i64 } else { route.audio_shift }
+            let _ = poll_stream_aac(b, mut route, mut enc, slot.archive, canvas_mask,
+                join_from, use_join, slot.kbps, slot.clean_from, slot.has_skip, slot.skip_le_pts,
+                shift, epoch, slot.enc_gen, mut hl, mut lp)
+        }
+    }
+    codec.AudioEncoder.close(move enc)
+}
+
+priv fn submit_stream_slot(b: Bridge, mut route: Router, mut stream_encs: Vec<StreamAacSlot>,
+    mut failed: Vec<FailedStreamAac>, mut extra_aac: Vec<Option<codec.AudioSession>>,
+    owner: u8, archive: bool, kbps: u16, canvas_mask: u16, join_from: [i64; 9], use_join: bool,
+    pcm: [f32], pts: i64, epoch: u64)
+    needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor } {
+    let .Some(si) = (stream_encs.find_index { e => e.owner == owner && e.archive == archive && e.kbps == kbps }) else { return }
+    let slot = stream_encs[si]
+    if slot.session >= extra_aac.len() { return }
+    let .Some(enc) = extra_aac[slot.session].take() else { return }
+    let ok = (try Codecs.submit_pcm(mut enc, pcm, 1024, 2, pts, slot.enc_gen)).is_ok()
+    let hl = slot.has_last
+    let lp = slot.last_pts
+    let shift = if archive { 0i64 } else { route.audio_shift }
+    let polled = if ok {
+        poll_stream_aac(b, mut route, mut enc, archive, canvas_mask, join_from, use_join,
+            kbps, slot.clean_from, slot.has_skip, slot.skip_le_pts, shift, epoch, slot.enc_gen, mut hl, mut lp)
+    } else { false }
+    if !polled {
+        codec.AudioEncoder.close(move enc)
+        let _ = stream_encs.try_remove(si)
+        record_stream_aac_failure(b, mut failed, owner, archive, kbps, canvas_mask)
+        return
+    }
+    stream_encs[si].has_last = hl
+    stream_encs[si].last_pts = lp
+    if std.mem.replace(mut extra_aac[slot.session], .Some(move enc)) is .Some(old) {
+        codec.AudioEncoder.close(move old)
+    }
+}
+
+priv fn close_all_stream_slots_for_bus(mut stream_encs: Vec<StreamAacSlot>,
+    mut failed: Vec<FailedStreamAac>, mut extra_aac: Vec<Option<codec.AudioSession>>, archive: bool)
+    needs { codec.AudioEncoder } {
+    let i = 0u64
+    while i < stream_encs.len() {
+        if stream_encs[i].archive == archive {
+            close_extra_aac(mut extra_aac, stream_encs[i].session)
+            let _ = stream_encs.try_remove(i)
+        } else { i += 1 }
+    }
+    failed.retain { f => f.archive != archive }
+}
+
+priv fn encode_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
+    mut st: StreamBusState, mut stream_encs: Vec<StreamAacSlot>, mut failed: Vec<FailedStreamAac>,
+    pans: [VoicePan], main_kbps: u16, mut aac: Vec<codec.AudioSession>,
+    mut extra_aac: Vec<Option<codec.AudioSession>>, mut shm: ipc.Region,
+    ports: Vec<Endpoint>, d: Demand, archive: bool, end: u64, drain: bool, final: bool) -> bool
+    needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor, ipc.Shm } fails { Fault } {
+    let active_mask = st.shared_mask | st.owned_mask
+    if active_mask == 0u16 { return false }
+    let bus = if archive { 2u32 } else { 1u32 }
+    let dest = if archive { ARCHIVE } else { STREAM }
+    let aac_idx = if archive { 2u64 } else { 1u64 }
+    mute_gate_sync(b, mut m, d)
+    if m.epoch != d.epoch {
+        m.frame.silence_pending()
+        m.epoch = d.epoch
+        clear_stinger_cues(mut m)
+        retire_private_vsts(mut m, bus, d.epoch)
+        reset_bus_public_state(mut m, mut st.aud, d.epoch)
+    }
+    for out in mut st.outs {
+        if out.epoch != d.epoch {
+            out.frame.silence_pending()
+            out.tail = 0.0
+            out.last.clear()
+            out.epoch = d.epoch
+        }
+    }
+    let shared_rates = bitrates_for_mask(d, st.shared_mask, archive)
+    let want_main_default = false
+    for kbps in shared_rates {
+        if kbps == main_kbps {
+            want_main_default = true
+            st.main_active = true
+        } else {
+            let _ = ensure_stream_slot(b, mut stream_encs, mut failed, mut extra_aac,
+                mut st.next_gen, 0u8, archive, kbps, st.shared_mask, false, 0)
+        }
+    }
+    let owned_rates: Vec<Vec<u16>> = []
+    for oi in 0..st.outs.len() {
+        let ci = st.outs[oi].canvas_idx
+        let bit = canvas_bit(ci.to_u64())
+        let rates = bitrates_for_mask(d, bit, archive)
+        for kbps in rates {
+            let seed = if (st.outs[oi].split_seeds.find_index { sd => sd.kbps == kbps }) is .Some(k) {
+                st.outs[oi].split_seeds[k]
+            } else { SplitSeed {} }
+            let _ = ensure_stream_slot(b, mut stream_encs, mut failed, mut extra_aac,
+                mut st.next_gen, ci, archive, kbps, bit, seed.has_last, seed.last_pts)
+        }
+        st.outs[oi].split_seeds.clear()
+        owned_rates.push(rates)
+    }
+    let (bus_d, auds) = compute_bus_routing(m, d, active_mask, archive, false)
+    fence_bus_filter_privacy(b.wasm, mut m, mut st.aud, auds, bus, d.epoch)
+    let target = audio_target(m, bus_d, ports, dest, end, drain, final)
+    let end_limit: Option<u64> = if final || drain { .Some(end) } else { .None }
+    let any_audible = false
+    let zero_join = [0i64; 9]
+    while m.cursor < target {
+        let at = m.cursor.to_i64()
+        let (wet, main_mixed, has_stinger, stinger) = filter_quantum_once(
+            b, mut m, bus_d, d, ports, bus, false, archive, m.cursor < end, end_limit)?
+        if st.shared_mask != 0u16 && !shared_rates.is_empty() {
+            if !archive && block_is_audible(main_mixed) { m.audible = true; any_audible = true }
+            let chunks = m.frame.push(m.generation, at * 2940, main_mixed) ?? fail fault("AAC framing")
+            for chunk in chunks {
+                if want_main_default {
+                    let floor = if archive { route.archive_from } else { route.clean_from }
+                    let shift = if archive { 0i64 } else { route.audio_shift }
+                    Codecs.submit_pcm(mut aac[aac_idx], chunk.samples, 1024, 2, chunk.pts, st.main_gen) catch { e => fail fault("AAC submit: $e") }
+                    let hl = st.main_has_last
+                    let lp = st.main_last_pts
+                    if !poll_stream_aac(b, mut route, mut aac[aac_idx], archive, st.shared_mask,
+                        st.join_from, true, main_kbps, floor, false, 0, shift, d.epoch, st.main_gen, mut hl, mut lp) {
+                        fail fault("AAC poll")
+                    }
+                    st.main_has_last = hl
+                    st.main_last_pts = lp
+                }
+                for kbps in shared_rates {
+                    if kbps == main_kbps { continue }
+                    submit_stream_slot(b, mut route, mut stream_encs, mut failed, mut extra_aac,
+                        0u8, archive, kbps, st.shared_mask, st.join_from, true, chunk.samples, chunk.pts, d.epoch)
+                }
+            }
+        }
+        for oi in 0..st.outs.len() {
+            let rates = owned_rates[oi]
+            if rates.is_empty() { continue }
+            let ci = st.outs[oi].canvas_idx
+            let bit = canvas_bit(ci.to_u64())
+            let c_mixed = sum_owned_canvas_block(m, d, pans, wet.view_of(),
+                mut st.outs[oi], archive, at, has_stinger, stinger)
+            if !archive && block_is_audible(c_mixed) { any_audible = true }
+            let gen = st.outs[oi].frame_gen
+            let chunks = st.outs[oi].frame.push(gen, at * 2940, c_mixed) ?? fail fault("AAC framing")
+            for chunk in chunks {
+                for kbps in rates {
+                    submit_stream_slot(b, mut route, mut stream_encs, mut failed, mut extra_aac,
+                        ci, archive, kbps, bit, zero_join, false, chunk.samples, chunk.pts, d.epoch)
+                }
+            }
+        }
+        m.cursor += 128
+        advance_stinger_cues(mut m)
+    }
+    if drain && !final { clear_align(mut m) }
+    if !archive {
+        let n = audiograph.encode_shm_frame(m.graph.snapshot(), mut m.bytes) ?? fail fault("meter encoding")
+        ipc.Shm.publish(mut shm, d.epoch, m.bytes[0..n]) ?? fail fault("meter publish")
+    }
+    if final {
+        if st.main_active {
+            let floor = if archive { route.archive_from } else { route.clean_from }
+            let shift = if archive { 0i64 } else { route.audio_shift }
+            codec.AudioEncoder.flush(mut aac[aac_idx]) ?? fail fault("AAC drain")
+            let hl = st.main_has_last
+            let lp = st.main_last_pts
+            let _ = poll_stream_aac(b, mut route, mut aac[aac_idx], archive, st.shared_mask,
+                st.join_from, true, main_kbps, floor, false, 0, shift, d.epoch, st.main_gen, mut hl, mut lp)
+            st.main_gen = st.next_gen; st.next_gen += 1
+            st.main_active = false
+            st.main_has_last = false
+            st.main_last_pts = 0
+        }
+        let i = 0u64
+        while i < stream_encs.len() {
+            if stream_encs[i].archive == archive {
+                let slot = stream_encs[i]
+                let _ = stream_encs.try_remove(i)
+                let mask = if slot.owner == 0 { st.shared_mask } else { canvas_bit(slot.owner.to_u64()) }
+                flush_and_close_stream_slot(b, mut route, mut extra_aac, slot,
+                    true, mask, st.join_from, slot.owner == 0, d.epoch)
+            } else { i += 1 }
+        }
+        failed.retain { f => f.archive != archive }
+        m.generation += 1
+        m.public_from = 0
+        m.cursor = 0
+        for v in mut m.voices { v.active = false }
+        clear_stinger_cues(mut m)
+        clear_align(mut m)
+        m.frame.reset(0, m.generation) ?? fail fault("reset audio clock")
+        st.outs.clear()
+        st.shared_mask = 0
+        st.owned_mask = 0
+        st.join_from = [0; 9]
+        reset_bus_public_state(mut m, mut st.aud, d.epoch)
+    }
+    any_audible
+}
+
+priv fn capture_shared_seed(st: StreamBusState, stream_encs: [StreamAacSlot],
+    main_kbps: u16, archive: bool, kbps: u16) -> SplitSeed {
+    if kbps == main_kbps {
+        return SplitSeed { kbps, has_last: st.main_has_last, last_pts: st.main_last_pts }
+    }
+    if (stream_encs.find_index { e => e.owner == 0 && e.archive == archive && e.kbps == kbps }) is .Some(i) {
+        return SplitSeed { kbps, has_last: stream_encs[i].has_last, last_pts: stream_encs[i].last_pts }
+    }
+    SplitSeed { kbps }
+}
+
+priv fn reconcile_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
+    mut st: StreamBusState, mut stream_encs: Vec<StreamAacSlot>, mut failed: Vec<FailedStreamAac>,
+    main_kbps: u16, mut aac: Vec<codec.AudioSession>, mut extra_aac: Vec<Option<codec.AudioSession>>,
+    d: Demand, archive: bool, same_epoch: bool, prev_epoch: u64)
+    needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor } fails { Fault } {
+    let cur_mask = active_stream_canvas_mask(d, archive)
+    let climit = std.num.min(d.canvas_count.to_u64(), MAX_CANVASES)
+    let prev_shared = st.shared_mask
+    let prev_join = st.join_from
+    let diverged = 0u16
+    let zero_join = [0i64; 9]
+
+    // 1. Retire stopped canvases and split off any shared canvas that diverged.
+    for ci in 0..MAX_CANVASES {
+        let bit = canvas_bit(ci)
+        let active_now = (cur_mask & bit) != 0u16
+        let ca = if ci < climit { d.canvas_audio[ci] } else { CanvasAudio {} }
+        if !active_now {
+            if (st.owned_mask & bit) != 0u16 {
+                let i = 0u64
+                while i < stream_encs.len() {
+                    if stream_encs[i].archive == archive && stream_encs[i].owner.to_u64() == ci {
+                        let slot = stream_encs[i]
+                        let _ = stream_encs.try_remove(i)
+                        flush_and_close_stream_slot(b, mut route, mut extra_aac, slot,
+                            same_epoch, bit, zero_join, false, prev_epoch)
+                    } else { i += 1 }
+                }
+                failed.retain { f => !(f.archive == archive && f.owner.to_u64() == ci) }
+                st.outs.retain { o => o.canvas_idx.to_u64() != ci }
+                st.owned_mask &= 0xffffu16 ^ bit
+            }
+            if (st.shared_mask & bit) != 0u16 {
+                st.shared_mask &= 0xffffu16 ^ bit
+                st.join_from[ci] = 0
+            }
+            continue
+        }
+        if ci > 0 && (st.owned_mask & bit) != 0u16 {
+            // Verify stable canvas identity; if changed, discard and recreate fresh.
+            if (st.outs.find_index { o => o.canvas_idx.to_u64() == ci }) is .Some(oi) {
+                if st.outs[oi].id_lo != ca.id_lo || st.outs[oi].id_hi != ca.id_hi {
+                    let i = 0u64
+                    while i < stream_encs.len() {
+                        if stream_encs[i].archive == archive && stream_encs[i].owner.to_u64() == ci {
+                            close_extra_aac(mut extra_aac, stream_encs[i].session)
+                            let _ = stream_encs.try_remove(i)
+                        } else { i += 1 }
+                    }
+                    let _ = st.outs.try_remove(oi)
+                    let frame = new_aligned_framer(m.cursor, 1u64)?
+                    st.outs.push(CanvasMixOut { canvas_idx: ci.to_u8(), id_lo: ca.id_lo, id_hi: ca.id_hi, frame, epoch: d.epoch })
+                }
+            }
+        } else if ci > 0 && (st.shared_mask & bit) != 0u16 && (!ca.assigned || !ca.shares_main) {
+            // Live edit caused a shared canvas to diverge: split onto a fresh output.
+            let seeds: Vec<SplitSeed> = []
+            for kbps in bitrates_for_mask(d, bit, archive) {
+                seeds.push(capture_shared_seed(st, stream_encs.view_of(), main_kbps, archive, kbps))
+            }
+            st.shared_mask &= 0xffffu16 ^ bit
+            st.join_from[ci] = 0
+            st.owned_mask |= bit
+            diverged |= bit
+            let frame = new_aligned_framer(m.cursor, 1u64)?
+            st.outs.push(CanvasMixOut {
+                canvas_idx: ci.to_u8(), id_lo: ca.id_lo, id_hi: ca.id_hi,
+                frame, epoch: d.epoch, split_seeds: seeds,
+            })
+        }
+    }
+
+    // 2. Admit newly active canvases: share main if identical, else own a fresh output.
+    let was_shared_empty = st.shared_mask == 0u16
+    for ci in 0..MAX_CANVASES {
+        let bit = canvas_bit(ci)
+        if (cur_mask & bit) == 0u16 { continue }
+        if ((st.shared_mask | st.owned_mask) & bit) != 0u16 { continue }
+        let ca = if ci < climit { d.canvas_audio[ci] } else { CanvasAudio {} }
+        if ci == 0 || (ca.assigned && ca.shares_main) {
+            st.shared_mask |= bit
+            // Fence out any pre-join partial frame and AAC MDCT overlap/lookahead
+            // when joining an already-running shared mix.
+            st.join_from[ci] = if !was_shared_empty && m.cursor > 0 { ((m.cursor + 2048) * 2940).to_i64() } else { 0i64 }
+        } else {
+            st.owned_mask |= bit
+            let frame = new_aligned_framer(m.cursor, 1u64)?
+            st.outs.push(CanvasMixOut { canvas_idx: ci.to_u8(), id_lo: ca.id_lo, id_hi: ca.id_hi, frame, epoch: d.epoch })
+        }
+    }
+
+    // 3. Flush and close dropped bitrates on owner 0 and on still-owned canvases.
+    let aac_idx = if archive { 2u64 } else { 1u64 }
+    let cur_shared_rates = bitrates_for_mask(d, st.shared_mask, archive)
+    let flush_shared_mask = prev_shared & (0xffffu16 ^ diverged)
+    if st.main_active && (was_shared_empty || !cur_shared_rates.contains(main_kbps)) {
+        if same_epoch && flush_shared_mask != 0u16 {
+            let floor = if archive { route.archive_from } else { route.clean_from }
+            let shift = if archive { 0i64 } else { route.audio_shift }
+            if (try codec.AudioEncoder.flush(mut aac[aac_idx])).is_ok() {
+                let hl = st.main_has_last
+                let lp = st.main_last_pts
+                let _ = poll_stream_aac(b, mut route, mut aac[aac_idx], archive, flush_shared_mask,
+                    prev_join, true, main_kbps, floor, false, 0, shift, prev_epoch, st.main_gen, mut hl, mut lp)
+            }
+        } else {
+            drain_discard_aac(mut aac[aac_idx])
+        }
+        st.main_gen = st.next_gen; st.next_gen += 1
+        st.main_active = false
+        st.main_has_last = false
+        st.main_last_pts = 0
+    }
+    let i = 0u64
+    while i < stream_encs.len() {
+        if stream_encs[i].archive != archive { i += 1; continue }
+        let slot = stream_encs[i]
+        let keep = if slot.owner == 0 {
+            !was_shared_empty && cur_shared_rates.contains(slot.kbps)
+        } else {
+            let bit = canvas_bit(slot.owner.to_u64())
+            (st.owned_mask & bit) != 0u16 && bitrates_for_mask(d, bit, archive).contains(slot.kbps)
+        }
+        if keep { i += 1; continue }
+        let _ = stream_encs.try_remove(i)
+        let fmask = if slot.owner == 0 { flush_shared_mask } else { canvas_bit(slot.owner.to_u64()) }
+        flush_and_close_stream_slot(b, mut route, mut extra_aac, slot,
+            same_epoch, fmask, prev_join, slot.owner == 0, prev_epoch)
+    }
+    failed.retain { f =>
+        if f.archive != archive { return true }
+        if f.owner == 0 { return cur_shared_rates.contains(f.kbps) }
+        let bit = canvas_bit(f.owner.to_u64())
+        (st.owned_mask & bit) != 0u16 && bitrates_for_mask(d, bit, archive).contains(f.kbps)
+    }
+
+    // 4. If the shared mix restarted while the bus stayed running for an owned
+    //    canvas, realign m.frame cleanly to m.cursor with silence (no stale PCM).
+    if was_shared_empty && st.shared_mask != 0u16 && m.cursor > 0 {
+        m.generation += 1
+        m.tail = 0.0
+        align_existing_framer(mut m.frame, m.cursor, m.generation)?
+    }
+}
+
+priv fn any_stream_bus_stopping(previous: Demand, current: Demand) -> bool {
+    (active_stream_canvas_mask(previous, false) != 0u16 && active_stream_canvas_mask(current, false) == 0u16) ||
+        (active_stream_canvas_mask(previous, true) != 0u16 && active_stream_canvas_mask(current, true) == 0u16)
+}
+
+priv fn flush_and_reconcile_streams(b: Bridge, mut route: Router, setup: isocast.proto.Setup,
+    previous: Demand, current: Demand, flush_d: Demand,
+    mut air: Mixer, mut clean: Mixer, mut vod_frames: u64, mut broadcast_frames: u64,
+    mut aac: Vec<codec.AudioSession>, mut extra_aac: Vec<Option<codec.AudioSession>>,
+    mut bank: CanvasAudioBank, mut shm: ipc.Region, ports: Vec<Endpoint>,
+    slot: i64, due: i64, fps: u32, wasm_on: bool,
+    mut pub_feed: Mixer, mut iso_feed: Mixer, mix: Mixer)
+    needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor, ipc.Shm } fails { Fault } {
+    let same_epoch = previous.epoch == current.epoch
+    let prev_vod = active_stream_canvas_mask(previous, true)
+    let cur_vod = active_stream_canvas_mask(current, true)
+    let prev_live = active_stream_canvas_mask(previous, false)
+    let cur_live = active_stream_canvas_mask(current, false)
+    let stop_vod = prev_vod != 0u16 && cur_vod == 0u16
+    let stop_live = prev_live != 0u16 && cur_live == 0u16
+
+    if same_epoch && wasm_on && (stop_vod || stop_live) {
+        let pmin = std.u64.MAX
+        let pend = 0u64
+        let fmask = 0u16
+        if stop_vod {
+            let vend = ((samples(vod_frames, fps) + 1023) / 1024) * 1024
+            pmin = std.num.min(pmin, clean.origin + clean.cursor)
+            pend = std.num.max(pend, clean.origin + vend)
+            fmask |= prev_vod
+        }
+        if stop_live {
+            let aend = ((samples(broadcast_frames, fps) + 1023) / 1024) * 1024
+            pmin = std.num.min(pmin, air.origin + air.cursor)
+            pend = std.num.max(pend, air.origin + aend)
+            fmask |= prev_live
+        }
+        if pend > 0 && pmin != std.u64.MAX {
+            let all_pub = all_public_wasm_canvases(bank, previous, current)
+            fence_wasm_canvas_privacy_at(b.wasm, mix, flush_d, all_pub, false, mut bank, samples(slot.to_u64(), fps).to_i64())
+            let wd = shared_wasm_flush_demand(mix, flush_d, current, fmask, all_pub)
+            wasm_flush_to(b, setup, wd, ports, slot, due, fps, false, pmin, pend, 0, 0, false,
+                mut pub_feed, mut iso_feed, mix, air)?
+        }
+    }
+
+    if stop_vod {
+        if same_epoch {
+            let _ = encode_stream_bus(b, mut route, mut clean, mut bank.vod, mut bank.stream_encs,
+                mut bank.failed_stream_encs, bank.pans.view_of(), bank.main_stream_kbps,
+                mut aac, mut extra_aac, mut shm, ports, flush_d, true, samples(vod_frames, fps), true, true)?
+        } else {
+            if bank.vod.main_active {
+                drain_discard_aac(mut aac[2])
+                bank.vod.main_gen = bank.vod.next_gen; bank.vod.next_gen += 1
+                bank.vod.main_active = false
+                bank.vod.main_has_last = false
+            }
+            close_all_stream_slots_for_bus(mut bank.stream_encs, mut bank.failed_stream_encs, mut extra_aac, true)
+            clean.generation += 1; clean.public_from = 0; clean.cursor = 0
+            for v in mut clean.voices { v.active = false }
+            clear_stinger_cues(mut clean); clear_align(mut clean)
+            clean.frame.reset(0, clean.generation) ?? fail fault("reset audio clock")
+            bank.vod.outs.clear(); bank.vod.shared_mask = 0; bank.vod.owned_mask = 0
+            bank.vod.join_from = [0; 9]; reset_bus_public_state(mut clean, mut bank.vod.aud, current.epoch)
+        }
+        vod_frames = 0
+        route.archive_from = 0
+        Host.vst_close(2); clear_vst_privacy_bus(mut clean)
+    } else if prev_vod != 0u16 || cur_vod != 0u16 {
+        reconcile_stream_bus(b, mut route, mut clean, mut bank.vod, mut bank.stream_encs,
+            mut bank.failed_stream_encs, bank.main_stream_kbps, mut aac, mut extra_aac,
+            current, true, same_epoch, previous.epoch)?
+    }
+
+    if stop_live {
+        if same_epoch {
+            let _ = encode_stream_bus(b, mut route, mut air, mut bank.air, mut bank.stream_encs,
+                mut bank.failed_stream_encs, bank.pans.view_of(), bank.main_stream_kbps,
+                mut aac, mut extra_aac, mut shm, ports, flush_d, false, samples(broadcast_frames, fps), true, true)?
+        } else {
+            if bank.air.main_active {
+                drain_discard_aac(mut aac[1])
+                bank.air.main_gen = bank.air.next_gen; bank.air.next_gen += 1
+                bank.air.main_active = false
+                bank.air.main_has_last = false
+            }
+            close_all_stream_slots_for_bus(mut bank.stream_encs, mut bank.failed_stream_encs, mut extra_aac, false)
+            air.generation += 1; air.public_from = 0; air.cursor = 0
+            for v in mut air.voices { v.active = false }
+            clear_stinger_cues(mut air); clear_align(mut air)
+            air.frame.reset(0, air.generation) ?? fail fault("reset audio clock")
+            bank.air.outs.clear(); bank.air.shared_mask = 0; bank.air.owned_mask = 0
+            bank.air.join_from = [0; 9]; reset_bus_public_state(mut air, mut bank.air.aud, current.epoch)
+        }
+        broadcast_frames = 0
+        route.clean_from = 0
+        Host.vst_close(1); clear_vst_privacy_bus(mut air)
+    } else if prev_live != 0u16 || cur_live != 0u16 {
+        reconcile_stream_bus(b, mut route, mut air, mut bank.air, mut bank.stream_encs,
+            mut bank.failed_stream_encs, bank.main_stream_kbps, mut aac, mut extra_aac,
+            current, false, same_epoch, previous.epoch)?
+    }
+}
+
+priv fn step_stream_buses(b: Bridge, mut route: Router,
+    d: Demand, trans: TransitionState, mut air: Mixer, mut clean: Mixer,
+    mut vod_frames: u64, mut broadcast_frames: u64,
+    mut aac: Vec<codec.AudioSession>, mut extra_aac: Vec<Option<codec.AudioSession>>,
+    mut bank: CanvasAudioBank, mut shm: ipc.Region, ports: Vec<Endpoint>,
+    mut clip_anchors: Vec<ClipAnchor>, slot: i64, due: i64, fps: u32, hold: u64) -> bool
+    needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor, ipc.Shm } fails { Fault } {
+    let any_audible = false
+    if active_stream_canvas_mask(d, true) != 0u16 {
+        reconcile_stream_bus(b, mut route, mut clean, mut bank.vod, mut bank.stream_encs,
+            mut bank.failed_stream_encs, bank.main_stream_kbps, mut aac, mut extra_aac,
+            d, true, true, d.epoch)?
+        clean.tone_base = samples(slot.to_u64(), fps).to_i64() - samples(vod_frames, fps).to_i64()
+        audio_floor(mut clean, d, due, vod_frames, fps)
+        sync_stinger_audio(mut clean, trans, d, due, vod_frames, fps)
+        clean.origin = samples(slot.to_u64(), fps).saturating_sub(samples(vod_frames, fps))
+        vod_frames += 1
+        apply_clip_anchors(mut clean, clip_anchors)
+        let _ = encode_stream_bus(b, mut route, mut clean, mut bank.vod, mut bank.stream_encs,
+            mut bank.failed_stream_encs, bank.pans.view_of(), bank.main_stream_kbps,
+            mut aac, mut extra_aac, mut shm, ports, d, true, samples(vod_frames, fps).saturating_sub(hold), false, false)?
+        observe_clip_anchors(clean, mut clip_anchors)
+    }
+    if active_stream_canvas_mask(d, false) != 0u16 {
+        reconcile_stream_bus(b, mut route, mut air, mut bank.air, mut bank.stream_encs,
+            mut bank.failed_stream_encs, bank.main_stream_kbps, mut aac, mut extra_aac,
+            d, false, true, d.epoch)?
+        air.tone_base = samples(slot.to_u64(), fps).to_i64() - samples(broadcast_frames, fps).to_i64()
+        audio_floor(mut air, d, due, broadcast_frames, fps)
+        sync_stinger_audio(mut air, trans, d, due, broadcast_frames, fps)
+        air.origin = samples(slot.to_u64(), fps).saturating_sub(samples(broadcast_frames, fps))
+        broadcast_frames += 1
+        apply_clip_anchors(mut air, clip_anchors)
+        any_audible = encode_stream_bus(b, mut route, mut air, mut bank.air, mut bank.stream_encs,
+            mut bank.failed_stream_encs, bank.pans.view_of(), bank.main_stream_kbps,
+            mut aac, mut extra_aac, mut shm, ports, d, false, samples(broadcast_frames, fps).saturating_sub(hold), false, false)?
+        observe_clip_anchors(air, mut clip_anchors)
+    }
+    any_audible
+}
+
+// --- Inline unit tests ---
+
+test "per-canvas sound controls honour recursive placement, empty overrides, Cover, and nine canvases" {
+    let raw = r##"{
+        "version":1,"name":"t",
+        "canvas":{"width":320,"height":180,"fps":20},
+        "vertical":{"width":180,"height":320,"fps":20,"follow_main":true,"recording":{"audio":[]}},
+        "canvases":[
+            {"id":"c1","width":320,"height":320,"fps":20,"follow_main":false},
+            {"id":"c2","width":320,"height":180,"fps":20,"follow_main":true},
+            {"id":"c3","width":320,"height":180,"fps":20,"follow_main":true},
+            {"id":"c4","width":320,"height":180,"fps":20,"follow_main":true},
+            {"id":"c5","width":320,"height":180,"fps":20,"follow_main":true},
+            {"id":"c6","width":320,"height":180,"fps":20,"follow_main":true},
+            {"id":"c7","width":320,"height":180,"fps":20,"follow_main":true}
+        ],
+        "sources":[
+            {"id":"mic","kind":"microphone","audio":{"follow_scene":true}},
+            {"id":"hidden_wav","kind":"media","files":["/tmp/h.wav"]},
+            {"id":"vert_wav","kind":"media","files":["/tmp/v.wav"]},
+            {"id":"cov_wav","kind":"media","files":["/tmp/c.wav"],"audio":{"follow_scene":true}},
+            {"id":"free_wav","kind":"media","files":["/tmp/f.wav"]},
+            {"id":"bg","kind":"color","color":"#ff0000"}
+        ],
+        "scenes":[
+            {"id":"live","items":[
+                {"source":"bg"},
+                {"source":"mic"},
+                {"id":"grp","visible":false,"children":[{"source":"hidden_wav"}]}
+            ],"vertical":{"items":[{"source":"vert_wav"}]},
+              "canvases":{"c2":{},"c7":{"items":[{"source":"mic"}]}}},
+            {"id":"safe","items":[{"source":"cov_wav"}],"vertical":{},"canvases":{"c7":{}}}
+        ],
+        "cover":{"scene":"safe"},
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"},"audio":["mic","hidden_wav","vert_wav","cov_wav","free_wav"]}}
+    }"##
+    let setup = isocast.proto.parse_setup(raw)?
+    assert isocast.proto.validate(setup).is_empty()
+    let c = isocast.control.Controller.new(setup)
+    let _ = c.canvas_scenes.insert("c1", "safe")
+    let d = Demand {}
+    canvas_sound_controls(mut d, c, [])
+    // All 9 canvases (main + vertical + c1..c7) are represented; misses fail closed.
+    assert d.canvas_count == 9
+    assert canvas_index_for(setup, "c7") == .Some(8u64)
+    assert canvas_bit_for(setup, "c7") == 256u16
+    assert canvas_bit_for_sink(d, "c7-program") == 256u16
+    assert canvas_index_for(setup, "missing").is_none()
+    assert canvas_bit_for(setup, "missing") == 0u16
+    assert canvas_bit_for_sink(d, "missing-program") == 0u16
+    // Main: mic + free_wav audible; hidden_wav, vert_wav, cov_wav silent.
+    let d_main = canvas_demand(d, 0)
+    assert d_main.sounds[0].active && !d_main.sounds[1].active && !d_main.sounds[2].active && !d_main.sounds[3].active && d_main.sounds[4].active
+    // Vertical (with explicit empty recording.audio: []): vert_wav + free_wav audible.
+    let d_vert = canvas_demand(d, 1)
+    assert !d_vert.sounds[0].active && !d_vert.sounds[1].active && d_vert.sounds[2].active && !d_vert.sounds[3].active && d_vert.sounds[4].active
+    // Independent c1 reads canvas_scenes -> "safe" (index 1) for both picture and audio.
+    assert d.canvas_audio[2].scene == 1
+    let d_c1 = canvas_demand(d, 2)
+    assert !d_c1.sounds[0].active && d_c1.sounds[3].active && d_c1.sounds[4].active
+    // c2 has an empty override object {}: excludes mic (does not fall back to main), keeps unplaced free_wav.
+    let d_c2 = canvas_demand(d, 3)
+    assert !d_c2.sounds[0].active && d_c2.sounds[4].active
+    // c2 picture also renders empty (0 layers) instead of falling back to main.
+    let main_pic = compose(setup, d, 0, View { width: 320, height: 180, canvas: "main" }, [], [])
+    let c2_pic = compose(setup, d, 0, View { width: 320, height: 180, canvas: "c2" }, [], [])
+    assert !main_pic.layers.is_empty() && c2_pic.layers.is_empty()
+    // Eighth extra canvas c7 (index 8): mic + free_wav on live, divergent because safe.c7 is {}.
+    let d_c7 = canvas_demand(d, 8)
+    assert d_c7.sounds[0].active && d_c7.sounds[4].active && !d.canvas_audio[8].shares_main
+    // c3 has no override and follows main: shares main's mix.
+    assert d.canvas_audio[4].shares_main
+
+    // Delayed cut holds scene index AND audio mask for main, vertical, and named follow_main canvases,
+    // while leaving independent c1 on its own scene.
+    c.scene = "safe"
+    canvas_sound_controls(mut d, c, [])
+    assert d.canvas_audio[8].scene == 1 && d.vertical == 1
+    d.scene = 0
+    retarget_canvas_sounds(mut d, setup, "live", 0)
+    assert d.vertical == 0 && d.canvas_audio[8].scene == 0 && d.canvas_audio[4].scene == 0
+    assert d.canvas_audio[2].scene == 1
+    assert canvas_demand(d, 0).sounds[0].active && canvas_demand(d, 8).sounds[0].active
+    assert canvas_demand(d, 1).sounds[2].active && !canvas_demand(d, 1).sounds[3].active
+    assert canvas_demand(d, 2).sounds[3].active && !canvas_demand(d, 2).sounds[0].active
+
+    // Under Cover: main hears only cov_wav; vertical and c7 (empty override {}) hear nothing.
+    c.cover.on = true
+    d.covered = true
+    canvas_sound_controls(mut d, c, [])
+    let cm = canvas_demand(d, 0)
+    let cv = canvas_demand(d, 1)
+    let c7 = canvas_demand(d, 8)
+    assert cm.sounds[3].active && cm.sounds[3].cover_safe && !cm.sounds[4].active
+    assert !cv.sounds[3].active && !cv.sounds[3].cover_safe && !cv.sounds[4].active
+    assert !c7.sounds[3].active && !c7.sounds[3].cover_safe && !c7.sounds[4].active
+}
+
+test "unused canvas cannot suppress Wasm privacy reset and expanding canvas audience fences Wasm and bus filters" {
+    let raw = r##"{
+        "version":1,"name":"t",
+        "canvas":{"width":320,"height":180,"fps":30},
+        "vertical":{"width":180,"height":320,"fps":30,"follow_main":true},
+        "sources":[
+            {"id":"mic","kind":"microphone","audio":{"follow_scene":true,"monitor":"monitor_and_output"},"audio_filters":[{"kind":"t/echo"},{"kind":"noise_gate","attack_ms":1,"hold_ms":100}]}
+        ],
+        "scenes":[
+            {"id":"away","items":[],"vertical":{"items":[{"source":"mic"}]}},
+            {"id":"live","items":[{"source":"mic"}],"vertical":{"items":[{"source":"mic"}]}}
+        ],
+        "recording":{"folder":"out","program":{"encoder":{"codec":"h264"},"audio":["mic"]}}
+    }"##
+    let setup = isocast.proto.parse_setup(raw)?
+    let spec = WasmSpec { source: "mic", source_sig: "mic", path: "sources[0].audio_filters[0]", kind: "t/echo",
+        id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+    let bus = wasm_bus()
+    defer free_wasm(move bus)
+    bus.has_specs.store(true, .Release)
+    let m = mixer(setup, [], 0)?
+    let bank = CanvasAudioBank {}
+    let c = isocast.control.Controller.new(setup)
+    let d = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    canvas_sound_controls(mut d, c, [spec.clone()])
+
+    // Only main (bit 0) is an active output; vertical is unused even though it shows mic.
+    let pub_main_only = 1u16
+    let wd1 = active_output_demand(m, d, pub_main_only, false, false)
+    assert !wd1.sounds[0].active && wd1.sounds[0].monitor
+    update_monitor_privacy(bus, m, wd1, true, false, true)
+    fence_wasm_canvas_privacy(bus, m, d, pub_main_only, true, mut bank)
+    let g1 = bus.media.with { mut ms =>
+        assert ms.voices[0].was_mon_only
+        ms.voices[0].priv_gen
+    }
+    // Switching main to "live" must advance priv_gen.
+    c.scene = "live"
+    canvas_sound_controls(mut d, c, [spec.clone()])
+    let wd2 = active_output_demand(m, d, pub_main_only, false, false)
+    assert wd2.sounds[0].active
+    update_monitor_privacy(bus, m, wd2, true, false, true)
+    fence_wasm_canvas_privacy(bus, m, d, pub_main_only, true, mut bank)
+    let g2 = bus.media.with { mut ms => ms.voices[0].priv_gen }
+    assert g2 != g1
+
+    // When both main and vertical are active, mic heard only on vertical then shown on main
+    // must also advance priv_gen (even without monitoring) so main cannot receive vertical's tail.
+    let both = 3u16
+    c.scene = "away"
+    canvas_sound_controls(mut d, c, [spec.clone()])
+    let wd3 = active_output_demand(m, d, both, false, false)
+    update_monitor_privacy(bus, m, wd3, true, false, false)
+    fence_wasm_canvas_privacy(bus, m, d, both, false, mut bank)
+    let g3 = bus.media.with { mut ms => ms.voices[0].priv_gen }
+    assert g3 != g2
+    c.scene = "live"
+    canvas_sound_controls(mut d, c, [spec.clone()])
+    let wd4 = active_output_demand(m, d, both, false, false)
+    update_monitor_privacy(bus, m, wd4, true, false, false)
+    fence_wasm_canvas_privacy(bus, m, d, both, false, mut bank)
+    let g4 = bus.media.with { mut ms => ms.voices[0].priv_gen }
+    assert g4 != g3
+    // Steady {main, vertical} does not bump again.
+    fence_wasm_canvas_privacy(bus, m, d, both, false, mut bank)
+    assert (bus.media.with { mut ms => ms.voices[0].priv_gen }) == g4
+}
+
+test "retained and flush canvas controls remap masks by source identity and sidechain keys respect canvas visibility" {
+    let before = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":20},"vertical":{"width":180,"height":320,"fps":20,"follow_main":true},"sources":[{"id":"a","kind":"tone","audio":{"follow_scene":true}},{"id":"b","kind":"tone","audio":{"follow_scene":true},"audio_filters":[{"kind":"compressor","sidechain_source":"a"}]}],"scenes":[{"id":"live","items":[{"source":"a"},{"source":"b"}],"vertical":{"items":[{"source":"b"}]}}],"recording":{"program":{"audio":["a","b"]}}}"#)?
+    let after = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":20},"vertical":{"width":180,"height":320,"fps":20,"follow_main":true},"sources":[{"id":"b","kind":"tone","audio":{"follow_scene":true},"audio_filters":[{"kind":"compressor","sidechain_source":"a"}]},{"id":"a","kind":"tone","audio":{"follow_scene":true}}],"scenes":[{"id":"live","items":[{"source":"a"},{"source":"b"}],"vertical":{"items":[{"source":"b"}]}}],"recording":{"program":{"audio":["a","b"]}}}"#)?
+    let m_before = mixer(before, [], 0)?
+    let m_after = mixer(after, [], 0)?
+    let d_prev = Demand {}
+    canvas_sound_controls(mut d_prev, isocast.control.Controller.new(before), [])
+    // Sidechain key "a" is active when only main (bit 0) hears "b", and withheld when vertical (bit 1, hiding "a") also hears "b".
+    assert active_output_demand(m_before, d_prev, 1u16, false, false).sounds[0].key
+    assert !active_output_demand(m_before, d_prev, 3u16, false, false).sounds[0].key
+    assert !active_output_demand(m_before, d_prev, 2u16, false, false).sounds[0].key
+    let d_cur = Demand {}
+    canvas_sound_controls(mut d_cur, isocast.control.Controller.new(after), [])
+    let old_sigs = [(v.name.clone(), v.source_sig.clone()) for v in m_before.voices]
+    let aligned = align_canvas_flush_demand(d_prev, d_cur, m_after, true, old_sigs, [])
+    // After reorder [b, a]: main hears both, vertical hears only slot 0 (b).
+    let am = canvas_demand(aligned, 0)
+    let av = canvas_demand(aligned, 1)
+    assert am.sounds[0].active && am.sounds[1].active
+    assert av.sounds[0].active && !av.sounds[1].active && !av.sounds[1].key
+    // Retained remap back onto m_before [a, b]: vertical hears only slot 1 (b).
+    let slots = retained_slots(m_before, after, [])
+    let d_ret = d_cur.clone()
+    retained_canvas_controls(m_before, slots, mut d_ret, d_prev)
+    let rv = canvas_demand(d_ret, 1)
+    assert !rv.sounds[0].active && rv.sounds[1].active && !rv.sounds[0].key
+}
+
+test "encoder session accounting counts extra canvases, deduplicates mapped Windows rates, and ignores done routes" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":20},"vertical":{"width":180,"height":320,"fps":20,"follow_main":true,"recording":{},"stream":{"service":"twitch","server":"rtmp://127.0.0.1:1935/live","audio_bitrate_kbps":256}},"sources":[{"id":"mic","kind":"tone","audio":{"follow_scene":true,"leave_out_of_vod":true}}],"scenes":[{"id":"live","items":[{"source":"mic"}],"vertical":{}}],"recording":{"folder":"out","program":{"encoder":{"codec":"h264"},"audio":["mic"]}},"stream":{"service":"custom","server":"rtmp://127.0.0.1:1935/live","audio_bitrate_kbps":160}}"#)?
+    let st256 = isocast.proto.stream(isocast.proto.parse_json(r#"{"service":"twitch","server":"rtmp://127.0.0.1:1935/live","audio_bitrate_kbps":256}"#)?, setup.canvas)
+    let st320 = isocast.proto.stream(isocast.proto.parse_json(r#"{"service":"twitch","server":"rtmp://127.0.0.1:1935/live","audio_bitrate_kbps":320}"#)?, setup.canvas)
+    let existing: Vec<Publish> = [Publish { id: "old", canvas: "vertical", canvas_bit: 2, track: 1, spec: st256.clone(), key: secrets.Secret.new(""), vod: true, start: 0, done: true }]
+    let pending: Vec<Publish> = [
+        Publish { id: "a", canvas: "vertical", canvas_bit: 2, track: 1, spec: st256, key: secrets.Secret.new(""), vod: true, start: 0 },
+        Publish { id: "b", canvas: "vertical", canvas_bit: 2, track: 1, spec: st320, key: secrets.Secret.new(""), vod: true, start: 0 },
+    ]
+    // Linux keeps 256 and 320 separate (2 live + 2 vod = 4 extra) + 3 base + 1 vertical rec = 8 audio.
+    let (lv, la) = count_encoder_sessions(setup, "linux", 0, true, true, false, 0, 0, 0, true, false, existing.view_of(), pending.view_of(), false)
+    assert lv == 4 && la == 8
+    // Windows maps both 256 and 320 to 192 (1 live + 1 vod = 2 extra) + 3 base + 1 vertical rec = 6 audio.
+    let (wv, wa) = count_encoder_sessions(setup, "windows", 0, true, true, false, 0, 0, 0, true, false, existing.view_of(), pending.view_of(), false)
+    assert wv == 4 && wa == 6
+}
+
+test "per-bus fence clears Wasm-only public alignment on audience expansion and generation change" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio":{"follow_scene":true},"audio_filters":[{"kind":"t/delay"}]}],"scenes":[{"id":"live","items":[{"source":"mic"}]}],"recording":{"program":{"audio":["mic"]}}}"#)?
+    let m = mixer(setup, [], 0)?
+    assert m.voices[0].effects.is_empty() && m.voices[0].suppressors.is_empty() && !m.voices[0].guests.is_empty()
+    m.voices[0].comp_latency = 5
+    m.voices[0].guests[0].public.pcm = Vec.filled(16, 0.5f32)
+    m.voices[0].guests[0].public.next_abs = .Some(256i64)
+    m.voices[0].guests[0].pub_fade = true
+    m.voices[0].pub_align.tail.samples[0] = 0.75f32
+    m.voices[0].pub_align.tail.samples[122] = -0.5f32
+    m.voices[0].pub_align.next_abs = .Some(256i64)
+    m.voices[0].pub_align.compensated = true
+    m.voices[0].iso_align.tail.samples[0] = 0.9f32
+    let tracked: Vec<VoiceAudience> = []
+    let auds = [0u16; 32]
+    let gens = [0u64; 32]
+    auds[0] = 2u16
+    gens[0] = 1u64
+    // Initial vertical-only audience leaves state intact.
+    assert !fence_bus_filter_privacy_with(mut m, mut tracked, auds, gens, 1)
+    assert m.voices[0].pub_align.tail.samples[122] == -0.5f32
+    // Expanding from vertical (2) to main+vertical (3) clears public alignment and dry delay, not ISO.
+    auds[0] = 3u16
+    assert !fence_bus_filter_privacy_with(mut m, mut tracked, auds, gens, 1)
+    assert m.voices[0].pub_align.tail.samples[0] == 0.0f32 && m.voices[0].pub_align.tail.samples[122] == 0.0f32
+    assert m.voices[0].pub_align.next_abs.is_none() && m.voices[0].pub_align.reset && !m.voices[0].pub_align.compensated
+    assert m.voices[0].guests[0].public.next_abs.is_none() && m.voices[0].guests[0].public.pcm[0] == 0.0f32 && !m.voices[0].guests[0].pub_fade
+    assert m.voices[0].iso_align.tail.samples[0] == 0.9f32
+    // Same audience with a bumped Wasm privacy generation also clears public alignment.
+    m.voices[0].pub_align.tail.samples[10] = 0.4f32
+    m.voices[0].pub_align.next_abs = .Some(384i64)
+    m.voices[0].pub_align.reset = false
+    gens[0] = 2u64
+    assert !fence_bus_filter_privacy_with(mut m, mut tracked, auds, gens, 1)
+    assert m.voices[0].pub_align.tail.samples[10] == 0.0f32 && m.voices[0].pub_align.next_abs.is_none() && m.voices[0].pub_align.reset
+}
+
+test "shared Wasm flush demand withholds keys hidden on continuing consumers and separates ISO" {
+    let setup = isocast.proto.parse_setup(r##"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},"vertical":{"width":180,"height":320,"fps":30,"follow_main":true},"sources":[{"id":"cam","kind":"color","color":"#ff0000","iso":true},{"id":"key","kind":"tone","audio":{"follow_scene":true}},{"id":"bed","kind":"tone","audio":{"follow_scene":true},"audio_filters":[{"kind":"compressor","sidechain_source":"key"}]}],"scenes":[{"id":"live","items":[{"source":"key"},{"source":"bed"}],"vertical":{"items":[{"source":"bed"}]}},{"id":"both","items":[{"source":"key"},{"source":"bed"}],"vertical":{"items":[{"source":"key"},{"source":"bed"}]}}],"recording":{"program":{"audio":["bed"]},"iso":{"enabled":true,"sources":["cam"],"audio":["key","bed"]}}}"##)?
+    let m = mixer(setup, [], 0)?
+    let c_live = isocast.control.Controller.new(setup)
+    let d_live = Demand {}
+    canvas_sound_controls(mut d_live, c_live, [])
+    let c_both = isocast.control.Controller.new(setup)
+    c_both.scene = "both"
+    let d_both = Demand {}
+    canvas_sound_controls(mut d_both, c_both, [])
+    assert d_live.sounds[1].isolated
+    // Main draining alone with no continuing vertical consumer allows key.
+    let alone = shared_wasm_flush_demand(m, d_live, d_live, 1u16, 1u16)
+    assert alone.sounds[0].key && alone.sounds[1].active && !alone.sounds[1].isolated
+    // Main draining while vertical continues (hiding key in flush_d) withholds key.
+    let shared = shared_wasm_flush_demand(m, d_live, d_live, 1u16, 3u16)
+    assert !shared.sounds[0].key && shared.sounds[1].active && !shared.sounds[1].isolated
+    // Even if flush_d showed key on both, current d hiding key on vertical withholds it.
+    let shifted = shared_wasm_flush_demand(m, d_both, d_live, 1u16, 3u16)
+    assert !shifted.sounds[0].key
+}
+
+test "failed recording sink leaves realized mask and is fenced as a new audience on reopen" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},"vertical":{"width":180,"height":320,"fps":30,"follow_main":true},"sources":[{"id":"mic","kind":"microphone","audio":{"follow_scene":true,"monitor":"monitor_and_output"},"audio_filters":[{"kind":"t/echo"}]}],"scenes":[{"id":"away","items":[],"vertical":{"items":[{"source":"mic"}]}}],"recording":{"program":{"audio":["mic"]}}}"#)?
+    let spec = WasmSpec { source: "mic", source_sig: "mic", path: "sources[0].audio_filters[0]", kind: "t/echo",
+        id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+    let bus = wasm_bus()
+    defer free_wasm(move bus)
+    bus.has_specs.store(true, .Release)
+    let m = mixer(setup, [], 0)?
+    let d = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    canvas_sound_controls(mut d, isocast.control.Controller.new(setup), [spec])
+    let bank = CanvasAudioBank { rec_shared_mask: 1u16, rec_owned_mask: 2u16 }
+    let (vlo, vhi) = sound_id_digest("vertical")
+    bank.rec_outs.push(CanvasMixOut { canvas_idx: 1, id_lo: vlo, id_hi: vhi, frame: new_aligned_framer(0, 1)?, epoch: 1 })
+    assert realized_rec_mask(bank) == 3u16
+    let wd0 = active_output_demand(m, d, realized_rec_mask(bank), false, false)
+    update_monitor_privacy(bus, m, wd0, true, false, false)
+    fence_wasm_canvas_privacy(bus, m, d, realized_rec_mask(bank), false, mut bank)
+    let g0 = bus.media.with { mut ms => ms.voices[0].priv_gen }
+    let (_, aud0) = compute_bus_routing(m, d, realized_rec_mask(bank), false, false)
+    assert !fence_bus_filter_privacy_with(mut m, mut bank.rec_aud, aud0, [g0; 32], 1)
+
+    // Fail vertical's recording sink: realized mask drops bit 1 and mic is no longer public.
+    bank.rec_outs[0].rec_failed = true
+    sync_failed_rec_mask(mut bank)
+    assert realized_rec_mask(bank) == 1u16
+    let wd_fail = active_output_demand(m, d, realized_rec_mask(bank), false, false)
+    assert !wd_fail.sounds[0].active && wd_fail.sounds[0].monitor
+    // Even without monitoring during the failed interval, reopening vertical on split fences it as new.
+    m.voices[0].pub_align.tail.samples[0] = 0.6f32
+    let failed = bank.rec_failed_mask
+    revoke_canvas_audience(mut bank, failed)
+    bank.rec_outs[0].rec_failed = false
+    bank.rec_failed_mask = 0
+    assert realized_rec_mask(bank) == 3u16
+    fence_wasm_canvas_privacy(bus, m, d, realized_rec_mask(bank), false, mut bank)
+    let g1 = bus.media.with { mut ms => ms.voices[0].priv_gen }
+    assert g1 != g0
+    let (_, aud1) = compute_bus_routing(m, d, realized_rec_mask(bank), false, false)
+    assert !fence_bus_filter_privacy_with(mut m, mut bank.rec_aud, aud1, [g1; 32], 1)
+    assert m.voices[0].pub_align.tail.samples[0] == 0.0f32
+}
+
+test "clearing bus audience tracking resets open public noise gate and keeps private ISO state" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio_filters":[{"kind":"noise_gate","open_threshold_db":-20,"close_threshold_db":-30,"attack_ms":1,"hold_ms":10000,"release_ms":100}]}],"scenes":[{"id":"live","items":[{"source":"mic"}]}],"recording":{"program":{"audio":["mic"]},"iso":{"enabled":true,"filtered":true,"audio":["mic"]}}}"#)?
+    let m = mixer(setup, [], 0)?
+    // Open both public and private gates with a loud signal.
+    for _ in 0u64..8 {
+        let loud = audiograph.Block { samples: [0.5f32; 256] }
+        let det = loud.clone()
+        m.voices[0].effects[0].process(1, mut loud, det)
+        let ploud = audiograph.Block { samples: [0.5f32; 256] }
+        let pdet = ploud.clone()
+        m.voices[0].private_fx[0].process(0, mut ploud, pdet)
+    }
+    // Below close threshold (-60 dBFS): held-open gate passes it before reset.
+    let quiet_before = audiograph.Block { samples: [0.001f32; 256] }
+    let qdet = quiet_before.clone()
+    m.voices[0].effects[0].process(1, mut quiet_before, qdet)
+    assert quiet_before.samples[64].abs() > 0.0005f32
+
+    let tracked: Vec<VoiceAudience> = [VoiceAudience { id_lo: m.voices[0].id_lo, id_hi: m.voices[0].id_hi, safe_for: 1 }]
+    m.voices[0].pub_align.tail.samples[0] = 0.3f32
+    reset_bus_public_state(mut m, mut tracked, 1)
+    assert tracked.is_empty() && m.voices[0].pub_align.tail.samples[0] == 0.0f32
+
+    // After reset, the same quiet signal is muted on the public gate; private ISO stays open.
+    let quiet_after = audiograph.Block { samples: [0.001f32; 256] }
+    let qdet2 = quiet_after.clone()
+    m.voices[0].effects[0].process(1, mut quiet_after, qdet2)
+    assert quiet_after.samples[64].abs() < 0.0001f32
+    let pquiet = audiograph.Block { samples: [0.001f32; 256] }
+    let pqdet = pquiet.clone()
+    m.voices[0].private_fx[0].process(0, mut pquiet, pqdet)
+    assert pquiet.samples[64].abs() > 0.0005f32
+}
+
+test "explicit vertical scene and array-form vertical stay independent across routing and delayed cuts" {
+    for array_form in [false, true] {
+        let vcfg = if array_form {
+            r#""canvases":[{"id":"vertical","name":"Tall","width":180,"height":320,"fps":20,"follow_main":false}],"#
+        } else {
+            r#""vertical":{"width":180,"height":320,"fps":20,"follow_main":false},"#
+        }
+        let setup = isocast.proto.parse_setup("{\"version\":1,\"name\":\"t\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":20},$vcfg\"sources\":[{\"id\":\"mic\",\"kind\":\"microphone\",\"audio\":{\"follow_scene\":true}}],\"scenes\":[{\"id\":\"live\",\"items\":[{\"source\":\"mic\"}]},{\"id\":\"away\",\"items\":[]}],\"recording\":{\"program\":{\"audio\":[\"mic\"]}}}")?
+        if array_form {
+            assert !isocast.proto.flag(extra_canvas(setup.raw, "vertical"), "follow_main", true)
+        }
+        let c = isocast.control.Controller.new(setup)
+        isocast.control.set_canvas_scene_raw(mut c, "vertical", "away")
+        assert canvas_uncovered_scene(c, "vertical") == "away"
+        let d = Demand {}
+        canvas_sound_controls(mut d, c, [])
+        assert d.vertical == 1 && d.canvas_audio[1].scene == 1
+        assert !d.canvas_audio[1].follow_main && !d.canvas_audio[1].shares_main
+        assert canvas_demand(d, 0).sounds[0].active && !canvas_demand(d, 1).sounds[0].active
+        // A delayed main cut back to "live" must not overwrite the independent vertical scene.
+        retarget_canvas_sounds(mut d, setup, "live", 0)
+        assert d.vertical == 1 && d.canvas_audio[1].scene == 1 && !canvas_demand(d, 1).sounds[0].active
+        // A delayed independent-canvas cut held via extra_scenes retargets vertical's audio to match picture.
+        let slot = CanvasSceneDemand { follow_main: false, scene: 0 }
+        set_canvas_demand_id(mut slot, "vertical")
+        d.extra_scenes[0] = slot
+        d.extra_scene_count = 1
+        assert sync_held_extra_canvas_sounds(mut d, setup)
+        assert d.canvas_audio[1].scene == 0 && canvas_demand(d, 1).sounds[0].active
+    }
+    // Linked vertical (follow_main: true) follows main even if c.vertical is stale (matches p76 canvas_scene_of).
+    let linked = isocast.proto.parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":20},"vertical":{"width":180,"height":320,"fps":20,"follow_main":true},"sources":[{"id":"mic","kind":"microphone","audio":{"follow_scene":true}}],"scenes":[{"id":"live","items":[{"source":"mic"}]},{"id":"away","items":[]}],"recording":{"program":{"audio":["mic"]}}}"#)?
+    let cl = isocast.control.Controller.new(linked)
+    cl.vertical = "away"
+    assert canvas_uncovered_scene(cl, "vertical") == "live" && !has_explicit_vertical_scene(cl)
+}
+
+test "encoder session accounting omits shared recorded extras and counts only divergent or sticky owners" {
+    let extras: Vec<str> = []
+    for i in 1u64..9 { extras.push("{\"id\":\"c$i\",\"width\":160,\"height\":90,\"fps\":20,\"follow_main\":true,\"recording\":{}}") }
+    let tones: Vec<str> = []
+    let aids: Vec<str> = []
+    for i in 0u64..13 {
+        tones.push("{\"id\":\"a$i\",\"kind\":\"tone\"}")
+        aids.push("\"a$i\"")
+    }
+    let raw = "{\"version\":1,\"name\":\"t\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":20},\"canvases\":[${std.text.join(extras, ",")}],\"sources\":[{\"id\":\"cam\",\"kind\":\"color\",\"color\":\"#ff0000\",\"iso\":true},${std.text.join(tones, ",")}],\"scenes\":[{\"id\":\"live\",\"items\":[{\"source\":\"cam\"}]}],\"recording\":{\"folder\":\"out\",\"program\":{\"encoder\":{\"codec\":\"h264\"},\"audio\":[\"a0\"]},\"iso\":{\"enabled\":true,\"sources\":[\"cam\"],\"audio\":[${std.text.join(aids, ",")}]}}}"
+    let setup = isocast.proto.parse_setup(raw)?
+    // 1 program + 1 ISO + 8 shared recorded extras = 10 video; 3 base + 13 ISO + 0 extra = 16 audio (26 <= 32).
+    let (v0, a0) = count_encoder_sessions(setup, "windows", 0, true, false, false, 0, 0, 0, true, false, [], [], false)
+    assert v0 == 10 && a0 == 16 && v0 + a0 == 26
+    // One sticky-owned recorded extra (bit 1) adds exactly 1 AAC session.
+    let (v1, a1) = count_encoder_sessions(setup, "windows", 0, true, false, false, 0, 2u16, 0, true, false, [], [], false)
+    assert v1 == 10 && a1 == 17
+    // Explicit vertical scene with scene-bound audio counts vertical as owned.
+    let vsetup = isocast.proto.parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":20},"vertical":{"width":180,"height":320,"fps":20,"follow_main":true,"recording":{}},"sources":[{"id":"m","kind":"tone","audio":{"follow_scene":true}}],"scenes":[{"id":"live","items":[{"source":"m"}]},{"id":"away","items":[]}],"recording":{"folder":"out","program":{"encoder":{"codec":"h264"},"audio":["m"]}}}"#)?
+    assert count_encoder_sessions(vsetup, "windows", 0, true, false, false, 0, 0, 0, true, false, [], [], false) == (2u64, 3u64)
+    assert count_encoder_sessions(vsetup, "windows", 0, true, false, false, 0, 0, 0, true, true, [], [], false) == (2u64, 4u64)
+}
+
+test "R3-1: same-tick source reorder and stream drain still bumps Wasm generation on audience expansion" {
+    let before = isocast.proto.parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},"vertical":{"width":180,"height":320,"fps":30,"follow_main":true},"canvases":[{"id":"square","width":180,"height":180,"fps":30,"follow_main":true}],"sources":[{"id":"mic","kind":"microphone","audio":{"follow_scene":true},"audio_filters":[{"kind":"t/echo"}]},{"id":"tone","kind":"tone"}],"scenes":[{"id":"live","items":[{"source":"tone"}],"vertical":{"items":[{"source":"mic"}]},"canvases":{"square":{"items":[{"source":"tone"}]}}}],"recording":{"program":{"audio":["mic","tone"]}}}"#)?
+    // Swap mic (0 -> 1) with unfiltered tone (1 -> 0) and expose mic on main as well.
+    let after = isocast.proto.parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},"vertical":{"width":180,"height":320,"fps":30,"follow_main":true},"canvases":[{"id":"square","width":180,"height":180,"fps":30,"follow_main":true}],"sources":[{"id":"tone","kind":"tone"},{"id":"mic","kind":"microphone","audio":{"follow_scene":true},"audio_filters":[{"kind":"t/echo"}]}],"scenes":[{"id":"live","items":[{"source":"tone"},{"source":"mic"}],"vertical":{"items":[{"source":"mic"}]},"canvases":{"square":{"items":[{"source":"tone"}]}}}],"recording":{"program":{"audio":["mic","tone"]}}}"#)?
+    let spec = WasmSpec { source: "mic", source_sig: "mic", path: "sources[0].audio_filters[0]", kind: "t/echo",
+        id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+    let bus = wasm_bus()
+    defer free_wasm(move bus)
+    bus.has_specs.store(true, .Release)
+    let m = mixer(before, [], 0)?
+    let bank = CanvasAudioBank {}
+    let d_prev = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    canvas_sound_controls(mut d_prev, isocast.control.Controller.new(before), [spec.clone()])
+    let all_three = 7u16 // main (1) | vertical (2) | square (4)
+    let wd_prev = active_output_demand(m, d_prev, all_three, false, false)
+    update_monitor_privacy(bus, m, wd_prev, true, true, false)
+    fence_wasm_canvas_privacy_at(bus, m, d_prev, all_three, false, mut bank, 0)
+    let g0 = bus.media.with { mut ms => ms.voices[0].priv_gen }
+    assert g0 != 0
+
+    // Same-tick remix (reorder) + square stream stop flush BEFORE wasm_step runs.
+    let old_sigs = [(v.name.clone(), v.source_sig.clone()) for v in m.voices]
+    remix_with(mut m, after, [], [])?
+    let d_cur = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    canvas_sound_controls(mut d_cur, isocast.control.Controller.new(after), [spec.clone()])
+    let flush_d = align_canvas_flush_demand(d_prev, d_cur, m, true, old_sigs, [])
+    // Even without an explicit prior remap call, the flush fence remaps by name and keeps (mic, vertical, g0).
+    fence_wasm_canvas_privacy_at(bus, m, flush_d, all_three, false, mut bank, 48000)
+    assert (bus.media.with { mut ms => ms.voices[1].priv_gen }) == g0
+    // Regular wasm_step + fence on main|vertical (3) sees mic expand from {vertical} to {main, vertical} and bumps g0.
+    let main_vert = 3u16
+    let wd_cur = active_output_demand(m, d_cur, main_vert, false, false)
+    update_monitor_privacy(bus, m, wd_cur, true, false, false)
+    fence_wasm_canvas_privacy_at(bus, m, d_cur, main_vert, false, mut bank, 48000)
+    let (g1, floor1) = bus.media.with { mut ms => (ms.voices[1].priv_gen, ms.voices[1].pub_min_frame) }
+    assert g1 != g0 && floor1 == 48000
+}
+
+test "R3-2: fresh public Wasm generation blocks pre-boundary live audio on monitor-lagged feed and sidechain" {
+    let raw = r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},"vertical":{"width":180,"height":320,"fps":30,"follow_main":true},"sources":[{"id":"mic","kind":"microphone","audio":{"follow_scene":true,"monitor":"monitor_and_output"},"audio_filters":[{"kind":"t/echo"}]},{"id":"music","kind":"tone","audio":{"follow_scene":true},"audio_filters":[{"kind":"t/duck","sidechain_source":"mic"}]}],"scenes":[{"id":"away","items":[],"vertical":{"items":[{"source":"mic"},{"source":"music"}]}}],"recording":{"program":{"audio":["mic","music"]},"iso":{"enabled":true,"filtered":true,"audio":["mic"]}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let sp_mic = WasmSpec { source: "mic", source_sig: "mic", path: "sources[0].audio_filters[0]", kind: "t/echo",
+        id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+    let sp_mus = WasmSpec { source: "music", source_sig: "music", path: "sources[1].audio_filters[0]", kind: "t/duck",
+        id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([("sidechain_source", isocast.proto.string("mic"))]), iso: false }
+    provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        b.wasm.has_specs.store(true, .Release)
+
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let pair = input_pair(48000, 1, 200000, true)?
+        let pre_pulse = audiograph.Block { samples: [0.75f32; 256] }
+        let post_pulse = audiograph.Block { samples: [0.25f32; 256] }
+        // Capture continuously across 140160..144512 so ingest does not reset the ring:
+        // pre-split pulse at 140160..140672 (contains 140224), silence, post-split pulse at 144000..144512.
+        let quiet = audiograph.Block.silence()
+        let pos = 140160i64
+        while pos < 144512i64 {
+            let blk = if pos < 140672i64 { pre_pulse.clone() } else if pos >= 144000i64 { post_pulse.clone() } else { quiet.clone() }
+            capture_block(mut pair, audiograph.TimedBlock { pts: pos * 2940, audio: blk }, 0, 0, false)?
+            pos += 128
+        }
+        ports.push_linear(Endpoint { spec: SoundPort { id: "mic", kind: "microphone", query: "", isolated: true }, pcm: .Some(pair), state: 1 })
+
+        let pub_feed = mixer(setup, [], 0)?; pub_feed.wasm_role = 1; pub_feed.filtered = false
+        pub_feed.voices[0].guests[0].pub_id = 11; pub_feed.voices[0].guests[0].pub_off = false
+        pub_feed.voices[1].guests[0].pub_id = 22; pub_feed.voices[1].guests[0].pub_off = false
+        pub_feed.voices[1].guests[0].side = true; pub_feed.voices[1].guests[0].key = .Some(0u64)
+        if !pub_feed.voices[1].keys.contains(0u64) { pub_feed.voices[1].keys.push(0u64) }
+        let iso_feed = mixer(setup, [], 0)?; iso_feed.wasm_role = 2; iso_feed.filtered = true
+        iso_feed.voices[0].guests[0].iso_id = 33; iso_feed.voices[0].guests[0].iso_off = false
+
+        let d = Demand { wasm: 1, epoch: 1, running: true, record: true }
+        canvas_sound_controls(mut d, isocast.control.Controller.new(setup), [sp_mic, sp_mus])
+        let bank = CanvasAudioBank {}
+        // While vertical is failed (only main=1 active), mic is monitored only.
+        let wd_fail = active_output_demand(pub_feed, d, 1u16, false, false)
+        sync_mixer_capture_floors(mut pub_feed, wd_fail, true, 140000)
+        update_monitor_privacy(b.wasm, pub_feed, wd_fail, true, false, true)
+        fence_wasm_canvas_privacy_at(b.wasm, pub_feed, d, 1u16, true, mut bank, 140000)
+        let g_old = b.wasm.media.with { mut ms => ms.voices[0].priv_gen }
+
+        // Split reopens vertical (main|vertical = 3) at boundary 144000; monitor cursor lags at 140160.
+        let wd_open = active_output_demand(pub_feed, d, 3u16, false, true)
+        sync_mixer_capture_floors(mut pub_feed, wd_open, true, 144000)
+        update_monitor_privacy(b.wasm, pub_feed, wd_open, true, false, true)
+        fence_wasm_canvas_privacy_at(b.wasm, pub_feed, d, 3u16, true, mut bank, 144000)
+        let g_new = b.wasm.media.with { mut ms => ms.voices[0].priv_gen }
+        assert g_new != g_old
+
+        // Also clear pub_feed's direct capture floor on mic to verify pub_min_frame alone blocks
+        // both direct and sidechain-key-only pre-boundary reads on the fresh generation.
+        pub_feed.privacy.voice_capture_floor[0] = NO_CAPTURE_FLOOR
+        let feed_d = wd_open.clone()
+        feed_d.sounds[0].active = true
+        feed_d.sounds[0].key = true
+        feed_d.sounds[0].filter = 0
+        feed_d.sounds[1].active = true
+        feed_d.sounds[1].filter = 1
+        let reached_mic = step_pub_voice(b, mut pub_feed, 0, feed_d, ports, 140160, 144512, 0u32)?
+        let reached_mus = step_pub_voice(b, mut pub_feed, 1, feed_d, ports, 140160, 144512, 0u32)?
+        assert reached_mic == 144512 && reached_mus == 144512
+
+        // Private ISO remains unaffected and still receives the 140160..140672 pulse.
+        let iso_d = d.clone(); iso_d.sounds[0].active = false; iso_d.sounds[0].isolated = true; iso_d.sounds[0].filter = 0
+        let _ = step_iso_voice(b, mut iso_feed, 0, iso_d, ports, 140160, 140544, false)?
+
+        b.wasm.media.with { mut ms =>
+            let saw_mic_post = false
+            let saw_mus_pre = false
+            let saw_mus_post_key = false
+            let saw_iso_pre = false
+            for batch in ms.staged {
+                if batch.id == 11 {
+                    for blk in batch.blocks {
+                        assert blk.at >= 144000
+                        if blk.at >= 144000 && blk.samples[0] > 0.2f32 { saw_mic_post = true }
+                    }
+                } else if batch.id == 22 {
+                    for blk in batch.blocks {
+                        if blk.at < 144000 {
+                            saw_mus_pre = true
+                            for x in blk.key { assert x == 0.0f32 }
+                        } else if blk.has_key && blk.key[0] > 0.2f32 {
+                            saw_mus_post_key = true
+                        }
+                    }
+                } else if batch.id == 33 {
+                    for blk in batch.blocks {
+                        if blk.at < 144000 && blk.samples[0] > 0.5f32 { saw_iso_pre = true }
+                    }
+                }
+            }
+            assert saw_mic_post
+            assert saw_mus_pre
+            assert saw_mus_post_key
+            assert saw_iso_pre
+        }
+    }
+}
+
+test "R3-4: stream admission counts only media-confirmed or pending recording AAC owners and excludes retired ones" {
+    let extras: Vec<str> = []
+    for i in 1u64..9 { extras.push("{\"id\":\"c$i\",\"width\":160,\"height\":90,\"fps\":20,\"follow_main\":true,\"recording\":{}}") }
+    let tones: Vec<str> = []
+    let aids: Vec<str> = []
+    for i in 0u64..13 {
+        tones.push("{\"id\":\"a$i\",\"kind\":\"tone\",\"audio\":{\"follow_scene\":true}}")
+        aids.push("\"a$i\"")
+    }
+    let shared_raw = "{\"version\":1,\"name\":\"t\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":20},\"canvases\":[${std.text.join(extras, ",")}],\"sources\":[{\"id\":\"cam\",\"kind\":\"color\",\"color\":\"#ff0000\",\"iso\":true},${std.text.join(tones, ",")}],\"scenes\":[{\"id\":\"live\",\"items\":[{\"source\":\"cam\"},{\"source\":\"a0\"}]}],\"recording\":{\"folder\":\"out\",\"program\":{\"encoder\":{\"codec\":\"h264\"},\"audio\":[\"a0\"]},\"iso\":{\"enabled\":true,\"sources\":[\"cam\"],\"audio\":[${std.text.join(aids, ",")}]}}}"
+    let div_raw = shared_raw.replace("\"items\":[{\"source\":\"cam\"},{\"source\":\"a0\"}]}", "\"items\":[{\"source\":\"cam\"},{\"source\":\"a0\"}],\"canvases\":{\"c1\":{},\"c2\":{},\"c3\":{},\"c4\":{},\"c5\":{},\"c6\":{}}}")
+    let div1_raw = shared_raw.replace("\"items\":[{\"source\":\"cam\"},{\"source\":\"a0\"}]}", "\"items\":[{\"source\":\"cam\"},{\"source\":\"a0\"}],\"canvases\":{\"c1\":{}}}")
+    let shared = isocast.proto.parse_setup(shared_raw)?
+    let div6 = isocast.proto.parse_setup(div_raw)?
+    let div1 = isocast.proto.parse_setup(div1_raw)?
+
+    // While paused, 6 divergent extras have not been opened by media (count_pending_rec = false):
+    // 11 video (1 prog + 1 stream + 1 ISO + 8 extras) + 16 audio (3 base + 13 ISO) = 27, not 33.
+    let net = Network { rec_take: 1 }
+    let (vp, ap) = count_encoder_sessions(div6, "windows", 0, true, true, false, 0,
+        net.rec_owned_canvases, net.rec_failed_canvases, false, false, [], [], false)
+    assert vp == 11 && ap == 16 && vp + ap == 27
+    // After reverting before resume, still 27 (nothing latched by control).
+    let (vr, ar) = count_encoder_sessions(shared, "windows", 0, true, true, false, 0,
+        net.rec_owned_canvases, net.rec_failed_canvases, true, false, [], [], false)
+    assert vr == 11 && ar == 16 && vr + ar == 27
+
+    // Media confirms c1 (bit 1 = 2) opened -> counted even when reverted or paused.
+    apply_rec_audio_owners(mut net, 1, 1, 2u16, 0u16)
+    assert net.rec_owned_canvases == 2u16
+    assert count_encoder_sessions(shared, "windows", 0, true, true, false, 0,
+        net.rec_owned_canvases, net.rec_failed_canvases, false, false, [], [], false) == (11u64, 17u64)
+    // Stale take notice is ignored.
+    apply_rec_audio_owners(mut net, 1, 0, 0u16, 0u16)
+    assert net.rec_owned_canvases == 2u16
+
+    // Media reports c1 failed/retired: excluded for the rest of take 1 even while structurally divergent.
+    apply_rec_audio_owners(mut net, 1, 1, 0u16, 2u16)
+    assert net.rec_owned_canvases == 0u16 && net.rec_failed_canvases == 2u16
+    assert count_encoder_sessions(div1, "windows", 0, true, true, false, 0,
+        net.rec_owned_canvases, net.rec_failed_canvases, true, false, [], [], false) == (11u64, 16u64)
+    // On a fresh take (take 2, rec_failed = 0), divergent c1 is counted again.
+    apply_rec_audio_owners(mut net, 2, 2, 0u16, 0u16)
+    assert net.rec_failed_canvases == 0u16
+    assert count_encoder_sessions(div1, "windows", 0, true, true, false, 0,
+        net.rec_owned_canvases, net.rec_failed_canvases, true, false, [], [], false) == (11u64, 17u64)
+}
+
+test "align_canvas_flush_demand applies tightening Cover gate while keeping ISO and normal stops intact" {
+    let (mic_lo, mic_hi) = sound_id_digest("mic")
+    let (desk_lo, desk_hi) = sound_id_digest("desk")
+    let (bed_lo, bed_hi) = sound_id_digest("bed")
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"mic","kind":"microphone"},{"id":"desk","kind":"system_audio"},{"id":"bed","kind":"media","files":["/tmp/bed.wav"]}],"scenes":[{"id":"live","items":[]}],"recording":{"program":{"audio":["mic","desk","bed"]}}}"#)?
+    let m = mixer(setup, [], 0)?
+    m.graph_gen = 7
+    let prev = Demand { epoch: 1, edge: 100, covered: false, cover_mute: true, canvas_count: 2 }
+    prev.sounds[0] = Sound { assigned: true, graph_gen: 7, id_lo: mic_lo, id_hi: mic_hi, active: true, key: true, isolated: true, monitor: true, gain: 1.0 }
+    prev.sounds[1] = Sound { assigned: true, graph_gen: 7, id_lo: desk_lo, id_hi: desk_hi, active: true, key: true, isolated: true, monitor: false, gain: 1.0 }
+    prev.sounds[2] = Sound { assigned: true, graph_gen: 7, id_lo: bed_lo, id_hi: bed_hi, active: true, cover_safe: true, gain: 1.0 }
+    prev.canvas_audio[0] = CanvasAudio { assigned: true, graph_gen: 7, active_mask: 0b111, cover_safe_mask: 0b100, on_air_mask: 0b111 }
+    prev.canvas_audio[1] = CanvasAudio { assigned: true, graph_gen: 7, active_mask: 0b111, cover_safe_mask: 0b000, on_air_mask: 0b111 }
+
+    // Normal uncovered stop keeps all audio intact.
+    let normal_cur = prev.clone()
+    normal_cur.record = false
+    let nf = align_canvas_flush_demand(prev, normal_cur, m, false, [], [])
+    assert !nf.covered && nf.epoch == 1 && nf.sounds[0].active && nf.sounds[1].active && nf.sounds[2].active
+    assert nf.canvas_audio[0].active_mask == 0b111 && nf.canvas_audio[1].active_mask == 0b111
+
+    // Ordinary cover on (mute=true) + stop/pause/split before next deadline gates mic and desk, keeps cover-safe bed on main and ISO.
+    let cov_cur = prev.clone()
+    cov_cur.covered = true
+    cov_cur.cover_mute = true
+    cov_cur.epoch = 2
+    cov_cur.edge = 250
+    let cf = align_canvas_flush_demand(prev, cov_cur, m, false, [], [])
+    assert cf.covered && cf.cover_mute && cf.epoch == 2 && cf.edge == 250
+    assert !cf.sounds[0].active && !cf.sounds[0].key && !cf.sounds[0].monitor && cf.sounds[0].isolated
+    assert !cf.sounds[1].active && !cf.sounds[1].key && cf.sounds[1].isolated
+    assert cf.sounds[2].active
+    assert cf.canvas_audio[0].active_mask == 0b100 && cf.canvas_audio[0].on_air_mask == 0b100
+    assert cf.canvas_audio[1].active_mask == 0b000 && cf.canvas_audio[1].on_air_mask == 0b000
+
+    // Open-mic cover on (mute=false) keeps mic while gating desk; upgrading to mute=true gates mic too.
+    let open_cur = cov_cur.clone()
+    open_cur.cover_mute = false
+    let of = align_canvas_flush_demand(prev, open_cur, m, false, [], [])
+    assert of.covered && !of.cover_mute && of.sounds[0].active && !of.sounds[1].active && of.sounds[2].active
+    assert of.canvas_audio[0].active_mask == 0b101 && of.canvas_audio[1].active_mask == 0b001
+    let up_cur = open_cur.clone()
+    up_cur.cover_mute = true
+    up_cur.epoch = 3
+    let uf = align_canvas_flush_demand(open_cur, up_cur, m, false, [], [])
+    assert uf.covered && uf.cover_mute && uf.epoch == 3 && !uf.sounds[0].active && uf.sounds[0].isolated
+}

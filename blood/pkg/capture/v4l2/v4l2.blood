@@ -41,6 +41,9 @@ pub shareable extern service Sys {
                  mut key: u64) -> i32 = "blood_v4l2_open_mode"
     fn poll(key: u64, mut sample: RawSample) -> i32 = "blood_v4l2_poll"
     fn poll_mjpeg(key: u64, mut sample: RawSample, mut buf: [u8], mut out_len: u64) -> i32 = "blood_v4l2_poll_mjpeg"
+    fn decode_mjpeg(src: [u8], expected_w: u32, expected_h: u32, mut dst: [u8],
+                    mut out_w: u32, mut out_h: u32) -> i32 = "blood_v4l2_decode_mjpeg"
+    fn turbojpeg_available() -> bool = "blood_v4l2_turbojpeg_available"
     fn publish_bgra(key: u64, pixels: [u8], width: u32, height: u32, pts: i64, duration: i64,
                     disc: u32, expected_gen: u64, mut sample: RawSample) -> i32 = "blood_v4l2_publish_bgra"
     fn note_drop(key: u64) -> i32 = "blood_v4l2_note_drop"
@@ -219,12 +222,46 @@ pub fn MjpegBus.recv_first(bus: MjpegBus) -> Option<MjpegJob> {
     }
 }
 
+priv const MAX_MJPEG_DIM: u32 = 8192
+priv const MAX_MJPEG_PIXELS: u64 = 67_108_864
+priv const MAX_MJPEG_BYTES: u64 = 64 * 1024 * 1024
+
+/// Decode one bounded MJPEG frame into `bgra`, using `libturbojpeg.so.0` only
+/// for self-contained baseline SOF0 frames (all referenced DQT/DHT tables
+/// present, or no DHT with Annex K injected) and falling back to the
+/// pure-Blood `capture.MjpegDecoder` for every other bounded frame or when the
+/// fast path fails. Never grows `bgra` before header and entropy validation.
+pub fn decode_mjpeg_fast(data: [u8], expected_w: u32, expected_h: u32,
+                         mut dec: capture.MjpegDecoder, mut bgra: Vec<u8>) -> Option<(u32, u32)> needs { Sys } {
+    if data.len() < 4 || data.len() > MAX_MJPEG_BYTES { return .None }
+    if expected_w > MAX_MJPEG_DIM || expected_h > MAX_MJPEG_DIM { return .None }
+    if expected_w > 0 && expected_h > 0 {
+        let pixels = expected_w.to_u64() * expected_h.to_u64()
+        if pixels > MAX_MJPEG_PIXELS { return .None }
+        let dw = 0u32
+        let dh = 0u32
+        let rc = Sys.decode_mjpeg(data, expected_w, expected_h, mut bgra, mut dw, mut dh)
+        if rc == 2 && dw == expected_w && dh == expected_h {
+            let need = pixels * 4
+            if bgra.len() < need { bgra = Vec.zeroed_u8(need) }
+            rc = Sys.decode_mjpeg(data, expected_w, expected_h, mut bgra, mut dw, mut dh)
+        }
+        if rc == 1 && dw == expected_w && dh == expected_h { return .Some((dw, dh)) }
+        if rc < 0 { return .None }
+    }
+    match try dec.decode_bgra(data, expected_w, expected_h, mut bgra) {
+        .Ok(sz) => .Some(sz),
+        .Err(_) => .None,
+    }
+}
+
+pub fn turbojpeg_available() -> bool needs { Sys } { Sys.turbojpeg_available() }
+
 pub fn decode_mjpeg_job(bus: MjpegBus, mut dec: capture.MjpegDecoder, mut bgra: Vec<u8>, job: MjpegJob) needs { Sys } {
     if bus.stop_flag.load(.Acquire) { return }
     let out = RawSample {}
     let has_frame = false
-    let decoded = try dec.decode_bgra(job.data.view_of(), job.sample.width, job.sample.height, mut bgra)
-    if decoded is .Ok((dw, dh)) {
+    if decode_mjpeg_fast(job.data.view_of(), job.sample.width, job.sample.height, mut dec, mut bgra) is .Some((dw, dh)) {
         let bytes_needed = dw.to_u64() * dh.to_u64() * 4
         let pub_rc = Sys.publish_bgra(job.stream_id, bgra[0..bytes_needed], dw, dh,
             job.sample.pts, job.sample.duration, job.sample.discontinuity, job.c_gen, mut out)
@@ -469,8 +506,7 @@ pub layer Input: capture.Capture needs { Sys, MjpegMode } {
             let rc = Sys.poll_mjpeg(id, mut raw, mut video.raw_buf, mut got)
             if rc == 3 && got > 0 && got <= video.raw_buf.len() {
                 let c_gen = raw.token
-                let decoded = try video.decoder.decode_bgra(video.raw_buf[0..got], raw.width, raw.height, mut video.bgra_buf)
-                if decoded is .Ok((dw, dh)) {
+                if decode_mjpeg_fast(video.raw_buf[0..got], raw.width, raw.height, mut video.decoder, mut video.bgra_buf) is .Some((dw, dh)) {
                     let bytes_needed = dw.to_u64() * dh.to_u64() * 4
                     let pub_rc = Sys.publish_bgra(id, video.bgra_buf[0..bytes_needed], dw, dh,
                         raw.pts, raw.duration, raw.discontinuity, c_gen, mut raw)
@@ -595,6 +631,96 @@ test "async MJPEG bus decodes and reports corrupt frames cleanly without trappin
         check_async_mjpeg_bus(bus)
         bus.stop()
         assert bus.recv_first().is_none()
+    }
+}
+
+test "fast MJPEG decoder handles no-DHT, partial-DHT fallback and rejects malformed frames" {
+    provide { Sys } {
+        let dec = capture.MjpegDecoder.new()
+        let bgra: Vec<u8> = []
+        let ref_bgra: Vec<u8> = []
+        // Minimal 8x8 grayscale baseline JPEG without DHT (DC=0 -> '00', AC EOB -> '1010' in Annex K luma).
+        let nodht: Vec<u8> = [0xffu8, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00]
+        for _ in 0u64..64 { nodht.push(16u8) }
+        for b in [0xffu8, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+                  0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
+                  0x2b, 0xff, 0xd9] { nodht.push(b) }
+        assert decode_mjpeg_fast(nodht.view_of(), 8, 8, mut dec, mut bgra) is .Some((8u32, 8u32))
+        assert (try dec.decode_bgra(nodht.view_of(), 8, 8, mut ref_bgra)) is .Ok((8u32, 8u32))
+        assert bgra[3] == 255u8 && (bgra[0].to_i32() - ref_bgra[0].to_i32()).abs() <= 1
+        // Dimension mismatch rejected.
+        assert decode_mjpeg_fast(nodht.view_of(), 16, 16, mut dec, mut bgra).is_none()
+
+        // Partial DHT (only DC0 supplied, AC0 omitted -> falls back to pure-Blood Annex K per-slot).
+        let partial: Vec<u8> = [0xffu8, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00]
+        for _ in 0u64..64 { partial.push(16u8) }
+        for b in [0xffu8, 0xc4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+                  0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+                  0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
+                  0x57, 0xff, 0xd9] { partial.push(b) }
+        assert decode_mjpeg_fast(partial.view_of(), 8, 8, mut dec, mut bgra) is .Some((8u32, 8u32))
+
+        // Progressive SOF2, duplicate SOF0, and truncated payloads are rejected.
+        let prog = [0xffu8, 0xd8, 0xff, 0xc2, 0x00, 0x0b, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9]
+        assert decode_mjpeg_fast(prog, 8, 8, mut dec, mut bgra).is_none()
+        let dup = [0xffu8, 0xd8,
+                   0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+                   0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+                   0xff, 0xd9]
+        assert decode_mjpeg_fast(dup, 8, 8, mut dec, mut bgra).is_none()
+        assert decode_mjpeg_fast([0xffu8, 0xd8, 0xff], 8, 8, mut dec, mut bgra).is_none()
+
+        // 1-byte input and header-only 4096x4096 bomb never grow `bgra`; over-cap dims rejected.
+        let bomb_out: Vec<u8> = []
+        assert decode_mjpeg_fast([0xffu8], 8192, 8192, mut dec, mut bomb_out).is_none()
+        assert bomb_out.is_empty()
+        let bomb: Vec<u8> = [0xffu8, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00]
+        for _ in 0u64..64 { bomb.push(1u8) }
+        for b in [0xffu8, 0xc0, 0x00, 0x0b, 0x08, 0x10, 0x00, 0x10, 0x00, 0x01, 0x01, 0x11, 0x00,
+                  0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x00, 0xff, 0xd9] { bomb.push(b) }
+        assert decode_mjpeg_fast(bomb.view_of(), 4096, 4096, mut dec, mut bomb_out).is_none()
+        assert bomb_out.is_empty()
+        assert decode_mjpeg_fast(nodht.view_of(), 8193, 8, mut dec, mut bomb_out).is_none()
+        assert bomb_out.is_empty()
+
+        // 8-bit SOF1, missing EOI, padding before EOI, and padding after EOI all decode.
+        let sof1 = nodht.clone()
+        assert sof1[71] == 0xffu8 && sof1[72] == 0xc0u8
+        sof1[72] = 0xc1u8
+        assert decode_mjpeg_fast(sof1.view_of(), 8, 8, mut dec, mut bgra) is .Some((8u32, 8u32))
+        assert bgra[0] == 128u8 && bgra[3] == 255u8
+        let no_eoi = nodht[0..nodht.len() - 2]
+        assert decode_mjpeg_fast(no_eoi, 8, 8, mut dec, mut bgra) is .Some((8u32, 8u32))
+        let pad_before: Vec<u8> = [b for b in no_eoi]
+        for _ in 0u64..32 { pad_before.push(0u8) }
+        pad_before.push(0xffu8)
+        pad_before.push(0xd9u8)
+        assert decode_mjpeg_fast(pad_before.view_of(), 8, 8, mut dec, mut bgra) is .Some((8u32, 8u32))
+        let pad_after = nodht.clone()
+        for _ in 0u64..32 { pad_after.push(0u8) }
+        assert decode_mjpeg_fast(pad_after.view_of(), 8, 8, mut dec, mut bgra) is .Some((8u32, 8u32))
+
+        // Alternating custom AC0 (0->EOB, 10->0x01) must not bleed into a subsequent
+        // partial-DHT frame (DC0 only, entropy 0x57 -> all 128 under Annex K AC0),
+        // and a frame missing its DQT must still fail after a valid frame.
+        let custom: Vec<u8> = [0xffu8, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00]
+        for _ in 0u64..64 { custom.push(16u8) }
+        for b in [0xffu8, 0xc4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+                  0xffu8, 0xc4, 0x00, 0x15, 0x10, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00, 0x01,
+                  0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+                  0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
+                  0x57, 0xff, 0xd9] { custom.push(b) }
+        let no_dqt = [0xffu8, 0xd8,
+                      0xff, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+                      0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
+                      0x2b, 0xff, 0xd9]
+        for _ in 0u64..2 {
+            assert decode_mjpeg_fast(custom.view_of(), 8, 8, mut dec, mut bgra) is .Some((8u32, 8u32))
+            assert decode_mjpeg_fast(partial.view_of(), 8, 8, mut dec, mut bgra) is .Some((8u32, 8u32))
+            for px in 0u64..64 { assert bgra[px * 4] == 128u8 && bgra[px * 4 + 3] == 255u8 }
+            assert decode_mjpeg_fast(no_dqt, 8, 8, mut dec, mut bgra).is_none()
+        }
+        let _ = turbojpeg_available()
     }
 }
 

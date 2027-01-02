@@ -1,0 +1,341 @@
+/// Bounded SVG 1.1 `<pattern>` definition parsing, `href` inheritance, offscreen tile
+/// rasterization, and tiled paint-server execution (`caps: []`, zero `unsafe`).
+namespace svg
+
+priv const MAX_PATTERN_DEFS: u64 = 4096
+priv const MAX_PATTERN_DEPTH: u64 = 4
+priv const MAX_PATTERN_HREF_DEPTH: u64 = 16
+priv const MAX_PATTERN_TILE_DIM: u64 = 2048
+priv const MAX_PATTERN_TILE_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_PATTERN_OPS: u64 = 256
+
+priv struct PatternDef {
+    priv id: Span,
+    priv content_start_idx: u64,
+    priv has_children: bool,
+    priv href: Span,
+    priv pattern_units: GradUnits,
+    priv has_units: bool,
+    priv content_units: GradUnits,
+    priv has_content_units: bool,
+    priv x: FilterDim,
+    priv y: FilterDim,
+    priv w: FilterDim,
+    priv h: FilterDim,
+    priv has_viewbox: bool,
+    priv vb_x: f64,
+    priv vb_y: f64,
+    priv vb_w: f64,
+    priv vb_h: f64,
+    priv par: Option<Span>,
+    priv has_par: bool,
+    priv transform: Transform,
+    priv has_tf: bool,
+}
+
+priv fn parse_pattern_def(data: [u8], attrs: [XmlAttr], start_idx: u64, self_close: bool, events: [XmlEvent]) -> PatternDef {
+    let id = match find_attr(data, attrs, "id") {
+        .Some(s) => trim_span(data, s)
+        .None => span_empty()
+    }
+    let has_children = if self_close || start_idx + 1u64 >= events.len() {
+        false
+    } else {
+        events[start_idx + 1u64] is .Open
+    }
+    let pd = PatternDef {
+        id,
+        content_start_idx: start_idx,
+        has_children,
+        href: parse_local_href(data, attrs) ?? span_empty(),
+        pattern_units: .ObjectBoundingBox,
+        has_units: false,
+        content_units: .UserSpaceOnUse,
+        has_content_units: false,
+        x: filter_dim_unset(0.0, false),
+        y: filter_dim_unset(0.0, false),
+        w: filter_dim_unset(0.0, false),
+        h: filter_dim_unset(0.0, false),
+        has_viewbox: false,
+        vb_x: 0.0, vb_y: 0.0, vb_w: 0.0, vb_h: 0.0,
+        par: .None,
+        has_par: false,
+        transform: tf_identity(),
+        has_tf: false,
+    }
+    for a in attrs {
+        let k = local_name(data, a.name)
+        if span_eq(data, k, "patternUnits") {
+            let v = trim_span(data, a.val)
+            if span_eq(data, v, "userSpaceOnUse") { pd.pattern_units = .UserSpaceOnUse; pd.has_units = true }
+            else if span_eq(data, v, "objectBoundingBox") { pd.pattern_units = .ObjectBoundingBox; pd.has_units = true }
+        } else if span_eq(data, k, "patternContentUnits") {
+            let v = trim_span(data, a.val)
+            if span_eq(data, v, "userSpaceOnUse") { pd.content_units = .UserSpaceOnUse; pd.has_content_units = true }
+            else if span_eq(data, v, "objectBoundingBox") { pd.content_units = .ObjectBoundingBox; pd.has_content_units = true }
+        } else if span_eq(data, k, "x") {
+            if parse_filter_dim(data, a.val) is .Some(d) { pd.x = d }
+        } else if span_eq(data, k, "y") {
+            if parse_filter_dim(data, a.val) is .Some(d) { pd.y = d }
+        } else if span_eq(data, k, "width") {
+            if parse_filter_dim(data, a.val) is .Some(d) { pd.w = d }
+        } else if span_eq(data, k, "height") {
+            if parse_filter_dim(data, a.val) is .Some(d) { pd.h = d }
+        } else if span_eq(data, k, "viewBox") {
+            if parse_viewbox(data, a.val) is .Some(vb) {
+                pd.has_viewbox = true
+                pd.vb_x = vb.0; pd.vb_y = vb.1; pd.vb_w = vb.2; pd.vb_h = vb.3
+            }
+        } else if span_eq(data, k, "preserveAspectRatio") {
+            pd.par = .Some(a.val)
+            pd.has_par = true
+        } else if span_eq(data, k, "patternTransform") {
+            let tf = parse_transform(data, a.val)
+            if tf.is_finite() { pd.transform = tf; pd.has_tf = true }
+        }
+    }
+    pd
+}
+
+priv fn resolve_pattern_hrefs(data: [u8], mut pdefs: Vec<PatternDef>, pat_index: [u64]) {
+    let n = pdefs.len()
+    if n <= 1u64 { return }
+    for i in 0..n {
+        if pdefs[i].href.is_empty() { continue }
+        let cur = i
+        for _ in 0..MAX_PATTERN_HREF_DEPTH {
+            let h = pdefs[cur].href
+            if h.is_empty() { break }
+            let .Some(ti) = find_span_index(data, pdefs.view_of(), pat_index, h, |p| p.id) else { break }
+            if ti == i || ti == cur { break }
+            let src = pdefs[ti].clone()
+            if !pdefs[i].has_units && src.has_units {
+                pdefs[i].pattern_units = src.pattern_units; pdefs[i].has_units = true
+            }
+            if !pdefs[i].has_content_units && src.has_content_units {
+                pdefs[i].content_units = src.content_units; pdefs[i].has_content_units = true
+            }
+            if !pdefs[i].x.set && src.x.set { pdefs[i].x = src.x }
+            if !pdefs[i].y.set && src.y.set { pdefs[i].y = src.y }
+            if !pdefs[i].w.set && src.w.set { pdefs[i].w = src.w }
+            if !pdefs[i].h.set && src.h.set { pdefs[i].h = src.h }
+            if !pdefs[i].has_viewbox && src.has_viewbox {
+                pdefs[i].has_viewbox = true
+                pdefs[i].vb_x = src.vb_x; pdefs[i].vb_y = src.vb_y
+                pdefs[i].vb_w = src.vb_w; pdefs[i].vb_h = src.vb_h
+            }
+            if !pdefs[i].has_par && src.has_par {
+                pdefs[i].par = src.par; pdefs[i].has_par = true
+            }
+            if !pdefs[i].has_tf && src.has_tf {
+                pdefs[i].transform = src.transform; pdefs[i].has_tf = true
+            }
+            if !pdefs[i].has_children && src.has_children {
+                pdefs[i].content_start_idx = src.content_start_idx
+                pdefs[i].has_children = true
+            }
+            cur = ti
+        }
+    }
+}
+
+/// Rasterizes pattern `pat_idx` into a bounded pooled tile canvas and fills `ctx.path`
+/// (or `ctx.stroke_path` when `!is_fill`) with the tiled result.
+priv fn paint_path_pattern(
+    doc: [u8], events: [XmlEvent], event_attrs: [XmlAttr], vp: Viewport,
+    pat_idx: u64, is_fill: bool, rule: FillRule, op: f64,
+    st: RenderState, frame: ViewportFrame, use_depth: u64,
+    mut canvas: Canvas, mut ctx: Context,
+) {
+    if use_depth >= MAX_USE_DEPTH || ctx.active_patterns.len() >= MAX_PATTERN_DEPTH ||
+       ctx.active_patterns.contains(pat_idx) || ctx.pattern_ops >= MAX_PATTERN_OPS ||
+       render_budget_spent(ctx) || ctx.layer_work_bytes >= MAX_RENDER_LAYER_WORK_BYTES {
+        return
+    }
+    let pd = ctx.pattern_defs[pat_idx].clone()
+    if !pd.has_children { return }
+    if pd.has_viewbox && (!(pd.vb_w > 0.0) || !(pd.vb_h > 0.0) || !pd.vb_w.is_finite() || !pd.vb_h.is_finite()) {
+        return
+    }
+    let need_bbox = (pd.pattern_units is .ObjectBoundingBox) ||
+                    (!pd.has_viewbox && (pd.content_units is .ObjectBoundingBox))
+    let bbox = if need_bbox { path_bbox(ctx.path) } else { bbox_empty() }
+    let (bx, by, bw, bh): (f64, f64, f64, f64) = if bbox.valid {
+        (bbox.min_x, bbox.min_y, bbox.max_x - bbox.min_x, bbox.max_y - bbox.min_y)
+    } else {
+        (0.0, 0.0, 0.0, 0.0)
+    }
+    if need_bbox && (!bbox.valid || !(bw > 0.0) || !(bh > 0.0) || !bw.is_finite() || !bh.is_finite()) {
+        return
+    }
+    let px = resolve_filter_dim(pd.x, pd.pattern_units, bx, bw, frame.ref_w)
+    let py = resolve_filter_dim(pd.y, pd.pattern_units, by, bh, frame.ref_h)
+    let pw = resolve_filter_size(pd.w, pd.pattern_units, bw, frame.ref_w)
+    let ph = resolve_filter_size(pd.h, pd.pattern_units, bh, frame.ref_h)
+    if !px.is_finite() || !py.is_finite() || !pw.is_finite() || !ph.is_finite() || pw <= 1e-9 || ph <= 1e-9 {
+        return
+    }
+
+    let pat_to_dev = tf_mul(st.transform, tf_mul(pd.transform, tf_translate(px, py)))
+    if !pat_to_dev.is_finite() { return }
+    let sx = std.f64.sqrt(pat_to_dev.a * pat_to_dev.a + pat_to_dev.b * pat_to_dev.b)
+    let sy = std.f64.sqrt(pat_to_dev.c * pat_to_dev.c + pat_to_dev.d * pat_to_dev.d)
+    if !sx.is_finite() || !sy.is_finite() || sx <= 1e-9 || sy <= 1e-9 { return }
+
+    let tw_f = clamp_f64(std.f64.ceil(pw * sx), 1.0, MAX_PATTERN_TILE_DIM.to_f64())
+    let th_f = clamp_f64(std.f64.ceil(ph * sy), 1.0, MAX_PATTERN_TILE_DIM.to_f64())
+    let max_px_f = (MAX_PATTERN_TILE_BYTES / 4u64).to_f64()
+    if tw_f * th_f > max_px_f {
+        let shrink = std.f64.sqrt(max_px_f / (tw_f * th_f))
+        tw_f = std.f64.max(1.0, std.f64.floor(tw_f * shrink))
+        th_f = std.f64.max(1.0, std.f64.floor(th_f * shrink))
+    }
+    let tw = std.num.max(1u64, std.num.min(tw_f.to_u64(), MAX_PATTERN_TILE_DIM))
+    let th = std.num.max(1u64, std.num.min(th_f.to_u64(), MAX_PATTERN_TILE_DIM))
+
+    let tile_to_dev = tf_mul(pat_to_dev, tf_scale(pw / tw.to_f64(), ph / th.to_f64()))
+    let .Some(dev_to_tile) = tile_to_dev.invert() else { return }
+    if !dev_to_tile.is_finite() { return }
+
+    // B3: charge clipped destination-pixel sampling work before allocating/rasterizing the tile.
+    let dst_bb = if is_fill { path_bbox(ctx.path) } else { path_bbox(ctx.stroke_path) }
+    let .Some((paint_clip, paint_bytes)) = clipped_bbox_paint_rect(dst_bb, st.transform, frame.clip, canvas.width, canvas.height) else { return }
+    if !charge_layer_work(paint_bytes.saturating_mul(4u64), mut ctx) { return }
+
+    let .Some(tile) = acquire_canvas_buf(tw, th, true, mut ctx) else { return }
+    ctx.pattern_ops += 1u64
+
+    let (content_tf, p_ref_w, p_ref_h): (Transform, f64, f64) = if pd.has_viewbox {
+        (
+            compute_viewbox_tf(doc, pd.par, pd.vb_x, pd.vb_y, pd.vb_w, pd.vb_h, tw.to_f64(), th.to_f64()),
+            pd.vb_w,
+            pd.vb_h,
+        )
+    } else if pd.content_units is .ObjectBoundingBox {
+        (
+            tf_mul(tf_scale(tw.to_f64() / pw, th.to_f64() / ph), tf_scale(bw, bh)),
+            1.0,
+            1.0,
+        )
+    } else {
+        (
+            tf_scale(tw.to_f64() / pw, th.to_f64() / ph),
+            frame.ref_w,
+            frame.ref_h,
+        )
+    }
+
+    // Apply the content `<pattern>` element's own presentation attributes and CSS.
+    let p_state = default_state()
+    let p_init_meta = StateMeta { overflow: .Clip, stroke_width_pct: .None, pushed_layer: false }
+    let p_meta = p_init_meta.clone()
+    let pat_anc: Vec<CssElemInfo> = []
+    let cidx = pd.content_start_idx
+    if cidx < events.len() {
+        if events[cidx] is .Open { name: pn, attr_start: pas, attr_len: pal, .. } {
+            let pattrs = event_attrs[pas..pas + pal]
+            ctx.css_matched.clear()
+            if !ctx.css.rules.is_empty() {
+                let pinfo = make_css_elem(doc, local_name(doc, pn), pattrs, pas, pal, 1, false, 0)
+                let empty_e: [CssElemInfo] = []
+                collect_matching_css_rules(doc, event_attrs, ctx.css, empty_e, empty_e, pinfo, false, false, mut ctx.css_matched)
+                pat_anc.push(move pinfo)
+            }
+            apply_element_attrs(
+                doc, pattrs, p_init_meta, mut p_state, mut p_meta,
+                ctx.css, ctx.css_matched.view_of(),
+                mut ctx.styles, mut ctx.styles_imp, mut ctx.entity_buf,
+                mut ctx.dash_patterns, mut ctx.dash_index, mut ctx.dash_tmp, mut ctx.path_commands,
+            )
+        }
+    }
+    p_state.transform = content_tf
+    p_state.display_none = false
+    p_state.in_defs = false
+    p_state.group_opacity = 1.0
+    p_meta.clip_path = .None; p_meta.clip_path_in_css = false
+    p_meta.mask_ref = .None; p_meta.mask_ref_in_css = false
+    p_meta.filter_ref = .None; p_meta.filter_ref_in_css = false
+    p_meta.pushed_layer = false
+
+    // Save caller's active paths and dirty range while rasterizing the pattern tile.
+    let saved_path = std.mem.replace(mut ctx.path, path_buf_new(0))
+    let saved_stroke = std.mem.replace(mut ctx.stroke_path, path_buf_new(0))
+    let saved_dmin = ctx.dirty_min
+    let saved_dmax = ctx.dirty_max
+    let vp_base = ctx.vp_stack.len()
+    let pat_base = ctx.active_patterns.len()
+    ctx.active_patterns.push(pat_idx)
+    ctx.dirty_min = th
+    ctx.dirty_max = 0u64
+    ctx.vp_stack.push(ViewportFrame {
+        depth: ctx.state_stack.len(),
+        ref_w: p_ref_w,
+        ref_h: p_ref_h,
+        clip: ClipRect { x0: 0, y0: 0, x1: tw, y1: th },
+    })
+    let no_use_size = UseSize { width: .None, height: .None }
+    render_subtree(
+        doc, events, event_attrs, cidx + 1u64, false, no_use_size,
+        vp, p_state, p_meta, use_depth + 1u64,
+        pat_anc.view_of(), false,
+        mut tile, mut ctx,
+    )
+    ctx.vp_stack.truncate(vp_base)
+    ctx.active_patterns.truncate(pat_base)
+    let ty0 = std.num.min(ctx.dirty_min, th)
+    let ty1 = std.num.min(ctx.dirty_max, th)
+    ctx.dirty_min = saved_dmin
+    ctx.dirty_max = saved_dmax
+    ctx.path = move saved_path
+    ctx.stroke_path = move saved_stroke
+
+    if ty0 < ty1 {
+        let tile_work = (ty1 - ty0).saturating_mul(tw).saturating_mul(4u64)
+        ctx.layer_work_bytes = ctx.layer_work_bytes.saturating_add(tile_work)
+        if is_fill {
+            raster_fill_pixmap_clipped(
+                mut canvas, ctx.path, st.transform, rule,
+                tile.pixels.view_of(), tw, th, dev_to_tile, op,
+                true, true, paint_clip, mut ctx.raster_sc,
+            )
+            ctx.stats.fills += 1u64
+        } else {
+            raster_fill_pixmap_clipped(
+                mut canvas, ctx.stroke_path, st.transform, .NonZero,
+                tile.pixels.view_of(), tw, th, dev_to_tile, op,
+                true, true, paint_clip, mut ctx.raster_sc,
+            )
+            ctx.stats.strokes += 1u64
+        }
+    } else {
+        ctx.raster_sc.min_y = canvas.height
+        ctx.raster_sc.max_y = 0u64
+    }
+    release_canvas_buf(move tile, ty0, ty1, mut ctx)
+}
+
+test "SVG pattern tiles, inherits via href, and breaks cycles" {
+    let s = render(
+        b"<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><defs><pattern id='p' width='4' height='4' patternUnits='userSpaceOnUse'><rect width='2' height='4' fill='#ff0000'/><rect x='2' width='2' height='4' fill='#00ff00'/></pattern><pattern id='q' href='#p'/></defs><rect width='16' height='16' fill='url(#q)'/></svg>",
+        0, 0,
+    )?
+    assert s.pixels[0] == 255u8 && s.pixels[1] == 0u8
+    assert s.pixels[3 * 4] == 0u8 && s.pixels[3 * 4 + 1] == 255u8
+    assert s.pixels[4 * 4] == 255u8 && s.pixels[4 * 4 + 1] == 0u8
+
+    // Cycle must terminate cleanly without trapping.
+    let cyc = render(
+        b"<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><defs><pattern id='a' width='4' height='4' patternUnits='userSpaceOnUse'><rect width='4' height='4' fill='url(#b)'/></pattern><pattern id='b' width='4' height='4' patternUnits='userSpaceOnUse'><rect width='4' height='4' fill='url(#a)'/></pattern></defs><rect width='8' height='8' fill='url(#a)'/></svg>",
+        0, 0,
+    )?
+    assert cyc.width == 8 && cyc.height == 8
+
+    // B1: split winding summing to 2^31 (16,384 + 16,384) * 65,536 must wrap cleanly, not trap.
+    let wdoc = "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='1'><defs><pattern id='p' width='1' height='1' patternUnits='userSpaceOnUse'><rect width='1' height='1' fill='#ff0000'/></pattern></defs><path fill='url(#p)' d='"
+    for _ in 0..16384u64 { wdoc.push("M0 0v1h3V0z") }
+    for _ in 0..16384u64 { wdoc.push("M1 0v1h2V0z") }
+    wdoc.push("'/></svg>")
+    let ws = render(wdoc, 0, 0)?
+    assert ws.width == 4 && ws.height == 1
+}

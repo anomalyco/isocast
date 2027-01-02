@@ -115,6 +115,10 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
         let left = std.num.min(2147483647u64, due.saturating_sub(micros()/1000)).to_i32()
         if timeout < 0 || left < timeout { timeout = left }
     }
+    if s.on_air.settle_at > 0 {
+        let left = std.num.min(2147483647u64, s.on_air.settle_at.saturating_sub(micros()/1000)).to_i32()
+        if timeout < 0 || left < timeout { timeout = left }
+    }
     timeout = chat_timeout(s.room, timeout, Host.wall())
     timeout = feature_timeout(s, timeout)
     for reader in s.room.waiters {
@@ -303,6 +307,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     process_hotkey_shots(mut s)
     ws_flush(mut s, mut io)?
     publish_mutes_to(mutes, mut s)
+    pump_on_air(mut s)
     finish_calibration(mut s, io)
 }
 
@@ -393,7 +398,10 @@ priv fn admit_sample(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transpo
     if item.monitor { send_picture(mut s, item, bytes); send_video(mut s, mut io, mut slots, item, bytes); return false }
     fanout(mut s, item, bytes)
     if item.portrait && item.config { s.portrait_header = move bytes; return false }
-    if (item.portrait || (item.audio && !item.archive)) && item.epoch >= s.demand.epoch {
+    let v_bit = canvas_bit_for(s.ctl.setup, "vertical")
+    let v_kbps = effective_aac_kbps(s.cfg.os, if portrait_stream(s.ctl.setup) is .Some(ps) { ps.audio_bitrate_kbps } else { s.ctl.setup.stream.audio_bitrate_kbps })
+    let portrait_audio_ok = item.audio && !item.archive && (item.audio_canvas_mask & v_bit) != 0u16 && item.audio_bitrate_kbps.to_u64() == v_kbps
+    if (item.portrait || portrait_audio_ok) && item.epoch >= s.demand.epoch {
         if s.portrait.take() is .Some(u) {
             if u.close_by == 0 {
                 u.publisher.on_tick(micros())
@@ -406,14 +414,16 @@ priv fn admit_sample(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transpo
         return (!s.net.routes.is_empty() && item.epoch == s.demand.epoch) ||
             (s.portrait.is_some() && item.epoch >= s.demand.epoch)
     }
-    if s.demand.replaying && item.epoch >= s.demand.epoch && !item.config && !item.archive {
+    let m_kbps = effective_aac_kbps(s.cfg.os, s.ctl.setup.stream.audio_bitrate_kbps)
+    let main_audio_ok = !item.audio || ((item.audio_canvas_mask & 1u16) != 0u16 && item.audio_bitrate_kbps.to_u64() == m_kbps)
+    if s.demand.replaying && main_audio_ok && item.epoch >= s.demand.epoch && !item.config && !item.archive {
         if s.buffer.take() is .Some(buf) {
             buffer_packet(mut buf, item, bytes, s.ctl.setup.canvas.fps)
             s.buffer = .Some(buf)
         }
     }
     if item.config { s.header = move bytes; return false }
-    if s.link.take() is .Some(u) {
+    if main_audio_ok && s.link.take() is .Some(u) {
         if admitted == 0 { u.publisher.on_tick(micros()) }
         if u.close_by == 0 && item.epoch >= s.demand.epoch {
             if !s.demand.broadcast && u.drain_by == 0 { u.drain_by = micros() + 400000 }
@@ -423,7 +433,7 @@ priv fn admit_sample(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transpo
         return item.epoch >= s.demand.epoch
     }
     (!s.net.routes.is_empty() && item.epoch == s.demand.epoch) ||
-        (s.portrait.is_some() && item.audio && !item.archive && item.epoch >= s.demand.epoch)
+        (s.portrait.is_some() && portrait_audio_ok && item.epoch >= s.demand.epoch)
 }
 
 priv fn inbox(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b: Bridge)
@@ -529,8 +539,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     if s.ctl.engine_state is .Idle | .Stopping { s.ctl.engine_state = .Starting }
     if (s.demand.watching & SNAP_ONLY) == 0 { s.engine_started_ms = Host.wall() }
     let setup = published_setup(s)
-    s.vst_bypassed = false
-    s.vst_since = 0
+    clear_vst_bypass(mut s)
     s.inputs.clear()
     s.levels = [Level {}; 32]
     s.exclusions = excluded_apps(s.ctl.setup)
@@ -562,6 +571,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     stream_graph(mut setup)
     let video = program_codec(setup.recording.codec)
     publish_mutes_to(b.mutes, mut s)
+    sync_stream_audio_demand(mut s)
     b.desired.with { mut v => v = s.demand.clone() }
     let error: Option<Fault> = .None
     scope {
@@ -624,6 +634,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
                     published_data = s.demand.data_version
                 }
                 publish_mutes_to(b.mutes, mut s)
+                sync_stream_audio_demand(mut s)
                 if s.reopen || optimize_holding_media(s) { b.desired.with { mut v => v.running = false } }
                 else { b.desired.with { mut v => v = s.demand.clone() } }
                 flush_clients(mut s, mut io)
@@ -675,6 +686,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     s.stinger_rev = 0
     notify(mut s, .EngineStopped)?
     emit_engine_changed(mut s, false)
+    on_air_engine_changed(mut s, false)
     s.reopen = false
     flush_clients(mut s, mut io)
 }
@@ -714,7 +726,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     let s = Server { env_key, local, book, ctl: isocast.control.Controller.new(setup), cfg: cfg.clone(), key }
     defer release_all_root_handles(mut s)
     s.accounts.providers = account_settings()
-    defer { account_cancel(mut s.accounts, mut io); for i in 0..s.accounts.providers.len() { s.accounts.providers[i].secret.wipe() } }
+    defer { account_cancel(mut s.accounts, mut io); for i in 0..s.accounts.providers.len() { wipe_provider_secrets(mut s.accounts.providers[i]) } }
     s.demand.data_version = Host.wall()*1000
     defer Host.ring_close()
     defer { let _ = Host.os_rpc("os_close", "{}") }
@@ -765,12 +777,18 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     }
     // Restoring a collection may replace the controller. Its capture
     // backend belongs to this process, never to the saved collection.
-    if platform.devices.is_object() { s.ctl.snapshot.devices = platform.devices.clone() }
+    if platform.devices.is_object() {
+        s.inv.screen_mics = isocast.proto.strings(isocast.proto.get(platform.devices, "_device_screen_mics"))
+        s.ctl.snapshot.devices = drop_json_field(platform.devices, "_device_screen_mics")
+    }
     load_projectors(mut s)
     s.ctl.scripted = !cfg.screen_script.is_empty()
     restore_plugins(mut s, mut io)
     defer stop_plugins(s)
+    restore_on_air(mut s, platform.paths.source)
     restore_cover(mut s)
+    sync_canvas_scene_demand(mut s)
+    canvas_sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
     record_mute_state(mut s)
     fence_inputs(mut s)
     snaps.outbound.loopback_ca = std.sys.Env.var_non_empty("ISOCAST_TLS_CA_DER") ?? ""
@@ -853,5 +871,6 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     retry_final_manifests(mut s)
     std.sys.Fs.remove("${s.book.dir}/cues.json") ?? ()
     if loop_err is .Some(e) { fail e }
+    stop_on_air(mut s)
     std.sys.Fs.remove(s.run_path) ?? ()
 }

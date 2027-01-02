@@ -35,6 +35,7 @@ priv fn collection_text(v: std.json.Value) -> str {
     text.push(RESOLVED_FILTERS)
     text.push(RESOLVED_TRANSITIONS)
     text.push(RESOLVED_TEXTS)
+    text.push(RESOLVED_INLINE_IMAGES)
     if v is .Object { keys, values } {
         for i in 0..keys.len() {
             let v_i = values.get(i)
@@ -177,11 +178,18 @@ priv fn library_error(err: isocast.library.Error) -> isocast.proto.RpcError {
 /// idle preview keepalive is still warm).
 priv fn apply_switch_doc(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, doc: std.json.Value, preview: bool, saved: bool)
     -> std.json.Value fails { isocast.proto.RpcError } {
+    apply_switch_doc_mode(mut s, mut out, caller, doc, preview, saved, false)?
+}
+
+priv fn apply_switch_doc_mode(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, doc: std.json.Value, preview: bool, saved: bool, reset_canvases: bool)
+    -> std.json.Value fails { isocast.proto.RpcError } {
     let idle_warm = !engine_owned(s) && !output_busy(s) && (s.demand.watching & SNAP_VIEWER) == 0 &&
         (s.ctl.engine_state is .Running | .Starting)
     let prev_state = s.ctl.engine_state
     if idle_warm { s.ctl.engine_state = .Idle }
-    let res = if saved {
+    let res = if saved && reset_canvases && !preview {
+        try isocast.control.apply_collection(mut s.ctl, mut out, caller, doc)
+    } else if saved {
         try isocast.control.apply_saved(mut s.ctl, mut out, caller, doc, preview)
     } else {
         try isocast.control.apply_document(mut s.ctl, mut out, caller, doc, preview)
@@ -277,9 +285,11 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
                 if activate {
                     next = keep_live_hidden_labels(s, checked, next, true)
                     check_cover_switch_data(s, caller, if has_copy_of { source.clone() } else { "" }, !has_copy_of)?
-                    isocast.proto.authorize_change(checked, s.ctl.setup, isocast.proto.from_setup(next)?)?
+                    let next_setup = isocast.proto.from_setup(next)?
+                    isocast.proto.authorize_change(checked, s.ctl.setup, next_setup)?
+                    isocast.proto.authorize_cover_commit(checked, s.ctl.cover.on, s.ctl.setup, next_setup)?
                     let _ = apply_switch_doc(mut s, mut out, checked, isocast.proto.saved_setup(next), true, true)?
-                } else if !(caller is .LocalPerson { .. }) {
+                } else if !(caller is .LocalPerson { .. }) || isocast.proto.install_limits(caller).chat_restricted {
                     isocast.proto.authorize_change(inactive_caller(checked), s.ctl.setup, isocast.proto.from_setup(next)?)?
                 }
                 atomic("$dir/collections/$id.toml", collection_text(next)) ?? fail isocast.proto.invalid("collection: write failed")
@@ -322,9 +332,11 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
                 let checked = target_caller(s, prof_caller, preview_doc)?
                 if activate {
                     preview_doc = keep_live_hidden_labels(s, checked, preview_doc, true)
-                    isocast.proto.authorize_change(checked, s.ctl.setup, isocast.proto.from_setup(preview_doc)?)?
+                    let preview_setup = isocast.proto.from_setup(preview_doc)?
+                    isocast.proto.authorize_change(checked, s.ctl.setup, preview_setup)?
+                    isocast.proto.authorize_cover_commit(checked, s.ctl.cover.on, s.ctl.setup, preview_setup)?
                     let _ = apply_switch_doc(mut s, mut out, checked, isocast.proto.saved_setup(preview_doc), true, true)?
-                } else if !(caller is .LocalPerson { .. }) {
+                } else if !(caller is .LocalPerson { .. }) || isocast.proto.install_limits(caller).chat_restricted {
                     isocast.proto.authorize_change(inactive_caller(checked), s.ctl.setup, isocast.proto.from_setup(preview_doc)?)?
                 }
                 atomic("$dir/profiles/$id.json", doc.encode()) ?? fail isocast.proto.invalid("profile: cannot write $id.json")
@@ -392,10 +404,13 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
         let checked = target_caller(s, authority, doc)?
         if (col_changed || prof_changed) && method != "library_delete" {
             let _ = apply_switch_doc(mut s, mut out, checked, doc, true, true)?
+            let doc_setup = isocast.proto.from_setup(doc)?
+            isocast.proto.authorize_change(checked, s.ctl.setup, doc_setup)?
+            isocast.proto.authorize_cover_commit(checked, s.ctl.cover.on, s.ctl.setup, doc_setup)?
             if col_changed { prefs_preserve_outgoing(dir, .Collection, old_col, prev_raw, prev_prof_id, prev_prof_name)? }
             else if prof_changed { prefs_preserve_outgoing(dir, .Profile, old_prof, prev_raw, prev_prof_id, prev_prof_name)? }
         }
-        let _ = apply_switch_doc(mut s, mut out, checked, doc, false, true)?
+        let _ = apply_switch_doc_mode(mut s, mut out, checked, doc, false, true, col_changed && method != "library_rename")?
     }
     if method == "library_delete" && kind == .Collection {
         let files = [f.clone() for f in s.page_files if f.collection != id]

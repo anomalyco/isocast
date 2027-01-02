@@ -27,7 +27,7 @@ enum {
     TEX_CACHE_CAP    = 128,
     SCALE_CACHE_CAP  = 4,
     MAX_FRAME_SCALES = 4,
-    MAX_DELAY_SLOTS  = 512
+    MAX_DELAY_SLOTS  = 1280
 };
 
 /* Shader uniform layouts matching shaders/compositor.metal exactly. */
@@ -826,14 +826,28 @@ static id<MTLTexture> draw_filters(id<MTLCommandBuffer> cmd, MetalEngine *e, Sha
                     if (!encode_filter_pass(cmd, e->pso_layer[1][0][1], wtex, p->width, p->height, &u, input, nil, nil))
                         return nil;
                 }
-                id<MTLTexture> rtex = input;
-                if (p->delay_read > 0u) {
-                    if (p->delay_read > MAX_DELAY_SLOTS) return nil;
-                    rtex = e->delays[p->delay_read - 1];
-                    if (!rtex || p->width > rtex.width || p->height > rtex.height) return nil;
+                if (p->delay_read == 0u && p->op[0][3] == 1.0f && p->op[1][3] != 2.0f) {
+                    /* Active temporal item with no buffered frame: clear transparent, never leak live. */
+                    MTLRenderPassDescriptor *cr = [MTLRenderPassDescriptor renderPassDescriptor];
+                    cr.colorAttachments[0].texture = target;
+                    cr.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    cr.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+                    cr.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    cr.renderTargetWidth = p->width;
+                    cr.renderTargetHeight = p->height;
+                    id<MTLRenderCommandEncoder> cenc = [cmd renderCommandEncoderWithDescriptor:cr];
+                    if (!cenc) return nil;
+                    [cenc endEncoding];
+                } else {
+                    id<MTLTexture> rtex = input;
+                    if (p->delay_read > 0u) {
+                        if (p->delay_read > MAX_DELAY_SLOTS) return nil;
+                        rtex = e->delays[p->delay_read - 1];
+                        if (!rtex || p->width > rtex.width || p->height > rtex.height) return nil;
+                    }
+                    if (!encode_filter_pass(cmd, e->pso_layer[0][0][1], target, p->width, p->height, &u, rtex, nil, nil))
+                        return nil;
                 }
-                if (!encode_filter_pass(cmd, e->pso_layer[0][0][1], target, p->width, p->height, &u, rtex, nil, nil))
-                    return nil;
                 input = target;
                 continue;
             }
