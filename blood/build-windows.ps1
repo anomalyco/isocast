@@ -574,7 +574,9 @@ try {
                         $env:BLOOD_PKG_OFFICIAL_REPO = $BloodSrc
                         $env:BLOOD_PKG_ALLOW_LOCAL = '1'
                     }
-                    & (Join-Path $dir 'build.ps1') -Blood $bloodExe -OutDir $stage -Check:$Check -Test:$Test
+                    $daemonArgs = @{ Blood = $bloodExe; OutDir = $stage; Check = $Check; Test = $Test }
+                    if ($CacheDir) { $daemonArgs['CacheDir'] = $CacheDir }
+                    & (Join-Path $dir 'build.ps1') @daemonArgs
                 } finally {
                     $env:BLOOD_PKG_OFFICIAL_REPO = $prevRepo
                     $env:BLOOD_PKG_ALLOW_LOCAL = $prevLocal
@@ -736,7 +738,8 @@ try {
                     ($commit -eq 'unknown' -and ($env:ISOCAST_RELEASE_BUILD -or $env:ISOCAST_WINDOWS_BUILD_VERSION))) {
                     throw 'Invalid or missing ISOCAST_BUILD_COMMIT for Hello'
                 }
-                $stamp = "namespace isocast_ctl`npriv const BUILD_COMMIT: str = `"$commit`"`n" +
+                $version = & "$BloodDir\product-version.ps1"
+                $stamp = "namespace isocast_ctl`npriv const CTL_VERSION: str = `"$version`"`npriv const BUILD_COMMIT: str = `"$commit`"`n" +
                          "priv bundle Credentials = { secrets.wincred.Sys, secrets.wincred.Live }`n"
                 [IO.File]::WriteAllText("$app\build.blood", $stamp, [Text.Encoding]::ASCII)
                 $prevRepo = $env:BLOOD_PKG_OFFICIAL_REPO

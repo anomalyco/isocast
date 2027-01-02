@@ -29,6 +29,7 @@ pub struct TrackReport {
     pub keyframes: u64
     pub seconds: f64
     pub duration_verified: bool = true
+    pub first_seconds: f64 = 0.0
 }
 
 @derive(Copy, Eq, Show)
@@ -91,6 +92,16 @@ pub fn RepairPlan.video_seconds(p: RepairPlan) -> Option<f64> {
         if t.video && t.samples > 0 && t.duration_verified && t.seconds.is_finite() { return .Some(t.seconds) }
     }
     .None
+}
+
+pub fn RepairPlan.first_audio_seconds(p: RepairPlan) -> f64 {
+    let latest = 0.0
+    for t in p.tracks {
+        if !t.video && t.samples > 0 && t.duration_verified && t.first_seconds.is_finite() && t.first_seconds > latest {
+            latest = t.first_seconds
+        }
+    }
+    latest
 }
 
 pub fn RepairPlan.summary(p: RepairPlan) -> str {
@@ -169,6 +180,8 @@ priv struct TrackState {
     pub last_pts_ns: i64 = 0
     pub last_eff_dur_ns: i64 = 0
     pub max_end_ns: i64 = 0
+    pub has_first_pts: bool = false
+    pub first_pts_ns: i64 = 0
 }
 
 @derive(Copy, Eq)
@@ -600,7 +613,9 @@ priv fn mkv_commit_block(mut r: RepairReader, track_idx: u64, delta: i64, key: b
     } else {
         stored_ns.checked_sub(delay_ns) catch { std.Overflow {} => { ts_ok = false; std.i64.MIN } }
     }
-    if !ts_ok { r.tracks[track_idx].duration_unverified = true }
+    // Treat laced blocks and negative start-trimming DiscardPadding as unverified
+    // rather than parsing lace headers or guessing trimmed presentation spans.
+    if !ts_ok || laced || discard_padding_ns < 0 { r.tracks[track_idx].duration_unverified = true }
 
     let dur_ns = 0i64
     let dur_verified = false
@@ -649,6 +664,9 @@ priv fn mkv_commit_block(mut r: RepairReader, track_idx: u64, delta: i64, key: b
 
     let trim_ns = if discard_padding_ns > 0 { discard_padding_ns } else { 0i64 }
     let eff_dur = if dur_ns > trim_ns { dur_ns - trim_ns } else { 0i64 }
+    if dur_verified && discard_padding_ns > dur_ns {
+        r.tracks[track_idx].duration_unverified = true
+    }
     if !r.tracks[track_idx].video && dur_verified && dur_ns > 0 && scale > dur_ns / 2 {
         r.tracks[track_idx].duration_unverified = true
     }
@@ -670,13 +688,22 @@ priv fn mkv_commit_block(mut r: RepairReader, track_idx: u64, delta: i64, key: b
     r.tracks[track_idx].has_pts = true
     r.tracks[track_idx].last_pts_ns = pts_ns
     r.tracks[track_idx].last_eff_dur_ns = if dur_verified { eff_dur } else { 0i64 }
-    if !r.tracks[track_idx].duration_unverified && dur_verified {
+    if !r.tracks[track_idx].duration_unverified && dur_verified && eff_dur > 0 {
         let end_ok = true
         let end_ns = pts_ns.checked_add(eff_dur) catch { std.Overflow {} => { end_ok = false; std.i64.MAX } }
         if !end_ok {
             r.tracks[track_idx].duration_unverified = true
-        } else if end_ns > r.tracks[track_idx].max_end_ns {
-            r.tracks[track_idx].max_end_ns = end_ns
+        } else {
+            if end_ns > r.tracks[track_idx].max_end_ns {
+                r.tracks[track_idx].max_end_ns = end_ns
+            }
+            if end_ns > 0 {
+                let start_ns = if pts_ns > 0 { pts_ns } else { 0i64 }
+                if !r.tracks[track_idx].has_first_pts || start_ns < r.tracks[track_idx].first_pts_ns {
+                    r.tracks[track_idx].has_first_pts = true
+                    r.tracks[track_idx].first_pts_ns = start_ns
+                }
+            }
         }
     }
     r.tracks[track_idx].samples += 1
@@ -987,7 +1014,14 @@ priv fn mkv_step(mut r: RepairReader) fails { Error } {
                 if (flags & 0x70) != 0 { mkv_stop_scan(mut r); return }
                 let delta = read_int(head[n..n + 2]) catch { Error { .. } => { mkv_stop_scan(mut r); return } }
                 let .Some(tidx) = mkv_find_track(r, num.value) else { mkv_stop_scan(mut r); return }
-                mkv_commit_block(mut r, tidx, delta, (flags & 0x80) != 0, (flags & 0x06) != 0, .None, 0, r.block_end)?
+                let laced = (flags & 0x06) != 0
+                if laced {
+                    fail bad("block", "unverified lacing")
+                }
+                if r.block_end - r.pos <= n + 3 {
+                    fail bad("block", "empty Matroska block payload")
+                }
+                mkv_commit_block(mut r, tidx, delta, (flags & 0x80) != 0, laced, .None, 0, r.block_end)?
                 r.pos = r.block_end
                 r.phase = .ClusterElem
             },
@@ -1033,7 +1067,14 @@ priv fn mkv_step(mut r: RepairReader) fails { Error } {
                 if (flags & 0xf1) != 0 { mkv_stop_scan(mut r); return }
                 let delta = read_int(head[n..n + 2]) catch { Error { .. } => { mkv_stop_scan(mut r); return } }
                 let .Some(tidx) = mkv_find_track(r, num.value) else { mkv_stop_scan(mut r); return }
-                r.group_has_block = true; r.group_track = tidx; r.group_delta = delta; r.group_laced = (flags & 0x06) != 0
+                let laced = (flags & 0x06) != 0
+                if laced {
+                    fail bad("block", "unverified lacing")
+                }
+                if r.block_end - r.pos <= n + 3 {
+                    fail bad("block", "empty Matroska block payload")
+                }
+                r.group_has_block = true; r.group_track = tidx; r.group_delta = delta; r.group_laced = laced
                 r.pos = r.block_end
                 r.phase = .GroupElem
             },
@@ -1097,9 +1138,12 @@ pub fn RepairReader.plan_repair(move r: RepairReader) -> RepairPlan fails { Erro
         if !verified { all_durations_verified = false }
         if verified && t.max_end_ns > max_ns { max_ns = t.max_end_ns }
         let sec = if verified && t.samples > 0 && t.max_end_ns > 0 { t.max_end_ns.to_f64() / 1_000_000_000.0 } else { 0.0 }
+        let first_sec = if verified && t.samples > 0 && t.has_first_pts && t.first_pts_ns > 0 {
+            t.first_pts_ns.to_f64() / 1_000_000_000.0
+        } else { 0.0 }
         report.push(TrackReport {
             number: t.number, video: t.video, samples: t.samples, keyframes: t.keyframes,
-            seconds: sec, duration_verified: verified,
+            seconds: sec, duration_verified: verified, first_seconds: first_sec,
         })
     }
     let ops: Vec<IoOp> = []
@@ -1483,7 +1527,7 @@ test "mkv repair leaves non-AAC and laced audio durations unverified" {
         assert plan.shortest().is_none() && plan.longest().is_none()
         assert plan.tracks.len() == 2 && plan.tracks[0].duration_verified && !plan.tracks[1].duration_verified
     }
-    // Laced AAC block with explicit 2s BlockDuration must also remain unverified.
+    // Laced AAC block is rejected with a no-write unverified lacing error.
     let v: Vec<u8> = []
     file_header(mut v, .Matroska)
     let _ = master(mut v, SEGMENT)
@@ -1506,7 +1550,111 @@ test "mkv repair leaves non-AAC and laced audio durations unverified" {
     header(mut v, 0xa1, 6); v.push(0x82); v.push_u16_be(0); v.push(0x02); v.push(0x00); v.push(0xbb)
     close(mut v, bg, 0)
     close(mut v, cl, 0)
-    let laced_plan = scan_and_repair(v.view_of())?
-    assert laced_plan.shortest().is_none() && laced_plan.longest().is_none()
-    assert !laced_plan.tracks[1].duration_verified
+    assert (try scan_and_repair(v.view_of())) is .Err(e) && e.reason == "unverified lacing"
+}
+
+priv fn mkv_av_header() -> Vec<u8> fails { Error } {
+    let video = Track { codec: .H264, codec_private: [1u8, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0, 1, 0x67],
+        width: 160, height: 90, default_duration_ns: 66_666_666 }
+    let aac = Track { codec: .Aac, codec_private: [0x11u8, 0x90u8], channels: 2, sample_rate: 48000 }
+    let v: Vec<u8> = []
+    file_header(mut v, .Matroska)
+    let _ = master(mut v, SEGMENT)
+    reserve(mut v, SEEK_SLOT)
+    let info = master(mut v, INFO)
+    uint(mut v, 0x2ad7b1, 1_000_000)
+    text(mut v, 0x4d80, "mkv"); text(mut v, 0x5741, "Isocast")
+    close(mut v, info, 0)
+    let trks = master(mut v, TRACKS)
+    let _ = write_track(mut v, video, 1, .Matroska)?
+    let _ = write_track(mut v, aac, 2, .Matroska)?
+    close(mut v, trks, 0)
+    v
+}
+
+test "mkv repair rejects empty blocks, marks laced and negative-padding blocks unverified, and reports first audio time" {
+    // Header-only SimpleBlock and BlockGroup/Block must fail without counting samples.
+    let v1 = mkv_av_header()?
+    let c1 = master(mut v1, CLUSTER)
+    uint(mut v1, 0xe7, 0)
+    header(mut v1, 0xa3, 4); v1.push(0x82); v1.push_u16_be(0); v1.push(0x80)
+    close(mut v1, c1, 0)
+    assert (try scan_and_repair(v1.view_of())).is_err()
+
+    let v2 = mkv_av_header()?
+    let c2 = master(mut v2, CLUSTER)
+    uint(mut v2, 0xe7, 0)
+    let bg2 = master(mut v2, 0xa0)
+    header(mut v2, 0xa1, 4); v2.push(0x82); v2.push_u16_be(0); v2.push(0x00)
+    close(mut v2, bg2, 0)
+    close(mut v2, c2, 0)
+    assert (try scan_and_repair(v2.view_of())).is_err()
+
+    // Laced block with only the frame-count byte and no payload must fail.
+    let v3 = mkv_av_header()?
+    let c3 = master(mut v3, CLUSTER)
+    uint(mut v3, 0xe7, 0)
+    header(mut v3, 0xa3, 5); v3.push(0x81); v3.push_u16_be(0); v3.push(0x82); v3.push(0)
+    close(mut v3, c3, 0)
+    assert (try scan_and_repair(v3.view_of())).is_err()
+
+    // Laced video block fails with unverified lacing without parsing its lace header.
+    let v4 = mkv_av_header()?
+    let c4 = master(mut v4, CLUSTER)
+    uint(mut v4, 0xe7, 0)
+    header(mut v4, 0xa3, 8); v4.push(0x81); v4.push_u16_be(0); v4.push(0x82)
+    v4.push(1); v4.push(0xff); v4.push(0xff); v4.push(0xff)
+    close(mut v4, c4, 0)
+    assert (try scan_and_repair(v4.view_of())) is .Err(e) && e.reason == "unverified lacing"
+
+    // Negative DiscardPadding leaves the track duration unverified.
+    let v5 = mkv_av_header()?
+    let c5 = master(mut v5, CLUSTER)
+    uint(mut v5, 0xe7, 0)
+    let bg5 = master(mut v5, 0xa0)
+    integer(mut v5, 0x75a2, -20_000_000)
+    header(mut v5, 0xa1, 5); v5.push(0x82); v5.push_u16_be(0); v5.push(0x00); v5.push(0xaa)
+    close(mut v5, bg5, 0)
+    close(mut v5, c5, 0)
+    let p5 = scan_and_repair(v5.view_of())?
+    assert !p5.tracks[1].duration_verified && p5.shortest().is_none()
+
+    // Late audio records its first presented packet timestamp; fully discarded packets do not.
+    let v6 = mkv_av_header()?
+    let c6 = master(mut v6, CLUSTER)
+    uint(mut v6, 0xe7, 0)
+    let bg6 = master(mut v6, 0xa0)
+    integer(mut v6, 0x75a2, 21_333_333)
+    header(mut v6, 0xa1, 5); v6.push(0x82); v6.push_u16_be(0); v6.push(0x00); v6.push(0xaa)
+    close(mut v6, bg6, 0)
+    header(mut v6, 0xa3, 5); v6.push(0x82); v6.push_u16_be(1963); v6.push(0x80); v6.push(0xbb)
+    close(mut v6, c6, 0)
+    let p6 = scan_and_repair(v6.view_of())?
+    assert p6.tracks[1].duration_verified && (p6.first_audio_seconds() - 1.963).abs() < 0.001
+
+    // Priming-only audio ending at or before 0 does not set first_audio_seconds;
+    // a packet straddling 0 clamps its start to 0.
+    let video = Track { codec: .H264, codec_private: [1u8, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0, 1, 0x67],
+        width: 160, height: 90, default_duration_ns: 66_666_666 }
+    let aac_prime = Track { codec: .Aac, codec_private: [0x11u8, 0x90u8], channels: 2,
+        sample_rate: 48000, codec_delay_ns: 21_333_333 }
+    let ops7: Vec<IoOp> = []
+    let w7 = begin(Config { writing_app: "Isocast", max_cluster_ms: 500 }, [video.clone(), aac_prime], mut ops7)?
+    w7.push_sample(SampleMeta { track_id: 2, len: 9, payload_id: 37, dts_ns: 0, pts_ns: -21_333_333, duration_ns: 21_333_333, sync: true }, mut ops7)?
+    w7.push_sample(SampleMeta { track_id: 2, len: 9, payload_id: 37, dts_ns: 1_984_000_000, pts_ns: 1_962_666_667, duration_ns: 21_333_333, sync: true }, mut ops7)?
+    w7.push_sample(SampleMeta { track_id: 2, len: 9, payload_id: 37, dts_ns: 2_005_000_000, pts_ns: 1_983_666_667, duration_ns: 21_333_333, sync: true }, mut ops7)?
+    let v7: Vec<u8> = []
+    for op in ops7 { apply(mut v7, op)? }
+    let p7 = scan_and_repair(v7.view_of())?
+    assert p7.tracks[1].duration_verified && (p7.first_audio_seconds() - 1.962666667).abs() < 0.001
+
+    let aac_straddle = Track { codec: .Aac, codec_private: [0x11u8, 0x90u8], channels: 2,
+        sample_rate: 48000, codec_delay_ns: 10_000_000 }
+    let ops8: Vec<IoOp> = []
+    let w8 = begin(Config { writing_app: "Isocast", max_cluster_ms: 500 }, [video, aac_straddle], mut ops8)?
+    w8.push_sample(SampleMeta { track_id: 2, len: 9, payload_id: 37, dts_ns: 0, pts_ns: -10_000_000, duration_ns: 21_333_333, sync: true }, mut ops8)?
+    let v8: Vec<u8> = []
+    for op in ops8 { apply(mut v8, op)? }
+    let p8 = scan_and_repair(v8.view_of())?
+    assert p8.tracks[1].duration_verified && p8.first_audio_seconds() == 0.0
 }

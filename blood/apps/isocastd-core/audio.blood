@@ -52,27 +52,35 @@ priv fn source_input_sig(row: std.json.Value) -> str {
 
 // Fingerprint the ordered sound-graph topology and media bindings so stale
 // controls from a prior source order or replaced input never match.
+priv fn sound_graph_row(k: u64, src: isocast.proto.Source, item: std.json.Value) -> std.json.Value {
+    isocast.proto.array([
+        isocast.proto.value(k),
+        isocast.proto.string(src.id),
+        isocast.proto.string(src.kind),
+        isocast.proto.get(item, "files"),
+        isocast.proto.get(item, "speed"),
+        isocast.proto.get(item, "loop"),
+        isocast.proto.get(item, "device"),
+        isocast.proto.get(item, "app"),
+        isocast.proto.get(item, "channels"),
+        isocast.proto.get(item, "url"),
+    ])
+}
+
 priv fn sound_graph_gen(setup: isocast.proto.Setup) -> u64 {
-    let raw = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let raw_opt = setup.raw.get_view("sources")
     let rows: Vec<std.json.Value> = []
     let k = 0u64
     for i in 0..setup.sources.len() {
         let src = setup.sources[i]
         if !sound_kind(src.kind) { continue }
         if k >= 32 { break }
-        let item = if i < raw.len() { raw[i].clone() } else { std.json.Value.Null }
-        rows.push(isocast.proto.array([
-            isocast.proto.value(k),
-            isocast.proto.string(src.id),
-            isocast.proto.string(src.kind),
-            isocast.proto.get(item, "files"),
-            isocast.proto.get(item, "speed"),
-            isocast.proto.get(item, "loop"),
-            isocast.proto.get(item, "device"),
-            isocast.proto.get(item, "app"),
-            isocast.proto.get(item, "channels"),
-            isocast.proto.get(item, "url"),
-        ]))
+        let entry = if raw_opt is .Some(raw) && raw.at_view(i) is .Some(item) {
+            sound_graph_row(k, src, item)
+        } else {
+            sound_graph_row(k, src, .Null)
+        }
+        rows.push(entry)
         k += 1
     }
     let gen = digest_u64(std.crypto.sha256(isocast.proto.array(rows).encode()), 0)
@@ -95,6 +103,10 @@ priv fn voice_control(m: Mixer, d: Demand, j: u64) -> Sound {
 priv fn vst_filter(row: std.json.Value) -> bool {
     isocast.proto.flag(row, "enabled", true) && isocast.proto.text(row, "kind", "") == "vst3" &&
         !isocast.proto.text(row, "plugin", "").is_empty()
+}
+
+priv fn vst3_buffer_delay() -> u64 {
+    if std.os.windows() { 2880u64 } else if std.os.macos() || std.os.linux() { 1920u64 } else { 0u64 }
 }
 
 priv fn sidechains(rows: Vec<std.json.Value>, extras: Vec<str>) -> Vec<str> {
@@ -174,9 +186,11 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Ve
 // graph generation, hotkey gain overrides, filters and Cover isolation.
 priv fn retarget_scene_sounds(mut d: Demand, setup: isocast.proto.Setup, scene_id: str) {
     if d.covered { return }
-    let raw = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
-    let program = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program")
-    let names = isocast.proto.strings(isocast.proto.get(program, "audio"))
+    let raw_opt = setup.raw.get_view("sources")
+    let names: Vec<str> = if setup.raw.get_view("recording") is .Some(rec) &&
+        rec.get_view("program") is .Some(program) && program.get_view("audio") is .Some(aud) {
+        isocast.proto.strings(aud)
+    } else { [] }
     let graph_gen = sound_graph_gen(setup)
     let k = 0u64
     for i in 0..setup.sources.len() {
@@ -188,12 +202,18 @@ priv fn retarget_scene_sounds(mut d: Demand, setup: isocast.proto.Setup, scene_i
             k += 1
             continue
         }
-        let item = if i < raw.len() { raw[i].clone() } else { std.json.Value.Null }
-        let routing = isocast.proto.get(item, "audio")
-        let mode = isocast.proto.text(routing, "monitor", "off")
-        let enabled = isocast.proto.flag(item, "enabled", true)
+        let mode = "off"
+        let follow_scene = false
+        let enabled = true
+        if raw_opt is .Some(raw) && raw.at_view(i) is .Some(item) {
+            enabled = isocast.proto.flag(item, "enabled", true)
+            if item.get_view("audio") is .Some(routing) {
+                mode = isocast.proto.text(routing, "monitor", "off")
+                follow_scene = isocast.proto.flag(routing, "follow_scene", false)
+            }
+        }
         let active = enabled && mode != "monitor_only" && names.contains(src.id)
-        if isocast.proto.flag(routing, "follow_scene", false) {
+        if follow_scene {
             active = active && setup.scenes.any { sc => sc.id == scene_id && sc.items.any { it => it.visible && it.source == src.id } }
         }
         let monitor = enabled && (mode == "monitor_only" || mode == "monitor_and_output")
@@ -405,7 +425,7 @@ priv struct Voice {
 
 priv struct IsoAudio {
     id: str, frame: audiograph.Framer, block: audiograph.Block,
-    layout: u32 = 0, incompatible: bool = false,
+    channels: u8 = 2, layout: u32 = 0, incompatible: bool = false,
 }
 
 // A writer's tracks cannot be reconfigured halfway through a session.
@@ -562,8 +582,9 @@ priv fn mixer_with(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32, vst
                 voices[i].inserts.push(.Wasm(voices[i].guests.len()))
                 voices[i].guests.push(WasmTap { order: voices[i].guests.len(), key })
             } else if vst_filter(f) {
-                // Windows returns VST3 audio six 480-frame blocks later (VST3_DELAY in vst_os.c).
-                if std.os.windows() && slot < 16 { voices[i].latency += 2880 }
+                // Native VST3 hosts buffer audio in 480-frame IPC blocks: 6 blocks on
+                // Windows (2880 frames) and 4 blocks on macOS/Linux (1920 frames), up to 16 slots.
+                if slot < 16 { voices[i].latency += vst3_buffer_delay() }
                 voices[i].inserts.push(.Vst { slot, config: f.encode(), key, side: !id.is_empty() })
                 slot += 1
             } else if kind is "noise_gate" | "compressor" | "limiter" | "expander" | "upward_compressor" | "equalizer" {
@@ -1278,7 +1299,7 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
         for j in 0..m.voices.len() {
             if dest == PROGRAM && voice_control(m, d, j).isolated {
                 let raw = if m.filtered { inserts(b, mut m, j, d, 5) } else { m.voices[j].iso_raw.clone() }
-                for tr in mut m.isos { if tr.id == m.voices[j].name && !tr.incompatible { tr.block = raw.clone() } }
+                for tr in mut m.isos { if tr.id == m.voices[j].name { tr.block = raw.clone() } }
             }
             let block = mix_block(b, mut m, j, d, session.to_u32())
             if d.covered { m.tail = 0.0 }
@@ -1307,7 +1328,7 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
         submit_audio(b, mut route, mut aac[session], mut m.frame, mixed, m.cursor, m.generation, dest, d.epoch)?
         for k in 0..m.isos.len() {
             let block = m.isos[k].block.clone()
-            submit_audio(b, mut route, mut aac[3+k], mut m.isos[k].frame, block, m.cursor, m.generation, ISO_AUDIO+k, d.epoch)?
+            submit_iso_audio(b, mut route, mut aac[3+k], mut m.isos[k], block, m.cursor, m.generation, ISO_AUDIO+k, d.epoch)?
         }
         m.cursor += 128
         advance_stinger_cues(mut m)
@@ -2143,7 +2164,8 @@ test "key_used follows multi-hop sidechain chains and terminates cleanly on cycl
 }
 
 priv struct VstDelayState {
-    // 4 slots x 6-block (2880-frame) stereo planar delay ring mimicking Windows VST3_DELAY=6.
+    // 4 slots x platform VST3 IPC delay ring (6x480 on Windows, 4x480 on macOS/Linux).
+    delay: u64 = 1920,
     ring: Vec<f32> = [],
     pos: [u64; 4] = [0; 4],
     next_at: [i64; 4] = [-1; 4],
@@ -2156,7 +2178,8 @@ priv layer VstDelaySpy(state: std.sync.Shared<std.sync.Mutex<VstDelayState>>): H
         let s = id.to_u64()
         if s >= 4 { return true }
         state.with_mutex { mut st =>
-            let base = s * 2880 * 2
+            let delay = st.delay
+            let base = s * delay * 2
             if st.epoch[s] != epoch || (st.next_at[s] >= 0 && st.next_at[s] != at.to_i64()) {
                 st.epoch[s] = epoch
                 st.pos[s] = 0
@@ -2167,14 +2190,14 @@ priv layer VstDelaySpy(state: std.sync.Shared<std.sync.Mutex<VstDelayState>>): H
                 let p = st.pos[s]
                 let in_l = block[j] * 0.5f32
                 let in_r = block[128 + j] * 0.5f32
-                let out_l = if st.buffered[s] >= 2880 { st.ring[base + p * 2] } else { 0.0f32 }
-                let out_r = if st.buffered[s] >= 2880 { st.ring[base + p * 2 + 1] } else { 0.0f32 }
+                let out_l = if st.buffered[s] >= delay { st.ring[base + p * 2] } else { 0.0f32 }
+                let out_r = if st.buffered[s] >= delay { st.ring[base + p * 2 + 1] } else { 0.0f32 }
                 st.ring[base + p * 2] = in_l
                 st.ring[base + p * 2 + 1] = in_r
                 block[j] = out_l
                 block[128 + j] = out_r
-                st.pos[s] = (p + 1) % 2880
-                if st.buffered[s] < 2880 { st.buffered[s] += 1 }
+                st.pos[s] = (p + 1) % delay
+                if st.buffered[s] < delay { st.buffered[s] += 1 }
             }
         }
         true
@@ -2190,20 +2213,19 @@ priv fn first_onset(pcm: [f32], start: u64, end: u64, thresh: f32) -> Option<u64
     .None
 }
 
-test "Windows VST3 6-block latency compensation aligns tone, live input and Cover transitions" {
+test "VST3 buffering latency compensation aligns tone, live input and Cover transitions" {
+    let delay = vst3_buffer_delay()
+    if std.os.windows() { assert delay == 2880 } else if std.os.macos() || std.os.linux() { assert delay == 1920 }
+    if delay == 0 { return }
     let three = r#"[{"id":"a","kind":"vst3","plugin":"g.vst3"},{"id":"b","kind":"vst3","plugin":"g.vst3"},{"id":"c","kind":"vst3","plugin":"g.vst3"}]"#
     let raw3 = "{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[{\"id\":\"t\",\"kind\":\"tone\",\"audio_filters\":$three}],\"recording\":{\"program\":{\"audio\":[\"t\"]}}}"
     let raw0 = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"t","kind":"tone"}],"recording":{"program":{"audio":["t"]}}}"#
     let s3 = isocast.proto.parse_setup(raw3)?
     let s0 = isocast.proto.parse_setup(raw0)?
     let m3_chk = mixer(s3, [], 0)?
-    if !std.os.windows() {
-        assert m3_chk.voices[0].latency == 0
-        return
-    }
-    assert m3_chk.voices[0].latency == 3 * 2880 && m3_chk.voices[0].comp_latency == 3 * 2880
+    assert m3_chk.voices[0].latency == 3 * delay && m3_chk.voices[0].comp_latency == 3 * delay
 
-    // Cap at 16 VST3 slots (matching VST3_MAX_HOSTS).
+    // Cap at 16 VST3 slots (matching native max VST3 hosts).
     let many = "["
     for idx in 0u64..18 {
         if idx > 0 { many.push(",") }
@@ -2211,9 +2233,9 @@ test "Windows VST3 6-block latency compensation aligns tone, live input and Cove
     }
     many.push("]")
     let sm = isocast.proto.parse_setup("{\"version\":1,\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[{\"id\":\"t\",\"kind\":\"tone\",\"audio_filters\":$many}],\"recording\":{\"program\":{\"audio\":[\"t\"]}}}")?
-    assert mixer(sm, [], 0)?.voices[0].latency == 16 * 2880
+    assert mixer(sm, [], 0)?.voices[0].latency == 16 * delay
 
-    let vst_state = std.sync.Shared.new_mutex(VstDelayState { ring: Vec.filled(4 * 2880 * 2, 0.0f32) })
+    let vst_state = std.sync.Shared.new_mutex(VstDelayState { delay, ring: Vec.filled(4 * delay * 2, 0.0f32) })
     defer std.sync.Shared.release_mutex(move vst_state)
     provide { Host.Disabled, reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
         provide { VstDelaySpy(vst_state) } {
@@ -2226,7 +2248,7 @@ test "Windows VST3 6-block latency compensation aligns tone, live input and Cove
             let ports = Vec.new_linear<Endpoint>()
             defer close_audio(move ports)
 
-            // 1. Tone: 0 filters vs 3 chained VST3 filters (180 ms raw delay) align within 10 ms.
+            // 1. Tone: 0 filters vs 3 chained VST3 filters align within 10 ms.
             let m0 = mixer(s0, [], 0)?
             let m3 = mixer(s3, [], 0)?
             let d0 = Demand { epoch: 1 }; sound_controls(mut d0, isocast.control.Controller.new(s0), [])
@@ -2260,7 +2282,7 @@ test "Windows VST3 6-block latency compensation aligns tone, live input and Cove
             let lm3 = mixer(ls3, [], 0)?
             let ld0 = Demand { epoch: 1 }; sound_controls(mut ld0, isocast.control.Controller.new(ls0), [])
             let ld3 = Demand { epoch: 1 }; sound_controls(mut ld3, isocast.control.Controller.new(ls3), [])
-            assert live_lead(lm3, ld3) == lead_frames(3 * 2880) && live_lead(lm3, ld3) <= MAX_LIVE_COMP
+            assert live_lead(lm3, ld3) == lead_frames(3 * delay) && live_lead(lm3, ld3) <= MAX_LIVE_COMP
 
             // Build 3.0 s live PCM with distinct pulses at 0.5 s (24000), 1.4 s (67200, covered) and 2.2 s (105600).
             let total = 144000u64

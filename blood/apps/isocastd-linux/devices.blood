@@ -3,15 +3,30 @@ namespace isocastd_linux
 @derive(Copy)
 priv enum Driver { Nv, Va, Soft }
 
+// Carries the backend selected by an initial Codecs.open_video to the
+// immediately following Surfaces.alloc_bank on the same media worker.
+// Retries go through Codecs.reopen_video and never touch this slot.
+priv service BankHint {
+    fn set(driver: Driver)
+    fn take() -> Option<Driver>
+}
+
+priv layer BankHints: BankHint {
+    let next: Mutex<Option<Driver>> = Mutex.new(.None)
+    fn set(driver: Driver) { next.with { mut slot => slot = .Some(driver) } }
+    fn take() -> Option<Driver> { next.with { mut slot => slot.take() } }
+}
+
+priv fn nv_uses_opaque(bank: u16, format: frame.PixelFormat, chosen: Driver) -> bool {
+    bank == 19150 || (chosen is .Nv && (format == .Nv12 || format == .P010))
+}
+
 priv fn select_encoder(name: str, setup: isocast.proto.Setup) -> Driver
     needs { codec.nvenc.Sys, codec.vaapi.Sys, codec.openh264.Sys } fails { isocastd_core.Fault } {
     let video = if setup.recording.codec == "hevc" { codec.VideoCodec.Hevc } else { codec.VideoCodec.H264 }
     if name == "" || name == "nvenc" {
-        provide { codec.nvenc.Live } {
-            if (try codec.VideoEncoder.capabilities()) is .Ok(caps) {
-                if caps.video.contains(video) && (setup.recording.bit_depth != 10 || caps.ten_bit) { return .Nv }
-            }
-        }
+        let (caps, _, _) = codec.nvenc.probe_with_h264_min(name == "")
+        if caps.video.contains(video) && (setup.recording.bit_depth != 10 || caps.ten_bit) { return .Nv }
     }
     if name == "" || name == "vaapi" {
         provide { codec.vaapi.Live } {
@@ -157,7 +172,7 @@ priv layer PortalCapture(state_dir: str): capture.Capture needs { capture.Captur
 }
 
 priv layer Devices(encoder: str): isocastd_core.Worker
-    needs { isocastd_core.Host, std.sys.Fs, reactor.Reactor, ipc.Shm, Native, typeset.pango.Sys, compositor.vulkan.Sys,
+    needs { isocastd_core.Host, std.sys.Fs, std.sys.Stdio, reactor.Reactor, ipc.Shm, Native, typeset.pango.Sys, compositor.vulkan.Sys,
         frame.dmabuf.Sys, codec.nvenc.Sys, codec.vaapi.Sys, codec.openh264.Sys, capture.pipewire.Sys, capture.v4l2.Sys, audiograph.pipewire.Sys } {
     fn media(b: isocastd_core.Bridge, cfg: isocastd_core.Settings, setup: isocast.proto.Setup, version: u64) fails { isocastd_core.Fault } {
         let kind = select_encoder(encoder, setup)?
@@ -165,7 +180,7 @@ priv layer Devices(encoder: str): isocastd_core.Worker
         let issuer = compositor.Engine.Issuer.next()
         let audio = codec.AudioSession.Issuer.next()
         let video = codec.VideoSession.Issuer.next()
-        provide { typeset.pango.Live, frame.dmabuf.Live, Direct(issuer), Gpu(issuer, kind),
+        provide { typeset.pango.Live, frame.dmabuf.Live, BankHints, Direct(issuer), Gpu(issuer, kind),
             codec.nvenc.Sessions, codec.vaapi.Sessions, codec.openh264.Sessions, Handles(video, kind), Returns(video),
             Video(kind, video), Audio(audio), Encoders(kind, audio) } {
             provide { capture.v4l2.Live, capture.CameraPort } {

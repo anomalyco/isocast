@@ -142,7 +142,13 @@ typedef struct {
     Api api;
     Encoder *encoder;
     Settings settings;
-    bool force, started, initialized;
+    int active_qp;
+    int active_min_qp;
+    int quality_warn_qp;
+    int highest_warn_qp;
+    uint32_t frames_since_dense;
+    uint32_t recover_backoff;
+    bool force, started, initialized, rc_fallback, degraded;
     uint8_t *config;
     size_t config_size;
     Packet *queue[SLOTS];
@@ -234,7 +240,14 @@ static Session *session(uint64_t id) {
     return id && i < SESSIONS && sessions[i].handle == id ? &sessions[i] : NULL;
 }
 
-static int initialize(Session *s, const Settings *c) {
+static void reset_encoder(Session *s) {
+    if (s->initialized && s->encoder) (*s->encoder)->uninitialize(s->encoder);
+    if (s->encoder) s->api.destroy(s->encoder);
+    s->encoder = NULL;
+    s->initialized = false;
+}
+
+static int initialize_cfg(Session *s, const Settings *c, int rc_mode, int qp, int min_qp) {
     if (s->api.create(&s->encoder) || !s->encoder || !*s->encoder) return DISABLED;
     Encoder *enc = s->encoder;
     int quiet = 0;
@@ -244,18 +257,22 @@ static int initialize(Session *s, const Settings *c) {
     Ext25 *e = &ext.common;
     int target = (int)c->kbps * 1000;
     float fps = (float)((double)c->num / (double)c->den);
-    e->base = (Base){0, (int)c->width, (int)c->height, target, c->mode == 2 ? RC_OFF : RC_BITRATE, fps};
+    e->base = (Base){0, (int)c->width, (int)c->height, target, rc_mode, fps};
     e->temporal_count = e->spatial_count = 1;
     e->period = c->keyint;
     e->strategy = 0;
     e->complexity = (int)c->preset;
     e->threads = 1;
-    e->padding = c->mode == 0 ? 1 : 0;
+    e->padding = (c->mode == 0 && rc_mode == RC_BITRATE) ? 1 : 0;
     e->entropy = 0;
     e->skip = false;
     e->scene_detect = false;
     e->crop = true;
     e->peak = (int)c->peak * 1000;
+    if (min_qp >= 0) {
+        e->min_qp = min_qp;
+        if (e->max_qp < min_qp) e->max_qp = 51;
+    }
     Spatial *l = &e->layers[0];
     l->width = (int)c->width;
     l->height = (int)c->height;
@@ -270,14 +287,28 @@ static int initialize(Session *s, const Settings *c) {
     l->primaries = (uint8_t)c->primaries;
     l->transfer = (uint8_t)c->transfer;
     l->matrix = (uint8_t)c->matrix;
-    if (c->mode == 2) {
+    if (rc_mode == RC_OFF) {
         e->adaptive_qp = false;
-        l->qp = 51 - (int)(c->quality * 50 / 100);
+        l->qp = qp;
     }
     if ((*enc)->initialize_ext(enc, &ext)) return INVALID;
     s->initialized = true;
     s->settings = *c;
     return 0;
+}
+
+static int initialize(Session *s, const Settings *c) {
+    int rc_mode = c->mode == 2 ? RC_OFF : RC_BITRATE;
+    int qp = 51 - (int)(c->quality * 50 / 100);
+    s->active_qp = c->mode == 2 ? qp : 0;
+    s->active_min_qp = -1;
+    s->quality_warn_qp = 0;
+    s->highest_warn_qp = 0;
+    s->frames_since_dense = 0;
+    s->recover_backoff = 1;
+    s->rc_fallback = false;
+    s->degraded = false;
+    return initialize_cfg(s, c, rc_mode, qp, -1);
 }
 
 static Packet *reserve(void) {
@@ -341,21 +372,149 @@ int32_t blood_oh264_open(const Settings *c, const uint8_t *path, size_t len, uin
     return rc;
 }
 
+static bool bs_valid(const Bitstream *bs, bool old, int *count_out, int *bytes_out, int *type_out) {
+    int count = old ? bs->old.count : bs->current.count;
+    int bytes = old ? bs->old.size : bs->current.size;
+    int type = old ? bs->old.type : bs->current.type;
+    if (count < 1 || count > 128 || bytes <= 0 || bytes > MAX_BYTES) return false;
+    *count_out = count;
+    *bytes_out = bytes;
+    *type_out = type;
+    return true;
+}
+
+/* OpenH264 allocates a fixed compressed frame buffer per resolution. On very
+ * dense frames (dense text, high-contrast noise), EncodeFrame overflows it,
+ * uninitializes its own context, and returns cmMallocMemeError (3). Rebuild
+ * the encoder with a stepped-up QP and retry as an IDR so the take stays alive. */
+static void note_degraded(Session *s, int qp) {
+    s->degraded = true;
+    s->frames_since_dense = 1;
+    if (s->recover_backoff == 0) s->recover_backoff = 1;
+    if (qp > s->highest_warn_qp) {
+        s->highest_warn_qp = qp;
+        s->quality_warn_qp = qp;
+    }
+}
+
+static bool recover_dense(Session *s, const Picture26 *picture, Bitstream *bs, bool old,
+                          int *count_out, int *bytes_out, int *type_out) {
+    Settings cfg = s->settings;
+    /* In CBR/VBR mode, first try raising min_qp under RC_BITRATE to keep rate control. */
+    if (cfg.mode != 2 && !s->rc_fallback) {
+        static const int min_qps[] = {30, 38, 46};
+        for (size_t i = 0; i < sizeof(min_qps) / sizeof(min_qps[0]); ++i) {
+            if (min_qps[i] <= s->active_min_qp) continue;
+            reset_encoder(s);
+            if (initialize_cfg(s, &cfg, RC_BITRATE, 0, min_qps[i]) != 0) continue;
+            memset(bs, 0, sizeof(*bs));
+            int erc = (*s->encoder)->encode(s->encoder, picture, bs);
+            if (erc == 3) s->initialized = false;
+            if (erc == 0 && bs_valid(bs, old, count_out, bytes_out, type_out)) {
+                s->active_min_qp = min_qps[i];
+                note_degraded(s, min_qps[i]);
+                return true;
+            }
+        }
+    }
+    int base = s->active_qp > 0 ? s->active_qp : 51 - (int)(cfg.quality * 50 / 100);
+    int qp = base + 6;
+    if (qp < 26) qp = 26;
+    if (qp > 51) qp = 51;
+    for (;;) {
+        reset_encoder(s);
+        if (initialize_cfg(s, &cfg, RC_OFF, qp, -1) == 0) {
+            memset(bs, 0, sizeof(*bs));
+            int erc = (*s->encoder)->encode(s->encoder, picture, bs);
+            if (erc == 3) s->initialized = false;
+            if (erc == 0 && bs_valid(bs, old, count_out, bytes_out, type_out)) {
+                s->active_qp = qp;
+                s->active_min_qp = -1;
+                if (cfg.mode != 2) s->rc_fallback = true;
+                note_degraded(s, qp);
+                return true;
+            }
+        }
+        if (qp >= 51) break;
+        qp += 6;
+        if (qp > 51) qp = 51;
+    }
+    reset_encoder(s);
+    return false;
+}
+
 static int encode(Session *s, const Input *in, Image *image, uint64_t *length) {
+    bool want_key = s->force || in->force || (s->started && in->epoch != s->epoch);
+    bool tried_recover = false;
+    if (s->degraded && s->frames_since_dense >= 1) {
+        uint32_t wait_frames = s->settings.keyint > 0 ? s->settings.keyint : 30u;
+        uint32_t backoff = s->recover_backoff ? s->recover_backoff : 1u;
+        uint64_t threshold = (uint64_t)wait_frames * (uint64_t)backoff;
+        if (threshold > 480u) threshold = 480u;
+        if ((want_key && s->frames_since_dense >= wait_frames) ||
+            (uint64_t)s->frames_since_dense >= threshold) {
+            Settings cfg = s->settings;
+            int target_qp = 51 - (int)(cfg.quality * 50 / 100);
+            int try_rc = RC_BITRATE, try_qp = 0, try_min = -1;
+            bool full_recover = true;
+            if (cfg.mode == 2) {
+                int next_qp = s->active_qp > 0 ? s->active_qp - 6 : target_qp;
+                if (next_qp <= target_qp) {
+                    next_qp = target_qp;
+                    full_recover = true;
+                } else {
+                    full_recover = false;
+                }
+                try_rc = RC_OFF;
+                try_qp = next_qp;
+            } else if (!s->rc_fallback && s->active_min_qp > 30) {
+                try_min = s->active_min_qp > 38 ? 38 : 30;
+                full_recover = false;
+            }
+            reset_encoder(s);
+            if (initialize_cfg(s, &cfg, try_rc, try_qp, try_min) == 0) {
+                tried_recover = true;
+                s->frames_since_dense = 1;
+                if (cfg.mode == 2) {
+                    s->active_qp = try_qp;
+                    s->degraded = !full_recover;
+                } else {
+                    s->rc_fallback = false;
+                    s->active_qp = 0;
+                    s->active_min_qp = try_min;
+                    s->degraded = !full_recover;
+                }
+            }
+        }
+    }
+    if (!s->encoder || !s->initialized) {
+        Settings cfg = s->settings;
+        int rc_mode = (cfg.mode == 2 || s->rc_fallback) ? RC_OFF : RC_BITRATE;
+        int qp = s->active_qp > 0 ? s->active_qp : 51 - (int)(cfg.quality * 50 / 100);
+        int min_qp = rc_mode == RC_BITRATE ? s->active_min_qp : -1;
+        reset_encoder(s);
+        if (initialize_cfg(s, &cfg, rc_mode, qp, min_qp) != 0) return FAULT;
+    }
     Encoder *enc = s->encoder;
-    if ((s->force || in->force || (s->started && in->epoch != s->epoch)) &&
-        (*enc)->force(enc, true, -1)) return FAULT;
+    if (want_key && (*enc)->force(enc, true, -1)) return FAULT;
     int w = (int)in->width, h = (int)in->height, y = w * h;
     uint8_t *data = image->pixels;
     Picture26 picture = {.common = {I420, {w, w / 2, w / 2, 0},
         {data, data + y, data + y + y/4, NULL}, w, h, in->pts / 141120}};
     Bitstream bs = {0};
-    if ((*enc)->encode(enc, &picture, &bs)) return FAULT;
     bool old = s->api.minor == 5;
-    int count = old ? bs.old.count : bs.current.count;
-    int bytes = old ? bs.old.size : bs.current.size;
-    int type = old ? bs.old.type : bs.current.type;
-    if (count < 1 || count > 128 || bytes <= 0 || bytes > MAX_BYTES) return FAULT;
+    int count = 0, bytes = 0, type = 0;
+    int erc = (*enc)->encode(enc, &picture, &bs);
+    if (erc == 3) s->initialized = false;
+    if (erc != 0 || !bs_valid(&bs, old, &count, &bytes, &type)) {
+        if (tried_recover && s->recover_backoff < 8u) s->recover_backoff *= 2u;
+        if (!recover_dense(s, &picture, &bs, old, &count, &bytes, &type)) return FAULT;
+    } else if (tried_recover) {
+        s->recover_backoff = 1u;
+        if (!s->degraded) s->highest_warn_qp = 0;
+    } else if (s->degraded) {
+        ++s->frames_since_dense;
+    }
     Packet *p = s->sample;
     p->bytes = malloc((size_t)bytes);
     if (!p->bytes) return FULL;
@@ -527,7 +686,23 @@ static int set_max_bitrate(Encoder *enc, int bps) {
 static int tune(Session *s, unsigned kbps) {
     Settings *c = &s->settings;
     if (!kbps || kbps > MAX_KBPS || c->mode == 2 || (c->mode == 1 && kbps > c->peak)) return INVALID;
+    if (s->rc_fallback || !s->encoder || !s->initialized) {
+        Settings next = *c;
+        if (!next.mode) next.peak = kbps;
+        next.kbps = kbps;
+        reset_encoder(s);
+        if (initialize_cfg(s, &next, RC_BITRATE, 0, -1) != 0) return FAULT;
+        s->rc_fallback = false;
+        s->active_qp = 0;
+        s->active_min_qp = -1;
+        s->degraded = false;
+        s->frames_since_dense = 0;
+        s->recover_backoff = 1u;
+        s->force = true;
+        return 0;
+    }
     Encoder *enc = s->encoder;
+    if (!enc) return FAULT;
     int next = (int)kbps * 1000, prev_peak = (int)c->peak * 1000;
     Bitrate target = {ALL_LAYERS, next};
     Bitrate prev = {ALL_LAYERS, (int)c->kbps * 1000};
@@ -560,6 +735,12 @@ int32_t blood_oh264_control(uint64_t id, uint32_t op, uint32_t value) {
         else if (s->sample) rc = BUSY;
         else if (op == 0) s->force = true;
         else if (op == 1) rc = tune(s, value);
+        else if (op == 5) { rc = s->quality_warn_qp; s->quality_warn_qp = 0; }
+        else if (op == 6) {
+            if (!s->degraded) rc = 0;
+            else if (s->active_qp > 0) rc = s->active_qp;
+            else rc = s->active_min_qp > 0 ? s->active_min_qp : 0;
+        }
         /* No GPU work or delayed pictures: hint and flush are fences. */
         else if (op != 2 && op != 3) rc = INVALID;
     }

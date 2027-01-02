@@ -9,7 +9,8 @@ if [ "$(uname -m)" = x86_64 ] && [ -z "${BLOOD_CPU+x}" ]; then export BLOOD_CPU=
 tmp=$(mktemp -d "$out/.shaders.XXXXXXXX")
 stamp="$PWD/native/build.inc"
 packaged="$PWD/native/packaged.inc"
-trap 'rm -rf "$tmp"; rm -f "$stamp" "$packaged"' 0
+standalone=
+trap 'rm -rf "$tmp"; rm -f "$stamp" "$packaged"; if [ -n "$standalone" ]; then rm -f "$standalone"; fi' 0
 ../../pkg/compositor/vulkan/build-shaders.sh "$tmp"
 # Keep the last complete header for subsequent native tests. No xxd dependency.
 for stage in layer.vert layer.frag pack.comp; do
@@ -36,6 +37,13 @@ case "${ISOCAST_PACKAGED_BUILD:-0}" in
 esac
 bin="$out/isocastd-blood"
 cd ../..
+if [ ! -f apps/isocastd-core/build.blood ]; then
+    # Standalone workspace, without the repository driver's version stamp.
+    version=$(sed -n 's/^ *version: "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' apps/isocastd-core/package.blood)
+    [ -n "$version" ] || { echo 'missing engine package version' >&2; exit 1; }
+    standalone="$PWD/apps/isocastd-core/build.blood"
+    printf 'namespace isocastd_core\npriv const PRODUCT: str = "%s"\n' "$version" > "$standalone"
+fi
 if [ ! -f package.lock ]; then cp apps/isocastd-linux/package.lock package.lock; fi
 "$BLOOD" pkg fetch
 "$BLOOD" load .

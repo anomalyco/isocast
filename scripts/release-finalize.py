@@ -817,7 +817,8 @@ HOLD = "NOT READY: "
 
 
 def release_title(version):
-    return f"Isocast {version} Alpha"
+    suffix = " Alpha" if int(version.split(".", 1)[0]) == 0 else ""
+    return f"Isocast {version}{suffix}"
 
 
 def ensure_held(release, tag, version):

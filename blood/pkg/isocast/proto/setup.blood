@@ -17,6 +17,7 @@ pub struct Stream {
 }
 pub struct Source {
     pub filters: std.json.Value = .Null,
+    pub color: str = "",
     pub id: str, pub name: str, pub kind: str, pub device: str,
     pub width: u32, pub height: u32, pub fps: u32, pub gain_db: f64, pub muted: bool,
     pub pan: f64, pub mono: bool, pub tracks: std.json.Value, pub vod: bool, pub iso: bool, pub hidden_apps: std.json.Value,
@@ -41,7 +42,7 @@ pub struct Setup {
 }
 
 pub fn dimension(v: std.json.Value, key: str, fallback: u32) -> u32 {
-    let x = get(v, key)
+    let x = v.get_view(key) ?? return fallback
     if x.is_null() { return fallback }
     let n = x.as_u64() ?? 0
     if n <= 65535 { n.to_u32() } else { 0 }
@@ -56,7 +57,7 @@ priv fn canvas(v: std.json.Value, id: str, fps: u32) -> Canvas {
 
 priv fn source(s: std.json.Value, c: Canvas) -> Source {
     let a = get(s, "audio")
-    Source { filters: get(s, "filters"), id: text(s, "id", ""), name: text(s, "name", ""), kind: text(s, "kind", ""), device: text(s, "device", ""),
+    Source { filters: get(s, "filters"), color: text(s, "color", ""), id: text(s, "id", ""), name: text(s, "name", ""), kind: text(s, "kind", ""), device: text(s, "device", ""),
         width: dimension(s, "width", c.width), height: dimension(s, "height", c.height), fps: dimension(s, "fps", c.fps),
         gain_db: real(a, "gain_db", real(a, "gain", 0.0)), muted: flag(a, "muted", flag(a, "mute", false)),
         pan: real(a, "balance", real(a, "pan", 0.0)), mono: flag(a, "mono", false), tracks: get(a, "tracks"),
@@ -114,6 +115,30 @@ pub fn rate_mode(enc: std.json.Value) -> str {
     mode
 }
 
+pub fn default_recording_audio_kbps() -> u64 {
+    if std.os.target() is .MacOs { 256u64 } else { 192u64 }
+}
+
+/// The size a stream sends for canvas `c`: explicit `width`/`height` if set,
+/// else `c` scaled down (keeping its shape, to even sizes >= 16) to fit
+/// 1920x1080 (or 1080x1920 when upright).
+pub fn stream_output_size(s: std.json.Value, c: Canvas) -> (u32, u32) {
+    let rw = get(s, "width")
+    let rh = get(s, "height")
+    if !rw.is_null() && !rh.is_null() {
+        return (dimension(s, "width", c.width), dimension(s, "height", c.height))
+    }
+    if c.width == 0 || c.height == 0 { return (c.width, c.height) }
+    let (max_w, max_h) = if c.height > c.width { (1080u32, 1920u32) } else { (1920u32, 1080u32) }
+    let sw = max_w.to_f64() / c.width.to_f64()
+    let sh = max_h.to_f64() / c.height.to_f64()
+    let scale = std.num.min(1.0, std.num.min(sw, sh))
+    if scale >= 1.0 { return (c.width, c.height) }
+    let w = std.num.max(16u32, (c.width.to_f64() * scale / 2.0 + 0.5).to_u32() * 2)
+    let h = std.num.max(16u32, (c.height.to_f64() * scale / 2.0 + 0.5).to_u32() * 2)
+    (w, h)
+}
+
 priv fn output(r: std.json.Value, c: Canvas) -> Output {
     let program = get(r, "program")
     let enc = if get(program, "encoder").is_object() { get(program, "encoder") } else { r.clone() }
@@ -122,13 +147,13 @@ priv fn output(r: std.json.Value, c: Canvas) -> Output {
         width: dimension(program, "width", c.width), height: dimension(program, "height", c.height),
         encoder: enc.clone(), rate_control: rate_mode(enc), bitrate_kbps: number(enc, "bitrate_kbps", number(enc, "target_kbps", 0)),
         keyint_sec: dimension(enc, "keyint_sec", 2), audio_codec: text(r, "audio_codec", "aac"),
-        audio_bitrate_kbps: number(r, "audio_bitrate_kbps", 160), iso: get(r, "iso") }
+        audio_bitrate_kbps: number(r, "audio_bitrate_kbps", default_recording_audio_kbps()), iso: get(r, "iso") }
 }
 
 pub fn stream(s: std.json.Value, c: Canvas) -> Stream {
+    let (width, height) = stream_output_size(s, c)
     Stream { service: text(s, "service", "custom"), server: text(s, "server", ""),
-        enabled: s.is_object() && flag(s, "enabled", true), width: dimension(s, "width", c.width),
-        height: dimension(s, "height", c.height),
+        enabled: s.is_object() && flag(s, "enabled", true), width, height,
         rate_control: text(s, "rate_control", "constant"),
         video_bitrate_kbps: number(s, "video_bitrate_kbps", 6000),
         audio_bitrate_kbps: number(s, "audio_bitrate_kbps", 160), reconnect: get(s, "reconnect"),
@@ -236,3 +261,28 @@ pub fn check_setup_numbers(v: std.json.Value) fails { RpcError } {
 
 pub fn parse_setup(src: str) -> Setup fails { RpcError } { from_setup(parse_json(src)?)? }
 pub fn setup_json(s: Setup) -> str { s.raw.encode() }
+
+priv fn test_canvas(w: u32, h: u32) -> Canvas {
+    Canvas { id: "main", width: w, height: h, fps: 60, color: .Null, bit_depth: 8, background: .Null, recording: .Null, stream: .Null }
+}
+
+test "default stream size caps to 1080p landscape or upright while honoring explicit size" {
+    let empty = parse_json(r#"{"service":"youtube"}"#)?
+    assert stream_output_size(empty, test_canvas(1280, 720)) == (1280u32, 720u32)
+    assert stream_output_size(empty, test_canvas(1920, 1080)) == (1920u32, 1080u32)
+    assert stream_output_size(empty, test_canvas(2560, 1440)) == (1920u32, 1080u32)
+    assert stream_output_size(empty, test_canvas(3840, 2160)) == (1920u32, 1080u32)
+    assert stream_output_size(empty, test_canvas(1206, 2622)) == (884u32, 1920u32)
+    assert stream_output_size(empty, test_canvas(2560, 1600)) == (1728u32, 1080u32)
+    assert stream_output_size(empty, test_canvas(8192, 16)) == (1920u32, 16u32)
+    assert stream_output_size(empty, test_canvas(16, 8192)) == (16u32, 1920u32)
+    let explicit = parse_json(r#"{"service":"youtube","width":3840,"height":2160}"#)?
+    assert stream_output_size(explicit, test_canvas(3840, 2160)) == (3840u32, 2160u32)
+    let only_w = parse_json(r#"{"service":"youtube","width":1280}"#)?
+    assert stream_output_size(only_w, test_canvas(3840, 2160)) == (1920u32, 1080u32)
+    let only_h = parse_json(r#"{"service":"youtube","height":720}"#)?
+    assert stream_output_size(only_h, test_canvas(3840, 2160)) == (1920u32, 1080u32)
+    let s4k = parse_setup(r#"{"version":1,"name":"4K","canvas":{"width":3840,"height":2160,"fps":60},"stream":{"service":"youtube"}}"#)?
+    assert s4k.stream.width == 1920 && s4k.stream.height == 1080
+    assert s4k.recording.audio_bitrate_kbps == default_recording_audio_kbps()
+}

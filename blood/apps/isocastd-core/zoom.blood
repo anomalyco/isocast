@@ -5,6 +5,13 @@ namespace isocastd_core
 @derive(Copy)
 priv struct Axis { value: f64 = 0.0, velocity: f64 = 0.0 }
 
+priv const ZOOM_RATE: f64 = 16.0
+priv const FOLLOW_RATE: f64 = 7.0
+priv const ZOOM_REST: f64 = 0.00002
+priv const FOLLOW_REST: f64 = 0.000005
+priv const RING_SECONDS: f64 = 0.45
+priv const RING_RADIUS: f64 = 0.032
+
 priv fn approach(a: Axis, goal: f64, rate: f64, dt: f64) -> Axis {
     let error = a.value-goal
     let carry = a.velocity+rate*error
@@ -12,12 +19,16 @@ priv fn approach(a: Axis, goal: f64, rate: f64, dt: f64) -> Axis {
     Axis { value: goal+(error+carry*dt)*weight, velocity: (a.velocity-rate*carry*dt)*weight }
 }
 
+priv fn rest_axis(a: Axis, goal: f64, rate: f64, near: f64) -> Axis {
+    if (a.value-goal).abs() < near && a.velocity.abs() < near*rate { Axis { value: goal, velocity: 0.0 } } else { a }
+}
+
 @derive(Copy)
 priv struct Point { time: f64, x: f64 = -1.0, y: f64 = -1.0 }
 
 priv struct Lens {
     index: u64, base: compositor.Rect, bounds: compositor.Rect, updated: f64 = -1.0, on: bool = false,
-    depth: Axis = Axis {}, x: Axis = Axis {}, y: Axis = Axis {}, gx: f64 = 0.5, gy: f64 = 0.5,
+    depth: Axis = Axis {}, amount: Axis = Axis {}, x: Axis = Axis {}, y: Axis = Axis {}, gx: f64 = 0.5, gy: f64 = 0.5,
     view: compositor.Rect = compositor.Rect.unit(),
 }
 
@@ -25,6 +36,8 @@ priv fn advance_lens(mut l: Lens, now: f64, pointer: Point, on: bool, amount: f6
     if l.updated == now { return }
     let dt = now-l.updated
     let begin = l.updated < 0.0 || dt > 0.5
+    let target_amount = std.num.max(1.0, amount)
+    let log_amount = target_amount.ln()
     let a = l.base
     let b = l.bounds
     let dx = a.width.to_f64()/2.0
@@ -36,21 +49,24 @@ priv fn advance_lens(mut l: Lens, now: f64, pointer: Point, on: bool, amount: f6
     let right = bx+b.width.to_f64()
     let bottom = by+b.height.to_f64()
     if !begin {
-        l.depth = approach(l.depth, if l.on { 1.0 } else { 0.0 }, 16.0, dt)
-        l.x = approach(l.x, l.gx, 7.0, dt)
-        l.y = approach(l.y, l.gy, 7.0, dt)
+        l.depth = approach(l.depth, if l.on { 1.0 } else { 0.0 }, ZOOM_RATE, dt)
+        l.amount = approach(l.amount, log_amount, ZOOM_RATE, dt)
+        l.x = approach(l.x, l.gx, FOLLOW_RATE, dt)
+        l.y = approach(l.y, l.gy, FOLLOW_RATE, dt)
+    } else {
+        l.amount = Axis { value: log_amount }
     }
     if begin || (on && !l.on) {
         l.gx = if pointer.x < 0.0 { cx } else { pointer.x }
         l.gy = if pointer.y < 0.0 { cy } else { pointer.y }
     } else if follow && on && pointer.x >= 0.0 {
-        let sx = dx*0.5/amount
-        let sy = dy*0.5/amount
+        let sx = dx*0.5/target_amount
+        let sy = dy*0.5/target_amount
         l.gx = std.num.clamp(l.gx, pointer.x-sx, pointer.x+sx)
         l.gy = std.num.clamp(l.gy, pointer.y-sy, pointer.y+sy)
     }
-    l.gx = std.num.clamp(l.gx, bx+dx/amount, right-dx/amount)
-    l.gy = std.num.clamp(l.gy, by+dy/amount, bottom-dy/amount)
+    l.gx = std.num.clamp(l.gx, bx+dx/target_amount, right-dx/target_amount)
+    l.gy = std.num.clamp(l.gy, by+dy/target_amount, bottom-dy/target_amount)
     if begin || snap || (on && !l.on && l.depth.value < 0.0001) {
         l.x = Axis { value: l.gx }
         l.y = Axis { value: l.gy }
@@ -58,28 +74,54 @@ priv fn advance_lens(mut l: Lens, now: f64, pointer: Point, on: bool, amount: f6
     if begin { l.depth = Axis { value: if l.on { 1.0 } else { 0.0 } } }
     l.updated = now
     l.on = on
-    let scale = (amount.ln()*l.depth.value).exp()
-    let f = (1.0-1.0/scale)/(1.0-1.0/amount)
-    let x = std.num.clamp(cx+(l.x.value-cx)*f-dx/scale, bx, std.num.max(bx, right-2.0*dx/scale))
-    let y = std.num.clamp(cy+(l.y.value-cy)*f-dy/scale, by, std.num.max(by, bottom-2.0*dy/scale))
+    l.depth = rest_axis(l.depth, if l.on { 1.0 } else { 0.0 }, ZOOM_RATE, ZOOM_REST)
+    l.amount = rest_axis(l.amount, log_amount, ZOOM_RATE, ZOOM_REST)
+    l.x = rest_axis(l.x, l.gx, FOLLOW_RATE, FOLLOW_REST)
+    l.y = rest_axis(l.y, l.gy, FOLLOW_RATE, FOLLOW_REST)
+    let full = l.amount.value.exp()
+    let scale = (l.amount.value*l.depth.value).exp()
+    let f = if full > 1.0+1e-9 { (1.0-1.0/scale)/(1.0-1.0/full) } else { l.depth.value }
+    let focus_x = std.num.clamp(l.x.value, bx+dx/full, right-dx/full)
+    let focus_y = std.num.clamp(l.y.value, by+dy/full, bottom-dy/full)
+    let x = std.num.clamp(cx+(focus_x-cx)*f-dx/scale, bx, std.num.max(bx, right-2.0*dx/scale))
+    let y = std.num.clamp(cy+(focus_y-cy)*f-dy/scale, by, std.num.max(by, bottom-2.0*dy/scale))
     l.view = compositor.Rect.new(x.to_f32(), y.to_f32(), (2.0*dx/scale).to_f32(), (2.0*dy/scale).to_f32())
 }
 
 priv struct Screen {
-    id: str, index: u64, frame: frame.SurfaceDesc, amount: f64, follow: bool, clicks: bool, configured: bool,
+    id: str, index: u64, scripted: bool = true, display_spec: str = "main", display_id: str = "main",
+    frame: frame.SurfaceDesc, raw_w: u32 = 0, raw_h: u32 = 0,
+    amount: f64, follow: bool, clicks: bool, configured: bool,
     left: f64 = 0.0, right: f64 = 0.0, top: f64 = 0.0, bottom: f64 = 0.0,
+    at: Point = Point { time: 0.0 }, recent: Vec<(Point, u64)> = [],
+    sample_seq: u64 = 0, click_seq: u64 = 0,
+    click_at: f64 = -1.0, click_x: f64 = -1.0, click_y: f64 = -1.0,
+    was_on: bool = false, zoom_off_at: f64 = -1.0, last_log_at: f64 = -1.0, log_open: bool = false,
 }
 
 priv struct StandIn {
-    doc: std.json.Value = .Null, screens: Vec<Screen> = [], path: Vec<Point> = [], clicks: Vec<f64> = [],
-    gone: f64 = -1.0, back: f64 = -1.0, failed: bool = false, version: u64 = 0,
-    recent: Vec<(Point, u64)> = [],
-    at: Point = Point { time: 0.0 }, when: f64 = 0.0, lenses: Vec<Lens> = [], marks: Vec<std.json.Value> = [],
-    tail: Vec<(f64, str)> = [], edge: f64 = 0.0, epoch: u64 = 0, history: str = "", recorded: u64 = 0, last: f64 = -1.0, sampling: u64 = 0,
+    os: str = "", doc: std.json.Value = .Null, screens: Vec<Screen> = [],
+    live_tokens: Vec<(str, u64, u32, u32, str)> = [],
+    path: Vec<Point> = [], clicks: Vec<f64> = [],
+    gone: f64 = -1.0, back: f64 = -1.0, failed: bool = false, version: u64 = std.u64.MAX,
+    when: f64 = 0.0, lenses: Vec<Lens> = [], marks: Vec<std.json.Value> = [],
+    tail: Vec<(f64, str)> = [], edge: f64 = 0.0, min_at: f64 = 0.0, uncover_now: f64 = 0.0,
+    was_disk: bool = false, was_covered: bool = false, last_now: f64 = -1.0, last_at: f64 = -1.0,
+    epoch: u64 = 0, history: str = "", recorded: u64 = 0, last: f64 = -1.0, sampling: u64 = 0,
+}
+
+priv fn zoomable_kind(kind: str) -> bool { kind == "display" || kind == "application" }
+
+priv fn zoom_active(p: StandIn) -> bool { !p.doc.is_null() || p.os == "macos" }
+
+priv fn blank_surface(epoch: u64) -> frame.SurfaceDesc {
+    frame.SurfaceDesc { width: 0, height: 0, format: .Bgra8, token: frame.Token.new(0, 0, 0),
+        color: frame.ColorInfo.bt709(), pts: 0, duration: 1, epoch,
+        flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
 }
 
 priv fn load_screen(cfg: Settings, setup: isocast.proto.Setup) -> StandIn needs { std.sys.Fs } fails { Fault } {
-    let p = StandIn {}
+    let p = StandIn { os: cfg.os.clone() }
     if cfg.screen_script.is_empty() { return p }
     if !isocast.proto.flag(isocast.proto.get(setup.raw, "developer"), "enabled", false) { fail fault("test screen requires developer mode") }
     let raw = std.sys.Fs.read_text(cfg.screen_script) ?? fail fault("test screen: unreadable script")
@@ -103,38 +145,104 @@ priv fn load_screen(cfg: Settings, setup: isocast.proto.Setup) -> StandIn needs 
 }
 
 priv fn release_screens(mut p: StandIn) needs { Surfaces } {
-    for screen in p.screens { Surfaces.unbind(screen.frame.token) ?? () }
+    for screen in p.screens {
+        if screen.scripted && screen.frame.token.bits() != 0 { Surfaces.unbind(screen.frame.token) ?? () }
+    }
     p.screens.clear()
+}
+
+priv fn all_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    let bytes: [u8] = s
+    for b in bytes { if b < '0' || b > '9' { return false } }
+    true
+}
+
+priv fn mac_display_id(src: isocast.proto.Source, row: std.json.Value) -> str needs { Host } {
+    let key = if !src.device.is_empty() { src.device.clone() } else { isocast.proto.text(row, "display", "main") }
+    if key.is_empty() || key == "main" || all_ascii_digits(key) { return if key.is_empty() { "main" } else { key } }
+    let inv = Host.inventory(false, false, true)
+    init_device(inv, "displays", key) ?? "main"
+}
+
+priv fn apply_crop_pad(mut screen: Screen, filters: std.json.Value) {
+    screen.left = 0.0
+    screen.top = 0.0
+    screen.right = 0.0
+    screen.bottom = 0.0
+    for f in isocast.proto.items(filters) {
+        if !isocast.proto.flag(f, "enabled", true) || isocast.proto.text(f, "kind", "") != "crop_pad" { continue }
+        screen.left = isocast.proto.number(f, "left", 0).to_f64()
+        screen.top = isocast.proto.number(f, "top", 0).to_f64()
+        screen.right = isocast.proto.number(f, "right", 0).to_f64()
+        screen.bottom = isocast.proto.number(f, "bottom", 0).to_f64()
+    }
+}
+
+priv fn carry_screen_state(mut dst: Screen, old: Vec<Screen>) {
+    for prev in old {
+        if prev.id != dst.id { continue }
+        if !dst.scripted && prev.display_spec != dst.display_spec { continue }
+        dst.display_id = prev.display_id.clone()
+        dst.at = prev.at
+        dst.recent = prev.recent.clone()
+        dst.sample_seq = prev.sample_seq
+        dst.click_seq = prev.click_seq
+        dst.click_at = prev.click_at
+        dst.click_x = prev.click_x
+        dst.click_y = prev.click_y
+        dst.was_on = prev.was_on
+        dst.zoom_off_at = prev.zoom_off_at
+        dst.raw_w = prev.raw_w
+        dst.raw_h = prev.raw_h
+        dst.last_log_at = prev.last_log_at
+        dst.log_open = prev.log_open
+        return
+    }
 }
 
 priv fn refresh_screens(mut p: StandIn, setup: isocast.proto.Setup, d: Demand)
     needs { Host, Surfaces } fails { Fault } {
-    if p.doc.is_null() || (p.version == d.version && !p.screens.is_empty()) { return }
+    if !zoom_active(p) { return }
+    if p.version == d.version && (!p.screens.is_empty() || p.doc.is_null()) { return }
+    let old = p.screens.clone()
     release_screens(mut p)
     p.version = d.version
     let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let scripted = !p.doc.is_null()
     for i in 0..setup.sources.len() {
         let src = setup.sources[i]
-        if src.kind != "display" || i >= 64 || !isocast.proto.flag(rows[i], "enabled", true) || !screen_used(setup, src) { continue }
-        let spec = isocast.proto.get(rows[i], "mouse_zoom")
-        let token = frame.Token.new(19700, i.to_u16(), (d.version%4294967295+1).to_u32())
-        let width = 0u32
-        let height = 0u32
-        let doc = isocast.proto.object([("picture", isocast.proto.get(p.doc, "picture")), ("windows", isocast.proto.get(p.doc, "windows")),
-            ("hidden_apps", src.hidden_apps.clone()), ("filters", src.filters.clone())])
-        if !Host.screen_bind(token.bits(), doc.encode(), mut width, mut height) { fail fault("test screen: image unavailable") }
-        let surface = frame.SurfaceDesc { width, height, format: .Bgra8, token, color: frame.ColorInfo.bt709(),
-            pts: 0, duration: 1, epoch: d.epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
-        let screen = Screen { id: src.id.clone(), index: i, frame: surface, amount: isocast.proto.get(spec, "amount").as_f64() ?? 2.0,
-            configured: spec.is_object(), clicks: isocast.proto.flag(spec, "clicks", false), follow: isocast.proto.flag(spec, "follow", true) }
-        for f in isocast.proto.items(src.filters) {
-            if isocast.proto.text(f, "kind", "") != "crop_pad" { continue }
-            screen.left = isocast.proto.number(f, "left", 0).to_f64()
-            screen.top = isocast.proto.number(f, "top", 0).to_f64()
-            screen.right = isocast.proto.number(f, "right", 0).to_f64()
-            screen.bottom = isocast.proto.number(f, "bottom", 0).to_f64()
+        if i >= 64 || !isocast.proto.flag(rows[i], "enabled", true) { continue }
+        if scripted {
+            if src.kind != "display" || !screen_used(setup, src) { continue }
+            let spec = isocast.proto.get(rows[i], "mouse_zoom")
+            let token = frame.Token.new(19700, i.to_u16(), (d.version%4294967295+1).to_u32())
+            let width = 0u32
+            let height = 0u32
+            let doc = isocast.proto.object([("picture", isocast.proto.get(p.doc, "picture")), ("windows", isocast.proto.get(p.doc, "windows")),
+                ("hidden_apps", src.hidden_apps.clone()), ("filters", src.filters.clone())])
+            if !Host.screen_bind(token.bits(), doc.encode(), mut width, mut height) { fail fault("test screen: image unavailable") }
+            let surface = frame.SurfaceDesc { width, height, format: .Bgra8, token, color: frame.ColorInfo.bt709(),
+                pts: 0, duration: 1, epoch: d.epoch, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+            let screen = Screen { id: src.id.clone(), index: i, scripted: true, frame: surface, raw_w: width, raw_h: height,
+                amount: isocast.proto.get(spec, "amount").as_f64() ?? 2.0,
+                configured: spec.is_object(), clicks: isocast.proto.flag(spec, "clicks", false), follow: isocast.proto.flag(spec, "follow", true) }
+            apply_crop_pad(mut screen, src.filters)
+            carry_screen_state(mut screen, old)
+            p.screens.push(screen)
+        } else if zoomable_kind(src.kind) {
+            let spec = isocast.proto.get(rows[i], "mouse_zoom")
+            let raw_disp = if !src.device.is_empty() { src.device.clone() } else { isocast.proto.text(rows[i], "display", "main") }
+            let disp_spec = if raw_disp.is_empty() { "main" } else { raw_disp }
+            let did = if disp_spec == "main" || all_ascii_digits(disp_spec) { disp_spec.clone() } else { "main" }
+            let screen = Screen { id: src.id.clone(), index: i, scripted: false, display_spec: disp_spec, display_id: did,
+                frame: blank_surface(d.epoch), raw_w: src.width, raw_h: src.height,
+                amount: isocast.proto.get(spec, "amount").as_f64() ?? 2.0,
+                configured: spec.is_object(), clicks: isocast.proto.flag(spec, "clicks", false), follow: isocast.proto.flag(spec, "follow", true) }
+            apply_crop_pad(mut screen, src.filters)
+            carry_screen_state(mut screen, old)
+            p.screens.push(screen)
         }
-        p.screens.push(screen)
     }
 }
 
@@ -160,8 +268,165 @@ priv fn record_point(t: f64, v: Point) -> std.json.Value {
     isocast.proto.value(xy)
 }
 
-priv fn sample_screen(mut p: StandIn, b: Bridge, d: Demand, take: u64, now: f64, at: f64, disk: bool)
-    needs { reactor.Reactor } {
+priv fn parse_pointer_tuple(row: std.json.Value, now: f64, now_ns: u64) -> Option<Point> {
+    let xs = isocast.proto.items(row)
+    if xs.is_empty() { return .None }
+    let at_ns = xs[0].as_u64() ?? return .None
+    let dt = if now_ns >= at_ns { (now_ns-at_ns).to_f64()/1e9 } else { 0.0 }
+    let t = std.num.max(0.0, now-dt)
+    if xs.len() == 3 {
+        let x = xs[1].as_f64() ?? -1.0
+        let y = xs[2].as_f64() ?? -1.0
+        return .Some(Point { time: t, x, y })
+    }
+    .Some(Point { time: t, x: -1.0, y: -1.0 })
+}
+
+priv fn push_recent(mut recent: Vec<(Point, u64)>, pt: Point, switches: u64, now: f64) {
+    if !recent.is_empty() && recent[recent.len()-1].0.time > pt.time { return }
+    recent.push((pt, switches))
+    while recent.len() > 1 && recent[1].0.time <= now-0.5 {
+        let _ = recent.try_remove(0)
+    }
+}
+
+priv fn sample_real_screen(mut p: StandIn, b: Bridge, d: Demand, take: u64, now: f64, at: f64, disk: bool, resumed: bool)
+    needs { Host, reactor.Reactor } {
+    for i in 0..p.screens.len() {
+        let screen = p.screens[i].clone()
+        let has_live = false
+        for row in p.live_tokens {
+            if row.0 == screen.id && row.1 != 0 {
+                has_live = true
+                if row.2 > 0 && row.3 > 0 {
+                    screen.raw_w = row.2
+                    screen.raw_h = row.3
+                }
+                if !row.4.is_empty() { screen.display_id = row.4.clone() }
+                break
+            }
+        }
+        let bit = 1u64 << screen.index
+        let on = (d.zoom & bit) != 0
+        if screen.was_on && !on { screen.zoom_off_at = now }
+        else if on { screen.zoom_off_at = -1.0 }
+        screen.was_on = on
+        if d.covered { screen.click_at = -1.0 }
+        if disk && (p.recorded & bit) != (d.zoom & bit) {
+            notice(b, .Zoom { take, index: screen.index, on, time: at })
+            p.sampling |= bit
+        }
+        // S3: never poll or log pointer for screens without an active live capture.
+        if !has_live {
+            screen.log_open = false
+            p.screens[i] = screen
+            continue
+        }
+        let settling = screen.zoom_off_at >= 0.0 && now-screen.zoom_off_at <= 2.2
+        let need_log = disk && !d.covered && at >= p.edge && (screen.configured || (p.sampling & bit) != 0)
+        if !need_log || resumed { screen.log_open = false }
+        let opening = need_log && !screen.log_open
+        let need_pointer = on || settling || need_log
+        if !need_pointer {
+            p.screens[i] = screen
+            continue
+        }
+        let req = isocast.proto.object([
+            ("display", isocast.proto.string(screen.display_id)),
+            ("clicks", isocast.proto.value(screen.clicks && !d.covered)),
+            ("immediate", isocast.proto.value(false)),
+            ("after_sample", isocast.proto.value(screen.sample_seq)),
+            ("after_click", isocast.proto.value(screen.click_seq)),
+        ])
+        let raw = Host.os_rpc("pointer_sample", req.encode())
+        if !raw.is_empty() {
+            let reply = isocast.proto.parse_json(raw) ?? .Null
+            if isocast.proto.flag(reply, "ok", false) {
+                let now_ns = isocast.proto.get(reply, "now_ns").as_u64() ?? 0u64
+                screen.sample_seq = isocast.proto.get(reply, "sample_seq").as_u64() ?? screen.sample_seq
+                screen.click_seq = isocast.proto.get(reply, "click_seq").as_u64() ?? screen.click_seq
+                // S4: on resume from pause, drop any buffered samples/clicks recorded before the
+                // resumed take time so pause movement never leaks into the take or reverses timestamps.
+                let log_floor = std.num.max(p.edge, p.min_at)
+                let log_points: Vec<std.json.Value> = []
+                let log_clicks: Vec<std.json.Value> = []
+                for row in isocast.proto.items(isocast.proto.get(reply, "samples")) {
+                    let .Some(pt) = parse_pointer_tuple(row, now, now_ns) else { continue }
+                    if !d.covered {
+                        if pt.x >= 0.0 { screen.at = pt }
+                        let held = screen.at
+                        held.time = pt.time
+                        push_recent(mut screen.recent, held, d.zoom, now)
+                        if need_log && !opening {
+                            let at_t = at-(now-pt.time)
+                            if at_t >= log_floor {
+                                at_t = std.num.max(at_t, screen.last_log_at)
+                                log_points.push(record_point(at_t, pt))
+                                screen.last_log_at = at_t
+                            }
+                        }
+                    }
+                }
+                if !d.covered && parse_pointer_tuple(isocast.proto.get(reply, "latest"), now, now_ns) is .Some(lat) {
+                    if lat.x >= 0.0 { screen.at = lat }
+                    if opening && now-lat.time <= 0.1 {
+                        log_points.push(record_point(at, lat))
+                        screen.last_log_at = at
+                        screen.log_open = true
+                    }
+                }
+                let latest = screen.at
+                latest.time = now
+                push_recent(mut screen.recent, latest, d.zoom, now)
+                if screen.clicks && !d.covered {
+                    for row in isocast.proto.items(isocast.proto.get(reply, "clicks")) {
+                        let .Some(c) = parse_pointer_tuple(row, now, now_ns) else { continue }
+                        if c.x < 0.0 { continue }
+                        // S5: click ring visibility uses the live clock (since Cover turned off),
+                        // independent of take time so clicks work before the first recording.
+                        if c.time >= p.uncover_now && now-c.time < RING_SECONDS {
+                            screen.click_at = c.time
+                            screen.click_x = c.x
+                            screen.click_y = c.y
+                        }
+                        if need_log {
+                            let at_c = at-(now-c.time)
+                            if at_c >= log_floor { log_clicks.push(record_point(at_c, c)) }
+                        }
+                    }
+                }
+                if need_log && (!log_points.is_empty() || !log_clicks.is_empty()) {
+                    let row = isocast.proto.object([
+                        ("source", isocast.proto.string(screen.id)),
+                        ("points", isocast.proto.array(log_points)),
+                        ("clicks", isocast.proto.array(log_clicks)),
+                    ])
+                    if p.history.len() < 33554432 { p.tail.push((at, "${row.encode()}\n")) }
+                }
+            }
+        } else {
+            let latest = screen.at
+            latest.time = now
+            push_recent(mut screen.recent, latest, d.zoom, now)
+        }
+        p.screens[i] = screen
+    }
+    if disk { p.recorded = d.zoom }
+}
+
+priv fn sample_screen(mut p: StandIn, b: Bridge, d: Demand, live: Vec<LivePicture>, take: u64, now: f64, at: f64, disk: bool)
+    needs { Host, reactor.Reactor } {
+    p.live_tokens.clear()
+    for row in live {
+        if !row.id.is_empty() {
+            p.live_tokens.push((row.id.clone(), row.surface.token.bits(), row.surface.width, row.surface.height, row.device.clone()))
+        }
+    }
+    if d.covered { p.was_covered = true }
+    else if p.was_covered {
+        p.was_covered = false
+        p.uncover_now = now
+    }
     if disk && d.epoch != p.epoch {
         p.epoch = d.epoch
         if d.covered {
@@ -175,19 +440,49 @@ priv fn sample_screen(mut p: StandIn, b: Bridge, d: Demand, take: u64, now: f64,
         }
         p.edge = d.cover_time
     }
+    let pause_gap = p.last_now >= 0.0 && ((now - p.last_now) - (at - p.last_at)) > 0.1
+    let resumed = disk && ((!p.was_disk && p.last_at >= 0.0 && at > 0.05) || pause_gap)
+    if resumed && at > p.min_at { p.min_at = at }
+    p.was_disk = disk
+    p.last_now = now
+    if disk { p.last_at = at }
     p.when = now
     p.marks.clear()
+    if p.doc.is_null() {
+        sample_real_screen(mut p, b, d, take, now, at, disk, resumed)
+        if p.tail.len() > 240 {
+            for i in 0..120 { p.history.push(p.tail[i].1) }
+            p.tail = [p.tail[i].clone() for i in 120..p.tail.len()]
+        }
+        p.last = if d.covered || !disk { -1.0 } else { now }
+        return
+    }
     let failed = now >= p.gone && now < p.back
     if p.failed != failed { notice(b, .Unplugged(failed)); p.failed = failed }
     let point = read_at(p.path, now)
-    if !failed && !d.covered && point.x >= 0.0 { p.at = point }
-    let latest = p.at
-    latest.time = now
-    p.recent.push((latest, d.zoom))
-    while p.recent.len() > 1 && p.recent[1].0.time <= now-0.5 {
-        let _ = p.recent.try_remove(0)
+    for i in 0..p.screens.len() {
+        let screen = p.screens[i].clone()
+        if !failed && !d.covered && point.x >= 0.0 { screen.at = point }
+        if d.covered || failed { screen.click_at = -1.0 }
+        let latest = screen.at
+        latest.time = now
+        push_recent(mut screen.recent, latest, d.zoom, now)
+        if screen.clicks && !failed && !d.covered {
+            for t in p.clicks {
+                if t > now { break }
+                if t < p.uncover_now || now-t >= RING_SECONDS { continue }
+                let c = read_at(p.path, t)
+                if c.x >= 0.0 {
+                    screen.click_at = t
+                    screen.click_x = c.x
+                    screen.click_y = c.y
+                }
+            }
+        }
+        p.screens[i] = screen
     }
     if disk {
+        let log_floor = std.num.max(p.edge, p.min_at)
         for screen in p.screens {
             let bit = 1u64 << screen.index
             let on = (d.zoom & bit) != 0
@@ -195,11 +490,11 @@ priv fn sample_screen(mut p: StandIn, b: Bridge, d: Demand, take: u64, now: f64,
                 notice(b, .Zoom { take, index: screen.index, on, time: at })
                 p.sampling |= bit
             }
-            if d.covered || at < p.edge || failed || (!screen.configured && (p.sampling & bit) == 0) { continue }
+            if d.covered || at < log_floor || failed || (!screen.configured && (p.sampling & bit) == 0) { continue }
             let clicks: Vec<std.json.Value> = []
-            if screen.clicks && p.last >= 0.0 {
+            if screen.clicks && p.last >= 0.0 && !resumed {
                 for t in p.clicks {
-                    if t <= p.last || t > now || at+t-now < p.edge { continue }
+                    if t <= p.last || t > now || at+t-now < log_floor { continue }
                     let click = read_at(p.path, t)
                     if click.x >= 0.0 { clicks.push(record_point(at+t-now, click)) }
                 }
@@ -221,6 +516,11 @@ priv fn finish_path(mut p: StandIn, b: Bridge, d: Demand, take: u64) needs { rea
     for event in p.tail { p.history.push(event.1) }
     p.tail.clear()
     p.edge = 0.0
+    p.min_at = 0.0
+    p.was_disk = false
+    p.last_now = -1.0
+    p.last_at = -1.0
+    for i in 0..p.screens.len() { p.screens[i].last_log_at = -1.0; p.screens[i].log_open = false }
     if !p.history.is_empty() {
         let dir = std.text.from_utf8_slice(d.folder[0..d.len]) ?? fail fault("pointer path: invalid folder")
         let bytes: [u8] = p.history
@@ -240,10 +540,12 @@ priv fn same_box(a: compositor.Rect, b: compositor.Rect) -> bool {
 priv fn display_point(src: Screen, raw: Point) -> Point {
     let point = raw
     if point.x >= 0.0 {
-        let w = src.frame.width.to_f64()
-        let h = src.frame.height.to_f64()
-        point.x = (point.x*(src.left+src.right+w)-src.left)/w
-        point.y = (point.y*(src.top+src.bottom+h)-src.top)/h
+        let w = if src.scripted { src.frame.width.to_f64() } else { std.num.max(1.0, src.raw_w.to_f64()-src.left-src.right) }
+        let h = if src.scripted { src.frame.height.to_f64() } else { std.num.max(1.0, src.raw_h.to_f64()-src.top-src.bottom) }
+        if w > 0.0 && h > 0.0 {
+            point.x = (point.x*(src.left+src.right+w)-src.left)/w
+            point.y = (point.y*(src.top+src.bottom+h)-src.top)/h
+        }
     }
     point
 }
@@ -271,12 +573,57 @@ priv fn follow_lens(mut l: Lens, src: Screen, recent: Vec<(Point, u64)>, now: f6
     }
 }
 
+priv fn make_click_ring(src: Screen, l: Lens, now: f64, layer: compositor.Layer, win: compositor.Rect,
+    uv: compositor.Rect, flip_x: bool, flip_y: bool, ring_id: u64) -> Option<compositor.Layer> {
+    if !src.clicks || l.depth.value < ZOOM_REST || src.click_at < 0.0 || now < src.click_at { return .None }
+    let age = now-src.click_at
+    if age >= RING_SECONDS || uv.width <= 1e-6 || uv.height <= 1e-6 { return .None }
+    let through = std.num.clamp(age/RING_SECONDS, 0.0, 1.0)
+    let grow = std.num.min(through/0.4, 1.0)
+    let rem = 1.0-grow
+    let size = 1.0-0.45*rem*rem*rem
+    let strength = std.num.min((1.0-through)/0.35, 1.0)
+    if strength <= 0.001 { return .None }
+    let pt = display_point(src, Point { time: src.click_at, x: src.click_x, y: src.click_y })
+    let nx = (pt.x-uv.x.to_f64())/uv.width.to_f64()
+    let ny = (pt.y-uv.y.to_f64())/uv.height.to_f64()
+    if flip_x { nx = 1.0-nx }
+    if flip_y { ny = 1.0-ny }
+    let px = win.x.to_f64()+nx*win.width.to_f64()
+    let py = win.y.to_f64()+ny*win.height.to_f64()
+    let radius = RING_RADIUS*std.num.min(win.width.to_f64(), win.height.to_f64())*size
+    if radius < 0.5 || !px.is_finite() || !py.is_finite() { return .None }
+    let outer = radius*1.08
+    let thickness = std.num.max(1.0, radius*0.16)
+    let rect = compositor.Rect.new((px-outer).to_f32(), (py-outer).to_f32(), (2.0*outer).to_f32(), (2.0*outer).to_f32())
+    let ring = compositor.Layer.solid(ring_id, compositor.Rgba.transparent(), rect, layer.z)
+    ring.corner_radius = outer.to_f32()
+    ring.border = .Some(compositor.Border { color: compositor.Rgba.new(1.0, 0.78, 0.0, 1.0), width: thickness.to_f32() })
+    ring.opacity = (strength*layer.opacity.to_f64()).to_f32()
+    ring.blend = layer.blend
+    let radii = layer.corners ?? [layer.corner_radius; 4]
+    ring.clip = .Some(compositor.ParentClip.new(rect, 0.0, layer.dst_rect, win, radii, [false, false]))
+    if layer.rotation_rad != 0.0 {
+        let cx = layer.dst_rect.x.to_f64()+layer.dst_rect.width.to_f64()*0.5
+        let cy = layer.dst_rect.y.to_f64()+layer.dst_rect.height.to_f64()*0.5
+        let (sn, cs) = layer.rotation_rad.to_f64().sin_cos()
+        let dx = px-cx
+        let dy = py-cy
+        let rx = cx+dx*cs-dy*sn
+        let ry = cy+dx*sn+dy*cs
+        ring.dst_rect = compositor.Rect.new((rx-outer).to_f32(), (ry-outer).to_f32(), (2.0*outer).to_f32(), (2.0*outer).to_f32())
+        ring.rotation_rad = layer.rotation_rad
+    }
+    .Some(ring)
+}
+
 priv fn draw_display(mut p: StandIn, mut scene: compositor.Scene, d: Demand, src: Screen,
     item: std.json.Value, rect: compositor.Rect, name: str, report: bool, iso: bool) {
     let surface = src.frame.clone()
     surface.epoch = d.epoch
     let id = scene.layers.len()+1
     let layer = compositor.Layer.surface(id, surface, rect, id.to_i32())
+    let ring: Option<compositor.Layer> = .None
     if !iso {
         let crop = isocast.proto.get(item, "crop")
         let w = surface.width.to_f32()
@@ -297,21 +644,25 @@ priv fn draw_display(mut p: StandIn, mut scene: compositor.Scene, d: Demand, src
             p.lenses.push(Lens { index: src.index, base, bounds })
         }
         let on = (d.zoom & (1u64 << src.index)) != 0
-        follow_lens(mut p.lenses[i], src, p.recent, p.when, p.failed)
+        follow_lens(mut p.lenses[i], src, src.recent, p.when, p.failed)
         let uv = p.lenses[i].view
         layer.src_crop = uv
         layer.dst_rect = dst
         let transform = isocast.proto.get(isocast.proto.get(item, "style"), "transform")
         let rotation = isocast.proto.get(transform, "rotate").as_f64() ?? 0.0
-        if isocast.proto.flag(transform, "flip_horizontal", false) && isocast.proto.flag(transform, "flip_vertical", false) { rotation += 180.0 }
+        let flip_h = isocast.proto.flag(transform, "flip_horizontal", false)
+        let flip_v = isocast.proto.flag(transform, "flip_vertical", false)
+        if flip_h && flip_v { rotation += 180.0 }
         layer.rotation_rad = (rotation*0.017453292519943295).to_f32()
-        if report && on {
+        if report && (on || p.lenses[i].depth.value >= ZOOM_REST) {
             let coords: Vec<f32> = [uv.x, uv.y, uv.x+uv.width, uv.y+uv.height]
             p.marks.push(isocast.proto.object([("source", isocast.proto.string(src.id)), ("item", isocast.proto.string(name)),
                 ("shows", isocast.proto.value(coords))]))
         }
+        ring = make_click_ring(src, p.lenses[i], p.when, layer, dst, uv, false, false, id+1)
     }
     scene.layers.push(layer)
+    if ring is .Some(r) { scene.layers.push(r) }
 }
 
 priv fn display_items(mut p: StandIn, mut scene: compositor.Scene, d: Demand, setup: isocast.proto.Setup,
@@ -362,9 +713,116 @@ priv fn display_items_bounded(mut p: StandIn, mut scene: compositor.Scene, d: De
     }
 }
 
+priv fn apply_real_zoom_items(mut p: StandIn, mut scene: compositor.Scene, d: Demand, setup: isocast.proto.Setup,
+    items: std.json.Value, prefix: str, depth: u32, report: bool, mut cursor: u64) {
+    if depth >= 8 { return }
+    for row in isocast.proto.items(items) {
+        if !isocast.proto.flag(row, "visible", true) { continue }
+        let key = isocast.proto.text(row, "source", "")
+        let name = prefix.clone()
+        name.push(isocast.proto.text(row, "id", key))
+        let inner = isocast.proto.text(row, "scene", "")
+        if !inner.is_empty() {
+            for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
+                if isocast.proto.text(sc, "id", "") == inner {
+                    apply_real_zoom_items(mut p, mut scene, d, setup, isocast.proto.get(sc, "items"), "$name/", depth+1, report, mut cursor)
+                }
+            }
+        } else if isocast.proto.get(row, "children").is_array() {
+            apply_real_zoom_items(mut p, mut scene, d, setup, isocast.proto.get(row, "children"), "$name/", depth+1, report, mut cursor)
+        } else if (p.screens.find_index { screen => screen.id == key && !screen.scripted }) is .Some(si) {
+            let src = p.screens[si].clone()
+            let tok = 0u64
+            for lt in p.live_tokens {
+                if lt.0 == src.id { tok = lt.1; break }
+            }
+            if tok == 0 { continue }
+            let found = scene.layers.len()
+            for li in cursor..scene.layers.len() {
+                if scene.layers[li].content is .Surface(desc) && desc.token.bits() == tok {
+                    found = li
+                    break
+                }
+            }
+            if found >= scene.layers.len() { continue }
+            cursor = found+1
+            let layer = scene.layers[found].clone()
+            let .Surface(desc) = layer.content else { continue }
+            let dims = if layer.passes.is_empty() { [desc.width, desc.height] } else { layer.passes[layer.passes.len()-1].size() }
+            if dims[0] == 0 || dims[1] == 0 { continue }
+            let crop = isocast.proto.get(row, "crop")
+            let fw = dims[0].to_f32()
+            let fh = dims[1].to_f32()
+            let left = isocast.proto.number(crop, "left", 0).to_f32()/fw
+            let top = isocast.proto.number(crop, "top", 0).to_f32()/fh
+            let bw = 1.0-left-isocast.proto.number(crop, "right", 0).to_f32()/fw
+            let bh = 1.0-top-isocast.proto.number(crop, "bottom", 0).to_f32()/fh
+            if bw <= 0.0 || bh <= 0.0 { continue }
+            let bounds = compositor.Rect.new(left, top, bw, bh)
+            let flip_x = layer.src_crop.width < 0.0
+            let flip_y = layer.src_crop.height < 0.0
+            let rx = if flip_x { layer.src_crop.x+layer.src_crop.width } else { layer.src_crop.x }
+            let ry = if flip_y { layer.src_crop.y+layer.src_crop.height } else { layer.src_crop.y }
+            let base = compositor.Rect.new(rx, ry, layer.src_crop.width.abs(), layer.src_crop.height.abs())
+            let li_idx = p.lenses.find_index { l => l.index == src.index && same_box(l.bounds, bounds) && same_box(l.base, base) } ?? p.lenses.len()
+            if li_idx == p.lenses.len() {
+                if li_idx >= 256 { continue }
+                p.lenses.push(Lens { index: src.index, base, bounds })
+            }
+            let on = (d.zoom & (1u64 << src.index)) != 0
+            follow_lens(mut p.lenses[li_idx], src, src.recent, p.when, false)
+            if p.lenses[li_idx].depth.value < ZOOM_REST { continue }
+            let uv = p.lenses[li_idx].view
+            let applied = uv
+            if flip_x { applied = applied.flip_x() }
+            if flip_y { applied = applied.flip_y() }
+            scene.layers[found].src_crop = applied
+            if report && (on || p.lenses[li_idx].depth.value >= ZOOM_REST) {
+                let coords: Vec<f32> = [uv.x, uv.y, uv.x+uv.width, uv.y+uv.height]
+                p.marks.push(isocast.proto.object([("source", isocast.proto.string(src.id)), ("item", isocast.proto.string(name)),
+                    ("shows", isocast.proto.value(coords))]))
+            }
+            let win = if layer.picture is .Some(pic) {
+                compositor.Rect.new(layer.dst_rect.x+pic.x*layer.dst_rect.width, layer.dst_rect.y+pic.y*layer.dst_rect.height,
+                    pic.width*layer.dst_rect.width, pic.height*layer.dst_rect.height)
+            } else { layer.dst_rect }
+            if make_click_ring(src, p.lenses[li_idx], p.when, layer, win, uv, flip_x, flip_y, scene.layers.len()+1) is .Some(ring) {
+                let ins = found+1
+                if (try scene.layers.insert(ins, ring)).is_ok() {
+                    for k in 0..scene.layers.len() { scene.layers[k].z = (k+1).to_i32() }
+                    cursor = ins+1
+                }
+            }
+        }
+    }
+}
+
 priv fn screens(mut p: StandIn, mut scene: compositor.Scene, d: Demand, setup: isocast.proto.Setup, view: View, report: bool) {
     if d.covered || p.screens.is_empty() { return }
     let rect = compositor.Rect.full(view.width, view.height)
+    if p.doc.is_null() {
+        // Real display/application captures are already composed into scene.layers.
+        // ISOs stay whole and unzoomed.
+        if !view.source.is_empty() { return }
+        let any_zoom = p.screens.any { s => !s.scripted && ((d.zoom & (1u64 << s.index)) != 0 ||
+            (p.lenses.any { l => l.index == s.index && l.depth.value >= ZOOM_REST })) }
+        if !any_zoom { return }
+        let scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+        let index = if view.canvas == "vertical" { d.vertical } else { d.scene }
+        if index >= scenes.len() { return }
+        let doc = scenes[index].clone()
+        if !view.canvas.is_empty() {
+            let sub = isocast.proto.get(doc, view.canvas)
+            if sub.is_object() { doc = sub }
+            else {
+                let cv = isocast.proto.get(isocast.proto.get(doc, "canvases"), view.canvas)
+                if cv.is_object() { doc = cv }
+            }
+        }
+        let cursor = 0u64
+        apply_real_zoom_items(mut p, mut scene, d, setup, isocast.proto.get(doc, "items"), "", 0, report, mut cursor)
+        return
+    }
     if !view.source.is_empty() {
         if (p.screens.find_index { screen => screen.id == view.source }) is .Some(i) {
             let src = p.screens[i].clone()
@@ -390,26 +848,314 @@ priv fn screens(mut p: StandIn, mut scene: compositor.Scene, d: Demand, setup: i
     display_items_bounded(mut p, mut scene, d, setup, isocast.proto.get(doc, "items"), rect, sx, sy, "", 0, report, mut active_scenes, mut visits)
 }
 
+priv fn sync_zoom_bits(mut s: Server) {
+    let kept: Vec<str> = []
+    let mask = 0u64
+    for id in s.zoomed_ids {
+        if (s.ctl.setup.sources.find_index { src => src.id == id && zoomable_kind(src.kind) }) is .Some(i) && i < 64 {
+            if !kept.contains(id) {
+                kept.push(id.clone())
+                mask |= 1u64 << i
+            }
+        }
+    }
+    s.zoomed_ids = kept
+    s.demand.zoom = mask
+}
+
 priv fn zoomed(s: Server) -> Vec<str> {
     let out: Vec<str> = []
     for i in 0..s.ctl.setup.sources.len() {
-        if i < 64 && (s.demand.zoom & (1u64 << i)) != 0 { out.push(s.ctl.setup.sources[i].id.clone()) }
+        let src = s.ctl.setup.sources[i]
+        if i < 64 && zoomable_kind(src.kind) && ((s.demand.zoom & (1u64 << i)) != 0 || s.zoomed_ids.contains(src.id)) {
+            out.push(src.id.clone())
+        }
     }
     out
 }
 
-priv fn zoom_rpc(mut s: Server, p: std.json.Value) -> std.json.Value fails { isocast.proto.RpcError } {
+priv fn zoom_unavailable(s: Server) -> Option<str> {
+    let dev = isocast.proto.flag(isocast.proto.get(s.ctl.setup.raw, "developer"), "enabled", false)
+    let scripted = !s.cfg.screen_script.is_empty()
+    if s.cfg.os == "macos" || (scripted && dev) { return .None }
+    if s.cfg.os == "linux" {
+        return .Some("zooming to the mouse needs an engine on macOS: Linux desktops don't tell apps where the pointer is. Crop the item to enlarge part of the screen")
+    }
+    .Some("zooming to the mouse needs an engine on macOS so far. Crop the item to enlarge part of the screen")
+}
+
+priv fn items_show_source(setup: isocast.proto.Setup, items: std.json.Value, target: str, depth: u32) -> bool {
+    if depth >= 8 { return false }
+    for row in isocast.proto.items(items) {
+        if !isocast.proto.flag(row, "visible", true) { continue }
+        if isocast.proto.text(row, "source", "") == target { return true }
+        let inner = isocast.proto.text(row, "scene", "")
+        if !inner.is_empty() {
+            for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
+                if isocast.proto.text(sc, "id", "") == inner &&
+                    items_show_source(setup, isocast.proto.get(sc, "items"), target, depth+1) { return true }
+            }
+        }
+        if isocast.proto.get(row, "children").is_array() &&
+            items_show_source(setup, isocast.proto.get(row, "children"), target, depth+1) { return true }
+    }
+    false
+}
+
+priv fn source_shown_on_air(s: Server, id: str) -> bool {
+    let scenes = isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "scenes"))
+    let main_id = if !s.ctl.scene.is_empty() { s.ctl.scene.clone() } else { s.ctl.setup.active_scene.clone() }
+    for sc in scenes {
+        if isocast.proto.text(sc, "id", "") == main_id &&
+            items_show_source(s.ctl.setup, isocast.proto.get(sc, "items"), id, 0) { return true }
+    }
+    let vert_id = if !s.ctl.vertical.is_empty() { s.ctl.vertical.clone() } else { main_id.clone() }
+    for cv in s.ctl.setup.canvases {
+        let sid = if cv.id == "vertical" { vert_id } else { main_id }
+        for sc in scenes {
+            if isocast.proto.text(sc, "id", "") != sid { continue }
+            let sub = isocast.proto.get(sc, cv.id)
+            if !sub.is_object() { sub = isocast.proto.get(isocast.proto.get(sc, "canvases"), cv.id) }
+            if sub.is_object() {
+                if items_show_source(s.ctl.setup, isocast.proto.get(sub, "items"), id, 0) { return true }
+            } else if items_show_source(s.ctl.setup, isocast.proto.get(sc, "items"), id, 0) { return true }
+        }
+    }
+    false
+}
+
+priv fn zoom_rpc(mut s: Server, p: std.json.Value) -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
+    if zoom_unavailable(s) is .Some(why) {
+        fail isocast.proto.RpcError { code: isocast.proto.UNSUPPORTED, message: "mouse_zoom: $why" }
+    }
     let id = isocast.proto.text(p, "source", "")
-    let names = [src.id.clone() for src in s.ctl.setup.sources if src.kind == "display"]
-    let index = s.ctl.setup.sources.find_index { src => src.id == id && src.kind == "display" } ?? 64
-    if index >= 64 { fail isocast.proto.invalid("source: expected one of ${std.text.join(names, ", ")}") }
-    if s.cfg.screen_script.is_empty() { fail isocast.proto.invalid("mouse_zoom: no scripted pointer") }
+    let screens = [src.id.clone() for src in s.ctl.setup.sources if zoomable_kind(src.kind)]
+    let screens_list = if screens.is_empty() { "none; add a display source" } else { std.text.join(screens, ", ") }
+    let .Some(index) = (s.ctl.setup.sources.find_index { src => src.id == id }) else {
+        fail isocast.proto.invalid("source: no source \"$id\"; sources that can zoom: $screens_list")
+    }
+    let src = s.ctl.setup.sources[index]
+    if !zoomable_kind(src.kind) || index >= 64 {
+        fail isocast.proto.invalid("source: \"$id\" is a ${src.kind} source, and only display and application sources zoom to the mouse; sources that can: $screens_list")
+    }
+    let rows = isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources"))
+    let row = if index < rows.len() { rows[index].clone() } else { std.json.Value.Null }
+    let spec = isocast.proto.get(row, "mouse_zoom")
+    let amount = isocast.proto.get(spec, "amount").as_f64() ?? 2.0
+    let follow = isocast.proto.flag(spec, "follow", true)
+    let clicks = isocast.proto.flag(spec, "clicks", false)
+
+    sync_zoom_bits(mut s)
     let bit = 1u64 << index
     let old = (s.demand.zoom & bit) != 0
     let on = isocast.proto.flag(p, "on", !old)
-    if on != old {
+    let changed = on != old
+    if changed {
+        // S3: only sample the real pointer on keypress when the source is actively captured.
+        if on && s.cfg.os == "macos" && s.cfg.screen_script.is_empty() &&
+            (s.inputs.any { inp => inp.0 == id && inp.1 == 1 }) {
+            let did = mac_display_id(src, row)
+            let _ = Host.os_rpc("pointer_sample", isocast.proto.object([
+                ("display", isocast.proto.string(did)),
+                ("clicks", isocast.proto.value(clicks)),
+                ("immediate", isocast.proto.value(true)),
+            ]).encode())
+        }
+        if on {
+            if !s.zoomed_ids.contains(id) { s.zoomed_ids.push(id.clone()) }
+        } else {
+            s.zoomed_ids = [z.clone() for z in s.zoomed_ids if z != id]
+        }
         s.demand.zoom ^= bit
         s.demand.zoom_edges[index] += 1
+        let ev_out = isocast.control.Outcome { reply: .Immediate("") }
+        isocast.control.emit(s.ctl, mut ev_out, "mouse_zoom_changed", isocast.proto.object([
+            ("source", isocast.proto.string(id)), ("on", isocast.proto.value(on)),
+        ]))
+        queue_events(mut s, ev_out.events)
     }
-    isocast.proto.object([("source", isocast.proto.string(id)), ("on", isocast.proto.value(on)), ("changed", isocast.proto.value(on != old))])
+    let zoom_obj = isocast.proto.object([
+        ("amount", isocast.proto.value(amount)),
+        ("follow", isocast.proto.value(follow)),
+        ("clicks", isocast.proto.value(clicks)),
+    ])
+    let out = std.json.object()
+    out.push("source", isocast.proto.string(id))
+    out.push("on", isocast.proto.value(on))
+    out.push("changed", isocast.proto.value(changed))
+    out.push("zoom", zoom_obj)
+    if on && !source_shown_on_air(s, id) {
+        out.push("warnings", isocast.proto.array([isocast.proto.string("no scene on air shows \"$id\"; it is zoomed whenever one does")]))
+    }
+    out.finish()
+}
+
+test "real macOS zoom follows pointer, respects follow=false, renders click ring, and refuses Linux/Windows" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory } {
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Zoom","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"desk","kind":"display","width":320,"height":180,"mouse_zoom":{"amount":2.0,"follow":true,"clicks":true}},{"id":"fixed","kind":"display","width":320,"height":180,"mouse_zoom":{"amount":2.0,"follow":false,"clicks":false}},{"id":"app","kind":"application","app":"Finder"},{"id":"bars","kind":"test_pattern"}],"scenes":[{"id":"main","items":[{"id":"d","source":"desk","rect":{"x":0,"y":0,"width":320,"height":180}}]}],"recording":{"folder":"/recs","program":{"encoder":{"codec":"h264"}}}}"#)?
+        let cfg = Settings { home: "/h", obs_folder: "/o", os: "linux", ring_transport: "memfd-unix", ring_service: "r",
+            service: "s", plugins: "/p", file_keys: false, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "/s.sock", setup: "/s.json",
+            cache: "/c", meter: "/m", shader: "", inject: "", hold: "", log: "/logs", require_hw: false }
+        let book = Book { dir: "/b", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s = Server { local: 0, book, cfg, ctl: isocast.control.Controller.new(setup), key: secrets.Secret.new([]) }
+
+        // Linux & Windows refuse without scripted pointer
+        let lin_err = try zoom_rpc(mut s, isocast.proto.parse_json(r#"{"source":"desk"}"#)?)
+        assert lin_err is .Err(e) && e.code == isocast.proto.UNSUPPORTED && e.message.contains("macOS")
+        s.cfg.os = "windows"
+        let win_err = try zoom_rpc(mut s, isocast.proto.parse_json(r#"{"source":"desk"}"#)?)
+        assert win_err is .Err(e) && e.code == isocast.proto.UNSUPPORTED && e.message.contains("macOS")
+
+        // macOS allows display & application, rejects non-zoomable, reports warnings & zoom settings
+        s.cfg.os = "macos"
+        let bad = try zoom_rpc(mut s, isocast.proto.parse_json(r#"{"source":"bars"}"#)?)
+        assert bad is .Err(e) && e.code == isocast.proto.INVALID_PARAMS && e.message.contains("display and application")
+        let z1 = zoom_rpc(mut s, isocast.proto.parse_json(r#"{"source":"desk","on":true}"#)?)?
+        assert isocast.proto.flag(z1, "on", false) && isocast.proto.flag(z1, "changed", false)
+        assert isocast.proto.get(z1, "warnings").is_null()
+        assert isocast.proto.flag(isocast.proto.get(z1, "zoom"), "clicks", false)
+        let z_app = zoom_rpc(mut s, isocast.proto.parse_json(r#"{"source":"app","on":true}"#)?)?
+        assert isocast.proto.flag(z_app, "on", false) && isocast.proto.items(isocast.proto.get(z_app, "warnings")).len() == 1
+        assert zoomed(s) == ["desk", "app"]
+
+        // Follow mode vs fixed mode lens physics + real-layer zoom & click ring insertion
+        let tok = frame.Token.new(42, 0, 1)
+        let surf = frame.SurfaceDesc { width: 320, height: 180, format: .Bgra8, token: tok,
+            color: frame.ColorInfo.bt709(), pts: 0, duration: 1, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+        let p = StandIn { os: "macos", when: 1.0, live_tokens: [("desk", tok.bits(), 320, 180, "1")] }
+        let scr = Screen { id: "desk", index: 0, scripted: false, display_id: "main", frame: blank_surface(1),
+            raw_w: 320, raw_h: 180, amount: 2.0, follow: true, clicks: true, configured: true,
+            recent: [(Point { time: 0.5, x: 0.2, y: 0.2 }, 1u64), (Point { time: 1.0, x: 0.85, y: 0.8 }, 1u64)],
+            click_at: 0.9, click_x: 0.85, click_y: 0.8 }
+        p.screens.push(scr)
+        let scene = compositor.Scene.new(320, 180, 1)
+        scene.layers.push(compositor.Layer.surface(1, surf, compositor.Rect.full(320, 180), 1))
+        let d = Demand { zoom: 1u64, epoch: 1 }
+        screens(mut p, mut scene, d, setup, View { width: 320, height: 180 }, true)
+        assert scene.layers.len() == 2
+        assert scene.layers[0].src_crop.width < 0.6 && scene.layers[0].src_crop.x > 0.2
+        assert scene.layers[1].border is .Some(b) && b.color.r == 1.0 && b.color.g == 0.78 && b.color.b == 0.0
+        assert p.marks.len() == 1
+
+        // follow=false stays centered where zoomed even after pointer moves away
+        let lf = Lens { index: 1, base: compositor.Rect.unit(), bounds: compositor.Rect.unit() }
+        advance_lens(mut lf, 0.0, Point { time: 0.0, x: 0.25, y: 0.25 }, true, 2.0, false, false)
+        advance_lens(mut lf, 0.5, Point { time: 0.5, x: 0.9, y: 0.9 }, true, 2.0, false, false)
+        assert lf.gx < 0.3 && lf.gy < 0.3
+    }
+}
+priv struct PointerSpyState { reply: str = "", calls: u64 = 0 }
+
+priv layer PointerSpy(state: std.sync.Shared<std.sync.Mutex<PointerSpyState>>): Host needs { Host } {
+    fn os_rpc(method: str, params: str) -> str {
+        if method == "pointer_sample" {
+            return state.with_mutex { mut st => st.calls += 1; st.reply.clone() }
+        }
+        Host.os_rpc(method, params)
+    }
+    ..
+}
+
+test "S3, S4, S5 and Note 3: real pointer path drops uncaptured screens and pause backlog, keeps pre-recording click rings, and preserves display sequence" {
+    let spy = std.sync.Shared.new_mutex(PointerSpyState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, Surfaces.Disabled, reactor.Reactor.Disabled } {
+        provide { PointerSpy(spy) } {
+            let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+            defer reactor.Loop.abandon(move io)
+            let cover_frames = std.sync.Shared.new_mutex(CoverFrames {})
+            defer std.sync.Shared.release_mutex(move cover_frames)
+            let b = bridge(io.waker(), cover_frames)?
+            defer release_bridge(move b)
+
+            let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"Z2","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"desk","kind":"display","display":"Studio Display","mouse_zoom":{"amount":2.0,"follow":true,"clicks":true}},{"id":"app","kind":"application","app":"Finder","mouse_zoom":{"amount":2.0,"follow":true,"clicks":true}}],"scenes":[{"id":"main","items":[{"id":"d","source":"desk","rect":{"x":0,"y":0,"width":320,"height":180}}]}],"recording":{"folder":"/recs","program":{"encoder":{"codec":"h264"}}}}"#)?
+            let p = StandIn { os: "macos" }
+            let d = Demand { zoom: 3u64, epoch: 1, version: 1 }
+            refresh_screens(mut p, setup, d)?
+            assert p.screens.len() == 2 && p.screens[0].display_spec == "Studio Display"
+
+            // Note 3: setup edit with same display name preserves resolved display_id and sample_seq/click_seq
+            p.screens[0].display_id = "69733248"
+            p.screens[0].sample_seq = 42
+            p.screens[0].click_seq = 7
+            d.version = 2
+            refresh_screens(mut p, setup, d)?
+            assert p.screens[0].display_id == "69733248" && p.screens[0].sample_seq == 42 && p.screens[0].click_seq == 7
+
+            // S3: recording with uncaptured display & application (empty live) makes ZERO pointer_sample calls and logs nothing!
+            spy.with_mutex { mut st => st.reply = r#"{"ok":true,"now_ns":10000000000,"display":1,"sample_seq":1,"click_seq":1,"samples":[[9990000000,0.4,0.4]],"clicks":[[9990000000,0.4,0.4]],"latest":[9990000000,0.4,0.4]}"# }
+            sample_screen(mut p, b, d, [], 1, 1.0, 1.0, true)
+            assert spy.with_mutex { st => st.calls } == 0 && p.tail.is_empty() && p.history.is_empty()
+
+            // S5: before first recording (disk=false, at=0.0167s), 50 clicks at varied sub-frame ages ALL produce click rings!
+            let tok = frame.Token.new(99, 0, 1)
+            let surf = frame.SurfaceDesc { width: 320, height: 180, format: .Bgra8, token: tok,
+                color: frame.ColorInfo.bt709(), pts: 0, duration: 1, epoch: 1,
+                flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+            let live: Vec<LivePicture> = [LivePicture { id: "desk", surface: surf.clone(), device: "69733248" }]
+            let rings_seen = 0u64
+            for k in 0u64..50 {
+                let now_s = 2.0 + k.to_f64() * 0.5
+                let now_ns = (now_s * 1e9).to_u64()
+                let age_ns = (5 + (k * 23) % 115) * 1000000
+                let click_ns = now_ns - age_ns
+                let seq = k + 100
+                spy.with_mutex { mut st => st.reply = "{\"ok\":true,\"now_ns\":$now_ns,\"display\":69733248,\"sample_seq\":$seq,\"click_seq\":$seq,\"samples\":[[$click_ns,0.5,0.5]],\"clicks\":[[$click_ns,0.5,0.5]],\"latest\":[$now_ns,0.5,0.5]}" }
+                sample_screen(mut p, b, d, live, 1, now_s, 0.016667, false)
+                let scene = compositor.Scene.new(320, 180, 1)
+                scene.layers.push(compositor.Layer.surface(1, surf.clone(), compositor.Rect.full(320, 180), 1))
+                screens(mut p, mut scene, d, setup, View { width: 320, height: 180 }, false)
+                if scene.layers.len() == 2 { rings_seen += 1 }
+            }
+            assert rings_seen == 50
+
+            // S5 Cover guard: a click made while Cover was on does NOT ring after Cover turns off
+            let d_cov = Demand { zoom: 1u64, epoch: 2, version: 2, covered: true }
+            sample_screen(mut p, b, d_cov, live, 1, 30.0, 0.016667, false)
+            let d_uncov = Demand { zoom: 1u64, epoch: 3, version: 2, covered: false }
+            spy.with_mutex { mut st => st.reply = r#"{"ok":true,"now_ns":30100000000,"display":69733248,"sample_seq":300,"click_seq":300,"samples":[[29900000000,0.5,0.5]],"clicks":[[29900000000,0.5,0.5]],"latest":[30100000000,0.5,0.5]}"# }
+            sample_screen(mut p, b, d_uncov, live, 1, 30.1, 0.016667, false)
+            assert p.screens[0].click_at < 0.0
+
+            // S4 & R2: pause & resume -> pause samples dropped, fresh resume position logged at resume time, timestamps monotonic
+            let p4 = StandIn { os: "macos" }
+            let d4 = Demand { zoom: 1u64, epoch: 1, version: 1 }
+            refresh_screens(mut p4, setup, d4)?
+            // R3: zoom already on before a picture arrives still emits the Zoom notice on disk start
+            let empty_live: Vec<LivePicture> = []
+            sample_screen(mut p4, b, d4, empty_live, 1, 29.9, 29.9, true)
+            assert (p4.recorded & 1u64) == 1u64 && (p4.sampling & 1u64) == 1u64 && p4.tail.is_empty()
+
+            // R2: still mouse at take start (empty samples, fresh latest) logs initial position
+            spy.with_mutex { mut st => st.reply = r#"{"ok":true,"now_ns":30000000000,"display":69733248,"sample_seq":1,"click_seq":0,"samples":[],"clicks":[],"latest":[30000000000,0.3,0.3]}"# }
+            sample_screen(mut p4, b, d4, live, 1, 30.0, 30.0, true)
+            assert p4.tail.len() == 1 && p4.tail[0].1.contains("0.3")
+
+            // Pause 20s -> resume logs fresh position (0.9) at 30.033 without logging pre-resume pause sample/click
+            spy.with_mutex { mut st => st.reply = r#"{"ok":true,"now_ns":50033000000,"display":69733248,"sample_seq":2,"click_seq":1,"samples":[[30500000000,0.9,0.9]],"clicks":[[30500000000,0.9,0.9]],"latest":[50033000000,0.9,0.9]}"# }
+            sample_screen(mut p4, b, d4, live, 1, 50.033, 30.033, true)
+            assert p4.tail.len() == 2 && p4.screens[0].sample_seq == 2 && p4.screens[0].click_seq == 1
+            assert p4.tail[1].1.contains("0.9") && p4.tail[1].1.contains("\"clicks\":[]")
+
+            // Next frame after resume logs cleanly at 30.066 (> 30.033) and is free of 0.9
+            spy.with_mutex { mut st => st.reply = r#"{"ok":true,"now_ns":50066000000,"display":69733248,"sample_seq":3,"click_seq":1,"samples":[[50066000000,0.6,0.6]],"clicks":[],"latest":[50066000000,0.6,0.6]}"# }
+            sample_screen(mut p4, b, d4, live, 1, 50.066, 30.066, true)
+            assert p4.tail.len() == 3 && p4.tail[2].0 > p4.tail[1].0 && !p4.tail[2].1.contains("0.9")
+
+            // R2: click slightly earlier than last_log_at (frame jitter) is still logged
+            spy.with_mutex { mut st => st.reply = r#"{"ok":true,"now_ns":50105000000,"display":69733248,"sample_seq":4,"click_seq":2,"samples":[[50105000000,0.65,0.65]],"clicks":[[50060000000,0.62,0.62]],"latest":[50105000000,0.65,0.65]}"# }
+            sample_screen(mut p4, b, d4, live, 1, 50.105, 30.1, true)
+            assert p4.tail.len() == 4 && p4.tail[3].1.contains("0.62")
+
+            // R2: still mouse after Cover turns off logs its position at the first uncovered frame
+            let d4_cov = Demand { zoom: 1u64, epoch: 2, version: 1, covered: true }
+            sample_screen(mut p4, b, d4_cov, live, 1, 50.2, 30.2, true)
+            let d4_uncov = Demand { zoom: 1u64, epoch: 3, version: 1, covered: false }
+            spy.with_mutex { mut st => st.reply = r#"{"ok":true,"now_ns":50300000000,"display":69733248,"sample_seq":4,"click_seq":2,"samples":[],"clicks":[],"latest":[50300000000,0.75,0.75]}"# }
+            sample_screen(mut p4, b, d4_uncov, live, 1, 50.3, 30.3, true)
+            assert p4.tail.len() == 5 && p4.tail[4].1.contains("0.75")
+        }
+    }
 }

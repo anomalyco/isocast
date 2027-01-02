@@ -151,6 +151,7 @@ priv const MAX_TOTAL_METADATA_BYTES: u64 = 33_554_432
 
 priv struct RecoveryBudget {
     ended_manifests: u64 = 0
+    oversized_manifests: u64 = 0
     orphan_checks: u64 = 0
     deep_scans: u64 = 0
     meta_bytes: u64 = 0
@@ -195,8 +196,10 @@ priv fn obj_set(doc: std.json.Value, key: str, val: std.json.Value) -> std.json.
         for i in 0..keys.len() {
             let k = keys.get(i)
             if k == key {
-                out.push(k, val)
-                replaced = true
+                if !replaced {
+                    out.push(k, val)
+                    replaced = true
+                }
             } else {
                 out.push(k, values.get(i))
             }
@@ -345,6 +348,7 @@ priv struct MediaReport {
     longest: Option<f64>
     shortest: Option<f64>
     video_seconds: Option<f64>
+    first_audio_seconds: f64 = 0.0
     rebuilt: bool
     changed: bool
     complete_only: bool
@@ -510,9 +514,10 @@ priv fn repair_media_at(dir: mediaio.Dir, leaf: str) -> RepairOutcome needs { me
             let longest = plan.longest()
             let shortest = plan.shortest()
             let video_seconds = plan.video_seconds()
+            let first_audio_seconds = plan.first_audio_seconds()
             .Verified(MediaReport {
                 kind: "mkv", fragments: plan.stats.clusters, tracks: mkv_tracks_to_mp4(plan.tracks),
-                summary, pictures, longest, shortest, video_seconds,
+                summary, pictures, longest, shortest, video_seconds, first_audio_seconds,
                 rebuilt: false, changed: false, complete_only: true,
             })
         },
@@ -537,9 +542,10 @@ priv fn repair_media_at(dir: mediaio.Dir, leaf: str) -> RepairOutcome needs { me
             let longest = plan.longest()
             let shortest = plan.shortest()
             let video_seconds = plan.video_seconds()
+            let first_audio_seconds = plan.first_audio_seconds()
             .Verified(MediaReport {
                 kind: "mkv", fragments: plan.stats.clusters, tracks: mkv_tracks_to_mp4(plan.tracks),
-                summary, pictures, longest, shortest, video_seconds,
+                summary, pictures, longest, shortest, video_seconds, first_audio_seconds,
                 rebuilt: true, changed: true, complete_only: false,
             })
         },
@@ -693,20 +699,95 @@ priv fn sidecar_matches(original: std.json.Value, saved: std.json.Value) -> bool
     true
 }
 
-priv fn match_pending_incident(inc: std.json.Value, file: std.json.Value) -> bool {
-    if isocast.proto.text(inc, "scope", "") != "output" { return false }
-    if isocast.proto.text(inc, "owner_id", "") != isocast.proto.text(file, "source", "") { return false }
-    let fps = isocast.proto.get(inc, "fps").as_u64() ?? 0
-    if fps == 0 || fps > 240 || fps != (isocast.proto.get(file, "fps").as_u64() ?? 0) { return false }
-    let r = isocast.proto.get(inc, "rollover")
-    if !r.is_object() || isocast.proto.text(r, "state", "") != "pending" { return false }
-    if isocast.proto.text(r, "path", "") != isocast.proto.text(file, "path", "") { return false }
-    let rpart = isocast.proto.get(r, "part").as_u64() ?? 0
-    let fpart = isocast.proto.get(isocast.proto.get(file, "part"), "number").as_u64() ?? 0
-    if rpart <= 1 || rpart != fpart { return false }
-    let off = isocast.proto.get(file, "start_offset_seconds").as_f64() ?? return false
-    let ns = isocast.proto.get(r, "take_offset_ns").as_u64() ?? return false
-    (off - ns.to_f64() / 1_000_000_000.0).abs() < 1e-8
+priv struct PendingRollover {
+    inc_idx: u64
+    owner_id: str
+    fps: u64
+    part: u64
+    take_offset_ns: u64
+    can_commit: bool
+    first_lost_slot: u64
+    consumed: bool = false
+}
+
+priv struct PendingRollovers {
+    rows: Vec<PendingRollover> = []
+    by_path: std.BTreeMap<str, Vec<u64>> = std.BTreeMap.new<str, Vec<u64>>()
+}
+
+priv fn view_str(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) && x.as_str() is .Some(s) { s } else { "" }
+}
+
+priv fn view_u64(v: std.json.Value, key: str) -> Option<u64> {
+    if v.get_view(key) is .Some(x) { x.as_u64() } else { .None }
+}
+
+// Index pending output rollovers once per manifest using borrowed views so
+// unrelated incident fields are never copied per file row.
+priv fn parse_pending_rollovers(doc: std.json.Value) -> PendingRollovers {
+    let out = PendingRollovers {}
+    let .Some(vr) = doc.get_view("video_recovery") else { return out }
+    if !vr.is_object() { return out }
+    let .Some(incs) = vr.get_view("incidents") else { return out }
+    if !incs.is_array() { return out }
+    for i in 0..incs.len() {
+        let .Some(inc) = incs.at_view(i) else { continue }
+        if !inc.is_object() || view_str(inc, "scope") != "output" { continue }
+        let fps = view_u64(inc, "fps") ?? 0
+        if fps == 0 || fps > 240 { continue }
+        let .Some(r) = inc.get_view("rollover") else { continue }
+        if !r.is_object() || view_str(r, "state") != "pending" { continue }
+        let rpath = view_str(r, "path")
+        let rpart = view_u64(r, "part") ?? 0
+        if rpath.is_empty() || rpart <= 1 { continue }
+        let .Some(ns) = view_u64(r, "take_offset_ns") else { continue }
+        let pos = out.rows.len()
+        let can_commit = view_str(inc, "state") == "recovering" && view_str(inc, "fault_kind") == "encoder_failed"
+        out.rows.push(PendingRollover {
+            inc_idx: i, owner_id: view_str(inc, "owner_id"), fps, part: rpart,
+            take_offset_ns: ns, can_commit, first_lost_slot: view_u64(inc, "first_lost_slot") ?? 0,
+        })
+        let bucket = out.by_path.get_cloned(rpath) ?? []
+        bucket.push(pos)
+        let _ = out.by_path.insert(rpath, move bucket)
+    }
+    out
+}
+
+priv fn find_pending_rollover(index: PendingRollovers, file: std.json.Value) -> Option<u64> {
+    if index.rows.is_empty() { return .None }
+    let fps = view_u64(file, "fps") ?? 0
+    if fps == 0 || fps > 240 { return .None }
+    let .Some(part) = file.get_view("part") else { return .None }
+    let fpart = view_u64(part, "number") ?? 0
+    if fpart <= 1 { return .None }
+    let .Some(off_v) = file.get_view("start_offset_seconds") else { return .None }
+    let .Some(off) = off_v.as_f64() else { return .None }
+    let fpath = view_str(file, "path")
+    let .Some(bucket) = index.by_path.get_view(fpath) else { return .None }
+    let fsrc = view_str(file, "source")
+    for pos in bucket.view_of() {
+        let r = index.rows[pos]
+        if r.consumed || r.owner_id != fsrc || r.fps != fps || r.part != fpart { continue }
+        if (off - r.take_offset_ns.to_f64() / 1_000_000_000.0).abs() < 1e-8 {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+// `starts` is sorted ascending by file offset, with `.1` holding the prefix
+// maximum of `offset + first_audio_seconds`.
+priv fn pause_before_late_audio(starts: Vec<(f64, f64)>, promised: f64) -> bool {
+    if starts.is_empty() || promised <= 1e-6 { return false }
+    let lo = 0u64
+    let hi = starts.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid].0 + 1e-6 < promised { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && starts[lo - 1].1 + 1e-6 >= promised
 }
 
 priv fn rollover_slot(take_offset_ns: u64, fps: u64) -> u64 {
@@ -1074,8 +1155,14 @@ priv fn recover_manifest_file(
     // Bound every manifest read to 4 MiB on the open descriptor; never let
     // earlier historical manifests starve a newly crashed "recording" take.
     let raw_bytes = 0u64
-    let hit = false
-    let text = read_bounded_at_cap(dir, name, MAX_MANIFEST_BYTES, 0, mut raw_bytes, mut hit) ?? return
+    let text = match read_manifest_at_cap(dir, name, MAX_MANIFEST_BYTES, 0, mut raw_bytes) {
+        .Ok(t) => t,
+        .Oversized(over) => {
+            handle_oversized_manifest(mut ctl, dir, label_dir, entries, name, path, recording_only, over, mut budget)
+            return
+        },
+        .HitCap | .Skip => return,
+    }
     let doc = std.json.Value.parse(text) ?? {
         record_recovery_note(mut budget, "$path: skipped unreadable manifest JSON; left untouched")
         return
@@ -1153,7 +1240,10 @@ priv fn recover_manifest_file(
     let warnings = isocast.proto.strings(isocast.proto.get(doc, "warnings"))
     let warnings_seen = std.BTreeSet.new<str>()
     for w in warnings { warnings_seen.insert(w.clone()) }
-    let video_recovery = isocast.proto.get(doc, "video_recovery")
+    let rollovers = parse_pending_rollovers(doc)
+    let incs: Vec<std.json.Value> = []
+    let incs_loaded = false
+    let incs_dirty = false
     if !sidecar_error.is_empty() && push_unique(mut errors, mut errors_seen, sidecar_error) { dirty = true }
 
     if newly_detected {
@@ -1175,6 +1265,8 @@ priv fn recover_manifest_file(
     }
 
     let verified_ends: Vec<Option<f64>> = []
+    let max_audio_start = 0.0
+    let late_audio_starts: Vec<(f64, f64)> = []
     let empty_rows: Vec<u64> = []
     let has_pause_promise = pauses.any { p => !isocast.proto.get(p, "recoverable_seconds_at_pause").is_null() }
 
@@ -1229,11 +1321,6 @@ priv fn recover_manifest_file(
             continue
         }
 
-        let inc_idx: Option<u64> = if video_recovery.is_object() {
-            let incs = isocast.proto.items(isocast.proto.get(video_recovery, "incidents"))
-            incs.find_index { inc => match_pending_incident(inc, f) }
-        } else { .None }
-
         match outcome {
             .Verified(rep) => {
                 if rep.changed { repaired = true; dirty = true }
@@ -1253,6 +1340,13 @@ priv fn recover_manifest_file(
                 } else { .None }
                 if shape_matches && all_nonempty && rep.shortest is .Some(sh) && off_opt is .Some(off) {
                     verified_ends.push(.Some(sh + off))
+                    if rep.first_audio_seconds > 1e-6 {
+                        if off <= 1e-6 {
+                            max_audio_start = std.num.max(max_audio_start, rep.first_audio_seconds)
+                        } else {
+                            late_audio_starts.push((off, off + rep.first_audio_seconds))
+                        }
+                    }
                 } else {
                     verified_ends.push(.None)
                 }
@@ -1283,26 +1377,29 @@ priv fn recover_manifest_file(
                             f = obj_set(f, "part", obj_set(part, "video_duration_seconds", vv))
                             dirty = true
                         }
-                        if rep.video_seconds.is_some() && inc_idx is .Some(ii) {
-                            let incs = isocast.proto.items(isocast.proto.get(video_recovery, "incidents"))
-                            let inc = incs[ii]
-                            if isocast.proto.text(inc, "state", "") == "recovering"
-                                && isocast.proto.text(inc, "fault_kind", "") == "encoder_failed" {
-                                let r = isocast.proto.get(inc, "rollover")
-                                let ns = isocast.proto.get(r, "take_offset_ns").as_u64() ?? 0
-                                let fps = isocast.proto.get(inc, "fps").as_u64() ?? 0
-                                let first_lost = isocast.proto.get(inc, "first_lost_slot").as_u64() ?? 0
-                                let slot = rollover_slot(ns, fps)
-                                if slot >= first_lost {
-                                    let r2 = obj_set(r, "state", isocast.proto.string("committed"))
-                                    let i2 = obj_set(inc, "rollover", r2)
-                                    i2 = obj_set(i2, "state", isocast.proto.string("resumed"))
-                                    i2 = obj_set(i2, "end_slot_exclusive", isocast.proto.value(slot))
-                                    i2 = obj_set(i2, "lost_slots", isocast.proto.value(slot - first_lost))
-                                    incs[ii] = i2
-                                    video_recovery = obj_set(video_recovery, "incidents", isocast.proto.array(incs))
-                                    dirty = true
+                        if rep.video_seconds.is_some() && find_pending_rollover(rollovers, f) is .Some(rpos) {
+                            let ii = rollovers.rows[rpos].inc_idx
+                            let can_commit = rollovers.rows[rpos].can_commit
+                            let ns = rollovers.rows[rpos].take_offset_ns
+                            let fps = rollovers.rows[rpos].fps
+                            let first_lost = rollovers.rows[rpos].first_lost_slot
+                            let slot = rollover_slot(ns, fps)
+                            if can_commit && slot >= first_lost {
+                                if !incs_loaded {
+                                    incs = isocast.proto.items(isocast.proto.get(isocast.proto.get(doc, "video_recovery"), "incidents"))
+                                    incs_loaded = true
                                 }
+                                let inc = incs[ii]
+                                let r = isocast.proto.get(inc, "rollover")
+                                let r2 = obj_set(r, "state", isocast.proto.string("committed"))
+                                let i2 = obj_set(inc, "rollover", r2)
+                                i2 = obj_set(i2, "state", isocast.proto.string("resumed"))
+                                i2 = obj_set(i2, "end_slot_exclusive", isocast.proto.value(slot))
+                                i2 = obj_set(i2, "lost_slots", isocast.proto.value(slot - first_lost))
+                                incs[ii] = i2
+                                rollovers.rows[rpos].consumed = true
+                                incs_dirty = true
+                                dirty = true
                             }
                         }
                     }
@@ -1330,8 +1427,12 @@ priv fn recover_manifest_file(
                 }
             },
             .EmptyReservation(why) => {
-                if inc_idx is .Some(ii) && !had_frames && !had_duration {
-                    let incs = isocast.proto.items(isocast.proto.get(video_recovery, "incidents"))
+                if !had_frames && !had_duration && find_pending_rollover(rollovers, f) is .Some(rpos) {
+                    let ii = rollovers.rows[rpos].inc_idx
+                    if !incs_loaded {
+                        incs = isocast.proto.items(isocast.proto.get(isocast.proto.get(doc, "video_recovery"), "incidents"))
+                        incs_loaded = true
+                    }
                     let inc = incs[ii]
                     let r = obj_set(isocast.proto.get(inc, "rollover"), "state", isocast.proto.string("reserved_no_media"))
                     let i2 = obj_set(inc, "rollover", r)
@@ -1341,7 +1442,8 @@ priv fn recover_manifest_file(
                     let old_reason = isocast.proto.text(i2, "reason", "")
                     i2 = obj_set(i2, "reason", isocast.proto.string("$old_reason; rollover reservation contained no media at restart"))
                     incs[ii] = i2
-                    video_recovery = obj_set(video_recovery, "incidents", isocast.proto.array(incs))
+                    rollovers.rows[rpos].consumed = true
+                    incs_dirty = true
                     empty_rows.push(idx)
                     dirty = true
                     continue
@@ -1422,10 +1524,22 @@ priv fn recover_manifest_file(
         }
         best
     }
+    if !late_audio_starts.is_empty() {
+        late_audio_starts.sort_by { a, b =>
+            if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { std.Ordering.Equal }
+        }
+        let run_max = 0.0
+        for i in 0..late_audio_starts.len() {
+            if late_audio_starts[i].1 > run_max { run_max = late_audio_starts[i].1 }
+            late_audio_starts[i] = (late_audio_starts[i].0, run_max)
+        }
+    }
     for pause in pauses {
         if isocast.proto.get(pause, "recoverable_seconds_at_pause").as_f64() is .Some(promised) {
             let covered = promised.is_finite() && promised >= 0.0
                 && (min_verified_end is .Some(end) && end + 1e-6 >= promised)
+                && !(promised > 1e-6 && max_audio_start > 1e-6 && max_audio_start + 1e-6 >= promised)
+                && !pause_before_late_audio(late_audio_starts, promised)
             if !covered {
                 if push_unique(mut errors, mut errors_seen, "the earlier pause commitment of ${fmt_seconds_9(promised)} s cannot be verified for every file; no shorter promise was substituted") {
                     dirty = true
@@ -1441,8 +1555,11 @@ priv fn recover_manifest_file(
         if has_warnings_key || !warnings.is_empty() {
             doc = obj_set(doc, "warnings", isocast.proto.value(warnings))
         }
-        if video_recovery.is_object() {
-            doc = obj_set(doc, "video_recovery", video_recovery)
+        if incs_dirty {
+            let vr = isocast.proto.get(doc, "video_recovery")
+            if vr.is_object() {
+                doc = obj_set(doc, "video_recovery", obj_set(vr, "incidents", isocast.proto.array(incs)))
+            }
         }
         let encoded = doc.encode()
         if encoded.len() > MAX_MANIFEST_BYTES {
@@ -1948,7 +2065,10 @@ priv fn remember_final_manifest(mut pending: PendingManifests, path: str, json: 
 
 priv fn save_final_manifest(mut s: Server, m: isocast.proto.Manifest) -> bool needs { Host, std.sys.Fs, mediaio.Storage } {
     let path = isocast.proto.manifest_path(m)
-    let json = isocast.proto.manifest_json(m)
+    let .Some(json) = isocast.proto.encode_manifest_bounded(m) else {
+        remember_final_manifest(mut s.pending_manifests, path, "", m.session, m.take_index, Host.wall(), true)
+        return false
+    }
     if !parent_folder_exists(path) {
         remember_final_manifest(mut s.pending_manifests, path, json, m.session, m.take_index, Host.wall(), true)
         return false
@@ -1988,7 +2108,7 @@ priv fn retry_one_final_manifest(mut s: Server) needs { Host, std.sys.Fs, mediai
         return
     }
     let item = s.pending_manifests.items[chosen].clone()
-    if !parent_folder_exists(item.path) {
+    if item.json.is_empty() || item.json.len() > MAX_MANIFEST_BYTES || !parent_folder_exists(item.path) {
         s.pending_manifests.items[chosen].abandoned = true
     } else if (try atomic(item.path, item.json)).is_ok() {
         let _ = s.pending_manifests.items.try_remove(chosen)
@@ -2019,7 +2139,7 @@ priv fn retry_final_manifests(mut s: Server) needs { Host, std.sys.Fs, mediaio.S
     let kept: Vec<PendingManifest> = []
     let saved_any = false
     for item in s.pending_manifests.items {
-        if !parent_folder_exists(item.path) {
+        if item.json.is_empty() || item.json.len() > MAX_MANIFEST_BYTES || !parent_folder_exists(item.path) {
             let dead = item.clone()
             dead.abandoned = true
             kept.push(dead)
@@ -2270,5 +2390,105 @@ test "recovery accepts large audio_stops, errors and scenes lists within the 4 M
             let saved = std.json.Value.parse(read_bounded_regular("$dir/take-$stop_count.session.json", MAX_MANIFEST_BYTES) ?? "") ?? .Null
             assert isocast.proto.text(saved, "status", "") == "interrupted"
         }
+    }
+}
+
+test "recovery does not certify MKV pauses before the first audio packet and deduplicates replaced keys" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let video = mkv.Track { codec: .H264, codec_private: [1u8, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0, 1, 0x67],
+            width: 160, height: 90, default_duration_ns: 66_666_666 }
+        let aac = mkv.Track { codec: .Aac, codec_private: [0x11u8, 0x90u8], channels: 2, sample_rate: 48000 }
+        let ops: Vec<mkv.IoOp> = []
+        let w = mkv.begin(mkv.Config { writing_app: "Isocast", max_cluster_ms: 500 }, [video, aac], mut ops)?
+        let at = 80_000_000i64
+        for i in 0i64..15i64 {
+            let vpts = i * 66_666_666
+            w.push_sample(mkv.SampleMeta { track_id: 1, len: 10, payload_id: 0, dts_ns: vpts, pts_ns: vpts,
+                duration_ns: 66_666_666, sync: i % 7 == 0 }, mut ops)?
+            while at <= vpts + 66_666_666 && at < 1_000_000_000i64 {
+                w.push_sample(mkv.SampleMeta { track_id: 2, len: 8, payload_id: 1, dts_ns: at, pts_ns: at,
+                    duration_ns: 21_333_333, sync: true }, mut ops)?
+                at += 21_333_333
+            }
+        }
+        let disk: Vec<u8> = []
+        for op in ops {
+            match op {
+                .WriteAt(off, bytes) => {
+                    let end = off + bytes.len()
+                    if end > disk.len() { disk.resize_u8(end, 0) }
+                    disk.copy_from_slice(off, bytes.view_of(), 0, bytes.len())
+                },
+                .WritePayloadRef(off, _, len) => {
+                    let end = off + len.to_u64()
+                    if end > disk.len() { disk.resize_u8(end, 0x5au8) }
+                },
+                .Barrier | .FullSync => {},
+            }
+        }
+        let dir = "/mkv-first-audio"
+        mediaio.Storage.write_atomic("$dir/take.mkv", disk.view_of(), 0o600)?
+        let raw = r#"{"version":1,"setup":"show","status":"recording","started_at":"2026-12-31T12:00:00Z","host_time_ns":1,"files":[{"path":"take.mkv","source":"program","kind":"program","width":160,"height":90,"fps":15,"audio":[{"source":"tone","channels":2}],"start_offset_seconds":0}],"pauses":[{"start_seconds":0.05,"end_seconds":0.06,"time_seconds":0.05,"recoverable_seconds_at_pause":0.05},{"start_seconds":0.5,"end_seconds":0.51,"time_seconds":0.5,"recoverable_seconds_at_pause":0.5}],"errors":[]}"#
+        atomic("$dir/take-1.session.json", raw)?
+        let ctl = isocast.control.Controller.new(isocast.proto.parse_setup(r#"{"version":1}"#)?)
+        recover_folder(mut ctl, dir, false)
+        assert ctl.interrupted.len() == 1
+        let errs = isocast.proto.strings(isocast.proto.get(isocast.proto.get(ctl.interrupted[0], "recording"), "errors"))
+        assert errs.any { e => e.contains("0.050000000 s cannot be verified") }
+        assert !(errs.any { e => e.contains("0.500000000 s cannot be verified") })
+
+        // obj_set emits a replaced key only once when the input object has duplicate keys.
+        let dup = std.json.Value.parse(r#"{"reason":0,"reason":0,"reason":"old","keep":1}"#)?
+        let updated = obj_set(dup, "reason", isocast.proto.string("new"))
+        let reason_count = 0u64
+        if updated is .Object { keys, .. } {
+            for i in 0..keys.len() { if keys.get(i) == "reason" { reason_count += 1 } }
+        }
+        assert reason_count == 1 && isocast.proto.text(updated, "reason", "") == "new"
+    }
+}
+
+test "recovery indexes pending incidents once and preserves unknown incident fields on disk" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let ctl = isocast.control.Controller.new(isocast.proto.parse_setup(r#"{"version":1}"#)?)
+        let dir = "/inc-once"
+        let frows: Vec<std.json.Value> = []
+        for i in 0u64..200u64 {
+            frows.push(isocast.proto.object([("path", isocast.proto.string("missing-$i.mov")),
+                ("source", isocast.proto.string("cam")), ("kind", isocast.proto.string("iso")),
+                ("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64)),
+                ("fps", isocast.proto.value(30u64)), ("audio", isocast.proto.array([]))]))
+        }
+        let pad: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(5000)
+        for _ in 0u64..5000u64 { pad.push(isocast.proto.value(0u64)) }
+        let inc = isocast.proto.object([
+            ("incident_id", isocast.proto.value(1u64)), ("scope", isocast.proto.string("source")),
+            ("owner_id", isocast.proto.string("cam")), ("state", isocast.proto.string("resumed")),
+            ("fault_kind", isocast.proto.string("device_lost")), ("attempts_started", isocast.proto.value(0u64)),
+            ("reason", isocast.proto.string("test")), ("fps", isocast.proto.value(30u64)),
+            ("first_lost_slot", isocast.proto.value(0u64)), ("end_slot_exclusive", isocast.proto.value(1u64)),
+            ("lost_slots", isocast.proto.value(1u64)), ("padding", isocast.proto.array(pad)),
+        ])
+        let doc = isocast.proto.object([
+            ("version", isocast.proto.value(1u64)), ("setup", isocast.proto.string("show")),
+            ("status", isocast.proto.string("recording")), ("started_at", isocast.proto.string("2026-12-31T12:00:00Z")),
+            ("host_time_ns", isocast.proto.value(1u64)), ("files", isocast.proto.array(frows)),
+            ("errors", isocast.proto.array([])),
+            ("video_recovery", isocast.proto.object([
+                ("incident_count", isocast.proto.value(1u64)),
+                ("history_limited", isocast.proto.value(false)),
+                ("incidents", isocast.proto.array([inc])),
+            ])),
+        ]).encode()
+        atomic("$dir/take-1.session.json", doc)?
+        recover_folder(mut ctl, dir, false)
+        assert ctl.interrupted.len() == 1
+        let saved = std.json.Value.parse(read_bounded_regular("$dir/take-1.session.json", MAX_MANIFEST_BYTES) ?? "") ?? .Null
+        assert isocast.proto.text(saved, "status", "") == "interrupted"
+        let disk_pad_len = if saved.get_view("video_recovery") is .Some(dvr)
+            && dvr.get_view("incidents") is .Some(dincs)
+            && dincs.at_view(0) is .Some(dinc)
+            && dinc.get_view("padding") is .Some(dpad) { dpad.len() } else { 0u64 }
+        assert disk_pad_len == 5000
     }
 }
