@@ -352,32 +352,66 @@ test "TOML distinguishes dotted keys, rows, inline tables and multiline strings"
         assert (try toml_json(bad)) is .Err(_)
     }
 }
+priv fn toml_push(mut out: str, text: str, limit: u64) fails { CommandError } {
+    if text.len() > limit || out.len() > limit - text.len() {
+        fail failed("TOML output exceeds limit")
+    }
+    out.push(text)
+}
+
 /// Bare keys when unambiguous; quoted keys retain dots and spaces. Null
 /// optional fields are absent in TOML. Never shorten arrays to skip nulls.
-priv fn toml_quote(s: str) -> str {
-    let encoded = std.json.encode(js(s))
-    let out = std.text.with_capacity(encoded.len())
-    for ch in encoded.chars() {
-        if is_terminal_control(ch) {
+/// Check remaining output capacity before every escape or character append.
+priv fn toml_push_quoted(s: str, mut out: str, limit: u64) fails { CommandError } {
+    if s.len() + 2 > limit || out.len() > limit - (s.len() + 2) {
+        fail failed("TOML output exceeds limit")
+    }
+    toml_push(mut out, "\"", limit)?
+    for ch in s.chars() {
+        if ch == '"' { toml_push(mut out, "\\\"", limit)? }
+        else if ch == '\\' { toml_push(mut out, "\\\\", limit)? }
+        else if ch == '\n' { toml_push(mut out, "\\n", limit)? }
+        else if ch == '\r' { toml_push(mut out, "\\r", limit)? }
+        else if ch == '\t' { toml_push(mut out, "\\t", limit)? }
+        else if ch == 8 { toml_push(mut out, "\\b", limit)? }
+        else if ch == 12 { toml_push(mut out, "\\f", limit)? }
+        else if is_terminal_control(ch) {
             if ch <= 0xffff {
-                out.push("\\u${std.text.fmt_hex_u64(ch.to_u64(), 4)}")
+                toml_push(mut out, "\\u${std.text.fmt_hex_u64(ch.to_u64(), 4)}", limit)?
             } else {
-                out.push("\\U${std.text.fmt_hex_u64(ch.to_u64(), 8)}")
+                toml_push(mut out, "\\U${std.text.fmt_hex_u64(ch.to_u64(), 8)}", limit)?
             }
         } else {
+            let need = if ch < 0x80 { 1u64 } else if ch < 0x800 { 2u64 } else if ch < 0x10000 { 3u64 } else { 4u64 }
+            if need > limit || out.len() > limit - need { fail failed("TOML output exceeds limit") }
             out.push_char(ch)
         }
     }
-    out
+    toml_push(mut out, "\"", limit)?
 }
 
-priv fn key_text(key: str) -> str {
-    if key.is_empty() { return "\"\"" }
-    for i in 0..key.len() {
-        let c = key.byte(i)
-        if !is_alnum_b(c) && c != '_' && c != '-' { return toml_quote(key) }
+priv fn toml_quote(s: str) -> str {
+    let out = ""
+    if (try toml_push_quoted(s, mut out, MAX_TOML_OUTPUT_BYTES)).is_ok() { return out }
+    "\"\""
+}
+
+priv fn toml_key_text(key: str, limit: u64) -> str fails { CommandError } {
+    if key.is_empty() {
+        if limit < 2 { fail failed("TOML output exceeds limit") }
+        return "\"\""
     }
-    key.clone()
+    let bare = for i in 0..key.len() {
+        let c = key.byte(i)
+        if !is_alnum_b(c) && c != '_' && c != '-' { break false }
+    } else { true }
+    if bare {
+        if key.len() > limit { fail failed("TOML output exceeds limit") }
+        return key.clone()
+    }
+    let quoted = ""
+    toml_push_quoted(key, mut quoted, limit)?
+    quoted
 }
 
 priv fn rows_of_tables(n: std.json.DocNode) -> bool {
@@ -387,36 +421,44 @@ priv fn rows_of_tables(n: std.json.DocNode) -> bool {
     true
 }
 
-priv fn toml_inline(n: std.json.DocNode, mut out: str) fails { CommandError } {
-    if out.len() > MAX_MSG_BYTES { fail failed("TOML output exceeds 32 MiB") }
+priv fn toml_inline_bounded(n: std.json.DocNode, depth: u64, limit: u64, mut out: str) fails { CommandError } {
+    if depth > 64 { fail failed("TOML nesting exceeds 64") }
+    if out.len() > limit { fail failed("TOML output exceeds limit") }
     if n.is_null() { fail failed("TOML arrays cannot represent null") }
     if n.is_object() {
-        out.push("{ ")
+        toml_push(mut out, "{ ", limit)?
         let it = n.fields()
         let first = true
         while it.next(n) is .Some(f) {
             if f.value.is_null() { continue }
-            if !first { out.push(", ") }
+            if !first { toml_push(mut out, ", ", limit)? }
             first = false
-            out.push("${key_text(f.key_str())} = ")
-            toml_inline(f.value, mut out)?
+            let key = toml_key_text(f.key_str(), limit - out.len())?
+            toml_push(mut out, key, limit)?
+            toml_push(mut out, " = ", limit)?
+            toml_inline_bounded(f.value, depth + 1, limit, mut out)?
         }
-        out.push(" }")
+        toml_push(mut out, " }", limit)?
     } else if n.is_array() {
-        out.push("[")
+        toml_push(mut out, "[", limit)?
         let it = n.elems()
         let first = true
         while it.next(n) is .Some(row) {
-            if !first { out.push(", ") }
+            if !first { toml_push(mut out, ", ", limit)? }
             first = false
-            toml_inline(row, mut out)?
+            toml_inline_bounded(row, depth + 1, limit, mut out)?
         }
-        out.push("]")
-    } else if n.as_str() is .Some(s) { out.push(toml_quote(s)) }
-    else { out.push(std.json.encode(n.to_value())) }
+        toml_push(mut out, "]", limit)?
+    } else if n.as_str() is .Some(s) {
+        toml_push_quoted(s, mut out, limit)?
+    } else {
+        let raw = std.bytes.to_str(n.raw_bytes()) ?? std.json.encode(n.to_value())
+        toml_push(mut out, raw, limit)?
+    }
 }
 
-priv fn toml_table(n: std.json.DocNode, path: str, mut out: str) fails { CommandError } {
+priv fn toml_table_bounded(n: std.json.DocNode, path: str, depth: u64, limit: u64, mut out: str) fails { CommandError } {
+    if depth > 64 { fail failed("TOML nesting exceeds 64") }
     if !n.is_object() { fail failed("expected an object for TOML export") }
     for nested in [false, true] {
         let it = n.fields()
@@ -424,27 +466,45 @@ priv fn toml_table(n: std.json.DocNode, path: str, mut out: str) fails { Command
             if f.value.is_null() { continue }
             let many = rows_of_tables(f.value)
             if (many || f.value.is_object()) != nested { continue }
-            let key = key_text(f.key_str())
+            if out.len() >= limit { fail failed("TOML output exceeds limit") }
+            let rem = limit - out.len()
+            let key = toml_key_text(f.key_str(), rem)?
             if !nested {
-                out.push("$key = ")
-                toml_inline(f.value, mut out)?
-                out.push("\n")
+                toml_push(mut out, key, limit)?
+                toml_push(mut out, " = ", limit)?
+                toml_inline_bounded(f.value, depth + 1, limit, mut out)?
+                toml_push(mut out, "\n", limit)?
                 continue
+            }
+            let sep = if path.is_empty() { 0u64 } else { 1u64 }
+            let hdr_overhead = if many { 6u64 } else { 4u64 }
+            if path.len() + sep + key.len() + hdr_overhead > rem {
+                fail failed("TOML output exceeds limit")
             }
             let name = if path.is_empty() { key.clone() } else { "$path.$key" }
             if many {
                 let rows = f.value.elems()
                 while rows.next(f.value) is .Some(row) {
-                    out.push("\n[[$name]]\n")
-                    toml_table(row, name, mut out)?
+                    toml_push(mut out, "\n[[", limit)?
+                    toml_push(mut out, name, limit)?
+                    toml_push(mut out, "]]\n", limit)?
+                    toml_table_bounded(row, name, depth + 1, limit, mut out)?
                 }
             } else {
-                out.push("\n[$name]\n")
-                toml_table(f.value, name, mut out)?
+                toml_push(mut out, "\n[", limit)?
+                toml_push(mut out, name, limit)?
+                toml_push(mut out, "]\n", limit)?
+                toml_table_bounded(f.value, name, depth + 1, limit, mut out)?
             }
-            if out.len() > MAX_MSG_BYTES { fail failed("TOML output exceeds 32 MiB") }
         }
     }
+}
+
+priv fn toml_table(n: std.json.DocNode, path: str, mut out: str) fails { CommandError } {
+    let budget = output_budget(n.raw_bytes().len(), MAX_TOML_OUTPUT_BYTES)
+    let limit = if out.len() >= MAX_TOML_OUTPUT_BYTES { MAX_TOML_OUTPUT_BYTES }
+        else { std.num.min(MAX_TOML_OUTPUT_BYTES, out.len() + budget) }
+    toml_table_bounded(n, path, 0, limit, mut out)?
 }
 
 test "TOML output round trips nested rows, mixed arrays and literal dotted keys" {
@@ -460,4 +520,21 @@ test "TOML quoting escapes terminal controls and invisible joiners losslessly" {
     assert sanitize_terminal_text(quoted, true) == quoted
     let parsed = toml_json("x = $quoted\n")?
     assert text(parsed, "x") == sample
+}
+
+test "TOML export rejects repeated header expansion and escaped string expansion before over-allocating" {
+    let key = "a".repeat(4096)
+    let elems = std.text.with_capacity(8192)
+    elems.push("{}")
+    for _ in 1..256u64 { elems.push(",{}") }
+    let doc = std.json.Doc.parse("{\"$key\":[$elems]}")?
+    let out = ""
+    let err = try toml_table_bounded(doc.root(), "", 0, 65536, mut out)
+    assert err is .Err(_) && out.len() <= 65536
+
+    let ctrl = "\u{009d}".repeat(12000)
+    let cdoc = std.json.Doc.parse(std.json.encode(object([("s", js(ctrl))])))?
+    let cout = ""
+    assert (try toml_table_bounded(cdoc.root(), "", 0, 65536, mut cout)) is .Err(_)
+    assert cout.len() <= 65536
 }

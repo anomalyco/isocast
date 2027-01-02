@@ -131,7 +131,7 @@ priv fn isoc_push_sample(mut idx: IsocTrackIndex, sample: IsocSample) {
     } else {
         idx.chunks.push(IsocChunk { offset: sample.offset, count: 1 })
     }
-    idx.next_offset = .Some(sample.offset + sample.size.to_u64())
+    idx.next_offset = .Some(sample.offset.saturating_add(sample.size.to_u64()))
     idx.sizes.push(sample.size)
 }
 
@@ -171,10 +171,10 @@ priv fn parse_box_head(bytes: [u8], avail: u64) -> BoxHead {
         }
         let large = std.bytes.load_u64_be(bytes, 8)
         let ok = large >= 16 && large <= avail
-        return BoxHead { size: large, hdr: 16, kind0: k0, kind1: k1, kind2: k2, kind3: k3, valid: ok }
+        return BoxHead { size: if ok { large } else { 0u64 }, hdr: 16, kind0: k0, kind1: k1, kind2: k2, kind3: k3, valid: ok }
     }
     let ok = raw >= 8 && raw <= avail
-    BoxHead { size: raw, hdr: 8, kind0: k0, kind1: k1, kind2: k2, kind3: k3, valid: ok }
+    BoxHead { size: if ok { raw } else { 0u64 }, hdr: 8, kind0: k0, kind1: k1, kind2: k2, kind3: k3, valid: ok }
 }
 
 priv fn head_is(h: BoxHead, tag: [u8]) -> bool {
@@ -182,7 +182,7 @@ priv fn head_is(h: BoxHead, tag: [u8]) -> bool {
 }
 
 priv fn slice_child(data: [u8], at: u64, limit: u64) -> Option<(u64, u64, u64)> {
-    if at >= limit || limit - at < 8 { return .None }
+    if limit > data.len() || at >= limit || limit - at < 8 { return .None }
     let raw = std.bytes.load_u32_be(data, at).to_u64()
     let hdr = 8u64
     let size = raw
@@ -800,7 +800,9 @@ priv fn isoc_finish_final_trak(mut r: IsocRepairReader) {
         let scale = if r.movie_scale > 0 { r.movie_scale } else { MOVIE_TIMESCALE }
         let seconds = r.cur_tkhd_dur.to_f64() / scale.to_f64()
         let end_ticks = if r.cur_mdhd_scale > 0 {
-            (seconds * r.cur_mdhd_scale.to_f64() + 0.5).to_u64()
+            let prod = std.u64.mul_wide(r.cur_tkhd_dur, r.cur_mdhd_scale.to_u64())
+            let (q, rem) = std.u64.div_rem_wide(prod, scale.to_u64()) ?? (std.u64.MAX, 0u64)
+            if rem >= (scale.to_u64() + 1) / 2 && q < std.u64.MAX { q + 1 } else { q }
         } else { r.cur_tkhd_dur }
         r.report.push(TrackReport {
             video: r.cur_video, samples: r.cur_samples,
@@ -883,7 +885,7 @@ priv fn isoc_feed_header(mut r: IsocRepairReader, bytes: [u8]) fails { Error } {
 
 priv fn isoc_feed_init_head(mut r: IsocRepairReader, bytes: [u8]) fails { Error } {
     let h = parse_box_head(bytes, r.len - r.probe)
-    if !h.valid || !head_is(h, b"moov") || h.size > MAX_INDEX {
+    if !h.valid || !head_is(h, b"moov") || h.size > MAX_INDEX || h.size > r.max_index {
         fail bad("moov", "invalid initial isoc movie header")
     }
     r.init_start = r.probe + h.hdr
@@ -922,10 +924,15 @@ priv fn isoc_feed_init_body(mut r: IsocRepairReader, bytes: [u8]) fails { Error 
 }
 
 priv fn isoc_feed_final_head(mut r: IsocRepairReader, bytes: [u8]) fails { Error } {
-    let h = parse_box_head(bytes, r.len - r.check_moov_at)
+    // Reject invalid headers before comparing lengths against remaining bytes.
+    let rem = r.len - r.check_moov_at
+    let h = parse_box_head(bytes, rem)
+    if !h.valid || !head_is(h, b"moov") {
+        isoc_final_miss(mut r)?; return
+    }
     let published = r.from_fast_path && std.bytes.eq(r.slot.view_of(), patch_header(r.check_moov_at - r.start).view_of())
-    let fits = if published { r.check_moov_at + h.size <= r.len } else { r.check_moov_at + h.size == r.len }
-    if !h.valid || !head_is(h, b"moov") || !fits {
+    let fits = if published { h.size <= rem } else { h.size == rem }
+    if !fits {
         isoc_final_miss(mut r)?; return
     }
     r.child_pos = r.check_moov_at + h.hdr
@@ -1219,7 +1226,7 @@ pub fn IsocRepairReader.plan_repair(move r: IsocRepairReader) -> RepairPlan fail
     }
     let total = r.samples
     if total == 0 {
-        for t in r.report { total += t.samples }
+        for t in r.report { total = total.saturating_add(t.samples) }
     }
     let stats = RepairPlan.Stats {
         fragments: r.fragments, samples: total, committed_end: committed,
@@ -1410,4 +1417,77 @@ test "isoc repair fails with no writes when any sample, fragment, box or index l
     assert (try scan_and_repair_isoc_with_limits(disk.view_of(), ISOC_MAX_SAMPLES, ISOC_MAX_FRAG_SAMPLES, ISOC_MAX_BOXES, 512)).is_err()
     let ok = scan_and_repair_isoc_with_limits(disk.view_of(), 21, 7, 3, MAX_INDEX)?
     assert ok.state == .Rebuild && ok.pictures() == .Some(9)
+}
+
+test "isoc pointer fast path rejects invalid extended moov lengths and wide tkhd durations safely" {
+    for c in [Container.Mov, Container.Mp4] {
+        let base = make_isoc_fixture(c, 0, false)?
+        let start = isoc_ftyp(c).len()
+        let pointed = base.len() - start
+        for bad_size in [0u64, 7u64, 15u64, 17u64, std.u64.MAX - 16, std.u64.MAX] {
+            for publish_slot in [false, true] {
+                let img = base.clone()
+                if publish_slot {
+                    img.copy_from_slice(start, patch_header(pointed).view_of(), 0, 16)
+                } else {
+                    img.put_u64_be(start + 8, pointed)
+                }
+                img.push_u32_be(1); img.push_str("moov"); img.push_u64_be(bad_size)
+                let plan = scan_and_repair_isoc(img.view_of())?
+                assert plan.state == .Empty && plan.ops.is_empty()
+            }
+        }
+        // Truncated 12-byte extended moov header at pointer target must also fall back cleanly.
+        let short_ext = base.clone()
+        short_ext.put_u64_be(start + 8, pointed)
+        short_ext.push_u32_be(1); short_ext.push_str("moov"); short_ext.push_u32_be(0xffff_ffff)
+        let p_short = scan_and_repair_isoc(short_ext.view_of())?
+        assert p_short.state == .Empty && p_short.ops.is_empty()
+    }
+    // Final moov with v1 tkhd u64::MAX duration and movie_scale=1 must not trap on tick scaling.
+    let disk = make_isoc_fixture(.Mov, 1, false)?
+    let start = isoc_ftyp(.Mov).len()
+    let fin_at = disk.len()
+    let moov_box = open_box(mut disk, "moov")
+    let mvhd = full(mut disk, "mvhd", 0)
+    disk.push_u32_be(0); disk.push_u32_be(0); disk.push_u32_be(1); disk.push_u32_be(10)
+    zeros(mut disk, 80); close_box(mut disk, mvhd)
+    let trak = open_box(mut disk, "trak")
+    let tkhd = full(mut disk, "tkhd", V1 | 15)
+    disk.push_u64_be(0); disk.push_u64_be(0); disk.push_u32_be(1); disk.push_u32_be(0)
+    disk.push_u64_be(std.u64.MAX); zeros(mut disk, 60); close_box(mut disk, tkhd)
+    let mdia = open_box(mut disk, "mdia")
+    let mdhd = full(mut disk, "mdhd", 0)
+    disk.push_u32_be(0); disk.push_u32_be(0); disk.push_u32_be(48_000); disk.push_u32_be(1)
+    disk.push_u32_be(0x55c4_0000); close_box(mut disk, mdhd)
+    handler(mut disk, true, "vide", "VideoHandler")
+    let minf = open_box(mut disk, "minf")
+    let stbl = open_box(mut disk, "stbl")
+    let stsz = full(mut disk, "stsz", 0); disk.push_u32_be(0); disk.push_u32_be(1); disk.push_u32_be(16)
+    close_box(mut disk, stsz); close_box(mut disk, stbl); close_box(mut disk, minf)
+    close_box(mut disk, mdia); close_box(mut disk, trak); close_box(mut disk, moov_box)
+    disk.copy_from_slice(start, patch_header(fin_at - start).view_of(), 0, 16)
+    let done = scan_and_repair_isoc(disk.view_of())?
+    assert done.state == .Complete && done.tracks.len() == 1 && done.tracks[0].end_ticks == std.u64.MAX
+}
+
+test "isoc deterministic boundary mutations on box sizes never trap" {
+    let base = make_isoc_fixture(.Mp4, 2, true)?
+    let start = isoc_ftyp(.Mp4).len()
+    let probe = start + 16
+    let offsets = [0u64, start, probe, base.len() - 20]
+    let vals = [0u32, 1u32, 7u32, 15u32, 0x7fff_ffffu32, 0xffff_ffffu32]
+    for off in offsets {
+        for v in vals {
+            if off + 4 > base.len() { continue }
+            let mut_img = base.clone()
+            mut_img.put_u32_be(off, v)
+            let res = try scan_and_repair_isoc(mut_img.view_of())
+            if res is .Ok(plan) && plan.state is .Rebuild | .PatchHeader {
+                execute_plan(mut mut_img, plan.ops)?
+                let again = scan_and_repair_isoc(mut_img.view_of())?
+                assert again.state == .Complete && again.ops.is_empty()
+            }
+        }
+    }
 }
