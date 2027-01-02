@@ -1,0 +1,183 @@
+/// Per-output recording frame-rate scheduling (P108 gap 3) and batched
+/// pre-start encoder/format request building for Linux and Windows (gap 14).
+namespace isocastd_core
+
+/// Validate a prepared output file's frame rate against the main canvas clock.
+/// `prepare_with_devices` clamps non-browser outputs above `main_fps` (with a
+/// start warning) and sets browser ISOs to `main_fps`; this guards against 0
+/// and any unclamped manifest.
+priv fn check_output_fps(f: isocast.proto.ManifestFile, main_fps: u32) fails { Fault } {
+    if f.fps == 0 {
+        fail fault("recording ${f.source}.fps: expected a positive frame rate (1..$main_fps)")
+    }
+    if f.fps > main_fps {
+        fail fault("recording ${f.source}.fps: ${f.fps} fps exceeds canvas.fps ($main_fps); raise canvas.fps to at least ${f.fps} or lower ${f.source}.fps")
+    }
+}
+
+priv fn view_fps(v: View, main_fps: u32) -> u32 {
+    if v.fps > 0 && v.fps < main_fps { v.fps } else { main_fps }
+}
+
+priv fn view_frame_ticks(out_fps: u32, main_fps: u32, main_duration: i64) -> i64 {
+    if out_fps == 0 || out_fps >= main_fps { return main_duration }
+    mediatime.TICKS_PER_SEC.to_i64() / out_fps.to_i64()
+}
+
+/// Exact rational output slot index due on main-canvas recording tick `frame_no`,
+/// or `.None` when this main tick falls inside the previous output frame.
+/// `frame_no == 0` is always due at slot `0`.
+priv fn output_slot_at(frame_no: u64, out_fps: u32, main_fps: u32) -> Option<u64> {
+    if out_fps == 0 || main_fps == 0 || out_fps >= main_fps { return .Some(frame_no) }
+    if frame_no == 0 { return .Some(0u64) }
+    let o = out_fps.to_u64()
+    let m = main_fps.to_u64()
+    let cur = (frame_no * o) / m
+    let prev = ((frame_no - 1) * o) / m
+    if cur != prev { .Some(cur) } else { .None }
+}
+
+/// Number of output slots at `out_fps` emitted across main-canvas ticks `0..main_frames`.
+/// Always equals the count of `.Some` values from `output_slot_at(k, out_fps, main_fps)`
+/// for `k in 0..main_frames`.
+priv fn output_slots_for(main_frames: u64, out_fps: u32, main_fps: u32) -> u64 {
+    if main_frames == 0 || out_fps == 0 || main_fps == 0 { return 0u64 }
+    if out_fps >= main_fps { return main_frames }
+    ((main_frames - 1) * out_fps.to_u64()) / main_fps.to_u64() + 1u64
+}
+
+// --- Gap 14: Pre-start encoder and format check (Linux and Windows) ---
+
+priv fn encoder_start_request(source: str, codec: str, bit_depth: u32, width: u32, height: u32,
+    auto_size: bool, fps: u32, keyint_sec: u32, enc: std.json.Value) -> std.json.Value {
+    let (mode, kbps, max_kbps, quality) = match recording_control(enc, width) {
+        .Cbr { kbps } => ("cbr", kbps, kbps, 70u32),
+        .Vbr { target_kbps, max_kbps } => ("vbr", target_kbps, max_kbps, 70u32),
+        .Quality { q } => ("quality", 6000u32, 0u32, q.to_u32()),
+        .Qvbr { quality, max_kbps } => ("qvbr", max_kbps, max_kbps, quality.to_u32()),
+        _ => ("unsupported", 0u32, 0u32, 0u32),
+    }
+    let keyint = keyint_sec.saturating_mul(fps)
+    isocast.proto.object([
+        ("source", isocast.proto.string(source)),
+        ("codec", isocast.proto.string(codec)),
+        ("bit_depth", isocast.proto.value(bit_depth)),
+        ("width", isocast.proto.value(if auto_size { 0u32 } else { width })),
+        ("height", isocast.proto.value(if auto_size { 0u32 } else { height })),
+        ("auto_size", isocast.proto.value(auto_size)),
+        ("fps", isocast.proto.value(fps)),
+        ("keyint", isocast.proto.value(keyint)),
+        ("mode", isocast.proto.string(mode)),
+        ("kbps", isocast.proto.value(kbps)),
+        ("max_kbps", isocast.proto.value(max_kbps)),
+        ("quality", isocast.proto.value(quality)),
+    ])
+}
+
+priv fn encoder_start_key(req: std.json.Value) -> str {
+    let codec = isocast.proto.text(req, "codec", "")
+    let bd = isocast.proto.dimension(req, "bit_depth", 8)
+    "$codec:$bd:${hevc10_key(req)}"
+}
+
+/// Build deduplicated pre-start encoder check rows for every output in `manifest`
+/// (plus the disabled program encoder, which `open_outputs` still opens).
+/// All ISOs (including explicit-size text ISOs) set `auto_size = true` because
+/// `open_outputs` scales and evens them via `fit_iso_size` /
+/// `open_iso_with_fallback`, so we never refuse an ISO size that records today.
+priv fn encoder_start_requests(setup: isocast.proto.Setup, manifest: isocast.proto.Manifest) -> Vec<std.json.Value> {
+    let r = setup.recording
+    let out: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    if !r.enabled {
+        let prog = isocast.control.file_output(r, .Null) ?? r.clone()
+        let req = encoder_start_request("program", prog.codec, prog.bit_depth, r.width, r.height,
+            false, setup.canvas.fps, prog.keyint_sec, prog.encoder)
+        seen.push(encoder_start_key(req))
+        out.push(req)
+    }
+    for f in manifest.files {
+        let src_row = if f.kind == "iso" { source_row(setup, f.source) } else { std.json.Value.Null }
+        let resolved = if f.kind == "iso" {
+            try isocast.control.file_output_for_source(r, isocast.proto.get(r.iso, "encoder"), src_row)
+        } else {
+            let enc = std.json.Value.Null
+            if f.source != "program" {
+                for c in setup.canvases {
+                    if f.source == "${c.id}-program" { enc = isocast.proto.get(c.recording, "encoder") }
+                }
+            }
+            try isocast.control.file_output(r, enc)
+        }
+        let (codec, bd, ki_sec, enc_v) = match resolved {
+            .Ok(eff) => (eff.codec.clone(), eff.bit_depth, eff.keyint_sec, eff.encoder.clone()),
+            .Err(_) => (f.codec.clone(), f.bit_depth, r.keyint_sec, r.encoder.clone()),
+        }
+        let (w, h, auto_sz) = (f.width, f.height, f.kind == "iso")
+        let req = encoder_start_request(f.source, codec, bd, w, h, auto_sz, f.fps, ki_sec, enc_v)
+        let key = encoder_start_key(req)
+        if seen.contains(key) { continue }
+        seen.push(key)
+        out.push(req)
+    }
+    out
+}
+
+priv fn check_encoders_start(setup: isocast.proto.Setup, manifest: isocast.proto.Manifest) needs { Host } fails { Fault } {
+    let reqs = encoder_start_requests(setup, manifest)
+    if reqs.is_empty() { return }
+    let first = isocast.proto.text(reqs[0], "source", "program")
+    let batch = isocast.proto.object([("outputs", isocast.proto.array(reqs))])
+    parse_encoder_check(first, Host.os_rpc("encoder_check", batch.encode()))?
+}
+
+test "output_slot_at and output_slots_for agree across integer and non-integer frame-rate ratios" {
+    for (main_fps, out_fps) in [(60u32, 60u32), (60u32, 30u32), (60u32, 24u32), (60u32, 25u32), (60u32, 50u32), (60u32, 1u32), (30u32, 15u32), (30u32, 24u32)] {
+        let emitted = 0u64
+        for n in 0u64..125u64 {
+            assert output_slots_for(n, out_fps, main_fps) == emitted
+            if output_slot_at(n, out_fps, main_fps) is .Some(s) {
+                assert s == emitted
+                emitted += 1
+            }
+        }
+        assert output_slots_for(125, out_fps, main_fps) == emitted
+    }
+    assert output_slots_for(120, 30, 60) == 60
+    assert output_slots_for(121, 30, 60) == 61
+    assert output_slots_for(120, 24, 60) == 48
+    assert output_slot_at(0, 30, 60) == .Some(0)
+    assert output_slot_at(1, 30, 60).is_none()
+    assert output_slot_at(2, 30, 60) == .Some(1)
+
+    let ok_f = isocast.proto.ManifestFile { path: "c.mov", source: "cam", kind: "iso", width: 640, height: 360, fps: 30 }
+    assert (try check_output_fps(ok_f, 60)).is_ok()
+    let hi_f = isocast.proto.ManifestFile { path: "c.mov", source: "cam", kind: "iso", width: 640, height: 360, fps: 60 }
+    assert (try check_output_fps(hi_f, 30)) is .Err(e) && e.message.contains("exceeds canvas.fps")
+    let z_f = isocast.proto.ManifestFile { path: "c.mov", source: "cam", kind: "iso", width: 640, height: 360, fps: 0 }
+    assert (try check_output_fps(z_f, 60)).is_err()
+}
+
+test "encoder_start_requests includes all codecs, promotes incredible HEVC and marks all ISOs auto_size" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":60},"sources":[{"id":"cam","kind":"test_pattern","width":5120,"height":2880,"fps":30},{"id":"title","kind":"text","text":"hi","width":4096,"height":200}],"vertical":{"width":360,"height":640,"fps":30,"recording":{"encoder":{"codec":"hevc","quality":"incredible","bit_depth":8}}},"recording":{"folder":"/takes","program":{"encoder":{"codec":"hevc","quality":"incredible"}},"iso":{"enabled":true,"sources":["cam","title"],"encoder":{"codec":"h264"}}}}"#)?
+    let m = isocast.proto.Manifest {
+        session: "s", take_index: 1, folder: "/takes/p", setup: "t", started_at: "2027-01-01T00:00:00Z", host_time_ns: 0,
+        files: [
+            isocast.proto.ManifestFile { path: "p.mov", source: "program", kind: "program", width: 640, height: 360, fps: 60, codec: "hevc", bit_depth: 10 },
+            isocast.proto.ManifestFile { path: "cam.mov", source: "cam", kind: "iso", width: 5120, height: 2880, fps: 30, codec: "h264", bit_depth: 8 },
+            isocast.proto.ManifestFile { path: "title.mov", source: "title", kind: "iso", width: 4096, height: 200, fps: 60, codec: "h264", bit_depth: 8 },
+            isocast.proto.ManifestFile { path: "v.mov", source: "vertical-program", kind: "program", width: 360, height: 640, fps: 30, codec: "hevc", bit_depth: 10 },
+        ],
+    }
+    let reqs = encoder_start_requests(setup, m)
+    assert reqs.len() == 4
+    assert isocast.proto.dimension(reqs[0], "bit_depth", 0) == 10 && !isocast.proto.flag(reqs[0], "auto_size", true)
+    assert isocast.proto.text(reqs[1], "codec", "") == "h264" && isocast.proto.flag(reqs[1], "auto_size", false)
+    assert isocast.proto.text(reqs[2], "source", "") == "title" && isocast.proto.flag(reqs[2], "auto_size", false)
+    assert isocast.proto.dimension(reqs[3], "bit_depth", 0) == 10 && isocast.proto.dimension(reqs[3], "fps", 0) == 30
+
+    // B1: output_spec changes when an ISO source's effective recording fps changes.
+    let s60 = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":60},"sources":[{"id":"cam","kind":"test_pattern","width":640,"height":360,"fps":60}],"recording":{"folder":"/takes","iso":{"enabled":true,"sources":["cam"]}}}"#)?
+    let s30 = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":60},"sources":[{"id":"cam","kind":"test_pattern","width":640,"height":360,"fps":30}],"recording":{"folder":"/takes","iso":{"enabled":true,"sources":["cam"]}}}"#)?
+    assert output_spec(s60).encode() != output_spec(s30).encode()
+}

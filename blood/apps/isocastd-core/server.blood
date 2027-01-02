@@ -40,7 +40,7 @@ priv fn receive(mut s: Server, mut io: reactor.Loop, fd: u64, mutes: MuteBus)
         if j+1 < n && viewer_input(mut s, i, buf[j+1..n]) { return }
         // Yield a pipeline to the writer before it fills the bounded outbox.
         // At most one read's suffix is retained per peer.
-        if s.clients[i].out.len() >= 65536 {
+        if s.clients[i].out.len() >= 65536 || has_pending_resolved(s, fd) {
             if j+1 < n { s.clients[i].deferred = buf[j+1..n].to_vec() }
             return
         }
@@ -158,7 +158,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
         let ms = if rem <= 0 { 0i32 } else { std.num.min(30000u64, (rem.to_u64()*1000)/mediatime.TICKS_PER_SEC + 1).to_i32() }
         if timeout < 0 || ms < timeout { timeout = ms }
     }
-    let resume = [client.fd for client in s.clients if !client.remote && !client.pending && !client.deferred.is_empty()]
+    let resume = [client.fd for client in s.clients if !client.remote && !client.pending && !client.deferred.is_empty() && !has_pending_resolved(s, client.fd)]
     for fd in resume { receive(mut s, mut io, fd, mutes)? }
     if !resume.is_empty() { timeout = 0 }
     pump_snapshots(mut s, snaps)
@@ -178,6 +178,10 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     timeout = pump_upload(mut s, mut io, snaps.upload, timeout)?
     pump_show_save(mut s, snaps.shows, false)
     timeout = show_save_timeout(s, timeout)
+    timeout = load_warning_timeout(s, timeout)
+    timeout = resolved_gets_timeout(s, timeout)
+    timeout = pump_stdin_owner(mut s, mut io, timeout)?
+    if s.exit { return }
     publish_mutes_to(mutes, mut s)
     let batch = [reactor.Event.Timeout; 64]
     // A probe or an overloaded peer can vanish between accept and registration.
@@ -188,6 +192,7 @@ priv fn poll(mut s: Server, mut io: reactor.Loop, mut remote: Vec<RemoteSlot>, l
     pump_hotkeys_to(mut s, mut io, mutes)?
     publish_mutes_to(mutes, mut s)
     sample_load(mut s.net)
+    poll_status_parity(mut s)
     if s.setup_retry > 0 && Host.wall() >= s.setup_retry {
         let json = isocast.proto.setup_json(s.ctl.setup)
         persist_setup(mut s, json)
@@ -486,6 +491,7 @@ priv fn inbox(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, b:
             s.portrait = .Some(u)
         }
     }
+    sync_server_parity(mut s, b)
     drain_notices(mut s, b)?
     pump_replay_saves(mut s)
 }
@@ -550,6 +556,7 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     s.capture_modes.clear()
     s.media_errors.clear()
     s.levels = [Level {}; 32]
+    s.program_level = Level {}
     s.exclusions = excluded_apps(s.ctl.setup)
     let version = s.demand.version
     let published = version
@@ -607,6 +614,8 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
                 whip_http_pump(mut s, mut io, mut slots, mut whip_http, routes)
                 inbox(mut s, mut io, mut slots, b)?
                 sync_server_stinger_meta(mut s, b)
+                sync_server_pic_sizes(mut s, b)
+                if pump_resolved_gets(mut s) { ws_flush(mut s, mut io)? }
                 check_camera_draw(mut s)
                 refresh_plugins(mut s, mut io)
                 network(mut s, mut io, mut tls)?
@@ -690,10 +699,16 @@ priv fn active(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut
     s.rates = Rates {}
     s.header.clear()
     s.engine_started_ms = 0
+    s.levels = [Level {}; 32]
+    s.program_level = Level {}
     s.wasm_status.clear()
     s.metrics = Metrics {}
     s.stinger_probed.clear()
     s.stinger_rev = 0
+    s.parity.media_rev = 0
+    s.live_pics = LivePicSnapshot {}
+    s.pic_rev = 0
+    if pump_resolved_gets(mut s) { ws_flush(mut s, mut io)? }
     notify(mut s, .EngineStopped)?
     emit_engine_changed(mut s, false)
     on_air_engine_changed(mut s, false)
@@ -813,7 +828,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
     if env_key { s.ctl.keys.push("main") }
     startup_recover_and_probe(mut s)
     begin_run(mut s)
-    s.hotkeys.parent_owned = (std.sys.Env.var("ISOCAST_PARENT_OWNED") ?? "") == "1"
+    s.hotkeys.parent_owned = cfg.exit_on_stdin_close || (std.sys.Env.var("ISOCAST_PARENT_OWNED") ?? "") == "1"
     let snap_wake = io.waker()
     let links = RemoteNetworks {}
     defer release_networks(move links)
@@ -871,6 +886,7 @@ priv fn serve(cfg: Settings, setup: isocast.proto.Setup, platform: Platform)
                     ran?
                 } else {
                     poll(mut s, mut io, mut remote, links, snaps, idle_mutes)?
+                    if pump_resolved_gets(mut s) { ws_flush(mut s, mut io)? }
                     refresh_plugins(mut s, mut io)
                     viewers(mut s, mut io, mut slots, routes)
                     whip_http_pump(mut s, mut io, mut slots, mut whip_http, routes)

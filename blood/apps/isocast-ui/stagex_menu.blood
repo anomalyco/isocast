@@ -82,16 +82,17 @@ priv fn stage_item_menu(m: Model) -> Vec<Choice> {
             out.push(stage_sub("Order", "open:order", false))
         }
     }
-    out.push(stage_choice("Copy", "copy", false))
+    let sel_n = if stage_is_main(m) { props_selected_for(m, path).len() } else { 1u64 }
+    out.push(stage_choice(if sel_n > 1 { "Copy ($sel_n)" } else { "Copy" }, "copy", false))
     if !m.stagex.locked {
-        if m.stagex.clip.is_some() {
+        if !m.propsx.clip.is_empty() {
             out.push(stage_choice("Paste reference", "paste-ref", false))
             out.push(stage_choice("Paste duplicate", "paste-dup", false))
         }
-        out.push(stage_choice("Duplicate", "duplicate", false))
+        out.push(stage_choice(if sel_n > 1 { "Duplicate ($sel_n)" } else { "Duplicate" }, "duplicate", false))
     }
     out.push(stage_sub("Preview", "open:view", false))
-    out.push(Choice { label: "Remove source\u{2026}", value: js("remove"), grave: true })
+    out.push(Choice { label: if sel_n > 1 { "Remove $sel_n items\u{2026}" } else { "Remove source\u{2026}" }, value: js("remove"), grave: true })
     out
 }
 
@@ -184,7 +185,7 @@ priv fn stage_menu_choices(m: Model, page: str) -> Vec<Choice> {
     if page != "scale" {
         out.push(stage_choice("Lock preview", "lock", m.stagex.locked))
         out.push(stage_choice("Snap to edges and center", "snap", m.prefs.snapping))
-        if m.stagex.clip.is_some() && !m.stagex.locked {
+        if !m.propsx.clip.is_empty() && !m.stagex.locked {
             out.push(stage_choice("Paste reference", "paste-ref", false))
             out.push(stage_choice("Paste duplicate", "paste-dup", false))
         }
@@ -392,21 +393,42 @@ priv fn stage_pane_tools(m: Model, mut v: ui.View<Msg>, p: Pal, a: Pane, d: Dock
 /// The `Sheet.StageX` dialog: remove confirmation, or transform editor for non-source items.
 priv fn stage_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
     match m.stagex.sheet {
-        .Remove { scene, canvas, path, expected } => {
-            let items = stage_scene_items(m.raw, scene, canvas)
-            let chain = stage_item_chain(items, path)
-            let it = if chain.is_empty() { std.json.Value.Null } else { chain[chain.len() - 1].clone() }
-            let want = isocast.proto.parse_json(expected) ?? std.json.Value.Null
-            let same = it.is_object() && m.edited() == scene && stage_edit_canvas(m) == canvas && stage_same_json(it, want)
-            let name = if want.is_object() { stage_item_label(m, want) } else { "item" }
-            let about = if !same { "This item changed or was removed." }
-                else if !stage_last_source(m, it).is_empty() { "This is its last use. The source and its recording routes will also be removed." }
-                else if !rows_of(it, "children").is_empty() { "This also removes the items inside it from this scene." }
-                else { "Remove this item from the scene?" }
+        .Remove { scene, canvas, paths, expected } => {
+            let same = stage_remove_matches(m, scene, canvas, paths, expected)
+            let n = paths.len()
+            let (title, about) = if n > 1 {
+                let drops = if same && (canvas.is_empty() || canvas == "main") {
+                    let items = stage_scene_items(m.raw, scene, canvas)
+                    let chosen: Vec<std.json.Value> = []
+                    for pth in paths {
+                        let ch = stage_item_chain(items, pth)
+                        if !ch.is_empty() { chosen.push(ch[ch.len() - 1].clone()) }
+                    }
+                    props_last_sources(m.raw, chosen).len()
+                } else { 0u64 }
+                let msg = if !same { "One or more selected items changed or were removed." }
+                    else if drops == 1 { "1 source with no other uses and its recording routes will also be removed." }
+                    else if drops > 1 { "$drops sources with no other uses and their recording routes will also be removed." }
+                    else { "" }
+                ("Remove $n items?", msg)
+            } else {
+                let p0 = if n == 1 { paths[0].clone() } else { "" }
+                let e0 = if expected.len() == 1 { expected[0].clone() } else { "" }
+                let items = stage_scene_items(m.raw, scene, canvas)
+                let chain = stage_item_chain(items, p0)
+                let it = if chain.is_empty() { std.json.Value.Null } else { chain[chain.len() - 1].clone() }
+                let want = isocast.proto.parse_json(e0) ?? std.json.Value.Null
+                let name = if want.is_object() { stage_item_label(m, want) } else { "item" }
+                let msg = if !same { "This item changed or was removed." }
+                    else if !stage_last_source(m, it).is_empty() { "This is its last use. The source and its recording routes will also be removed." }
+                    else if !rows_of(it, "children").is_empty() { "This also removes the items inside it from this scene." }
+                    else { "Remove this item from the scene?" }
+                ("Remove $name?", msg)
+            }
             tray(mut v, p, 400.0, .Hug) { mut v =>
-                sheet_head(mut v, p, "Remove $name?")
+                sheet_head(mut v, p, title)
                 v.col("body", ui.Box { gap: PAD, pad: ui.Insets { left: 16.0, right: 16.0, top: 4.0, bottom: 16.0 } }) { mut v =>
-                    fill_text(mut v, "about", about, body(), p.dim)
+                    if !about.is_empty() { fill_text(mut v, "about", about, body(), p.dim) }
                     v.row("acts", ui.Box { align: .Center, gap: GAP }) { mut v =>
                         v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
                         button(mut v, p, "cancel", "Cancel", .Plain, .Hug, 26.0, true, .Close)
@@ -564,4 +586,49 @@ priv fn stage_screens(mut out: Vec<(str, Model)>) {
     let rm = stage_screen_base()
     let _ = update(mut rm, .StageX(.AskRemove("camera")))
     out.push(("stage-remove", move rm))
+
+    let grp = stage_screen_base()
+    let graw = isocast.proto.setup_patch(grp.raw, jo([("scenes", ja([jo([("id", js("live")), ("items", ja([
+        jo([("source", js("camera")), ("remove", jn(true))]),
+        jo([("id", js("host-rig")), ("rect", rect_of(400.0, 180.0, 900.0, 560.0)),
+            ("style", jo([("transform", jo([("scale", jn(1.15f64)), ("rotate", jn(15i64))]))])),
+            ("children", ja([
+                jo([("source", js("camera")), ("rect", rect_of(80.0, 60.0, 640.0, 360.0))]),
+            ]))]),
+    ]))])]))]))
+    apply_show(mut grp, graw)
+    stage_select(mut grp, "host-rig/camera")
+    grp.desk.note_ms = 0
+    out.push(("stage-group-child", grp.clone()))
+
+    let dinto = grp.clone()
+    let gn = dinto.sources.len()
+    if dinto.find_source("host-rig") is .Some(gi) {
+        dinto.propsx.drag = "lower"
+        dinto.propsx.drop = .Some(PropsDrop { parent: "host-rig", index: 1, into: true, row: gn - 1 - gi, after: false })
+    }
+    out.push(("stage-drag-into", move dinto))
+
+    let dline = grp.clone()
+    if dline.find_source("host-rig/camera") is .Some(ci) {
+        dline.propsx.drag = "lower"
+        dline.propsx.drop = .Some(PropsDrop { parent: "host-rig", index: 0, into: false, row: gn - 1 - ci, after: true })
+    }
+    out.push(("stage-drag-reorder", move dline))
+
+    let multi = stage_screen_base()
+    let _ = update(mut multi, .PropsX(.Select { path: "lower", shift: false, toggle: true }))
+    let mrm = multi.clone()
+    let _ = update(mut mrm, .StageX(.AskRemove("lower")))
+    mrm.desk.note_ms = 0
+    out.push(("stage-multi-remove", move mrm))
+    let _ = update(mut multi, .Form(.Open { to: "propsx:item-menu/lower", x: 320.0, y: 500.0, w: 0.0 }))
+    multi.desk.note_ms = 0
+    out.push(("stage-multi-select", move multi))
+
+    let mbtn = stage_screen_base()
+    let _ = update(mut mbtn, .Ed(.Open("camera")))
+    let _ = update(mut mbtn, .Ed(.Plugin("camera/v0")))
+    mbtn.desk.note_ms = 0
+    out.push(("stage-mask-inspector", move mbtn))
 }
