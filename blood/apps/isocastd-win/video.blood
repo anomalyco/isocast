@@ -168,18 +168,32 @@ priv layer Video(issuer: codec.VideoSession.Issuer): codec.VideoEncoder
         let iso = NvencState.take_iso_role()
         let only_soft = Returns.take_force_soft()
         NvencState.set_error("")
+        NvencState.set_open_meta(0, [])
         if only_soft { return open_soft(issuer, sessions, next_gen, config, .Disabled)? }
         if !codec.nvencwin.has_driver() || NvencState.is_known_non_nvidia() {
             let result = try codec.VideoEncoder.open(config)
-            let reason = match move result { .Ok(session) => return move session, .Err(err) => err }
-            return open_soft(issuer, sessions, next_gen, config, reason)?
+            let mf_rej = codec.mf.last_hw_rejected()
+            let reason = match move result {
+                .Ok(session) => {
+                    if !mf_rej.is_empty() { NvencState.set_open_meta(0, ["Media Foundation hardware failed: $mf_rej"]) }
+                    return move session
+                },
+                .Err(err) => err,
+            }
+            let soft = open_soft(issuer, sessions, next_gen, config, reason)?
+            let fb: Vec<str> = []
+            if !mf_rej.is_empty() { fb.push("Media Foundation hardware failed: $mf_rej") }
+            fb.push("Media Foundation failed: $reason")
+            NvencState.set_open_meta(0, fb)
+            return move soft
         }
+        let preset = requested_preset(iso)
         let nv_reason = ""
         if NvencState.begin_open() {
-            let nv_res = codec.nvencwin.open_detailed(config, requested_preset(iso))
+            let nv_res = codec.nvencwin.open_detailed(config, preset)
             NvencState.end_open()
             match move nv_res {
-                .Ok(session) => return move session,
+                .Ok(session) => { NvencState.set_open_meta(preset, []); return move session },
                 .Err(e) => {
                     if e.device_removed { NvencState.invalidate_probe() }
                     nv_reason = e.detail.clone()
@@ -189,12 +203,28 @@ priv layer Video(issuer: codec.VideoSession.Issuer): codec.VideoEncoder
             nv_reason = "encoder.nvenc: probe or open busy"
         }
         let mf_result = try codec.VideoEncoder.open(config)
-        let mf_reason = match move mf_result { .Ok(session) => return move session, .Err(err) => err }
+        let mf_rej = codec.mf.last_hw_rejected()
+        let mf_reason = match move mf_result {
+            .Ok(session) => {
+                let fb: Vec<str> = ["NVENC failed: $nv_reason"]
+                if !mf_rej.is_empty() { fb.push("Media Foundation hardware failed: $mf_rej") }
+                NvencState.set_open_meta(0, fb)
+                return move session
+            },
+            .Err(err) => err,
+        }
         if config.codec == .H264 && config.format == .Nv12 {
             let soft_res = try open_soft(issuer, sessions, next_gen, config, mf_reason)
-            if move soft_res is .Ok(soft) { return move soft }
+            if move soft_res is .Ok(soft) {
+                let fb: Vec<str> = ["NVENC failed: $nv_reason"]
+                if !mf_rej.is_empty() { fb.push("Media Foundation hardware failed: $mf_rej") }
+                fb.push("Media Foundation failed: $mf_reason")
+                NvencState.set_open_meta(0, fb)
+                return move soft
+            }
         }
-        NvencState.set_error("no usable video encoder: NVENC failed: $nv_reason; Media Foundation failed: $mf_reason")
+        let extra = if mf_rej.is_empty() { "" } else { " ($mf_rej)" }
+        NvencState.set_error("no usable video encoder: NVENC failed: $nv_reason; Media Foundation failed: $mf_reason$extra")
         fail mf_reason
     }
     fn submit(mut s: codec.VideoSession, surface: frame.SurfaceDesc, options: codec.SubmitOptions) fails { codec.Error } {

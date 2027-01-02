@@ -14,6 +14,23 @@
 
 enum { INVALID = -1, CONFIG = -2, FULL = -3, DISABLED = -4, TICKS = 141120000, DEPTH = 4 };
 
+// Fixed numeric (step << 32) | (uint32_t)hr for the last open/read failure
+// (single 64-bit atomic to avoid tearing; no device names or paths).
+enum {
+    MF_STEP_ACTIVATE = 1, MF_STEP_DXGI = 2, MF_STEP_READER = 3,
+    MF_STEP_CONFIGURE = 4, MF_STEP_ALLOC = 5, MF_STEP_READ_REQ = 6,
+    MF_STEP_READ_CB = 7, MF_STEP_TYPE_CHANGE = 8, MF_STEP_TRANSFER = 9,
+    MF_STEP_EVENT = 10,
+};
+static volatile LONGLONG g_last_err = 0;
+static void note_mf_err(uint32_t step, HRESULT hr) {
+    LONGLONG packed = (LONGLONG)(((uint64_t)step << 32) | (uint32_t)hr);
+    InterlockedExchange64(&g_last_err, packed);
+}
+static uint32_t last_mf_step(void) {
+    return (uint32_t)((uint64_t)InterlockedCompareExchange64(&g_last_err, 0, 0) >> 32);
+}
+
 typedef struct {
     uint32_t width, height, num, den, flags, pixel_code, color_flags, id_len, name_len;
     uint8_t uid[2048], name[512];
@@ -506,7 +523,11 @@ static BOOL copy_nv12(Source *s, uint64_t token, IMFMediaBuffer *buffer) {
 
 static BOOL transfer(Source *s, uint64_t token, IMFSample *sample) {
     IMFMediaBuffer *buffer = NULL;
-    if (FAILED(IMFSample_ConvertToContiguousBuffer(sample, &buffer))) return FALSE;
+    DWORD bufs = 0;
+    HRESULT bhr = (SUCCEEDED(IMFSample_GetBufferCount(sample, &bufs)) && bufs == 1)
+        ? IMFSample_GetBufferByIndex(sample, 0, &buffer)
+        : IMFSample_ConvertToContiguousBuffer(sample, &buffer);
+    if (FAILED(bhr) || !buffer) { note_mf_err(MF_STEP_TRANSFER, bhr); return FALSE; }
     BOOL copied = !s->yuy2 && s->format == DXGI_FORMAT_NV12 && copy_nv12(s, token, buffer);
     IMF2DBuffer2 *two = NULL;
     BYTE *top, *base;
@@ -539,6 +560,9 @@ static void receive(Source *s, IMFSample *sample) {
     if (!transfer(s, token, sample)) {
         blood_dxgi_deactivate(token);
         ++s->health.dropped;
+        HRESULT removed = ID3D11Device_GetDeviceRemovedReason(s->device);
+        if (FAILED(removed)) note_mf_err(MF_STEP_TRANSFER, removed);
+        else if (last_mf_step() != MF_STEP_TRANSFER) note_mf_err(MF_STEP_TRANSFER, E_FAIL);
         offline(s);
         return;
     }
@@ -600,13 +624,15 @@ static HRESULT STDMETHODCALLTYPE on_read(IMFSourceReaderCallback *self, HRESULT 
                     type_bad = TRUE;
                 } else {
                     UINT stride = 0;
-                    if (SUCCEEDED(IMFMediaType_GetUINT32(cur, &MF_MT_DEFAULT_STRIDE, &stride)))
+                    if (SUCCEEDED(IMFMediaType_GetUINT32(cur, &MF_MT_DEFAULT_STRIDE, &stride)) && stride != 0)
                         s->stride = (LONG)stride;
                 }
                 IMFMediaType_Release(cur);
             }
         }
         if (FAILED(status) || type_bad || (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM))) {
+            if (type_bad) note_mf_err(MF_STEP_TYPE_CHANGE, MF_E_INVALIDMEDIATYPE);
+            else note_mf_err(MF_STEP_READ_CB, FAILED(status) ? status : (HRESULT)flags);
             offline(s);
         } else {
             UINT gap = 0;
@@ -614,7 +640,10 @@ static HRESULT STDMETHODCALLTYPE on_read(IMFSourceReaderCallback *self, HRESULT 
             if (gap || (flags & MF_SOURCE_READERF_STREAMTICK)) s->discontinuity = TRUE;
             if (!s->paused && !s->skip_pending && sample) receive(s, sample);
             s->skip_pending = FALSE;
-            if (!s->health.offline && FAILED(request(s))) offline(s);
+            if (!s->health.offline) {
+                HRESULT rhr = request(s);
+                if (FAILED(rhr)) { note_mf_err(MF_STEP_READ_REQ, rhr); offline(s); }
+            }
         }
     }
     ReleaseSRWLockExclusive(&s->lock);
@@ -638,7 +667,10 @@ static HRESULT STDMETHODCALLTYPE on_event(IMFSourceReaderCallback *self, DWORD s
     if (FAILED(status) || type == MEError || type == MEVideoCaptureDeviceRemoved ||
         type == MEVideoCaptureDevicePreempted) {
         AcquireSRWLockExclusive(&s->lock);
-        if (!s->closing) offline(s);
+        if (!s->closing) {
+            note_mf_err(MF_STEP_EVENT, FAILED(status) ? status : (HRESULT)type);
+            offline(s);
+        }
         ReleaseSRWLockExclusive(&s->lock);
     }
     return S_OK;
@@ -680,13 +712,16 @@ static BOOL create_reader(Source *s, BOOL hardware) {
 static BOOL output_type(Source *s, const GUID *subtype, UINT num, UINT den) {
     IMFMediaType *type = NULL;
     if (FAILED(api.type(&type))) return FALSE;
-    BOOL ok = SUCCEEDED(IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video)) &&
+    BOOL setup_ok = SUCCEEDED(IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, &MFMediaType_Video)) &&
         SUCCEEDED(IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, subtype)) &&
         SUCCEEDED(IMFMediaType_SetUINT64(type, &MF_MT_FRAME_SIZE, ((UINT64)s->width << 32) | s->height)) &&
-        SUCCEEDED(IMFMediaType_SetUINT64(type, &MF_MT_FRAME_RATE, ((UINT64)num << 32) | den)) &&
-        SUCCEEDED(IMFSourceReader_SetCurrentMediaType(s->reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, type));
+        SUCCEEDED(IMFMediaType_SetUINT64(type, &MF_MT_FRAME_RATE, ((UINT64)num << 32) | den));
+    HRESULT hr = setup_ok
+        ? IMFSourceReader_SetCurrentMediaType(s->reader, MF_SOURCE_READER_FIRST_VIDEO_STREAM, NULL, type)
+        : E_FAIL;
     IMFMediaType_Release(type);
-    return ok;
+    if (FAILED(hr)) { note_mf_err(MF_STEP_CONFIGURE, hr); return FALSE; }
+    return TRUE;
 }
 
 static BOOL configure(Source *s, UINT num, UINT den) {
@@ -724,7 +759,7 @@ static BOOL configure(Source *s, UINT num, UINT den) {
     if (!best) return FALSE;
     HRESULT hr = IMFSourceReader_SetCurrentMediaType(r, stream, NULL, best);
     IMFMediaType_Release(best);
-    if (FAILED(hr)) return FALSE;
+    if (FAILED(hr)) { note_mf_err(MF_STEP_CONFIGURE, hr); return FALSE; }
     s->yuy2 = FALSE;
     BOOL direct_want = IsEqualGUID(&best_mode.subtype, want);
     BOOL direct_yuy2 = IsEqualGUID(&best_mode.subtype, &MFVideoFormat_YUY2);
@@ -755,7 +790,7 @@ static BOOL configure(Source *s, UINT num, UINT den) {
         }
     }
     if (ok && rnum && rden) s->duration = (int64_t)rden * TICKS / rnum;
-    if (FAILED(IMFMediaType_GetUINT32(actual, &MF_MT_DEFAULT_STRIDE, &stride)))
+    if (FAILED(IMFMediaType_GetUINT32(actual, &MF_MT_DEFAULT_STRIDE, &stride)) || stride == 0)
         s->stride = rgb ? -(LONG)(s->width * 4) : (LONG)(s->width * (s->yuy2 ? 2 : 1));
     else s->stride = (LONG)stride;
     IMFMediaType_Release(actual);
@@ -781,33 +816,39 @@ static void dispose(Source *s) {
 }
 
 static int prepare(Source *s, UINT num, UINT den) {
-    if (blood_dxgi_acquire(0, &s->device, &s->context)) return DISABLED;
+    if (blood_dxgi_acquire(0, &s->device, &s->context)) { note_mf_err(MF_STEP_DXGI, E_FAIL); return DISABLED; }
     if (!create_reader(s, TRUE) || !configure(s, num, den)) {
         if (s->reader) {
             IMFSourceReader_Release(s->reader);
             s->reader = NULL;
         }
-        if (!create_reader(s, FALSE)) return DISABLED;
-        if (!configure(s, num, den)) return CONFIG;
+        note_mf_err(0, 0);
+        if (!create_reader(s, FALSE)) { note_mf_err(MF_STEP_READER, E_FAIL); return DISABLED; }
+        if (!configure(s, num, den)) {
+            if (!last_mf_step()) note_mf_err(MF_STEP_CONFIGURE, MF_E_INVALIDMEDIATYPE);
+            return CONFIG;
+        }
     }
     if (s->yuy2 || s->format == DXGI_FORMAT_B8G8R8A8_UNORM) {
         size_t pixels = (size_t)s->width * s->height;
         s->scratch = malloc(s->yuy2 ? pixels + pixels / 2 : pixels * 4);
-        if (!s->scratch) return FULL;
+        if (!s->scratch) { note_mf_err(MF_STEP_ALLOC, E_OUTOFMEMORY); return FULL; }
     }
     for (int bank = BLOOD_DXGI_MAX_BANKS - 1; bank >= 0; --bank) {
         int rc = blood_dxgi_alloc_bank((uint16_t)bank, (uint16_t)s->capacity, s->width, s->height, s->format, 0, 0);
         if (rc == BLOOD_DXGI_IN_USE) continue;
-        if (rc) return DISABLED;
+        if (rc) { note_mf_err(MF_STEP_ALLOC, (HRESULT)rc); return DISABLED; }
         s->allocated = TRUE;
         s->bank = (uint16_t)bank;
         return 0;
     }
+    note_mf_err(MF_STEP_ALLOC, E_OUTOFMEMORY);
     return FULL;
 }
 
 int32_t blood_cap_mf_open(const BYTE *id, size_t len, UINT w, UINT h, UINT num, UINT den,
                           UINT format, uint16_t capacity, uint64_t epoch, uint64_t *key) {
+    note_mf_err(0, 0);
     if (!id || !len || len > 2048 || !key || !w || !h || w > 16384 || h > 16384 ||
         !num || !den || (uint64_t)den * TICKS < num || !capacity || capacity > DEPTH ||
         (format != DXGI_FORMAT_B8G8R8A8_UNORM && format != DXGI_FORMAT_NV12) ||
@@ -819,7 +860,8 @@ int32_t blood_cap_mf_open(const BYTE *id, size_t len, UINT w, UINT h, UINT num, 
         BYTE uid[2048];
         UINT bytes = text(list.items[i], &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, uid, sizeof(uid));
         if (bytes != len || memcmp(uid, id, len)) continue;
-        rc = SUCCEEDED(IMFActivate_ActivateObject(list.items[i], &media_source_id, (void **)&camera)) ? 0 : DISABLED;
+        HRESULT ahr = IMFActivate_ActivateObject(list.items[i], &media_source_id, (void **)&camera);
+        if (FAILED(ahr)) { note_mf_err(MF_STEP_ACTIVATE, ahr); rc = DISABLED; } else rc = 0;
         break;
     }
     clear_cameras(list);
@@ -842,14 +884,20 @@ int32_t blood_cap_mf_open(const BYTE *id, size_t len, UINT w, UINT h, UINT num, 
     s->discontinuity = TRUE;
     rc = prepare(s, num, den);
     if (!rc) {
+        note_mf_err(0, 0);
         s->start = now_ticks();
         AcquireSRWLockExclusive(&s->lock);
-        if (FAILED(request(s))) rc = DISABLED;
+        HRESULT rhr = request(s);
+        if (FAILED(rhr)) { note_mf_err(MF_STEP_READ_REQ, rhr); rc = DISABLED; }
         ReleaseSRWLockExclusive(&s->lock);
     }
     if (!rc) rc = publish(s, key);
     if (rc) dispose(s);
     return rc;
+}
+
+uint64_t blood_cap_mf_last_error(void) {
+    return (uint64_t)InterlockedExchange64(&g_last_err, 0);
 }
 
 void blood_cap_mf_close(uint64_t key) {
