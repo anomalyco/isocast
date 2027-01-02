@@ -161,14 +161,21 @@ priv fn input_state(mut s: Server, id: str, state: u32) needs { Host } {
     if !filter && (state == 0 || (state != MEDIA_OPEN_FAILED && state != MEDIA_HELPER_FAILED && state != MEDIA_DECODE_FAILED && state != MEDIA_TIMEOUT)) {
         let _ = s.media_errors.remove(id)
     }
+    if !filter {
+        if is_media_state(state) {
+            if media_source_sig(s.ctl.setup, id) is .Some(sig) { let _ = s.media_sigs.insert(id.clone(), sig) }
+            else { let _ = s.media_sigs.remove(id) }
+        } else {
+            let _ = s.media_sigs.remove(id)
+        }
+    }
     if state == 0 || state == FILTER_RESTORED {
         if !filter && state == 0 { set_capture_mode(mut s.capture_modes, id, CAPTURE_MODE_NONE) }
         return
     }
     if filter { s.inputs.insert(0, (id.clone(), state)) ?? () }
     else { s.inputs.push((id.clone(), state)) }
-    let helper_reason = if filter { "" } else { media_helper_reason(s, id, state) }
-    let reason = if !helper_reason.is_empty() { helper_reason } else { input_problem(state) }
+    let reason = input_reason(s, id, state)
     if state == 6 { return }
     let message = "$id: $reason"
     // Once Stop detaches disk routes, the preview can still announce a
@@ -207,4 +214,97 @@ priv fn daemon_warning(mut s: Server, raw: str) needs { Host } {
     let out = isocast.control.Outcome { reply: .Immediate("") }
     isocast.control.emit(s.ctl, mut out, "warning", isocast.proto.object([("message", isocast.proto.string(text))]))
     queue_events(mut s, out.events)
+}
+
+priv fn input_reason(s: Server, id: str, state: u32) -> str {
+    let helper = if is_filter_state(state) { "" } else { media_helper_reason(s, id, state) }
+    if !helper.is_empty() { helper } else { input_problem(state) }
+}
+
+priv fn media_source_sig(setup: isocast.proto.Setup, id: str) -> Option<str> {
+    let row = find_raw_source(setup.raw, id) ?? return .None
+    if isocast.proto.text(row, "kind", "") != "media" { return .None }
+    .Some(clip_key(row).encode())
+}
+
+priv fn clear_input_states(mut s: Server) {
+    s.inputs.clear()
+    s.capture_modes.clear()
+    s.media_errors.clear()
+    s.media_sigs.clear()
+}
+
+// Drop live input states for removed sources and for media sources whose
+// clip_key changed, so a subsequent take cannot inherit a stale warning before
+// the media thread finishes reopening or after a source is deleted.
+priv fn prune_input_states(mut s: Server) {
+    let setup = s.ctl.setup
+    let kept: Vec<(str, u32)> = []
+    let kept_sigs = std.BTreeMap.new<str, str>()
+    let dropped_media = std.BTreeSet.new<str>()
+    for (id, state) in s.inputs {
+        if id == "audio.monitoring_device" {
+            kept.push((id.clone(), state))
+            continue
+        }
+        if !(setup.sources.any { src => src.id == id }) {
+            if is_media_state(state) { let _ = dropped_media.insert(id.clone()) }
+            continue
+        }
+        if is_media_state(state) {
+            let cur_sig = media_source_sig(setup, id)
+            let prev_sig = s.media_sigs.get_cloned(id)
+            if cur_sig is .Some(cs) && prev_sig is .Some(ps) && cs == ps {
+                kept.push((id.clone(), state))
+                let _ = kept_sigs.insert(id.clone(), cs)
+            } else {
+                let _ = dropped_media.insert(id.clone())
+            }
+            continue
+        }
+        kept.push((id.clone(), state))
+    }
+    s.inputs = kept
+    s.media_sigs = kept_sigs
+    s.capture_modes = [r.clone() for r in s.capture_modes if setup.sources.any { src => src.id == r.0 }]
+    if !s.media_errors.is_empty() {
+        let kept_err = std.BTreeMap.new<str, str>()
+        for src in setup.sources {
+            if src.kind != "media" || dropped_media.contains(src.id) { continue }
+            if s.media_errors.get_cloned(src.id) is .Some(msg) {
+                let _ = kept_err.insert(src.id.clone(), msg)
+            }
+        }
+        s.media_errors = kept_err
+    }
+}
+
+test "prune_input_states drops removed and retargeted media errors while keeping unchanged ones" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory } {
+        let s = hotkeys_test_server(r##"{"version":1,"name":"P","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"m1","kind":"media","files":["/bad1.mp4"]},{"id":"m2","kind":"media","files":["/bad2.mp4"]},{"id":"m3","kind":"media","files":["/bad3.mp4"]}],"scenes":[{"id":"main","items":[{"source":"m1"}]}],"recording":{"folder":"/takes","program":{"enabled":true,"encoder":{"codec":"h264"}}}}"##)?
+        s.media_errors.insert("m1", "detail-1")
+        s.media_errors.insert("m2", "detail-2")
+        s.media_errors.insert("m3", "detail-3")
+        input_state(mut s, "m1", MEDIA_OPEN_FAILED)
+        input_state(mut s, "m2", MEDIA_OPEN_FAILED)
+        input_state(mut s, "m3", MEDIA_OPEN_FAILED)
+        input_state(mut s, "audio.monitoring_device", 8u32)
+        assert input_reason(s, "m1", MEDIA_OPEN_FAILED) == "detail-1"
+        assert input_reason(s, "other", MEDIA_OPEN_FAILED) == "Could not open media file."
+
+        // Keep m1 unchanged, retarget m2 to /good.mp4, remove m3.
+        let next_doc = std.json.Value.parse(r##"{"version":1,"name":"P","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"m1","kind":"media","files":["/bad1.mp4"]},{"id":"m2","kind":"media","files":["/good.mp4"]}],"scenes":[{"id":"main","items":[{"source":"m1"}]}],"recording":{"folder":"/takes","program":{"enabled":true,"encoder":{"codec":"h264"}}}}"##)?
+        s.ctl.setup = isocast.proto.from_setup(next_doc)?
+        prune_input_states(mut s)
+        assert s.inputs.any { r => r.0 == "m1" && r.1 == MEDIA_OPEN_FAILED }
+        assert !(s.inputs.any { r => r.0 == "m2" })
+        assert !(s.inputs.any { r => r.0 == "m3" })
+        assert s.inputs.any { r => r.0 == "audio.monitoring_device" && r.1 == 8u32 }
+        assert s.media_errors.get_cloned("m1") == .Some("detail-1")
+        assert s.media_errors.get_cloned("m2").is_none()
+        assert s.media_errors.get_cloned("m3").is_none()
+
+        clear_input_states(mut s)
+        assert s.inputs.is_empty() && s.media_errors.is_empty() && s.media_sigs.is_empty() && s.capture_modes.is_empty()
+    }
 }

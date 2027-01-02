@@ -13,7 +13,7 @@ priv fn take_path(s: Server, request: str) -> str needs { std.sys.Fs, mediaio.St
         }
     }
     if name.is_empty() { fail isocast.proto.invalid("take: no manifest") }
-    "$path/$name"
+    nle_join_path(path, name, s.cfg.os == "windows")
 }
 
 priv fn read_export_manifest(path: str) -> str needs { std.sys.Fs } fails { isocast.proto.RpcError } {
@@ -66,65 +66,22 @@ priv fn export_take(s: Server, caller: isocast.proto.Caller, p: std.json.Value) 
         fail isocast.proto.denied(denied_in)
     }
     let raw_manifest = read_export_manifest(path)?
-    let m = std.json.decode<isocast.proto.Manifest>(raw_manifest) ?? fail isocast.proto.invalid("take: unreadable manifest")
-    if m.files.is_empty() || m.status == "recording" { fail isocast.proto.invalid("take: expected a finished recording") }
+    let m = parse_export_manifest(raw_manifest)?
     let fmt = isocast.proto.text(p, "format", "fcpxml")
     let ext = match fmt {
         "fcpxml" => "fcpxml", "xmeml" => "xml", "otio" => "otio",
         _ => fail isocast.proto.invalid("format: expected fcpxml, xmeml or otio"),
     }
     let app = isocast.proto.text(p, "app", if fmt == "fcpxml" { "final_cut" } else if fmt == "xmeml" { "premiere" } else { "resolve" })
-    if app != "resolve" && !(app == "premiere" && fmt == "xmeml") && !(app == "final_cut" && fmt == "fcpxml") {
-        fail isocast.proto.invalid("app: select an editor supporting the requested format")
+    if app != "final_cut" && app != "premiere" && app != "resolve" {
+        fail isocast.proto.invalid("app: expected final_cut, premiere or resolve")
     }
-    let files: Vec<isocast.proto.ManifestFile> = []
-    for f in m.files { if f.source != "program" { files.push(f.clone()) } }
-    for f in m.files { if f.source == "program" { files.push(f.clone()) } }
-    let top = files[files.len()-1]
-    let rate = mediatime.Rate.new(top.fps.to_u64(), 1) ?? fail isocast.proto.invalid("take: invalid frame rate")
-    let timeline = nle.Timeline { name: m.setup.clone(), rate, width: top.width, height: top.height,
-        audio_rate: 48000, tracks: [], markers: [], drop_frame: false }
-    let tracks: Vec<std.json.Value> = []
-    let scale = mediatime.TICKS_PER_SEC.to_f64()
-    let seconds = top.duration_seconds ?? m.duration_seconds ?? fail isocast.proto.invalid("take: missing duration")
-    for i in 0..files.len() {
-        let f = files[i]
-        if has_separator(f.path) || f.path.is_empty() || f.path == ".." { fail isocast.proto.invalid("take: invalid file path") }
-        let media = "$dir/${f.path}"
-        let resolved_media = std.sys.Fs.resolve(media) ?? fail isocast.proto.invalid("take: missing media")
-        if !isocast.library.is_within(resolved_media, [dir.clone()]) {
-            fail isocast.proto.denied("take: media file escapes take folder")
-        }
-        let start = f.start_offset_seconds ?? 0.0
-        let length = std.num.min(f.duration_seconds ?? seconds, seconds-start)
-        if length <= 0.0 || start < 0.0 || seconds > 864000.0 { fail isocast.proto.invalid("take: invalid time range") }
-        let channels = if !f.audio.is_empty() && f.audio[0].channels > 0 { f.audio[0].channels } else { 2u32 }
-        let clip_rate = mediatime.Rate.new(f.fps.to_u64(), 1) ?? fail isocast.proto.invalid("take: invalid frame rate")
-        let clip = nle.Clip { id: "file-$i", name: f.source.clone(), path: media.clone(),
-            start_tick: (start*scale+0.5).to_i64(), duration_ticks: (length*scale+0.5).to_i64(), source_in_tick: 0,
-            width: f.width, height: f.height, channels, sample_rate: 48000, has_audio: !f.audio.is_empty(), audio_track_index: 0,
-            rate: .Some(clip_rate) }
-        let enabled = i+1 == files.len()
-        timeline.tracks.push(nle.Track { id: f.source.clone(), name: f.source.clone(), kind: .Video, enabled, clips: [clip] })
-        tracks.push(isocast.proto.object([("name", isocast.proto.string(f.source)), ("source", isocast.proto.string(f.source)), ("clips", isocast.proto.value(1u64)), ("enabled", isocast.proto.value(if enabled { 1u64 } else { 0u64 })), ("path", isocast.proto.string(media))]))
-    }
-    for mark in m.markers {
-        if mark.time_seconds >= 0.0 && mark.time_seconds < seconds {
-            timeline.markers.push(nle.Marker { name: mark.label.clone(), note: "", tick: (mark.time_seconds*scale).to_i64(), duration_ticks: 0 })
-        }
-    }
-    let opt = nle.Options.default()
-    opt.audio_metadata_key = "isocast"
-    opt.otio_clip_v2 = true
-    let rendered = match fmt {
-        "fcpxml" => try nle.export_fcpxml(timeline, opt),
-        "xmeml" => try nle.export_xmeml(timeline, if app == "premiere" { .Premiere } else { .Resolve }, opt),
-        _ => try nle.export_otio(timeline, opt),
-    }
-    let .Ok(text) = rendered else { fail isocast.proto.invalid("take: unsupported timeline") }
+    let built = build_nle_export(path, dir, m, fmt, app, s.cfg.os == "windows")?
+    let text = built.text
     let folder = isocast.proto.text(p, "folder", dir)
     let tag = std.enc.hex_32(std.crypto.sha256(path))
-    let raw_dest = isocast.proto.text(p, "path", "$folder/take-${m.take_index}-${tag[0..12]}-$app.$ext")
+    let default_name = "take-${m.take_index}-${tag[0..12]}-$app.$ext"
+    let raw_dest = isocast.proto.text(p, "path", nle_join_path(folder, default_name, s.cfg.os == "windows"))
     let checked_dest = validate_raw_local_path(s, raw_dest, "path")?
     if !checked_dest.ends_with(".$ext") { fail isocast.proto.invalid("path: expected an absolute .$ext path") }
     let raw_parent = std.path.parent_in(std.path.host_flavor(), checked_dest) ?? fail isocast.proto.invalid("path: missing parent")
@@ -149,7 +106,7 @@ priv fn export_take(s: Server, caller: isocast.proto.Caller, p: std.json.Value) 
         }
         authorize_output_dir(s, raw_parent, allowed, "path", true)?
     }
-    let dest = "$bound_parent/$fname"
+    let dest = nle_join_path(bound_parent, fname, s.cfg.os == "windows")
     let want_replace = isocast.proto.flag(p, "replace", false)
     if want_replace {
         if !(caller is .LocalPerson { .. }) {
@@ -179,12 +136,7 @@ priv fn export_take(s: Server, caller: isocast.proto.Caller, p: std.json.Value) 
             .Err(_) => fail isocast.proto.invalid("path: export failed"),
         }
     }
-    isocast.proto.object([("take", isocast.proto.string(path)), ("path", isocast.proto.string(dest)), ("app", isocast.proto.string(app)), ("format", isocast.proto.string(fmt)),
-        ("duration_seconds", isocast.proto.value(seconds)), ("frame_rate", isocast.proto.string("${top.fps}")),
-        ("width", isocast.proto.value(top.width)), ("height", isocast.proto.value(top.height)),
-        ("video_tracks", isocast.proto.array(tracks)), ("audio_tracks", isocast.proto.array([])),
-        ("media", isocast.proto.value(files.len())), ("markers", isocast.proto.value(timeline.markers.len())),
-        ("notes", isocast.proto.array([]))])
+    nle_export_reply(built, dest)
 }
 
 test "take_export_nle refuses paths outside allowed roots uniformly before inspecting type or contents" {
@@ -225,7 +177,7 @@ test "take_export_nle refuses paths outside allowed roots uniformly before inspe
         let root_book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
         root_book.roots.set(["/"])?
         let rs = Server { local: 1, book: root_book, cfg: s.cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
-        let manifest_json = r#"{"version":1,"session":"s1","folder":"/private","take_index":1,"setup":"Shared","status":"complete","started_at":"2026-01-01T00:00:00Z","host_time_ns":1,"duration_seconds":1.0,"files":[{"path":"program.mov","source":"program","kind":"program","width":320,"height":180,"fps":20,"audio":[]}],"errors":[]}"#
+        let manifest_json = r#"{"version":1,"session":"s1","folder":"/private","take_index":1,"setup":"Shared","status":"complete","started_at":"2026-01-01T00:00:00Z","host_time_ns":1,"duration_seconds":1.0,"files":[{"path":"program.mov","source":"program","kind":"program","width":320,"height":180,"fps":20,"audio":[],"start_offset_seconds":0.0,"duration_seconds":1.0}],"errors":[]}"#
         std.sys.write_text("/private/shared.session.json", manifest_json)?
         std.sys.write_text("/private/program.mov", "ok")?
         let ok_root = isocast.proto.object([("take", isocast.proto.string("/private/shared.session.json")),
@@ -247,7 +199,7 @@ test "take_export_nle refuses a rebound historical recording root for both read 
         for p in [old_dir.clone(), takes_dir.clone(), priv_dir.clone(), "$base/book"] {
             std.sys.Fs.make_dir_all(p)?
         }
-        let manifest_json = r#"{"version":1,"session":"s1","folder":"__DIR__","take_index":1,"setup":"PRIVATE TITLE","status":"complete","started_at":"2026-01-01T00:00:00Z","host_time_ns":1,"duration_seconds":1.0,"files":[{"path":"program.mov","source":"program","kind":"program","width":320,"height":180,"fps":20,"audio":[]}],"errors":[]}"#
+        let manifest_json = r#"{"version":1,"session":"s1","folder":"__DIR__","take_index":1,"setup":"PRIVATE TITLE","status":"complete","started_at":"2026-01-01T00:00:00Z","host_time_ns":1,"duration_seconds":1.0,"files":[{"path":"program.mov","source":"program","kind":"program","width":320,"height":180,"fps":20,"audio":[],"start_offset_seconds":0.0,"duration_seconds":1.0}],"errors":[]}"#
         std.sys.write_text("$takes_dir/take-1.session.json", manifest_json.replace("__DIR__", takes_dir))?
         std.sys.write_text("$takes_dir/program.mov", "ok")?
         std.sys.write_text("$priv_dir/secret.session.json", manifest_json.replace("__DIR__", priv_dir))?

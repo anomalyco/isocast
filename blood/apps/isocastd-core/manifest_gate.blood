@@ -19,6 +19,8 @@ namespace isocastd_core
 priv const MANIFEST_SEAL_WAIT_MS: u64 = 100
 priv const MANIFEST_SEALED_LIMIT: u64 = 64
 priv const MANIFEST_DELAY_MAX_MS: u64 = 5000
+priv const MANIFEST_LIVE_RETRY_LIMIT: u32 = 5
+priv const MANIFEST_ERR_ENCODE: i32 = -13
 
 @derive(Eq)
 priv struct ManifestKey {
@@ -124,23 +126,90 @@ priv fn end_live_manifest(b: Bridge, run: u64, take: u64) -> bool needs { reacto
     was_sealed
 }
 
+priv fn manifest_err_code(err: mediaio.Error) -> i32 {
+    match err {
+        .NotFound => -1, .AlreadyExists => -2, .PermissionDenied => -3,
+        .NotPermitted => -4, .NoSpace => -5, .FileTooLarge => -6,
+        .ReadOnly => -7, .IsSymlink => -8, .NotRegularFile => -9,
+        .Disconnected => -10, .InvalidHandle => -11, .InvalidArg => -12,
+        .Io { code } => code,
+    }
+}
+
+// Windows ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33), and
+// ERROR_DELETE_PENDING (303) occur when an external reader, indexer, or
+// antivirus holds the manifest without FILE_SHARE_DELETE past the short
+// in-call rename retry in win_shim.c.
+priv fn is_transient_manifest_err(os: str, err: mediaio.Error) -> bool {
+    os == "windows" && (err is .Io { code } && (code == 32 || code == 33 || code == 303))
+}
+
+// Atomically clears `in_flight` and, if the take is still unsealed and no newer
+// update is queued, puts `item` back for the writer's next `.Pulse` retry.
+// Returns (was_sealed, requeued, superseded).
+priv fn end_or_requeue_live_manifest(b: Bridge, item: ManifestUpdate) -> (bool, bool, bool)
+    needs { reactor.Reactor } {
+    let (was_sealed, requeued, superseded) = b.manifest.with { mut slot =>
+        if slot.in_flight is .Some(cur) && manifest_run_eq(cur, item.run, item.take) {
+            slot.in_flight = .None
+        }
+        if manifest_is_sealed(slot, item.run, item.take) {
+            return (true, false, false)
+        }
+        if slot.pending.is_some() {
+            return (false, false, true)
+        }
+        slot.pending = .Some(item.clone())
+        (false, true, false)
+    }
+    if was_sealed {
+        reactor.Reactor.signal(b.wake) ?? ()
+    }
+    (was_sealed, requeued, superseded)
+}
+
 // Caller must have acquired `in_flight` via `begin_live_manifest_*`.
 // The optional test delay (gated on ISOCAST_SOCKET and debug mode) runs while
-// `in_flight` is set and before `atomic_at` to simulate a slow/stalled disk
-// write already past the point of no return.
-priv fn write_live_manifest(b: Bridge, cfg: Settings, proj_pin: mediaio.DirPin, run: u64, take: u64, json: str)
+// `in_flight` is set and before `write_atomic_at` to simulate a slow/stalled
+// disk write already past the point of no return. Returns true when a transient
+// Windows sharing conflict was re-queued for retry on the next `.Pulse`.
+priv fn write_live_manifest(b: Bridge, cfg: Settings, proj_pin: mediaio.DirPin, run: u64, take: u64, path: str, json: str, mut retries: u32) -> bool
     needs { Host, mediaio.Storage, reactor.Reactor } {
     if cfg.manifest_delay_ms > 0 && (b.desired.with { v => v.debug }) {
         let delay_ticks = (mediatime.TICKS_PER_SEC / 1000).saturating_mul(cfg.manifest_delay_ms)
         let _ = Host.sleep_until(Host.now_ticks().saturating_add(delay_ticks))
     }
-    let ok = if json.len() <= isocast.proto.MAX_MANIFEST_BYTES &&
-        (try mediaio.Storage.open_pinned_dir(proj_pin)) is .Ok(pd) {
-        defer { mediaio.Storage.close_dir(move pd) ?? () }
-        (try atomic_at(pd, "take-$take.session.json", json)).is_ok()
-    } else { false }
+    let err_code = 0i32
+    let transient = false
+    if json.len() > isocast.proto.MAX_MANIFEST_BYTES {
+        err_code = MANIFEST_ERR_ENCODE
+    } else {
+        match try mediaio.Storage.open_pinned_dir(proj_pin) {
+            .Err(e) => { err_code = manifest_err_code(e) },
+            .Ok(pd) => {
+                defer { mediaio.Storage.close_dir(move pd) ?? () }
+                if (try mediaio.Storage.write_atomic_at(pd, "take-$take.session.json", json, 0o600)) is .Err(e) {
+                    err_code = manifest_err_code(e)
+                    transient = is_transient_manifest_err(cfg.os, e)
+                }
+            },
+        }
+    }
+    if err_code == 0 {
+        retries = 0
+        let _ = end_live_manifest(b, run, take)
+        return false
+    }
+    if transient && retries < MANIFEST_LIVE_RETRY_LIMIT {
+        retries += 1
+        let item = ManifestUpdate { run, session: "", take, path: path.clone(), json: json.clone() }
+        let (was_sealed, requeued, superseded) = end_or_requeue_live_manifest(b, item)
+        if !was_sealed && (requeued || superseded) { return requeued }
+        return false
+    }
     let was_sealed = end_live_manifest(b, run, take)
-    if !ok && !was_sealed { notice(b, .ManifestFailed(take)) }
+    if !was_sealed { notice(b, .ManifestFailed { take, code: err_code }) }
+    false
 }
 
 // Marks `(run, take)` sealed, drops any queued live update for it, and
@@ -279,6 +348,29 @@ test "manifest gate drops queued updates, blocks sealed takes, and keeps split a
         assert queue_manifest_update(b, ManifestUpdate { run: 2, session: "s1", take: 1, path: p1.clone(), json: "{\"run\":2}" })
         assert begin_live_manifest_persist(b, 2, 1, p1) == .Some("{\"run\":2}")
         assert !end_live_manifest(b, 2, 1)
+
+        // Transient Windows sharing/lock/delete-pending classification and requeue.
+        assert is_transient_manifest_err("windows", .Io { code: 32 })
+        assert is_transient_manifest_err("windows", .Io { code: 33 })
+        assert is_transient_manifest_err("windows", .Io { code: 303 })
+        assert !is_transient_manifest_err("windows", .PermissionDenied)
+        assert !is_transient_manifest_err("linux", .Io { code: 32 })
+        assert manifest_err_code(.Io { code: 32 }) == 32
+        assert manifest_err_code(.NoSpace) == -5
+
+        assert begin_live_manifest_sizes(b, 3, 1)
+        let r_item = ManifestUpdate { run: 3, session: "", take: 1, path: p1.clone(), json: "{\"v\":1}" }
+        assert end_or_requeue_live_manifest(b, r_item) == (false, true, false)
+        assert !manifest_in_flight(b, 3, 1)
+        assert begin_live_manifest_persist(b, 3, 1, p1) == .Some("{\"v\":1}")
+        // A newer queued update supersedes the failed one instead of being overwritten.
+        assert queue_manifest_update(b, ManifestUpdate { run: 3, session: "s1", take: 1, path: p1.clone(), json: "{\"v\":2}" })
+        assert end_or_requeue_live_manifest(b, r_item) == (false, false, true)
+        assert begin_live_manifest_persist(b, 3, 1, p1) == .Some("{\"v\":2}")
+        // A take sealed mid-write is never re-queued.
+        assert seal_manifest_key(b, 3, 1)
+        assert end_or_requeue_live_manifest(b, r_item) == (true, false, false)
+        assert begin_live_manifest_persist(b, 3, 1, p1).is_none()
     }
 }
 
