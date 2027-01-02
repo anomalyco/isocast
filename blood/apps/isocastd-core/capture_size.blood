@@ -7,6 +7,13 @@ namespace isocastd_core
 // H.264 Level 5.2 ceiling: 4096 px per side and 36,864 macroblocks (4096x2304).
 priv const H264_MAX_DIM: u32 = 4096
 priv const H264_MAX_MBS: u64 = 36864
+priv const ISO_MIN_DIM: u32 = 16
+// Floor for automatically derived ISO sizes of media, image, slideshow, and
+// network inputs (leaving captures, test patterns, explicit sizes, and the
+// canvas fallback at ISO_MIN_DIM = 16). Ordinary hardware encoders require
+// more than 16 (e.g. NVENC H.264 145x49, HEVC 129x33; AMF/QSV/VA-API/MF HEVC
+// 128x128); 160 is macroblock-aligned (10 * 16) and accepted across all of them.
+priv const AUTO_MEDIA_ISO_MIN_DIM: u32 = 160
 priv const ISO_MAX_DIM: u32 = 8192
 
 @derive(Copy, std.Eq)
@@ -34,8 +41,8 @@ priv fn encoder_iso_limits(setup: isocast.proto.Setup, enc_caps: codec.Capabilit
     if enc_caps.max_height > 0 { lim.max_h = std.num.min(lim.max_h, enc_caps.max_height) }
     if gpu_caps.max_width > 0 { lim.max_w = std.num.min(lim.max_w, gpu_caps.max_width) }
     if gpu_caps.max_height > 0 { lim.max_h = std.num.min(lim.max_h, gpu_caps.max_height) }
-    lim.max_w = std.num.max(16u32, lim.max_w & 0xffff_fffeu32)
-    lim.max_h = std.num.max(16u32, lim.max_h & 0xffff_fffeu32)
+    lim.max_w = std.num.max(ISO_MIN_DIM, lim.max_w & 0xffff_fffeu32)
+    lim.max_h = std.num.max(ISO_MIN_DIM, lim.max_h & 0xffff_fffeu32)
     lim
 }
 
@@ -83,11 +90,19 @@ priv fn fit_even_box(w: u32, h: u32, min_dim: u32, lim: IsoLimits) -> (u32, u32)
 }
 
 priv fn even_iso_size(w: u32, h: u32) -> (u32, u32) {
-    fit_even_box(w, h, 16u32, IsoLimits {})
+    fit_even_box(w, h, ISO_MIN_DIM, IsoLimits {})
 }
 
 priv fn fit_iso_size(w: u32, h: u32, lim: IsoLimits) -> (u32, u32) {
-    fit_even_box(w, h, 16u32, lim)
+    fit_even_box(w, h, ISO_MIN_DIM, lim)
+}
+
+priv fn even_media_iso_size(w: u32, h: u32) -> (u32, u32) {
+    fit_even_box(w, h, AUTO_MEDIA_ISO_MIN_DIM, IsoLimits {})
+}
+
+priv fn fit_media_iso_size(w: u32, h: u32, lim: IsoLimits) -> (u32, u32) {
+    fit_even_box(w, h, AUTO_MEDIA_ISO_MIN_DIM, lim)
 }
 
 priv fn live_surface_size(id: str, live: Vec<LivePicture>, clips: Vec<Clip>) -> Option<(u32, u32)> {
@@ -335,18 +350,69 @@ priv fn is_capture_kind(kind: str) -> bool {
     kind == "display" || kind == "application" || kind == "camera" || kind == "window"
 }
 
+/// Non-capture source kinds whose ISO dimensions are derived automatically
+/// from their decoded picture when explicit `width` and `height` are omitted.
+priv fn is_auto_media_kind(kind: str) -> bool {
+    kind is "media" | "image" | "slideshow" | "srt" | "whip" | "rtmp" | "rtsp"
+}
+
+/// Source kinds whose ISO dimensions come from their decoded/captured picture
+/// when the setup omits explicit `width` and `height` (matching Rust).
+priv fn is_native_sized_kind(kind: str) -> bool {
+    is_capture_kind(kind) || is_auto_media_kind(kind)
+}
+
+priv fn fnv1a_64_str(seed: u64, s: str) -> u64 {
+    let h = seed
+    let bytes: [u8] = s
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(0x100000001b3u64) }
+    (h ^ 0xffu64).wrapping_mul(0x100000001b3u64)
+}
+
+/// Compact fingerprint of a `files` array so large slideshows/playlists never
+/// materialize a multi-megabyte signature string in `source_sigs`.
+priv fn files_sig_hash(row: std.json.Value) -> str {
+    let h = 0xcbf29ce484222325u64
+    let n = 0u64
+    if row.get_view("files") is .Some(v) && v is .List { items } {
+        n = items.len()
+        for i in 0..n {
+            if items.get(i).as_str() is .Some(s) { h = fnv1a_64_str(h, s) }
+        }
+    }
+    "$n:$h"
+}
+
 priv fn capture_source_sig(setup: isocast.proto.Setup, id: str) -> Option<str> {
     let row = find_raw_source(setup.raw, id) ?? return .None
     let kind = isocast.proto.text(row, "kind", "")
-    if !is_capture_kind(kind) { return .None }
-    let dev = isocast.proto.text(row, "device", "")
-    let disp = isocast.proto.text(row, "display", "")
-    let app = isocast.proto.text(row, "app", "")
-    let title = isocast.proto.text(row, "title", "")
+    if !is_native_sized_kind(kind) { return .None }
     let w = isocast.proto.get(row, "width").encode()
     let h = isocast.proto.get(row, "height").encode()
     let fps = isocast.proto.get(row, "fps").encode()
-    .Some("$kind|$dev|$disp|$app|$title|$w|$h|$fps")
+    if is_capture_kind(kind) {
+        let dev = isocast.proto.text(row, "device", "")
+        let disp = isocast.proto.text(row, "display", "")
+        let app = isocast.proto.text(row, "app", "")
+        let title = isocast.proto.text(row, "title", "")
+        return .Some("$kind|$dev|$disp|$app|$title|$w|$h|$fps")
+    }
+    if kind == "media" {
+        return .Some("$kind|${files_sig_hash(row)}|$w|$h|$fps")
+    }
+    if kind == "image" {
+        let path = isocast.proto.text(row, "path", "")
+        return .Some("$kind|$path|$w|$h")
+    }
+    if kind == "slideshow" {
+        let shuf = if isocast.proto.flag(row, "shuffle", false) { "1" } else { "0" }
+        return .Some("$kind|${files_sig_hash(row)}|$shuf|$w|$h")
+    }
+    let url_h = fnv1a_64_str(0xcbf29ce484222325u64, isocast.proto.text(row, "url", ""))
+    let mode = isocast.proto.text(row, "mode", "")
+    let bind = isocast.proto.text(row, "bind", "")
+    let port = isocast.proto.get(row, "port").encode()
+    .Some("$kind|$url_h|$mode|$bind|$port|$w|$h|$fps")
 }
 
 priv fn note_server_source_size(mut s: Server, id: str, width: u32, height: u32) {
@@ -393,12 +459,12 @@ priv fn predict_source_iso_size(
     os: str,
 ) -> (u32, u32) {
     let lim = codec_iso_limits(setup)
-    if is_capture_kind(src.kind) {
+    if is_native_sized_kind(src.kind) {
         if raw_source_has_explicit_size(setup, src.id) {
             return fit_iso_size(src.width, src.height, lim)
         }
         if live_sizes.get_cloned(src.id) is .Some((lw, lh)) && lw > 0 && lh > 0 {
-            return fit_iso_size(lw, lh, lim)
+            return if is_auto_media_kind(src.kind) { fit_media_iso_size(lw, lh, lim) } else { fit_iso_size(lw, lh, lim) }
         }
     }
     if src.kind == "display" || src.kind == "application" {
@@ -516,6 +582,33 @@ priv fn record_source_size(b: Bridge, id: str, width: u32, height: u32) needs { 
     source_size_notice(b, id, ew, eh)
 }
 
+priv fn record_media_source_size_if_changed(b: Bridge, id: str, width: u32, height: u32) needs { reactor.Reactor } {
+    let (ew, eh) = even_media_iso_size(width, height)
+    let changed = b.source_sizes.with { mut m =>
+        if m.get_cloned(id) == .Some((ew, eh)) { false }
+        else { let _ = m.insert(id.clone(), (ew, eh)); true }
+    }
+    if changed { source_size_notice(b, id, ew, eh) }
+}
+
+/// Drop cached `b.source_sizes` entries whose source was removed, changed kind,
+/// retargeted (e.g. different `files`, `path`, or `url`), or resized explicitly.
+priv fn prune_bridge_source_sizes(b: Bridge, before: isocast.proto.Setup, after: isocast.proto.Setup) {
+    let keys: Vec<str> = b.source_sizes.with { m => [k.clone() for (k, _) in m.entries_cloned()] }
+    if keys.is_empty() { return }
+    let drop_ids: Vec<str> = []
+    for id in keys {
+        let next_sig = capture_source_sig(after, id)
+        if next_sig.is_none() || next_sig != capture_source_sig(before, id) {
+            drop_ids.push(id.clone())
+        }
+    }
+    if drop_ids.is_empty() { return }
+    b.source_sizes.with { mut m =>
+        for id in drop_ids { let _ = m.remove(id) }
+    }
+}
+
 /// Remove and dispose `encs[e_idx]` first (freeing its surface bank and encoder
 /// session before opening a replacement), keeping trailing elements in `tail`
 /// in reverse order so `restore_encoder_slot` restores exact `encs` order.
@@ -561,7 +654,7 @@ priv fn open_iso_with_fallback(
     dispatch(b, mut route)?
     set_windows_encoder_role(!view.source.is_empty())
     match try encoder_at(cfg, sid, bank, true, software) {
-        .Ok(enc) => return move enc,
+        .Ok(enc) => { view.rejected_w = 0; view.rejected_h = 0; return move enc },
         .Err(err) => {
             if view.source.is_empty() || (fallback.0 == want_w && fallback.1 == want_h) {
                 fail err
@@ -571,6 +664,8 @@ priv fn open_iso_with_fallback(
             warning_notice(b, "${view.source}: ISO encoder rejected ${want_w}x${want_h} (${err.message}); using ${fallback.0}x${fallback.1}")
         },
     }
+    view.rejected_w = want_w
+    view.rejected_h = want_h
     view.width = fallback.0
     view.height = fallback.1
     let fb_cfg = extra_config(setup, view, rate)?
@@ -685,6 +780,7 @@ priv fn sync_iso_encoders_for_take(
         let (ew, eh) = fit_iso_size(sw, sh, lim)
         for vi in 0..views.len() {
             if !views[vi].stream && !views[vi].monitor && views[vi].source == f.spec.id {
+                if views[vi].rejected_w == ew && views[vi].rejected_h == eh { continue }
                 if raw_w > 0 && raw_h > 0 && (ew != raw_w || eh != raw_h) && (views[vi].width != ew || views[vi].height != eh) {
                     warning_notice(b, "${f.spec.id}: ISO scaled from ${sw}x${sh} to ${ew}x${eh} to fit encoder limits")
                 }
@@ -714,6 +810,130 @@ priv fn iso_capture_ready(feeds: Vec<VideoFeed>, views: Vec<View>, now: u64, wai
     }
     if !any_pending { return true }
     now.saturating_sub(wait_since) >= 2 * mediatime.TICKS_PER_SEC
+}
+
+/// Propagate decoded sizes for unsized `media`, `image`, `slideshow`, and
+/// network ingest sources to Bridge/Server without reopening encoders.
+/// `media` keeps its first observed video entry's size across a mixed-size
+/// playlist, matching Rust's `infos.iter().find_map(|info| info.video)`.
+priv fn report_live_media_sizes(
+    b: Bridge,
+    setup: isocast.proto.Setup,
+    mut clips: Vec<Clip>,
+    pic_bank: PictureBank,
+    external: External,
+) needs { reactor.Reactor } {
+    for c in mut clips {
+        if c.id.is_empty() || c.inline_image || c.chat || c.text_layer || c.bank_pic || c.image ||
+            c.filter_asset.is_some() || c.offline || c.sound_only { continue }
+        if raw_source_has_explicit_size(setup, c.id) { continue }
+        if c.reported_w > 0 && c.reported_h > 0 {
+            // Re-populate b.source_sizes if explicit width/height was toggled on and off.
+            record_media_source_size_if_changed(b, c.id, c.reported_w, c.reported_h)
+            continue
+        }
+        let .Some(surf) = c.frame else { continue }
+        if surf.width == 0 || surf.height == 0 { continue }
+        let (ew, eh) = even_media_iso_size(surf.width, surf.height)
+        c.reported_w = ew
+        c.reported_h = eh
+        record_source_size(b, c.id, ew, eh)
+    }
+    for ps in pic_bank.slots {
+        if ps.id.is_empty() || ps.inline_image || !ps.ready || ps.failed || ps.width == 0 || ps.height == 0 { continue }
+        if raw_source_has_explicit_size(setup, ps.id) { continue }
+        record_media_source_size_if_changed(b, ps.id, ps.width, ps.height)
+    }
+    for v in external.inputs {
+        if v.id.is_empty() { continue }
+        let .Some(pic) = v.last else { continue }
+        if pic.width == 0 || pic.height == 0 { continue }
+        if raw_source_has_explicit_size(setup, v.id) { continue }
+        record_media_source_size_if_changed(b, v.id, pic.width, pic.height)
+    }
+}
+
+/// At take start, resize unsized non-capture native-sized ISO encoders
+/// (`media`, `image`, `slideshow`, and already-delivering network inputs) to
+/// their observed decoded dimensions fitted proportionally to `lim`.
+priv fn sync_noncapture_iso_encoders_for_take(
+    b: Bridge,
+    mut warnings: RenderWarnings,
+    mut gpu: compositor.Engine,
+    caps: compositor.BackendCaps,
+    lim: IsoLimits,
+    mut route: Router,
+    mut encs: Vec<Encoder>,
+    mut views: Vec<View>,
+    setup: isocast.proto.Setup,
+    mut clips: Vec<Clip>,
+    pic_bank: PictureBank,
+    external: External,
+    rate: mediatime.Rate,
+    software: bool,
+    step: i64,
+    epoch: u64,
+) needs { Host, compositor.Compositor, codec.VideoEncoder, Codecs, Surfaces, reactor.Reactor } fails { Fault } {
+    report_live_media_sizes(b, setup, mut clips, pic_bank, external)
+    for vi in 0..views.len() {
+        if views[vi].stream || views[vi].monitor || views[vi].source.is_empty() { continue }
+        let sid = views[vi].source.clone()
+        let .Some(src) = (setup.sources.find { s => s.id == sid }) else { continue }
+        if is_capture_kind(src.kind) || !is_native_sized_kind(src.kind) { continue }
+        if raw_source_has_explicit_size(setup, sid) { continue }
+        let .Some((sw, sh)) = (b.source_sizes.with { m => m.get_cloned(sid) }) else { continue }
+        if sw == 0 || sh == 0 { continue }
+        let (raw_w, raw_h) = (sw & 0xffff_fffeu32, sh & 0xffff_fffeu32)
+        let (ew, eh) = fit_media_iso_size(sw, sh, lim)
+        if views[vi].rejected_w == ew && views[vi].rejected_h == eh { continue }
+        if raw_w > 0 && raw_h > 0 && (ew != raw_w || eh != raw_h) && (views[vi].width != ew || views[vi].height != eh) {
+            warning_notice(b, "$sid: ISO scaled from ${sw}x${sh} to ${ew}x${eh} to fit encoder limits")
+        }
+        if views[vi].width != ew || views[vi].height != eh {
+            reopen_iso_encoder(b, mut warnings, mut gpu, caps, mut route, mut encs, mut views,
+                vi, ew, eh, setup, rate, software, step, epoch)?
+        }
+    }
+}
+
+/// Bounded cold-start wait (2 s, matching `iso_capture_ready`) so unsized
+/// `media`, `image`, and `slideshow` ISO sources can deliver their first
+/// decoded size before `Write.Begin` freezes the take manifest and headers.
+/// Never waits on explicit sizes, already-known sizes, audio-only/broken clips,
+/// failed pictures, or network inputs with no publisher frame yet.
+priv fn iso_media_ready(
+    setup: isocast.proto.Setup,
+    clips: Vec<Clip>,
+    pic_bank: PictureBank,
+    views: Vec<View>,
+    now: u64,
+    wait_since: u64,
+) -> bool {
+    if now.saturating_sub(wait_since) >= 2 * mediatime.TICKS_PER_SEC { return true }
+    for v in views {
+        if v.stream || v.monitor || v.source.is_empty() { continue }
+        let .Some(src) = (setup.sources.find { s => s.id == v.source }) else { continue }
+        if !(src.kind is "media" | "image" | "slideshow") { continue }
+        if raw_source_has_explicit_size(setup, src.id) { continue }
+        if src.kind == "media" {
+            if find_raw_source(setup.raw, src.id) is .Some(row) && is_audio_only_source(row) { continue }
+            for c in clips {
+                if c.id != src.id || c.inline_image || c.chat || c.text_layer || c.bank_pic || c.image || c.filter_asset.is_some() { continue }
+                if c.offline || c.sound_only || (c.reported_w > 0 && c.reported_h > 0) { break }
+                if c.frame is .Some(surf) && surf.width > 0 && surf.height > 0 { break }
+                if c.opening { return false }
+                if c.playlist is .Some(pl) && pl.active_opened && pl.active_has_video && !pl.finished { return false }
+                break
+            }
+        } else {
+            for ps in pic_bank.slots {
+                if ps.id != src.id || ps.inline_image { continue }
+                if !ps.ready && !ps.failed && (ps.in_flight || ps.needs_send) { return false }
+                break
+            }
+        }
+    }
+    true
 }
 
 /// Render `scene` to `outputs`, preserving aspect ratio with letterboxing for
@@ -1096,5 +1316,140 @@ test "reopening an encoder on the same sink bank resets passthrough alias banks"
         sync_iso_encoders_for_take(b, mut warnings, mut gpu, opts.caps, codec_iso_limits(setup),
             mut route, mut encs, mut views, mut feeds, setup, rate, true, 1, 1)?
         assert views[0].width == 640 && views[0].height == 480
+    }
+}
+
+test "native ISO sizing covers media playlists, images, slideshows, network inputs, and bounded wait" {
+    let raw = r##"{"version":1,"name":"m","canvas":{"width":3840,"height":2160,"fps":60},"recording":{"folder":"/r","program":{"encoder":{"codec":"hevc"}},"iso":{"enabled":true,"sources":["vid","exp","aud","img","sl","net"]}},"sources":[{"id":"vid","kind":"media","files":["/a.mp4","/b.mp4"]},{"id":"exp","kind":"media","files":["/a.mp4"],"width":640,"height":360},{"id":"aud","kind":"media","files":["/m.wav"]},{"id":"img","kind":"image","path":"/p.png"},{"id":"sl","kind":"slideshow","files":["/1.png","/2.png"]},{"id":"net","kind":"srt","url":"srt://127.0.0.1:9000?mode=listener"}],"scenes":[{"id":"s","items":[]}]}"##
+    let setup = isocast.proto.parse_setup(raw)?
+    let live = std.BTreeMap.new<str, (u32, u32)>()
+    let _ = live.insert("vid", (1919u32, 1079u32))
+    let _ = live.insert("exp", (1920u32, 1080u32))
+    let _ = live.insert("img", (15u32, 9u32))
+    let _ = live.insert("sl", (800u32, 600u32))
+    let _ = live.insert("net", (1280u32, 720u32))
+    // Auto-derived media/image/slideshow/network sizes round down to even and clamp to >= 160;
+    // shared ISO_MIN_DIM stays 16 for captures, test patterns, explicit sizes, and canvas fallback.
+    assert even_iso_size(15, 9) == (16u32, 16u32)
+    assert even_iso_size(201, 101) == (200u32, 100u32)
+    assert even_media_iso_size(15, 9) == (160u32, 160u32)
+    assert even_media_iso_size(201, 101) == (200u32, 160u32)
+    assert predict_source_iso_size(setup, setup.sources[0], .Null, live, "linux") == (1918u32, 1078u32)
+    assert predict_source_iso_size(setup, setup.sources[1], .Null, live, "linux") == (640u32, 360u32)
+    assert predict_source_iso_size(setup, setup.sources[3], .Null, live, "linux") == (160u32, 160u32)
+    assert predict_source_iso_size(setup, setup.sources[4], .Null, live, "linux") == (800u32, 600u32)
+    assert predict_source_iso_size(setup, setup.sources[5], .Null, live, "linux") == (1280u32, 720u32)
+    let small_setup = isocast.proto.parse_setup(r##"{"version":1,"canvas":{"width":64,"height":64,"fps":30},"sources":[{"id":"cam","kind":"camera","device":"c0"},{"id":"win","kind":"window","app":"a"},{"id":"tp","kind":"test_pattern","width":64,"height":64},{"id":"me","kind":"media","files":["/a.mp4"],"width":64,"height":64},{"id":"mu","kind":"media","files":["/a.mp4"]}],"scenes":[]}"##)?
+    let small_live = std.BTreeMap.new<str, (u32, u32)>()
+    let _ = small_live.insert("cam", (64u32, 64u32))
+    let _ = small_live.insert("win", (15u32, 9u32))
+    assert predict_source_iso_size(small_setup, small_setup.sources[0], .Null, small_live, "linux") == (64u32, 64u32)
+    assert predict_source_iso_size(small_setup, small_setup.sources[1], .Null, small_live, "linux") == (16u32, 16u32)
+    assert predict_source_iso_size(small_setup, small_setup.sources[2], .Null, small_live, "linux") == (64u32, 64u32)
+    assert predict_source_iso_size(small_setup, small_setup.sources[3], .Null, small_live, "linux") == (64u32, 64u32)
+    assert predict_source_iso_size(small_setup, small_setup.sources[4], .Null, small_live, "linux") == (64u32, 64u32)
+    // Capacity estimator matches explicit and observed live sizes (with the 160 floor on auto media).
+    assert est_iso_format(setup, .Null, live, "linux", "vid") == (1918u32, 1078u32, 60u32, false)
+    assert est_iso_format(setup, .Null, live, "linux", "img") == (160u32, 160u32, 60u32, false)
+    assert est_iso_format(small_setup, .Null, small_live, "linux", "me") == (64u32, 64u32, 30u32, false)
+    assert est_iso_format(setup, .Null, live, "linux", "exp") == (640u32, 360u32, 60u32, false)
+    assert est_iso_format(setup, .Null, live, "linux", "aud") == (3840u32, 2160u32, 60u32, true)
+
+    // Signature changes when media files, image path, slideshow shuffle, or srt url change.
+    let changed = isocast.proto.parse_setup(raw.replace("/b.mp4", "/c.mp4").replace("/p.png", "/q.png").replace("9000", "9001"))?
+    assert capture_source_sig(setup, "vid") != capture_source_sig(changed, "vid")
+    assert capture_source_sig(setup, "img") != capture_source_sig(changed, "img")
+    assert capture_source_sig(setup, "sl") == capture_source_sig(changed, "sl")
+    let net_sig = capture_source_sig(setup, "net") ?? ""
+    assert !net_sig.is_empty() && !net_sig.contains("127.0.0.1")
+    assert capture_source_sig(setup, "net") != capture_source_sig(changed, "net")
+    let rtmp_pull = isocast.proto.parse_setup(r##"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"r","kind":"rtmp","mode":"pull","url":"rtmp://127.0.0.1/live/a"}],"scenes":[]}"##)?
+    let rtmp_listen = isocast.proto.parse_setup(r##"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"r","kind":"rtmp","mode":"listen","url":"rtmp://127.0.0.1/live/a"}],"scenes":[]}"##)?
+    assert capture_source_sig(rtmp_pull, "r") != capture_source_sig(rtmp_listen, "r")
+
+    provide { reactor.Reactor.Sim(reactor.Faults { capacity: 64, max_write: 64 }) } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cf = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cf)
+        let b = bridge(io.waker(), cf)?
+        defer release_bridge(move b)
+
+        let views: Vec<View> = [
+            View { source: "vid", width: 3840, height: 2160, fps: 60 },
+            View { source: "exp", width: 640, height: 360, fps: 60 },
+            View { source: "aud", width: 3840, height: 2160, fps: 60 },
+            View { source: "img", width: 3840, height: 2160, fps: 60 },
+            View { source: "net", width: 3840, height: 2160, fps: 60 },
+        ]
+        let pb = PictureBank {}
+        let ext = External {}
+        // Simulate server.blood's cold-start pre-seed of predicted canvas-sized manifest ISOs.
+        b.source_sizes.with { mut m => let _ = m.insert("vid", (3840u32, 2160u32)) }
+        // Opening video media blocks until frame or 2 s deadline; audio-only, explicit, and offline do not.
+        let clips: Vec<Clip> = [
+            Clip { id: "vid", restart: true, audio: false, sound_only: false, opening: true },
+            Clip { id: "aud", restart: false, audio: true, sound_only: false, opening: true },
+        ]
+        assert !iso_media_ready(setup, clips, pb, views, 100, 100)
+        assert iso_media_ready(setup, clips, pb, views, 100 + 2 * mediatime.TICKS_PER_SEC, 100)
+        clips[0].opening = false
+        clips[0].offline = true
+        assert iso_media_ready(setup, clips, pb, views, 100, 100)
+        clips[0].offline = false
+        clips[0].sound_only = true
+        assert iso_media_ready(setup, clips, pb, views, 100, 100)
+        clips[0].sound_only = false
+        clips[0].playlist = .Some(PlaylistState { active_opened: true, active_has_video: true, finished: false })
+        assert !iso_media_ready(setup, clips, pb, views, 100, 100)
+        clips[0].playlist = .Some(PlaylistState { active_opened: true, active_has_video: true, finished: true })
+        assert iso_media_ready(setup, clips, pb, views, 100, 100)
+        clips[0].playlist = .None
+
+        // In-flight image blocks; failed image does not.
+        pb.slots.push(PictureSlot { id: "img", in_flight: true })
+        assert !iso_media_ready(setup, clips, pb, views, 100, 100)
+        pb.slots[0].in_flight = false
+        pb.slots[0].failed = true
+        assert iso_media_ready(setup, clips, pb, views, 100, 100)
+
+        // Mixed-size playlist keeps the first video entry's size; explicit size is not recorded.
+        let s0 = frame.SurfaceDesc {
+            width: 1920, height: 1080, format: .Bgra8, color: frame.ColorInfo.bt709(),
+            token: frame.Token.new(19000, 0, 1), pts: 0, duration: 1, epoch: 1,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+        }
+        clips[0].sound_only = false
+        clips[0].frame = .Some(s0.clone())
+        clips.push(Clip { id: "exp", restart: true, audio: false, sound_only: false, frame: .Some(frame.SurfaceDesc { width: 1280, height: 720, ..s0.clone() }) })
+        pb.slots[0].failed = false
+        pb.slots[0].ready = true
+        pb.slots[0].width = 301
+        pb.slots[0].height = 201
+        ext.inputs.push(IngressPicture { id: "net", stream: 0, last: .Some(frame.SurfaceDesc { width: 1280, height: 720, ..s0.clone() }) })
+        report_live_media_sizes(b, setup, mut clips, pb, ext)
+        assert (b.source_sizes.with { m => m.get_cloned("vid") }) == .Some((1920u32, 1080u32))
+        assert (b.source_sizes.with { m => m.get_cloned("exp") }).is_none()
+        assert (b.source_sizes.with { m => m.get_cloned("img") }) == .Some((300u32, 200u32))
+        assert (b.source_sizes.with { m => m.get_cloned("net") }) == .Some((1280u32, 720u32))
+
+        // Advancing playlist to a larger second entry keeps 1920x1080; network input updates.
+        clips[0].frame = .Some(frame.SurfaceDesc { width: 3840, height: 2160, ..s0.clone() })
+        ext.inputs[0].last = .Some(frame.SurfaceDesc { width: 640, height: 360, ..s0.clone() })
+        report_live_media_sizes(b, setup, mut clips, pb, ext)
+        assert (b.source_sizes.with { m => m.get_cloned("vid") }) == .Some((1920u32, 1080u32))
+        assert (b.source_sizes.with { m => m.get_cloned("net") }) == .Some((640u32, 360u32))
+
+        // Retargeting drops changed entries from b.source_sizes while keeping unchanged ones.
+        b.source_sizes.with { mut m => let _ = m.insert("sl", (800u32, 600u32)) }
+        prune_bridge_source_sizes(b, setup, changed)
+        assert (b.source_sizes.with { m => m.get_cloned("vid") }).is_none()
+        assert (b.source_sizes.with { m => m.get_cloned("img") }).is_none()
+        assert (b.source_sizes.with { m => m.get_cloned("net") }).is_none()
+        assert (b.source_sizes.with { m => m.get_cloned("sl") }) == .Some((800u32, 600u32))
+
+        // Toggling explicit width/height on (pruned) and back off restores the first playlist entry size.
+        report_live_media_sizes(b, setup, mut clips, pb, ext)
+        assert (b.source_sizes.with { m => m.get_cloned("vid") }) == .Some((1920u32, 1080u32))
     }
 }

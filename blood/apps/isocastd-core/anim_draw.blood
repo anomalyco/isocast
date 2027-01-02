@@ -3214,3 +3214,109 @@ test "isolated covered extra-canvas snapshot preserves plain-group keyframe and 
         assert blk.layers.is_empty()
     }
 }
+
+test "node paths escape delimiters, ignore empty canvas keys and skip ambiguous exit ghosts" {
+    assert escape_path_seg("plain") == "plain"
+    assert escape_path_seg("outer/window") == "outer~1window"
+    assert escape_path_seg("outer~1window") == "outer~01window"
+    assert escape_path_seg("a:b") == "a~2b"
+    assert escape_path_seg("#0") == "~30"
+    assert with_canvas_prefix(make_canvas_prefix("a"), "b/c") != "${escape_path_seg("a:b")}/c"
+
+    let ec_setup = isocast.proto.parse_setup(r##"{
+        "canvas":{"width":320,"height":180,"fps":30},
+        "sources":[{"id":"art","kind":"color","color":"#0000ff"}],
+        "scenes":[{"id":"main",
+            "items":[{"id":"pic","source":"art","visible":false,"rect":{"x":0,"y":0,"width":10,"height":10}}],
+            "canvases":{
+                "":{"items":[{"id":"pic","source":"art","visible":true,"rect":{"x":0,"y":0,"width":10,"height":10}}]},
+                "main":{"items":[{"id":"pic","source":"art","visible":true,"rect":{"x":0,"y":0,"width":10,"height":10}}]}
+            }
+        }]
+    }"##)?
+    let ec_shown = collect_shown_map(ec_setup, 100, std.BTreeMap.new<str, i64>())
+    assert !ec_shown.contains("main/pic") && !ec_shown.contains("main:main/pic")
+
+    let mock = std.sync.Shared.new_mutex(MockTransState {})
+    defer std.sync.Shared.release_mutex(move mock)
+    let sim = compositor.SimOptions.default()
+    let caps = sim.caps
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), compositor.Compositor.Sim(sim), typeset.Typeset.Sim } {
+        let gpu = compositor.Compositor.open(compositor.Config.default())?
+        defer compositor.Compositor.close(move gpu)
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
+        defer release_offscreen_pool(mut off, mut gpu)
+        let screen = StandIn {}
+
+        // A top-level item with `/` in its id does not match a nested parent path.
+        let a_on = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"art","kind":"color","color":"#0000ff"}],
+            "scenes":[{"id":"main","items":[
+                {"id":"outer/window","rect":{"x":160,"y":0,"width":160,"height":180}},
+                {"id":"outer","layout":{"position":"absolute","left":0,"top":0,"width":320,"height":180},
+                 "children":[{"id":"window","layout":{"position":"absolute","left":0,"top":0,"width":160,"height":180,"overflow":"hidden"},
+                              "children":[{"id":"pic","source":"art","rect":{"x":0,"y":0,"width":320,"height":180},
+                                           "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}]}]}
+            ]}]
+        }"##)?
+        let a_off = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"art","kind":"color","color":"#0000ff"}],
+            "scenes":[{"id":"main","items":[
+                {"id":"outer/window","rect":{"x":160,"y":0,"width":160,"height":180}},
+                {"id":"outer","layout":{"position":"absolute","left":0,"top":0,"width":320,"height":180},
+                 "children":[{"id":"window","layout":{"position":"absolute","left":0,"top":0,"width":160,"height":180,"overflow":"hidden"},
+                              "children":[{"id":"pic","source":"art","visible":false,"rect":{"x":0,"y":0,"width":320,"height":180},
+                                           "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}]}]}
+            ]}]
+        }"##)?
+        let lc1 = LayoutCache {}
+        lc1.anim.has_epoch = true; lc1.anim.privacy_epoch = 1; lc1.anim.shown_version = 1; lc1.anim.initialized = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lc1,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 0, anim_on_air_ns: .Some(0i64) },
+            a_on, Demand { version: 1, scene: 0, epoch: 1, running: true }, 0,
+            View { width: 320, height: 180 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        lc1.anim.prev_version = 1; lc1.anim.shown_version = 2; lc1.anim.version_changed_ns = 1000 * NS_PER_MS; lc1.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let mid1 = compose_resolved(mut gpu, caps, mut off, mut lc1,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 1500 * NS_PER_MS, anim_on_air_ns: .Some(0i64) },
+            a_off, Demand { version: 2, scene: 0, epoch: 1, running: true }, 45,
+            View { width: 320, height: 180, time_ns: 1500 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid1.layers.len() == 1
+        assert mid1.layers[0].dst_rect.x.abs() < 1e-3
+        assert mid1.layers[0].clip.is_some()
+
+        // Duplicate sibling keys skip capturing an ambiguous exit ghost.
+        let d_on = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"art","kind":"color","color":"#0000ff"}],
+            "scenes":[{"id":"main","items":[
+                {"id":"dup","source":"art","rect":{"x":0,"y":0,"width":80,"height":80},
+                 "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}},
+                {"id":"dup","source":"art","rect":{"x":160,"y":0,"width":80,"height":80},
+                 "exit":{"keyframes":"fade-out","duration_ms":1000,"easing":"linear"}}
+            ]}]
+        }"##)?
+        let d_off = isocast.proto.parse_setup(r##"{
+            "canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"art","kind":"color","color":"#0000ff"}],
+            "scenes":[{"id":"main","items":[]}]
+        }"##)?
+        let lc2 = LayoutCache {}
+        lc2.anim.has_epoch = true; lc2.anim.privacy_epoch = 1; lc2.anim.shown_version = 1; lc2.anim.initialized = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let _ = compose_resolved(mut gpu, caps, mut off, mut lc2,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 0, anim_on_air_ns: .Some(0i64) },
+            d_on, Demand { version: 1, scene: 0, epoch: 1, running: true }, 0,
+            View { width: 320, height: 180 }, [], [], .None, mut screen, .None, false, .Live, 64)
+        lc2.anim.prev_version = 1; lc2.anim.shown_version = 2; lc2.anim.version_changed_ns = 1000 * NS_PER_MS; lc2.anim.has_version_changed = true
+        offscreen_begin_tick(mut off, mut gpu, 1, false)
+        let mid2 = compose_resolved(mut gpu, caps, mut off, mut lc2,
+            LayoutCtx { domain: .Live, anim_still: false, anim_now_ns: 1500 * NS_PER_MS, anim_on_air_ns: .Some(0i64) },
+            d_off, Demand { version: 2, scene: 0, epoch: 1, running: true }, 45,
+            View { width: 320, height: 180, time_ns: 1500 * NS_PER_MS }, [], [], .None, mut screen, .None, false, .Live, 64)
+        assert mid2.layers.is_empty()
+    }
+}
