@@ -67,10 +67,14 @@ priv struct RecentPress {
     paired: bool,
 }
 
+@derive(Copy, std.Eq)
+priv enum PressOutcome { New(u64), Paired(u64), Ignore }
+
 priv struct Presses {
     down: Vec<DownEntry> = [],
     active: Vec<u64> = [],
     recent: Vec<RecentPress> = [],
+    released_pairs: Vec<DownEntry> = [],
     next: u64 = 0,
     generation: u64 = 0,
 }
@@ -99,9 +103,13 @@ priv struct GlobalHotkeysState {
 
 priv fn bounded_hotkey_text(text: str, max: u64) -> str {
     if text.len() <= max { return text.clone() }
-    if max <= 3 { return text[0..max].clone() }
+    if max <= 3 {
+        let end = max
+        while end > 0 && !text.is_char_boundary(end) { end -= 1 }
+        return text[0..end].clone()
+    }
     let end = max - 3
-    while end > 0 && (text.byte(end) & 0xc0u8) == 0x80u8 { end -= 1 }
+    while end > 0 && !text.is_char_boundary(end) { end -= 1 }
     "${text[0..end]}..."
 }
 
@@ -201,14 +209,16 @@ priv fn linux_portal_trigger(mods: u32, key: str) -> str {
 
 // Match the two delivery paths (global + focused) within 100 ms, never two
 // intentional presses on the same path.
-priv fn presses_press(mut p: Presses, token: PressToken, at_ms: u64) -> Option<u64> {
+priv fn presses_press_kind(mut p: Presses, token: PressToken, at_ms: u64) -> PressOutcome {
     if p.generation != token.generation {
         p.down.clear()
         p.active.clear()
         p.recent.clear()
+        p.released_pairs.clear()
         p.generation = token.generation
     }
-    if (p.down.any { e => e.token == token }) { return .None }
+    if (p.down.any { e => e.token == token }) { return .Ignore }
+    p.released_pairs.retain { e => e.token != token }
     p.recent.retain { r => at_ms.saturating_sub(r.at_ms) <= HOTKEY_DEDUPE_MS }
     for i in 0..p.recent.len() {
         let prev = p.recent[i].clone()
@@ -216,7 +226,7 @@ priv fn presses_press(mut p: Presses, token: PressToken, at_ms: u64) -> Option<u
             prev.token.binding == token.binding && prev.token.source != token.source {
             p.recent[i].paired = true
             p.down.push(DownEntry { token: token.clone(), id: prev.id })
-            return .None
+            return .Paired(prev.id)
         }
     }
     p.next += 1
@@ -227,16 +237,39 @@ priv fn presses_press(mut p: Presses, token: PressToken, at_ms: u64) -> Option<u
     if p.recent.len() > HOTKEY_RECENT_MAX {
         let _ = p.recent.try_remove(0)
     }
-    .Some(id)
+    .New(id)
+}
+
+priv fn presses_press(mut p: Presses, token: PressToken, at_ms: u64) -> Option<u64> {
+    if presses_press_kind(mut p, token, at_ms) is .New(id) { .Some(id) } else { .None }
+}
+
+priv fn presses_release_kind(mut p: Presses, token: PressToken) -> PressOutcome {
+    let .Some(idx) = (p.down.find_index { e => e.token == token }) else {
+        if (p.released_pairs.find_index { e => e.token == token }) is .Some(ri) {
+            let id = p.released_pairs[ri].id
+            let _ = p.released_pairs.try_remove(ri)
+            return .Paired(id)
+        }
+        return .Ignore
+    }
+    let id = p.down[idx].id
+    for e in p.down {
+        if e.id == id && e.token != token {
+            p.released_pairs.push(e.clone())
+            if p.released_pairs.len() > HOTKEY_RECENT_MAX {
+                let _ = p.released_pairs.try_remove(0)
+            }
+        }
+    }
+    p.down.retain { e => e.id != id }
+    let .Some(ai) = (p.active.find_index { a => a == id }) else { return .Paired(id) }
+    let _ = p.active.try_remove(ai)
+    .New(id)
 }
 
 priv fn presses_release(mut p: Presses, token: PressToken) -> Option<u64> {
-    let .Some(idx) = (p.down.find_index { e => e.token == token }) else { return .None }
-    let id = p.down[idx].id
-    p.down.retain { e => e.id != id }
-    let .Some(ai) = (p.active.find_index { a => a == id }) else { return .None }
-    let _ = p.active.try_remove(ai)
-    .Some(id)
+    if presses_release_kind(mut p, token) is .New(id) { .Some(id) } else { .None }
 }
 
 priv fn presses_disconnect(mut p: Presses, owner: u64) -> Vec<u64> {
@@ -262,12 +295,14 @@ priv fn presses_cancel(mut p: Presses, token: PressToken, stroke_id: u64) {
     p.down.retain { e => e.id != stroke_id && e.token != token }
     p.active.retain { a => a != stroke_id }
     p.recent.retain { r => r.id != stroke_id }
+    p.released_pairs.retain { e => e.id != stroke_id && e.token != token }
 }
 
 priv fn presses_clear(mut p: Presses, next_gen: u64) {
     p.down.clear()
     p.active.clear()
     p.recent.clear()
+    p.released_pairs.clear()
     p.generation = next_gen
 }
 
@@ -529,27 +564,25 @@ priv fn source_has_ptt_binding(s: Server, source_id: str) -> bool {
 // without mutating s.ctl.setup or persisting anything to disk.
 priv fn apply_hotkey_holds(mut s: Server) {
     if s.hotkeys.holds.is_empty() { return }
-    let raw = isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources"))
-    let keys = sidechains(raw, wasm_keys(wasm_specs(s.ctl.setup, s.extensions)))
+    let specs = wasm_specs(s.ctl.setup, s.extensions)
     let k = 0u64
     for i in 0..s.ctl.setup.sources.len() {
         let src = s.ctl.setup.sources[i]
         if !sound_kind(src.kind) { continue }
         if k >= s.demand.sounds.len() { break }
         if held_mute_for(s, src.id) is .Some(muted) && sound_matches(s.demand.sounds[k], src.id) {
-            let item = if i < raw.len() { raw[i].clone() } else { std.json.Value.Null }
-            let enabled = isocast.proto.flag(item, "enabled", true)
             let gain = std.f64.pow(10.0, std.num.clamp(src.gain_db, -120.0, 24.0) / 20.0).to_f32()
             s.demand.sounds[k].gain = if muted { 0.0f32 } else { gain }
-            s.demand.sounds[k].key = enabled && !s.ctl.cover.on && !muted && keys.contains(src.id)
         }
         k += 1
     }
+    resolve_audible_keys(mut s.demand, s.ctl.setup, specs, s.ctl.cover.on)
 }
 
 priv fn sync_hotkey_audio(mut s: Server) needs { Host } {
     sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
     apply_hotkey_holds(mut s)
+    record_mute_state(mut s)
     mic_watch(mut s, false)
 }
 
@@ -1226,10 +1259,14 @@ priv fn dispatch_focused_hotkey(
         }
         if stroke is .Some(sid) {
             let hold_id = "press:$sid"
-            match run_hotkey_action(mut s, mut io, id, peer, scope, caller, req.id, req.by, req.notification, line,
-                binding_id, action, args, .Focused, "release", hold_id)? {
-                .Deferred => return,
+            let saved_stroke = mute_begin_stroke(mut s.mutes, action, args, "release", sid, false)
+            let rel_out = try run_hotkey_action(mut s, mut io, id, peer, scope, caller, req.id, req.by, req.notification, line,
+                binding_id, action, args, .Focused, "release", hold_id)
+            mute_end_stroke(mut s.mutes, saved_stroke)
+            match rel_out? {
+                .Deferred => { mute_drop_stroke(mut s.mutes, sid, false); return },
                 .Failed(err) => {
+                    mute_drop_stroke(mut s.mutes, sid, false)
                     let scrubbed = isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) }
                     let formatted = format_hotkey_error(binding_id, scrubbed.message)
                     emit_hotkey_fired(mut s, binding_id, action, .Focused, "release", .Some(formatted))
@@ -1260,17 +1297,22 @@ priv fn dispatch_focused_hotkey(
         return
     }
     let hold_id = "press:$sid"
-    match run_hotkey_action(mut s, mut io, id, peer, scope, caller, req.id, req.by, req.notification, line,
-        binding_id, action, args, .Focused, "press", hold_id)? {
+    let saved_stroke = mute_begin_stroke(mut s.mutes, action, args, "press", sid, true)
+    let press_out = try run_hotkey_action(mut s, mut io, id, peer, scope, caller, req.id, req.by, req.notification, line,
+        binding_id, action, args, .Focused, "press", hold_id)
+    mute_end_stroke(mut s.mutes, saved_stroke)
+    match press_out? {
         .Deferred => {
             // Release the press and emit no event so the DNS replay runs the
             // action once instead of being dropped as a repeat.
+            mute_drop_stroke(mut s.mutes, sid, true)
             if urgent { presses_cancel(mut s.hotkeys.urgent_presses, token, sid) }
             else { presses_cancel(mut s.hotkeys.ordinary_presses, token, sid) }
             return
         },
         .Failed(err) => {
             // Failed press must not leave the chord stuck held.
+            mute_drop_stroke(mut s.mutes, sid, true)
             if urgent { let _ = presses_release(mut s.hotkeys.urgent_presses, token) }
             else { let _ = presses_release(mut s.hotkeys.ordinary_presses, token) }
             let scrubbed = isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) }
@@ -1291,7 +1333,7 @@ priv fn dispatch_focused_hotkey(
     }
 }
 
-priv fn dispatch_global_edge(mut s: Server, mut io: reactor.Loop, binding_id: str, edge_gen: u64, phase: str, urgent: bool)
+priv fn dispatch_global_edge(mut s: Server, mut io: reactor.Loop, binding_id: str, edge_gen: u64, phase: str, urgent: bool, at_ticks: i64)
     needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage }
     fails { Fault } {
     if edge_gen != s.hotkeys.generation { return }
@@ -1304,21 +1346,44 @@ priv fn dispatch_global_edge(mut s: Server, mut io: reactor.Loop, binding_id: st
     }
     let token = PressToken { generation: edge_gen, binding: binding_id.clone(), source: .Global, owner: 0 }
     let now_ms = Host.wall()
-    let stroke = if phase == "press" {
-        if urgent { presses_press(mut s.hotkeys.urgent_presses, token, now_ms) }
-        else { presses_press(mut s.hotkeys.ordinary_presses, token, now_ms) }
+    let kind = if phase == "press" {
+        if urgent { presses_press_kind(mut s.hotkeys.urgent_presses, token, now_ms) }
+        else { presses_press_kind(mut s.hotkeys.ordinary_presses, token, now_ms) }
     } else if phase == "release" {
-        let rel = if urgent { presses_release(mut s.hotkeys.urgent_presses, token) }
-        else { presses_release(mut s.hotkeys.ordinary_presses, token) }
-        if isocast.library.is_hold_action(action) { rel } else { Option<u64>.None }
+        let rel = if urgent { presses_release_kind(mut s.hotkeys.urgent_presses, token) }
+        else { presses_release_kind(mut s.hotkeys.ordinary_presses, token) }
+        if isocast.library.is_hold_action(action) { rel } else { PressOutcome.Ignore }
     } else {
-        Option<u64>.None
+        PressOutcome.Ignore
     }
-    let .Some(sid) = stroke else { return }
+    let sid = match kind {
+        .New(id) => id,
+        .Paired(id) => {
+            if at_ticks > 0 && is_mute_hotkey_action(action) {
+                reconcile_paired_mute_edge(mut s, id, phase == "press", at_ticks)
+            }
+            return
+        },
+        .Ignore => return,
+    }
     let hold_id = "press:$sid"
     let caller = isocast.proto.Caller.LocalPerson { by: "local" }
-    match run_hotkey_action(mut s, mut io, 0, 0, 0, caller, .Null, "", true, "",
-        binding_id, action, args, .Global, phase, hold_id)? {
+    let prev_tick = s.mutes.edge_tick
+    let prev_src = s.mutes.edge_source.clone()
+    let prev_mute = s.mutes.edge_is_mute
+    let target = isocast.proto.text(args, "source", "")
+    if at_ticks > 0 && !target.is_empty() &&
+        (isocast.library.is_hold_action(action) || action == "audio.mute" || action == "audio.unmute" || action == "audio.toggle") {
+        s.mutes.edge_tick = at_ticks
+        s.mutes.edge_source = target
+        s.mutes.edge_is_mute = hotkey_edge_is_mute(action, phase)
+    }
+    let outcome = try run_hotkey_action(mut s, mut io, 0, 0, 0, caller, .Null, "", true, "",
+        binding_id, action, args, .Global, phase, hold_id)
+    s.mutes.edge_tick = prev_tick
+    s.mutes.edge_source = prev_src
+    s.mutes.edge_is_mute = prev_mute
+    match outcome? {
         .Deferred => {
             if urgent { presses_cancel(mut s.hotkeys.urgent_presses, token, sid) }
             else { presses_cancel(mut s.hotkeys.ordinary_presses, token, sid) }
@@ -1340,6 +1405,14 @@ priv fn dispatch_global_edge(mut s: Server, mut io: reactor.Loop, binding_id: st
 }
 
 priv fn pump_hotkeys(mut s: Server, mut io: reactor.Loop)
+    needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage }
+    fails { Fault } {
+    let noop = mute_bus(false)
+    defer release_mute_bus(move noop)
+    pump_hotkeys_to(mut s, mut io, noop)?
+}
+
+priv fn pump_hotkeys_to(mut s: Server, mut io: reactor.Loop, mutes: MuteBus)
     needs { srt.Associations, Worker, secrets.Secrets, reactor.Reactor, Host, std.sys.Fs, mediaio.Storage }
     fails { Fault } {
     let raw = Host.os_rpc("hotkeys_poll", "{}")
@@ -1389,7 +1462,8 @@ priv fn pump_hotkeys(mut s: Server, mut io: reactor.Loop)
             let bid = isocast.proto.text(edge, "binding", "")
             let gen = isocast.proto.number(edge, "generation", 0)
             let phase = isocast.proto.text(edge, "phase", "")
-            dispatch_global_edge(mut s, mut io, bid, gen, phase, true)?
+            dispatch_global_edge(mut s, mut io, bid, gen, phase, true, hotkey_edge_tick(edge))?
+            publish_mutes_to(mutes, mut s)
         }
         if s.hotkeys.pending_cover_on {
             s.hotkeys.pending_cover_on = false
@@ -1403,13 +1477,15 @@ priv fn pump_hotkeys(mut s: Server, mut io: reactor.Loop)
     if overflow {
         presses_clear(mut s.hotkeys.ordinary_presses, s.hotkeys.generation)
         clear_hotkey_holds(mut s)
+        publish_mutes_to(mutes, mut s)
         emit_hotkey_warning(mut s, "hotkey input queue overflowed; pending actions cancelled and push keys released")
     } else {
         for edge in edges {
             let bid = isocast.proto.text(edge, "binding", "")
             let gen = isocast.proto.number(edge, "generation", 0)
             let phase = isocast.proto.text(edge, "phase", "")
-            dispatch_global_edge(mut s, mut io, bid, gen, phase, false)?
+            dispatch_global_edge(mut s, mut io, bid, gen, phase, false, hotkey_edge_tick(edge))?
+            publish_mutes_to(mutes, mut s)
         }
     }
 
@@ -1468,6 +1544,9 @@ priv layer SimHost(move sim: std.sync.Shared<std.sync.Mutex<SimHostState>>): Hos
     fn filter_guest() -> u8 { 1 }
     fn filter_pcm(_i: u32, mut _block: [f32]) { () }
     fn vst_pcm(_id: u32, _bus: u32, _epoch: u64, _at: u64, _config: [u8], mut _block: [f32], _side: [f32]) -> bool { false }
+    fn vst_retire(_id: u32, _bus: u32) { () }
+    fn vst_latched(_id: u32, _bus: u32) -> bool { false }
+    fn vst_demand(_bus: u32, _mask: u32) { () }
     fn vst_close(_bus: u32) { () }
     fn filters_close() { () }
     fn plugin_copy(_src: [u8], _dest: [u8]) -> bool { false }
@@ -2477,5 +2556,14 @@ test "restricted profile imports fill live canvas.fps so switch never merges liv
         let r_back = rpc_call(mut s, mut io, 10, "library_switch", to_default)?
         assert isocast.proto.get(r_back, "error").is_null()
         assert cover_on_active(s, "panic", "f17")
+    }
+}
+
+test "bounded hotkey text never slices inside a multibyte UTF-8 scalar" {
+    for sample in ["\u{00e9}a", "\u{4e2d}a", "\u{1f34a}a", "a\u{1f34a}b"] {
+        for max in 0u64..8 {
+            let cut = bounded_hotkey_text(sample, max)
+            assert cut.len() <= max
+        }
     }
 }

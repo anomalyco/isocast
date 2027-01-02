@@ -10,7 +10,7 @@
 #define WEB_COUNT 32
 #define HISTORY (48000 * 12)
 #define BEAT_NS INT64_C(10000000000)
-enum { WEB_RELOAD=1, WEB_UNLOAD=2, WEB_LOAD=3, WEB_STOP=4, WEB_GAP=5, WEB_MESSAGE=6 };
+enum { WEB_RELOAD=1, WEB_UNLOAD=2, WEB_LOAD=3, WEB_STOP=4, WEB_GAP=5, WEB_MESSAGE=6, WEB_LAG=7 };
 typedef struct {
     int64_t next, anchor, arrival, lagging;
     int64_t from, until, best, best_at;
@@ -38,9 +38,9 @@ typedef struct {
     unsigned head, count, reloads;
     uint8_t message[4096];
     size_t message_len;
-    int64_t healthy_since, lag_ema, av_lag;
+    int64_t healthy_since, lag_ema, av_lag, pcm_lag;
     unsigned lag_n;
-    bool started, loaded, stopped, failed;
+    bool started, loaded, stopped, failed, has_pcm_lag;
 } Web;
 static Web pages[WEB_COUNT];
 static int64_t web_now(void);
@@ -322,7 +322,13 @@ bool iso_browser_open(uint32_t i,uint32_t w,uint32_t h,uint32_t fps,uint32_t fla
     return true;
 }
 
+#ifdef __APPLE__
+extern int64_t iso_decode_pcm_arrived(uint8_t *,size_t);
+#endif
 int64_t iso_browser_frame(uint32_t i,uint32_t op,uint8_t *pixels,size_t size) {
+#ifdef __APPLE__
+    if (i==WEB_COUNT && op==WEB_LAG) return iso_decode_pcm_arrived(pixels,size);
+#endif
     if (i>=WEB_COUNT || !pages[i].started) return -1;
     Web *p=&pages[i];
     if (op==WEB_STOP) {
@@ -354,10 +360,15 @@ int64_t iso_browser_frame(uint32_t i,uint32_t op,uint8_t *pixels,size_t size) {
         web_unlock(p);
         return (int64_t)n;
     }
+    if (op==WEB_LAG) {
+        int64_t lag=p->has_pcm_lag?p->pcm_lag:p->av_lag;
+        web_unlock(p);
+        return lag;
+    }
     if (op==WEB_RELOAD) {
         if (p->reloads<16) p->reloads++;
         free(p->image); p->image=NULL;
-        p->lag_n=0; p->lag_ema=0; p->av_lag=0;
+        p->lag_n=0; p->lag_ema=0; p->av_lag=0; p->pcm_lag=0; p->has_pcm_lag=false;
         if (p->pcm) memset(p->pcm,0,HISTORY*sizeof(Stereo));
     }
     if (op==WEB_UNLOAD || op==WEB_LOAD) p->loaded=op==WEB_LOAD;
@@ -392,6 +403,8 @@ void iso_browser_pcm(uint32_t i,int64_t pos,float *dst,size_t n) {
     if (i>=WEB_COUNT || !pages[i].started || !pages[i].pcm || n!=256) return;
     Web *p=&pages[i];
     web_lock(p);
+    p->pcm_lag=p->av_lag;
+    p->has_pcm_lag=true;
     int64_t base=pos-p->av_lag;
     for (int j=0;j<128;j++) {
         int64_t q=base+j;

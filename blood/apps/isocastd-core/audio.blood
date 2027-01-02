@@ -126,7 +126,6 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Ve
     let selected = on_air(c)
     let cover_scene = isocast.proto.text(c.setup.cover, "scene", "")
     let raw = isocast.proto.items(isocast.proto.get(c.setup.raw, "sources"))
-    let keys = sidechains(raw, wasm_keys(filters))
     let program = isocast.proto.get(isocast.proto.get(c.setup.raw, "recording"), "program")
     let names = isocast.proto.strings(isocast.proto.get(program, "audio"))
     let iso = isocast.control.iso_inputs(c.setup)
@@ -169,16 +168,16 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Ve
             active = active && (visible || (!placed && !c.cover.on))
             monitor = monitor && (visible || !placed)
         } else if c.cover.on { active = false }
-        let key = enabled && !c.cover.on && !src.muted && keys.contains(src.id)
         let (id_lo, id_hi) = sound_id_digest(src.id)
         if id_lo != 0 || id_hi != 0 {
-            d.sounds[k] = Sound { key, cover_safe, filter: slot, monitor, isolated, mono: src.mono, gain: if src.muted { 0.0f32 } else { gain }, active, vod: src.vod,
+            d.sounds[k] = Sound { key: false, cover_safe, filter: slot, monitor, isolated, mono: src.mono, gain: if src.muted { 0.0f32 } else { gain }, active, vod: src.vod,
                 offset: (std.num.clamp(offset, -10000.0, 10000.0)*48.0).to_i64(),
                 hz: isocast.proto.get(item, "frequency").as_f64() ?? 1000.0, assigned: true,
                 graph_gen, id_lo, id_hi }
         }
         k += 1
     }
+    resolve_audible_keys(mut d, c.setup, filters, c.cover.on)
 }
 
 // Re-evaluate only scene-dependent activation (follow_scene and placed media)
@@ -235,6 +234,7 @@ priv fn retarget_scene_sounds(mut d: Demand, setup: isocast.proto.Setup, scene_i
         d.sounds[k].monitor = monitor
         k += 1
     }
+    resolve_retarget_keys(mut d, setup, [])
 }
 
 priv const DENOISE_FRAME: u64 = denoise.FRAME_SIZE
@@ -419,7 +419,7 @@ priv struct Voice {
     pub_align: LatencyAlign = LatencyAlign {}, iso_align: LatencyAlign = LatencyAlign {},
     raw_delay: RawDelay = RawDelay {},
     name: str = "", id_lo: u64 = 0, id_hi: u64 = 0, live: bool = false, last: f32 = 0.0, attack: bool = false,
-    clip: Option<u32> = .None, media: bool = false, began: u64 = 0, active: bool = false, restart: bool = false,
+    clip: Option<u32> = .None, media: bool = false, began: u64 = 0, active: bool = false, restart: bool = false, latched: bool = false,
     external: u32 = 33,
 }
 
@@ -446,6 +446,8 @@ priv struct Mixer {
     tail: f32 = 0.0, floor: i64 = -480000, voices: Vec<Voice> = [], origin: u64 = 0, tone_base: i64 = 0, delay: u32, bytes: [u8; 2048] = [0; 2048],
     stinger_cur: Option<StingerCue> = .None, stinger_next: Option<StingerCue> = .None,
     stinger_last_changed: i64 = 0, stinger_epoch: u64 = 0,
+    mute: MuteGate = MuteGate {},
+    privacy: AudioPrivacy = AudioPrivacy {},
 }
 
 priv fn pan_law(setup: isocast.proto.Setup) -> audiograph.PanLaw fails { Fault } {
@@ -531,7 +533,8 @@ priv fn mixer_with(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32, vst
             v.media = true
             if (clips.find_index { row => row.id == src.id && !row.offline && (row.audio || row.sound_only) }) is .Some(i) {
                 v.clip = .Some(i.to_u32())
-                v.restart = clips[i].sound_only
+                v.restart = clips[i].sound_only && media_placed(setup, src.id)
+                v.latched = !clips[i].sound_only && !clips[i].opening
                 if clips[i].opening { v.began = std.u64.MAX }
             }
         }
@@ -611,7 +614,8 @@ priv fn mixer_with(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32, vst
     if audiograph.apply_plan(mut graph, move plan) is .Err(_) { fail fault("audio plan capacity") }
     let rate = mediatime.Rate.new(48000, 1) ?? fail fault("AAC clock")
     let frame = audiograph.Framer.new(1024, rate, 0, 1) ?? fail fault("AAC framer")
-    Mixer { graph_gen: sound_graph_gen(setup), graph, frame, voices, delay, filtered }
+    let privacy = audio_privacy_for(setup, voices, vst2)
+    Mixer { graph_gen: sound_graph_gen(setup), graph, frame, voices, delay, filtered, privacy }
 }
 
 // Gate capture and presentation separately. Only live inputs need the
@@ -656,7 +660,10 @@ priv fn sample_block(live: bool, external: u32, clip: Option<u32>, media: bool, 
 
 priv fn raw_block(mut v: Voice, ctl: Sound, start: u64, running: bool, ports: Vec<Endpoint>) -> audiograph.Block needs { Host } fails { Fault } {
     if !running { v.active = false; return audiograph.Block.silence() }
-    if !v.active && v.restart && v.began != std.u64.MAX { v.began = start }
+    if v.began != std.u64.MAX && ((!v.active && v.restart) || (v.clip.is_some() && !v.latched)) {
+        v.began = start
+        v.latched = true
+    }
     v.active = true
     sample_block(v.live, v.external, v.clip, v.media, v.began, v.name, ctl, start, true, ports)?
 }
@@ -821,7 +828,7 @@ priv fn source_voice_block(mut m: Mixer, j: u64, d: Demand, ports: Vec<Endpoint>
         let at = m.cursor.to_i64()
         let past = at >= m.floor && at-ctl.offset >= m.floor
         let public = ctl.assigned && running && (ctl.cover_safe || past)
-        if m.voices[j].live { public = public && !d.covered && m.cursor >= m.public_from }
+        if m.voices[j].live { public = public && !d.covered && m.cursor >= m.public_from && (local || capture_floor_ok(m, j, ctl.offset)) }
         let active = if local { ctl.monitor } else { ctl.active }
         if m.voices[j].comp_latency == 0 {
             let start = cursor_start(m.voices[j], m.origin, m.tone_base, m.cursor)
@@ -832,6 +839,7 @@ priv fn source_voice_block(mut m: Mixer, j: u64, d: Demand, ports: Vec<Endpoint>
                     captured(ports, m.voices[j].name, start.to_i64()-ctl.offset, true)
                 } else { raw.clone() }
             }
+            mute_gate_public_block(m.mute, m.voices[j], ctl, m.origin, m.tone_base, m.cursor, mut raw)
             m.voices[j].processed = false
             m.voices[j].raw = raw
             m.voices[j].audible = public
@@ -850,8 +858,9 @@ priv fn source_voice_block(mut m: Mixer, j: u64, d: Demand, ports: Vec<Endpoint>
         if !m.voices[j].live {
             let clocked = (running && want_iso) || (public && (active || ctl.key))
             if clocked {
-                if !m.voices[j].active && m.voices[j].restart && m.voices[j].began != std.u64.MAX {
+                if m.voices[j].began != std.u64.MAX && ((!m.voices[j].active && m.voices[j].restart) || (m.voices[j].clip.is_some() && !m.voices[j].latched)) {
                     m.voices[j].began = cursor_start(m.voices[j], m.origin, m.tone_base, m.cursor)
+                    m.voices[j].latched = true
                 }
                 m.voices[j].active = true
             } else {
@@ -938,7 +947,7 @@ priv fn source_voice_block(mut m: Mixer, j: u64, d: Demand, ports: Vec<Endpoint>
                 }
 
                 if need_filter_pub {
-                    let epoch_changed = wasm_epoch_changed(m.voices[j], d.epoch) || (!m.voices[j].suppressors.is_empty() && m.voices[j].suppressors[0].epoch != d.epoch)
+                    let epoch_changed = wasm_epoch_changed(m.voices[j], d.epoch) || (!m.voices[j].suppressors.is_empty() && m.voices[j].suppressors[0].epoch != d.epoch) || voice_needs_privacy_reset(m, j, d, local, vod_only)
                     let need_prime = !continuous(m.voices[j].pub_align.next_abs, cur_abs) || epoch_changed
                     m.voices[j].pub_align.prime.clear()
                     m.voices[j].pub_align.reset = need_prime
@@ -999,7 +1008,7 @@ priv fn source_voice_block(mut m: Mixer, j: u64, d: Demand, ports: Vec<Endpoint>
 
         if want_pub {
             m.voices[j].active = true
-            let epoch_changed = wasm_epoch_changed(m.voices[j], d.epoch) || (!m.voices[j].suppressors.is_empty() && m.voices[j].suppressors[0].epoch != d.epoch)
+            let epoch_changed = wasm_epoch_changed(m.voices[j], d.epoch) || (!m.voices[j].suppressors.is_empty() && m.voices[j].suppressors[0].epoch != d.epoch) || voice_needs_privacy_reset(m, j, d, local, vod_only)
             let need_prime = !continuous(m.voices[j].pub_align.next_abs, cur_abs) || epoch_changed
             m.voices[j].pub_align.prime.clear()
             m.voices[j].pub_align.reset = need_prime
@@ -1007,10 +1016,13 @@ priv fn source_voice_block(mut m: Mixer, j: u64, d: Demand, ports: Vec<Endpoint>
                 for q in 0u64..q_lead {
                     let c = m.cursor + q * 128
                     let pb = read_live_at(m.voices[j], ctl, m.origin, m.tone_base, c, true, device, false, ports, end_limit)?
+                    mute_gate_public_block(m.mute, m.voices[j], ctl, m.origin, m.tone_base, c, mut pb)
                     m.voices[j].pub_align.prime.push(pb)
                 }
             }
-            m.voices[j].raw = read_live_at(m.voices[j], ctl, m.origin, m.tone_base, m.cursor + lead, true, device, false, ports, end_limit)?
+            let pub_raw = read_live_at(m.voices[j], ctl, m.origin, m.tone_base, m.cursor + lead, true, device, false, ports, end_limit)?
+            mute_gate_public_block(m.mute, m.voices[j], ctl, m.origin, m.tone_base, m.cursor + lead, mut pub_raw)
+            m.voices[j].raw = pub_raw
             m.voices[j].pub_align.compensated = true
         } else {
             m.voices[j].raw = audiograph.Block.silence()
@@ -1060,8 +1072,9 @@ priv fn run_chain(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32, at: u64,
                 if bus != 5 && side && key is .Some(k) && public_key(m, d, k) {
                     key_block = m.voices[k].raw.clone()
                 }
+                let ep = vst_slot_epoch(mut m, j, n, slot, d, bus)
                 let count = if bus != 5 && side { 256u64 } else { 0u64 }
-                if !Host.vst_pcm(slot, bus, if bus == 5 { 0u64 } else { d.epoch }, at, config,
+                if !Host.vst_pcm(slot, bus, ep, at, config,
                     mut block.samples, key_block.samples[0..count]) && !m.vst_warned {
                     m.vst_warned = true
                     notice(b, .VstBypass)
@@ -1092,6 +1105,7 @@ priv fn shift_align(mut tail: audiograph.Block, pad: u64, wet: audiograph.Block)
 
 priv fn inserts(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32) -> audiograph.Block
     needs { Host, reactor.Reactor } {
+    voice_begin_chain(mut m, j, d, bus)
     let block = if bus == 5 { m.voices[j].iso_raw.clone() } else { m.voices[j].raw.clone() }
     let comp = m.voices[j].comp_latency
     let compensated = if bus == 5 { m.voices[j].iso_align.compensated } else { m.voices[j].pub_align.compensated }
@@ -1177,10 +1191,14 @@ priv fn mix_block(b: Bridge, mut m: Mixer, j: u64, d: Demand, bus: u32) -> audio
     needs { Host, reactor.Reactor } {
     let ctl = voice_control(m, d, j)
     let active = if bus == 3 { ctl.monitor } else { ctl.active }
-    if !active || !m.voices[j].audible || ctl.gain == 0.0 || (bus == 2 && !ctl.vod) { return audiograph.Block.silence() }
+    let route_ok = active && m.voices[j].audible && !(bus == 2 && !ctl.vod)
+    if !route_ok || ctl.gain == 0.0 {
+        return mute_gate_muted_block(mut m.mute, m.voices[j], d.covered, route_ok, bus)
+    }
     filter_voice(b, mut m, j, d, bus)
     let block = m.voices[j].raw.clone()
     fader(mut block, ctl)
+    mute_gate_unmuted_block(mut m.mute, m.voices[j], d.covered, bus, mut block)
     block
 }
 
@@ -1220,7 +1238,7 @@ priv fn audio_session(kbps: u64) -> codec.AudioSession
     Codecs.open_audio(cfg)?
 }
 
-priv fn audio_out(b: Bridge, mut route: Router, mut a: codec.AudioSession, dest: u64, epoch: u64)
+priv fn audio_out(b: Bridge, mut route: Router, mut a: codec.AudioSession, dest: u64, epoch: u64, generation: u64)
     needs { Host, codec.AudioEncoder, reactor.Reactor, Codecs } fails { Fault } {
     loop {
         let item = codec.AudioEncoder.poll(mut a) ?? fail fault("AAC poll")
@@ -1232,7 +1250,7 @@ priv fn audio_out(b: Bridge, mut route: Router, mut a: codec.AudioSession, dest:
             continue
         }
         p.epoch = epoch
-        send_packet(b, mut route, dest, p, true)?
+        send_packet(b, mut route, dest, p, true, generation)?
     }
 }
 
@@ -1242,7 +1260,7 @@ priv fn submit_audio(b: Bridge, mut route: Router, mut a: codec.AudioSession, mu
     let chunks = framer.push(generation, (at*2940).to_i64(), mixed) ?? fail fault("AAC framing")
     for chunk in chunks {
         Codecs.submit_pcm(mut a, chunk.samples, 1024, 2, chunk.pts, generation) catch { e => fail fault("AAC submit: $e") }
-        audio_out(b, mut route, mut a, dest, epoch)?
+        audio_out(b, mut route, mut a, dest, epoch, generation)?
     }
 }
 
@@ -1250,6 +1268,19 @@ priv fn audio_target(m: Mixer, d: Demand, ports: Vec<Endpoint>, dest: u64, end: 
     if final { ((end+1023)/1024)*1024 }
     else if drain { end }
     else { capture_ready_end(m, d, ports, end, dest == PROGRAM, false, dest == ARCHIVE) }
+}
+
+// Hold a newly added or late-opened clip's 128-sample fade-in until its first
+// readable sample arrives; otherwise an async open finishing on an odd 30 fps
+// slot (1600 % 128 == 64) enters mid-waveform after attack was cleared on silence.
+@inline
+priv fn attack_ready(m: Mixer, d: Demand, j: u64) -> bool {
+    let v = m.voices[j]
+    if !v.attack { return false }
+    if v.clip.is_none() { return true }
+    if !v.active || v.began == std.u64.MAX { return false }
+    let at = m.origin.saturating_add(m.cursor)
+    at >= v.began && (at - v.began).to_i64() >= voice_control(m, d, j).offset
 }
 
 priv fn clear_align(mut m: Mixer) {
@@ -1279,6 +1310,7 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
     d: Demand, dest: u64, end: u64, drain: bool, final: bool)
     needs { Host, codec.AudioEncoder, Codecs, reactor.Reactor, ipc.Shm } fails { Fault } {
     let session = if dest == PROGRAM { 0u64 } else if dest == STREAM { 1u64 } else { 2u64 }
+    mute_gate_sync(b, mut m, d)
     if m.epoch != d.epoch {
         // The delayed program mix can still owe public audio entirely
         // before the edge. Keep that prefix for continuous cover music.
@@ -1290,6 +1322,7 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
         m.tail = 0.0
         m.epoch = d.epoch
         clear_stinger_cues(mut m)
+        retire_private_vsts(mut m, session.to_u32(), d.epoch)
     }
     let target = audio_target(m, d, ports, dest, end, drain, final)
     let end_limit: Option<u64> = if final || drain { .Some(end) } else { .None }
@@ -1303,16 +1336,17 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
             }
             let block = mix_block(b, mut m, j, d, session.to_u32())
             if d.covered { m.tail = 0.0 }
-            if m.voices[j].attack || (j == 0 && m.tail != 0.0) {
+            let attack = attack_ready(m, d, j)
+            if attack || (j == 0 && m.tail != 0.0) {
                 for i in 0u64..128 {
                     let t = (i+1).to_f32()/128.0
                     for k in [i, i+128] {
-                        if m.voices[j].attack { block.samples[k] *= t }
+                        if attack { block.samples[k] *= t }
                         if j == 0 { block.samples[k] += m.tail*(1.0-t) }
                     }
                 }
                 if j == 0 { m.tail = 0.0 }
-                m.voices[j].attack = false
+                if attack { m.voices[j].attack = false }
             }
             m.voices[j].last = block.samples[127]
             m.graph.push_input(j.to_u16(), d.epoch, m.cursor.to_f64(), block.samples) ?? fail fault("audio input")
@@ -1338,15 +1372,16 @@ priv fn audio_to_mode(b: Bridge, mut route: Router, mut m: Mixer, mut aac: Vec<c
     ipc.Shm.publish(mut shm, d.epoch, m.bytes[0..n]) ?? fail fault("meter publish")
     if final {
         codec.AudioEncoder.flush(mut aac[session]) ?? fail fault("AAC drain")
-        audio_out(b, mut route, mut aac[session], dest, d.epoch)?
+        audio_out(b, mut route, mut aac[session], dest, d.epoch, m.generation)?
         for k in 0..m.isos.len() {
             codec.AudioEncoder.flush(mut aac[3+k]) ?? fail fault("ISO AAC drain")
-            audio_out(b, mut route, mut aac[3+k], ISO_AUDIO+k, d.epoch)?
+            audio_out(b, mut route, mut aac[3+k], ISO_AUDIO+k, d.epoch, m.generation)?
             m.isos[k].frame.reset(0, m.generation+1) ?? fail fault("reset ISO audio clock")
         }
         m.generation += 1
         m.public_from = 0
         m.cursor = 0
+        for v in mut m.voices { v.active = false }
         clear_stinger_cues(mut m)
         clear_align(mut m)
         m.frame.reset(0, m.generation) ?? fail fault("reset audio clock")
@@ -2498,6 +2533,127 @@ test "turning on monitor_only for an existing unrouted wav delivers sound on the
 }
 
 
+// Shared playback origin for each clip slot so program, stream, archive and
+// monitor mixers read the same position on a shared single-reader clip slot.
+priv struct ClipAnchor {
+    id: str = "",
+    key: str = "",
+    opening: bool = false,
+    latched: bool = false,
+    active: bool = false,
+    restart: bool = false,
+    began: u64 = 0,
+}
+
+priv fn media_placed(setup: isocast.proto.Setup, id: str) -> bool {
+    setup.scenes.any { sc => sc.items.any { it => it.source == id } }
+}
+
+priv fn reconcile_clip_anchors(mut anchors: [ClipAnchor; 8], clips: Vec<Clip>, setup: isocast.proto.Setup, fps: u32) {
+    for i in 0u64..8 {
+        if i >= clips.len() || clips[i].id.is_empty() || clips[i].offline ||
+            clips[i].chat || clips[i].image || clips[i].bank_pic || clips[i].text_layer {
+            anchors[i] = ClipAnchor {}
+            continue
+        }
+        let restart = clips[i].sound_only && media_placed(setup, clips[i].id)
+        if anchors[i].id != clips[i].id || anchors[i].key != clips[i].media_key ||
+            (!anchors[i].opening && clips[i].opening) {
+            anchors[i] = ClipAnchor {
+                id: clips[i].id.clone(),
+                key: clips[i].media_key.clone(),
+                opening: clips[i].opening,
+                latched: !clips[i].opening && !clips[i].sound_only,
+                active: false,
+                restart,
+                began: samples(clips[i].start, fps),
+            }
+        } else if anchors[i].opening && !clips[i].opening {
+            anchors[i].opening = false
+            anchors[i].latched = true
+            anchors[i].active = false
+            anchors[i].restart = restart
+            anchors[i].began = samples(clips[i].start, fps)
+        } else {
+            anchors[i].restart = restart
+        }
+    }
+}
+
+priv fn apply_clip_anchors(mut m: Mixer, anchors: [ClipAnchor; 8]) {
+    for v in mut m.voices {
+        let .Some(slot) = v.clip else { continue }
+        let i = slot.to_u64()
+        if i >= 8 || anchors[i].id != v.name { continue }
+        v.restart = anchors[i].restart
+        if v.began == std.u64.MAX || anchors[i].opening { continue }
+        if anchors[i].latched {
+            if !v.restart {
+                v.began = anchors[i].began
+                v.latched = true
+            } else if anchors[i].active {
+                v.began = anchors[i].began
+                v.latched = true
+                v.active = true
+            } else {
+                v.active = false
+            }
+        }
+    }
+}
+
+priv fn observe_clip_anchors(m: Mixer, mut anchors: [ClipAnchor; 8]) {
+    for v in m.voices {
+        let .Some(slot) = v.clip else { continue }
+        let i = slot.to_u64()
+        if i >= 8 || anchors[i].id != v.name || v.began == std.u64.MAX { continue }
+        if anchors[i].opening { continue }
+        if v.active && v.latched {
+            if !anchors[i].latched || (v.restart && !anchors[i].active) {
+                anchors[i].latched = true
+                anchors[i].began = v.began
+            }
+            anchors[i].active = true
+        }
+    }
+}
+
+priv fn mark_active_clips(m: Mixer, mut seen: [bool; 8]) {
+    for v in m.voices {
+        let .Some(slot) = v.clip else { continue }
+        let i = slot.to_u64()
+        if i < 8 && v.active && v.began != std.u64.MAX { seen[i] = true }
+    }
+}
+
+// Keep a paused recording's placed clips anchored while they remain on air or
+// isolated in d, so resuming on the same scene does not restart them from 0.
+priv fn mark_paused_clips(m: Mixer, d: Demand, mut seen: [bool; 8]) {
+    for j in 0..m.voices.len() {
+        let v = m.voices[j]
+        let .Some(slot) = v.clip else { continue }
+        let i = slot.to_u64()
+        if i >= 8 || v.began == std.u64.MAX { continue }
+        let ctl = voice_control(m, d, j)
+        if ctl.assigned && (ctl.active || ctl.key || ctl.isolated) { seen[i] = true }
+    }
+}
+
+priv fn finish_clip_anchors(mut anchors: [ClipAnchor; 8], paused: bool, d: Demand,
+    listening: bool, local: Mixer, remote: bool, voices: Mixer,
+    disk: bool, mix: Mixer, vod: bool, clean: Mixer, live: bool, air: Mixer) {
+    let seen = [false; 8]
+    if paused { mark_paused_clips(mix, d, mut seen) }
+    if listening { mark_active_clips(local, mut seen) }
+    if remote { mark_active_clips(voices, mut seen) }
+    if disk { mark_active_clips(mix, mut seen) }
+    if vod { mark_active_clips(clean, mut seen) }
+    if live { mark_active_clips(air, mut seen) }
+    for i in 0u64..8 {
+        if !seen[i] { anchors[i].active = false }
+    }
+}
+
 priv fn sync_late_clips(mut clips: Vec<Clip>, fps: u32,
     mut local: Mixer, mut mix: Mixer, mut air: Mixer, mut clean: Mixer, mut voices: Mixer,
     mut pub_feed: Mixer, mut iso_feed: Mixer) {
@@ -2505,14 +2661,15 @@ priv fn sync_late_clips(mut clips: Vec<Clip>, fps: u32,
         if !clips[i].late { continue }
         clips[i].late = false
         let began = samples(clips[i].start, fps)
+        let fade = began > 0
         let slot_id = i.to_u32()
-        for v in mut local.voices { if v.clip == .Some(slot_id) { v.began = began; v.active = false } }
-        for v in mut mix.voices { if v.clip == .Some(slot_id) { v.began = began; v.active = false } }
-        for v in mut air.voices { if v.clip == .Some(slot_id) { v.began = began; v.active = false } }
-        for v in mut clean.voices { if v.clip == .Some(slot_id) { v.began = began; v.active = false } }
-        for v in mut voices.voices { if v.clip == .Some(slot_id) { v.began = began; v.active = false } }
-        for v in mut pub_feed.voices { if v.clip == .Some(slot_id) { v.began = began; v.active = false } }
-        for v in mut iso_feed.voices { if v.clip == .Some(slot_id) { v.began = began; v.active = false } }
+        for v in mut local.voices { if v.clip == .Some(slot_id) { v.began = began; v.latched = true; v.active = false; if fade { v.attack = true } } }
+        for v in mut mix.voices { if v.clip == .Some(slot_id) { v.began = began; v.latched = true; v.active = false; if fade { v.attack = true } } }
+        for v in mut air.voices { if v.clip == .Some(slot_id) { v.began = began; v.latched = true; v.active = false; if fade { v.attack = true } } }
+        for v in mut clean.voices { if v.clip == .Some(slot_id) { v.began = began; v.latched = true; v.active = false; if fade { v.attack = true } } }
+        for v in mut voices.voices { if v.clip == .Some(slot_id) { v.began = began; v.latched = true; v.active = false; if fade { v.attack = true } } }
+        for v in mut pub_feed.voices { if v.clip == .Some(slot_id) { v.began = began; v.latched = true; v.active = false; if fade { v.attack = true } } }
+        for v in mut iso_feed.voices { if v.clip == .Some(slot_id) { v.began = began; v.latched = true; v.active = false; if fade { v.attack = true } } }
     }
 }
 
@@ -2567,5 +2724,312 @@ test "late-opening clip stays silent until ready then starts audio at zero in sy
         }
         assert peak > 0.1f32
         spy.with_mutex { st => assert st.reads == 1 && st.last_end == 128 }
+    }
+}
+
+test "late stream and archive mixers share wav anchors with program without drifting behind the clip cache" {
+    let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"music","kind":"media","files":["/music.wav"]},{"id":"scene_wav","kind":"media","files":["/scene.wav"]}],"scenes":[{"id":"quiet","items":[]},{"id":"music_scene","items":[{"source":"scene_wav"}]}],"active_scene":"quiet","recording":{"program":{"audio":["music","scene_wav"]}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let spy = std.sync.Shared.new_mutex(ClipSpyState { length: 480000, marker_len: 480000 })
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { Host.Disabled, ClipSpy(spy), reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let clips: Vec<Clip> = [
+            Clip { id: "music", media_key: "music-k1", offline: false, restart: false, audio: true, sound_only: true },
+            Clip { id: "scene_wav", media_key: "scene-k1", offline: false, restart: false, audio: true, sound_only: true },
+        ]
+        let local = mixer(setup, clips, 0)?
+        let mix = mixer(setup, clips, 0)?
+        let air = mixer(setup, clips, 0)?
+        let clean = mixer(setup, clips, 0)?
+        let voices = mixer(setup, clips, 0)?
+        assert !mix.voices[0].restart && mix.voices[1].restart
+
+        let anchors = [ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}]
+        reconcile_clip_anchors(mut anchors, clips, setup, 30)
+
+        let c = isocast.control.Controller.new(setup)
+        let d = Demand { epoch: 1 }
+        sound_controls(mut d, c, [])
+        assert d.sounds[0].active && !d.sounds[1].active
+
+        // Program starts at slot 0 and runs past 1.5 s (72,000 samples > 65,536 clip cache).
+        apply_clip_anchors(mut mix, anchors)
+        mix.cursor = 0
+        source_blocks(mut mix, d, ports, true, true, false)?
+        observe_clip_anchors(mix, mut anchors)
+        finish_clip_anchors(mut anchors, false, d, false, local, false, voices, true, mix, false, clean, false, air)
+        assert mix.voices[0].began == 0 && mix.voices[0].latched && anchors[0].latched && anchors[0].began == 0
+        assert !anchors[1].active
+
+        // At 1.5 s (72,000 samples), stream (air) and archive (clean) join late.
+        mix.cursor = 72000
+        apply_clip_anchors(mut mix, anchors)
+        source_blocks(mut mix, d, ports, true, true, false)?
+        observe_clip_anchors(mix, mut anchors)
+
+        air.origin = 72000
+        air.cursor = 0
+        apply_clip_anchors(mut air, anchors)
+        source_blocks(mut air, d, ports, true, false, false)?
+        observe_clip_anchors(air, mut anchors)
+
+        clean.origin = 72000
+        clean.cursor = 0
+        apply_clip_anchors(mut clean, anchors)
+        source_blocks(mut clean, d, ports, true, false, false)?
+        observe_clip_anchors(clean, mut anchors)
+        finish_clip_anchors(mut anchors, false, d, false, local, false, voices, true, mix, true, clean, true, air)
+
+        // All three mixers share began == 0 and read sample 72,000..72,128 (never rewinding to 0).
+        assert mix.voices[0].began == 0 && air.voices[0].began == 0 && clean.voices[0].began == 0
+        spy.with_mutex { st => assert st.last_end == 72128 }
+
+        // Placed scene_wav activates on scene switch to music_scene at 96,000: mix latches 96,000,
+        // and air joining 2.0 s later (192,000) shares 96,000 instead of resetting to 192,000.
+        c.scene = "music_scene"
+        sound_controls(mut d, c, [])
+        assert d.sounds[1].active
+
+        mix.cursor = 96000
+        apply_clip_anchors(mut mix, anchors)
+        source_blocks(mut mix, d, ports, true, true, false)?
+        observe_clip_anchors(mix, mut anchors)
+        finish_clip_anchors(mut anchors, false, d, false, local, false, voices, true, mix, false, clean, false, air)
+        assert mix.voices[1].began == 96000 && anchors[1].active && anchors[1].began == 96000
+
+        mix.cursor = 192000
+        apply_clip_anchors(mut mix, anchors)
+        source_blocks(mut mix, d, ports, true, true, false)?
+        observe_clip_anchors(mix, mut anchors)
+
+        air.origin = 192000
+        air.cursor = 0
+        air.voices[1].active = false
+        apply_clip_anchors(mut air, anchors)
+        source_blocks(mut air, d, ports, true, false, false)?
+        observe_clip_anchors(air, mut anchors)
+        finish_clip_anchors(mut anchors, false, d, false, local, false, voices, true, mix, false, clean, true, air)
+        assert air.voices[1].began == 96000 && mix.voices[1].began == 96000
+        spy.with_mutex { st => assert st.last_end == 96128 }
+
+        // Leaving music_scene clears the placed clip's active anchor so returning restarts at 240,000 on both.
+        c.scene = "quiet"
+        sound_controls(mut d, c, [])
+        assert !d.sounds[1].active
+        mix.cursor = 208000
+        apply_clip_anchors(mut mix, anchors)
+        source_blocks(mut mix, d, ports, true, true, false)?
+        observe_clip_anchors(mix, mut anchors)
+        air.origin = 208000
+        air.cursor = 0
+        apply_clip_anchors(mut air, anchors)
+        source_blocks(mut air, d, ports, true, false, false)?
+        observe_clip_anchors(air, mut anchors)
+        finish_clip_anchors(mut anchors, false, d, false, local, false, voices, true, mix, false, clean, true, air)
+        assert !anchors[1].active
+
+        c.scene = "music_scene"
+        sound_controls(mut d, c, [])
+        mix.cursor = 240000
+        apply_clip_anchors(mut mix, anchors)
+        source_blocks(mut mix, d, ports, true, true, false)?
+        observe_clip_anchors(mix, mut anchors)
+        air.origin = 240000
+        air.cursor = 0
+        apply_clip_anchors(mut air, anchors)
+        source_blocks(mut air, d, ports, true, false, false)?
+        observe_clip_anchors(air, mut anchors)
+        finish_clip_anchors(mut anchors, false, d, false, local, false, voices, true, mix, false, clean, true, air)
+        assert mix.voices[1].began == 240000 && air.voices[1].began == 240000 && anchors[1].began == 240000
+        spy.with_mutex { st => assert st.last_end == 128 }
+
+        // Cover silences unplaced music and never leaks it.
+        c.cover.on = true
+        d.covered = true
+        d.epoch = 2
+        sound_controls(mut d, c, [])
+        assert !d.sounds[0].active && !d.sounds[1].active
+        air.origin = 256000
+        air.cursor = 0
+        apply_clip_anchors(mut air, anchors)
+        source_blocks(mut air, d, ports, true, false, false)?
+        for s in air.voices[0].raw.samples { assert s == 0.0f32 }
+        for s in air.voices[1].raw.samples { assert s == 0.0f32 }
+    }
+}
+
+test "clip anchors survive pause on the same scene, clear on off-air switch or stop, and handle same-key reopen and scene-only placement edits" {
+    let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bed","kind":"media","files":["/bed.wav"]},{"id":"vid","kind":"media","files":["/vid.mp4"]}],"scenes":[{"id":"quiet","items":[]},{"id":"show","items":[{"source":"bed"}]}],"active_scene":"show","recording":{"program":{"audio":["bed"]}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let spy = std.sync.Shared.new_mutex(ClipSpyState { length: 960000, marker_len: 960000 })
+    defer std.sync.Shared.release_mutex(move spy)
+    provide { Host.Disabled, ClipSpy(spy), reactor.Reactor.Disabled, audiograph.AudioIo.Disabled } {
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let clips: Vec<Clip> = [
+            Clip { id: "bed", media_key: "bed-k1", offline: false, restart: false, audio: true, sound_only: true },
+            Clip { id: "vid", media_key: "vid-k1", need_audio: false, offline: false, restart: false, audio: false, sound_only: false },
+        ]
+        let local = mixer(setup, clips, 0)?
+        let mix = mixer(setup, clips, 0)?
+        let air = mixer(setup, clips, 0)?
+        let clean = mixer(setup, clips, 0)?
+        let voices = mixer(setup, clips, 0)?
+        let pub_feed = mixer(setup, clips, 0)?
+        let iso_feed = mixer(setup, clips, 0)?
+        let anchors = [ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}, ClipAnchor {}]
+        reconcile_clip_anchors(mut anchors, clips, setup, 30)
+        assert anchors[0].restart && anchors[1].latched && anchors[1].began == 0 && !anchors[1].opening
+
+        let c = isocast.control.Controller.new(setup)
+        let d = Demand { epoch: 1 }
+        sound_controls(mut d, c, [])
+        assert d.sounds[0].active
+
+        // Start recording placed bed.wav at sample 16,000.
+        mix.origin = 16000
+        mix.cursor = 0
+        apply_clip_anchors(mut mix, anchors)
+        source_blocks(mut mix, d, ports, true, true, false)?
+        observe_clip_anchors(mix, mut anchors)
+        finish_clip_anchors(mut anchors, false, d, false, local, false, voices, true, mix, false, clean, false, air)
+        assert anchors[0].active && anchors[0].began == 16000
+
+        // Pause on the same scene with no mixer running (and also with an
+        // unrelated local monitor running where bed is not monitored) keeps began == 16,000.
+        d.paused = true
+        finish_clip_anchors(mut anchors, true, d, false, local, false, voices, false, mix, false, clean, false, air)
+        assert anchors[0].active && anchors[0].began == 16000
+        local.voices[0].active = false
+        finish_clip_anchors(mut anchors, true, d, true, local, false, voices, false, mix, false, clean, false, air)
+        assert anchors[0].active && anchors[0].began == 16000
+
+        // Resume 2 s later on the same scene: continues at 112,000 - 16,000 = 96,000 (no restart).
+        d.paused = false
+        mix.origin = 112000
+        mix.cursor = 0
+        apply_clip_anchors(mut mix, anchors)
+        source_blocks(mut mix, d, ports, true, true, false)?
+        observe_clip_anchors(mix, mut anchors)
+        finish_clip_anchors(mut anchors, false, d, false, local, false, voices, true, mix, false, clean, false, air)
+        assert mix.voices[0].began == 16000
+        spy.with_mutex { st => assert st.last_end == 96128 }
+
+        // Switching off-air while paused clears active, so resuming back on show restarts from 0.
+        d.paused = true
+        c.scene = "quiet"
+        sound_controls(mut d, c, [])
+        assert !d.sounds[0].active
+        finish_clip_anchors(mut anchors, true, d, false, local, false, voices, false, mix, false, clean, false, air)
+        assert !anchors[0].active
+        c.scene = "show"
+        sound_controls(mut d, c, [])
+        finish_clip_anchors(mut anchors, true, d, false, local, false, voices, false, mix, false, clean, false, air)
+        assert !anchors[0].active
+        d.paused = false
+        mix.origin = 160000
+        mix.cursor = 0
+        apply_clip_anchors(mut mix, anchors)
+        source_blocks(mut mix, d, ports, true, true, false)?
+        observe_clip_anchors(mix, mut anchors)
+        finish_clip_anchors(mut anchors, false, d, false, local, false, voices, true, mix, false, clean, false, air)
+        assert mix.voices[0].began == 160000 && anchors[0].began == 160000
+        spy.with_mutex { st => assert st.last_end == 128 }
+
+        // Stopping while paused (paused=false because session ended) clears active.
+        finish_clip_anchors(mut anchors, false, d, false, local, false, voices, false, mix, false, clean, false, air)
+        assert !anchors[0].active
+
+        // Scene-only edit unplaces bed.wav (without remix) -> v.restart becomes false
+        // on every mixer including pub_feed and iso_feed; re-placing turns v.restart back to true.
+        let unplaced_raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bed","kind":"media","files":["/bed.wav"]},{"id":"vid","kind":"media","files":["/vid.mp4"]}],"scenes":[{"id":"quiet","items":[]},{"id":"show","items":[]}],"active_scene":"show","recording":{"program":{"audio":["bed"]}}}"#
+        let unplaced = isocast.proto.parse_setup(unplaced_raw)?
+        reconcile_clip_anchors(mut anchors, clips, unplaced, 30)
+        assert !anchors[0].restart
+        apply_clip_anchors(mut mix, anchors)
+        apply_clip_anchors(mut air, anchors)
+        apply_clip_anchors(mut pub_feed, anchors)
+        apply_clip_anchors(mut iso_feed, anchors)
+        assert !mix.voices[0].restart && !air.voices[0].restart && !pub_feed.voices[0].restart && !iso_feed.voices[0].restart
+        // Even after anchors[0].active was false, unplaced bed keeps its latched began (160,000).
+        mix.voices[0].active = false
+        mix.origin = 200000
+        mix.cursor = 0
+        let cu = isocast.control.Controller.new(unplaced)
+        sound_controls(mut d, cu, [])
+        source_blocks(mut mix, d, ports, true, true, false)?
+        observe_clip_anchors(mix, mut anchors)
+        finish_clip_anchors(mut anchors, false, d, false, local, false, voices, true, mix, false, clean, false, air)
+        assert mix.voices[0].began == 160000
+
+        // Scene-only edit places bed.wav back in "show" while on "quiet" (no remix) -> restarts on return.
+        reconcile_clip_anchors(mut anchors, clips, setup, 30)
+        assert anchors[0].restart
+        c.scene = "quiet"
+        sound_controls(mut d, c, [])
+        apply_clip_anchors(mut mix, anchors)
+        apply_clip_anchors(mut pub_feed, anchors)
+        apply_clip_anchors(mut iso_feed, anchors)
+        assert mix.voices[0].restart && pub_feed.voices[0].restart && iso_feed.voices[0].restart
+        mix.origin = 220000
+        source_blocks(mut mix, d, ports, true, true, false)?
+        observe_clip_anchors(mix, mut anchors)
+        finish_clip_anchors(mut anchors, false, d, false, local, false, voices, true, mix, false, clean, false, air)
+        assert !anchors[0].active
+        c.scene = "show"
+        sound_controls(mut d, c, [])
+        mix.origin = 240000
+        apply_clip_anchors(mut mix, anchors)
+        source_blocks(mut mix, d, ports, true, true, false)?
+        observe_clip_anchors(mix, mut anchors)
+        assert mix.voices[0].began == 240000 && anchors[0].began == 240000
+
+        // Reopening vid.mp4 with the SAME media_key (enabling audio at slot 300)
+        // resets the anchor and preserves sync_late_clips' began = samples(300, 30) = 480,000.
+        let routed_raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bed","kind":"media","files":["/bed.wav"]},{"id":"vid","kind":"media","files":["/vid.mp4"]}],"scenes":[{"id":"quiet","items":[]},{"id":"show","items":[{"source":"bed"}]}],"active_scene":"show","recording":{"program":{"audio":["bed","vid"]}}}"#
+        let routed = isocast.proto.parse_setup(routed_raw)?
+        clips[1] = Clip { id: "vid", media_key: "vid-k1", need_audio: true, opening: true, offline: false, restart: false, audio: true, sound_only: false }
+        remix(mut mix, routed, clips)?
+        remix(mut air, routed, clips)?
+        assert mix.voices[1].began == std.u64.MAX
+        // A pending attack is held while opening and preserved across an unrelated remix.
+        mix.voices[1].attack = true
+        mix.voices[1].active = true
+        assert !attack_ready(mix, d, 1)
+        remix(mut mix, routed, clips)?
+        assert mix.voices[1].attack && !attack_ready(mix, d, 1)
+        reconcile_clip_anchors(mut anchors, clips, routed, 30)
+        assert anchors[1].opening && !anchors[1].latched
+
+        clips[1].opening = false
+        clips[1].start = 300
+        clips[1].late = true
+        mix.voices[1].attack = false
+        sync_late_clips(mut clips, 30, mut local, mut mix, mut air, mut clean, mut voices, mut pub_feed, mut iso_feed)
+        assert mix.voices[1].attack && air.voices[1].attack
+        reconcile_clip_anchors(mut anchors, clips, routed, 30)
+        let want = samples(300, 30)
+        assert want == 480000 && !anchors[1].opening && anchors[1].latched && anchors[1].began == want
+        apply_clip_anchors(mut mix, anchors)
+        apply_clip_anchors(mut air, anchors)
+        assert mix.voices[1].began == want && air.voices[1].began == want
+        let cr = isocast.control.Controller.new(routed)
+        sound_controls(mut d, cr, [])
+        // Held before began (holdback), then ready at began (and odd-slot began + 64).
+        mix.origin = want - 128
+        mix.cursor = 0
+        source_blocks(mut mix, d, ports, true, true, false)?
+        assert !attack_ready(mix, d, 1)
+        mix.origin = want
+        mix.cursor = 0
+        source_blocks(mut mix, d, ports, true, true, false)?
+        assert attack_ready(mix, d, 1)
+        spy.with_mutex { st => assert st.last_end == 128 }
+        mix.cursor = 64
+        assert attack_ready(mix, d, 1)
+        d.sounds[1].offset = 128
+        assert !attack_ready(mix, d, 1)
     }
 }
