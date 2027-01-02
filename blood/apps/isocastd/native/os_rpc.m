@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <libproc.h>
+#include "../../isocastd-core/native/obs_probe_posix.h"
 
 extern bool iso_relay_start(const char *folder, size_t folder_len, const char *exe, size_t exe_len);
 extern void iso_relay_stop(void);
@@ -2366,6 +2367,9 @@ static id awakeActivity = nil;
 uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t len, uint8_t *dst, size_t capacity) {
     @autoreleasepool {
         NSString *method = [[NSString alloc] initWithBytes:name length:n encoding:NSUTF8StringEncoding];
+        if ([method isEqual:@"obs_probe_read"]) {
+            return iso_obs_probe_read(json, len, dst, capacity);
+        }
         if ([method isEqual:@"vst3_list_cancel"]) {
             atomic_store_explicit(&vstScanCancel, true, memory_order_release);
             return 0;
@@ -2375,6 +2379,7 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
                 [NSProcessInfo.processInfo endActivity:awakeActivity];
                 awakeActivity = nil;
             }
+            iso_obs_probe_stop();
             iso_pointer_stop();
             iso_relay_stop();
             stopCamera();

@@ -43,6 +43,22 @@ static void load(void) {
 }
 
 enum { RING = 4, RECON = RING + 1, PARAMS = 20 };
+enum {
+    STEP_NONE, STEP_IMPORT, STEP_UPLOAD, STEP_PARAMS, STEP_BEGIN, STEP_RENDER,
+    STEP_END, STEP_QUERY, STEP_SYNC, STEP_MAP, STEP_CODED, STEP_ENQUEUE, STEP_UNMAP
+};
+enum {
+    DIAG_HAS_CODED = 1u << 0, DIAG_HAS_SIZES = 1u << 1, DIAG_HAS_FEATURES = 1u << 2,
+    DIAG_LOW_DELAY_B = 1u << 3, DIAG_AMP = 1u << 4, DIAG_SAO = 1u << 5,
+    DIAG_CU_QP_DELTA = 1u << 6, DIAG_SMOOTHING = 1u << 7, DIAG_BAD_SEG = 1u << 8,
+    DIAG_NALS_MORE = 1u << 9, DIAG_MAX_NALS = 16
+};
+typedef struct {
+    uint32_t step, frame, entry, packed, ctu, flags;
+    uint32_t coded_w, coded_h, segments, seg_status, bit_offset, coded_bytes;
+    uint32_t nal_count;
+} Diag;
+
 typedef struct {
     VASurfaceID target;
     VABufferID coded;
@@ -61,8 +77,10 @@ typedef struct {
     VAEntrypoint entry;
     unsigned format, packed, frame_num, idr_id, head;
     unsigned width, height, ctu_log2, min_cb, min_tb, max_tb, depth_inter, depth_intra;
-    bool amp, smoothing, sao, cu_qp_delta;
+    bool amp, smoothing, sao, cu_qp_delta, low_delay_b;
     bool allocated, retune;
+    Diag diag;
+    uint8_t first_nals[DIAG_MAX_NALS];
     VASurfaceID surfaces[RING + RECON];
     Job jobs[RING];
 } Driver;
@@ -156,13 +174,17 @@ static bool hevc_feature(unsigned value) {
 }
 
 static bool hevc_setup(Driver *d, const Settings *c) {
-    d->ctu_log2 = 6;
+    /* Drivers omitting VAConfigAttribEncHEVCBlockSizes (Intel iHD on Gen9/9.5)
+     * accept only 32x32 CTUs on EncSlice; VDEnc (EncSliceLP) requires 64x64. */
+    d->ctu_log2 = d->entry == VAEntrypointEncSliceLP ? 6 : 5;
     d->min_cb = 3;
     d->min_tb = 2;
     d->max_tb = 5;
     d->depth_inter = d->depth_intra = 2;
     uint32_t raw = attr(d, VAConfigAttribEncHEVCBlockSizes);
-    if (raw != VA_ATTRIB_NOT_SUPPORTED && raw) {
+    bool has_sizes = raw != VA_ATTRIB_NOT_SUPPORTED && raw;
+    if (has_sizes) {
+        d->diag.flags |= DIAG_HAS_SIZES;
         VAConfigAttribValEncHEVCBlockSizes sizes = { .value = raw };
         d->ctu_log2 = 3 + sizes.bits.log2_max_coding_tree_block_size_minus3;
         d->min_cb = 3 + sizes.bits.log2_min_luma_coding_block_size_minus3;
@@ -179,18 +201,29 @@ static bool hevc_setup(Driver *d, const Settings *c) {
         if (d->depth_inter < sizes.bits.min_max_transform_hierarchy_depth_inter ||
             d->depth_intra < sizes.bits.min_max_transform_hierarchy_depth_intra) return false;
     }
-    unsigned mask = (1u << d->min_cb) - 1;
+    /* Gen9 iHD ENC kernels and walking-pattern setup assume 16-sample coded
+     * dimensions. Keep min_cb alignment when the driver reports block sizes. */
+    unsigned mask = (has_sizes ? (1u << d->min_cb) : 16u) - 1;
     d->width = (c->width + mask) & ~mask;
     d->height = (c->height + mask) & ~mask;
     raw = attr(d, VAConfigAttribEncHEVCFeatures);
     if (raw != VA_ATTRIB_NOT_SUPPORTED) {
+        d->diag.flags |= DIAG_HAS_FEATURES;
         VAConfigAttribValEncHEVCFeatures f = { .value = raw };
         d->amp = hevc_feature(f.bits.amp);
         d->smoothing = hevc_feature(f.bits.strong_intra_smoothing);
         d->sao = hevc_feature(f.bits.sao);
         d->cu_qp_delta = f.bits.cu_qp_delta == VA_FEATURE_REQUIRED ||
                          (c->mode != CQP && f.bits.cu_qp_delta == VA_FEATURE_SUPPORTED);
+    } else {
+        /* Without feature caps (Gen9 iHD), allow AMP and enable CU QP delta
+         * for BRC and VDEnc because packed slice headers fix slice_qp_delta=0.
+         * Keep SAO and strong intra smoothing off (unsupported on Gen9). */
+        d->amp = true;
+        d->cu_qp_delta = c->mode != CQP || d->entry == VAEntrypointEncSliceLP;
     }
+    raw = attr(d, VAConfigAttribPredictionDirection);
+    d->low_delay_b = raw != VA_ATTRIB_NOT_SUPPORTED && (raw & VA_PREDICTION_DIRECTION_BI_NOT_EMPTY);
     return true;
 }
 
@@ -237,6 +270,16 @@ static int start(Session *s) {
         if (va.CreateBuffer(d->display, d->context, VAEncCodedBufferType, bytes, 1, NULL, &d->jobs[i].coded))
             return FAULT;
     }
+    d->diag.entry = (uint32_t)d->entry;
+    d->diag.packed = d->packed;
+    d->diag.ctu = c->codec == HEVC ? (1u << d->ctu_log2) : 0;
+    d->diag.coded_w = d->width;
+    d->diag.coded_h = d->height;
+    if (d->low_delay_b) d->diag.flags |= DIAG_LOW_DELAY_B;
+    if (d->amp) d->diag.flags |= DIAG_AMP;
+    if (d->sao) d->diag.flags |= DIAG_SAO;
+    if (d->cu_qp_delta) d->diag.flags |= DIAG_CU_QP_DELTA;
+    if (d->smoothing) d->diag.flags |= DIAG_SMOOTHING;
     return 0;
 }
 
@@ -686,15 +729,20 @@ static VAStatus hevc_slice(Driver *d, Job *j, const VAEncPictureParameterBufferH
         bits(&b, 1, slice->slice_fields.bits.slice_sao_chroma_flag);
     }
     if (!idr) {
-        bits(&b, 1, 0); /* use the default L0 count */
+        bits(&b, 1, 0); /* use the default L0 (and L1 for B) count */
+        if (!slice->slice_type) bits(&b, 1, slice->slice_fields.bits.mvd_l1_zero_flag);
         ue(&b, 5 - slice->max_num_merge_cand);
     }
     se(&b, slice->slice_qp_delta);
-    return hevc_packed(d, j, VAEncPackedHeaderHEVC_Slice, &b);
+    /* Send the slice header unescaped (has_emulation_bytes=0): iHD always turns
+     * on hardware emulation insertion for packed slice headers and truncates
+     * SkipEmulByteCnt to 4 bits when given has_emulation_bytes=1. */
+    end_rbsp(&b);
+    return packed(d, j, VAEncPackedHeaderHEVC_Slice, &b);
 }
 
 static VAStatus hevc_params(Driver *d, Job *j, const Settings *c, unsigned cur, unsigned prev) {
-    bool idr = !d->frame_num, ten = c->format == BLOOD_DRM_P010;
+    bool idr = !d->frame_num, ldb = !idr && d->low_delay_b, ten = c->format == BLOOD_DRM_P010;
     unsigned ctu = 1u << d->ctu_log2;
     if (idr) {
         VAEncSequenceParameterBufferHEVC seq = {
@@ -720,49 +768,108 @@ static VAStatus hevc_params(Driver *d, Job *j, const Settings *c, unsigned cur, 
             TRY(hevc_sps(d, j, c, &seq));
         }
     }
-    if (idr || d->retune) TRY(rate_control(d, j, c));
     VAPictureHEVC invalid = { .picture_id = VA_INVALID_SURFACE, .flags = VA_PICTURE_HEVC_INVALID };
     VAEncPictureParameterBufferHEVC pic = {
         .decoded_curr_pic = { .picture_id = cur, .pic_order_cnt = d->frame_num },
         .coded_buf = j->coded, .collocated_ref_pic_index = 0xff, .pic_init_qp = 26,
         .nal_unit_type = idr ? 19 : 1,
-        .pic_fields.bits = { .idr_pic_flag = idr, .coding_type = idr ? 1 : 2, .reference_pic_flag = 1,
+        .pic_fields.bits = { .idr_pic_flag = idr, .coding_type = idr ? 1 : ldb ? 3 : 2, .reference_pic_flag = 1,
                              .cu_qp_delta_enabled_flag = d->cu_qp_delta }
     };
     VAEncSliceParameterBufferHEVC slice = {
         .num_ctu_in_slice = ((d->width + ctu - 1) / ctu) * ((d->height + ctu - 1) / ctu),
-        .slice_type = idr ? 2 : 1, .max_num_merge_cand = 5, .slice_qp_delta = qp_delta(c, idr),
+        .slice_type = idr ? 2 : ldb ? 0 : 1, .max_num_merge_cand = 5, .slice_qp_delta = qp_delta(c, idr),
         .slice_fields.bits = { .last_slice_of_pic_flag = 1, .slice_sao_luma_flag = d->sao,
                                .slice_sao_chroma_flag = d->sao }
     };
     for (unsigned i = 0; i < 15; ++i)
         pic.reference_frames[i] = slice.ref_pic_list0[i] = slice.ref_pic_list1[i] = invalid;
     if (!idr) {
-        pic.reference_frames[0] = slice.ref_pic_list0[0] = (VAPictureHEVC){
+        VAPictureHEVC ref = {
             .picture_id = prev, .pic_order_cnt = d->frame_num - 1, .flags = VA_PICTURE_HEVC_RPS_ST_CURR_BEFORE
         };
+        pic.reference_frames[0] = slice.ref_pic_list0[0] = ref;
+        if (ldb) slice.ref_pic_list1[0] = ref;
     }
     PARAM(VAEncPictureParameterBufferType, pic);
+    /* iHD zeroes its picture struct in ParsePicParams, so send rate control
+     * afterwards to keep VDEnc's default BRCMinQp/BRCMaxQp intact. */
+    if (idr || d->retune) TRY(rate_control(d, j, c));
     if (idr && (d->packed & VA_ENC_PACKED_HEADER_PICTURE)) TRY(hevc_pps(d, j, &pic));
     PARAM(VAEncSliceParameterBufferType, slice);
     if (d->packed & VA_ENC_PACKED_HEADER_SLICE) TRY(hevc_slice(d, j, &pic, &slice));
     return VA_STATUS_SUCCESS;
 }
 
-static VAStatus encode(Driver *d, Job *j, const Settings *c, const BloodDmaSurface *v) {
-    if (!v->mapping) TRY(import_prime(d, j, v));
-    else if (upload_image(d, j, v, true)) TRY(upload_image(d, j, v, false));
+static uint32_t frame_index(uint64_t serial) {
+    uint64_t i = serial ? serial - 1 : 0;
+    return i > UINT32_MAX ? UINT32_MAX : (uint32_t)i;
+}
+
+static VAStatus encode(Driver *d, Job *j, const Settings *c, const BloodDmaSurface *v, uint32_t *step) {
+    if (!v->mapping) { *step = STEP_IMPORT; TRY(import_prime(d, j, v)); }
+    else if (upload_image(d, j, v, true)) { *step = STEP_UPLOAD; TRY(upload_image(d, j, v, false)); }
     unsigned idx = (j->in.serial - 1) % RECON;
     unsigned cur = d->surfaces[RING + idx], prev = d->surfaces[RING + (idx + RECON - 1) % RECON];
+    *step = STEP_PARAMS;
     if (c->codec == AVC) TRY(avc_params(d, j, c, cur, prev));
     else TRY(hevc_params(d, j, c, cur, prev));
+    *step = STEP_BEGIN;
     TRY(va.BeginPicture(d->display, d->context, j->target));
     VAStatus rc = va.RenderPicture(d->display, d->context, j->buffers, j->count);
     VAStatus end = va.EndPicture(d->display, d->context);
-    return rc ? rc : end;
+    if (rc) { *step = STEP_RENDER; return rc; }
+    if (end) { *step = STEP_END; return end; }
+    return VA_STATUS_SUCCESS;
 }
 
-static int copy_coded(Session *s, Job *j, VACodedBufferSegment *list) {
+/* Record the first mapped coded buffer once per session, including when a
+ * segment or enqueue check rejects it, so smoke reports show what arrived. */
+static void inspect_coded(Session *s, VACodedBufferSegment *list) {
+    Driver *d = s->driver;
+    if (d->diag.flags & DIAG_HAS_CODED) return;
+    d->diag.flags |= DIAG_HAS_CODED;
+    bool avc = s->c.codec == AVC;
+    unsigned state = 0; /* 0..2: consecutive zeros, 3: saw 00 00 01 */
+    size_t total = 0, scanned = 0;
+    const size_t scan_limit = 1024 * 1024;
+    for (VACodedBufferSegment *p = list; p; p = p->next) {
+        if (d->diag.segments >= 4096) { d->diag.flags |= DIAG_BAD_SEG; break; }
+        ++d->diag.segments;
+        d->diag.seg_status |= p->status;
+        if (p->bit_offset && !d->diag.bit_offset) d->diag.bit_offset = p->bit_offset;
+        if (!p->buf || p->bit_offset || total > MAX_SAMPLE || p->size > MAX_SAMPLE - total)
+            d->diag.flags |= DIAG_BAD_SEG;
+        total = p->size > UINT32_MAX - total ? UINT32_MAX : total + p->size;
+        if (!p->buf || p->bit_offset || p->size > MAX_SAMPLE || s->c.codec == AV1 ||
+            (p->status & (VA_CODED_BUF_STATUS_BAD_BITSTREAM | VA_CODED_BUF_STATUS_FRAME_SIZE_OVERFLOW |
+                          VA_CODED_BUF_STATUS_SLICE_OVERFLOW_MASK)) ||
+            scanned >= scan_limit || (d->diag.flags & DIAG_NALS_MORE)) { state = 0; continue; }
+        const uint8_t *src = p->buf;
+        size_t take = p->size < scan_limit - scanned ? p->size : scan_limit - scanned;
+        for (size_t i = 0; i < take; ++i) {
+            uint8_t b = src[i];
+            if (state == 3) {
+                if (d->diag.nal_count < DIAG_MAX_NALS)
+                    d->first_nals[d->diag.nal_count++] = (uint8_t)(avc ? (b & 31) : ((b >> 1) & 63));
+                else { d->diag.flags |= DIAG_NALS_MORE; break; }
+                state = b == 0 ? 1 : 0;
+            } else if (b == 0) {
+                if (state < 2) ++state;
+            } else if (b == 1 && state == 2) {
+                state = 3;
+            } else {
+                state = 0;
+            }
+        }
+        scanned += take;
+    }
+    d->diag.coded_bytes = (uint32_t)total;
+}
+
+static int copy_coded(Session *s, Job *j, VACodedBufferSegment *list, uint32_t *step) {
+    *step = STEP_CODED;
+    inspect_coded(s, list);
     size_t n = 0;
     unsigned count = 0;
     for (VACodedBufferSegment *p = list; p; p = p->next) {
@@ -772,7 +879,7 @@ static int copy_coded(Session *s, Job *j, VACodedBufferSegment *list) {
         n += p->size;
     }
     if (!n) return FAULT;
-    if (!list->next) return enqueue(s, j->in.out, list->buf, n);
+    if (!list->next) { *step = STEP_ENQUEUE; return enqueue(s, j->in.out, list->buf, n); }
     uint8_t *data = malloc(n);
     if (!data) return FAULT;
     size_t at = 0;
@@ -780,6 +887,7 @@ static int copy_coded(Session *s, Job *j, VACodedBufferSegment *list) {
         memcpy(data + at, p->buf, p->size);
         at += p->size;
     }
+    *step = STEP_ENQUEUE;
     int rc = enqueue(s, j->in.out, data, n);
     free(data);
     return rc;
@@ -787,10 +895,12 @@ static int copy_coded(Session *s, Job *j, VACodedBufferSegment *list) {
 
 /* A terminal driver error still returns each accepted input exactly once.
  * Destroy the context before allowing the owner to recycle an in-flight fd. */
-static int failed(Session *s, VAStatus status) {
+static int failed(Session *s, VAStatus status, uint32_t step, uint32_t frame) {
     Driver *d = s->driver;
     s->status = status;
     s->failed = true;
+    d->diag.step = step;
+    d->diag.frame = frame;
     if (d->context != VA_INVALID_ID) {
         va.DestroyContext(d->display, d->context);
         d->context = VA_INVALID_ID;
@@ -807,25 +917,29 @@ static int failed(Session *s, VAStatus status) {
 static int retire(Session *s, bool wait) {
     Driver *d = s->driver;
     Job *j = &d->jobs[d->head % RING];
+    uint32_t frame = frame_index(j->in.serial);
     VAStatus status;
-    if (wait) status = va.SyncSurface(d->display, j->target);
-    else {
+    if (wait) {
+        status = va.SyncSurface(d->display, j->target);
+        if (status) return failed(s, status, STEP_SYNC, frame);
+    } else {
         VASurfaceStatus state;
         status = va.QuerySurfaceStatus(d->display, j->target, &state);
-        if (!status && state != VASurfaceReady) return 0;
+        if (status) return failed(s, status, STEP_QUERY, frame);
+        if (state != VASurfaceReady) return 0;
     }
-    if (status) return failed(s, status);
     void *ptr = NULL;
     status = va.MapBuffer(d->display, j->coded, &ptr);
-    if (status) return failed(s, status);
-    int rc = copy_coded(s, j, ptr);
+    if (status) return failed(s, status, STEP_MAP, frame);
+    uint32_t step = STEP_CODED;
+    int rc = copy_coded(s, j, ptr, &step);
     status = va.UnmapBuffer(d->display, j->coded);
-    if (rc) return failed(s, VA_STATUS_ERROR_ENCODING_ERROR);
+    if (rc) return failed(s, VA_STATUS_ERROR_ENCODING_ERROR, step, frame);
     complete(s, j->in.surface);
     recycle(d, j);
     ++d->head;
     --s->pending;
-    if (status) return failed(s, status);
+    if (status) return failed(s, status, STEP_UNMAP, frame);
     return 0;
 }
 
@@ -850,8 +964,9 @@ static int submit(Session *s, const BloodDmaSurface *v, Input in) {
     if (idr) { d->frame_num = 0; d->idr_id ^= 1; }
     j->in = in;
     j->in.out.kind = idr ? 0 : 1;
-    VAStatus rc = encode(d, j, &s->c, v);
-    if (rc) return failed(s, rc);
+    uint32_t step = STEP_NONE;
+    VAStatus rc = encode(d, j, &s->c, v, &step);
+    if (rc) return failed(s, rc, step, frame_index(in.serial));
     ++s->pending;
     ++d->frame_num;
     d->retune = false;
@@ -866,4 +981,17 @@ static int change(Session *s, uint32_t op, uint32_t value) {
     if (s->c.mode == CBR || s->c.peak < value) s->c.peak = value;
     d->retune = true;
     return 0;
+}
+
+uint32_t blood_vaapi_diag(uint64_t id, Diag *out, uint8_t *nals, size_t cap) {
+    Session *s = get(id);
+    if (!s) return 0;
+    Driver *d = s->driver;
+    if (!d || !out) return (uint32_t)put(s, 0);
+    *out = d->diag;
+    uint32_t n = d->diag.nal_count;
+    if (n > cap) n = (uint32_t)cap;
+    if (n && nals) memcpy(nals, d->first_nals, n);
+    put(s, 0);
+    return 1;
 }

@@ -87,8 +87,8 @@ priv fn props_srt_check(raw: str) -> (bool, str) {
             let bad = ""
             if !u.passphrase().is_empty() || u.pbkeylen != 0 {
                 bad = "Passphrases can't be saved in a setup; use a plaintext URL"
-            } else if u.host != "127.0.0.1" {
-                bad = "Use a loopback address like srt://127.0.0.1:9000"
+            } else if u.mode == .Caller && (u.host == "0.0.0.0" || u.host == "::") {
+                bad = "Enter the host to connect to"
             } else if u.mode == .Rendezvous {
                 bad = "SRT sources support caller or listener mode"
             } else if u.latency > 4000u16 {
@@ -183,6 +183,28 @@ priv fn props_srt_put(mut m: Model, mut out: Vec<Cmd>, tail: str, value: std.jso
             edit_show(mut m, mut out, "sources@$id/url", .Null)
             return
         }
+        let srt_pass = ""
+        let srt_kl = 0u8
+        defer std.text.zeroize(mut srt_pass)
+        match link_net_split_srt_url(t) {
+            .Ok((clean, pw, kl)) => {
+                if !pw.is_empty() {
+                    if link_restricted(m) {
+                        let wp = pw; std.text.zeroize(mut wp)
+                        m.note = "Set the passphrase on the engine computer"; return
+                    }
+                    if !m.can("srt_key_set") {
+                        let wp = pw; std.text.zeroize(mut wp)
+                        m.note = "This engine can't store SRT passphrases"; return
+                    }
+                    srt_pass = pw
+                    srt_kl = kl
+                }
+                std.text.zeroize(mut t)
+                t = clean
+            },
+            .Err(why) => { m.note = why; return },
+        }
         let (ok, why) = props_srt_check(t)
         if !ok { m.note = why; return }
         let .Ok(nu) = (try srt.parse_url(t)) else { m.note = "Not a valid SRT URL"; return }
@@ -209,8 +231,25 @@ priv fn props_srt_put(mut m: Model, mut out: Vec<Cmd>, tail: str, value: std.jso
         props_srt_wipe(mut wn)
         let (ok2, why2) = props_srt_check(final_url)
         if !ok2 { std.text.zeroize(mut final_url); m.note = why2; return }
+        let changed_url = final_url != cur
+        let need_enc = !srt_pass.is_empty() && !isocast.proto.flag(row, "encrypted", false)
         let send = js(final_url)
         std.text.zeroize(mut final_url)
+        drop_typed(mut m, "propsx:srt/$id/url")
+        if !srt_pass.is_empty() {
+            if !changed_url && !need_enc {
+                link_net_queue_srt_pass(mut m, mut out, id, srt_pass, srt_kl, 0u64, 0u64, true)
+                return
+            }
+            let immediate = m.mode is .Live && !editing(m) && m.edits.is_empty()
+            let sent_id = if immediate { m.next_id } else { 0u64 }
+            let ahead = if m.mode is .Live { link_applies_ahead(m) } else { 0u64 }
+            let p = jo([("sources", ja([jo([("id", js(id)), ("url", send), ("encrypted", jn(true))])]))])
+            if edit_now(mut m, mut out, p, "Change address") {
+                link_net_queue_srt_pass(mut m, mut out, id, srt_pass, srt_kl, sent_id, ahead, false)
+            }
+            return
+        }
         edit_show(mut m, mut out, "sources@$id/url", send)
         return
     }
@@ -959,6 +998,7 @@ priv fn props_srt_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.
     let shown_url = props_srt_display_url(url)
     let redacted = m.remote_engine && props_srt_redacted(url)
     let enabled = isocast.proto.flag(row, "enabled", true)
+    link_net_status_row(m, mut v, p, id, enabled)
     side_row(mut v, p, "url", "Address") { mut v =>
         if redacted { one_line(mut v, "t", shown_url, SIDE_CONTROL, body(), p.dim) }
         else { entry(m, mut v, p, "field", "srt://127.0.0.1:9000", shown_url, .Fill, "propsx:srt/$id/url") }
@@ -995,10 +1035,11 @@ priv fn props_srt_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.
             }
         }
     }
+    let is_listener = if parsed is .Some(sp2) { sp2.0 == "listener" } else { false }
+    link_net_srt_extra(m, mut v, p, id, row, is_listener)
     side_row(mut v, p, "srt-on", "Enabled") { mut v => toggle_to(mut v, p, "on", enabled, "edit:sources@$id/enabled") }
-    let note = if redacted { "Contains a hidden stream ID; edit on the engine's computer" }
-        else { "Plaintext loopback only; passphrases are not saved in setups" }
-    side_hint(mut v, p, "srt-note", note)
+    side_row(mut v, p, "srt-phone", "") { mut v => button(mut v, p, "open", "Phone setup\u{2026}", .Quiet, .Hug, FIELD_H, true, .ConnectPhone) }
+    if redacted { side_hint(mut v, p, "srt-note", "Contains a hidden stream ID; edit on the engine's computer") }
 }
 
 /// Complete per-source property rows in the inspector.
@@ -1182,12 +1223,9 @@ priv fn props_source_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: s
             props_size_row(m, mut v, p, "col-size", "Size", row, "propsx:src/$id/size", "Auto", "Auto")
         }
         "srt" => props_srt_rows(m, mut v, p, id, row)
-        "whip" => {
-            side_row(mut v, p, "whip-on", "Enabled") { mut v => toggle_to(mut v, p, "on", isocast.proto.flag(row, "enabled", true), "edit:$at/enabled") }
-            side_row(mut v, p, "whip-id", "Source ID") { mut v => one_line(mut v, "t", id, SIDE_CONTROL, body(), p.ink) }
-            side_hint(mut v, p, "whip-note", "Publishers connect through whip_offer using this source ID (video only)")
-        }
-        "rtmp" => side_row(mut v, p, "url", "Address") { mut v => entry(m, mut v, p, "field", "rtmp://", isocast.proto.text(row, "url", ""), .Fill, "edit:$at/url") }
+        "whip" => link_net_whip_rows(m, mut v, p, id, row)
+        "rtmp" => link_net_rtmp_rows(m, mut v, p, id, row)
+        "rtsp" => link_net_rtsp_rows(m, mut v, p, id, row)
         "test_pattern" => {
             props_size_row(m, mut v, p, "tp-size", "Size", row, "propsx:src/$id/size", "1920", "1080")
             side_row(mut v, p, "tp-fps", "Frame rate") { mut v => number_or(m, mut v, p, "n", "60", isocast.proto.get(row, "fps"), 60.0, "fps", "propsx:src/$id/fps") }

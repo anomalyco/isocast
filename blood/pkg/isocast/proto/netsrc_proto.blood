@@ -1,0 +1,456 @@
+namespace isocast.proto
+
+pub const NETSRC_MAX: u64 = 4
+pub const NETSRC_DEFAULT_STALE_MS: u64 = 3000
+
+pub fn is_netsrc_kind(kind: str) -> bool {
+    kind == "rtmp" || kind == "rtsp"
+}
+
+pub fn netsrc_mode(row: std.json.Value) -> str {
+    let kind = text(row, "kind", "")
+    if kind == "rtsp" { return "pull" }
+    let m = text(row, "mode", "")
+    if !m.is_empty() { return m }
+    if !text(row, "url", "").is_empty() { "pull" } else { "listen" }
+}
+
+pub fn netsrc_is_credential_field(field: str) -> bool {
+    if field is "id" | "kind" | "name" | "enabled" | "mode" | "url" | "bind" | "port"
+        | "app" | "transport" | "allow_md5" | "stale_ms" | "audio" | "audio_filters"
+        | "filters" | "iso" | "width" | "height" | "fps" | "device" | "label"
+        | "muted" | "gain_db" | "pan" | "mono" | "history_frames" | "hidden_apps" | "remove" {
+        return false
+    }
+    let low = std.text.ascii_lower_str(field)
+    if low is "username" | "user" | "stream_key" | "streamkey" | "stream-key" | "key"
+        | "password" | "passwd" | "pass" | "pwd" | "passphrase" | "pbkeylen"
+        | "encryption" | "crypto" {
+        return true
+    }
+    is_stream_credential_field(field)
+}
+
+pub fn netsrc_url_has_userinfo(raw: str) -> bool {
+    let trimmed = raw.trim()
+    if (try trimmed.find("://")) is .Ok(pos) {
+        let i = pos + 3
+        let n = trimmed.len()
+        while i < n {
+            let b = trimmed.byte(i)
+            if b == '/' || b == '?' || b == '#' || b == '\\' { break }
+            if b == '@' { return true }
+            i += 1
+        }
+    }
+    if (try std.url.parse_view(trimmed)) is .Ok(u) {
+        if !u.userinfo.is_empty() { return true }
+    }
+    false
+}
+
+/// Source documents are shared with viewers and saved in collections.
+/// RTMP stream keys and RTSP credentials live in the secret store, never here.
+pub fn unsafe_netsrc_source(row: std.json.Value) -> bool {
+    if !is_netsrc_kind(text(row, "kind", "")) { return false }
+    if row is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if netsrc_is_credential_field(keys.get(i)) { return true }
+        }
+    }
+    let field = get(row, "url")
+    if field.as_str() is .Some(raw) {
+        if netsrc_url_has_userinfo(raw) { return true }
+    }
+    false
+}
+
+/// Fail closed on a saved or imported network source containing credentials:
+/// strip credential fields (and userinfo-bearing URLs) and turn the source off.
+priv fn netsrc_public_source(row: std.json.Value) -> std.json.Value {
+    let safe = std.json.object()
+    if row is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let val = values.get(i)
+            if netsrc_is_credential_field(key) || key == "enabled" { continue }
+            if key == "url" && val.as_str() is .Some(raw) && netsrc_url_has_userinfo(raw) { continue }
+            safe.push(key, val)
+        }
+    }
+    safe.push("enabled", value(false))
+    safe.finish()
+}
+
+priv fn netsrc_clean_token(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes {
+        if b <= 32 || b == 127 { return false }
+    }
+    true
+}
+
+priv fn netsrc_has_bad_escape(s: str) -> bool {
+    s.contains("%00") || s.contains("%0a") || s.contains("%0A") ||
+        s.contains("%0d") || s.contains("%0D")
+}
+
+pub fn netsrc_ip_multicast(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v) => (v.bits() >> 28) == 14,
+        .V6(v) => {
+            let o = v.octets()
+            if o[0] == 0xff { return true }
+            if v.hi == 0 && (v.lo >> 32) == 0xffff {
+                return (o[12] >> 4) == 14
+            }
+            false
+        },
+    }
+}
+
+pub fn netsrc_ip_unspecified(ip: std.sys.IpAddr) -> bool {
+    match ip {
+        .V4(v) => v.bits() == 0,
+        .V6(v) => {
+            if v.hi == 0 && v.lo == 0 { return true }
+            v.hi == 0 && v.lo == 0x0000_ffff_0000_0000
+        },
+    }
+}
+
+pub fn netsrc_ip_dialable(ip: std.sys.IpAddr) -> bool {
+    if netsrc_ip_unspecified(ip) || netsrc_ip_multicast(ip) { return false }
+    match ip {
+        .V4(v) => {
+            let b = v.octets()
+            b[0] != 0 && b[0] < 224 && v.bits() != 0xffff_ffff
+        },
+        .V6(v) => {
+            if v.hi == 0 && (v.lo >> 32) == 0xffff {
+                let o = v.octets()
+                return o[12] != 0 && o[12] < 224 && (v.lo & 0xffff_ffff) != 0xffff_ffff
+            }
+            true
+        },
+    }
+}
+
+priv fn netsrc_check_url(mut out: Vec<Problem>, path: str, raw: str, is_rtsp: bool) {
+    let limit = if is_rtsp { 8192u64 } else { 4096u64 }
+    let hint = if is_rtsp {
+        "expected an rtsp:// or rtsps:// URL without embedded credentials"
+    } else {
+        "expected an rtmp:// or rtmps:// URL with an app path and no embedded credentials"
+    }
+    if raw.is_empty() || raw.len() > limit || !netsrc_clean_token(raw) ||
+        raw.contains("\\") || raw.contains("#") || netsrc_has_bad_escape(raw) {
+        issue(mut out, path, hint)
+        return
+    }
+    let .Ok(u) = try std.url.parse_view(raw) else { issue(mut out, path, hint); return }
+    let ok_scheme = if is_rtsp {
+        u.scheme.eq_ignore_ascii_case("rtsp") || u.scheme.eq_ignore_ascii_case("rtsps")
+    } else {
+        u.scheme.eq_ignore_ascii_case("rtmp") || u.scheme.eq_ignore_ascii_case("rtmps")
+    }
+    if !ok_scheme || u.host.is_empty() || !u.userinfo.is_empty() || u.fragment.is_some() {
+        issue(mut out, path, hint)
+        return
+    }
+    let start = u.scheme.len() + 3
+    if start >= raw.len() || !raw[u.scheme.len()..].starts_with("://") {
+        issue(mut out, path, hint)
+        return
+    }
+    let bytes: [u8] = raw
+    let qpos = bytes.find_byte(start, bytes.len(), '?')
+    let spos = bytes.find_byte(start, qpos, '/')
+    let auth = raw[start..spos]
+    if auth.is_empty() || auth.contains("@") || auth.contains("%") || auth.ends_with(":") {
+        issue(mut out, path, hint)
+        return
+    }
+    if u.port is .Some(p) && p == 0 {
+        issue(mut out, path, "port must be in 1..65535")
+        return
+    }
+    let host = u.host.to_owned()
+    if host.starts_with("[") {
+        if host.len() < 4 || !host.ends_with("]") || !host.contains(":") {
+            issue(mut out, path, hint)
+            return
+        }
+        host = host[1..host.len() - 1].clone()
+    }
+    if host.is_empty() || host.len() > 255 {
+        issue(mut out, path, hint)
+        return
+    }
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) {
+        if !netsrc_ip_dialable(ip) {
+            issue(mut out, path, "target IP must be a unicast address, not unspecified or multicast")
+            return
+        }
+    }
+    if !is_rtsp {
+        if spos >= qpos {
+            issue(mut out, path, hint)
+            return
+        }
+        let trimmed_path = std.text.trim_bytes(u.path, |c| c == '/')
+        if trimmed_path.is_empty() {
+            issue(mut out, path, hint)
+            return
+        }
+    }
+}
+
+priv fn netsrc_valid_app(app: str) -> bool {
+    if app.is_empty() || app.len() > 128 || !netsrc_clean_token(app) { return false }
+    if app.starts_with("/") || app.ends_with("/") || app.contains("//") { return false }
+    !app.contains("?") && !app.contains("#") && !app.contains("\\") && !app.contains("@")
+}
+
+priv fn netsrc_binds_conflict(a: std.sys.IpAddr, b: std.sys.IpAddr) -> bool {
+    if a == b { return true }
+    let aw = netsrc_ip_unspecified(a)
+    let bw = netsrc_ip_unspecified(b)
+    if aw && bw { return true }
+    if (aw || bw) && a.family() == b.family() { return true }
+    // Dual-stack :: can collide with IPv4 binds on the same port.
+    (a is .V6(_) && aw) || (b is .V6(_) && bw)
+}
+
+priv fn netsrc_check(mut out: Vec<Problem>, s: Setup, _before: Setup, _edit: bool) {
+    let active = 0u64
+    let listeners: Vec<(std.sys.IpAddr, u16, str)> = []
+    for row in items(get(s.raw, "sources")) {
+        let kind = text(row, "kind", "")
+        if !is_netsrc_kind(kind) { continue }
+        let id = text(row, "id", "")
+        let path = if id.is_empty() { "sources.$kind" } else { "sources.$id" }
+        let enabled = flag(row, "enabled", true)
+        if enabled { active += 1 }
+        if unsafe_netsrc_source(row) {
+            issue(mut out, path, "store network source credentials with source_credential_set, not in setup")
+        }
+        let stale = get(row, "stale_ms")
+        if !stale.is_null() {
+            let ok = stale.as_u64() is .Some(ms) && ms >= 250 && ms <= 60000
+            if !ok { issue(mut out, "$path.stale_ms", "expected an integer in 250..60000") }
+        }
+        if kind == "rtmp" {
+            for rtsp_only in ["transport", "allow_md5"] {
+                if !get(row, rtsp_only).is_null() {
+                    issue(mut out, "$path.$rtsp_only", "only applies to rtsp sources")
+                }
+            }
+            let mode_val = get(row, "mode")
+            if !mode_val.is_null() {
+                let m = mode_val.as_str() ?? ""
+                if m != "listen" && m != "pull" {
+                    issue(mut out, "$path.mode", "expected listen or pull")
+                    continue
+                }
+            }
+            let mode = netsrc_mode(row)
+            let url_val = get(row, "url")
+            if !url_val.is_null() && !url_val.is_str() {
+                issue(mut out, "$path.url", "expected a string")
+            }
+            let url = url_val.as_str() ?? ""
+            if mode == "listen" {
+                if !url.is_empty() {
+                    issue(mut out, "$path.url", "omit url in rtmp listen mode or set mode to pull")
+                }
+                let bind_val = get(row, "bind")
+                let bind_str = if bind_val.is_null() { "127.0.0.1" } else { bind_val.as_str() ?? "" }
+                let bind_ip: Option<std.sys.IpAddr> = .None
+                if !bind_val.is_null() && !bind_val.is_str() {
+                    issue(mut out, "$path.bind", "expected a bare IPv4 or IPv6 address")
+                } else {
+                    match try std.sys.IpAddr.parse(bind_str) {
+                        .Ok(ip) => {
+                            if netsrc_ip_multicast(ip) {
+                                issue(mut out, "$path.bind", "multicast addresses cannot be bound")
+                            } else {
+                                bind_ip = .Some(ip)
+                            }
+                        },
+                        .Err(_) => issue(mut out, "$path.bind", "expected a bare IPv4 or IPv6 address"),
+                    }
+                }
+                let port_val = get(row, "port")
+                let port_num = 1935u16
+                let port_ok = true
+                if !port_val.is_null() {
+                    if port_val.as_u64() is .Some(p) && p >= 1 && p <= 65535 {
+                        port_num = p.to_u16()
+                    } else {
+                        issue(mut out, "$path.port", "expected an integer in 1..65535")
+                        port_ok = false
+                    }
+                }
+                let app_val = get(row, "app")
+                if !app_val.is_null() {
+                    let app = app_val.as_str() ?? ""
+                    if !app_val.is_str() || !netsrc_valid_app(app) {
+                        issue(mut out, "$path.app", "expected 1..128 characters without spaces, leading/trailing slashes, ?, # or @")
+                    }
+                }
+                if enabled && port_ok && bind_ip is .Some(ip) {
+                    for prev in listeners {
+                        if prev.1 == port_num && netsrc_binds_conflict(prev.0, ip) {
+                            issue(mut out, "$path.port", "port $port_num conflicts with rtmp source ${prev.2}")
+                            break
+                        }
+                    }
+                    listeners.push((ip, port_num, id.clone()))
+                }
+            } else {
+                for listen_only in ["bind", "port", "app"] {
+                    if !get(row, listen_only).is_null() {
+                        issue(mut out, "$path.$listen_only", "only applies to rtmp listen mode")
+                    }
+                }
+                if url.is_empty() {
+                    if enabled { issue(mut out, "$path.url", "expected an rtmp:// or rtmps:// URL in pull mode") }
+                } else {
+                    netsrc_check_url(mut out, "$path.url", url, false)
+                }
+            }
+        } else {
+            for rtmp_only in ["mode", "bind", "port", "app"] {
+                if !get(row, rtmp_only).is_null() {
+                    issue(mut out, "$path.$rtmp_only", "only applies to rtmp sources")
+                }
+            }
+            let tr = get(row, "transport")
+            if !tr.is_null() && tr.as_str() != .Some("tcp") {
+                issue(mut out, "$path.transport", "expected tcp")
+            }
+            let md5 = get(row, "allow_md5")
+            if !md5.is_null() && !md5.is_bool() {
+                issue(mut out, "$path.allow_md5", "expected true or false")
+            }
+            let url_val = get(row, "url")
+            if !url_val.is_null() && !url_val.is_str() {
+                issue(mut out, "$path.url", "expected a string")
+            } else {
+                let url = url_val.as_str() ?? ""
+                if url.is_empty() {
+                    if enabled { issue(mut out, "$path.url", "expected an rtsp:// or rtsps:// URL") }
+                } else {
+                    netsrc_check_url(mut out, "$path.url", url, true)
+                }
+            }
+        }
+    }
+    if active > NETSRC_MAX {
+        issue(mut out, "sources", "at most $NETSRC_MAX enabled rtmp/rtsp network sources")
+    }
+}
+
+/// Restricted callers cannot open listeners, dial new hosts, alter network
+/// settings, or re-enable a disabled rtmp/rtsp source.
+pub fn netsrc_authorize_rows(caller: Caller, before_raw: std.json.Value, after_raw: std.json.Value) fails { RpcError } {
+    if caller is .LocalPerson { .. } { return }
+    let old_sources = items(get(before_raw, "sources"))
+    for row in items(get(after_raw, "sources")) {
+        let kind = text(row, "kind", "")
+        if !is_netsrc_kind(kind) { continue }
+        let id = text(row, "id", "")
+        let .Some(i) = (old_sources.find_index { src => text(src, "id", "") == id }) else {
+            fail denied("sources.$id: a local person must add or configure $kind network sources")
+        }
+        let old = old_sources[i]
+        if text(old, "kind", "") != kind {
+            fail denied("sources.$id: a local person must add or configure $kind network sources")
+        }
+        for field in ["mode", "url", "bind", "port", "app", "transport", "allow_md5", "stale_ms"] {
+            if !json_equal(get(old, field), get(row, field)) {
+                fail denied("sources.$id.$field: a local person must change $kind network settings")
+            }
+        }
+        if !flag(old, "enabled", true) && flag(row, "enabled", true) {
+            fail denied("sources.$id.enabled: a local person must enable a $kind network source")
+        }
+    }
+}
+
+priv fn netsrc_authorize(caller: Caller, before: Setup, after: Setup) fails { RpcError } {
+    netsrc_authorize_rows(caller, before.raw, after.raw)?
+}
+
+priv fn netsrc_person_only(method: str, _params: std.json.Value) -> bool {
+    method == "source_credential_set" || method == "source_credential_clear"
+}
+
+priv fn netsrc_local_only_reason(method: str, _params: std.json.Value) -> Option<str> {
+    if method == "source_credential_set" || method == "source_credential_clear" {
+        .Some("only a local person can store or clear network source credentials")
+    } else {
+        .None
+    }
+}
+
+test "rtmp and rtsp source validation, credentials, cover and restricted callers" {
+    let base = parse_setup(r#"{"version":1,"name":"Net","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/recs","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"in1","kind":"rtmp","mode":"listen","bind":"127.0.0.1","port":19350,"app":"live"},{"id":"pull1","kind":"rtmp","url":"rtmp://127.0.0.1:19351/live/cam1"},{"id":"cam1","kind":"rtsp","url":"rtsp://192.0.2.10:554/stream1","transport":"tcp","allow_md5":false,"stale_ms":2000},{"id":"bare","kind":"rtmp"}],"scenes":[{"id":"main","items":[{"source":"in1"}]}]}"#)?
+    assert validate(base).is_empty()
+
+    // Cover refuses both rtmp and rtsp sources.
+    for sid in ["in1", "cam1"] {
+        let cov = from_setup(setup_patch(base.raw, parse_json("{\"cover\":{\"scene\":\"main\"},\"scenes\":[{\"id\":\"main\",\"items\":[{\"source\":\"$sid\"}]}]}")?))?
+        assert validate(cov).any { p => p.path == "cover.scene" }
+    }
+
+    // Credentials are refused by from_setup and stripped fail-closed by saved_setup.
+    for bad_row in [
+        r#"{"id":"c","kind":"rtmp","stream_key":"s3cr3t"}"#,
+        r#"{"id":"c","kind":"rtsp","url":"rtsp://viewer:s3cr3t@127.0.0.1:8554/live"}"#,
+        r#"{"id":"c","kind":"rtsp","url":"rtsp://127.0.0.1:8554/live","username":"viewer","password":"pw"}"#,
+    ] {
+        let doc = parse_json("{\"version\":1,\"name\":\"X\",\"sources\":[$bad_row]}")?
+        assert (try from_setup(doc)).is_err()
+        let cleaned = saved_setup(doc)
+        let enc = cleaned.encode()
+        assert !enc.contains("s3cr3t") && !enc.contains("viewer") && !enc.contains("\"pw\"")
+        let parsed = from_setup(cleaned)?
+        assert !flag(items(get(parsed.raw, "sources"))[0], "enabled", true)
+    }
+
+    // Invalid fields and port conflicts.
+    let conflict = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"bare","bind":"0.0.0.0","port":19350}]}"#)?))?
+    assert validate(conflict).any { p => p.path == "sources.bare.port" }
+    let bad_udp = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"cam1","transport":"udp"}]}"#)?))?
+    assert validate(bad_udp).any { p => p.path == "sources.cam1.transport" }
+    let bad_mcast = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"cam1","url":"rtsp://224.0.0.1:554/x"}]}"#)?))?
+    assert validate(bad_mcast).any { p => p.path == "sources.cam1.url" }
+    let bad_unspec = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"pull1","url":"rtmp://0.0.0.0:1935/live/a"}]}"#)?))?
+    assert validate(bad_unspec).any { p => p.path == "sources.pull1.url" }
+    let too_many = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"extra","kind":"rtsp","url":"rtsp://127.0.0.1:8555/x"}]}"#)?))?
+    assert validate(too_many).any { p => p.path == "sources" && p.message.contains("4") }
+
+    // Restricted callers may mute or disable existing sources, never add/edit/enable.
+    let mcp = Caller.LocalMcp { client: "mcp" }
+    let peer = Caller.RemotePeer { id: "p1", name: "Pad", can_apply: true }
+    let muted = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"cam1","audio":{"muted":true}}]}"#)?))?
+    let disabled = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"cam1","enabled":false}]}"#)?))?
+    let moved = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"cam1","url":"rtsp://127.0.0.1:22/x"}]}"#)?))?
+    let md5 = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"cam1","allow_md5":true}]}"#)?))?
+    let rebound = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"in1","bind":"0.0.0.0"}]}"#)?))?
+    let added = from_setup(setup_patch(disabled.raw, parse_json(r#"{"sources":[{"id":"new1","kind":"rtsp","url":"rtsp://192.0.2.9/a"}]}"#)?))?
+    for actor in [mcp, peer] {
+        authorize_change(actor, base, muted)?
+        authorize_change(actor, base, disabled)?
+        assert (try authorize_change(actor, disabled, base)).is_err()
+        assert (try authorize_change(actor, base, moved)).is_err()
+        assert (try authorize_change(actor, base, md5)).is_err()
+        assert (try authorize_change(actor, base, rebound)).is_err()
+        assert (try authorize_change(actor, disabled, added)).is_err()
+        assert authorize(actor, "source_credential_set", .Null).is_err()
+        assert authorize(actor, "source_credential_clear", .Null).is_err()
+        assert authorize(actor, "netsrc_status", .Null).is_ok()
+    }
+}
