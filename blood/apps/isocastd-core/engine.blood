@@ -413,6 +413,8 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let media_period = 1000000000u32/fps
     let media_rt = Host.set_realtime_thread(media_period, std.num.max(2000000u32, media_period/2), media_period)
     let rate = mediatime.Rate.new(fps.to_u64(), 1) ?? fail fault("invalid frame rate")
+    let init_debug = b.desired.with { mut v => v.debug }
+    replace_windows_gpu_on_start(b, cfg, init_debug)?
     let caps = compositor.Compositor.capabilities() ?? fail fault("${Host.label(.Gpu)} unavailable")
     let gpu_slot: Option<compositor.Engine> = .Some(Surfaces.open_gpu(cfg.cache, cfg.shader)?)
     defer close_gpu_opt(move gpu_slot)
@@ -600,7 +602,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     offscreen_invalidate_setup(mut off)
     defer release_offscreen_opt(mut off, mut gpu_slot)
     let lcache = LayoutCache {}
-    defer release_anim_pins(mut lcache.anim)
+    defer { release_anim_pins(mut lcache.anim); Surfaces.free_bank(EXIT_GHOST_BANK) ?? () }
     sync_temporal_sig_cache(mut lcache.temporal_sigs, setup, version)
     if full_mode { sync_transition_media(mut trans, b, setup, cfg, true) }
     let monitor_open = [false; 6]
@@ -629,7 +631,10 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let iso_wait_since = 0u64
     let pending_cover_epoch = 0u64
     let idle_meter = IdleMeter {}
+    let win_lost = ""
+    let prog_rendered = false
     while !b.halt.load(.Acquire) {
+        prog_rendered = false
         let frame = b.slots.recv() ?? fail fault("media deadline queue exhausted")
         let slot = frame.slot
         let due = frame.due
@@ -661,9 +666,15 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         // returned. Quiesce all readers before polling or replacing a feed.
         let leased = !feeds.is_empty() || !external.pages.is_empty() || !external.inputs.is_empty() || trans.was_active || extra_transitions_active(extra_trans)
         warnings.bp_wait_us = BP_TICK_WAIT_US
+        win_lost = check_windows_gpu_loss(cfg, frame.state.debug, active, frame_no, slot.to_u64())
+        if !win_lost.is_empty() { break }
         if frame.state.epoch > previous.epoch { advance_recovery_epoch(mut encs, frame.state.epoch) }
-        if (!holding || leased) && finish_pictures_opt(mut gpu_slot, mut encs, if leased { .Quiesce } else { .Pipeline }, mut warnings.bp_wait_us, gpu_rec.enabled)? {
-            gpu_loss_enter(b, mut gpu_rec, mut gpu_slot, mut route, mut rec_state, mut encs, mut off, mut tap, mut blend, mut trans, mut extra_trans, mut warmed_variants, active, take, frame_no, fps, frame.state, "${Host.label(.Gpu)} fence: device lost")?
+        if !holding || leased {
+            match try finish_pictures_opt(mut gpu_slot, mut encs, if leased { .Quiesce } else { .Pipeline }, mut warnings.bp_wait_us, gpu_rec.enabled) {
+                .Ok(true) => gpu_loss_enter(b, mut gpu_rec, mut gpu_slot, mut route, mut rec_state, mut encs, mut off, mut tap, mut blend, mut trans, mut extra_trans, mut warmed_variants, active, take, frame_no, fps, frame.state, "${Host.label(.Gpu)} fence: device lost")?,
+                .Ok(false) => {},
+                .Err(e) => { win_lost = windows_gpu_loss_or_fail(cfg, e)?; break },
+            }
         }
         if tap.pending.is_some() { finish_snapshot_opt(mut tap, b, mut gpu_slot, frame.state.epoch) }
         let draining = Host.mark()
@@ -719,7 +730,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                 if !full_mode || upgraded { reset_snap_tap(mut tap) }
                 let next_sides = wasm_sides(b.wasm, d.wasm)
                 if full_mode {
-                    prepare_external(mut external, next, cfg, update.pages)?
+                    if (try prepare_external(mut external, next, cfg, update.pages)) is .Err(e) {
+                        win_lost = windows_gpu_loss_or_fail(cfg, e)?; break
+                    }
                     if !audio && !visual_only(next) { fail fault("${Host.label(.Audio)} unavailable for new setup") }
                     let next_ports = audio_ports(next, next_sides)
                     for p in ports {
@@ -948,14 +961,24 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         let done = active && (crowded || !d.record || (d.limit != 0 && total >= d.limit))
         let snapshot = if (d.watching & SNAP_VIEWER) != 0 && tap.pending.is_none() { snapshot_request(b, d, setup) } else { Option<SnapRequest>.None }
         if tap.pending.is_none() && (snapshot.is_some() || tap.key != 0) {
-            snapshot_inputs(mut tap, snapshot, full_mode, setup, d, cfg, mut pic_bank, mut text_bank, b, mut feeds, wanted, mut external, saved_pages, mut screen)?
+            if (try snapshot_inputs(mut tap, snapshot, full_mode, setup, d, cfg, mut pic_bank, mut text_bank, b, mut feeds, wanted, mut external, saved_pages, mut screen)) is .Err(e) {
+                win_lost = windows_gpu_loss_or_fail(cfg, e)?; break
+            }
         }
         let has_live = (feeds.any { f => !f.spec.id.is_empty() }) || !external.pages.is_empty() || !external.inputs.is_empty()
         let keep_lease = has_live && snapshot_reading(tap)
         let ready = if keep_lease { false }
             else if !full_mode {
-                if tap.external && tap.inputs is .Some(inputs) { poll_external(b, mut external, inputs, d, clock.origin, due, !active)? } else { true }
-            } else { poll_external(b, mut external, setup, d, clock.origin, due, !active)? }
+                if tap.external && tap.inputs is .Some(inputs) {
+                    match try poll_external(b, mut external, inputs, d, clock.origin, due, !active) {
+                        .Ok(v) => v, .Err(e) => { win_lost = windows_gpu_loss_or_fail(cfg, e)?; break },
+                    }
+                } else { true }
+            } else {
+                match try poll_external(b, mut external, setup, d, clock.origin, due, !active) {
+                    .Ok(v) => v, .Err(e) => { win_lost = windows_gpu_loss_or_fail(cfg, e)?; break },
+                }
+            }
         let start = d.session > 0 && d.session != session && ready && !gpu_rec.lost
         if start && d.record {
             if iso_wait_since == 0 { iso_wait_since = due.to_u64() }
@@ -977,15 +1000,23 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         if d.portrait_live && !previous.portrait_live { notice(b, .StreamOrigin { portrait: true, at: frame_no }) }
         let cut = d.portrait_live != previous.portrait_live || d.replaying != previous.replaying || d.replay_mask != previous.replay_mask || d.stream_tracks != previous.stream_tracks || d.epoch != previous.epoch || d.paused != previous.paused || d.live != previous.live
         if !holding && (split || done || arm || cut || start || !d.running) {
-            if finish_pictures_opt(mut gpu_slot, mut encs, .Drain, mut warnings.bp_wait_us, gpu_rec.enabled)? {
-                gpu_loss_enter(b, mut gpu_rec, mut gpu_slot, mut route, mut rec_state, mut encs, mut off, mut tap, mut blend, mut trans, mut extra_trans, mut warmed_variants, active, take, frame_no, fps, d, "${Host.label(.Gpu)} fence: device lost")?
-                if start { start = false }
+            match try finish_pictures_opt(mut gpu_slot, mut encs, .Drain, mut warnings.bp_wait_us, gpu_rec.enabled) {
+                .Ok(true) => {
+                    gpu_loss_enter(b, mut gpu_rec, mut gpu_slot, mut route, mut rec_state, mut encs, mut off, mut tap, mut blend, mut trans, mut extra_trans, mut warmed_variants, active, take, frame_no, fps, d, "${Host.label(.Gpu)} fence: device lost")?
+                    if start { start = false }
+                },
+                .Ok(false) => {},
+                .Err(e) => { win_lost = windows_gpu_loss_or_fail(cfg, e)?; break },
             }
         }
         returns(b, mut route)
         dispatch(b, mut route)?
         let split_start = if split { ticks() } else { 0i64 }
-        drain_video(b, mut route, mut encs, split || done || arm || (active && (d.epoch != previous.epoch || (d.paused && !previous.paused))))?
+        if (try drain_video(b, mut route, mut encs, split || done || arm || (active && (d.epoch != previous.epoch || (d.paused && !previous.paused))))) is .Err(e) {
+            win_lost = windows_gpu_loss_or_fail(cfg, e)?; break
+        }
+        win_lost = windows_gpu_loss_reason(cfg)
+        if !win_lost.is_empty() { break }
         step_recovery(b, mut route, mut rec_state, mut encs, active, take, frame_no, fps, d, done || split, !d.running, false)?
         if split { split_wait_us = elapsed_us(ticks(), split_start) }
         Host.span(7, draining)
@@ -1218,7 +1249,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                     if gpu_rec.enabled && e.device_lost {
                         gpu_rec.need_live_sync = true
                         gpu_loss_enter(b, mut gpu_rec, mut gpu_slot, mut route, mut rec_state, mut encs, mut off, mut tap, mut blend, mut trans, mut extra_trans, mut warmed_variants, active, take, frame_no, fps, d, e.message)?
-                    } else { fail e }
+                    } else { win_lost = windows_gpu_loss_or_fail(cfg, e)?; break }
                 } else {
                     label_encoders(mut encs, views, setup, route)
                 }
@@ -1252,10 +1283,14 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                         if encs[k].session == old_sess { e_idx = k; break }
                     }
                     if e_idx < encs.len() {
-                        if finish_one_opt(mut gpu_slot, mut encs[e_idx], .Drain, mut warnings.bp_wait_us, gpu_rec.enabled)? {
-                            gpu_loss_enter(b, mut gpu_rec, mut gpu_slot, mut route, mut rec_state, mut encs, mut off, mut tap, mut blend, mut trans, mut extra_trans, mut warmed_variants, active, take, frame_no, fps, d, "${Host.label(.Gpu)} fence: device lost")?
+                        match try finish_one_opt(mut gpu_slot, mut encs[e_idx], .Drain, mut warnings.bp_wait_us, gpu_rec.enabled) {
+                            .Ok(true) => gpu_loss_enter(b, mut gpu_rec, mut gpu_slot, mut route, mut rec_state, mut encs, mut off, mut tap, mut blend, mut trans, mut extra_trans, mut warmed_variants, active, take, frame_no, fps, d, "${Host.label(.Gpu)} fence: device lost")?,
+                            .Ok(false) => {},
+                            .Err(e) => { win_lost = windows_gpu_loss_or_fail(cfg, e)?; break },
                         }
-                        collect(b, mut route, mut encs[e_idx], encs[e_idx].pool.live() > 0)?
+                        if (try collect(b, mut route, mut encs[e_idx], encs[e_idx].pool.live() > 0)) is .Err(e) {
+                            win_lost = windows_gpu_loss_or_fail(cfg, e)?; break
+                        }
                         if encs[e_idx].rec.phase is .Faulted | .Waiting | .Dead { close_encoder_session(mut encs[e_idx], true) }
                         let _ = route.hub.unsubscribe(MONITOR+i)
                         dispatch(b, mut route)?
@@ -1265,7 +1300,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                         let mbank = if prev_bank != 0 { prev_bank } else { sink_bank(MONITOR+i) }
                         let session = subscribe(mut route, config, MONITOR+i)?
                         dispatch(b, mut route)?
-                        let next_enc = encoder_at(config, session, mbank, true, !cfg.require_hw)?
+                        let next_enc = match try encoder_at(config, session, mbank, true, !cfg.require_hw) {
+                            .Ok(v) => move v, .Err(e) => { win_lost = windows_gpu_loss_or_fail(cfg, e)?; break },
+                        }
                         if next_enc.video is .Some(v) { Codecs.set_load_protected(v, false) }
                         restore_encoder_slot(mut encs, move next_enc, mut tail)
                         for v in mut views {
@@ -1277,7 +1314,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
                     }
                 } else {
                     let session = subscribe(mut route, config, MONITOR+i)?
-                    let enc = encoder_at(config, session, sink_bank(MONITOR+i), true, !cfg.require_hw)?
+                    let enc = match try encoder_at(config, session, sink_bank(MONITOR+i), true, !cfg.require_hw) {
+                        .Ok(v) => move v, .Err(e) => { win_lost = windows_gpu_loss_or_fail(cfg, e)?; break },
+                    }
                     if enc.video is .Some(v) { Codecs.set_load_protected(v, false) }
                     encs.push_linear(move enc)
                     views.push(View { monitor: true, watch: i, stream: true, width: watch.width, height: watch.height })
@@ -1292,6 +1331,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             }
             if watch.revision != previous.monitors[i].revision { route.hub.drop_slow(MONITOR+i) ?? (); dispatch(b, mut route)? }
         }
+        if !win_lost.is_empty() { break }
         let base_monitor = if !external.pages.is_empty() || !external.inputs.is_empty() { 9600u64 } else if ports.is_empty() { 0u64 } else { 3072u64 }
         let monitor_hold = std.num.max(live_hold(base_monitor, live_extra, fps), wasm_hold)
         let monitor_end = samples(slot.to_u64()+1, fps).saturating_sub(monitor_hold)
@@ -1569,6 +1609,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             // -> monitors -> source ISOs -> shared preview/multiview feeds -> snapshots.
             let scene = program_frame(mut gpu, caps, b, mut blend, mut trans, mut off, mut lcache, live_lctx, draw_setup, d, due, index, pslot,
                 live, clips, outgoing_clips(pinned, clips, pinned_live, d.epoch), .None, mut screen, max_layers)
+            if route.disk { prog_rendered = true }
             match try render(b, mut warnings, mut gpu, caps, scene, outputs, mut encs, duration, force, route.forced) {
                 .Ok(prog_fence) => offscreen_note_fence(mut off, prog_fence),
                 .Err(e) => {
@@ -1638,7 +1679,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             }
             put_gpu(mut gpu_slot, move gpu)
         }
-        if fatal_render is .Some(e) { fail e }
+        if fatal_render is .Some(e) { win_lost = windows_gpu_loss_or_fail(cfg, e)?; break }
         let tick_lost = !lost_reason.is_empty()
         if tick_lost {
             for i in 0..extra.len() {
@@ -1662,7 +1703,10 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         // Check GPU counters before emitting CoverApplied so a DeviceLost
         // latched by a secondary pass (camera/shared/snapshot) never reports
         // drawn: true for pending frames that gpu_loss_enter is about to drop.
-        let (stats_opt, stats_lost) = gpu_stats_opt(mut gpu_slot, gpu_rec.enabled)?
+        let (stats_opt, stats_lost) = match try gpu_stats_opt(mut gpu_slot, gpu_rec.enabled) {
+            .Ok(v) => v,
+            .Err(e) => { win_lost = windows_gpu_loss_or_fail(cfg, e)?; break },
+        }
         if stats_opt is .Some(stats) {
             timing.info.buffers = gpu_rec.buffers_base + stats.cmd_buffers_submitted
             gpu_rec.last_buffers = timing.info.buffers
@@ -1671,6 +1715,10 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         } else if stats_lost {
             tick_lost = true
             gpu_loss_enter(b, mut gpu_rec, mut gpu_slot, mut route, mut rec_state, mut encs, mut off, mut tap, mut blend, mut trans, mut extra_trans, mut warmed_variants, active, take, frame_no, fps, d, "${Host.label(.Gpu)} counters: device lost")?
+        }
+        if (encs.any { e => e.rec.phase is .Faulted }) {
+            win_lost = windows_gpu_loss_reason(cfg)
+            if !win_lost.is_empty() { break }
         }
         if !d.covered { anim_prune_pins(mut lcache.anim, d.version, d.epoch) }
         if route.disk && !source_failed && !tick_lost && (view_ids.any { id => !views[id].stream }) { iso_frames += 1 }
@@ -1710,6 +1758,7 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             audio_floor(mut mix, d, due, frame_no, fps)
             sync_stinger_audio(mut mix, trans, d, due, frame_no, fps)
             frame_no += 1
+            prog_rendered = false
             total += 1
             let prev_mix_cursor = mix.cursor
             if audio {
@@ -1759,6 +1808,29 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         Host.span(5, audio_start)
         if slot%30 == 0 { report(b, timing, route.lost) }
         previous = d
+    }
+    if !win_lost.is_empty() {
+        abort_lost_gpu_encoders(b, mut route, mut encs)
+        if !active { fail fault(win_lost) }
+        route.disk = true
+        let cur_d = b.desired.with { mut v => v.clone() }
+        let end_d = if cur_d.epoch >= previous.epoch { cur_d } else { previous.clone() }
+        let end_frames = if prog_rendered { frame_no.saturating_add(1) } else { frame_no }
+        if audio {
+            encode_rec_bus(b, mut route, mut mix, mut aac, mut extra_aac, mut bank, mut shm, ports,
+                end_d, samples(end_frames, fps), true, true, false, end_d) catch {
+                e => warning_notice(b, "GPU loss audio flush: ${e.message}"),
+            }
+        }
+        finish_path(mut screen, b, previous, take) catch {
+            e => warning_notice(b, "GPU loss pointer flush: ${e.message}"),
+        }
+        publish_take_captures(b, setup, views, feeds, cap_base, route.program, total, true)
+        report(b, timing, route.lost)
+        end_take_recovery(b, mut rec_state, mut encs, take, end_frames, fps)
+        notice(b, gpu_lost_notice(win_lost))
+        if !enqueue_write(b, .End { split: false, frames: end_frames, iso_frames }) { fail fault(win_lost) }
+        return
     }
     warnings.bp_wait_us = BP_TICK_WAIT_US
     if finish_pictures_opt(mut gpu_slot, mut encs, .Drain, mut warnings.bp_wait_us, gpu_rec.enabled)? {
