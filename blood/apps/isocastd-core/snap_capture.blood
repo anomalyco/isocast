@@ -113,26 +113,73 @@ priv fn snapshot_mask_refs(setup: isocast.proto.Setup, filters: std.json.Value, 
     }
 }
 
-priv fn snapshot_item_refs(setup: isocast.proto.Setup, items: std.json.Value, mut ids: std.BTreeSet<str>,
-    mut seen: std.BTreeSet<str>, mut visits: u64, depth: u32) {
-    if depth >= 4 || visits >= isocast.proto.MAX_LAYOUT_NODES { return }
-    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
-    for row in isocast.proto.items(items) {
+priv fn snapshot_scan_items(rows: std.json.Value, mut ids: std.BTreeSet<str>,
+    mut queue: Vec<(str, u32)>, scene_depth: u32, item_depth: u64, mut visits: u64) {
+    if item_depth >= isocast.proto.MAX_LAYOUT_DEPTH || visits >= isocast.proto.MAX_LAYOUT_NODES { return }
+    for row in isocast.proto.items(rows) {
         if visits >= isocast.proto.MAX_LAYOUT_NODES { return }
         visits += 1
         if !isocast.proto.flag(row, "visible", true) { continue }
         let src = isocast.proto.text(row, "source", "")
         if !src.is_empty() { let _ = ids.insert(src) }
         let kids = isocast.proto.get(row, "children")
-        if kids.is_array() { snapshot_item_refs(setup, kids, mut ids, mut seen, mut visits, depth+1) }
+        if kids.is_array() {
+            snapshot_scan_items(kids, mut ids, mut queue, scene_depth, item_depth + 1, mut visits)
+        }
         let nested = isocast.proto.text(row, "scene", "")
-        if nested.is_empty() || !seen.insert(nested.clone()) { continue }
+        if !nested.is_empty() && scene_depth + 1 <= isocast.proto.MAX_SCENE_NESTING.to_u32() {
+            queue.push((nested, scene_depth + 1))
+        }
+    }
+}
+
+priv fn snapshot_item_refs(setup: isocast.proto.Setup, items: std.json.Value, mut ids: std.BTreeSet<str>,
+    mut seen: std.BTreeSet<str>, mut visits: u64, depth: u32) {
+    snapshot_item_refs_canvas(setup, items, "", mut ids, mut seen, mut visits, depth)
+}
+
+priv fn snapshot_item_refs_canvas(setup: isocast.proto.Setup, items: std.json.Value, canvas: str,
+    mut ids: std.BTreeSet<str>, mut seen: std.BTreeSet<str>, mut visits: u64, depth: u32) {
+    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    let seen_extra = std.BTreeSet.new<str>()
+    let queue: Vec<(str, str, u32)> = []
+    let init_q: Vec<(str, u32)> = []
+    snapshot_scan_items(items, mut ids, mut init_q, depth, 0, mut visits)
+    for (nested, sc_depth) in init_q {
+        queue.push((nested.clone(), canvas.clone(), sc_depth))
+    }
+    let qi = 0u64
+    while qi < queue.len() && visits < isocast.proto.MAX_LAYOUT_NODES {
+        let nested = queue[qi].0.clone()
+        let cid = queue[qi].1.clone()
+        let sc_depth = queue[qi].2
+        qi += 1
+        if !cid.is_empty() {
+            if !seen_extra.insert(nested.clone()) { continue }
+        } else {
+            if !seen.insert(nested.clone()) { continue }
+        }
         for sc in raw_scenes {
             if isocast.proto.text(sc, "id", "") == nested {
-                snapshot_item_refs(setup, isocast.proto.get(sc, "items"), mut ids, mut seen, mut visits, depth+1)
+                let sc_items = isocast.proto.get(sc, "items")
+                let has_extra = false
+                if !cid.is_empty() {
+                    if resolve_extra_canvas_slot(sc, cid) is .Some((lay, _)) {
+                        has_extra = true
+                        sc_items = isocast.proto.get(lay, "items")
+                    }
+                }
+                let next_cid = if !cid.is_empty() && (has_extra || scene_uses_layout(sc)) { cid } else { "" }
+                let sub_q: Vec<(str, u32)> = []
+                snapshot_scan_items(sc_items, mut ids, mut sub_q, sc_depth, 0, mut visits)
+                for (child, child_depth) in sub_q {
+                    queue.push((child.clone(), next_cid.clone(), child_depth))
+                }
+                break
             }
         }
     }
+    for s in seen_extra.to_vec_cloned() { let _ = seen.insert(s.clone()) }
 }
 
 // Collect visible video sources for one request. An extra layout replaces
@@ -147,26 +194,88 @@ priv fn snapshot_refs(setup: isocast.proto.Setup, r: SnapRequest, d: Demand) -> 
     let scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
     if i >= scenes.len() { return ids }
     let items = isocast.proto.get(scenes[i], "items")
+    let has_extra = false
     if !r.canvas.is_empty() {
-        let layout = snapshot_layout(scenes[i], r.canvas)
-        if isocast.proto.get(layout, "items").is_array() { items = isocast.proto.get(layout, "items") }
+        if resolve_extra_canvas_slot(scenes[i], r.canvas) is .Some((lay, _)) {
+            has_extra = true
+            items = isocast.proto.get(lay, "items")
+        }
     }
+    let eff_canvas = if !r.canvas.is_empty() && (has_extra || scene_uses_layout(scenes[i])) { r.canvas.clone() } else { "" }
     let seen = std.BTreeSet.new<str>()
     let visits = 0u64
-    snapshot_item_refs(setup, items, mut ids, mut seen, mut visits, 0)
+    snapshot_item_refs_canvas(setup, items, eff_canvas, mut ids, mut seen, mut visits, 0)
+    let done_src = std.BTreeSet.new<str>()
     let added = true
     let round = 0u32
-    while added && round < 8 {
+    while added && round < isocast.proto.MAX_MASK_DEPTH {
         added = false
         round += 1
         for src in setup.sources {
-            if !ids.contains(src.id) { continue }
+            if !ids.contains(src.id) || !done_src.insert(src.id.clone()) { continue }
             let before = ids.len()
             snapshot_mask_refs(setup, src.filters, mut ids)
             if ids.len() > before { added = true }
         }
     }
     ids
+}
+
+/// Collect scene IDs reachable from one snapshot request (target scene, nested scenes, and mask_scenes).
+priv fn snapshot_scene_refs(setup: isocast.proto.Setup, r: SnapRequest, d: Demand) -> std.BTreeSet<str> {
+    let seen = std.BTreeSet.new<str>()
+    if r.covered || !r.source.is_empty() { return seen }
+    let i = if r.program && r.canvas.is_empty() { d.scene }
+        else { setup.scenes.find_index { sc => sc.id == r.scene } ?? return seen }
+    let scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    if i >= scenes.len() { return seen }
+    let root_id = isocast.proto.text(scenes[i], "id", "")
+    if !root_id.is_empty() { let _ = seen.insert(root_id) }
+    let items = isocast.proto.get(scenes[i], "items")
+    let has_extra = false
+    if !r.canvas.is_empty() {
+        if resolve_extra_canvas_slot(scenes[i], r.canvas) is .Some((lay, _)) {
+            has_extra = true
+            items = isocast.proto.get(lay, "items")
+        }
+    }
+    let eff_canvas = if !r.canvas.is_empty() && (has_extra || scene_uses_layout(scenes[i])) { r.canvas.clone() } else { "" }
+    let ids = std.BTreeSet.new<str>()
+    let visits = 0u64
+    snapshot_item_refs_canvas(setup, items, eff_canvas, mut ids, mut seen, mut visits, 0)
+    // Track main-layout mask_scene visits separately so a scene first visited
+    // via an extra-canvas override still has its main layout walked as a mask.
+    let seen_main = std.BTreeSet.new<str>()
+    let done_src = std.BTreeSet.new<str>()
+    let added = true
+    let round = 0u32
+    while added && round < isocast.proto.MAX_MASK_DEPTH {
+        added = false
+        round += 1
+        for src in setup.sources {
+            if !ids.contains(src.id) || !done_src.insert(src.id.clone()) { continue }
+            for f in isocast.proto.items(src.filters) {
+                if !isocast.proto.flag(f, "enabled", true) || isocast.proto.text(f, "kind", "") != "source_mask" { continue }
+                let ms = isocast.proto.text(f, "mask_source", "")
+                if !ms.is_empty() && ids.insert(ms) { added = true }
+                let msc = isocast.proto.text(f, "mask_scene", "")
+                if !msc.is_empty() && seen_main.insert(msc.clone()) {
+                    let _ = seen.insert(msc.clone())
+                    added = true
+                    for sc in scenes {
+                        if isocast.proto.text(sc, "id", "") == msc {
+                            snapshot_item_refs_canvas(setup, isocast.proto.get(sc, "items"), "", mut ids, mut seen_main, mut visits, 0)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for sc in setup.scenes {
+        if seen_main.contains(sc.id) { let _ = seen.insert(sc.id.clone()) }
+    }
+    seen
 }
 
 // Build a temporary input-selection projection containing only `refs` for
@@ -182,7 +291,7 @@ priv fn snap_only_setup(setup: isocast.proto.Setup, d: Demand, refs: std.BTreeSe
         inputs.sources[i].iso = keep
         if i < orig_rows.len() {
             let row = orig_rows[i].clone()
-            if !keep && (inputs.sources[i].kind is "srt" | "whip" | "browser" | "camera" | "display" | "window") {
+            if !keep && (inputs.sources[i].kind is "srt" | "whip" | "browser" | "camera" | "display" | "window" | "application") {
                 row = assigned(row, "enabled", isocast.proto.value(false))
             }
             raw_sources.push(row)
@@ -204,7 +313,7 @@ priv fn snap_only_setup(setup: isocast.proto.Setup, d: Demand, refs: std.BTreeSe
 
 // Build a picture-selection projection keeping only `keep_ids` images and
 // slideshows so an idle snapshot never decodes unrelated scenes.
-priv fn snap_picture_setup(setup: isocast.proto.Setup, keep_ids: std.BTreeSet<str>) -> isocast.proto.Setup {
+priv fn snap_picture_setup(setup: isocast.proto.Setup, keep_ids: std.BTreeSet<str>, keep_scenes: std.BTreeSet<str>) -> isocast.proto.Setup {
     let pic_setup = setup.clone()
     pic_setup.recording.iso = isocast.proto.object([("enabled", isocast.proto.value(false))])
     for i in 0..pic_setup.sources.len() {
@@ -216,6 +325,9 @@ priv fn snap_picture_setup(setup: isocast.proto.Setup, keep_ids: std.BTreeSet<st
         }
         pic_setup.sources[i].iso = in_keep && (has_pic || has_fasset)
         if !in_keep { pic_setup.sources[i].filters = .Null }
+    }
+    for i in 0..pic_setup.scenes.len() {
+        if !keep_scenes.contains(pic_setup.scenes[i].id) { pic_setup.scenes[i].filters = .Null }
     }
     pic_setup.raw = assigned(pic_setup.raw, "scenes", isocast.proto.array([]))
     pic_setup.raw = assigned(pic_setup.raw, "vertical", .Null)
@@ -246,7 +358,7 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
     let .Some(r) = request else {
         if had_images {
             if full_mode { sync_pictures(mut pic_bank, b, setup, cfg, false) }
-            else { sync_pictures(mut pic_bank, b, snap_picture_setup(setup, std.BTreeSet.new<str>()), cfg, false) }
+            else { sync_pictures(mut pic_bank, b, snap_picture_setup(setup, std.BTreeSet.new<str>(), std.BTreeSet.new<str>()), cfg, false) }
         }
         if had_texts {
             if full_mode { sync_texts(mut text_bank, b, setup, d, cfg, false) }
@@ -260,13 +372,13 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
             if had_texts { sync_texts(mut text_bank, b, setup, d, cfg, false) }
             return
         }
-        let cover_ids = cover_source_ids(setup)
+        let (cover_ids, cover_scenes) = cover_reachable_ids(setup)
         for id in isocast.proto.cover_media(setup) ?? [] { let _ = cover_ids.insert(id.clone()) }
         let has_cover_pic = (setup.sources.any { src =>
             (src.kind == "image" || src.kind == "slideshow") && cover_ids.contains(src.id) && source_enabled(setup, src.id)
-        }) || sources_have_filter_assets(setup, cover_ids)
+        }) || sources_have_filter_assets(setup, cover_ids) || scenes_have_filter_assets(setup, cover_scenes)
         if has_cover_pic || had_images {
-            sync_pictures(mut pic_bank, b, snap_picture_setup(setup, cover_ids), cfg, false)
+            sync_pictures(mut pic_bank, b, snap_picture_setup(setup, cover_ids, cover_scenes), cfg, false)
             tap.images = has_cover_pic
         }
         let cover_texts = collect_snapshot_text_wants(setup, r, d, cfg)
@@ -294,7 +406,7 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
                 let one_id = std.BTreeSet.new<str>()
                 let _ = one_id.insert(src.id.clone())
                 let need_fa = sources_have_filter_assets(setup, one_id) &&
-                    !(pic_bank.filter_watch.any { w => w.source_id == src.id })
+                    !(pic_bank.filter_watch.any { w => !w.is_scene && w.source_id == src.id })
                 if need_pic || need_fa {
                     let img_setup = setup.clone()
                     img_setup.sources[i].iso = true
@@ -337,7 +449,7 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
         }
         if src.kind == "image" || src.kind == "slideshow" {
             continue
-        } else if src.kind == "display" && !cfg.screen_script.is_empty() {
+        } else if (src.kind == "display" || src.kind == "application") && !cfg.screen_script.is_empty() {
             need_scripted = true
         } else if live_capture_kind(src.kind) {
             need_video = true
@@ -345,9 +457,11 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
             need_ext = true
         }
     }
-    if !pic_refs.is_empty() || had_images {
-        sync_pictures(mut pic_bank, b, snap_picture_setup(setup, pic_refs), cfg, false)
-        tap.images = !pic_refs.is_empty()
+    let sc_refs = snapshot_scene_refs(setup, r, d)
+    let need_scene_fa = scenes_have_filter_assets(setup, sc_refs)
+    if !pic_refs.is_empty() || need_scene_fa || had_images {
+        sync_pictures(mut pic_bank, b, snap_picture_setup(setup, pic_refs, sc_refs), cfg, false)
+        tap.images = !pic_refs.is_empty() || need_scene_fa
     }
     let text_wants = collect_snapshot_text_wants(setup, r, d, cfg)
     if !text_wants.is_empty() || had_texts {
@@ -360,7 +474,7 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
     if !need_video && !need_scripted && !need_ext { return }
     let only = snap_only_setup(setup, d, refs)
     if need_video {
-        let only_video = [spec.clone() for spec in video_inputs(only, !cfg.screen_script.is_empty()) if refs.contains(spec.id)]
+        let only_video = snap_video_inputs(only, refs, !cfg.screen_script.is_empty())
         reconcile_video(mut feeds, only_video)
         camera_policy(mut feeds, setup)
         tap.video = true
@@ -472,8 +586,9 @@ priv fn snapshot_scene_with(mut cache: SnapLayoutCache, r: SnapRequest, full_mod
     let source = setup.sources.find_index { src => src.id == r.source }
     if !r.source.is_empty() {
         let i = source ?? fail fault("snapshot: unknown source")
-        view.width = setup.sources[i].width
-        view.height = setup.sources[i].height
+        let (sw, sh) = live_surface_size(r.source, live, clips) ?? (setup.sources[i].width, setup.sources[i].height)
+        view.width = sw
+        view.height = sh
     } else if !d.covered {
         let i = setup.scenes.find_index { sc => sc.id == r.scene } ?? fail fault("snapshot: unknown scene")
         state.scene = i
@@ -499,6 +614,110 @@ priv fn snapshot_scene_with(mut cache: SnapLayoutCache, r: SnapRequest, full_mod
                 compositor.Rect.full(view.width, view.height), 1.0, 1.0, "", 0, false)
         } else { screens(mut screen, mut scene, state, compose_setup, view, false) }
     } else { screens(mut screen, mut scene, state, compose_setup, view, false) }
+    if !d.covered && source is .Some(i) {
+        let src = setup.sources[i]
+        if scene.layers.is_empty() && src.kind != "text" { fail fault("snapshot: no picture for source") }
+        let size = snapshot_source_size(scene, src)
+        if size[0] != view.width || size[1] != view.height {
+            scene.logical_width = size[0]
+            scene.logical_height = size[1]
+            for layer in mut scene.layers { layer.dst_rect = compositor.Rect.full(size[0], size[1]) }
+        }
+    }
+    scene
+}
+
+priv fn snapshot_isolated_resolved(mut gpu: compositor.Engine, caps: compositor.BackendCaps,
+    mut off: OffscreenPool, mut lcache: LayoutCache, lctx: LayoutCtx, domain: CacheDomain,
+    r: SnapRequest, setup: isocast.proto.Setup, d: Demand, index: u64, view: View,
+    i: u64, live: Vec<LivePicture>, clips: Vec<Clip>, mut screen: StandIn, max_layers: u64) -> compositor.Scene
+    needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
+    let src = setup.sources[i]
+    if r.jpeg {
+        let raw = compositor.Scene.new(view.width, view.height, d.epoch)
+        raw_layer_ctx(mut raw, setup, src, compositor.Rect.full(view.width, view.height), index, view.pattern_slot, 1.0, 0.0, live, clips)
+        screens(mut screen, mut raw, d, setup, view, false)
+        return raw
+    }
+    compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view, live, clips,
+        .None, mut screen, .Draw, false, domain, max_layers)
+}
+
+priv fn snapshot_scene_resolved(mut gpu: compositor.Engine, caps: compositor.BackendCaps,
+    mut off: OffscreenPool, mut lcache: LayoutCache, mut cache: SnapLayoutCache,
+    r: SnapRequest, full_mode: bool, setup: isocast.proto.Setup, d: Demand, index: u64, pattern_slot: u64,
+    live: Vec<LivePicture>, clips: Vec<Clip>, text_values: std.json.Value, file_texts: std.BTreeMap<str, str>, file_ver: u64,
+    mut screen: StandIn, max_layers: u64)
+    -> compositor.Scene needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } fails { Fault } {
+    let state = d.clone()
+    let view = View { slot: if full_mode { .None } else { .Some(0u64) },
+        pattern_slot: if full_mode { .Some(pattern_slot) } else { .Some(0u64) },
+        filtered: .Some(!r.jpeg),
+        width: setup.canvas.width, height: setup.canvas.height,
+        canvas: r.canvas.clone(), source: r.source.clone(), monitor: true, still: true }
+    if !r.canvas.is_empty() {
+        let i = setup.canvases.find_index { c => c.id == r.canvas } ?? fail fault("snapshot: unknown canvas")
+        view.width = setup.canvases[i].width
+        view.height = setup.canvases[i].height
+    }
+    let source = setup.sources.find_index { src => src.id == r.source }
+    if !r.source.is_empty() {
+        let i = source ?? fail fault("snapshot: unknown source")
+        let (sw, sh) = live_surface_size(r.source, live, clips) ?? (setup.sources[i].width, setup.sources[i].height)
+        view.width = sw
+        view.height = sh
+    } else if !d.covered {
+        let i = setup.scenes.find_index { sc => sc.id == r.scene } ?? fail fault("snapshot: unknown scene")
+        state.scene = i
+        state.vertical = i
+    }
+    let use_filtered = !d.covered && source.is_none() && r.filter_text
+    if use_filtered {
+        if !resolve_filtered_snap_setup(mut cache, r, setup, d, text_values, file_texts, file_ver)? {
+            return compositor.Scene.new(view.width, view.height, state.epoch)
+        }
+    }
+    let compose_setup = pick_filtered_setup(use_filtered, cache.setup, setup)
+    let isolate_cache = use_filtered || r.restricted_caller || !r.blocked_text.is_empty()
+    let snap_domain = if isolate_cache { CacheDomain.Snapshot(r.key) } else { CacheDomain.Live }
+    let raw_vals = if text_values.is_object() { text_values.clone() }
+        else { std.json.Value.parse(std.text.from_utf8_slice(d.values[0..d.data_len]) ?? "{}") ?? .Null }
+    let eff_vals = if use_filtered || r.restricted_caller {
+        filter_data_values(raw_vals, r.data_read.view_of())
+    } else { raw_vals }
+    let lctx = LayoutCtx {
+        values: eff_vals,
+        file_texts: file_texts.clone(),
+        file_ver,
+        domain: snap_domain,
+        pre_solved: use_filtered,
+        sized_top: !use_filtered && full_mode,
+    }
+    // Isolated snapshots use a disposable LayoutCache so repeated restricted
+    // requests can never pin or evict the engine's shared live/Cover cache.
+    let snap_lcache = LayoutCache {}
+    let use_motion = !use_filtered && r.canvas.is_empty() && state.scene == d.scene
+    let scene = if isolate_cache {
+        if d.covered {
+            compose_resolved(mut gpu, caps, mut off, mut snap_lcache, lctx, compose_setup, state, index, view, [], clips,
+                .None, mut screen, .None, false, snap_domain, max_layers)
+        } else if source is .Some(i) {
+            snapshot_isolated_resolved(mut gpu, caps, mut off, mut snap_lcache, lctx, snap_domain,
+                r, compose_setup, state, index, view, i, live, clips, mut screen, max_layers)
+        } else {
+            compose_resolved(mut gpu, caps, mut off, mut snap_lcache, lctx, compose_setup, state, index, view, live, clips,
+                .None, mut screen, .Draw, use_motion, snap_domain, max_layers)
+        }
+    } else if d.covered {
+        compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, compose_setup, state, index, view, [], clips,
+            .None, mut screen, .None, false, snap_domain, max_layers)
+    } else if source is .Some(i) {
+        snapshot_isolated_resolved(mut gpu, caps, mut off, mut lcache, lctx, snap_domain,
+            r, compose_setup, state, index, view, i, live, clips, mut screen, max_layers)
+    } else {
+        compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, compose_setup, state, index, view, live, clips,
+            .None, mut screen, .Draw, use_motion, snap_domain, max_layers)
+    }
     if !d.covered && source is .Some(i) {
         let src = setup.sources[i]
         if scene.layers.is_empty() && src.kind != "text" { fail fault("snapshot: no picture for source") }
@@ -563,7 +782,8 @@ priv fn picture_reason(bank: PictureBank, id: str) -> str {
 }
 
 priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compositor.BackendCaps,
-    r: SnapRequest, full_mode: bool, setup: isocast.proto.Setup, d: Demand, index: u64, due: i64,
+    mut off: OffscreenPool, mut lcache: LayoutCache,
+    r: SnapRequest, full_mode: bool, setup: isocast.proto.Setup, d: Demand, index: u64, pattern_slot: u64, due: i64,
     scene: compositor.Scene, live: Vec<LivePicture>, clips: Vec<Clip>, pic_bank: PictureBank,
     text_bank: TextBank, cfg: Settings,
     feeds: Vec<VideoFeed>, external: External, mut screen: StandIn, scripted: bool)
@@ -581,7 +801,8 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
             if (clips.any { c => c.id == id && !c.offline && c.frame.is_some() }) { continue }
             if picture_reason(pic_bank, id).is_empty() && now < r.settle { return }
         }
-        if filter_assets_pending(pic_bank, cover_source_ids(setup)) && now < r.settle { return }
+        let (cov_watch, cov_sc) = cover_reachable_ids(setup)
+        if filter_assets_pending_all(pic_bank, cov_watch, cov_sc) && now < r.settle { return }
         if snapshot_texts_waiting(text_bank, clips, setup, r, d, cfg) && now < r.settle { return }
     } else {
         let refs = snapshot_refs(setup, r, d)
@@ -596,15 +817,18 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
                 if !r.jpeg && r.source.is_empty() { notes.push("${src.id}: omitted from picture (source is turned off)") }
                 continue
             }
-            if src.kind is "camera" | "display" | "window" | "browser" | "srt" | "whip" {
+            if src.kind is "camera" | "display" | "window" | "application" | "browser" | "srt" | "whip" {
                 let ready_pic = (live.any { v => v.id == src.id && v.surface.epoch == d.epoch }) ||
                     (screen.screens.any { v => v.id == src.id })
                 if ready_pic {
                     if !full_mode && !r.jpeg && src.kind == "camera" { cold_camera = true }
                     continue
                 }
-                let reason = if src.kind == "display" && scripted {
-                    if full_mode && !screen_used(setup, src) { "display is not open in the running engine" } else { "" }
+                let reason = if (src.kind == "display" || src.kind == "application") && scripted {
+                    if full_mode && !screen_used(setup, src) { "${src.kind} is not open in the running engine" }
+                    else if src.kind == "application" && get_app_sig(screen, src.id) == "unsupported" { app_unsupported_message(cfg.os) }
+                    else if src.kind == "application" && get_app_sig(screen, src.id) == "failed" { input_problem(APP_NOT_RUNNING) }
+                    else { "" }
                 } else if live_capture_kind(src.kind) {
                     feed_reason(feeds, src.id, src.kind, full_mode)
                 } else if src.kind == "browser" {
@@ -669,7 +893,8 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
                 }
             }
         }
-        if filter_assets_pending(pic_bank, refs) && now < r.settle { waiting = true }
+        let sc_r = snapshot_scene_refs(setup, r, d)
+        if filter_assets_pending_all(pic_bank, refs, sc_r) && now < r.settle { waiting = true }
         if !waiting && snapshot_texts_waiting(text_bank, clips, setup, r, d, cfg) && now < r.settle { waiting = true }
         if waiting { return }
         if !standalone_err.is_empty() {
@@ -692,9 +917,12 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
             if r.filter_text && !d.covered {
                 snap_clips.retain { c => !(c.text_layer && c.id.starts_with("\u{0001}text:") && c.id.contains("@")) }
             }
-            let pic = snapshot_scene_with(mut tap.layout_cache, r, full_mode, setup, d, index, live, snap_clips, text_bank.cached_values, text_bank.file_texts, text_bank.file_ver, mut screen, caps.max_layers.to_u64())?
+            let pic = snapshot_scene_resolved(mut gpu, caps, mut off, mut lcache, mut tap.layout_cache, r, full_mode, setup, d, index, pattern_slot, live, snap_clips, text_bank.cached_values, text_bank.file_texts, text_bank.file_ver, mut screen, caps.max_layers.to_u64())?
             snapshot_submit(mut gpu, caps, r, pic, label, seq, d.revision, notes)?
         }
+    }
+    if answer is .Ok(pic) {
+        offscreen_note_fence(mut off, pic.fence)
     }
     tap.pending = .Some(match answer {
         .Ok(pic) => pic,

@@ -274,10 +274,13 @@ priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json
         if code == 1 || code == 9 {
             out.push("state", isocast.proto.string("running"))
             if code == 9 { out.push("warning", isocast.proto.string(input_problem(code))) }
-            if source_is_video(src.kind) && src.width > 0 && src.height > 0 {
-                out.push("width", isocast.proto.value(src.width))
-                out.push("height", isocast.proto.value(src.height))
-                if src.fps > 0 { out.push("fps", isocast.proto.value(src.fps)) }
+            if source_is_video(src.kind) {
+                let (sw, sh) = s.source_sizes.get_cloned(src.id) ?? (src.width, src.height)
+                if sw > 0 && sh > 0 {
+                    out.push("width", isocast.proto.value(sw))
+                    out.push("height", isocast.proto.value(sh))
+                    if src.fps > 0 { out.push("fps", isocast.proto.value(src.fps)) }
+                }
             }
             if source_is_audio_only(src.kind) {
                 out.push("channels", isocast.proto.value(if src.mono { 1u32 } else { isocast.control.iso_source_channels(s.ctl.setup, src.id, s.ctl.snapshot.devices) }))
@@ -292,7 +295,7 @@ priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json
             out.push("needs_pick", isocast.proto.value(true))
             out.push("error", isocast.proto.string(needs_pick_error(src.id)))
         } else {
-            let err = if is_media_state(code) { media_error_detail(s, src.id, code) } else { input_problem(code) }
+            let err = if is_media_state(code) { media_error_detail(s, src.id, code) } else if code == APP_UNSUPPORTED { app_unsupported_message(s.cfg.os) } else { input_problem(code) }
             out.push("state", isocast.proto.string("failed"))
             if !err.is_empty() { out.push("error", isocast.proto.string(err)) }
         }
@@ -324,10 +327,13 @@ priv fn build_source_row(s: Server, src: isocast.proto.Source, raw_row: std.json
     let state = if live_kind { "opening" } else { "running" }
     out.push("state", isocast.proto.string(state))
     if state == "running" {
-        if source_is_video(src.kind) && src.width > 0 && src.height > 0 {
-            out.push("width", isocast.proto.value(src.width))
-            out.push("height", isocast.proto.value(src.height))
-            if src.fps > 0 { out.push("fps", isocast.proto.value(src.fps)) }
+        if source_is_video(src.kind) {
+            let (sw, sh) = s.source_sizes.get_cloned(src.id) ?? (src.width, src.height)
+            if sw > 0 && sh > 0 {
+                out.push("width", isocast.proto.value(sw))
+                out.push("height", isocast.proto.value(sh))
+                if src.fps > 0 { out.push("fps", isocast.proto.value(src.fps)) }
+            }
         } else if source_is_audio_only(src.kind) {
             out.push("channels", isocast.proto.value(if src.mono { 1u32 } else { isocast.control.iso_source_channels(s.ctl.setup, src.id, s.ctl.snapshot.devices) }))
         }
@@ -768,7 +774,7 @@ priv fn build_vcam_status_fast(s: Server) -> std.json.Value needs { Host } {
     let f = if active { s.demand.camera_out.clone() } else {
         camera_feed(s.ctl.setup, settings, mac) ?? CameraFeed { width: s.ctl.setup.canvas.width, height: s.ctl.setup.canvas.height, fps: s.ctl.setup.canvas.fps }
     }
-    let transport = if mac { "cmio-iosurface" } else if s.cfg.os == "linux" { "v4l2loopback" } else { "shm-win" }
+    let transport = if mac { "cmio-iosurface" } else if s.cfg.os == "linux" { "v4l2loopback" } else { "unsupported" }
     let base = std.json.object()
     // State always reflects live camera_out so media failures never leave a stale "running".
     base.push("state", isocast.proto.string(if active { "running" } else { "stopped" }))
@@ -778,6 +784,7 @@ priv fn build_vcam_status_fast(s: Server) -> std.json.Value needs { Host } {
     base.push("fps", isocast.proto.value(f.fps))
     base.push("transport", isocast.proto.string(transport))
     base.push("frames_sent", isocast.proto.value(0u64))
+    base.push("frames_repeated", isocast.proto.value(0u64))
     base.push("frames_dropped", isocast.proto.value(0u64))
     base.push("enqueue_latency_us", percentiles(0.0, 0.0))
     base.push("last_error", .Null)
@@ -1279,6 +1286,8 @@ priv fn build_doctor_reply(mut s: Server, params: std.json.Value, base: std.json
             } else {
                 checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "ok", detail: files[0].clone() }))
             }
+        } else if src.kind == "application" && s.cfg.os != "macos" {
+            checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "problem", detail: app_unsupported_message(s.cfg.os), fix: "replace with a display or window source" }))
         }
     }
 
@@ -1364,7 +1373,8 @@ priv fn build_doctor_reply(mut s: Server, params: std.json.Value, base: std.json
     // 9b. Software graphics capacity warning (matches Rust estimate::check).
     if software_gpu {
         let streaming = if live { s.demand.broadcast } else { setup.stream.enabled }
-        let out_rows = measured_outputs(setup, streaming)
+        let live_sizes = if live { s.source_sizes.clone() } else { std.BTreeMap.new<str, (u32, u32)>() }
+        let out_rows = measured_outputs(setup, streaming, s.ctl.snapshot.devices, live_sizes, s.cfg.os)
         if !out_rows.is_empty() {
             let chip = isocast.proto.text(machine, "chip", "unknown")
             if (try software_capacity(setup, isocast.proto.object([]), streaming, s.demand.record, chip, out_rows)) is .Ok(est) {
@@ -1426,6 +1436,7 @@ priv fn source_target_summary(src: isocast.proto.Source, raw_row: std.json.Value
             if !files.is_empty() { files[0].clone() } else { "" }
         },
         "image" => isocast.proto.text(raw_row, "path", ""),
+        "window" | "application" => isocast.proto.text(raw_row, "app", ""),
         "browser" => {
             let u = isocast.proto.text(raw_row, "url", "")
             if !u.is_empty() { u } else { isocast.proto.text(raw_row, "file", "") }

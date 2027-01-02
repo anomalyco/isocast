@@ -1,10 +1,13 @@
 namespace isocastd_win
 
-// Desktop Duplication and WGC supply BGRA. The MF camera keeps NV12.
+// WGC supplies 8-bit BGRA for both displays and windows and honours
+// show_cursor in both directions (matching Rust capture.rs::capture_screen).
+// The MF camera keeps NV12.
 priv layer Desktop: capture.Capture needs { capture.Capture } {
     fn list_devices() -> Vec<capture.DeviceInfo> fails { capture.Error } { capture.Capture.list_devices()? }
     fn open(config: capture.Config) -> capture.Source fails { capture.Error } {
-        capture.Capture.open(capture.Config { format: .Bgra8, ..config.clone() })?
+        if config.format.bit_depth() > 8 { fail .InvalidConfig }
+        capture.Capture.open(capture.Config { format: .Bgra8, show_cursor: config.show_cursor, ..config.clone() })?
     }
     fn poll(mut s: capture.Source) -> Option<capture.Item> fails { capture.Error } { capture.Capture.poll(mut s)? }
     fn release(mut s: capture.Source, token: frame.Token) fails { capture.Error } { capture.Capture.release(mut s, token)? }
@@ -12,4 +15,56 @@ priv layer Desktop: capture.Capture needs { capture.Capture } {
     fn set_epoch(mut s: capture.Source, epoch: u64) fails { capture.Error } { capture.Capture.set_epoch(mut s, epoch)? }
     fn set_paused(mut s: capture.Source, paused: bool) fails { capture.Error } { capture.Capture.set_paused(mut s, paused)? }
     fn close(move s: capture.Source) { capture.Capture.close(move s) }
+}
+
+priv layer RecordOpens(seen: std.sync.Shared<Mutex<Vec<(capture.Kind, frame.PixelFormat, bool)>>>): capture.Capture {
+    let issuer: capture.Source.Issuer = capture.Source.Issuer.next()
+    fn list_devices() -> Vec<capture.DeviceInfo> fails { capture.Error } { [] }
+    fn open(config: capture.Config) -> capture.Source fails { capture.Error } {
+        seen.with_mutex { mut rows => rows.push((config.kind.clone(), config.format, config.show_cursor)) }
+        capture.Source.mint(issuer, 0, 1)
+    }
+    fn poll(mut _s: capture.Source) -> Option<capture.Item> fails { capture.Error } { .None }
+    fn release(mut _s: capture.Source, _token: frame.Token) fails { capture.Error } { () }
+    fn health(_s: capture.Source) -> capture.Health fails { capture.Error } {
+        capture.Health { state: .Healthy, captured_frames: 0, dropped_frames: 0, last_frame_tick: 0, stale_ms: 0 }
+    }
+    fn set_epoch(mut _s: capture.Source, _epoch: u64) fails { capture.Error } { () }
+    fn set_paused(mut _s: capture.Source, _paused: bool) fails { capture.Error } { () }
+    fn close(move s: capture.Source) { s.abandon() }
+}
+
+test "Desktop preserves show_cursor both ways for displays and windows and rejects 10-bit" {
+    let seen = std.sync.Shared.new_mutex(Vec.new<(capture.Kind, frame.PixelFormat, bool)>())
+    defer std.sync.Shared.release_mutex(move seen)
+    let rate = mediatime.Rate.new(30, 1)?
+    let color = frame.ColorInfo.bt709()
+    provide { RecordOpens(seen), capture.CameraPort } {
+        provide { RecordOpens(seen), Desktop, capture.WindowPort } {
+            provide { capture.Multiplex } {
+                for is_win in [false, true] {
+                    for show in [true, false] {
+                        let kind = if is_win { capture.Kind.Window } else { capture.Kind.Display }
+                        let cfg = capture.Config { device_id: "\\\\.\\DISPLAY1", kind,
+                            width: 640, height: 360, rate, format: .Nv12, color, show_cursor: show }
+                        let s = capture.Capture.open(cfg)?
+                        capture.Capture.close(move s)
+                    }
+                }
+                let ten = capture.Config { device_id: "\\\\.\\DISPLAY1", kind: .Display,
+                    width: 640, height: 360, rate, format: .P010, color, show_cursor: true }
+                match try capture.Capture.open(ten) {
+                    .Err(.InvalidConfig) => (),
+                    .Err(e) => fail e,
+                    .Ok(s) => { capture.Capture.close(move s); assert false },
+                }
+            }
+        }
+    }
+    let rows = seen.with_mutex { r => r.clone() }
+    assert rows.len() == 4
+    assert rows[0].0 is .Display && rows[0].1 is .Bgra8 && rows[0].2
+    assert rows[1].0 is .Display && rows[1].1 is .Bgra8 && !rows[1].2
+    assert rows[2].0 is .Window && rows[2].1 is .Bgra8 && rows[2].2
+    assert rows[3].0 is .Window && rows[3].1 is .Bgra8 && !rows[3].2
 }

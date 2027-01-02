@@ -189,15 +189,20 @@ static void dispose(Source *s) {
 
 int32_t blood_cap_dxgi_open(const uint8_t *id, size_t len, UINT w, UINT h, UINT num, UINT den,
                             UINT format, uint16_t capacity, uint64_t epoch, uint64_t *key) {
-    if (!key || !id || !len || len >= 256 || !w || !h || w > 16384 || h > 16384 ||
+    BOOL native_size = (w == 0 && h == 0);
+    if (!key || !id || !len || len >= 256 || (!native_size && (!w || !h)) || w > 16384 || h > 16384 ||
         !num || !den || (uint64_t)den * TICKS < num || !capacity || capacity > BLOOD_DXGI_MAX_SLOTS ||
         (format != DXGI_FORMAT_B8G8R8A8_UNORM && format != DXGI_FORMAT_R16G16B16A16_FLOAT)) return CONFIG;
     Selection selected = {.id = id, .len = len};
     int outputs = enumerate(NULL, 0, &selected);
     if (!selected.output) return outputs ? CONFIG : UNAVAILABLE;
     int rc = UNAVAILABLE;
+    if (native_size) {
+        w = selected.device.width;
+        h = selected.device.height;
+    }
     Source s = {.width = w, .height = h, .format = (DXGI_FORMAT)format, .epoch = epoch};
-    if (selected.device.width != w || selected.device.height != h) { rc = CONFIG; goto done; }
+    if (!w || !h || w > 16384 || h > 16384 || selected.device.width != w || selected.device.height != h) { rc = CONFIG; goto done; }
     if (blood_dxgi_acquire(selected.luid, &s.device, &s.context)) goto done;
     if (FAILED(duplicate(selected.output, &s))) goto done;
     DXGI_OUTDUPL_DESC desc;

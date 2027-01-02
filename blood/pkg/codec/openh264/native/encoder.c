@@ -1,6 +1,12 @@
 /* The host supplies Cisco's prebuilt binary. No automatic download, embedded
  * codec, or compile-time dependency on an OpenH264 SDK. */
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
 #include "abi.h"
+#ifdef __linux__
+#include "loader.h"
+#endif
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,6 +83,12 @@ static bool bind_library(Api *api, const char *name) {
     return bind_handle(api, load(name));
 }
 
+#ifdef __linux__
+static bool bind_ctx(void *ctx, void *lib) {
+    return bind_handle((Api *)ctx, lib);
+}
+#endif
+
 /* An explicit override is authoritative, including when incompatible. */
 static bool resolve(Api *api, const uint8_t *path, size_t len) {
     if (len) {
@@ -96,6 +108,8 @@ static bool resolve(Api *api, const uint8_t *path, size_t len) {
     if (n >= 32768) return false;
     if (n) return bind_handle(api, LoadLibraryExW(wide, NULL, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS));
     return bind_library(api, "openh264.dll");
+#elif defined(__linux__)
+    return oh264_load_default_linux(bind_ctx, api);
 #else
     const char *override = getenv("BLOOD_OPENH264_PATH");
     if (override && *override) return bind_library(api, override);

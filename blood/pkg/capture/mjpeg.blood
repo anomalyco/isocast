@@ -1,0 +1,779 @@
+namespace capture
+
+// Clean-room ITU-T T.81 baseline sequential JPEG decoder for V4L2 MJPEG camera
+// frames. Handles omitted DHT segments via Annex K default Huffman tables,
+// restart intervals (DRI / RST0..7), 4:2:0, 4:2:2, 4:4:4, 4:4:0 and grayscale,
+// decoding directly to tightly packed BGRA8 without external C dependencies.
+
+priv const MAX_MJPEG_DIM: u32 = 8192
+
+priv const ZIGZAG: [u8; 64] = [
+     0,  1,  8, 16,  9,  2,  3, 10,
+    17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34,
+    27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36,
+    29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46,
+    53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+// ITU-T T.81 Annex K standard Huffman tables (used when MJPEG omits DHT).
+priv const K_DC_LUMA_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0]
+priv const K_DC_CHROMA_BITS: [u8; 16] = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0]
+priv const K_DC_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+priv const K_AC_LUMA_BITS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d]
+priv const K_AC_LUMA_VALS: [u8; 162] = [
+    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
+    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
+    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
+    0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
+    0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
+    0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+    0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
+    0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
+    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
+]
+priv const K_AC_CHROMA_BITS: [u8; 16] = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77]
+priv const K_AC_CHROMA_VALS: [u8; 162] = [
+    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
+    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
+    0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
+    0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+    0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
+    0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
+    0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
+    0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
+    0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
+    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
+    0xf9, 0xfa,
+]
+
+priv struct HuffTable {
+    valid: bool = false,
+    fast_sym: [u8; 512] = [0u8; 512],
+    fast_len: [u8; 512] = [0u8; 512],
+    max_code: [i32; 17] = [-1i32; 17],
+    val_offset: [i32; 17] = [0i32; 17],
+    values: [u8; 256] = [0u8; 256],
+    count: u32 = 0,
+}
+
+priv fn build_huff(bits: [u8], vals: [u8]) -> HuffTable fails { Error } {
+    if bits.len() != 16 { fail .InvalidConfig }
+    let t = HuffTable { valid: true }
+    let total = 0u64
+    for i in 0u64..16 { total += bits[i].to_u64() }
+    if total > 256 || total > vals.len() { fail .InvalidConfig }
+    for i in 0..total { t.values[i] = vals[i] }
+    t.count = total.to_u32()
+
+    let code = 0u32
+    let k = 0u64
+    for len in 1u32..17u32 {
+        let n = bits[(len - 1).to_u64()].to_u32()
+        if n > 0 {
+            t.val_offset[len.to_u64()] = k.to_i32() - code.to_i32()
+            for _ in 0..n {
+                if code >= (1u32 << len) { fail .InvalidConfig }
+                let sym = t.values[k]
+                if len <= 9 {
+                    let shift = 9u32 - len
+                    let base = code << shift
+                    let span = 1u32 << shift
+                    for s in 0..span {
+                        t.fast_sym[(base + s).to_u64()] = sym
+                        t.fast_len[(base + s).to_u64()] = len.to_u8()
+                    }
+                }
+                code += 1
+                k += 1
+            }
+            t.max_code[len.to_u64()] = (code - 1).to_i32()
+        } else {
+            t.max_code[len.to_u64()] = -1
+        }
+        code = code << 1
+    }
+    t
+}
+
+@derive(Copy)
+priv struct BitReader {
+    pos: u64 = 0,
+    buf: u64 = 0,
+    bits: u32 = 0,
+    hit_marker: bool = false,
+}
+
+priv fn refill(data: [u8], mut r: BitReader) {
+    while r.bits <= 56 && !r.hit_marker && r.pos < data.len() {
+        let b = data[r.pos]
+        if b == 0xffu8 {
+            if r.pos + 1 >= data.len() { r.hit_marker = true; break }
+            let next = data[r.pos + 1]
+            if next == 0x00u8 {
+                r.pos += 2
+                r.buf = (r.buf << 8) | 0xffu64
+                r.bits += 8
+            } else {
+                r.hit_marker = true
+                break
+            }
+        } else {
+            r.pos += 1
+            r.buf = (r.buf << 8) | b.to_u64()
+            r.bits += 8
+        }
+    }
+}
+
+priv fn decode_sym(data: [u8], mut r: BitReader, t: view HuffTable) -> u8 fails { Error } {
+    if !t.valid { fail .InvalidConfig }
+    if r.bits < 16 { refill(data, mut r) }
+    if r.bits >= 9 {
+        let idx = ((r.buf >> (r.bits - 9).to_u64()) & 0x1ffu64)
+        let fl = t.fast_len[idx]
+        if fl != 0 {
+            r.bits -= fl.to_u32()
+            return t.fast_sym[idx]
+        }
+    }
+    let code = 0i32
+    for len in 1u32..17u32 {
+        if r.bits == 0 {
+            refill(data, mut r)
+            if r.bits == 0 { fail .InvalidConfig }
+        }
+        r.bits -= 1
+        let bit = ((r.buf >> r.bits.to_u64()) & 1u64).to_i32()
+        code = (code << 1) | bit
+        if code <= t.max_code[len.to_u64()] {
+            let idx = code + t.val_offset[len.to_u64()]
+            if idx < 0 || idx.to_u32() >= t.count { fail .InvalidConfig }
+            return t.values[idx.to_u64()]
+        }
+    }
+    fail .InvalidConfig
+}
+
+priv fn read_bits(data: [u8], mut r: BitReader, n: u32) -> i32 fails { Error } {
+    if n == 0 { return 0 }
+    if r.bits < n { refill(data, mut r) }
+    if r.bits < n { fail .InvalidConfig }
+    r.bits -= n
+    let v = ((r.buf >> r.bits.to_u64()) & ((1u64 << n.to_u64()) - 1)).to_i32()
+    // JPEG sign extension: values below 2^(n-1) are negative.
+    let s = n.to_i32()
+    let half = 1i32 << (s - 1)
+    if v < half { v - ((1i32 << s) - 1) } else { v }
+}
+
+priv fn clamp_u8(v: i32) -> u8 {
+    if v <= 0 { 0u8 } else if v >= 255 { 255u8 } else { v.to_u8() }
+}
+
+priv fn clamp_u8_i64(v: i64) -> u8 {
+    if v <= 0 { 0u8 } else if v >= 255 { 255u8 } else { v.to_u8() }
+}
+
+// Separable 8x8 fixed-point IDCT with sqrt(2)-scaled cosine constants:
+// S(k) = round(sqrt(2) * cos(k * pi / 16) * 4096).
+// Both DC (c(0)=1/sqrt(2)) and k=4 (cos(pi/4)=1/sqrt(2)) scale to exact 4096 (<< 12).
+// Computed in i64 with dequantized inputs clamped to [-4096, 4095] so corrupt or
+// crafted frames can never trigger signed overflow traps in either pass.
+priv const C1: i64 = 5681
+priv const C2: i64 = 5352
+priv const C3: i64 = 4816
+priv const C5: i64 = 3218
+priv const C6: i64 = 2217
+priv const C7: i64 = 1130
+priv const MAX_UNBOUNDED_MJPEG_PIXELS: u64 = 33_554_432
+
+priv fn idct_8x8(block: [i64; 64], mut out: [u8; 64]) {
+    let tmp = [0i64; 64]
+    // Row pass (scale up by 8, output 11-bit scaled)
+    for row in 0u64..8 {
+        let base = row * 8
+        let x0 = block[base]
+        let x1 = block[base + 1]
+        let x2 = block[base + 2]
+        let x3 = block[base + 3]
+        let x4 = block[base + 4]
+        let x5 = block[base + 5]
+        let x6 = block[base + 6]
+        let x7 = block[base + 7]
+        if x1 == 0 && x2 == 0 && x3 == 0 && x4 == 0 && x5 == 0 && x6 == 0 && x7 == 0 {
+            let dc = x0 * 8
+            for k in 0u64..8 { tmp[base + k] = dc }
+            continue
+        }
+        // Even part (x0, x2, x4, x6)
+        let s0 = (x0 + x4) * 4096
+        let s1 = (x0 - x4) * 4096
+        let t2 = x2 * C2 + x6 * C6
+        let t3 = x2 * C6 - x6 * C2
+        let e0 = s0 + t2
+        let e3 = s0 - t2
+        let e1 = s1 + t3
+        let e2 = s1 - t3
+        // Odd part (x1, x3, x5, x7)
+        let o0 = x1 * C1 + x3 * C3 + x5 * C5 + x7 * C7
+        let o1 = x1 * C3 - x3 * C7 - x5 * C1 - x7 * C5
+        let o2 = x1 * C5 - x3 * C1 + x5 * C7 + x7 * C3
+        let o3 = x1 * C7 - x3 * C5 + x5 * C3 - x7 * C1
+
+        tmp[base + 0] = (e0 + o0 + 256) >> 9
+        tmp[base + 7] = (e0 - o0 + 256) >> 9
+        tmp[base + 1] = (e1 + o1 + 256) >> 9
+        tmp[base + 6] = (e1 - o1 + 256) >> 9
+        tmp[base + 2] = (e2 + o2 + 256) >> 9
+        tmp[base + 5] = (e2 - o2 + 256) >> 9
+        tmp[base + 3] = (e3 + o3 + 256) >> 9
+        tmp[base + 4] = (e3 - o3 + 256) >> 9
+    }
+    // Column pass (normalize by 1/8 * 1/8 -> shift by 15 + 3 = 18, add 128)
+    for col in 0u64..8 {
+        let x0 = tmp[col]
+        let x1 = tmp[col + 8]
+        let x2 = tmp[col + 16]
+        let x3 = tmp[col + 24]
+        let x4 = tmp[col + 32]
+        let x5 = tmp[col + 40]
+        let x6 = tmp[col + 48]
+        let x7 = tmp[col + 56]
+        if x1 == 0 && x2 == 0 && x3 == 0 && x4 == 0 && x5 == 0 && x6 == 0 && x7 == 0 {
+            let px = clamp_u8_i64(((x0 + 32) >> 6) + 128)
+            out[col +  0] = px; out[col +  8] = px; out[col + 16] = px; out[col + 24] = px
+            out[col + 32] = px; out[col + 40] = px; out[col + 48] = px; out[col + 56] = px
+            continue
+        }
+        let s0 = (x0 + x4) * 4096
+        let s1 = (x0 - x4) * 4096
+        let t2 = x2 * C2 + x6 * C6
+        let t3 = x2 * C6 - x6 * C2
+        let e0 = s0 + t2
+        let e3 = s0 - t2
+        let e1 = s1 + t3
+        let e2 = s1 - t3
+        let o0 = x1 * C1 + x3 * C3 + x5 * C5 + x7 * C7
+        let o1 = x1 * C3 - x3 * C7 - x5 * C1 - x7 * C5
+        let o2 = x1 * C5 - x3 * C1 + x5 * C7 + x7 * C3
+        let o3 = x1 * C7 - x3 * C5 + x5 * C3 - x7 * C1
+
+        out[col +  0] = clamp_u8_i64(((e0 + o0 + 131072) >> 18) + 128)
+        out[col + 56] = clamp_u8_i64(((e0 - o0 + 131072) >> 18) + 128)
+        out[col +  8] = clamp_u8_i64(((e1 + o1 + 131072) >> 18) + 128)
+        out[col + 48] = clamp_u8_i64(((e1 - o1 + 131072) >> 18) + 128)
+        out[col + 16] = clamp_u8_i64(((e2 + o2 + 131072) >> 18) + 128)
+        out[col + 40] = clamp_u8_i64(((e2 - o2 + 131072) >> 18) + 128)
+        out[col + 24] = clamp_u8_i64(((e3 + o3 + 131072) >> 18) + 128)
+        out[col + 32] = clamp_u8_i64(((e3 - o3 + 131072) >> 18) + 128)
+    }
+}
+
+@derive(Copy)
+priv struct CompInfo {
+    id: u8 = 0,
+    h: u32 = 1,
+    v: u32 = 1,
+    qt: u8 = 0,
+    dc_id: u8 = 0,
+    ac_id: u8 = 0,
+    dc_pred: i64 = 0,
+}
+
+priv fn decode_block(
+    data: [u8], mut r: BitReader,
+    dc_t: view HuffTable, ac_t: view HuffTable,
+    qt: [i32; 64], mut dc_pred: i64, mut pixels: [u8; 64],
+) fails { Error } {
+    let coeffs = [0i64; 64]
+    let dc_cat = decode_sym(data, mut r, dc_t)?
+    if dc_cat > 11u8 { fail .InvalidConfig }
+    let diff = read_bits(data, mut r, dc_cat.to_u32())?.to_i64()
+    dc_pred = std.num.clamp(dc_pred + diff, -65536i64, 65536i64)
+    coeffs[0] = std.num.clamp(dc_pred * qt[0].to_i64(), -4096i64, 4095i64)
+
+    let k = 1u64
+    while k < 64 {
+        let rs = decode_sym(data, mut r, ac_t)?
+        if rs == 0u8 { break }
+        let run = (rs >> 4).to_u64()
+        let size = (rs & 0x0fu8).to_u32()
+        if size == 0 {
+            if run == 15 { k += 16; continue }
+            break
+        }
+        k += run
+        if k >= 64 || size > 10 { fail .InvalidConfig }
+        let val = read_bits(data, mut r, size)?.to_i64()
+        let zz = ZIGZAG[k].to_u64()
+        coeffs[zz] = std.num.clamp(val * qt[zz].to_i64(), -4096i64, 4095i64)
+        k += 1
+    }
+    if k == 1 {
+        let px = clamp_u8_i64(((coeffs[0] + 4) >> 3) + 128)
+        for i in 0u64..64 { pixels[i] = px }
+        return
+    }
+    idct_8x8(coeffs, mut pixels)
+}
+
+priv fn read_u16_be(data: [u8], pos: u64) -> u32 {
+    (data[pos].to_u32() << 8) | data[pos + 1].to_u32()
+}
+
+/// Reusable baseline MJPEG decoder that caches the four ITU-T T.81 Annex K
+/// default Huffman tables and reuses per-frame table storage across frames.
+pub struct MjpegDecoder {
+    priv dc_tables: Vec<HuffTable> = [],
+    priv ac_tables: Vec<HuffTable> = [],
+    priv std_dc: Vec<HuffTable> = [],
+    priv std_ac: Vec<HuffTable> = [],
+}
+
+pub fn MjpegDecoder.new() -> MjpegDecoder { MjpegDecoder {} }
+
+priv fn ensure_tables(mut dec: MjpegDecoder) {
+    if dec.dc_tables.len() < 4 {
+        dec.dc_tables = [HuffTable {}, HuffTable {}, HuffTable {}, HuffTable {}]
+        dec.ac_tables = [HuffTable {}, HuffTable {}, HuffTable {}, HuffTable {}]
+    }
+    for i in 0u64..4 {
+        dec.dc_tables[i].valid = false
+        dec.ac_tables[i].valid = false
+    }
+}
+
+priv fn ensure_annex_k(mut dec: MjpegDecoder) fails { Error } {
+    if dec.std_dc.len() < 2 {
+        dec.std_dc = [
+            build_huff(K_DC_LUMA_BITS[0..16], K_DC_VALS[0..12])?,
+            build_huff(K_DC_CHROMA_BITS[0..16], K_DC_VALS[0..12])?,
+        ]
+        dec.std_ac = [
+            build_huff(K_AC_LUMA_BITS[0..16], K_AC_LUMA_VALS[0..162])?,
+            build_huff(K_AC_CHROMA_BITS[0..16], K_AC_CHROMA_VALS[0..162])?,
+        ]
+    }
+}
+
+/// Decode one baseline MJPEG frame directly to tightly packed BGRA8 in `out`.
+/// If `expected_w > 0 && expected_h > 0`, rejects frames whose header dimensions
+/// do not match. Automatically injects Annex K Huffman tables for any missing DHT slot.
+pub fn decode_mjpeg_bgra(data: [u8], expected_w: u32, expected_h: u32, mut out: Vec<u8>) -> (u32, u32) fails { Error } {
+    let dec = MjpegDecoder.new()
+    dec.decode_bgra(data, expected_w, expected_h, mut out)?
+}
+
+pub fn MjpegDecoder.decode_bgra(mut dec: MjpegDecoder, data: [u8], expected_w: u32, expected_h: u32, mut out: Vec<u8>) -> (u32, u32) fails { Error } {
+    if data.len() < 4 || data[0] != 0xffu8 || data[1] != 0xd8u8 { fail .InvalidConfig }
+    ensure_tables(mut dec)
+    let qtables: [[i32; 64]; 4] = [[0i32; 64]; 4]
+    let qt_valid = [false; 4]
+    let saw_sof = false
+    let width = 0u32
+    let height = 0u32
+    let ncomp = 0u64
+    let comps: [CompInfo; 3] = [CompInfo {}, CompInfo {}, CompInfo {}]
+    let restart_interval = 0u32
+
+    let pos = 2u64
+    let scan_start = 0u64
+    let scan_order = [0u64; 3]
+    let scan_n = 0u64
+    loop {
+        if pos >= data.len() { fail .InvalidConfig }
+        if data[pos] != 0xffu8 { fail .InvalidConfig }
+        while pos < data.len() && data[pos] == 0xffu8 { pos += 1 }
+        if pos >= data.len() { fail .InvalidConfig }
+        let marker = data[pos]
+        pos += 1
+        if marker == 0xd9u8 { fail .InvalidConfig } // EOI before SOS
+        if (marker >= 0xd0u8 && marker <= 0xd7u8) || marker == 0x01u8 { continue }
+        if pos + 2 > data.len() { fail .InvalidConfig }
+        let seg_len = read_u16_be(data, pos).to_u64()
+        if seg_len < 2 || pos + seg_len > data.len() { fail .InvalidConfig }
+        let seg_end = pos + seg_len
+        let p = pos + 2
+
+        if marker == 0xdbu8 {
+            // DQT
+            while p < seg_end {
+                let info = data[p]
+                p += 1
+                let pq = info >> 4
+                let tq = (info & 0x0fu8).to_u64()
+                if pq != 0u8 || tq >= 4 || p + 64 > seg_end { fail .InvalidConfig }
+                for i in 0u64..64 {
+                    let zz = ZIGZAG[i].to_u64()
+                    qtables[tq][zz] = data[p + i].to_i32()
+                }
+                qt_valid[tq] = true
+                p += 64
+            }
+        } else if marker == 0xc4u8 {
+            // DHT
+            while p < seg_end {
+                if p + 17 > seg_end { fail .InvalidConfig }
+                let info = data[p]
+                let cls = info >> 4
+                let tid = (info & 0x0fu8).to_u64()
+                if cls > 1u8 || tid >= 4 { fail .InvalidConfig }
+                let bits = data[p + 1..p + 17]
+                let sum = 0u64
+                for i in 0u64..16 { sum += bits[i].to_u64() }
+                if p + 17 + sum > seg_end { fail .InvalidConfig }
+                let vals = data[p + 17..p + 17 + sum]
+                let tbl = build_huff(bits, vals)?
+                if cls == 0u8 { dec.dc_tables[tid] = tbl } else { dec.ac_tables[tid] = tbl }
+                p += 17 + sum
+            }
+        } else if marker == 0xddu8 {
+            // DRI
+            if seg_len != 4 { fail .InvalidConfig }
+            restart_interval = read_u16_be(data, p)
+        } else if marker == 0xc0u8 || marker == 0xc1u8 {
+            // SOF0 / SOF1
+            if saw_sof || p + 6 > seg_end { fail .InvalidConfig }
+            if data[p] != 8u8 { fail .InvalidConfig }
+            height = read_u16_be(data, p + 1)
+            width = read_u16_be(data, p + 3)
+            ncomp = data[p + 5].to_u64()
+            if width == 0 || height == 0 || width > MAX_MJPEG_DIM || height > MAX_MJPEG_DIM { fail .InvalidConfig }
+            if expected_w > 0 && expected_h > 0 {
+                if width != expected_w || height != expected_h { fail .InvalidConfig }
+            } else if width.to_u64() * height.to_u64() > MAX_UNBOUNDED_MJPEG_PIXELS {
+                fail .InvalidConfig
+            }
+            if ncomp != 1 && ncomp != 3 { fail .InvalidConfig }
+            if p + 6 + ncomp * 3 > seg_end { fail .InvalidConfig }
+            for i in 0..ncomp {
+                let id = data[p + 6 + i * 3]
+                let sf = data[p + 7 + i * 3]
+                let qt = data[p + 8 + i * 3]
+                let h = (sf >> 4).to_u32()
+                let v = (sf & 0x0fu8).to_u32()
+                if h == 0 || h > 2 || v == 0 || v > 2 || qt >= 4u8 { fail .InvalidConfig }
+                // ITU-T T.81 A.2.2: a single-component (non-interleaved) scan always
+                // uses 1x1 data units per MCU regardless of SOF sampling factors.
+                let eh = if ncomp == 1 { 1u32 } else { h }
+                let ev = if ncomp == 1 { 1u32 } else { v }
+                comps[i] = CompInfo { id, h: eh, v: ev, qt }
+            }
+            saw_sof = true
+        } else if marker == 0xc2u8 {
+            // Progressive JPEG is not baseline MJPEG.
+            fail .InvalidConfig
+        } else if marker == 0xdau8 {
+            // SOS
+            if !saw_sof { fail .InvalidConfig }
+            if p + 1 > seg_end { fail .InvalidConfig }
+            scan_n = data[p].to_u64()
+            if scan_n != ncomp || p + 1 + scan_n * 2 + 3 != seg_end { fail .InvalidConfig }
+            let seen_comp = [false; 3]
+            for i in 0..scan_n {
+                let cid = data[p + 1 + i * 2]
+                let sel = data[p + 2 + i * 2]
+                let td = sel >> 4
+                let ta = sel & 0x0fu8
+                if td >= 4u8 || ta >= 4u8 { fail .InvalidConfig }
+                let idx = ncomp
+                for c in 0..ncomp { if comps[c].id == cid { idx = c; break } }
+                if idx == ncomp || seen_comp[idx] { fail .InvalidConfig }
+                seen_comp[idx] = true
+                comps[idx].dc_id = td
+                comps[idx].ac_id = ta
+                scan_order[i] = idx
+            }
+            let ss = data[p + 1 + scan_n * 2]
+            let se = data[p + 2 + scan_n * 2]
+            let ahal = data[p + 3 + scan_n * 2]
+            if ss != 0u8 || se != 63u8 || ahal != 0u8 { fail .InvalidConfig }
+            scan_start = seg_end
+            break
+        }
+        pos = seg_end
+    }
+
+    // Populate ITU-T T.81 Annex K defaults per missing slot (0 or 1), so both
+    // DHT-less UVC frames and frames supplying only a subset of tables decode.
+    for i in 0..ncomp {
+        if !qt_valid[comps[i].qt.to_u64()] { fail .InvalidConfig }
+        let td = comps[i].dc_id.to_u64()
+        let ta = comps[i].ac_id.to_u64()
+        if !dec.dc_tables[td].valid {
+            if td >= 2 { fail .InvalidConfig }
+            ensure_annex_k(mut dec)?
+        }
+        if !dec.ac_tables[ta].valid {
+            if ta >= 2 { fail .InvalidConfig }
+            ensure_annex_k(mut dec)?
+        }
+    }
+
+    let h_max = 1u32
+    let v_max = 1u32
+    let blocks_per_mcu = 0u64
+    for i in 0..ncomp {
+        if comps[i].h > h_max { h_max = comps[i].h }
+        if comps[i].v > v_max { v_max = comps[i].v }
+        blocks_per_mcu += (comps[i].h * comps[i].v).to_u64()
+    }
+    // Support any 1x1..2x2 sampling factors where Cb and Cr share subsampling and divide h_max/v_max.
+    if ncomp == 3 {
+        if comps[1].h != comps[2].h || comps[1].v != comps[2].v { fail .InvalidConfig }
+        for i in 0..3u64 {
+            if comps[i].h == 0 || comps[i].v == 0 || (h_max % comps[i].h) != 0 || (v_max % comps[i].v) != 0 {
+                fail .InvalidConfig
+            }
+        }
+    }
+
+    let mcu_w = h_max * 8
+    let mcu_h = v_max * 8
+    let mcus_x = (width + mcu_w - 1) / mcu_w
+    let mcus_y = (height + mcu_h - 1) / mcu_h
+    // Every baseline block requires at least 1 DC bit and 1 AC/EOB bit; reject
+    // truncated header-only decompression bombs before allocating the output.
+    let min_bits = mcus_x.to_u64() * mcus_y.to_u64() * blocks_per_mcu * 2
+    if data.len().saturating_sub(scan_start).saturating_mul(8) < min_bits {
+        fail .InvalidConfig
+    }
+    let total_bytes = width.to_u64() * height.to_u64() * 4
+    if out.len() < total_bytes {
+        out = Vec.zeroed_u8(total_bytes)
+    }
+
+    let reader = BitReader { pos: scan_start }
+    let mcu_count = 0u32
+    let y_blocks: [[u8; 64]; 4] = [[0u8; 64]; 4]
+    let cb_blocks: [[u8; 64]; 4] = [[128u8; 64]; 4]
+    let cr_blocks: [[u8; 64]; 4] = [[128u8; 64]; 4]
+    let pix = [0u8; 64]
+    let w64 = width.to_u64()
+    let h64 = height.to_u64()
+    let stride = w64 * 4
+
+    for my in 0..mcus_y {
+        for mx in 0..mcus_x {
+            if restart_interval > 0 && mcu_count > 0 && mcu_count % restart_interval == 0 {
+                // Consume restart marker (0xFF 0xD0..0xD7).
+                reader.bits = 0
+                reader.buf = 0
+                reader.hit_marker = false
+                if reader.pos + 2 > data.len() || data[reader.pos] != 0xffu8 { fail .InvalidConfig }
+                while reader.pos < data.len() && data[reader.pos] == 0xffu8 { reader.pos += 1 }
+                if reader.pos >= data.len() { fail .InvalidConfig }
+                let rst = data[reader.pos]
+                if rst < 0xd0u8 || rst > 0xd7u8 { fail .InvalidConfig }
+                reader.pos += 1
+                for c in 0..ncomp { comps[c].dc_pred = 0 }
+            }
+            for si in 0..scan_n {
+                let ci = scan_order[si]
+                let ch = comps[ci].h
+                let cv = comps[ci].v
+                let qt = qtables[comps[ci].qt.to_u64()]
+                let dc_id = comps[ci].dc_id.to_u64()
+                let ac_id = comps[ci].ac_id.to_u64()
+                let bidx = 0u64
+                for _bv in 0..cv {
+                    for _bh in 0..ch {
+                        let has_dc = dec.dc_tables[dc_id].valid
+                        let has_ac = dec.ac_tables[ac_id].valid
+                        if has_dc && has_ac {
+                            decode_block(data, mut reader, dec.dc_tables[dc_id], dec.ac_tables[ac_id], qt, mut comps[ci].dc_pred, mut pix)?
+                        } else if has_dc {
+                            decode_block(data, mut reader, dec.dc_tables[dc_id], dec.std_ac[ac_id], qt, mut comps[ci].dc_pred, mut pix)?
+                        } else if has_ac {
+                            decode_block(data, mut reader, dec.std_dc[dc_id], dec.ac_tables[ac_id], qt, mut comps[ci].dc_pred, mut pix)?
+                        } else {
+                            decode_block(data, mut reader, dec.std_dc[dc_id], dec.std_ac[ac_id], qt, mut comps[ci].dc_pred, mut pix)?
+                        }
+                        if ci == 0 { y_blocks[bidx] = pix }
+                        else if ci == 1 { cb_blocks[bidx] = pix }
+                        else { cr_blocks[bidx] = pix }
+                        bidx += 1
+                    }
+                }
+            }
+            mcu_count += 1
+
+            let ox = (mx * mcu_w).to_u64()
+            let oy = (my * mcu_h).to_u64()
+            let rows = std.num.min(mcu_h.to_u64(), h64 - oy)
+            let cols = std.num.min(mcu_w.to_u64(), w64 - ox)
+            let hm64 = h_max.to_u64()
+            let vm64 = v_max.to_u64()
+            let yh = comps[0].h.to_u64()
+            let yv = comps[0].v.to_u64()
+            let ch = if ncomp == 3 { comps[1].h.to_u64() } else { 1u64 }
+            let cv = if ncomp == 3 { comps[1].v.to_u64() } else { 1u64 }
+            let y_shift_x = if yh < hm64 { 1u64 } else { 0u64 }
+            let y_shift_y = if yv < vm64 { 1u64 } else { 0u64 }
+            let c_shift_x = if ch < hm64 { 1u64 } else { 0u64 }
+            let c_shift_y = if cv < vm64 { 1u64 } else { 0u64 }
+
+            for py in 0..rows {
+                let dst_row = (oy + py) * stride + ox * 4
+                let y_py = py >> y_shift_y
+                let y_by = y_py >> 3
+                let y_sy = y_py & 7
+                let c_py = py >> c_shift_y
+                let c_by = c_py >> 3
+                let c_sy = c_py & 7
+                for px in 0..cols {
+                    let y_px = px >> y_shift_x
+                    let y_bx = y_px >> 3
+                    let y_sx = y_px & 7
+                    let y_val = y_blocks[y_by * yh + y_bx][y_sy * 8 + y_sx].to_i32()
+                    let dst = dst_row + px * 4
+                    if ncomp == 1 {
+                        let g = y_val.to_u8()
+                        out[dst] = g
+                        out[dst + 1] = g
+                        out[dst + 2] = g
+                        out[dst + 3] = 255u8
+                    } else {
+                        let c_px = px >> c_shift_x
+                        let c_bx = c_px >> 3
+                        let c_sx = c_px & 7
+                        let c_bi = c_by * ch + c_bx
+                        let c_off = c_sy * 8 + c_sx
+                        let cb = cb_blocks[c_bi][c_off].to_i32() - 128
+                        let cr = cr_blocks[c_bi][c_off].to_i32() - 128
+                        let r_c = y_val + ((91881 * cr + 32768) >> 16)
+                        let g_c = y_val - ((22554 * cb + 46802 * cr + 32768) >> 16)
+                        let b_c = y_val + ((116130 * cb + 32768) >> 16)
+                        out[dst] = clamp_u8(b_c)
+                        out[dst + 1] = clamp_u8(g_c)
+                        out[dst + 2] = clamp_u8(r_c)
+                        out[dst + 3] = 255u8
+                    }
+                }
+            }
+        }
+    }
+    (width, height)
+}
+
+test "mjpeg decoder decodes 4:4:4 and DHT-omitted MJPEG frames and rejects corrupt input" {
+    // Minimal 8x8 solid-color baseline JPEG (Y=200, Cb=128, Cr=128 -> near-white gray)
+    // WITHOUT any DHT marker to test Annex K default Huffman injection.
+    // Quantization tables all 1; DC diff for Y=+72 (cat 7: code '11110' + 72 = 0b1001000),
+    // EOB for AC (code '1010'); Cb/Cr DC diff=0 (code '00'), EOB (code '00').
+    // Bits:
+    //   Y  DC: 11110 1001000 (12 bits)  AC EOB: 1010 (4 bits) -> 0xf4, 0x8a
+    //   Cb DC: 00 (2 bits)              AC EOB: 00 (2 bits)
+    //   Cr DC: 00 (2 bits)              AC EOB: 00 (2 bits)   -> 0x00
+    let jpg: Vec<u8> = [
+        0xff, 0xd8, // SOI
+        0xff, 0xdb, 0x00, 0x43, 0x00, // DQT table 0 (all 1s)
+    ]
+    for _ in 0u64..64 { jpg.push(1u8) }
+    // SOF0: 8x8, 3 components 1x1 (4:4:4), all using QT 0
+    for b in [0xffu8, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x08, 0x03,
+              0x01, 0x11, 0x00, 0x02, 0x11, 0x00, 0x03, 0x11, 0x00] { jpg.push(b) }
+    // SOS: comp 1 -> DC0/AC0, comp 2 -> DC1/AC1, comp 3 -> DC1/AC1
+    for b in [0xffu8, 0xda, 0x00, 0x0c, 0x03,
+              0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00] { jpg.push(b) }
+    // Scan bytes (no DHT marker!)
+    for b in [0xf4u8, 0x8a, 0x00, 0xff, 0xd9] { jpg.push(b) }
+
+    let out: Vec<u8> = []
+    let (w, h) = decode_mjpeg_bgra(jpg.view_of(), 8, 8, mut out)?
+    assert w == 8 && h == 8 && out.len() == 8 * 8 * 4
+    // DC value +72 -> 128 + 72/8 = 137 (since DCT DC coefficient is 8*mean; here raw coeff=72 -> mean offset +9 -> 137)
+    for i in 0u64..64 {
+        let p = i * 4
+        assert out[p] >= 135 && out[p] <= 139
+        assert out[p + 1] == out[p] && out[p + 2] == out[p] && out[p + 3] == 255
+    }
+    // Wrong expected size is rejected.
+    assert (try decode_mjpeg_bgra(jpg.view_of(), 16, 8, mut out)).is_err()
+    // Truncated / non-JPEG is rejected.
+    assert (try decode_mjpeg_bgra([0x00u8, 0x01, 0x02, 0x03], 8, 8, mut out)).is_err()
+
+    // Header-only 4096x4096 bomb is rejected without allocating output.
+    let bomb: Vec<u8> = [0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00]
+    for _ in 0u64..64 { bomb.push(1u8) }
+    for b in [0xffu8, 0xc0, 0x00, 0x0b, 0x08, 0x10, 0x00, 0x10, 0x00, 0x01, 0x01, 0x11, 0x00,
+              0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00, 0x00, 0xff, 0xd9] { bomb.push(b) }
+    let bomb_out: Vec<u8> = []
+    assert (try decode_mjpeg_bgra(bomb.view_of(), 0, 0, mut bomb_out)).is_err()
+    assert bomb_out.is_empty()
+
+    // Single-component grayscale with SOF sampling 2x2 uses 1x1 MCU (ITU-T T.81 A.2.2)
+    // and partial DHT (only DC0 supplied) fills missing AC0 from Annex K.
+    let gray: Vec<u8> = [0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00]
+    for _ in 0u64..64 { gray.push(1u8) }
+    // DHT: DC0 only, 1-bit code '0' -> category 0
+    for b in [0xffu8, 0xc4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00] { gray.push(b) }
+    // SOF0: 8x8, 1 component with sf=0x22 (2x2)
+    for b in [0xffu8, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x22, 0x00,
+              0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00,
+              // DC0='0' (cat 0), Annex K AC0 EOB='1010', pad '000' -> 0b0101_0000 = 0x50
+              0x50, 0xff, 0xd9] { gray.push(b) }
+    let gout: Vec<u8> = []
+    let (gw, gh) = decode_mjpeg_bgra(gray.view_of(), 8, 8, mut gout)?
+    assert gw == 8 && gh == 8 && gout[0] == 128 && gout[3] == 255
+
+    // Extreme quantizer (255) + max AC (cat 10, val=1023) + repeated max DC (cat 11, val=2047)
+    // must never trap on signed i32 overflow (S5).
+    let ext: Vec<u8> = [0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00]
+    for _ in 0u64..64 { ext.push(255u8) }
+    // DHT DC0: 1-bit '0' -> cat 11; AC0: 1-bit '0' -> 0x0a (run 0, size 10), 2-bit '10' -> 0x00 (EOB)
+    for b in [0xffu8, 0xc4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0b,
+              0xff, 0xc4, 0x00, 0x15, 0x10, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0a, 0x00] { ext.push(b) }
+    // 8x8 grayscale with DC=+2047 and 8 consecutive AC=+1023 (covers row 0 x1,x3 and row 1 col 0) then EOB.
+    for b in [0xffu8, 0xc0, 0x00, 0x0b, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+              0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00] { ext.push(b) }
+    let bits: Vec<u8> = []
+    // DC: '0' + 11 ones
+    bits.push(0u8)
+    for _ in 0u64..11 { bits.push(1u8) }
+    // 8 AC coeffs: '0' + 10 ones each
+    for _ in 0u64..8 {
+        bits.push(0u8)
+        for _ in 0u64..10 { bits.push(1u8) }
+    }
+    // EOB: '1', '0'
+    bits.push(1u8); bits.push(0u8)
+    while bits.len() % 8 != 0 { bits.push(1u8) }
+    let bi = 0u64
+    while bi < bits.len() {
+        let byte = 0u8
+        for k in 0u64..8 { byte = (byte << 1) | bits[bi + k] }
+        ext.push(byte)
+        if byte == 0xffu8 { ext.push(0x00u8) }
+        bi += 8
+    }
+    ext.push(0xffu8); ext.push(0xd9u8)
+    let eout: Vec<u8> = []
+    let (ew, eh) = decode_mjpeg_bgra(ext.view_of(), 8, 8, mut eout)?
+    assert ew == 8 && eh == 8 && eout.len() == 256
+    // Also exercise idct_8x8 directly with worst-case +-4096 coefficients.
+    let worst = [4095i64; 64]
+    let wpix = [0u8; 64]
+    idct_8x8(worst, mut wpix)
+    assert wpix[0] == 255u8
+    // And 5000 blocks of DC=+2047 (800x400 = 100*50 = 5000 blocks) with qt=255.
+    let dc_run: Vec<u8> = [0xff, 0xd8, 0xff, 0xdb, 0x00, 0x43, 0x00]
+    for _ in 0u64..64 { dc_run.push(255u8) }
+    // DC0: '0' -> cat 11 (12 bits total with 11 ones); AC0: '0' -> EOB (1 bit).
+    // Even simpler: 4-bit code for EOB? Use 1-bit '0' -> cat 11, 1-bit '0' -> EOB -> 13 bits/block.
+    // Pack via 2-byte aligned? Use 4-bit AC0 EOB: bits=[0,0,0,1,...] -> 12+4=16 bits/block = 0x7f, 0xf0!
+    for b in [0xffu8, 0xc4, 0x00, 0x14, 0x00, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x0b,
+              0xff, 0xc4, 0x00, 0x14, 0x10, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00,
+              0xff, 0xc0, 0x00, 0x0b, 0x08, 0x01, 0x90, 0x03, 0x20, 0x01, 0x01, 0x11, 0x00,
+              0xff, 0xda, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3f, 0x00] { dc_run.push(b) }
+    for _ in 0u64..5000 { dc_run.push(0x7fu8); dc_run.push(0xf0u8) }
+    dc_run.push(0xffu8); dc_run.push(0xd9u8)
+    let dout: Vec<u8> = []
+    let (dw, dh) = decode_mjpeg_bgra(dc_run.view_of(), 800, 400, mut dout)?
+    assert dw == 800 && dh == 400 && dout[0] == 255u8 && dout[dout.len() - 4] == 255u8
+}

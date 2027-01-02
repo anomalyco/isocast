@@ -5,18 +5,18 @@
 namespace codec.mf
 
 @repr(C)
-@derive(Copy)
 priv struct Settings {
     codec: u32 = 0, rate: u32 = 0, channels: u32 = 0, width: u32 = 0, height: u32 = 0,
     num: u32 = 0, den: u32 = 0, profile: u32 = 0, level: u32 = 0, keyint: u32 = 0,
     mode: u32 = 0, kbps: u32, peak: u32 = 0, quality: u32 = 0, speed: u32 = 0, low_latency: u32 = 0,
+    bit_depth: u32 = 0,
 }
 
 @repr(C)
 @derive(Copy)
 priv struct Output {
     token: u64 = 0, length: u64 = 0, pts: i64 = 0, dts: i64 = 0, duration: i64 = 0,
-    epoch: u64 = 0, kind: u32 = 0, track: u32 = 0, codec: u32 = 0,
+    epoch: u64 = 0, kind: u32 = 0, track: u32 = 0, codec: u32 = 0, bit_depth: u32 = 0,
 }
 
 pub shareable extern service Sys {
@@ -72,6 +72,10 @@ priv fn video_id(s: codec.VideoSession) -> u64 needs { Scope } fails { codec.Err
 /// Discovery is independent of whether a specific AV1 configuration can open.
 pub fn av1_available() -> bool needs { Sys } { Sys.probe() & 0x808 != 0 }
 
+/// True when an installed HEVC encoder negotiates Main10 output and P010 input.
+/// Hardware entries also require native (non-split) D3D11 P010 and DXGI sharing.
+pub fn hevc10_available() -> bool needs { Sys } { Sys.probe() & 0x1010 != 0 }
+
 priv fn capabilities_for(video_only: bool) -> codec.Capabilities needs { Sys } fails { codec.Error } {
     let mask = Sys.probe()
     let video: Vec<codec.VideoCodec> = []
@@ -86,10 +90,16 @@ priv fn capabilities_for(video_only: bool) -> codec.Capabilities needs { Sys } f
         audio.push(.AacLc)
     }
     let hardware = video_only && mask & 0xe00 != 0
+    let ten_bit = video_only && mask & 0x1010 != 0
+    let zero_copy: Vec<frame.PixelFormat> = []
+    if hardware {
+        zero_copy.push(.Nv12)
+        if mask & 0x1000 != 0 { zero_copy.push(.P010) }
+    }
     codec.Capabilities { video, audio, engine: if hardware { .H26x } else { .Software },
         max_width: if video_only { 8192 } else { 0 }, max_height: if video_only { 8192 } else { 0 },
-        max_fps: 0, max_sessions: 32, ten_bit: false, yuv422: false, yuv444: false, alpha: false,
-        b_frames: false, dynamic_bitrate: video_only, zero_copy: if hardware { [.Nv12] } else { [] } }
+        max_fps: 0, max_sessions: 32, ten_bit, yuv422: false, yuv444: false, alpha: false,
+        b_frames: false, dynamic_bitrate: video_only, zero_copy }
 }
 
 pub fn packet_len(token: frame.Token) -> u64 needs { Sys } {
@@ -117,18 +127,63 @@ priv fn avc_header(data: [u8]) -> Vec<u8> fails { h264.Error } {
     h264.Avcc.from_parameter_sets(move sps, move pps)?.build()?
 }
 
-priv fn hevc_header(data: [u8]) -> Vec<u8> fails { hevc.Error } {
-    if !data.is_empty() && data[0] == 1 { return hevc.Hvcc.parse(data)?.build()? }
+priv fn check_hevc_profile(space: u32, profile: u32, chroma: u32, luma_bits: u32, chroma_bits: u32, depth: u8)
+    fails { hevc.Error } {
+    let want = depth.to_u32()
+    if (want != 8 && want != 10) || space != 0 || chroma != 1 ||
+       luma_bits != want || chroma_bits != want ||
+       (profile != 1 && profile != 2) || (profile == 1 && want != 8) {
+        fail .Malformed
+    }
+}
+
+priv fn push_unique_nal(mut list: Vec<Vec<u8>>, nal: [u8]) {
+    let owned = nal.to_vec()
+    if !list.contains(owned) { list.push(move owned) }
+}
+
+priv fn hevc_header(data: [u8], depth: u8) -> Vec<u8> fails { hevc.Error } {
+    if !data.is_empty() && data[0] == 1 {
+        let rec = hevc.Hvcc.parse(data)?
+        check_hevc_profile(rec.general_profile_space.to_u32(), rec.profile_idc.to_u32(),
+            rec.chroma_format.to_u32(), rec.bit_depth_luma.to_u32(), rec.bit_depth_chroma.to_u32(), depth)?
+        let saw_sps = false
+        for a in rec.arrays {
+            if a.kind == 33 {
+                for u in a.units {
+                    let s = hevc.Sps.parse(u)?
+                    check_hevc_profile(s.general_profile_space, s.profile_idc,
+                        s.chroma_format_idc, s.bit_depth_luma, s.bit_depth_chroma, depth)?
+                    saw_sps = true
+                }
+            }
+        }
+        if !saw_sps { fail .Malformed }
+        return rec.build()?
+    }
     let it = hevc.annexb(data)
-    let arrays: Vec<hevc.NalArray> = []
-    let sps: Vec<u8> = []
+    let vps: Vec<Vec<u8>> = []
+    let sps: Vec<Vec<u8>> = []
+    let pps: Vec<Vec<u8>> = []
     while it.next()? is .Some(nal) {
         let h = hevc.Header.parse(nal)?
-        if h.nal_unit_type == 33 { sps = nal.to_vec() }
-        if h.is_param_set() { arrays.push(hevc.NalArray { kind: h.nal_unit_type, units: [nal.to_vec()] }) }
+        if h.nal_unit_type == 32 { push_unique_nal(mut vps, nal) }
+        else if h.nal_unit_type == 33 { push_unique_nal(mut sps, nal) }
+        else if h.nal_unit_type == 34 { push_unique_nal(mut pps, nal) }
     }
-    if arrays.len() < 3 { fail .Malformed }
-    hevc.Hvcc.from_sps(hevc.Sps.parse(sps)?, move arrays)?.build()?
+    if vps.is_empty() || sps.is_empty() || pps.is_empty() { fail .Malformed }
+    let parsed = hevc.Sps.parse(sps[0])?
+    for u in sps {
+        let s = hevc.Sps.parse(u)?
+        check_hevc_profile(s.general_profile_space, s.profile_idc,
+            s.chroma_format_idc, s.bit_depth_luma, s.bit_depth_chroma, depth)?
+    }
+    let arrays: Vec<hevc.NalArray> = [
+        hevc.NalArray { kind: 32, units: move vps },
+        hevc.NalArray { kind: 33, units: move sps },
+        hevc.NalArray { kind: 34, units: move pps },
+    ]
+    hevc.Hvcc.from_sps(parsed, move arrays)?.build()?
 }
 
 priv fn av1_header(data: [u8]) -> Vec<u8> fails { av1.Error } {
@@ -152,7 +207,10 @@ priv fn convert(p: Output, data: [u8]) -> Vec<u8> fails { codec.Error } {
         if p.kind == 3 { return avc_header(data) catch { _ => fail .Fault } }
         return h264.annexb_to_avcc(data, h264.Options { strip_aud: true, filter_param_sets: true }) catch { _ => fail .Fault }
     }
-    if p.kind == 3 { return hevc_header(data) catch { _ => fail .Fault } }
+    if p.kind == 3 {
+        let depth = if p.bit_depth == 10 { 10u8 } else { 8u8 }
+        return hevc_header(data, depth) catch { _ => fail .Fault }
+    }
     hevc.annexb_to_hvcc(data, hevc.Options { strip_aud: true, filter_param_sets: true }) catch { _ => fail .Fault }
 }
 
@@ -261,8 +319,16 @@ pub layer Video: codec.VideoEncoder needs { Sys, Scope } {
     fn open(c: codec.VideoConfig) -> codec.VideoSession fails { codec.Error } {
         c.validate()?
         let codec_id = match c.codec { .H264 => 1u32, .Hevc => 2u32, .Av1 => 3u32, _ => fail .Disabled }
-        if c.format != .Nv12 || c.b_frames != 0 || c.color != frame.ColorInfo.bt709() ||
+        let ten = c.format == .P010
+        if (c.format != .Nv12 && !(ten && c.codec == .Hevc)) || c.b_frames != 0 ||
+           c.color != frame.ColorInfo.bt709() ||
            c.rate.num() > 0xffffffff || c.rate.den() > 0xffffffff { fail .InvalidConfig }
+        let bit_depth = if ten { 10u32 } else { 8u32 }
+        let profile = if c.codec == .Hevc {
+            let want = if ten { 2u32 } else { 1u32 }
+            if c.profile != 0 && c.profile != want { fail .InvalidConfig }
+            want
+        } else { c.profile }
         let (mode, kbps, peak, quality) = match c.control {
             .Cbr { kbps } => (0u32, kbps, 0u32, 0u32),
             .Vbr { target_kbps, max_kbps } => (1u32, target_kbps, max_kbps, 0u32),
@@ -273,16 +339,19 @@ pub layer Video: codec.VideoEncoder needs { Sys, Scope } {
         let low_latency = flag(c.latency == .Low || c.latency == .UltraLow)
         let speed = match c.preset { .Speed => 0u32, .Balanced => 50u32, .Quality => 100u32 }
         let cfg = Settings { codec: codec_id, width: c.width, height: c.height, num: c.rate.num().to_u32(),
-            den: c.rate.den().to_u32(), profile: c.profile, level: c.level, keyint: c.keyint, mode, kbps,
-            peak, quality, speed, low_latency }
+            den: c.rate.den().to_u32(), profile, level: c.level, keyint: c.keyint, mode, kbps,
+            peak, quality, speed, low_latency, bit_depth }
         let id = 0u64
         check(Sys.open(cfg, mut id))?
         if c.load == .Constrained { let _ = Sys.control(id, 2, 1) }
         codec.VideoSession.mint(Scope.video(), (id & 0xffffffff).to_u32(), (id >> 32).to_u32())
     }
     fn submit(mut s: codec.VideoSession, surface: frame.SurfaceDesc, options: codec.SubmitOptions) fails { codec.Error } {
-        if surface.format != .Nv12 || surface.color != frame.ColorInfo.bt709() { fail .InvalidConfig }
-        check(Sys.video(video_id(s)?, surface.token.bits(), surface.pts, surface.duration,
+        let id = video_id(s)?
+        let empty: Vec<u8> = []
+        let want = if Sys.info(id, mut empty) & 4 != 0 { frame.PixelFormat.P010 } else { frame.PixelFormat.Nv12 }
+        if surface.format != want || surface.color != frame.ColorInfo.bt709() { fail .InvalidConfig }
+        check(Sys.video(id, surface.token.bits(), surface.pts, surface.duration,
                         surface.epoch, options.track, options.force_keyframe || surface.flags.discontinuity))?
     }
     fn poll(mut s: codec.VideoSession) -> Option<frame.PacketDesc> fails { codec.Error } { receive(video_id(s)?)? }
@@ -425,5 +494,134 @@ test "NV12 through a live registry, Annex B conversion and forced IDR" {
             assert pool.release(t)?
         }
         assert frames == 8 && headers == 1 && pool.live() == 0
+
+        // Reject P010 submitted to an NV12 session (both descriptor and backing surface).
+        let wrong_desc = frame.SurfaceDesc { width: c.width, height: c.height, format: .P010, color: c.color,
+            token: frame.Token.new(37, 0, 1), pts: 0, duration: 2352000, epoch: 5,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+        assert (try codec.VideoEncoder.submit(mut s, wrong_desc, codec.SubmitOptions.default())) is .Err(.InvalidConfig)
+    }
+}
+
+test "HEVC Main and Main10 header validation, profile gating and P010 probe" {
+    // Real 64x64@30 Annex B VPS/SPS/PPS for Main (8-bit) and Main10 (10-bit), with a duplicate PPS.
+    let a8: Vec<u8> = []
+    let _ = a8.push_hex_decoded("0000000140010c01ffff01600000030090000003000003001e928090")?
+    let _ = a8.push_hex_decoded("0000000142010101600000030090000003000003001ea0208105964a924caf016808000003000800000300f040")?
+    let _ = a8.push_hex_decoded("000000014401c172b42240000000014401c172b42240")?
+    let h8 = hevc_header(a8, 8)?
+    let r8 = hevc.Hvcc.parse(h8)?
+    assert r8.profile_idc == 1 && r8.bit_depth_luma == 8 && r8.bit_depth_chroma == 8
+    assert r8.arrays.len() == 3 && r8.arrays[2].kind == 34 && r8.arrays[2].units.len() == 1
+    assert (try hevc_header(a8, 10)).is_err()
+    assert (try hevc_header(h8, 10)).is_err()
+    assert (try hevc_header(h8, 8)).is_ok()
+
+    let a10: Vec<u8> = []
+    let _ = a10.push_hex_decoded("0000000140010c01ffff02200000030090000003000003001e928090")?
+    let _ = a10.push_hex_decoded("0000000142010102200000030090000003000003001ea0208104d964a924caf0168080000003008000000f04")?
+    let _ = a10.push_hex_decoded("000000014401c172b42240")?
+    let h10 = hevc_header(a10, 10)?
+    let r10 = hevc.Hvcc.parse(h10)?
+    assert r10.profile_idc == 2 && r10.bit_depth_luma == 10 && r10.bit_depth_chroma == 10 && r10.length_size == 4
+    assert (try hevc_header(a10, 8)).is_err()
+    assert (try hevc_header(h10, 8)).is_err()
+    assert (try hevc_header(h10, 10)).is_ok()
+
+    // Reject hvcC whose outer header claims 10-bit while its embedded SPS is 8-bit.
+    let spoof = h8.clone()
+    spoof[1] = (spoof[1] & 0xe0u8) | 2u8
+    spoof[17] = 248u8 | 2u8
+    spoof[18] = 248u8 | 2u8
+    assert (try hevc_header(spoof, 10)).is_err()
+
+    // Reject hvcC with zero SPS NALs (SEI-only and empty array list).
+    let no_sps_sei: Vec<u8> = []
+    let _ = no_sps_sei.push_hex_decoded("0102200000009000000000003cf000fcfdfafa00000f0127000100034e0180")?
+    assert (try hevc_header(no_sps_sei, 10)).is_err()
+    let no_sps_empty = h10[0..23].to_vec()
+    no_sps_empty[22] = 0u8
+    assert (try hevc_header(no_sps_empty, 10)).is_err()
+
+    // Reject Main (profile_idc = 1) paired with 10-bit, and missing PPS.
+    let bad_prof = h10.clone()
+    bad_prof[1] = (bad_prof[1] & 0xe0u8) | 1u8
+    assert (try hevc_header(bad_prof, 10)).is_err()
+    assert (try hevc_header(a10[0..28], 10)).is_err()
+
+    // Verify convert() uses Output.bit_depth for HEVC config packets.
+    let p10 = Output { kind: 3, codec: 2, bit_depth: 10 }
+    assert (try convert(p10, a10)).is_ok()
+    assert (try convert(p10, a8)) is .Err(.Fault)
+
+    provide { Sys, Live, frame.dxgi.Sys, frame.dxgi.Live } {
+        let mask = Sys.probe()
+        assert hevc10_available() == (mask & 0x1010 != 0)
+        if (try codec.VideoEncoder.capabilities()) is .Ok(caps) {
+            assert caps.ten_bit == hevc10_available()
+            assert caps.zero_copy.contains(.P010) == (mask & 0x1000 != 0)
+        }
+        let base = codec.VideoConfig.h264(640, 360, mediatime.Rate.new(30, 1)?)
+        for bad_codec in [codec.VideoCodec.H264, codec.VideoCodec.Av1] {
+            let bad = base.clone()
+            bad.codec = bad_codec
+            bad.format = .P010
+            bad.profile = 0
+            match try codec.VideoEncoder.open(bad) {
+                .Ok(u) => { codec.VideoEncoder.close(move u); assert false },
+                .Err(e) => assert e == .InvalidConfig,
+            }
+        }
+        let mismatch10 = base.clone()
+        mismatch10.codec = .Hevc; mismatch10.format = .P010; mismatch10.profile = 1
+        match try codec.VideoEncoder.open(mismatch10) {
+            .Ok(u) => { codec.VideoEncoder.close(move u); assert false },
+            .Err(e) => assert e == .InvalidConfig,
+        }
+        let mismatch8 = base.clone()
+        mismatch8.codec = .Hevc; mismatch8.format = .Nv12; mismatch8.profile = 2
+        match try codec.VideoEncoder.open(mismatch8) {
+            .Ok(u) => { codec.VideoEncoder.close(move u); assert false },
+            .Err(e) => assert e == .InvalidConfig,
+        }
+        let h10cfg = base.clone()
+        h10cfg.codec = .Hevc; h10cfg.format = .P010; h10cfg.profile = 0
+        if mask & 0x1010 == 0 {
+            match try codec.VideoEncoder.open(h10cfg) {
+                .Ok(u) => { codec.VideoEncoder.close(move u); assert false },
+                .Err(e) => assert e == .Disabled,
+            }
+        } else {
+            let pool = frame.SlotPool.new(38, 2)?
+            frame.dxgi.Registry.alloc_bank(frame.dxgi.BankSpec.new(38, 2, 640, 360, .P010, h10cfg.color))?
+            defer { frame.dxgi.Registry.free_bank(38) ?? () }
+            let s = codec.VideoEncoder.open(h10cfg)?
+            defer codec.VideoEncoder.close(move s)
+            let t = pool.acquire()?
+            frame.dxgi.Registry.activate(t)?
+            frame.dxgi.Registry.write_plane(t, 0, Vec.filled(640*360*2, 0x40u8), 640*2)?
+            frame.dxgi.Registry.write_plane(t, 1, Vec.filled(640*180*2, 0x80u8), 640*2)?
+            let surf = frame.SurfaceDesc { width: 640, height: 360, format: .P010, color: h10cfg.color,
+                token: t, pts: 0, duration: 4704000, epoch: 1,
+                flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+            codec.VideoEncoder.submit(mut s, surf, codec.SubmitOptions.default())?
+            codec.VideoEncoder.flush(mut s)?
+            let saw_cfg = false
+            while codec.VideoEncoder.poll(mut s)? is .Some(p) {
+                defer codec.VideoEncoder.release_packet(p.token)
+                if p.kind == .Config {
+                    let data = Vec.filled(p.len, 0u8)
+                    assert read_packet(p.token, mut data) == p.len
+                    let rec = hevc.Hvcc.parse(data)?
+                    assert rec.bit_depth_luma == 10 && rec.bit_depth_chroma == 10
+                    saw_cfg = true
+                }
+            }
+            while released_surface(s) is .Some(rt) {
+                frame.dxgi.Registry.deactivate(rt)?
+                assert pool.release(rt)?
+            }
+            assert saw_cfg && pool.live() == 0
+        }
     }
 }
