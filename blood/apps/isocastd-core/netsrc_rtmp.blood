@@ -39,6 +39,7 @@ priv struct NetSrcUnit {
     audio_label: str = "",
     pts_90k: i64,
     data: Vec<u8>,
+    rx_ms: Option<(u64, u64)> = .None,
 }
 
 // Bounded outgoing byte buffer that scrubs consumed and discarded bytes so
@@ -293,6 +294,7 @@ priv struct FlvMedia {
     pps: Vec<Vec<u8>> = [],
     asc: Option<aac.AudioSpecificConfig> = .None,
     need_key: bool = true,
+    has_video: bool = false,
     has_audio: bool = false,
 }
 
@@ -894,6 +896,14 @@ priv fn rtmp_feed(
     secret: [u8], allow_publish: bool, covered: bool,
     mut budget: NetSrcBudget,
 ) -> RtmpFeed {
+    rtmp_feed_at(mut c, data, now_ms, now_ms, random, secret, allow_publish, covered, mut budget)
+}
+
+priv fn rtmp_feed_at(
+    mut c: RtmpConn, data: [u8], now_ms: u64, rx_lo_ms: u64, random: [u8],
+    secret: [u8], allow_publish: bool, covered: bool,
+    mut budget: NetSrcBudget,
+) -> RtmpFeed {
     let res = RtmpFeed {}
     if c.phase is .Closing | .Closed { return res }
     if rtmp_is_server(c) && c.phase != .ServerLive {
@@ -910,7 +920,7 @@ priv fn rtmp_feed(
     }
     let chunk_bytes = r.remaining()
     while !r.is_empty() && !(c.phase is .Closing | .Closed) {
-        let msg_opt = match try c.rx.next(mut r) {
+        let msg_opt = match try c.rx.next_at(mut r, rx_lo_ms) {
             .Ok(v) => v,
             .Err(_) => { res.err = "RTMP framing error"; return res },
         }
@@ -923,6 +933,7 @@ priv fn rtmp_feed(
         let h = msg.header
         let body = msg.body
         let tainted = msg.tainted
+        let rx_first = msg.rx_first
         if h.kind == 2 { continue }
         if h.kind == 4 {
             if body.len() >= 6 && std.bytes.load_u16_be(body, 0) == 6 {
@@ -961,6 +972,7 @@ priv fn rtmp_feed(
             if !drop_media { res.media_bytes = res.media_bytes.saturating_add(body.len()) }
             let over = false
             let unit = if h.kind == 9 {
+                if !drop_media && !body.is_empty() { c.media.has_video = true }
                 flv_on_video(mut c.media, h.time, body, drop_media, mut budget, mut over)
             } else {
                 flv_on_audio(mut c.media, h.time, body, drop_media, mut budget, mut over)
@@ -970,7 +982,14 @@ priv fn rtmp_feed(
                 res.err = "RTMP media budget exceeded"
                 return res
             }
-            if unit is .Some(u) { res.units.push(move u) }
+            if unit is .Some(u) {
+                if h.kind == 8 && rx_first is .Some(lo) {
+                    let s_lo = std.num.min(lo, std.num.min(rx_lo_ms, now_ms))
+                    let s_hi = std.num.max(lo, std.num.max(rx_lo_ms, now_ms))
+                    u.rx_ms = .Some((s_lo, s_hi))
+                }
+                res.units.push(move u)
+            }
         }
     }
     c.received = c.received.saturating_add(chunk_bytes)

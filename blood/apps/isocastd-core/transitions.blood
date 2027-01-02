@@ -152,8 +152,23 @@ priv fn transition_ext_allowed(path: str, os: str, stinger: bool) -> bool {
             low.ends_with(".tga") || low.ends_with(".svg")
     }
     if low.ends_with(".mov") || low.ends_with(".mp4") || low.ends_with(".m4v") { return true }
-    if os == "linux" && (low.ends_with(".webm") || low.ends_with(".mkv")) { return true }
+    if (os == "linux" || os == "macos") && (low.ends_with(".webm") || low.ends_with(".mkv")) { return true }
     false
+}
+
+test "stinger extensions allow WebM and MKV on macOS and Linux only" {
+    for os in ["macos", "linux", "windows"] {
+        assert transition_ext_allowed("/a/s.mov", os, true)
+        assert transition_ext_allowed("/a/s.MP4", os, true)
+        assert transition_ext_allowed("/a/s.m4v", os, true)
+    }
+    for os in ["macos", "linux"] {
+        assert transition_ext_allowed("/a/s.webm", os, true)
+        assert transition_ext_allowed("/a/s.MKV", os, true)
+    }
+    assert !transition_ext_allowed("/a/s.webm", "windows", true)
+    assert !transition_ext_allowed("/a/s.mkv", "windows", true)
+    assert !transition_ext_allowed("/a/s.webm", "macos", false)
 }
 
 // Pure lexical normalization only: never calls Fs.resolve. Local callers
@@ -183,74 +198,71 @@ priv fn setup_transition_files(setup: isocast.proto.Setup, cfg: Settings) -> (Ve
     (images, stingers)
 }
 
-priv fn collect_one_known_transition(v: std.json.Value, mut known_images: Vec<str>, mut known_files: Vec<str>) {
+priv fn collect_one_known_transition(v: std.json.Value, mut known_images: std.BTreeSet<str>, mut known_files: std.BTreeSet<str>) {
     if !v.is_object() { return }
     let img = isocast.proto.text(v, "image", "")
-    if !img.is_empty() && !known_images.contains(img) { known_images.push(img) }
+    if !img.is_empty() { let _ = known_images.insert(img) }
     let f = isocast.proto.text(v, "file", "")
-    if !f.is_empty() && !known_files.contains(f) { known_files.push(f) }
+    if !f.is_empty() { let _ = known_files.insert(f) }
 }
 
-priv fn collect_known_transition_paths(doc: std.json.Value, mut known_images: Vec<str>, mut known_files: Vec<str>) {
-    collect_one_known_transition(isocast.proto.get(doc, "transition"), mut known_images, mut known_files)
-    for sc in isocast.proto.items(isocast.proto.get(doc, "scenes")) {
-        collect_one_known_transition(isocast.proto.get(sc, "transition"), mut known_images, mut known_files)
-        let from = isocast.proto.get(sc, "transition_from")
-        if from is .Object { values, .. } {
-            for i in 0..values.len() { collect_one_known_transition(values.get(i), mut known_images, mut known_files) }
+priv fn collect_known_transition_paths(doc: std.json.Value, mut known_images: std.BTreeSet<str>, mut known_files: std.BTreeSet<str>) {
+    if doc.get_view("transition") is .Some(tr) {
+        collect_one_known_transition(tr, mut known_images, mut known_files)
+    }
+    if doc.get_view("scenes") is .Some(scenes) && scenes is .List { items: rows } {
+        for i in 0..rows.len() {
+            let sc = rows.get(i)
+            if sc.get_view("transition") is .Some(tr) {
+                collect_one_known_transition(tr, mut known_images, mut known_files)
+            }
+            if sc.get_view("transition_from") is .Some(from) && from is .Object { values, .. } {
+                for j in 0..values.len() { collect_one_known_transition(values.get(j), mut known_images, mut known_files) }
+            }
         }
     }
-    let presets = isocast.proto.get(doc, "transition_presets")
-    if presets is .Object { values, .. } {
+    if doc.get_view("transition_presets") is .Some(presets) && presets is .Object { values, .. } {
         for i in 0..values.len() { collect_one_known_transition(values.get(i), mut known_images, mut known_files) }
     }
-    let hotkeys = isocast.proto.get(doc, "hotkeys")
-    if hotkeys is .Object { values, .. } {
+    if doc.get_view("hotkeys") is .Some(hotkeys) && hotkeys is .Object { values, .. } {
         for i in 0..values.len() {
-            collect_one_known_transition(isocast.proto.get(isocast.proto.get(values.get(i), "args"), "transition"), mut known_images, mut known_files)
+            if values.get(i).get_view("args") is .Some(args) && args.get_view("transition") is .Some(tr) {
+                collect_one_known_transition(tr, mut known_images, mut known_files)
+            }
         }
     }
 }
 
 priv fn has_transition_media(doc: std.json.Value) -> bool {
-    let images: Vec<str> = []
-    let files: Vec<str> = []
+    let images = std.BTreeSet.new<str>()
+    let files = std.BTreeSet.new<str>()
     collect_known_transition_paths(doc, mut images, mut files)
     !images.is_empty() || !files.is_empty()
 }
 
 priv fn resolve_transition_obj(
     v: std.json.Value,
-    known_images: Vec<str>,
-    known_files: Vec<str>,
+    known_images: std.BTreeSet<str>,
+    known_files: std.BTreeSet<str>,
     cfg: Settings,
     roots: [str],
+    mut cache: std.BTreeMap<str, str>,
 ) -> (std.json.Value, bool) needs { std.sys.Fs } {
     if !v.is_object() { return (v.clone(), false) }
     let out = v.clone()
     let changed = false
-    if isocast.proto.get(out, "image").as_str() is .Some(raw) && !raw.is_empty() && !known_images.contains(raw) {
-        let expanded = picture_path(raw, cfg)
-        if !expanded.is_empty() {
-            if selected_file(expanded, cfg, roots, true) is .Some(target) {
-                if target != raw && !picture_path(target, cfg).is_empty() &&
-                   ((try std.sys.Fs.lstat(target)) is .Ok(st) && st.kind is .File) {
-                    out = assigned(out, "image", isocast.proto.string(target))
-                    changed = true
-                }
-            }
+    if out.get_view("image") is .Some(iv) && iv.as_str() is .Some(raw) && !raw.is_empty() && !known_images.contains(raw) {
+        let target = resolve_picture_cached(raw, cfg, roots, true, mut cache)
+        if !target.is_empty() {
+            out = assigned(out, "image", isocast.proto.string(target))
+            changed = true
         }
     }
-    if isocast.proto.get(out, "file").as_str() is .Some(raw) && !raw.is_empty() && !known_files.contains(raw) {
-        let expanded = picture_path(raw, cfg)
-        if !expanded.is_empty() {
-            if selected_file(expanded, cfg, roots, false) is .Some(target) {
-                if target != raw && !picture_path(target, cfg).is_empty() &&
-                   ((try std.sys.Fs.lstat(target)) is .Ok(st) && st.kind is .File) {
-                    out = assigned(out, "file", isocast.proto.string(target))
-                    changed = true
-                }
-            }
+    if out.get_view("file") is .Some(fv) && fv.as_str() is .Some(raw) && !raw.is_empty() && !known_files.contains(raw) {
+        let target = resolve_picture_cached(raw, cfg, roots, false, mut cache)
+        if !target.is_empty() {
+            out = assigned(out, "file", isocast.proto.string(target))
+            changed = true
         }
     }
     (out, changed)
@@ -263,57 +275,72 @@ priv fn resolve_doc_transitions(
     roots: [str],
 ) -> std.json.Value needs { std.sys.Fs } {
     if cfg.os != "macos" && cfg.os != "linux" { return doc.clone() }
-    let known_images: Vec<str> = []
-    let known_files: Vec<str> = []
+    let known_images = std.BTreeSet.new<str>()
+    let known_files = std.BTreeSet.new<str>()
     collect_known_transition_paths(before, mut known_images, mut known_files)
+    let cache = std.BTreeMap.new<str, str>()
     let out = doc.clone()
-    let top = isocast.proto.get(out, "transition")
-    let (next_top, top_ch) = resolve_transition_obj(top, known_images, known_files, cfg, roots)
-    if top_ch { out = assigned(out, "transition", next_top) }
+    if doc.get_view("transition") is .Some(top) {
+        let (next_top, top_ch) = resolve_transition_obj(top, known_images, known_files, cfg, roots, mut cache)
+        if top_ch { out = assigned(out, "transition", next_top) }
+    }
 
-    let scenes = isocast.proto.items(isocast.proto.get(out, "scenes"))
-    let scenes_ch = false
-    for sc in mut scenes {
-        let (nt, ch) = resolve_transition_obj(isocast.proto.get(sc, "transition"), known_images, known_files, cfg, roots)
-        if ch { sc = assigned(sc, "transition", nt); scenes_ch = true }
-        let from = isocast.proto.get(sc, "transition_from")
-        if from is .Object { keys, values } {
-            let from_ch = false
-            let pairs: Vec<(str, std.json.Value)> = []
-            for i in 0..keys.len() {
-                let (nv, vch) = resolve_transition_obj(values.get(i), known_images, known_files, cfg, roots)
-                if vch { from_ch = true }
-                pairs.push((keys.get(i).clone(), nv))
+    if doc.get_view("scenes") is .Some(raw_scenes) && raw_scenes is .List { items: rows } {
+        let scenes: Vec<std.json.Value> = []
+        let scenes_ch = false
+        for i in 0..rows.len() {
+            let sc = rows.get(i)
+            let next_sc = std.json.Value.Null
+            let row_ch = false
+            if sc.get_view("transition") is .Some(tr) {
+                let (nt, ch) = resolve_transition_obj(tr, known_images, known_files, cfg, roots, mut cache)
+                if ch { next_sc = assigned(sc, "transition", nt); row_ch = true }
             }
-            if from_ch {
-                sc = assigned(sc, "transition_from", isocast.proto.object(pairs.view_of()))
-                scenes_ch = true
+            if sc.get_view("transition_from") is .Some(from) && from is .Object { keys, values } {
+                let from_ch = false
+                let pairs: Vec<(str, std.json.Value)> = []
+                for j in 0..keys.len() {
+                    let (nv, vch) = resolve_transition_obj(values.get(j), known_images, known_files, cfg, roots, mut cache)
+                    if vch { from_ch = true }
+                    pairs.push((keys.get(j).clone(), nv))
+                }
+                if from_ch {
+                    next_sc = assigned(if row_ch { next_sc } else { sc }, "transition_from", isocast.proto.object(pairs.view_of()))
+                    row_ch = true
+                }
+            }
+            if row_ch {
+                if !scenes_ch {
+                    for k in 0..i { scenes.push(rows.get(k).clone()) }
+                    scenes_ch = true
+                }
+                scenes.push(next_sc)
+            } else if scenes_ch {
+                scenes.push(sc.clone())
             }
         }
+        if scenes_ch { out = assigned(out, "scenes", isocast.proto.array(scenes)) }
     }
-    if scenes_ch { out = assigned(out, "scenes", isocast.proto.array(scenes)) }
 
-    let presets = isocast.proto.get(out, "transition_presets")
-    if presets is .Object { keys, values } {
+    if doc.get_view("transition_presets") is .Some(presets) && presets is .Object { keys, values } {
         let p_ch = false
         let pairs: Vec<(str, std.json.Value)> = []
         for i in 0..keys.len() {
-            let (nv, vch) = resolve_transition_obj(values.get(i), known_images, known_files, cfg, roots)
+            let (nv, vch) = resolve_transition_obj(values.get(i), known_images, known_files, cfg, roots, mut cache)
             if vch { p_ch = true }
             pairs.push((keys.get(i).clone(), nv))
         }
         if p_ch { out = assigned(out, "transition_presets", isocast.proto.object(pairs.view_of())) }
     }
 
-    let hotkeys = isocast.proto.get(out, "hotkeys")
-    if hotkeys is .Object { keys, values } {
+    if doc.get_view("hotkeys") is .Some(hotkeys) && hotkeys is .Object { keys, values } {
         let hk_ch = false
         let pairs: Vec<(str, std.json.Value)> = []
         for i in 0..keys.len() {
             let row = values.get(i).clone()
             let args = isocast.proto.get(row, "args")
             let tr = isocast.proto.get(args, "transition")
-            let (nt, vch) = resolve_transition_obj(tr, known_images, known_files, cfg, roots)
+            let (nt, vch) = resolve_transition_obj(tr, known_images, known_files, cfg, roots, mut cache)
             if vch {
                 let next_args = set_field_verbatim(args, "transition", nt)
                 row = set_field_verbatim(row, "args", next_args)
@@ -350,8 +377,10 @@ priv fn prepare_switch_transition(
     if tr.is_object() {
         if caller is .LocalPerson { .. } {
             if s.cfg.os == "macos" || s.cfg.os == "linux" {
-                let stored = [path.clone() for (_, path) in isocast.proto.media_files(s.ctl.setup.raw)?]
-                let (next_tr, ch) = resolve_transition_obj(tr, stored, stored, s.cfg, s.book.roots.get())
+                let stored = std.BTreeSet.new<str>()
+                for (_, path) in isocast.proto.media_files(s.ctl.setup.raw)? { let _ = stored.insert(path.clone()) }
+                let cache = std.BTreeMap.new<str, str>()
+                let (next_tr, ch) = resolve_transition_obj(tr, stored, stored, s.cfg, s.book.roots.get(), mut cache)
                 if ch { req.params = assigned(req.params, "transition", next_tr) }
             }
         } else {

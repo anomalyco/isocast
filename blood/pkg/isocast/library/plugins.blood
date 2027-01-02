@@ -89,8 +89,10 @@ pub fn data_prefix_allows_prefix(granted: [str], requested: str) -> bool {
 @std.Json(deny_unknown_fields: true)
 pub struct Permissions {
     pub methods: Vec<str> = [],
+    pub network: Vec<str> = [],
     pub data_read: Vec<str> = [],
     pub data_write: Vec<str> = [],
+    pub files: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -152,6 +154,168 @@ priv fn check_scopes(scopes: Vec<str>) fails { Error } {
     }
 }
 
+/// What is wrong with a network origin, if anything: `scheme://host` or
+/// `scheme://host:port`, for http, https, ws or wss (no path, query or userinfo).
+pub fn valid_network_origin(origin: str) -> Option<str> {
+    let usage = "give an origin like https://api.example.com or wss://irc-ws.chat.twitch.tv:443 (http, https, ws or wss; no path)"
+    if origin.is_empty() || origin.len() > 512 || has_control(origin) {
+        return .Some("\"$origin\" isn't an origin; $usage")
+    }
+    let .Ok(pair) = try origin.split_once("://") else {
+        return .Some("\"$origin\" isn't an origin; $usage")
+    }
+    let scheme = pair.before
+    let rest = pair.after
+    if !(scheme is "http" | "https" | "ws" | "wss") {
+        return .Some("\"$origin\" has scheme \"$scheme\"; $usage")
+    }
+    let colon: Option<u64> = .None
+    let idx = rest.len()
+    while idx > 0 {
+        idx -= 1
+        if rest.byte(idx) == ':' { colon = .Some(idx); break }
+    }
+    let host = if colon is .Some(ci) { rest[0..ci].clone() } else { rest.clone() }
+    if host.is_empty() { return .Some("\"$origin\" isn't an origin; $usage") }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '.' && b != '*' {
+            return .Some("\"$origin\" isn't an origin; $usage")
+        }
+    }
+    if colon is .Some(ci) {
+        let port_s = rest[ci + 1..rest.len()].clone()
+        if port_s.is_empty() || port_s.len() > 5 { return .Some("\"$origin\" isn't an origin; $usage") }
+        for i in 0..port_s.len() {
+            if !std.text.is_ascii_digit(port_s.byte(i)) { return .Some("\"$origin\" isn't an origin; $usage") }
+        }
+        let port = std.num.parse_u64(port_s) ?? return .Some("\"$origin\" isn't an origin; $usage")
+        if port == 0 || port > 65535 { return .Some("\"$origin\" isn't an origin; $usage") }
+    }
+    .None
+}
+
+/// What is wrong with a `permissions.files` entry, if anything: must be
+/// absolute or start with `~/`, without control characters or `..` segments.
+pub fn valid_plugin_file(file: str) -> Option<str> {
+    if file.is_empty() || file.len() > 4096 || has_control(file) {
+        return .Some("must be an absolute path or start with ~/ without control characters")
+    }
+    if !file.starts_with("/") && !file.starts_with("~/") {
+        return .Some("\"$file\" must be absolute or start with ~/")
+    }
+    let probe = if file.starts_with("~/") { "/home/${file[2..file.len()]}" } else { file.clone() }
+    if has_traversal(probe) {
+        return .Some("\"$file\" must not contain traversal or invalid path components")
+    }
+    if file == "/" {
+        return .Some("\"/\" is too broad; name a specific file or folder")
+    }
+    .None
+}
+
+priv fn parse_semver(text: str) -> Option<(u64, u64, u64, Option<str>)> {
+    if text.is_empty() || text.len() > 128 { return .None }
+    let no_build = if (try text.split_once("+")) is .Ok(b) { b.before.clone() } else { text.clone() }
+    let core = no_build.clone()
+    let pre: Option<str> = .None
+    if (try no_build.split_once("-")) is .Ok(p) {
+        if p.after.is_empty() { return .None }
+        core = p.before.clone()
+        pre = .Some(p.after.clone())
+    }
+    let parts = core.split(".")
+    if parts.len() != 3 { return .None }
+    let nums: Vec<u64> = []
+    for part in parts {
+        if part.is_empty() || (part.len() > 1 && part.starts_with("0")) { return .None }
+        for i in 0..part.len() {
+            if !std.text.is_ascii_digit(part.byte(i)) { return .None }
+        }
+        let n = std.num.parse_u64(part) ?? return .None
+        nums.push(n)
+    }
+    .Some((nums[0], nums[1], nums[2], pre))
+}
+
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn strip_leading_zeros(s: str) -> str {
+    let i = 0u64
+    while i < s.len() && s.byte(i) == '0' { i += 1 }
+    s[i..s.len()].clone()
+}
+
+priv fn cmp_str(a: str, b: str) -> i32 {
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+
+priv fn compare_pre(a: str, b: str) -> i32 {
+    let left = a.split(".")
+    let right = b.split(".")
+    let i = 0u64
+    while i < left.len() && i < right.len() {
+        let x = left[i]
+        let y = right[i]
+        let nx = is_ascii_digits(x)
+        let ny = is_ascii_digits(y)
+        let ord = if nx && ny {
+            let tx = strip_leading_zeros(x)
+            let ty = strip_leading_zeros(y)
+            if tx.len() < ty.len() { -1 } else if tx.len() > ty.len() { 1 } else { cmp_str(tx, ty) }
+        } else if nx { -1 } else if ny { 1 } else { cmp_str(x, y) }
+        if ord != 0 { return ord }
+        i += 1
+    }
+    if left.len() < right.len() { -1 }
+    else if left.len() > right.len() { 1 }
+    else { cmp_str(a, b) }
+}
+
+/// Compare two SemVer strings (ignoring `+build`, matching Rust `Version::cmp`).
+/// Returns `.Some(-1 | 0 | 1)`, or `.None` if either is not a valid version.
+pub fn compare_versions(a: str, b: str) -> Option<i32> {
+    let (a0, a1, a2, ap) = parse_semver(a) ?? return .None
+    let (b0, b1, b2, bp) = parse_semver(b) ?? return .None
+    if a0 != b0 { return .Some(if a0 < b0 { -1 } else { 1 }) }
+    if a1 != b1 { return .Some(if a1 < b1 { -1 } else { 1 }) }
+    if a2 != b2 { return .Some(if a2 < b2 { -1 } else { 1 }) }
+    match (ap, bp) {
+        (.None, .None) => .Some(0),
+        (.Some(_), .None) => .Some(-1),
+        (.None, .Some(_)) => .Some(1),
+        (.Some(pa), .Some(pb)) => .Some(compare_pre(pa, pb)),
+    }
+}
+
+priv fn check_network(origins: Vec<str>) fails { Error } {
+    if origins.len() > 128 { fail .Full("permissions.network") }
+    let seen: Vec<str> = []
+    for i in 0..origins.len() {
+        let origin = origins[i]
+        if valid_network_origin(origin) is .Some(msg) { fail .Invalid("permissions.network[$i]: $msg") }
+        if seen.contains(origin) { fail .Duplicate("permissions.network: $origin") }
+        seen.push(origin.clone())
+    }
+}
+
+priv fn check_files(files: Vec<str>) fails { Error } {
+    if files.len() > 128 { fail .Full("permissions.files") }
+    let seen: Vec<str> = []
+    for i in 0..files.len() {
+        let file = files[i]
+        if valid_plugin_file(file) is .Some(msg) { fail .Invalid("permissions.files[$i]: $msg") }
+        if seen.contains(file) { fail .Duplicate("permissions.files: $file") }
+        seen.push(file.clone())
+    }
+}
+
 priv fn check_data_prefixes(field: str, prefixes: Vec<str>) fails { Error } {
     if prefixes.len() > 128 { fail .Full("permissions.$field") }
     let seen: Vec<str> = []
@@ -168,6 +332,8 @@ pub fn PluginManifest.validate(m: PluginManifest) fails { Error } {
     if !valid_version(m.version) { fail .Invalid("version: expected MAJOR.MINOR.PATCH") }
     if m.api != 1 { fail .Invalid("api: expected 1") }
     check_scopes(m.permissions.methods)?
+    check_network(m.permissions.network)?
+    check_files(m.permissions.files)?
     check_data_prefixes("data_read", m.permissions.data_read)?
     check_data_prefixes("data_write", m.permissions.data_write)?
     if m.permissions.methods.contains("data_get") && m.permissions.data_read.is_empty() {
@@ -381,4 +547,28 @@ test "fuzz plugins manifest inputs cannot confer reserved scopes" (seed: u64, mu
     assert (try PluginManifest.parse("${header}methods=[\"$method\"]\n$s")) is .Err(_)
     let _ = try PluginManifest.parse(s)
     if (try PluginManifest.parse("$header$s")) is .Ok(m) { assert !may_call(m.permissions.methods, method) }
+}
+
+test "plugin network origins, file entries and semver ordering match protocol rules" {
+    for ok_origin in ["https://api.example.com", "wss://irc-ws.chat.twitch.tv:443", "http://127.0.0.1:8080", "ws://*.example.com"] {
+        assert valid_network_origin(ok_origin).is_none()
+    }
+    for bad_origin in ["", "example.com", "ftp://example.com", "https://example.com/path", "https://u:p@example.com", "https://example.com:0", "https://example.com:65536", "https://example.com:abc", "https://", "https://a.com?x=1", "https://a.com\n"] {
+        assert valid_network_origin(bad_origin).is_some()
+    }
+    for ok_file in ["/tmp/assets", "~/Documents/overlays", "/Users/u/logo.png"] {
+        assert valid_plugin_file(ok_file).is_none()
+    }
+    for bad_file in ["", "relative/path", "./a", "/", "~/../secret", "/tmp/../etc", "/tmp/a\x00b", "/tmp/a\nb"] {
+        assert valid_plugin_file(bad_file).is_some()
+    }
+    assert compare_versions("1.0.0", "0.9.9") == .Some(1)
+    assert compare_versions("1.0.0-alpha", "1.0.0") == .Some(-1)
+    assert compare_versions("1.0.0-alpha.1", "1.0.0-alpha.beta") == .Some(-1)
+    assert compare_versions("1.0.0-alpha.2", "1.0.0-alpha.10") == .Some(-1)
+    assert compare_versions("1.0.0-alpha", "1.0.0-alpha.1") == .Some(-1)
+    assert compare_versions("1.2.3+a", "1.2.3+b") == .Some(0)
+    assert compare_versions("01.0.0", "1.0.0").is_none()
+    let m = PluginManifest.parse("id=\"net\"\nname=\"Net\"\nversion=\"0.1.0\"\napi=1\n[permissions]\nnetwork=[\"https://api.example.com\"]\nfiles=[\"~/assets\"]\n")?
+    assert m.permissions.network == ["https://api.example.com"] && m.permissions.files == ["~/assets"]
 }

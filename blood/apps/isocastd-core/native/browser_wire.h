@@ -304,7 +304,7 @@ static void web_run(Web *p) {
 bool iso_browser_open(uint32_t i,uint32_t w,uint32_t h,uint32_t fps,uint32_t flags,
                       const uint8_t *page,size_t size,int64_t origin,int64_t now) {
     if (i>=WEB_COUNT || !w || !h || w>8192 || h>8192 || !fps || fps>60 ||
-        size==0 || size>2097152 || pages[i].started) return false;
+        size==0 || size>2097152 || ((flags&2) && (flags&12)) || pages[i].started) return false;
     Web *p=&pages[i];
     memset(p,0,sizeof *p);
     p->line=malloc(size);

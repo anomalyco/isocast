@@ -6,6 +6,7 @@ priv const WEB_CSS: str = "body { background-color: rgba(0, 0, 0, 0); margin: 0p
 priv struct PageSpec {
     id: str, width: u32, height: u32, fps: u32, flags: u32, line: str, host: str = "",
     unload: bool, refresh: bool, iso: bool, outside_roots: bool = false, incarnation: u64 = 0, resolved: str = "",
+    owner: str = "", owner_gen: u64 = 0,
 }
 priv struct WebPage {
     spec: PageSpec, slot: u32, pixels: Vec<u8>, token: frame.Token,
@@ -61,7 +62,9 @@ priv fn browser_page(row: std.json.Value, roots: isocast.library.Roots, cfg: Set
         }
         location = std.sys.Fs.resolve(path) ?? fail fault("sources.$id.file: cannot resolve browser page")
         outside_roots = !roots.allows(location)
-        if restricted && outside_roots { fail fault("sources.$id.file: outside shared folders; use folder_roots_set") }
+        if restricted && !live_root_allows_file(roots.fs_paths(), cfg.os, location) {
+            fail fault("sources.$id.file: outside shared folders; use folder_roots_set")
+        }
         if !((std.sys.Fs.lstat(location) ?? fail fault("sources.$id.file: missing page")).kind is .File) {
             fail fault("sources.$id.file: expected a regular file")
         }
@@ -87,6 +90,7 @@ priv fn check_sources(mut s: Server, caller: isocast.proto.Caller, doc: std.json
         [row.clone() for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) if isocast.proto.text(row, "kind", "") == "browser"]
     } else { [] }
     let restricted = !(caller is .LocalPerson { .. })
+    if restricted && edit { check_browser_css_target(s.ctl.setup.raw, doc)? }
     let hosts: Vec<str> = []
     let pages = 0u64
     let pixels = 0u64
@@ -109,7 +113,7 @@ priv fn check_sources(mut s: Server, caller: isocast.proto.Caller, doc: std.json
             if isocast.proto.flag(row, "own", false) && !(caller is .LocalPerson { .. }) {
                 fail isocast.proto.denied("browser: trusted pages require a local person")
             }
-            let spec = browser_page(row, s.book.roots, s.cfg, restricted, caller is .Plugin { .. }) catch { e => fail isocast.proto.invalid(e.message) }
+            let spec = browser_page_for(s, caller, row)?
             if restricted && !spec.host.is_empty() && !hosts.contains(spec.host) { hosts.push(spec.host.clone()) }
         }
         if !enabled { continue }
@@ -195,6 +199,7 @@ priv struct BrowserCall {
     job: Lookup, sent: bool = false, fd: u64, peer: str, line: str,
     id: std.json.Value, notification: bool, revision: u64, roots_rev: u64,
     ws_req: Option<isocast.proto.Request> = .None,
+    scope: u64 = 0, conn_id: u64 = 0, plugin_id: str = "", grant_gen: u64 = 0, method: str = "",
 }
 priv struct BrowserDns {
     serial: u64 = 0, wanted: Vec<str> = [], approved: Vec<str> = [], pending: Option<BrowserCall> = .None,
@@ -220,14 +225,31 @@ priv fn defer_browser(mut s: Server, req: isocast.proto.Request, line: str) -> b
         let job = Lookup { serial: s.dns.serial, deadline: micros()+750000, hosts }
         s.dns.pending = .Some(BrowserCall { job, fd: req.client_id, peer: s.ws.clients[i].peer.text(),
             line: "", id: req.id.clone(), notification: false, revision: s.ctl.revision, roots_rev: s.demand.roots_rev,
-            ws_req: .Some(req.clone()) })
+            ws_req: .Some(req.clone()), method: req.method.clone() })
         return true
     }
-    let .Some(i) = (s.clients.find_index { c => c.fd == req.client_id && c.scope == 0 && !c.drop }) else { return false }
+    if line.is_empty() { return false }
+    let .Some(i) = (s.clients.find_index { c => c.fd == req.client_id && !c.drop }) else { return false }
+    let scope = s.clients[i].scope
+    let plugin_id = ""
+    let grant_gen = 0u64
+    if scope != 0 {
+        if scope == std.u64.MAX { return false }
+        let .Some(k) = (s.extensions.find_index { ext => ext.enabled && ext.listener == scope }) else { return false }
+        if s.extensions[k].manifest.permissions.network.is_empty() { return false }
+        plugin_id = s.extensions[k].manifest.id.clone()
+        grant_gen = s.extensions[k].grant_gen
+    }
+    if s.clients[i].snap_peer == 0 {
+        s.snap_next += 1
+        s.clients[i].snap_peer = s.snap_next
+    }
+    let conn_id = s.clients[i].snap_peer
     s.dns.serial += 1
     let job = Lookup { serial: s.dns.serial, deadline: micros()+750000, hosts }
     s.dns.pending = .Some(BrowserCall { job, fd: req.client_id, peer: s.clients[i].remote_id.clone(),
-        line: line.clone(), id: req.id.clone(), notification: req.notification, revision: s.ctl.revision, roots_rev: s.demand.roots_rev })
+        line: line.clone(), id: req.id.clone(), notification: req.notification, revision: s.ctl.revision,
+        roots_rev: s.demand.roots_rev, scope, conn_id, plugin_id, grant_gen, method: req.method.clone() })
     true
 }
 
@@ -241,7 +263,18 @@ priv fn pump_browser(mut s: Server, mut io: reactor.Loop, bus: SnapBus, timeout:
     if (call.fd & WS_RPC_BIT) != 0 {
         let ws_fd = call.fd & (~WS_RPC_BIT)
         if !(s.ws.clients.any { c => c.fd == ws_fd && !c.drop && !c.closing && c.peer.text() == call.peer }) { return timeout }
-    } else if !(s.clients.any { c => c.fd == call.fd && c.scope == 0 && !c.drop && c.remote_id == call.peer }) { return timeout }
+    } else if call.scope != 0 {
+        if !(s.clients.any { c => c.fd == call.fd && c.scope == call.scope && !c.drop && c.snap_peer == call.conn_id }) { return timeout }
+        let live_ok = s.extensions.any { ext => ext.enabled && ext.listener == call.scope &&
+            ext.manifest.id == call.plugin_id && ext.grant_gen == call.grant_gen &&
+            !ext.manifest.permissions.network.is_empty() }
+        if !live_ok {
+            if !call.notification {
+                queue_rpc_reply(mut s, call.fd, call.method, finalize_reply_error(s, true, call.id, isocast.proto.denied("browser: plugin permissions changed; retry")))
+            }
+            return 0
+        }
+    } else if !(s.clients.any { c => c.fd == call.fd && c.scope == 0 && !c.drop && c.remote_id == call.peer && c.snap_peer == call.conn_id }) { return timeout }
     let now = micros()
     let error = isocast.proto.denied("browser: destination denied")
     if call.job.deadline <= now { error = wrong_state("browser: DNS lookup timed out") }
@@ -260,7 +293,7 @@ priv fn pump_browser(mut s: Server, mut io: reactor.Loop, bus: SnapBus, timeout:
         if call.ws_req is .Some(wreq) {
             let caller = isocast.proto.Caller.ObsWebsocket { id: call.peer.clone() }
             if isocast.proto.authorize(caller, wreq.method, wreq.params) is .Err(e) {
-                queue(mut s, call.fd, finalize_reply_error(s, true, call.id, e))
+                queue_rpc_reply(mut s, call.fd, call.method, finalize_reply_error(s, true, call.id, e))
             } else {
                 let _ = dispatch_request(mut s, mut io, call.fd, 0, 0, caller, wreq, "", false, "")?
             }
@@ -269,7 +302,7 @@ priv fn pump_browser(mut s: Server, mut io: reactor.Loop, bus: SnapBus, timeout:
         }
         return 0
     }
-    if !call.notification { queue(mut s, call.fd, finalize_reply_error(s, is_client_restricted(s, call.fd), call.id, error)) }
+    if !call.notification { queue_rpc_reply(mut s, call.fd, call.method, finalize_reply_error(s, is_client_restricted(s, call.fd), call.id, error)) }
     0
 }
 
@@ -294,7 +327,7 @@ priv fn close_external(mut x: External) needs { Host, Surfaces } {
 // local access. Reopening the daemon must not turn a shared file into a
 // local one. Unrecognized files fall back to the current shared roots.
 @derive(std.Json, Eq)
-priv struct BrowserFile { collection: str, key: str, local: bool, inferred: bool = false, target: str = "" }
+priv struct BrowserFile { collection: str, key: str, local: bool, inferred: bool = false, target: str = "", plugin: str = "" }
 
 priv fn browser_file_key(collection: str, row: std.json.Value) -> str {
     let path = isocast.proto.text(row, "file", "")
@@ -317,10 +350,12 @@ priv fn set_browser_file_grant(mut files: Vec<BrowserFile>, collection: str, key
     let bind_target = if bind_inferred { target.clone() } else { "" }
     for f in mut files {
         if f.collection != collection || f.key != key { continue }
-        if f.local == local && f.inferred == bind_inferred && f.target == bind_target { return false }
+        if !f.plugin.is_empty() { return false }
+        if f.local == local && f.inferred == bind_inferred && f.target == bind_target && f.plugin.is_empty() { return false }
         f.local = local
         f.inferred = bind_inferred
         f.target = bind_target
+        f.plugin = ""
         return true
     }
     files.push(BrowserFile { collection: collection.clone(), key: key.clone(), local, inferred: bind_inferred, target: bind_target })
@@ -346,11 +381,25 @@ priv fn browser_file_allows(files: Vec<BrowserFile>, collection: str, key: str, 
 }
 
 priv fn publish_browser_page(s: Server, row: std.json.Value) -> PageSpec needs { std.sys.Fs } fails { Fault } {
+    if find_plugin_browser_file(s.page_files, s.book.collection, row) is .Some(bf) {
+        if !browser_file_key(s.book.collection, row).is_empty() && bf.target.is_empty() {
+            fail fault("sources.${isocast.proto.text(row, "id", "")}: plugin browser page has no bound target")
+        }
+        return publish_plugin_browser_page(s, bf.plugin, bf.target, row)?
+    }
     let key = browser_file_key(s.book.collection, row)
     if key.is_empty() {
         return browser_page(row, s.book.roots, s.cfg, false, false)?
     }
+    let idx = build_plugin_location_index(s)
+    let raw_path = browser_row_raw_file(row, s.cfg)
+    if plugin_location_owner_in(idx, s.cfg.home, s.cfg.os, raw_path) is .Some(owner_id) {
+        return publish_plugin_browser_page(s, owner_id, "", row)?
+    }
     let probe = browser_page(row, s.book.roots, s.cfg, false, false)?
+    if plugin_location_owner_in(idx, s.cfg.home, s.cfg.os, probe.resolved) is .Some(owner_id) {
+        return publish_plugin_browser_page(s, owner_id, "", row)?
+    }
     if browser_file_allows(s.page_files, s.book.collection, key, probe.resolved) {
         return probe
     }
@@ -367,13 +416,24 @@ priv fn remember_browser_files(mut files: Vec<BrowserFile>, collection: str, doc
         if isocast.proto.text(row, "kind", "") != "browser" { continue }
         let key = browser_file_key(collection, row)
         if key.is_empty() { continue }
-        let id = isocast.proto.text(row, "id", "")
-        if !full && !(patch.any { edit =>
-            isocast.proto.text(edit, "id", "") == id && !isocast.proto.flag(edit, "remove", false) &&
-                (["kind", "url", "file", "css", "own", "enabled"].any { k => edit.get_view(k).is_some() })
-        }) { continue }
-        // A historical grant alone does not mean the page was live before this patch.
-        if !full && before.contains(key) && (files.any { f => f.collection == collection && f.key == key }) { continue }
+        if find_plugin_browser_file(files, collection, row).is_some() { continue }
+        if !full {
+            let was_live = before.contains(key)
+            // A restricted direct patch must never inherit a historical personal
+            // grant for any newly live browser-file key, however the row was addressed.
+            if !person && !was_live {
+                if set_browser_file(mut files, collection, key, false) { changed = true }
+                continue
+            }
+            let rk = isocast.proto.item_key_opt(row)
+            let touched = rk.is_some() && (patch.any { edit =>
+                isocast.proto.item_key_opt(edit) == rk && !isocast.proto.flag(edit, "remove", false) &&
+                    (["kind", "url", "file", "css", "own", "enabled"].any { k => edit.get_view(k).is_some() })
+            })
+            if !touched { continue }
+            // A historical grant alone does not mean the page was live before this patch.
+            if was_live && (files.any { f => f.collection == collection && f.key == key }) { continue }
+        }
         if set_browser_file(mut files, collection, key, person) { changed = true }
     }
     changed
@@ -384,6 +444,7 @@ priv fn save_browser_files(mut s: Server, files: Vec<BrowserFile>) needs { media
     atomic("${s.book.dir}/browser-files.json", std.json.encode(files)) ?? fail wrong_state("browser: cannot save file permissions")
     s.page_files = files.clone()
     s.page_files_dirty = false
+    s.plugin_pages_dirty = false
 }
 
 priv fn load_browser_files(mut s: Server) needs { std.sys.Fs, std.sys.Stdio, mediaio.Storage } fails { Fault } {
@@ -407,6 +468,7 @@ priv fn load_browser_files(mut s: Server) needs { std.sys.Fs, std.sys.Stdio, med
             if isocast.proto.text(row, "kind", "") != "browser" { continue }
             let key = browser_file_key(entry.id, row)
             if key.is_empty() { continue }
+            if plugin_location_owner(s, browser_row_raw_file(row, s.cfg)).is_some() { continue }
             let page = try browser_page(row, s.book.roots, s.cfg, false, false)
             let local = page is .Ok(spec) && (spec.outside_roots || isocast.proto.flag(row, "own", false))
             let target = if local && page is .Ok(spec) { spec.resolved.clone() } else { "" }
@@ -428,8 +490,9 @@ priv struct Publication {
 }
 
 priv fn publish_setup(b: Bridge, s: Server) needs { std.sys.Fs, std.sys.Stdio } {
+    let filtered = filter_plugin_media_raw(s, render_setup_raw(s, .LocalPerson { by: "local" }))
     let update = Publication { version: s.demand.version, roots_rev: s.demand.roots_rev,
-        json: render_setup_raw(s, .LocalPerson { by: "local" }).encode(), hidden: all_hidden_apps(s),
+        json: filtered.encode(), hidden: all_hidden_apps(s),
         vst2_filters: enabled_vst2_specs(s) }
     for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
         if isocast.proto.text(row, "kind", "") != "browser" || !isocast.proto.flag(row, "enabled", true) { continue }
@@ -460,7 +523,7 @@ priv fn prepare_external(mut x: External, setup: isocast.proto.Setup, cfg: Setti
         if (x.pages.find_index { page => page.slot == slot }) is .Some(j) {
             let old = x.pages[j].spec
             if old.id == spec.id && old.width == spec.width && old.height == spec.height && old.fps == spec.fps &&
-                old.flags == spec.flags && old.line == spec.line && old.incarnation == spec.incarnation { x.pages[j].spec = spec; continue }
+                old.flags == spec.flags && old.line == spec.line && old.incarnation == spec.incarnation && old.owner == spec.owner && old.owner_gen == spec.owner_gen { x.pages[j].spec = spec; continue }
             retire_page(x.pages[j])
             let _ = x.pages.swap_remove(j) ?? fail fault("browser: missing page slot")
         }
@@ -494,15 +557,10 @@ priv fn web_scene(setup: isocast.proto.Setup, i: u64, id: str, depth: u32) -> bo
     if depth == 0 && !setup.canvases.is_empty() {
         let scenes = setup.raw.get_view("scenes") ?? return false
         let sc = scenes.at_view(i) ?? return false
+        let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
         for c in setup.canvases {
             if c.id.is_empty() { continue }
-            let layout = match sc.get_view(c.id) {
-                .Some(v) => v,
-                .None => {
-                    let .Some(cvs) = sc.get_view("canvases") else { continue }
-                    cvs.get_view(c.id) ?? continue
-                },
-            }
+            let .Some((layout, _)) = isocast.proto.scene_canvas_layout_slot(sc, c.id, canvas_ids.view_of()) else { continue }
             if layout.get_view("items") is .Some(its) && its.is_array() {
                 for k in 0..its.len() {
                     let item = its.at_view(k) ?? continue
@@ -773,6 +831,21 @@ test "browser file access follows the explicitly supplied page and its collectio
     assert remember_browser_files(mut grants, "one", next, true, false, [edit.clone()], one)
     assert remember_browser_files(mut grants, "two", next, false, false, [edit.clone()], two)
     assert grants.len() == 4 && !grants[0].local && grants[1].local && grants[2].local && !grants[3].local
+    // Security 1: restricted reinstall via fallback merge selector (`source` / `scene`)
+    // must downgrade a historical personal grant, and personal edits match by merge identity.
+    let two_after = browser_file_keys("two", next)
+    for sel in ["source", "scene"] {
+        let _ = set_browser_file(mut grants, "two", two[0], true)
+        let alias = isocast.proto.object([(sel.clone(), isocast.proto.string("web")), ("url", isocast.proto.string("file:///over.html"))])
+        let reinstalled = isocast.proto.setup_patch(next, isocast.proto.object([("sources", isocast.proto.array([alias.clone()]))]))
+        assert remember_browser_files(mut grants, "two", reinstalled, false, false, [alias], two_after)
+        assert !grants[1].local
+    }
+    let p_alias = isocast.proto.parse_json(r#"{"source":"web","url":"file:///alias.html"}"#)?
+    let p_next = isocast.proto.setup_patch(next, isocast.proto.object([("sources", isocast.proto.array([p_alias.clone()]))]))
+    assert remember_browser_files(mut grants, "two", p_next, true, false, [p_alias], two_after)
+    let ak = browser_file_keys("two", p_next)[0].clone()
+    assert grants.any { g => g.collection == "two" && g.key == ak && g.local }
 }
 
 test "migration-inferred browser file grants stay bound to their migration target" {

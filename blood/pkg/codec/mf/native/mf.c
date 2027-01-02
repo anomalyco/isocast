@@ -572,12 +572,12 @@ static void detach(Session *s) {
     }
     if (s->api) { ICodecAPI_Release(s->api); s->api = NULL; }
     if (s->events) { IMFMediaEventGenerator_Release(s->events); s->events = NULL; }
-    if (s->mft) { IMFTransform_Release(s->mft); s->mft = NULL; }
     if (s->activation) {
         IMFActivate_ShutdownObject(s->activation);
         IMFActivate_Release(s->activation);
         s->activation = NULL;
     }
+    if (s->mft) { IMFTransform_Release(s->mft); s->mft = NULL; }
     if (s->manager) { IMFDXGIDeviceManager_Release(s->manager); s->manager = NULL; }
     if (s->pinned) { blood_dxgi_release(); s->pinned = false; }
     s->credits = s->have_output = 0;
@@ -792,11 +792,36 @@ int32_t blood_mf_open(const Settings *cfg, uint64_t *id) {
     return rc;
 }
 
+/* Drain a started, healthy, undrained async MFT while discarding its output
+ * before teardown, so an in-flight RTWorkQ callback (e.g. nvEncMFTH264x.dll)
+ * does not race COMMAND_FLUSH / ShutdownObject. Caller holds guard. */
+static void drain_discard(Session *s) {
+    if (!s->mft || !s->events || !s->streaming || !s->started || s->drained || s->fault) return;
+    clear_queue(s);
+    if (!s->draining) {
+        if (FAILED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, s->input)) ||
+            FAILED(IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_COMMAND_DRAIN, 0))) {
+            return;
+        }
+        s->draining = true;
+        s->drain_seen = false;
+        s->credits = 0;
+    }
+    ULONGLONG end = GetTickCount64() + 2000;
+    while (!s->drained) {
+        clear_queue(s);
+        if (pump(s) || s->drained || GetTickCount64() > end) break;
+        Sleep(1);
+    }
+    clear_queue(s);
+}
+
 void blood_mf_close(uint64_t id) {
     AcquireSRWLockExclusive(&guard);
     Session *s = session(id);
     if (s) {
         sessions[(unsigned)id] = NULL;
+        drain_discard(s);
         detach(s);
         clear_queue(s);
         while (s->tickets) ticket_drop(&s->pending[--s->tickets]->callback);
@@ -974,7 +999,7 @@ static int ready(Session *s, uint64_t id, uint64_t epoch) {
      * queued output unless a privacy cut invalidates the old epoch. */
     if (s->drained || (s->started && epoch > s->epoch)) {
         int tier = s->hw ? 1 : 0;
-        if (epoch > s->epoch) { clear_queue(s); s->epoch = epoch; }
+        if (epoch > s->epoch) { drain_discard(s); clear_queue(s); s->epoch = epoch; }
         s->draining = s->drained = false;
         detach(s);
         s->sent = s->received = s->since_key = s->samples = 0;

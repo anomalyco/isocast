@@ -158,38 +158,78 @@ priv enum Reply { Connected(Caps), Created(u32), Started, Rejected(Error), Ignor
 
 /// Never carry arbitrary server text into errors or events, including descriptions
 /// and unknown codes (servers often include the publish name verbatim).
-priv fn interpret(nodes: Vec<Value>) -> Reply {
+priv fn is_refusal_code(code: str) -> bool {
+    code.contains("Bad") || code.contains("Reject") || code.contains("Denied") ||
+        code.contains("Unauth") || code.contains("Forbidden")
+}
+
+priv fn refusal_error(code: str) -> Error {
+    if code.contains("BadName") { .BadName } else { .Refused }
+}
+
+priv fn interpret(nodes: Vec<Value>) -> Reply { interpret_in(nodes, .Connecting) }
+
+/// Match Rust `crates/isocast-engine/src/stream/rtmp.rs`:
+/// - `Connecting` / `Creating` (`wait_for_result`): `close` is a normal
+///   disconnect, only `_error` for the pending transaction is a refusal, and
+///   unsolicited `onStatus` (such as `Stop`/`Closed`) is ignored.
+/// - `AwaitingStart` (`publish`): `NetStream.Publish.Start` starts; `onStatus`
+///   with `level == "error"`, `Fail`, or a refusal code, plus `close` and
+///   `_error` (except optional FMLE `tx == 2 | 3`), is a refusal.
+/// - `Live`: only `close` or `onStatus` with `level == "error"` stops the
+///   stream, and only `level == "error"` with a refusal code is a refusal.
+priv fn interpret_in(nodes: Vec<Value>, state: State) -> Reply {
     let name = at_id(nodes,1) ?? return .Ignore
     let tx = as_uint(nodes,member(nodes,0,"",1)) ?? std.u32.MAX
     let props = member(nodes,0,"",2)
     let info = member(nodes,0,"",3)
     let f = Fields { props, info, data: member(nodes,info,"data",0) }
-    if name.text == "_error" && (tx == 2 || tx == 3) { return .Ignore }
-    if name.text == "_error" || name.text == "close" { return .Rejected(.Refused) }
-    if name.text == "_result" && tx == 4 {
-        let stream = as_uint(nodes,info) ?? 0
-        if stream == 0 { return .Rejected(.StreamId) }
-        return .Created(stream)
-    }
-    let connecting = name.text == "_result" && tx == 1
-    if !connecting && name.text != "onStatus" { return .Ignore }
-    if at_id(nodes,f.lookup(nodes,"level")) is .Some(level) {
-        if level.text == "error" {
-            if at_id(nodes,f.lookup(nodes,"code")) is .Some(code) {
-                if code.text.contains("BadName") { return .Rejected(.BadName) }
+    let level = if at_id(nodes,f.lookup(nodes,"level")) is .Some(v) { v.text } else { "" }
+    let code = if at_id(nodes,f.lookup(nodes,"code")) is .Some(v) { v.text } else { "" }
+    match state {
+        .Connecting => {
+            if name.text == "close" { return .Rejected(.Disconnected) }
+            if name.text == "_error" && tx == 1 { return .Rejected(refusal_error(code)) }
+            if name.text == "_result" && tx == 1 {
+                if level == "error" || (!code.is_empty() && code != "NetConnection.Connect.Success") {
+                    return .Rejected(refusal_error(code))
+                }
+                return .Connected(negotiate(nodes,f))
             }
-            return .Rejected(.Refused)
-        }
+            .Ignore
+        },
+        .Creating => {
+            if name.text == "close" { return .Rejected(.Disconnected) }
+            if name.text == "_error" && tx == 4 { return .Rejected(refusal_error(code)) }
+            if name.text == "_result" && tx == 4 {
+                let stream = as_uint(nodes,info) ?? 0
+                if stream == 0 { return .Rejected(.StreamId) }
+                return .Created(stream)
+            }
+            .Ignore
+        },
+        .AwaitingStart => {
+            if name.text == "onStatus" {
+                if code == "NetStream.Publish.Start" { return .Started }
+                if level == "error" || code.contains("Fail") || is_refusal_code(code) {
+                    return .Rejected(refusal_error(code))
+                }
+                return .Ignore
+            }
+            if name.text == "_error" && (tx == 2 || tx == 3) { return .Ignore }
+            if name.text == "_error" || name.text == "close" { return .Rejected(refusal_error(code)) }
+            .Ignore
+        },
+        .Live => {
+            if name.text == "close" { return .Rejected(.Disconnected) }
+            if name.text == "onStatus" && level == "error" {
+                if is_refusal_code(code) { return .Rejected(refusal_error(code)) }
+                return .Rejected(.Disconnected)
+            }
+            .Ignore
+        },
+        _ => .Ignore,
     }
-    if at_id(nodes,f.lookup(nodes,"code")) is .Some(code) {
-        if code.text.contains("BadName") { return .Rejected(.BadName) }
-        if connecting && code.text != "NetConnection.Connect.Success" { return .Rejected(.Refused) }
-        if !connecting && code.text == "NetStream.Publish.Start" { return .Started }
-        for word in ["Bad","Reject","Fail","Denied","Unauth","Forbidden","Stop","Closed"] {
-            if code.text.contains(word) { return .Rejected(.Refused) }
-        }
-    }
-    if connecting { .Connected(negotiate(nodes,f)) } else { .Ignore }
 }
 
 test "nested capability masks: explicit refusal overrides wildcard; optional commands can fail" {
@@ -214,5 +254,55 @@ test "nested capability masks: explicit refusal overrides wildcard; optional com
     let bad = cmd("_result",4,true)
     amf_number(mut bad,std.f64.NAN)
     let assert .Some(n) = decode_amf0(bad)
-    assert interpret(n) is .Rejected(.StreamId)
+    assert interpret_in(n, .Creating) is .Rejected(.StreamId)
+}
+
+priv fn status_cmd(level: str, code: str) -> Vec<Value> {
+    let b = cmd("onStatus",0,true)
+    b.push(3)
+    text_field(mut b,"level",level)
+    text_field(mut b,"code",code)
+    object_end(mut b)
+    decode_amf0(b) ?? []
+}
+
+test "RTMP command classification matches Rust per session state" {
+    let assert .Some(close_n) = decode_amf0(cmd("close",0,true))
+    let assert .Some(err1) = decode_amf0(cmd("_error",1,true))
+    let assert .Some(err2) = decode_amf0(cmd("_error",2,true))
+    let assert .Some(err4) = decode_amf0(cmd("_error",4,true))
+    let assert .Some(err9) = decode_amf0(cmd("_error",9,true))
+    let closed_status = status_cmd("status","NetConnection.Connect.Closed")
+    let rec_stop = status_cmd("status","NetStream.Record.Stop")
+    let warn_bad = status_cmd("warning","NetStream.Publish.BadName")
+    let err_bad = status_cmd("error","NetStream.Publish.BadName")
+    let err_fail = status_cmd("error","NetStream.Failed")
+    let status_fail = status_cmd("status","NetStream.Publish.Failed")
+
+    // Connecting / Creating: close is a disconnect, not a refusal; status onStatus ignored.
+    assert interpret_in(close_n, .Connecting) is .Rejected(.Disconnected)
+    assert interpret_in(close_n, .Creating) is .Rejected(.Disconnected)
+    assert interpret_in(err1, .Connecting) is .Rejected(.Refused)
+    assert interpret_in(err9, .Connecting) is .Ignore
+    assert interpret_in(err4, .Creating) is .Rejected(.Refused)
+    assert interpret_in(err2, .Creating) is .Ignore
+    assert interpret_in(closed_status, .Connecting) is .Ignore
+    assert interpret_in(closed_status, .Creating) is .Ignore
+
+    // AwaitingStart: close, non-FMLE _error, error/Fail/refusal onStatus refuse; Stop/Closed status ignored.
+    assert interpret_in(close_n, .AwaitingStart) is .Rejected(.Refused)
+    assert interpret_in(err2, .AwaitingStart) is .Ignore
+    assert interpret_in(err9, .AwaitingStart) is .Rejected(.Refused)
+    assert interpret_in(err_bad, .AwaitingStart) is .Rejected(.BadName)
+    assert interpret_in(status_fail, .AwaitingStart) is .Rejected(.Refused)
+    assert interpret_in(closed_status, .AwaitingStart) is .Ignore
+    assert interpret_in(rec_stop, .AwaitingStart) is .Ignore
+
+    // Live: only close or level=="error" onStatus stops; non-error onStatus and _error ignored.
+    assert interpret_in(close_n, .Live) is .Rejected(.Disconnected)
+    assert interpret_in(err9, .Live) is .Ignore
+    assert interpret_in(rec_stop, .Live) is .Ignore
+    assert interpret_in(warn_bad, .Live) is .Ignore
+    assert interpret_in(err_bad, .Live) is .Rejected(.BadName)
+    assert interpret_in(err_fail, .Live) is .Rejected(.Disconnected)
 }

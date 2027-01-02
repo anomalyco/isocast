@@ -230,7 +230,7 @@ priv fn props_read_levels(mut m: Model, v: std.json.Value) {
     for row in isocast.proto.items(list) {
         if isocast.proto.text(row, "source", "") == "program" {
             if isocast.proto.get(row, "peak_db").as_f64() is .Some(db) && db.is_finite() {
-                found = .Some(std.num.clamp(db, -60.0, 24.0).to_f32())
+                found = .Some(std.num.clamp(db, -60.0, 36.0).to_f32())
             }
         }
     }
@@ -1032,30 +1032,34 @@ test "props r2: snapshot edits never replay on newer revision, and no-op item pa
     assert props_item_patch(d, "live", "camera", jo([("source", js("camera"))])).encode() == "{}"
     assert props_item_patch(d, "live", "#99", jo([("visible", jn(false))])).encode() == "{}"
     // Blocker 1: queued scene-snapshot edit is dropped when an earlier apply fails or revision jumps.
+    // Duplicate id-less camera gets a fresh unique id so merge_absent never collapses it.
     let m = live_model()
     m.caps = ["remote_pair_cancel"]
     m.revision = 10
     let old_items = rows_of(look_up(m.raw, "scenes@live"), "items")
     let next_items = old_items.clone()
     next_items.push(jo([("scene", js("brb")), ("rect", rect_of(0.0, 0.0, 320.0, 180.0))]))
-    let dup_key = "#${next_items.len()}"
-    next_items.push(jo([("source", js("camera")), ("rect", rect_of(10.0, 10.0, 160.0, 90.0))]))
+    next_items.push(jo([("id", js("camera-2")), ("source", js("camera")), ("rect", rect_of(10.0, 10.0, 160.0, 90.0))]))
     m.raw = isocast.proto.setup_patch(m.raw, props_replace_items_patch(m, "live", old_items, next_items))
     apply_show(mut m, m.raw.clone())
+    assert rows_of(look_up(m.raw, "scenes@live"), "items").len() == old_items.len() + 2
     // Nested scene `brb` is now a minimal keyed patch (not a scene-tail snapshot).
-    assert !props_is_scene_snapshot(props_item_patch(m, "live", "brb", jo([("visible", jn(false))])))
-    // Edit 1 (mute) goes in flight at rev 10; edit 2 (snapshot visibility on duplicate id-less camera) queues behind it.
+    assert !props_is_scene_snapshot(props_item_patch(m, "live", "brb", jo([("visible", jn(false))])) )
+    // Edit 1 (mute) goes in flight at rev 10; edit 2 (scene-tail snapshot) queues behind it.
     let c1 = update(mut m, .Mute("mic"))
     assert call_of(c1, "apply")
     let id1 = m.pending[m.pending.len() - 1].id
-    let c2 = update(mut m, .Visible(dup_key.clone()))
+    let scs = rows_of(m.raw, "scenes")
+    let snap = stage_scene_tail_patch(scs, scs, 0) ?? jo([])
+    let c2: Vec<Cmd> = []
+    patch(mut m, mut c2, snap.clone(), "Snapshot")
     assert c2.is_empty() && m.edits.len() == 1 && m.edits[0].base_rev == .Some(10u64) && props_is_scene_snapshot(m.edits[0].patch)
     // Edit 1 fails (concurrent edit moved daemon to rev 11): edit 2 must be dropped, never replayed on get(11).
     let after_err = update(mut m, .Reply("{\"id\":$id1,\"error\":{\"code\":-32000,\"message\":\"revision mismatch\"}}"))
     assert m.edits.is_empty() && call_of(after_err, "get")
     let gid = m.pending[m.pending.len() - 1].id
     let after_get = update(mut m, .Reply("{\"id\":$gid,\"result\":{\"revision\":11,\"setup\":${d.raw.encode()}}}"))
-    assert !call_of(after_get, "apply") && m.revision == 11 && m.find_source(dup_key).is_none()
+    assert !call_of(after_get, "apply") && m.revision == 11 && m.find_source("brb").is_none()
     // Also verify a contiguous successful apply advances base_rev, while a revision jump drops it.
     let m2 = live_model()
     m2.caps = ["remote_pair_cancel"]
@@ -1064,12 +1068,14 @@ test "props r2: snapshot edits never replay on newer revision, and no-op item pa
     apply_show(mut m2, m2.raw.clone())
     let _ = update(mut m2, .Mute("mic"))
     let a1 = m2.pending[m2.pending.len() - 1].id
-    let _ = update(mut m2, .Visible(dup_key.clone()))
+    let q2: Vec<Cmd> = []
+    patch(mut m2, mut q2, snap.clone(), "Snapshot")
     assert m2.edits.len() == 1
     let sent2 = update(mut m2, .Reply("{\"id\":$a1,\"result\":{\"revision\":11}}"))
     assert call_of(sent2, "apply") && isocast.proto.number(params_of(sent2, "apply"), "revision", 0) == 11
     let a2 = m2.pending[m2.pending.len() - 1].id
-    let _ = update(mut m2, .Visible(dup_key.clone()))
+    let q3: Vec<Cmd> = []
+    patch(mut m2, mut q3, snap, "Snapshot")
     let jumped = update(mut m2, .Reply("{\"id\":$a2,\"result\":{\"revision\":15}}"))
     assert !call_of(jumped, "apply") && m2.edits.is_empty()
 }
@@ -1215,22 +1221,22 @@ test "props r2b: apply_rev survives early setup_changed, raw_stale blocks idle s
     let m = live_model()
     m.caps = ["remote_pair_cancel"]
     m.revision = 10
-    let old_items = rows_of(look_up(m.raw, "scenes@live"), "items")
-    let next_items = old_items.clone()
-    let dup_key = "#${next_items.len()}"
-    next_items.push(jo([("source", js("camera")), ("rect", rect_of(10.0, 10.0, 160.0, 90.0))]))
-    m.raw = isocast.proto.setup_patch(m.raw, props_replace_items_patch(m, "live", old_items, next_items))
-    apply_show(mut m, m.raw.clone())
+    let scs = rows_of(m.raw, "scenes")
+    let scs_next = scs.clone()
+    scs_next[0] = merge(scs_next[0], jo([("name", js("Renamed"))]))
+    let snap = stage_scene_tail_patch(scs, scs_next, 0) ?? jo([])
     let c1 = update(mut m, .Mute("mic"))
     assert call_of(c1, "apply") && m.propsx.apply_rev == .Some(10u64)
     let id1 = m.pending[m.pending.len() - 1].id
-    let _ = update(mut m, .Visible(dup_key.clone()))
+    let q1: Vec<Cmd> = []
+    patch(mut m, mut q1, snap.clone(), "Snapshot")
     let _ = update(mut m, .Mute("mic"))
     assert m.edits.len() == 2 && m.edits[0].base_rev == .Some(10u64)
     let ev = update(mut m, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"setup_changed\",\"revision\":11}}"))
     assert m.revision == 11 && !m.propsx.raw_stale && m.edits.len() == 2 && call_of(ev, "get")
     // A snapshot queued after setup_changed(11) while apply(10) is still in flight is also stamped 10.
-    let _ = update(mut m, .Visible(dup_key.clone()))
+    let q2: Vec<Cmd> = []
+    patch(mut m, mut q2, snap.clone(), "Snapshot")
     assert m.edits.len() == 3 && m.edits[2].base_rev == .Some(10u64)
     // A get reply arriving while editing(m) must not drop the queued snapshot edits.
     let gid_mid = (m.pending.find { p => p.method == "get" } ?? Pending { id: 0, method: "" }).id
@@ -1240,7 +1246,7 @@ test "props r2b: apply_rev survives early setup_changed, raw_stale blocks idle s
     let sent2 = update(mut m, .Reply("{\"id\":$id1,\"result\":{\"revision\":11}}"))
     assert call_of(sent2, "apply") && isocast.proto.number(params_of(sent2, "apply"), "revision", 0) == 11
     assert m.propsx.apply_rev == .Some(11u64) && m.edits.len() == 2 && m.edits[1].base_rev == .Some(11u64)
-    // If another client already pushed rev 12 before apply(11) -> 12? Test rev 13 before apply(11) -> 12: drop snapshot.
+    // If another client already pushed rev 13 before apply(11) -> 12: drop snapshot.
     let id2 = (m.pending.find { p => p.method == "apply" } ?? Pending { id: 0, method: "" }).id
     let _ = update(mut m, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"setup_changed\",\"revision\":13}}"))
     let _ = update(mut m, .Reply("{\"id\":$id2,\"result\":{\"revision\":12}}"))
@@ -1250,18 +1256,19 @@ test "props r2b: apply_rev survives early setup_changed, raw_stale blocks idle s
     let w = live_model()
     w.caps = ["remote_pair_cancel"]
     w.revision = 10
-    w.raw = isocast.proto.setup_patch(w.raw, props_replace_items_patch(w, "live", old_items, next_items))
-    apply_show(mut w, w.raw.clone())
     let snap_raw = w.raw.clone()
+    let orig_name = isocast.proto.text(rows_of(w.raw, "scenes")[0], "name", "")
     let wev = update(mut w, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"setup_changed\",\"revision\":11}}"))
     assert w.propsx.raw_stale && w.revision == 11 && call_of(wev, "get")
     let wgid = (w.pending.find { p => p.method == "get" } ?? Pending { id: 0, method: "" }).id
-    let blocked = update(mut w, .Visible(dup_key.clone()))
+    let blocked: Vec<Cmd> = []
+    patch(mut w, mut blocked, snap.clone(), "Snapshot")
     assert !call_of(blocked, "apply") && w.edits.is_empty() && w.note.contains("changed elsewhere")
-    assert isocast.proto.flag(props_item_at(w.raw, "live", dup_key) ?? .Null, "visible", true)
+    assert isocast.proto.text(rows_of(w.raw, "scenes")[0], "name", "") == orig_name
     let _ = update(mut w, .Reply("{\"id\":$wgid,\"result\":{\"revision\":11,\"setup\":${snap_raw.encode()}}}"))
     assert !w.propsx.raw_stale
-    let allowed = update(mut w, .Visible(dup_key.clone()))
+    let allowed: Vec<Cmd> = []
+    patch(mut w, mut allowed, snap, "Snapshot")
     assert call_of(allowed, "apply") && isocast.proto.number(params_of(allowed, "apply"), "revision", 0) == 11
     // Reconnect clears apply_rev and raw_stale.
     w.propsx.raw_stale = true

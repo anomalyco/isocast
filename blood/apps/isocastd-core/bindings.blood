@@ -65,6 +65,79 @@ priv fn save_binding_grants(mut s: Server) needs { mediaio.Storage } {
     s.binding_grants_dirty = (try atomic("${s.book.dir}/data-bindings.json", std.json.encode(s.binding_grants))).is_err()
 }
 
+/// Scene-layout scope of a binding slot (matching `isocast.proto.data_bindings`),
+/// or `""` for source-level or malformed slots.
+priv fn binding_slot_scope(slot: str) -> str {
+    if slot.starts_with("source:") { return "" }
+    let parts = slot.split("/")
+    if parts.len() >= 4 && parts[1] == "canvases" {
+        return "${parts[0]}/canvases/${parts[2]}"
+    }
+    if parts.len() >= 3 {
+        return "${parts[0]}/${parts[1]}"
+    }
+    ""
+}
+
+/// Fail-closed reattachment for orphan plugin binding grants (for example after
+/// legacy key normalization shifted an item's slot): every grant for `collection`
+/// whose `(slot, key)` matches no binding in `doc` is attached to every initially
+/// ungranted binding with the same `key` in the same scene layout. Competing
+/// orphans from different plugins are all kept on each candidate so revoking any
+/// of them still blanks the binding.
+priv fn reattach_orphan_binding_grants(mut grants: Vec<BindingGrant>, collection: str, doc: std.json.Value) -> bool {
+    if grants.is_empty() || collection.is_empty() || !doc.is_object() { return false }
+    let bindings = isocast.proto.data_bindings(doc) ?? return false
+    let other: Vec<BindingGrant> = []
+    let matched: Vec<BindingGrant> = []
+    let orphans: Vec<BindingGrant> = []
+    for g in grants {
+        if g.collection != collection {
+            other.push(g.clone())
+        } else if (bindings.any { b => b.slot == g.slot && b.key == g.key }) {
+            matched.push(g.clone())
+        } else {
+            orphans.push(g.clone())
+        }
+    }
+    if orphans.is_empty() { return false }
+    let ungranted: Vec<bool> = [!(matched.any { g => g.slot == b.slot && g.key == b.key }) for b in bindings]
+    let next_col = matched
+    let changed = false
+    for o in orphans {
+        let osc = binding_slot_scope(o.slot)
+        let attached = false
+        if !osc.is_empty() {
+            for bi in 0..bindings.len() {
+                let b = bindings[bi]
+                if ungranted[bi] && b.scope == osc && b.key == o.key {
+                    if !(next_col.any { g => g.slot == b.slot && g.key == b.key && g.plugin == o.plugin }) {
+                        next_col.push(BindingGrant {
+                            collection: collection.clone(), slot: b.slot.clone(),
+                            key: b.key.clone(), plugin: o.plugin.clone(),
+                        })
+                    }
+                    attached = true
+                }
+            }
+        }
+        if attached { changed = true } else { next_col.push(o.clone()) }
+    }
+    if !changed { return false }
+    for g in next_col { other.push(g.clone()) }
+    grants = other
+    true
+}
+
+priv fn sync_active_binding_grants(mut s: Server) needs { mediaio.Storage } {
+    if reattach_orphan_binding_grants(mut s.binding_grants, s.book.collection, s.ctl.setup.raw) {
+        s.binding_grants_dirty = true
+        refresh_binding_views(mut s)
+        note_binding_grants_changed(mut s)
+        if !s.book.dir.is_empty() { save_binding_grants(mut s) }
+    }
+}
+
 priv fn remember_binding_grants(
     mut grants: Vec<BindingGrant>, collection: str,
     before: std.json.Value, after: std.json.Value, caller: isocast.proto.Caller,
@@ -75,6 +148,7 @@ priv fn remember_binding_grants(
         if g.collection == collection { prior_grants.push(g.clone()) }
         else { other.push(g.clone()) }
     }
+    if prior_grants.is_empty() && !(caller is .Plugin { .. }) { return false }
     let prior_bindings = isocast.proto.data_bindings(before) ?? []
     let next_bindings = isocast.proto.data_bindings(after) ?? []
     let matched = isocast.proto.match_bindings(prior_bindings.view_of(), next_bindings.view_of())
@@ -87,11 +161,13 @@ priv fn remember_binding_grants(
             for j in 0..prior_grants.len() {
                 if !grant_used[j] && prior_grants[j].slot == old.slot && prior_grants[j].key == old.key {
                     grant_used[j] = true
-                    next_grants.push(BindingGrant {
-                        collection: collection.clone(), slot: b.slot.clone(),
-                        key: b.key.clone(), plugin: prior_grants[j].plugin.clone(),
-                    })
-                    break
+                    let plug = prior_grants[j].plugin.clone()
+                    if !(next_grants.any { g => g.slot == b.slot && g.key == b.key && g.plugin == plug }) {
+                        next_grants.push(BindingGrant {
+                            collection: collection.clone(), slot: b.slot.clone(),
+                            key: b.key.clone(), plugin: plug,
+                        })
+                    }
                 }
             }
         } else if caller is .Plugin { id, .. } {
@@ -224,7 +300,8 @@ priv fn strip_item_bindings(
 priv fn render_setup_raw(s: Server, caller: isocast.proto.Caller) -> std.json.Value {
     let plugin_viewer = caller is .Plugin { .. }
     if !plugin_viewer && !has_revoked_bindings(s) {
-        return s.ctl.setup.raw.clone()
+        return if s.revoked_media.is_empty() && !s.revoked_over_depth { s.ctl.setup.raw.clone() }
+            else { scrub_revoked_media_doc(s.ctl.setup.raw, s.revoked_media.view_of(), s.revoked_over_depth) }
     }
     let raw = s.ctl.setup.raw.clone()
     let orig_sources = isocast.proto.items(isocast.proto.get(raw, "sources"))
@@ -298,7 +375,7 @@ priv fn render_setup_raw(s: Server, caller: isocast.proto.Caller) -> std.json.Va
     if scenes_changed {
         raw = assigned(raw, "scenes", isocast.proto.array(next_scenes))
     }
-    raw
+    if s.revoked_media.is_empty() && !s.revoked_over_depth { raw } else { scrub_revoked_media_doc(raw, s.revoked_media.view_of(), s.revoked_over_depth) }
 }
 
 priv fn strip_item_bindings_for_prefixes(
@@ -672,5 +749,90 @@ test "prefix stripping and snapshot queuing carry plugin data_read and cover dee
         let req2 = isocast.proto.Request { id: isocast.proto.value(2u64), method: "snapshot", params: isocast.proto.object([("canvas", isocast.proto.string("canvases"))]), client_id: 10 }
         let _ = queue_picture(mut s, p2, req2, false)?
         assert s.snap_queue.len() == 1 && !s.snap_queue[0].request.filter_text && s.snap_queue[0].request.data_read == ["other"]
+    }
+}
+
+test "orphan binding grants reattach to all ungranted same-layout same-key bindings and keep competing plugins" {
+    let doc = isocast.proto.parse_json(r#"{
+        "version": 1,
+        "sources": [],
+        "scenes": [
+            {"id": "live", "items": [
+                {"id": "kept", "content": {"kind": "text", "data": "private.title"}},
+                {"id": "cam-2", "content": {"kind": "text", "data": "private.title"}},
+                {"id": "cam-3", "content": {"kind": "text", "data": "private.title"}},
+                {"id": "other", "content": {"kind": "text", "data": "score.home"}}
+            ], "vertical": {"items": [
+                {"id": "v1", "content": {"kind": "text", "data": "private.title"}}
+            ]}}
+        ]
+    }"#)?
+    let grants: Vec<BindingGrant> = [
+        BindingGrant { collection: "default", slot: "live/main/kept", key: "private.title", plugin: "p0" },
+        BindingGrant { collection: "default", slot: "live/main/cam#2", key: "private.title", plugin: "p1" },
+        BindingGrant { collection: "default", slot: "live/main/cam#3", key: "private.title", plugin: "p2" },
+        BindingGrant { collection: "other", slot: "live/main/gone", key: "private.title", plugin: "px" },
+    ]
+    assert reattach_orphan_binding_grants(mut grants, "default", doc)
+    // Both p1 and p2 attach to both ungranted live/main candidates (cam-2 and cam-3),
+    // leaving already-granted `kept` and `live/vertical/v1` untouched.
+    for slot in ["live/main/cam-2", "live/main/cam-3"] {
+        assert grants.any { g => g.collection == "default" && g.slot == slot && g.plugin == "p1" }
+        assert grants.any { g => g.collection == "default" && g.slot == slot && g.plugin == "p2" }
+    }
+    assert !(grants.any { g => g.slot == "live/main/kept" && g.plugin != "p0" })
+    assert !(grants.any { g => g.slot == "live/vertical/v1" })
+    assert !(grants.any { g => g.slot == "live/main/cam#2" || g.slot == "live/main/cam#3" })
+    assert grants.any { g => g.collection == "other" && g.plugin == "px" }
+    // remember_binding_grants preserves all competing plugins on the same slot across edits.
+    let edited = isocast.proto.setup_patch(doc, isocast.proto.parse_json(r#"{"name":"Renamed"}"#)?)
+    let _ = remember_binding_grants(mut grants, "default", doc, edited, .LocalPerson { by: "local" })
+    assert grants.any { g => g.slot == "live/main/cam-2" && g.plugin == "p1" }
+    assert grants.any { g => g.slot == "live/main/cam-2" && g.plugin == "p2" }
+}
+
+test "plugin binding grant on a direct canvas layout survives canvas removal and re-add across revocation" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let base_doc = r##"{"version":1,"name":"Dormant","canvas":{"width":320,"height":180,"fps":20},
+            "canvases":[{"id":"square","width":180,"height":180,"fps":20}],
+            "recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},
+            "sources":[{"id":"bg","kind":"color","color":"#112233"}],
+            "scenes":[{"id":"live","items":[{"source":"bg"}]}]}"##
+        let s = hotkeys_test_server(base_doc)?
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let _ = data_rpc(mut s, person, "data_set", isocast.proto.parse_json(r#"{"values":{"score.home":"SCORE_77"}}"#)?)?
+        let m = isocast.library.PluginManifest.parse(r#"{"id":"board","name":"Board","version":"1.0.0","api":1,"permissions":{"methods":["apply"],"data_read":["score"]}}"#)?
+        s.extensions.push(Extension { manifest: m, recordings: "", filters: [], enabled: true })
+        let plugin = isocast.proto.Caller.Plugin { id: "board", scopes: ["apply"], limits: isocast.proto.InstallLimits { data_read: ["score"] } }
+
+        let before_add = s.ctl.setup.raw.clone()
+        let with_bind = isocast.proto.setup_patch(before_add, isocast.proto.parse_json(r#"{"scenes":[{"id":"live","square":{"items":[{"id":"sq_lbl","content":{"kind":"text","data":"score.home","size":24},"rect":{"x":0,"y":0,"width":160,"height":40}}]}}]}"#)?)
+        isocast.proto.authorize_change(plugin, s.ctl.setup, isocast.proto.from_setup(with_bind)?)?
+        s.ctl.setup = isocast.proto.from_setup(with_bind)?
+        assert remember_binding_grants(mut s.binding_grants, s.book.collection, before_add, s.ctl.setup.raw, plugin)
+        assert s.binding_grants.len() == 1 && s.binding_grants[0].plugin == "board"
+
+        // Person removes the canvas (leaving direct sc.square.items dormant).
+        let before_rm = s.ctl.setup.raw.clone()
+        let removed = change_canvas(before_rm, "square", "canvas_remove", isocast.proto.object([]))?
+        s.ctl.setup = isocast.proto.from_setup(removed)?
+        let _ = remember_binding_grants(mut s.binding_grants, s.book.collection, before_rm, s.ctl.setup.raw, person)
+        assert s.binding_grants.len() == 1 && s.binding_grants[0].plugin == "board"
+
+        // Plugin is disabled and removed, then person re-adds the canvas.
+        s.extensions.clear()
+        refresh_binding_views(mut s)
+        let before_readd = s.ctl.setup.raw.clone()
+        let readded = change_canvas(before_readd, "square", "canvas_add", isocast.proto.object([("width", isocast.proto.value(180u64)), ("height", isocast.proto.value(180u64))]))?
+        s.ctl.setup = isocast.proto.from_setup(readded)?
+        let _ = remember_binding_grants(mut s.binding_grants, s.book.collection, before_readd, s.ctl.setup.raw, person)
+        assert s.binding_grants.len() == 1 && s.binding_grants[0].plugin == "board"
+
+        let pub_setup = published_setup(s)
+        let pub_sc = isocast.proto.items(isocast.proto.get(pub_setup.raw, "scenes"))[0]
+        let pub_sq_items = isocast.proto.items(isocast.proto.get(isocast.proto.get(pub_sc, "square"), "items"))
+        assert isocast.proto.get(isocast.proto.get(pub_sq_items[0], "content"), "data").is_null()
+        let doc = build_text_doc(s, person, "live", "square")
+        assert doc.boxes.len() == 1 && doc.boxes[0].spans[0].text == ""
     }
 }

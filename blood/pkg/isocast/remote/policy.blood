@@ -587,19 +587,37 @@ priv fn last_subdelim_segment(s: str) -> str {
     s.clone()
 }
 
+priv fn leading_scheme_colon(url: str) -> Option<u64> {
+    let n = url.len()
+    let i = 0u64
+    while i < n {
+        let b = url.byte(i)
+        if b == ':' {
+            if i > 0 && valid_scheme(url[0..i]) { return .Some(i) }
+            return .None
+        }
+        if b == '/' || b == '\\' || b == '?' || b == '#' { return .None }
+        if !is_scheme_byte(b, i == 0) { return .None }
+        i += 1
+    }
+    .None
+}
+
 priv fn split_url_components(url: str) -> (str, str, str, Option<str>, Option<str>, bool) {
     let scheme = ""
     let rest = url.clone()
     let scheme_rel = false
-    if (try std.text.split_once(url, "://")) is .Ok(parts) {
-        scheme = std.text.ascii_lower_str(parts.before)
-        rest = parts.after.clone()
-    } else if url.starts_with("//") {
+    if url.starts_with("//") {
         scheme_rel = true
         rest = url[2..url.len()].clone()
-    } else if (try std.text.split_once(url, ":")) is .Ok(parts) {
-        scheme = std.text.ascii_lower_str(parts.before)
-        rest = parts.after.clone()
+    } else if leading_scheme_colon(url) is .Some(colon) {
+        scheme = std.text.ascii_lower_str(url[0..colon].clone())
+        let after = colon + 1
+        if after + 1 < url.len() && url.byte(after) == '/' && url.byte(after + 1) == '/' {
+            rest = url[(after + 2)..url.len()].clone()
+        } else {
+            rest = url[after..url.len()].clone()
+        }
     }
     let n = rest.len()
     let hash = rest.find("#") ?? n
@@ -763,7 +781,7 @@ pub fn url_value_has_credentials(raw: str, depth: u64, mut budget: UrlScanBudget
     if trimmed.is_empty() || is_redacted_placeholder(trimmed) { return false }
     let has_scheme_sep = raw.contains("://")
     let has_rel_auth = trimmed.starts_with("//")
-    let has_scheme_colon = !has_scheme_sep && starts_with_recognized_scheme_colon(trimmed)
+    let has_scheme_colon = starts_with_recognized_scheme_colon(trimmed)
     let has_q = raw.contains("?")
     let has_h = raw.contains("#")
     let has_eq = raw.contains("=")
@@ -784,22 +802,18 @@ pub fn url_value_has_credentials(raw: str, depth: u64, mut budget: UrlScanBudget
     }
     let checked_whole_url = false
     let decoded_already = false
-    if has_scheme_sep {
-        if (try std.text.split_once(trimmed, "://")) is .Ok(parts) && valid_scheme(parts.before) {
-            if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(trimmed.len()) { return true }
-            if url_has_credentials_depth(trimmed, false, false, depth + 1, mut budget) != .None { return true }
-            checked_whole_url = true
-        } else {
+    let has_leading_scheme_sep = has_scheme_sep
+        && (try std.text.split_once(trimmed, "://")) is .Ok(parts)
+        && valid_scheme(parts.before)
+    if has_rel_auth || has_leading_scheme_sep || has_scheme_colon {
+        if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(trimmed.len()) { return true }
+        if url_has_credentials_depth(trimmed, false, false, depth + 1, mut budget) != .None { return true }
+        if !has_leading_scheme_sep && has_scheme_sep {
             if scan_embedded_urls_depth(raw, false, depth, mut budget) != .None { return true }
         }
-    } else if has_rel_auth {
-        if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(trimmed.len()) { return true }
-        if url_has_credentials_depth(trimmed, false, false, depth + 1, mut budget) != .None { return true }
         checked_whole_url = true
-    } else if has_scheme_colon {
-        if depth >= URL_NEST_MAX_DEPTH || !budget.take_nest(trimmed.len()) { return true }
-        if url_has_credentials_depth(trimmed, false, false, depth + 1, mut budget) != .None { return true }
-        checked_whole_url = true
+    } else if has_scheme_sep {
+        if scan_embedded_urls_depth(raw, false, depth, mut budget) != .None { return true }
     }
     if !checked_whole_url {
         if has_q || has_h {
@@ -1007,18 +1021,21 @@ priv fn url_has_credentials_depth(url: str, in_source: bool, is_url_field: bool,
         }
     }
     if is_ingest && authority.contains("%") { return .Credentials }
+    let slen = scheme.len()
+    let has_scheme_slashes = slen > 0 && slen + 3 <= url.len()
+        && url.byte(slen) == ':' && url.byte(slen + 1) == '/' && url.byte(slen + 2) == '/'
     if is_url_field && (scheme is "http" | "https" | "ws" | "wss" | "rtsp" | "rtsps") {
-        if !url.contains("://") || raw_auth_empty || authority.is_empty() { return .Credentials }
+        if !has_scheme_slashes || raw_auth_empty || authority.is_empty() { return .Credentials }
     }
     if scheme == "srt" {
-        if !url.contains("://") { return .Credentials }
+        if !has_scheme_slashes { return .Credentials }
         if !path.is_empty() && path != "/" { return .Credentials }
         if frag.is_some() { return .Credentials }
         if query is .Some(q) && srt_query_has_credentials(q, in_source) { return .Credentials }
         return .None
     }
     if scheme == "rtmp" || scheme == "rtmps" {
-        if !url.contains("://") { return .Credentials }
+        if !has_scheme_slashes { return .Credentials }
         if frag.is_some() { return .Credentials }
         if query is .Some(q) && rtmp_query_has_credentials(q) { return .Credentials }
         return path_has_secret_segment_depth(path, true, depth, mut budget)
@@ -1104,6 +1121,7 @@ priv fn has_setup_credentials(
     in_scene: bool,
     skip_map_keys: bool,
     is_url_field: bool,
+    is_css_field: bool,
     depth: u64,
 ) -> CredHit {
     if depth > 128 { return .Credentials }
@@ -1124,16 +1142,20 @@ priv fn has_setup_credentials(
                 (k == "source_audio" || k == "transition_presets" ||
                  (in_scene && (k == "canvases" || k == "transition_from")))
             let child_url = !skip_map_keys && is_url_field_name(k)
-            hit = merge_hit(hit, has_setup_credentials(f.value, child_stream, child_source, child_scene, child_skip_map, child_url, depth + 1))
+            let child_css = !skip_map_keys && is_css_field_name(k)
+            hit = merge_hit(hit, has_setup_credentials(f.value, child_stream, child_source, child_scene, child_skip_map, child_url, child_css, depth + 1))
             if hit == .Credentials { return .Credentials }
         }
     } else if node.is_array() {
         let it = node.elems()
         while it.next(node) is .Some(el) {
-            hit = merge_hit(hit, has_setup_credentials(el, in_stream, in_source, in_scene, false, is_url_field, depth + 1))
+            hit = merge_hit(hit, has_setup_credentials(el, in_stream, in_source, in_scene, false, is_url_field, is_css_field, depth + 1))
             if hit == .Credentials { return .Credentials }
         }
     } else if node.as_str() is .Some(s) {
+        if is_css_field && css_has_url_credentials(s, true) {
+            return .Credentials
+        }
         return string_has_url_credentials(s, is_url_field, in_stream, in_source)
     }
     hit
@@ -1206,7 +1228,7 @@ pub fn remote_call_denied(method: str, params_raw: [u8]) -> Option<str> {
     }
     let stream_method = method == "speed_test" || method == "stream_destination_set"
     if carries_setup_credentials(method) || stream_method || method == "optimize" {
-        let hit = has_setup_credentials(root, stream_method, false, false, false, false, 0)
+        let hit = has_setup_credentials(root, stream_method, false, false, false, false, false, 0)
         if credential_denial_reason(method, hit) is .Some(reason) {
             return .Some(reason)
         }
@@ -1220,7 +1242,7 @@ pub fn remote_call_denied(method: str, params_raw: [u8]) -> Option<str> {
                     let sub_doc = std.json.Doc.parse_with(col_trim, opts) catch {
                         std.json.Bad { .. } => return .Some("import_obs: invalid collection JSON"),
                     }
-                    let hit = has_setup_credentials(sub_doc.root(), false, false, false, false, false, 0)
+                    let hit = has_setup_credentials(sub_doc.root(), false, false, false, false, false, false, 0)
                     if credential_denial_reason("import_obs", hit) is .Some(reason) {
                         return .Some(reason)
                     }

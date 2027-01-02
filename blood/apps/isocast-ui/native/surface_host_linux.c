@@ -231,7 +231,7 @@ static uint64_t ish_meter_seq_locked(void) {
 
 static float clamp_meter_db(float db) {
     if (db < -60.0f) return -60.0f;
-    if (db > 0.0f) return 0.0f;
+    if (db > 36.0f) return 36.0f;
     return db;
 }
 

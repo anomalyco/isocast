@@ -4,29 +4,43 @@ priv fn toml_field(name: str) -> str {
     if toml.is_valid_bare_key(name) { name.clone() } else { toml.format_toml_string(name) }
 }
 
-priv fn toml_value(x: std.json.Value) -> str {
+priv fn toml_write(x: std.json.Value, mut out: str) {
     if x is .Object { keys, values } {
-        let out = "{"
+        out.push("{")
+        let first = true
         for i in 0..keys.len() {
-            if values.get(i).is_null() { continue }
-            if out.len() > 1 { out.push(", ") }
-            out.push("${toml_field(keys.get(i))} = ${toml_value(values.get(i))}")
+            let val = values.get(i)
+            if val.is_null() { continue }
+            if !first { out.push(", ") }
+            first = false
+            out.push(toml_field(keys.get(i)))
+            out.push(" = ")
+            toml_write(val, mut out)
         }
         out.push("}")
-        return out
+        return
     }
-    if x.is_array() {
-        let out = "["
-        for item in isocast.proto.items(x) {
+    if x is .List { items: rows } {
+        out.push("[")
+        let first = true
+        for i in 0..rows.len() {
+            let item = rows.get(i)
             if item.is_null() { continue }
-            if out.len() > 1 { out.push(", ") }
-            out.push(toml_value(item))
+            if !first { out.push(", ") }
+            first = false
+            toml_write(item, mut out)
         }
         out.push("]")
-        return out
+        return
     }
-    if x.as_str() is .Some(v) { return toml.format_toml_string(v) }
-    x.encode()
+    if x.as_str() is .Some(v) { out.push(toml.format_toml_string(v)); return }
+    out.push(x.encode())
+}
+
+priv fn toml_value(x: std.json.Value) -> str {
+    let out = ""
+    toml_write(x, mut out)
+    out
 }
 
 priv fn collection_text(v: std.json.Value) -> str {
@@ -183,8 +197,10 @@ priv fn apply_switch_doc(mut s: Server, mut out: isocast.control.Outcome, caller
 
 priv fn apply_switch_doc_mode(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, doc: std.json.Value, preview: bool, saved: bool, reset_canvases: bool)
     -> std.json.Value fails { isocast.proto.RpcError } {
-    let idle_warm = !engine_owned(s) && !output_busy(s) && (s.demand.watching & SNAP_VIEWER) == 0 &&
-        (s.ctl.engine_state is .Running | .Starting)
+    let viewers_ok = (s.demand.watching & REAL_VIEWERS) == 0 ||
+        (caller is .LocalPerson { .. } && s.demand.remote == 0)
+    let idle_warm = viewers_ok && !s.pinned && !retained(s) && !output_busy(s) &&
+        (s.demand.watching & SNAP_VIEWER) == 0 && (s.ctl.engine_state is .Running | .Starting)
     let prev_state = s.ctl.engine_state
     if idle_warm { s.ctl.engine_state = .Idle }
     let res = if saved && reset_canvases && !preview {
@@ -214,7 +230,7 @@ priv fn check_saved_streams(s: Server, caller: isocast.proto.Caller, doc: std.js
 priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, method: str, p: std.json.Value) -> std.json.Value
     needs { std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
     let lib = s.book.lib.clone()
-    lib.set_locked(s.ctl.session.is_some() || s.demand.broadcast || s.demand.portrait || s.demand.replaying)
+    lib.set_locked(s.ctl.session.is_some() || s.demand.broadcast || s.demand.portrait || replay_active(s))
     let dir = s.book.dir
     if method == "library" {
         return isocast.proto.object([
@@ -273,14 +289,28 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
             let entry_name = isocast.proto.text(p, "name", "")
             if kind == .Collection {
                 if isocast.proto.flag(p, "switch", false) { check_listener_collection(s, id)? }
-                let doc = if !has_copy_of {
-                    prefs_blank_collection(entry_name, s.ctl.setup.canvas.width, s.ctl.setup.canvas.height)
-                } else if source == old { s.ctl.setup.raw.clone() }
-                    else { collection_doc(s, caller, "$dir/collections/$source.toml") ?? fail isocast.proto.invalid("copy_of: unreadable collection") }
+                let (raw_doc, doc) = if !has_copy_of {
+                    let b = prefs_blank_collection(entry_name, s.ctl.setup.canvas.width, s.ctl.setup.canvas.height)
+                    (b.clone(), b)
+                } else if source == old { (s.ctl.setup.raw.clone(), s.ctl.setup.raw.clone()) }
+                    else { collection_doc_pair(s, caller, "$dir/collections/$source.toml") ?? fail isocast.proto.invalid("copy_of: unreadable collection") }
                 let (authority, copy) = collection_target(s, caller, doc)?
                 let next = assigned(copy, "name", isocast.proto.get(p, "name"))
                 check_sources(mut s, caller, next, false)?
                 let activate = isocast.proto.flag(p, "switch", false)
+                if !(caller is .LocalPerson { .. }) && raw_doc != doc {
+                    let (raw_auth, raw_copy) = collection_target(s, caller, raw_doc)?
+                    let raw_next = assigned(raw_copy, "name", isocast.proto.get(p, "name"))
+                    let raw_checked = target_caller(s, raw_auth, raw_next)?
+                    if activate {
+                        raw_next = keep_live_hidden_labels(s, raw_checked, raw_next, true)
+                        let raw_setup = isocast.proto.from_setup(raw_next)?
+                        isocast.proto.authorize_change(raw_checked, s.ctl.setup, raw_setup)?
+                        isocast.proto.authorize_cover_commit(raw_checked, s.ctl.cover.on, s.ctl.setup, raw_setup)?
+                    } else {
+                        isocast.proto.authorize_change(inactive_caller(raw_checked), s.ctl.setup, isocast.proto.from_setup(raw_next)?)?
+                    }
+                }
                 let checked = target_caller(s, authority, next)?
                 if activate {
                     next = keep_live_hidden_labels(s, checked, next, true)
@@ -293,26 +323,30 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
                 } else if !(caller is .LocalPerson { .. }) || isocast.proto.install_limits(caller).chat_restricted {
                     isocast.proto.authorize_change(inactive_caller(checked), s.ctl.setup, isocast.proto.from_setup(next)?)?
                 }
+                // Persist copied browser ownership records BEFORE writing the new collection.
+                if has_copy_of {
+                    let files = s.page_files.clone()
+                    if caller is .LocalPerson { .. } {
+                        for row in isocast.proto.items(isocast.proto.get(next, "sources")) {
+                            if isocast.proto.text(row, "kind", "") != "browser" { continue }
+                            let key = browser_file_key(source, row)
+                            if !key.is_empty() {
+                                if (s.page_files.find_index { f => f.collection == source && f.key == key && f.local }) is .Some(fi) {
+                                    let grant = s.page_files[fi]
+                                    let _ = set_browser_file_grant(mut files, id, browser_file_key(id, row), true, grant.inferred, grant.target)
+                                }
+                            }
+                        }
+                    }
+                    let copied_pf = copy_plugin_browser_files(mut files, source, id, next)
+                    if copied_pf || files.len() != s.page_files.len() { save_browser_files(mut s, files)? }
+                }
                 atomic("$dir/collections/$id.toml", collection_text(next)) ?? fail isocast.proto.invalid("collection: write failed")
                 if has_copy_of {
                     if copy_binding_grants(mut s.binding_grants, source, id) { save_binding_grants(mut s) }
                     copy_collection_data(mut s, source, id)
                 } else {
                     clear_leftover_collection_data(mut s, id)
-                }
-                if has_copy_of && caller is .LocalPerson { .. } {
-                    let files = s.page_files.clone()
-                    for row in isocast.proto.items(isocast.proto.get(next, "sources")) {
-                        if isocast.proto.text(row, "kind", "") != "browser" { continue }
-                        let key = browser_file_key(source, row)
-                        if !key.is_empty() {
-                            if (s.page_files.find_index { f => f.collection == source && f.key == key && f.local }) is .Some(fi) {
-                                let grant = s.page_files[fi]
-                                let _ = set_browser_file_grant(mut files, id, browser_file_key(id, row), true, grant.inferred, grant.target)
-                            }
-                        }
-                    }
-                    if files.len() != s.page_files.len() { save_browser_files(mut s, files)? }
                 }
             } else {
                 let doc = if !has_copy_of {
@@ -337,7 +371,7 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
                     isocast.proto.authorize_change(checked, s.ctl.setup, preview_setup)?
                     isocast.proto.authorize_cover_commit(checked, s.ctl.cover.on, s.ctl.setup, preview_setup)?
                     check_monitor_setup_refusal(s, preview_setup)?
-                    let _ = apply_switch_doc(mut s, mut out, checked, isocast.proto.saved_setup(preview_doc), true, true)?
+                    let _ = isocast.control.apply_saved(mut s.ctl, mut out, checked, isocast.proto.saved_setup(preview_doc), true)?
                 } else if !(caller is .LocalPerson { .. }) || isocast.proto.install_limits(caller).chat_restricted {
                     isocast.proto.authorize_change(inactive_caller(checked), s.ctl.setup, isocast.proto.from_setup(preview_doc)?)?
                 }
@@ -370,21 +404,28 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
     }
     if col_changed || prof_changed || rename_active_col {
         let authority = caller.clone()
+        let raw_doc = std.json.Value.Null
         let doc = if col_changed && prof_changed {
-            let loaded = collection_doc(s, caller, "$dir/collections/$active_col.toml") ?? fail isocast.proto.invalid("collection unavailable")
+            let (raw_loaded, loaded) = collection_doc_pair(s, caller, "$dir/collections/$active_col.toml") ?? fail isocast.proto.invalid("collection unavailable")
             let profile = isocast.proto.saved_setup(std.json.Value.parse(std.sys.Fs.read_text("$dir/profiles/$active_prof.json") ?? "") ?? fail isocast.proto.invalid("profile unavailable: $active_prof.json"))
             check_stable_hotkeys(.Null, isocast.proto.get(profile, "hotkeys"))?
             check_saved_streams(s, caller, profile)?
             // Base on the live profile so legacy profiles omitting canvas.fps keep live settings.
-            let base = join_parts(part(loaded, false), current_profile(s, saved_profile(s, false)?))
+            let cur_prof = current_profile(s, saved_profile(s, false)?)
+            let base = join_parts(part(loaded, false), cur_prof)
+            if raw_loaded != loaded { raw_doc = switch_profile(join_parts(part(raw_loaded, false), cur_prof), profile) }
             authority = with_saved_profile_hotkeys(authority)
             let limits = isocast.proto.install_limits(authority)
             limits.stored_collection = true
             authority = with_limits(authority, move limits)
             switch_profile(base, profile)
         } else if col_changed || rename_active_col {
-            let loaded = if !col_changed && !(std.sys.Fs.exists("$dir/collections/$active_col.toml") ?? false) { s.ctl.setup.raw.clone() } else { collection_doc(s, caller, "$dir/collections/$active_col.toml") ?? fail isocast.proto.invalid("collection unavailable") }
+            let (raw_loaded, loaded) = if !col_changed && !(std.sys.Fs.exists("$dir/collections/$active_col.toml") ?? false) { (s.ctl.setup.raw.clone(), s.ctl.setup.raw.clone()) } else { collection_doc_pair(s, caller, "$dir/collections/$active_col.toml") ?? fail isocast.proto.invalid("collection unavailable") }
             let (checked, target) = collection_target(s, caller, loaded)?
+            if raw_loaded != loaded {
+                let (_, raw_target) = collection_target(s, caller, raw_loaded)?
+                raw_doc = raw_target
+            }
             if method == "library_switch" {
                 let limits = isocast.proto.install_limits(checked)
                 limits.stored_collection = true
@@ -401,11 +442,23 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
             switch_profile(s.ctl.setup.raw, profile)
         }
         if method == "library_rename" { doc = isocast.proto.merge_patch(doc, isocast.proto.object([("name", isocast.proto.get(p, "name"))])) }
+        if !(caller is .LocalPerson { .. }) && !raw_doc.is_null() {
+            if method == "library_rename" { raw_doc = isocast.proto.merge_patch(raw_doc, isocast.proto.object([("name", isocast.proto.get(p, "name"))])) }
+            raw_doc = keep_live_hidden_labels(s, authority, isocast.proto.saved_setup_raw(raw_doc), true)
+            let raw_checked = target_caller(s, authority, raw_doc)?
+            let raw_setup = isocast.proto.from_setup(raw_doc)?
+            isocast.proto.authorize_change(raw_checked, s.ctl.setup, raw_setup)?
+            isocast.proto.authorize_cover_commit(raw_checked, s.ctl.cover.on, s.ctl.setup, raw_setup)?
+        }
         doc = keep_live_hidden_labels(s, authority, isocast.proto.saved_setup(doc), true)
         check_sources(mut s, caller, doc, !col_changed || method == "library_rename")?
         let checked = target_caller(s, authority, doc)?
         if (col_changed || prof_changed) && method != "library_delete" {
-            let _ = apply_switch_doc(mut s, mut out, checked, doc, true, true)?
+            if col_changed {
+                let _ = apply_switch_doc(mut s, mut out, checked, doc, true, true)?
+            } else {
+                let _ = isocast.control.apply_saved(mut s.ctl, mut out, checked, doc, true)?
+            }
             let doc_setup = isocast.proto.from_setup(doc)?
             isocast.proto.authorize_change(checked, s.ctl.setup, doc_setup)?
             isocast.proto.authorize_cover_commit(checked, s.ctl.cover.on, s.ctl.setup, doc_setup)?
@@ -413,7 +466,18 @@ priv fn library(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
             if col_changed { prefs_preserve_outgoing(dir, .Collection, old_col, prev_raw, prev_prof_id, prev_prof_name)? }
             else if prof_changed { prefs_preserve_outgoing(dir, .Profile, old_prof, prev_raw, prev_prof_id, prev_prof_name)? }
         }
-        let _ = apply_switch_doc_mode(mut s, mut out, checked, doc, false, true, col_changed && method != "library_rename")?
+        if col_changed && method != "library_rename" {
+            let _ = apply_switch_doc_mode(mut s, mut out, checked, doc, false, true, true)?
+        } else {
+            let prior_spec = if prof_changed && !output_busy(s) && (s.ctl.engine_state is .Running | .Starting) {
+                output_spec_with(s.ctl.setup, s.ctl.snapshot.devices)
+            } else { std.json.Value.Null }
+            let _ = isocast.control.apply_saved(mut s.ctl, mut out, checked, doc, false)?
+            if !prior_spec.is_null() && !isocast.proto.json_equal(prior_spec, output_spec_with(s.ctl.setup, s.ctl.snapshot.devices)) {
+                s.idle_until = 0
+                s.reopen = true
+            }
+        }
     }
     if method == "library_delete" && kind == .Collection {
         let files = [f.clone() for f in s.page_files if f.collection != id]
@@ -725,6 +789,57 @@ priv fn resolve_local_path(s: Server, raw: str, field: str) -> str needs { std.s
     resolved
 }
 
+// Verify a stored folder grant is still an existing, non-symlink directory at
+// its canonical path. Explicitly shared bare roots ("/" or "D:\") remain valid
+// while they still resolve to themselves as directories.
+priv fn live_folder_root(raw: str, os: str) -> bool needs { std.sys.Fs } {
+    if raw.is_empty() { return false }
+    let win = os == "windows"
+    let norm = isocast.library.validate_local_path(raw, win) ?? return false
+    let stripped = strip_win_verbatim(os, raw)
+    let stored = if win { normalize_win_media_path(stripped) } else { stripped }
+    let st = std.sys.Fs.lstat(stored) ?? return false
+    if !(st.kind is .Dir) { return false }
+    if has_any_symlink_component(stored, os) { return false }
+    let resolved = strip_win_verbatim(os, std.sys.Fs.resolve(stored) ?? return false)
+    let norm_res = isocast.library.validate_local_path(resolved, win) ?? return false
+    norm == norm_res
+}
+
+priv fn live_root_allows_file(roots: [str], os: str, path: str) -> bool needs { std.sys.Fs } {
+    for r in roots {
+        if isocast.library.is_inside(path, [r.clone()]) && live_folder_root(r, os) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn live_root_allows_dir(roots: [str], os: str, path: str) -> bool needs { std.sys.Fs } {
+    for r in roots {
+        if isocast.library.is_within(path, [r.clone()]) && live_folder_root(r, os) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cached_root_allows(roots: [str], os: str, path: str, strict: bool,
+    mut cache: std.BTreeMap<str, bool>) -> bool needs { std.sys.Fs } {
+    for r in roots {
+        let matched = if strict { isocast.library.is_inside(path, [r.clone()]) }
+            else { isocast.library.is_within(path, [r.clone()]) }
+        if !matched { continue }
+        let live = if cache.get_cloned(r) is .Some(ok) { ok } else {
+            let ok = live_folder_root(r, os)
+            let _ = cache.insert(r.clone(), ok)
+            ok
+        }
+        if live { return true }
+    }
+    false
+}
+
 // Authorize an output directory against allowed_roots before creating any
 // missing subdirectories, resolving both the deepest existing ancestor and
 // the final directory so symlinks and reparse points cannot escape.
@@ -750,7 +865,7 @@ priv fn authorize_output_dir(s: Server, raw: str, allowed_roots: Vec<str>, field
     let _ = isocast.library.validate_local_path(anc, s.cfg.os == "windows") catch {
         _ => fail isocast.proto.denied("$field: outside allowed folders")
     }
-    if !isocast.library.is_within(anc, allowed_roots) {
+    if !live_root_allows_dir(allowed_roots.view_of(), s.cfg.os, anc) {
         fail isocast.proto.denied("$field: outside allowed folders")
     }
     if !((std.sys.Fs.stat(anc) ?? fail isocast.proto.invalid("$field: invalid parent")).kind is .Dir) {
@@ -770,7 +885,7 @@ priv fn authorize_output_dir(s: Server, raw: str, allowed_roots: Vec<str>, field
     if !((std.sys.Fs.stat(resolved) ?? fail isocast.proto.invalid("$field: invalid folder")).kind is .Dir) {
         fail isocast.proto.invalid("$field: expected a directory")
     }
-    if !isocast.library.is_within(resolved, allowed_roots) {
+    if !live_root_allows_dir(allowed_roots.view_of(), s.cfg.os, resolved) {
         fail isocast.proto.denied("$field: outside allowed folders")
     }
     resolved
@@ -817,7 +932,7 @@ priv fn authorize_input_path(s: Server, raw: str, allowed_roots: Vec<str>, field
     if (try isocast.library.validate_local_path(resolved_target, win)).is_err() {
         fail isocast.proto.denied(denied_msg)
     }
-    if !isocast.library.is_within(resolved_target, allowed_roots) {
+    if !live_root_allows_dir(allowed_roots.view_of(), s.cfg.os, resolved_target) {
         fail isocast.proto.denied(denied_msg)
     }
     if !direct {
@@ -835,7 +950,7 @@ priv fn files(mut s: Server, caller: isocast.proto.Caller, method: str, p: std.j
         if !isocast.proto.get(p, "folders").is_array() { fail isocast.proto.invalid("folders: expected array") }
         for folder in isocast.proto.strings(isocast.proto.get(p, "folders")) {
             let dir = resolve_local_path(s, folder, "folders")?
-            if !((std.sys.Fs.stat(dir) ?? fail isocast.proto.invalid("folders: not found")).kind is .Dir) { fail isocast.proto.invalid("folders: expected directory") }
+            if !((std.sys.Fs.lstat(dir) ?? fail isocast.proto.invalid("folders: not found")).kind is .Dir) { fail isocast.proto.invalid("folders: expected directory") }
             dirs.push(dir)
         }
         let next = isocast.library.Roots.new()
@@ -847,31 +962,43 @@ priv fn files(mut s: Server, caller: isocast.proto.Caller, method: str, p: std.j
     let hide_recordings = false
     let rec_roots: Vec<str> = []
     let is_plugin = caller is .Plugin { .. }
+    let plugin_ext: Option<Extension> = .None
     let base_roots: Vec<str> = if is_plugin {
         let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("$method: plugin not enabled")
         if ext.recordings.is_empty() {
             hide_recordings = true
             rec_roots = hidden_recording_roots(s)
         }
-        plugin_file_roots(s, ext)
+        let pr = plugin_file_roots(s, ext)
+        plugin_ext = .Some(ext)
+        pr
     } else {
         [r.clone() for r in s.book.roots.get()]
     }
-    let roots = [path.clone() for path in base_roots if !hide_recordings || !path_in_recording_roots(s, path, rec_roots)]
+    let roots = [path.clone() for path in base_roots
+        if (!hide_recordings || !path_in_recording_roots(s, path, rec_roots)) &&
+           !(plugin_ext is .Some(pe) && plugin_path_protected(s, pe, path))]
     if method != "files_list" { return isocast.proto.object([("folders", isocast.proto.value(roots)), ("roots", isocast.proto.value(roots))]) }
+    let fs_roots: Vec<str> = if is_plugin { roots.clone() } else { [r.clone() for r in s.book.roots.fs_paths()] }
     let deny_msg = if is_plugin { "path: outside allowed plugin folders" } else { "path: outside shared folders" }
-    let path = authorize_input_path(s, isocast.proto.text(p, "path", ""), roots, "path", deny_msg)?
+    let path = authorize_input_path(s, isocast.proto.text(p, "path", ""), fs_roots, "path", deny_msg)?
+    if plugin_ext is .Some(pe) && plugin_path_protected(s, pe, path) {
+        fail isocast.proto.denied(deny_msg)
+    }
     if hide_recordings && path_in_recording_roots(s, path, rec_roots) {
         fail isocast.proto.denied("path: plugin needs recordings grant to list recording folders")
     }
     let all = mediaio.Storage.list_dir(path) ?? fail isocast.proto.invalid("path: cannot list folder")
+    let root_live = std.BTreeMap.new<str, bool>()
     let entries: Vec<isocast.library.FileEntry> = []
     for item in all {
         if !(item.kind is .File | .Dir) { continue }
         let full = "$path/${item.name}"
         let resolved_full = std.sys.Fs.resolve(full) ?? continue
-        let allowed_entry = if is_plugin { isocast.library.is_within(resolved_full, roots) } else { s.book.roots.allows(resolved_full) }
-        if !allowed_entry { continue }
+        if !cached_root_allows(fs_roots.view_of(), s.cfg.os, resolved_full, true, mut root_live) { continue }
+        if plugin_ext is .Some(pe) && (plugin_path_protected(s, pe, full) || plugin_path_protected(s, pe, resolved_full)) {
+            continue
+        }
         if hide_recordings && (path_in_recording_roots(s, full, rec_roots) || path_in_recording_roots(s, resolved_full, rec_roots)) {
             continue
         }
@@ -884,8 +1011,10 @@ priv fn files(mut s: Server, caller: isocast.proto.Caller, method: str, p: std.j
         rows.push(isocast.proto.object([("name", isocast.proto.string(item.name)), ("path", isocast.proto.string(item.path)), ("folder", isocast.proto.value(item.folder)), ("size", isocast.proto.value(item.size))]))
     }
     let parent = std.path.parent_in(std.path.host_flavor(), path) ?? ""
-    let parent_allowed = if is_plugin { isocast.library.is_within(parent, roots) } else { caller is .LocalPerson { .. } || s.book.roots.allows(parent) }
+    let parent_allowed = (!is_plugin && caller is .LocalPerson { .. }) ||
+        cached_root_allows(fs_roots.view_of(), s.cfg.os, parent, false, mut root_live)
     let show_parent = !parent.is_empty() && parent_allowed &&
+        !(plugin_ext is .Some(pe) && plugin_path_protected(s, pe, parent)) &&
         (!hide_recordings || !path_in_recording_roots(s, parent, rec_roots))
     isocast.proto.object([("entries", isocast.proto.array(rows)), ("truncated", isocast.proto.value(page.truncated)), ("path", isocast.proto.string(path)),
         ("parent", if show_parent { isocast.proto.string(parent) } else { std.json.Value.Null })])
@@ -1025,5 +1154,79 @@ test "dual library_switch enforces Cover data guard, commits kept data, supports
         s.projectors.entries.clear()
         s.ctl.stream_state = .Stopping
         assert (try apply_switch_doc(mut s, mut out_ret, person, other_scene, true, true)).is_err()
+        // A pinned engine still blocks idle_warm switching.
+        s.ctl.stream_state = .Idle
+        s.pinned = true
+        assert (try apply_switch_doc(mut s, mut out_ret, person, other_scene, true, true)).is_err()
+        s.pinned = false
+        // An idle UI preview viewer (REAL_VIEWERS) allows a local person with no remote viewers to switch,
+        // while non-person callers and active remote (WHEP) viewers stay blocked.
+        s.demand.watching = 1u32
+        assert (try apply_switch_doc(mut s, mut out_ret, person, other_scene, true, true)).is_ok()
+        assert (try apply_switch_doc(mut s, mut out_ret, mcp, other_scene, true, true)).is_err()
+        s.demand.remote = 1
+        assert (try apply_switch_doc(mut s, mut out_ret, person, other_scene, true, true)).is_err()
+        s.demand.remote = 0
+        // Renaming the active collection while a preview viewer watches must not reopen the engine.
+        s.reopen = false
+        let _ = library(mut s, mut out_ret, person, "library_rename", isocast.proto.parse_json(r#"{"kind":"collection","id":"default","name":"Renamed"}"#)?)?
+        assert !s.reopen
+        // A profile-only switch changing canvas fps with preview open succeeds and sets reopen.
+        let _ = library(mut s, mut out_ret, person, "library_create", isocast.proto.parse_json(r#"{"kind":"profile","name":"Fast","copy_of":"default"}"#)?)?
+        std.sys.write_text("/book/profiles/fast.json", r#"{"name":"Fast","canvas":{"width":640,"height":360,"fps":60},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"#)?
+        s.reopen = false
+        let _ = library(mut s, mut out_ret, person, "library_switch", isocast.proto.parse_json(r#"{"profile":"fast"}"#)?)?
+        assert s.reopen && s.ctl.setup.canvas.fps == 60
+        s.reopen = false
+        // Replay on an extra canvas blocks apply_switch_doc, library_switch, and library_import_obs activation.
+        let rate = mediatime.Rate.new(48000, 1)?
+        let ring = replay.Ring.with_priming(replay.Config { max_duration_ticks: 10*mediatime.TICKS_PER_SEC.to_i64(),
+            max_bytes: 64, max_packets: 16, max_gops: 8, spill_threshold_bytes: .None }, 4096, rate)?
+        s.extra_buffers.push(Buffer { canvas: "vertical", ring, seconds: 5, max_bytes: 64, payload: Map.new<u64, Vec<u8>>() })
+        assert !s.demand.replaying && replay_active(s) && output_busy(s)
+        assert (try apply_switch_doc(mut s, mut out_ret, person, other_scene, true, true)).is_err()
+        assert (try library(mut s, mut out_ret, person, "library_switch", isocast.proto.parse_json(r#"{"collection":"b"}"#)?)).is_err()
+        assert (try import_documents(mut s, mut out_ret, person, isocast.proto.parse_json(r#"{"collection":"missing.json","switch":true}"#)?, true)) is .Err(ie) && ie.message.contains("stop active outputs first")
+        s.extra_buffers.clear()
+    }
+}
+
+
+test "restricted library copy checks raw unnormalized collection and native import normalizes duplicates" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/book/profiles")?
+        // Active scene has user-owned bindings on `cam` and `cam-2` (for `private.title`).
+        let active_doc = r##"{"version":1,"name":"Active","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"id":"cam","content":{"kind":"text","data":"private.title"}},{"id":"cam-2","content":{"kind":"text","data":"private.title"}}]}]}"##
+        let s = hotkeys_test_server(active_doc)?
+        defer s.key.wipe()
+        save_collection(s)?
+        std.sys.Fs.write("/book/profiles/default.json", mediaio.SimControl.crash_snapshot("/book/profiles/default.json", [])?)?
+        std.sys.Fs.write("/book/collections/default.toml", mediaio.SimControl.crash_snapshot("/book/collections/default.toml", [])?)?
+        // Inactive legacy collection has two colliding bound `cam` rows: raw slots are `cam` and `cam#2`
+        // (so `cam#2` does NOT match active `cam-2`), whereas normalized slots are `cam` and `cam-2`!
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let _ = library(mut s, mut out, person, "library_create", isocast.proto.parse_json(r#"{"kind":"collection","name":"Legacy"}"#)?)?
+        let legacy_raw = r##"{"version":1,"name":"Legacy","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"id":"cam","content":{"kind":"text","data":"private.title"}},{"id":"cam","content":{"kind":"text","data":"private.title"}}]}]}"##
+        std.sys.write_text("/book/collections/legacy.toml", legacy_raw)?
+        let plugin = isocast.proto.Caller.Plugin { id: "p", scopes: ["library_create", "library_switch"] }
+        // copy_of must be denied because the raw unnormalized `cam#2` binding is not in active.
+        let copy_res = try library(mut s, mut out, plugin, "library_create", isocast.proto.parse_json(r#"{"kind":"collection","name":"Stolen","copy_of":"legacy"}"#)?)
+        assert copy_res is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        // Stored library_switch keeps its existing stored_collection exemption and normalizes on commit.
+        let _ = library(mut s, mut out, plugin, "library_switch", isocast.proto.parse_json(r#"{"collection":"legacy"}"#)?)?
+        let live_items = isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "scenes"))[0], "items"))
+        assert isocast.proto.text(live_items[0], "id", "") == "cam" && isocast.proto.text(live_items[1], "id", "") == "cam-2"
+
+        // Native library_import accepts duplicate-keyed whole setup and collection, normalizing up front.
+        let dup_setup = isocast.proto.parse_json(r##"{"setup":{"version":1,"name":"ImpSetup","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"source":"bg"},{"source":"bg"}]}]},"switch":true}"##)?
+        let _ = import_documents(mut s, mut out, person, dup_setup, false)?
+        let imp_items = isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "scenes"))[0], "items"))
+        assert imp_items.len() == 2 && imp_items[0].get_view("id").is_none() && isocast.proto.text(imp_items[1], "id", "") == "bg-2"
+        let dup_col = isocast.proto.parse_json(r##"{"collection":{"version":1,"name":"ImpCol","canvas":{"width":320,"height":180},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"live","items":[{"id":"","source":"bg"},{"source":"bg"}]}]},"switch":true}"##)?
+        let _ = import_documents(mut s, mut out, person, dup_col, false)?
+        let col_items = isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "scenes"))[0], "items"))
+        assert col_items.len() == 2 && col_items[0].get_view("id").is_none() && isocast.proto.text(col_items[1], "id", "") == "bg-2"
     }
 }

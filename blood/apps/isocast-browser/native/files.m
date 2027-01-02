@@ -33,57 +33,93 @@ static BOOL sameDirectory(int fd, const char *path) {
         a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
+static BOOL validCanonicalPath(const char *raw, size_t *lenOut) {
+    if (!raw || raw[0] != '/') return NO;
+    size_t rawLen = strlen(raw);
+    if (rawLen <= 1 || rawLen >= PATH_MAX || raw[rawLen - 1] == '/') return NO;
+    const char *cursor = raw + 1;
+    while (*cursor) {
+        const char *slash = strchr(cursor, '/');
+        size_t seg = slash ? (size_t)(slash - cursor) : strlen(cursor);
+        if (seg == 0 || (seg == 1 && cursor[0] == '.') || (seg == 2 && cursor[0] == '.' && cursor[1] == '.')) return NO;
+        if (!slash) break;
+        cursor = slash + 1;
+    }
+    if (lenOut) *lenOut = rawLen;
+    return YES;
+}
+
+static NSString *const kOfflineCSP =
+    @"default-src 'self' isocast-file://localhost 'unsafe-inline' data: blob:; "
+     "script-src 'self' isocast-file://localhost 'unsafe-inline' 'unsafe-eval' blob:; "
+     "style-src 'self' isocast-file://localhost 'unsafe-inline'; "
+     "img-src 'self' isocast-file://localhost data: blob:; "
+     "font-src 'self' isocast-file://localhost data: blob:; "
+     "media-src 'self' isocast-file://localhost data: blob:; "
+     "connect-src 'self' isocast-file://localhost data: blob:; "
+     "frame-src 'self' isocast-file://localhost; "
+     "child-src 'self' isocast-file://localhost blob:; "
+     "worker-src 'self' isocast-file://localhost blob:; "
+     "form-action 'none'; object-src 'none'; base-uri 'self'";
+
 @implementation LocalFiles {
     int _root;
+    BOOL _noNetwork;
     NSString *_only;
     NSMutableSet *_active;
     dispatch_queue_t _io;
     NSDictionary *_types;
 }
 
-- (instancetype)initWithPath:(NSString *)path suffix:(NSURLComponents *)url own:(BOOL)own {
+- (instancetype)initWithPath:(NSString *)path root:(NSString *)rootPath suffix:(NSURLComponents *)url own:(BOOL)own noNetwork:(BOOL)noNetwork {
     if (!(self = [super init])) return nil;
     _root = -1;
+    _noNetwork = noNetwork;
     if (!path.length || !path.isAbsolutePath || [path containsString:@"\0"]) return nil;
     const char *raw = path.fileSystemRepresentation;
-    if (!raw || raw[0] != '/') return nil;
-    size_t rawLen = strlen(raw);
-    if (rawLen <= 1 || rawLen >= PATH_MAX || raw[rawLen - 1] == '/') return nil;
-    // Open the supplied canonical directory and entry without following symlinks.
-    const char *cursor = raw + 1;
-    while (*cursor) {
-        const char *slash = strchr(cursor, '/');
-        size_t seg = slash ? (size_t)(slash - cursor) : strlen(cursor);
-        if (seg == 0 || (seg == 1 && cursor[0] == '.') || (seg == 2 && cursor[0] == '.' && cursor[1] == '.')) return nil;
-        if (!slash) break;
-        cursor = slash + 1;
-    }
-    const char *last = strrchr(raw, '/');
-    size_t dirLen = (last == raw) ? 1 : (size_t)(last - raw);
+    size_t rawLen = 0;
+    if (!validCanonicalPath(raw, &rawLen)) return nil;
     char dirPath[PATH_MAX];
-    memcpy(dirPath, raw, dirLen);
-    dirPath[dirLen] = '\0';
-    NSString *base = [NSFileManager.defaultManager stringWithFileSystemRepresentation:last + 1 length:strlen(last + 1)];
-    if (!base.length) return nil;
+    NSString *rel = nil;
+    if (rootPath.length > 0) {
+        if (own || !rootPath.isAbsolutePath || [rootPath containsString:@"\0"]) return nil;
+        const char *rraw = rootPath.fileSystemRepresentation;
+        size_t rlen = 0;
+        if (!validCanonicalPath(rraw, &rlen)) return nil;
+        if (rawLen <= rlen + 1 || memcmp(raw, rraw, rlen) != 0 || raw[rlen] != '/') return nil;
+        memcpy(dirPath, rraw, rlen);
+        dirPath[rlen] = '\0';
+        rel = [NSFileManager.defaultManager stringWithFileSystemRepresentation:raw + rlen + 1 length:rawLen - rlen - 1];
+    } else {
+        const char *last = strrchr(raw, '/');
+        size_t dirLen = (last == raw) ? 1 : (size_t)(last - raw);
+        memcpy(dirPath, raw, dirLen);
+        dirPath[dirLen] = '\0';
+        rel = [NSFileManager.defaultManager stringWithFileSystemRepresentation:last + 1 length:strlen(last + 1)];
+    }
+    if (!rel.length) return nil;
+    // Open the supplied canonical root directory and entry without following symlinks.
     _root = open(dirPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY);
     if (_root < 0) return nil;
     if (own) {
-        _only = base;
+        _only = rel;
     } else {
         struct passwd *pw = getpwuid(getuid());
         if (!pw || sameDirectory(_root, "/") || sameDirectory(_root, pw->pw_dir) ||
             sameDirectory(_root, NSHomeDirectory().fileSystemRepresentation)) return nil;
-        for (NSString *folder in @[@"Downloads", @"Desktop", @"Documents"]) {
-            if (sameDirectory(_root, [NSHomeDirectory() stringByAppendingPathComponent:folder].fileSystemRepresentation))
-                fprintf(stderr, "warning: local page can read sibling files; use a dedicated folder\n");
+        if (!rootPath.length) {
+            for (NSString *folder in @[@"Downloads", @"Desktop", @"Documents"]) {
+                if (sameDirectory(_root, [NSHomeDirectory() stringByAppendingPathComponent:folder].fileSystemRepresentation))
+                    fprintf(stderr, "warning: local page can read sibling files; use a dedicated folder\n");
+            }
         }
     }
     off_t size;
-    int fd = regular(_root, base, &size);
+    int fd = regular(_root, rel, &size);
     if (fd < 0) return nil;
     close(fd);
     NSURLComponents *entry = [NSURLComponents componentsWithString:@"isocast-file://localhost/"];
-    entry.path = [@"/" stringByAppendingString:base];
+    entry.path = [@"/" stringByAppendingString:rel];
     entry.percentEncodedQuery = url.percentEncodedQuery;
     entry.percentEncodedFragment = url.percentEncodedFragment;
     _entry = entry.URL;
@@ -146,6 +182,11 @@ static BOOL sameDirectory(int fd, const char *path) {
             @"Accept-Ranges": @"bytes",
             @"Content-Length": [NSString stringWithFormat:@"%lld", (long long)remaining],
         } mutableCopy];
+        if (self->_noNetwork) {
+            headers[@"Content-Security-Policy"] = kOfflineCSP;
+            headers[@"Referrer-Policy"] = @"no-referrer";
+            headers[@"X-Content-Type-Options"] = @"nosniff";
+        }
         if (status == 206) {
             headers[@"Content-Range"] = [NSString stringWithFormat:@"bytes %lld-%lld/%lld",
                 (long long)start, (long long)end, (long long)total];

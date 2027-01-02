@@ -187,7 +187,7 @@ static void web_retire(HANDLE job,HANDLE process,bool force) {
 
 static bool web_session(Web *p) {
     wchar_t path[4096],args[4352],environment[32768];
-    if (!executable(path) || !web_environment(environment,32768)) return false;
+    if ((p->options&12) || !executable(path) || !web_environment(environment,32768)) return false;
     int n=swprintf(args,4352,L"\"%ls\" --width %u --height %u --fps %u%ls%ls",path,
         p->w,p->h,p->fps,(p->options&1)?L" --audio":L"",(p->options&2)?L" --own":L"");
     if (n<0 || n>=4352) return false;

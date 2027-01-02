@@ -134,9 +134,9 @@ priv fn checked_needed_sources(setup: isocast.proto.Setup) -> std.BTreeSet<str> 
         let _ = ids.insert(id.clone())
     }
     for src in setup.sources {
+        if !source_is_audio_only(src.kind) || src.muted { continue }
         let row = source_row(setup, src.id)
-        if !isocast.proto.flag(row, "enabled", true) { continue }
-        if source_is_audio_only(src.kind) && !src.muted {
+        if isocast.proto.flag(row, "enabled", true) {
             let _ = ids.insert(src.id.clone())
         }
     }
@@ -147,13 +147,24 @@ priv fn checked_touched_sources(before: isocast.proto.Setup, after: isocast.prot
     let old_needed = checked_needed_sources(before)
     let new_needed = checked_needed_sources(after)
     let fps_changed = before.canvas.fps != after.canvas.fps
+    let before_idx = index_rows_by_id(before.raw, "sources")
+    let after_idx = index_rows_by_id(after.raw, "sources")
     let out: Vec<str> = []
     for src in after.sources {
-        let prev_row = source_row(before, src.id)
-        let next_row = source_row(after, src.id)
-        let changed = prev_row.is_null() || !isocast.proto.json_equal(prev_row, next_row)
+        let changed = if before_idx.get_cloned(src.id) is .Some(bi) &&
+            after_idx.get_cloned(src.id) is .Some(ai) &&
+            before.raw.get_view("sources") is .Some(bs) && bs is .List { items: brows } &&
+            after.raw.get_view("sources") is .Some(as_) && as_ is .List { items: arows } {
+            let pr = brows.get(bi)
+            let nr = arows.get(ai)
+            pr.is_null() || (pr != nr && !isocast.proto.json_equal(pr, nr))
+        } else { true }
         let newly_needed = new_needed.contains(src.id) && !old_needed.contains(src.id)
-        let reopened_by_fps = fps_changed && source_has_video(src, next_row) && src.kind != "test_pattern"
+        let reopened_by_fps = fps_changed && src.kind != "test_pattern" &&
+            (if after_idx.get_cloned(src.id) is .Some(ai) &&
+                after.raw.get_view("sources") is .Some(as_) && as_ is .List { items: arows } {
+                source_has_video(src, arows.get(ai))
+            } else { source_has_video(src, .Null) })
         if changed || newly_needed || reopened_by_fps {
             out.push(src.id.clone())
         }
@@ -161,13 +172,46 @@ priv fn checked_touched_sources(before: isocast.proto.Setup, after: isocast.prot
     out
 }
 
+// True only when an edit to a source recorded in the active take changes a
+// property that the engine applies only on the next take start (ISO encoder
+// settings, geometry, track list, or ISO audio channel count).
+priv fn checked_source_edit_deferred(before: isocast.proto.Setup, after: isocast.proto.Setup,
+    devices: std.json.Value, id: str, video_iso: bool) -> bool {
+    let .Some(prev) = (before.sources.find { src => src.id == id }) else { return false }
+    let .Some(next) = (after.sources.find { src => src.id == id }) else { return false }
+    let prev_row = source_row(before, id)
+    let next_row = source_row(after, id)
+    let prev_iso_in = isocast.control.iso_inputs(before).contains(id)
+    let next_iso_in = isocast.control.iso_inputs(after).contains(id)
+    if prev_iso_in != next_iso_in { return true }
+    if prev_iso_in && isocast.control.iso_source_channels(before, id, devices) != isocast.control.iso_source_channels(after, id, devices) {
+        return true
+    }
+    if !isocast.proto.json_equal(isocast.proto.get(isocast.proto.get(prev_row, "audio"), "iso"),
+        isocast.proto.get(isocast.proto.get(next_row, "audio"), "iso")) {
+        return true
+    }
+    if video_iso && (!isocast.control.audio_only(prev.kind) || !isocast.control.audio_only(next.kind)) {
+        if prev.width != next.width || prev.height != next.height { return true }
+        if isocast.proto.iso_source_bit_depth(before, id) != isocast.proto.iso_source_bit_depth(after, id) { return true }
+        if isocast.control.iso_tracks(before, prev) != isocast.control.iso_tracks(after, next) { return true }
+        if !isocast.proto.json_equal(isocast.proto.get(prev_row, "fps"), isocast.proto.get(next_row, "fps")) { return true }
+        if !isocast.proto.json_equal(isocast.proto.get(prev_row, "encoder"), isocast.proto.get(next_row, "encoder")) { return true }
+        if !isocast.proto.json_equal(isocast.proto.get(prev_row, "iso"), isocast.proto.get(next_row, "iso")) { return true }
+    }
+    false
+}
+
 priv fn scene_own_raw(row: std.json.Value) -> std.json.Value {
     isocast.proto.merge_patch(row, isocast.proto.object([("vertical", .Null), ("canvases", .Null)]))
 }
 
 priv fn scene_raw_by_id(setup: isocast.proto.Setup, id: str) -> std.json.Value {
-    for row in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
-        if isocast.proto.text(row, "id", "") == id { return row.clone() }
+    if setup.raw.get_view("scenes") is .Some(list) && list is .List { items: rows } {
+        for i in 0..rows.len() {
+            let row = rows.get(i)
+            if isocast.proto.text(row, "id", "") == id { return row.clone() }
+        }
     }
     .Null
 }
@@ -178,7 +222,7 @@ priv fn scene_video_refs(setup: isocast.proto.Setup, scene_id: str, canvas: str)
     if row.is_null() { return ids }
     let items = isocast.proto.get(row, "items")
     if !canvas.is_empty() {
-        let lay = snapshot_layout(row, canvas)
+        let lay = snapshot_layout(setup, row, canvas)
         if isocast.proto.get(lay, "items").is_array() { items = isocast.proto.get(lay, "items") }
     }
     let seen = std.BTreeSet.new<str>()
@@ -219,11 +263,18 @@ priv fn checked_changed_main_scenes(before: isocast.proto.Setup, after: isocast.
     if canvas_changed || kf_changed {
         return [sc.id.clone() for sc in after.scenes]
     }
+    let before_idx = index_rows_by_id(before.raw, "scenes")
+    let after_idx = index_rows_by_id(after.raw, "scenes")
     let changed = std.BTreeSet.new<str>()
     for sc in after.scenes {
-        let prev = scene_raw_by_id(before, sc.id)
-        let curr = scene_raw_by_id(after, sc.id)
-        let direct = prev.is_null() || !isocast.proto.json_equal(scene_own_raw(prev), scene_own_raw(curr))
+        let direct = if before_idx.get_cloned(sc.id) is .Some(bi) &&
+            after_idx.get_cloned(sc.id) is .Some(ai) &&
+            before.raw.get_view("scenes") is .Some(bs) && bs is .List { items: brows } &&
+            after.raw.get_view("scenes") is .Some(as_) && as_ is .List { items: arows } {
+            let prev = brows.get(bi)
+            let curr = arows.get(ai)
+            prev.is_null() || (prev != curr && !isocast.proto.json_equal(scene_own_raw(prev), scene_own_raw(curr)))
+        } else { true }
         let uses_touched = false
         if !direct && !touched.is_empty() {
             let refs = scene_video_refs(after, sc.id, "")
@@ -237,10 +288,12 @@ priv fn checked_changed_main_scenes(before: isocast.proto.Setup, after: isocast.
         let before_n = changed.len()
         for sc in after.scenes {
             if changed.contains(sc.id) { continue }
-            let row = scene_raw_by_id(after, sc.id)
-            if raw_items_nest_any(isocast.proto.items(isocast.proto.get(row, "items")), changed, 0) {
-                let _ = changed.insert(sc.id.clone())
-            }
+            let nests = if after_idx.get_cloned(sc.id) is .Some(ai) &&
+                after.raw.get_view("scenes") is .Some(as_) && as_ is .List { items: arows } &&
+                arows.get(ai).get_view("items") is .Some(its) {
+                raw_items_nest_any(isocast.proto.items(its), changed, 0)
+            } else { false }
+            if nests { let _ = changed.insert(sc.id.clone()) }
         }
         if changed.len() == before_n { break }
     }
@@ -258,10 +311,10 @@ priv fn checked_changed_pictures(before: isocast.proto.Setup, after: isocast.pro
         let c_changed = old_c.is_null() || !isocast.proto.json_equal(old_c, new_c)
         for sc in after.scenes {
             let curr = scene_raw_by_id(after, sc.id)
-            let new_lay = snapshot_layout(curr, c.id)
+            let new_lay = snapshot_layout(after, curr, c.id)
             if !new_lay.is_object() { continue }
             let prev = scene_raw_by_id(before, sc.id)
-            let old_lay = if prev.is_null() { std.json.Value.Null } else { snapshot_layout(prev, c.id) }
+            let old_lay = if prev.is_null() { std.json.Value.Null } else { snapshot_layout(before, prev, c.id) }
             let direct = c_changed || old_lay.is_null() || !isocast.proto.json_equal(old_lay, new_lay)
             let uses_touched = false
             if !direct && !touched.is_empty() {
@@ -583,14 +636,14 @@ priv fn compute_look_notes(
         let items = if canvas.is_empty() {
             isocast.proto.items(isocast.proto.get(row, "items"))
         } else {
-            let lay = snapshot_layout(row, canvas)
+            let lay = snapshot_layout(after, row, canvas)
             isocast.proto.items(isocast.proto.get(lay, "items"))
         }
         let prev_row = scene_raw_by_id(before, sid)
         let prev_items = if prev_row.is_null() { [] } else if canvas.is_empty() {
             isocast.proto.items(isocast.proto.get(prev_row, "items"))
         } else {
-            isocast.proto.items(isocast.proto.get(snapshot_layout(prev_row, canvas), "items"))
+            isocast.proto.items(isocast.proto.get(snapshot_layout(before, prev_row, canvas), "items"))
         }
         let (cw, ch) = canvas_dims_for(after, canvas)
         let cwf = std.num.max(1u32, cw).to_f64()
@@ -818,8 +871,14 @@ priv fn start_apply_checked(
     if patch.is_null() == full.is_null() {
         fail isocast.proto.invalid("give either `setup` (a whole setup) or `patch` (a JSON merge patch), not both or neither")
     }
+    if full.is_null() {
+        let miss = isocast.proto.missing_removals_limit(s.ctl.setup.raw, patch, 1)
+        if !miss.is_empty() { fail isocast.proto.invalid(miss[0].message) }
+    }
     let doc = if full.is_null() {
         let patched = isocast.proto.setup_patch(s.ctl.setup.raw, patch)
+        let key_errs = isocast.proto.check_unique_keys_doc(patched)
+        if !key_errs.is_empty() { fail isocast.proto.invalid(key_errs[0].message) }
         if patch.get_view("hotkeys") is .Some(v) && v.is_null() {
             assigned(patched, "hotkeys", isocast.proto.object([]))
         } else { patched }
@@ -890,10 +949,13 @@ priv fn start_apply_checked(
     for id in touched {
         if !needed.contains(id) { continue }
         let had_before = before_setup.sources.any { src => src.id == id }
-        let pinned_iso = had_before && s.ctl.session is .Some(sess) &&
-            (sess.manifest.files.any { f => f.source == id || (f.audio.any { a => a.source == id }) })
-        if pinned_iso {
-            notes.push("source \"$id\" is pinned by the active recording; change saved and takes effect when the recording stops")
+        let (pinned_iso, video_iso) = if had_before && s.ctl.session is .Some(sess) {
+            let vid = sess.manifest.files.any { f => f.source == id }
+            let aud = sess.manifest.files.any { f => f.audio.any { a => a.source == id } }
+            (vid || aud, vid)
+        } else { (false, false) }
+        if pinned_iso && checked_source_edit_deferred(before_setup, new_setup, s.ctl.snapshot.devices, id, video_iso) {
+            notes.push("source \"$id\" is pinned by the active recording; ISO setting changes are saved and take effect when the recording stops")
         } else {
             wait_ids.push(id.clone())
         }
@@ -1147,7 +1209,7 @@ priv fn fail_apply_checked_save(mut s: Server, client: u64, revision: u64) {
             if checked_client_alive(s, job) {
                 let req_id = std.json.Value.parse(job.req_id_json) ?? .Null
                 let err = isocast.proto.invalid("setup: applied in memory but not fully saved; retrying, check file permissions and free space")
-                queue(mut s, job.client, finalize_reply_error(s, is_client_restricted(s, job.client), req_id, err))
+                queue_rpc_reply(mut s, job.client, "apply_checked", finalize_reply_error(s, is_client_restricted(s, job.client), req_id, err))
             }
             return
         }
@@ -1313,7 +1375,7 @@ priv fn finalize_checked_job(mut s: Server, job: ApplyCheckedJob, sheet: Option<
     let restricted = match deferred_authorize(s, job.client, "apply_checked", .Null, false) {
         .Dead => return,
         .Denied(err) => {
-            queue(mut s, job.client, finalize_reply_error(s, true, req_id, err))
+            queue_rpc_reply(mut s, job.client, "apply_checked", finalize_reply_error(s, true, req_id, err))
             return
         },
         .Allowed { restricted } => restricted,
@@ -1387,7 +1449,7 @@ priv fn finalize_checked_job(mut s: Server, job: ApplyCheckedJob, sheet: Option<
             encoded = finalize_reply_result(restricted, req_id, trimmed)
         }
     }
-    queue(mut s, job.client, encoded)
+    queue_rpc_reply(mut s, job.client, "apply_checked", encoded)
     if sent_sheet && !is_ws {
         if (s.clients.find_index { c => c.fd == job.client && c.snap_peer == job.peer }) is .Some(ci) {
             if !s.clients[ci].drop && !s.clients[ci].out.is_empty() {
@@ -2064,4 +2126,16 @@ test "apply_checked bounds render and compose waits, enforces snap caps, and kee
         let ok_lv = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
         assert ok_lv.contains("\"mic\"") && ok_lv.contains("\"program\"")
     }
+}
+
+test "apply_checked marks only deferred ISO source edits as pinned during recording" {
+    let base = isocast.proto.parse_setup(r##"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"cam","kind":"color","color":"#0000ff","width":320,"height":180},{"id":"mic","kind":"microphone","channels":[1],"audio":{"leave_out_of_vod":true,"gain_db":0}}],"scenes":[{"id":"live","items":[{"source":"cam"}]}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"},"audio":["mic"]},"iso":{"enabled":true,"sources":["cam"],"audio":["mic"]}}}"##)?
+    let live_audio = isocast.proto.parse_setup(r##"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"cam","kind":"color","color":"#ff0000","width":320,"height":180},{"id":"mic","kind":"microphone","channels":[1],"audio":{"leave_out_of_vod":false,"gain_db":-6,"muted":true}}],"scenes":[{"id":"live","items":[{"source":"cam"}]}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"},"audio":["mic"]},"iso":{"enabled":true,"sources":["cam"],"audio":["mic"]}}}"##)?
+    assert !checked_source_edit_deferred(base, live_audio, .Null, "mic", false)
+    assert !checked_source_edit_deferred(base, live_audio, .Null, "cam", true)
+
+    let ch_change = isocast.proto.parse_setup(r##"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":20},"sources":[{"id":"cam","kind":"color","color":"#0000ff","width":640,"height":360},{"id":"mic","kind":"microphone","channels":[1,2],"audio":{"leave_out_of_vod":true,"gain_db":0}}],"scenes":[{"id":"live","items":[{"source":"cam"}]}],"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"},"audio":["mic"]},"iso":{"enabled":true,"sources":["cam"],"audio":["mic"]}}}"##)?
+    assert checked_source_edit_deferred(base, ch_change, .Null, "mic", false)
+    assert checked_source_edit_deferred(base, ch_change, .Null, "cam", true)
+    assert !checked_source_edit_deferred(base, ch_change, .Null, "cam", false)
 }

@@ -256,7 +256,7 @@ priv fn viewer_links(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transpo
             .Dead => { let _ = s.net.viewers.swap_remove(k) ?? continue; continue },
             .Denied(err) => {
                 let _ = s.net.viewers.swap_remove(k) ?? continue
-                queue(mut s, fd, finalize_reply_error(s, true, req.id, err))
+                queue_rpc_reply(mut s, fd, req.method, finalize_reply_error(s, true, req.id, err))
                 continue
             },
             .Allowed { restricted } => restricted,
@@ -268,10 +268,10 @@ priv fn viewer_links(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transpo
             start_viewer(mut s, mut io, mut slots, req, peer, src)?
         }
         match answer {
-            .Ok(value) => queue(mut s, fd, finalize_reply_result(restricted, req.id, value)),
+            .Ok(value) => queue_rpc_reply(mut s, fd, req.method, finalize_reply_result(restricted, req.id, value)),
             .Err(e) => {
                 let _ = s.net.viewers.swap_remove(k) ?? continue
-                queue(mut s, fd, finalize_reply_error(s, restricted, req.id, e))
+                queue_rpc_reply(mut s, fd, req.method, finalize_reply_error(s, restricted, req.id, e))
             },
         }
     }
@@ -410,9 +410,17 @@ priv fn viewers(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, 
         let alive = !s.ctl.shutdown_requested && whip_alive(s, v)
         if v.ingress.is_none() && !(s.net.viewers.any { link => link.fd == v.owner && !link.closing }) { alive = false }
 
+        let paused = ingest_decode_paused(s)
         if v.ingress.take() is .Some(rx) {
             let i = rx.assembly.stream.to_u64()
             if i != 0 && rx.binding != s.ingress.bindings[i] { alive = false }
+            let epoch_changed = rx.assembly.epoch != s.demand.receive[i]
+            let resumed = rx.media_clock.paused && !paused
+            if paused {
+                rx.pli_pending = false
+            } else if (epoch_changed || resumed) && rx.v_init && rx.video > 0 {
+                rx.pli_pending = true
+            }
             receive_epoch(mut rx.assembly, s.demand.receive[i])
             rx.own_audio = ingest_source_own_audio(s.ctl.setup, rx.binding.source_id)
             v.ingress = .Some(rx)
@@ -424,7 +432,15 @@ priv fn viewers(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, 
             failed = true
         }
         if alive && !failed && v.ingress.take() is .Some(rx) {
-            whip_report_health(mut s.ingest_x, v, mut rx, micros()/1000)
+            let now_ms = micros() / 1000
+            if rx.pli_pending && !paused && v.ready && now_ms >= v.last_key.saturating_add(250) &&
+                v.peer is .Some(peer) && t.crypto is .Some(session) {
+                if whip_request_keyframe(session, mut io, v, rx, peer) {
+                    v.last_key = now_ms
+                    rx.pli_pending = false
+                }
+            }
+            whip_report_health(mut s.ingest_x, v, mut rx, now_ms, paused)
             v.ingress = .Some(rx)
         }
         t.viewer = .Some(v)
@@ -435,13 +451,13 @@ priv fn viewers(mut s: Server, mut io: reactor.Loop, mut slots: Vec<Transport>, 
         let id = req.client_id
         let restricted = match deferred_authorize(s, id, req.method, req.params, false) {
             .Dead => continue,
-            .Denied(err) => { queue(mut s, id, finalize_reply_error(s, true, req.id, err)); continue },
+            .Denied(err) => { queue_rpc_reply(mut s, id, req.method, finalize_reply_error(s, true, req.id, err)); continue },
             .Allowed { restricted } => restricted,
         }
         match try rtc_rpc(mut s, mut io, mut slots, routes, req) {
             .Ok(.None) => {},
-            .Ok(.Some(value)) => queue(mut s, id, finalize_reply_result(restricted, req.id, value)),
-            .Err(e) => queue(mut s, id, finalize_reply_error(s, restricted, req.id, e)),
+            .Ok(.Some(value)) => queue_rpc_reply(mut s, id, req.method, finalize_reply_result(restricted, req.id, value)),
+            .Err(e) => queue_rpc_reply(mut s, id, req.method, finalize_reply_error(s, restricted, req.id, e)),
         }
     }
 }

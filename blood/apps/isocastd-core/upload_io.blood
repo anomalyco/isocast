@@ -13,7 +13,10 @@ priv struct UploadJob {
 
 priv enum AdvisorJob {
     Upload(UploadJob),
-    Optimize { serial: u64, folder: str, setup: str },
+    Optimize {
+        serial: u64, folder: str, setup: str, devices_json: str,
+        live_sizes: Vec<(str, u32, u32)>, machine_key: str, memory_path: str,
+    },
 }
 
 priv fn discard_job(move work: AdvisorJob) {
@@ -21,8 +24,7 @@ priv fn discard_job(move work: AdvisorJob) {
     job.key.zeroize()
 }
 
-@derive(Copy)
-priv struct Diagnostic { disk: (u64, f64), encoders: Probe }
+priv struct Diagnostic { tuning_json: str }
 
 priv enum AdvisorAnswer {
     Measured(isocast.advisor.UploadSample), Transport(str),
@@ -56,17 +58,19 @@ priv fn release_uploads(move bus: UploadBus) {
 // Keep both operations off the reactor. The encoder and live media paths
 // share bank numbers: advertise ownership before rechecking cancellation,
 // and release it only after Worker.media has disposed of every session.
-priv fn test_optimization(bus: UploadBus, cfg: Settings, serial: u64, folder: str, doc: str)
+priv fn test_optimization(bus: UploadBus, cfg: Settings, serial: u64, folder: str, doc: str,
+    devices_json: str, live_list: Vec<(str, u32, u32)>, machine_key: str, memory_path: str)
     -> Diagnostic needs { Host, mediaio.Storage, std.sys.Fs, Worker } fails { isocast.proto.RpcError } {
     let setup = isocast.proto.parse_setup(doc)?
-    let disk = measure_disk(folder)?
-    bus.probe.halt.store(false, .Release)
+    let devices = if devices_json.is_empty() { std.json.Value.Null } else { std.json.Value.parse(devices_json) ?? .Null }
+    let live = std.BTreeMap.new<str, (u32, u32)>()
+    for (id, w, h) in live_list { let _ = live.insert(id.clone(), (w, h)) }
+    bus.probe.halt.store(false, .SeqCst)
     bus.encoding.store(true, .SeqCst)
     defer bus.encoding.store(false, .SeqCst)
-    if bus.active.load(.SeqCst) != serial { fail wrong_state("optimize: cancelled") }
-    Worker.media(bus.probe, cfg, setup, 0) catch { e => fail unavailable(e.message) }
-    let .Ok(encoders) = bus.probe.probe.try_recv() else { fail unavailable("tune: no measurements returned") }
-    Diagnostic { disk, encoders }
+    if bus.active.load(.SeqCst) != serial { fail wrong_state("the encoder benchmark was stopped") }
+    let tuning = run_tune_on_bridge(bus.probe, cfg, setup, folder, devices, live, machine_key, memory_path)?
+    Diagnostic { tuning_json: tuning.encode() }
 }
 
 priv fn upload_worker(bus: UploadBus, settings: Settings, anchor: Option<str>)
@@ -84,16 +88,18 @@ priv fn upload_worker(bus: UploadBus, settings: Settings, anchor: Option<str>)
                 }
                 UploadReply { serial: job.serial, answer }
             },
-            .Optimize { serial, folder, setup } => {
+            .Optimize { serial, folder, setup, devices_json, live_sizes, machine_key, memory_path } => {
                 if bus.active.load(.Acquire) != serial { continue }
-                let answer = match try test_optimization(bus, cfg, serial, folder, setup) {
+                let answer = match try test_optimization(bus, cfg, serial, folder, setup, devices_json, live_sizes, machine_key, memory_path) {
                     .Ok(sample) => AdvisorAnswer.Tested(sample),
                     .Err(e) => AdvisorAnswer.Refused(e),
                 }
                 UploadReply { serial, answer }
             },
         }
-        let _ = bus.done.try_send(reply)
+        if bus.active.load(.SeqCst) == reply.serial {
+            let _ = bus.done.try_send(reply)
+        }
         reactor.Reactor.signal(bus.probe.wake) ?? ()
     }
 }

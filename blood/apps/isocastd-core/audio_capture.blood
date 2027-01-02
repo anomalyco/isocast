@@ -768,6 +768,52 @@ test "system_audio.exclude, Windows apps, Linux default mic (S5), channels and i
     assert lin_fb.uid == "" && lin_fb.stereo && lin_fb.first_channel == 0 && lin_fb.right_channel() == 1
     let lin_fb_nc = audio_device(SoundPort { id: "m", kind: "microphone", query: "default", first: 0, second: 2, channels: 2 }, "linux", lin_nodef)?
     assert lin_fb_nc.uid == "" && lin_fb_nc.stereo && lin_fb_nc.first_channel == 0 && lin_fb_nc.right_channel() == 2
+    // Bare PipeWire node.name selectors (Rust 0.0.19 setups and pactl names) match source:/sink:/monitor: UIDs.
+    let pw_named: Vec<audiograph.Device> = [
+        audiograph.Device { uid: "source:isocast_mic", name: "IsocastVirtualMic", input: true, channels: 2, sample_rate: 48000,
+            is_default: true, transport: 0, is_bluetooth_hfp: false },
+        audiograph.Device { uid: "sink:isocast_desktop", name: "IsocastDesktop", input: false, channels: 2, sample_rate: 48000,
+            is_default: true, transport: 0, is_bluetooth_hfp: false },
+        audiograph.Device { uid: "monitor:isocast_desktop", name: "IsocastDesktop", input: true, channels: 2, sample_rate: 48000,
+            is_default: true, transport: 0, is_bluetooth_hfp: false },
+    ]
+    assert audio_device(SoundPort { id: "m", kind: "microphone", query: "isocast_mic" }, "linux", pw_named)?.uid == "source:isocast_mic"
+    assert audio_device(SoundPort { id: "o", kind: "output", query: "isocast_desktop" }, "linux", pw_named)?.uid == "sink:isocast_desktop"
+    assert audio_device(SoundPort { id: "s", kind: "system_audio", query: "isocast_desktop" }, "linux", pw_named)?.uid == "monitor:isocast_desktop"
+    let pw_setup = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"m","kind":"microphone","device":"isocast_mic"}],"scenes":[{"id":"main","items":[]}]}"#)?
+    let pw_warn: Option<str> = .None
+    let (pw_open, _) = audio_device_with(SoundPort { id: "m", kind: "microphone", query: "isocast_mic" }, "linux", pw_named, "", pw_setup, [], mut pw_warn)?
+    assert pw_open.uid == "source:isocast_mic" && pw_warn.is_none()
+    // Legacy source:-prefixed selector still resolves on Linux, and inventory_for strips source:/sink: on Linux only.
+    let (pw_pref, _) = audio_device_with(SoundPort { id: "m", kind: "microphone", query: "source:isocast_mic" }, "linux", pw_named, "", pw_setup, [], mut pw_warn)?
+    assert pw_pref.uid == "source:isocast_mic"
+    let lin_inv = inventory_for("linux", [], pw_named.clone())
+    assert isocast.proto.text(isocast.proto.items(isocast.proto.get(lin_inv, "microphones"))[0], "id", "") == "isocast_mic"
+    assert isocast.proto.text(isocast.proto.items(isocast.proto.get(lin_inv, "audio_outputs"))[0], "id", "") == "isocast_desktop"
+    let mac_inv = inventory_for("macos", [], pw_named.clone())
+    assert isocast.proto.text(isocast.proto.items(isocast.proto.get(mac_inv, "microphones"))[0], "id", "") == "source:isocast_mic"
+    // A node literally named "source:foo" (UID "source:source:foo") keeps exact-UID precedence over "foo" (UID "source:foo").
+    let pw_lit: Vec<audiograph.Device> = [
+        audiograph.Device { uid: "source:source:foo", name: "Literal", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false },
+        audiograph.Device { uid: "source:foo", name: "Plain", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false },
+    ]
+    let (lit_open, _) = audio_device_with(SoundPort { id: "m", kind: "microphone", query: "source:foo" }, "linux", pw_lit, "", pw_setup, [], mut pw_warn)?
+    assert lit_open.uid == "source:source:foo"
+    assert audio_device(SoundPort { id: "m", kind: "microphone", query: "source:foo" }, "linux", pw_lit)?.uid == "source:foo"
+    // Multi-mic fallback must not steal an identical-name mic already assigned via bare node.name.
+    let two_mics: Vec<audiograph.Device> = [
+        audiograph.Device { uid: "source:alsa_input.usb-1", name: "USB Mic", input: true, channels: 1, sample_rate: 48000,
+            is_default: true, transport: 0, is_bluetooth_hfp: false },
+        audiograph.Device { uid: "source:alsa_input.usb-2", name: "USB Mic", input: true, channels: 1, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false },
+    ]
+    let two_setup = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic_a","kind":"microphone","device":"alsa_input.usb-1"},{"id":"mic_b","kind":"microphone","device":"alsa_input.usb-old","device_name":"USB Mic"}],"scenes":[{"id":"main","items":[]}]}"#)?
+    let (mb_open, mb_warn) = audio_device_with(SoundPort { id: "mic_b", kind: "microphone", query: "alsa_input.usb-old", device_name: "USB Mic" }, "linux", two_mics, "", two_setup, [], mut pw_warn)?
+    assert mb_open.uid == "source:alsa_input.usb-2" && mb_warn.is_some()
+    let (mb_claimed, _) = audio_device_with(SoundPort { id: "mic_b", kind: "microphone", query: "alsa_input.usb-old", device_name: "USB Mic" }, "linux", two_mics, "", pw_setup, ["source:alsa_input.usb-1"], mut pw_warn)?
+    assert mb_claimed.uid == "source:alsa_input.usb-2"
 
     // Non-consecutive and reversed mic channels [1, 3] and [4, 2] work end-to-end on a 4ch device.
     let nc = audio_device(SoundPort { id: "m", kind: "microphone", query: "mic-4ch", first: 0, second: 2, channels: 2 }, "windows", win_devs)?

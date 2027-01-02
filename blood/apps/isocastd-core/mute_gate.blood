@@ -9,16 +9,43 @@ priv const MUTE_START_ALL: i64 = -4611686018427387904i64
 priv const MUTE_SAMPLE_TICKS: i64 = 2940i64
 priv const MUTE_FADE_SAMPLES: i64 = 128i64
 priv const MUTE_FADE_TICKS: i64 = MUTE_FADE_SAMPLES * MUTE_SAMPLE_TICKS
-// Unlocked device ASRC centers input 96 output frames earlier with a 128-tap
-// FIR and up to 8 device frames of DLL error (at 44.1 kHz, up to 175 output
-// frames total), plus the 64-frame ingest re-anchor tolerance.
-priv const MUTE_ASRC_HEAD_SAMPLES: i64 = 64i64
-priv const MUTE_ASRC_TAIL_SAMPLES: i64 = 256i64
-priv const MUTE_ASRC_HEAD_TICKS: i64 = MUTE_ASRC_HEAD_SAMPLES * MUTE_SAMPLE_TICKS
-priv const MUTE_ASRC_TAIL_TICKS: i64 = MUTE_ASRC_TAIL_SAMPLES * MUTE_SAMPLE_TICKS
+// Rate-aware read-time mute pads (in 48 kHz output frames) for unlocked device
+// ASRC (8..=768 kHz). After audio_extra_delay_frames, the impulse center sits
+// at +96 output frames; the 128-tap FIR (+/-64) and inner DLL clamp (+/-8) span
+// 72 decimated input samples either side, plus 31*(dec-1) raw input samples for
+// the 63-tap half-band decimator stages above 96 kHz, plus the 96-frame (2 ms)
+// ingest re-anchor tolerance. Unknown rates fail closed to AUDIO_MIN_RATE.
+priv fn mute_asrc_pad_samples(rate: u32) -> (i64, i64) {
+    let r = if rate < AUDIO_MIN_RATE || rate > AUDIO_MAX_RATE { AUDIO_MIN_RATE } else { rate }
+    let dec = audio_decimate_factor(r).to_u64()
+    let half_raw = 72u64 * dec + 31u64 * (dec - 1)
+    let num = half_raw * 48000u64 * 1000u64
+    let den = r.to_u64() * 999u64
+    let spread = ((num + den - 1) / den).to_i64() + 8i64
+    let head = std.num.max(AUDIO_CLOCK_JUMP_FRAMES, spread - 96i64 + AUDIO_CLOCK_JUMP_FRAMES)
+    let tail = 96i64 + spread + AUDIO_CLOCK_JUMP_FRAMES
+    (head, tail)
+}
+
+priv fn mute_asrc_pad_ticks(rate: u32) -> (i64, i64) {
+    let (h, t) = mute_asrc_pad_samples(rate)
+    (h * MUTE_SAMPLE_TICKS, t * MUTE_SAMPLE_TICKS)
+}
+
+priv fn mute_port_rate(ports: Vec<Endpoint>, name: str) -> u32 {
+    for p in ports {
+        if p.spec.id != name { continue }
+        if p.pcm is .Some(pair) { return pair.program.rate }
+        // Detached endpoints keep a stale p.rate; fail closed to AUDIO_MIN_RATE.
+        return 0u32
+    }
+    0u32
+}
 priv const MUTE_BROWSER_MAX_LAG_SAMPLES: i64 = 12000i64
 priv const MUTE_BROWSER_HISTORY_SAMPLES: i64 = 48000i64 * 12i64
 priv const MUTE_SRT_MARGIN_TICKS: i64 = 141120000i64 / 2i64
+// Covers the 0..4000 ms SRT receive latency buffer plus presentation margin.
+priv const MUTE_SRT_LATENCY_TICKS: i64 = 5i64 * 141120000i64
 priv const MUTE_WEB_LAG_OP: u32 = 7u32
 priv const MUTE_KEEP_TICKS: i64 = 30i64 * 141120000i64
 priv const MUTE_MAX_SPANS: u64 = 256u64
@@ -821,10 +848,15 @@ priv fn mute_record_wasm_offsets(bus: WasmBus, m: Mixer, d: Demand) {
 priv fn mute_wasm_pads(v: Voice) -> (i64, i64) {
     if v.external < 32 {
         (0i64, MUTE_BROWSER_MAX_LAG_SAMPLES * MUTE_SAMPLE_TICKS)
+    } else if v.external == 32 {
+        (MUTE_SRT_MARGIN_TICKS, MUTE_SRT_LATENCY_TICKS)
     } else if v.external < EXT_NONE {
         (MUTE_SRT_MARGIN_TICKS, MUTE_SRT_MARGIN_TICKS)
     } else {
-        (MUTE_ASRC_HEAD_TICKS, MUTE_ASRC_TAIL_TICKS)
+        // Always use the widest supported ASRC pads (8 kHz) so mid-stream rate
+        // changes or stale per-mixer input_rate cannot leave muted FIR tails in
+        // submitted or cached Wasm output.
+        mute_asrc_pad_ticks(AUDIO_MIN_RATE)
     }
 }
 
@@ -1039,7 +1071,7 @@ priv fn mute_gate_public_block(g: MuteGate, v: Voice, ctl: Sound, origin: u64, t
         }
         let raw_lo = std.bytes.load_u64_be(buf, 0)
         let raw_hi = std.bytes.load_u64_be(buf, 8)
-        if raw_lo > 9223372036854775807u64 || raw_hi > 9223372036854775807u64 || raw_hi < raw_lo {
+        if raw_lo == 0 || raw_hi == 0 || raw_lo > 9223372036854775807u64 || raw_hi > 9223372036854775807u64 || raw_hi < raw_lo {
             block = audiograph.Block.silence()
             return
         }
@@ -1048,8 +1080,9 @@ priv fn mute_gate_public_block(g: MuteGate, v: Voice, ctl: Sound, origin: u64, t
             return
         }
     } else {
-        head_pad = MUTE_ASRC_HEAD_TICKS
-        tail_pad = MUTE_ASRC_TAIL_TICKS
+        let (hp, tp) = mute_asrc_pad_ticks(v.input_rate)
+        head_pad = hp
+        tail_pad = tp
     }
     let t0 = g.timeline.origin.saturating_add(pos.saturating_mul(MUTE_SAMPLE_TICKS))
     let t1 = t0.saturating_add(MUTE_SAMPLE_TICKS * 127)
@@ -1656,36 +1689,105 @@ test "read-time mute gate covers ASRC FIR delay for late-published mute interval
         b.mutes.data.with { mut cur => cur = tl.clone() }
         let _ = b.mutes.rev.fetch_add(1u64, .Release)
 
-        for rate in [48000u32, 44100u32] {
+        // Sanity-check rate-aware pad bounds (including fail-closed unknown rate).
+        let (h0, t0) = mute_asrc_pad_samples(0)
+        let (h8, t8) = mute_asrc_pad_samples(8000)
+        let (h16, t16) = mute_asrc_pad_samples(16000)
+        let (h24, t24) = mute_asrc_pad_samples(24000)
+        let (h32, t32) = mute_asrc_pad_samples(32000)
+        let (h48, t48) = mute_asrc_pad_samples(48000)
+        assert h0 == h8 && t0 == t8 && h8 >= 433 && t8 >= 625
+        assert h16 >= 217 && t16 >= 409 && h24 >= 145 && t24 >= 337 && h32 >= 109 && t32 >= 301
+        assert h48 == AUDIO_CLOCK_JUMP_FRAMES && t48 >= 265 && t48 < 284
+        let (wh, wt) = mute_wasm_pads(Voice { live: true, external: EXT_NONE, input_rate: 96000 })
+        assert wh == h8 * MUTE_SAMPLE_TICKS && wt == t8 * MUTE_SAMPLE_TICKS
+        let detached = Vec.new_linear<Endpoint>()
+        defer close_audio(move detached)
+        detached.push_linear(Endpoint { spec: SoundPort { id: "mic", kind: "microphone", query: "" }, rate: 96000 })
+        assert mute_port_rate(detached, "mic") == 0u32
+
+        for rate in [48000u32, 44100u32, 32000u32, 24000u32, 16000u32, 8000u32] {
+            // Test both aligned (0) and worst-case late-placed (-90-frame PTS shift,
+            // just inside the 96-frame re-anchor tolerance) ungated impulses.
+            for shift_frames in [0i64, -90i64] {
+                let ports = Vec.new_linear<Endpoint>()
+                defer close_audio(move ports)
+                let pair = input_pair(rate, 1, 32768, false)?
+                let step = mediatime.TICKS_PER_SEC.to_i64() / rate.to_i64()
+                let shift_ticks = shift_frames * MUTE_SAMPLE_TICKS
+                // Anchor block 0 at origin + 90 frames when testing shift = -90 so
+                // subsequent blocks sit 90 frames later in history than their PTS.
+                let anchor_off = -shift_ticks
+                let last_dev = (unmute_tick - origin - 1) / step
+                let blocks = ((rate.to_i64() / 5) / 128) + 4
+                for q in 0i64..blocks {
+                    let first_dev = q * 128
+                    let blk = audiograph.Block.silence()
+                    if last_dev >= first_dev && last_dev < first_dev + 128 {
+                        let idx = (last_dev - first_dev).to_u64()
+                        blk.samples[idx] = 1.0f32
+                        blk.samples[128 + idx] = 1.0f32
+                    }
+                    let pts = origin + first_dev * step + (if q == 0 { anchor_off } else { 0i64 })
+                    capture_block(mut pair, audiograph.TimedBlock { pts, audio: blk }, origin, 0, false)?
+                }
+                // Confirm the ungated ASRC history actually smeared the impulse past unmute_sample.
+                let raw_peak = 0.0f32
+                for off in [0i64, 128i64] {
+                    let raw_after = history_block(pair.program, unmute_sample + off)
+                    for s in raw_after.samples { if s.abs() > raw_peak { raw_peak = s.abs() } }
+                }
+                assert raw_peak > 0.5f32
+
+                let ep = Endpoint { spec: SoundPort { id: "mic", kind: "microphone", query: "" }, pcm: .Some(pair), state: 1 }
+                ports.push_linear(move ep)
+                let d = Demand { epoch: 1 }
+                sound_controls(mut d, isocast.control.Controller.new(setup), [])
+                let m = mixer(setup, [], 0)?
+                mute_gate_sync(b, mut m, d)
+                for q in 24u64..48 {
+                    m.cursor = q * 128
+                    source_blocks(mut m, d, ports, true, false, false)?
+                    let out = mix_block(b, mut m, 0, d, 0)
+                    for s in out.samples { assert s == 0.0f32 }
+                }
+            }
+        }
+
+        // Also check head-side (pre-mute) FIR smear at 16 and 24 kHz when audio is
+        // placed 90 frames earlier in history than its PTS (err_frames = +90).
+        let mute_sample = 4096i64
+        let mute_tick = origin + mute_sample * MUTE_SAMPLE_TICKS
+        let tl_head = MuteTimeline { origin, has_origin: true }
+        record_mute_timeline(mut tl_head, setup, [], origin)
+        record_mute_timeline(mut tl_head, setup, [("mic", true)], mute_tick)
+        b.mutes.data.with { mut cur => cur = tl_head.clone() }
+        let _ = b.mutes.rev.fetch_add(1u64, .Release)
+        for rate in [24000u32, 16000u32] {
             let ports = Vec.new_linear<Endpoint>()
             defer close_audio(move ports)
             let pair = input_pair(rate, 1, 32768, false)?
             let step = mediatime.TICKS_PER_SEC.to_i64() / rate.to_i64()
-            // Inject an ungated unit impulse at the last device sample strictly before unmute_tick.
-            let last_dev = (unmute_tick - origin - 1) / step
-            for q in 0i64..64 {
+            let first_muted_dev = (mute_tick - origin + step - 1) / step
+            let blocks = ((rate.to_i64() / 5) / 128) + 4
+            for q in 0i64..blocks {
                 let first_dev = q * 128
                 let blk = audiograph.Block.silence()
-                if last_dev >= first_dev && last_dev < first_dev + 128 {
-                    let idx = (last_dev - first_dev).to_u64()
+                if first_muted_dev >= first_dev && first_muted_dev < first_dev + 128 {
+                    let idx = (first_muted_dev - first_dev).to_u64()
                     blk.samples[idx] = 1.0f32
                     blk.samples[128 + idx] = 1.0f32
                 }
-                capture_block(mut pair, audiograph.TimedBlock { pts: origin + first_dev * step, audio: blk }, origin, 0, false)?
+                let pts = origin + first_dev * step - (if q == 0 { 90i64 * MUTE_SAMPLE_TICKS } else { 0i64 })
+                capture_block(mut pair, audiograph.TimedBlock { pts, audio: blk }, origin, 0, false)?
             }
-            // Confirm the ungated ASRC history actually smeared the impulse past unmute_sample.
-            let raw_after = history_block(pair.program, unmute_sample)
-            let raw_peak = 0.0f32
-            for s in raw_after.samples { if s.abs() > raw_peak { raw_peak = s.abs() } }
-            assert raw_peak > 0.5f32
-
             let ep = Endpoint { spec: SoundPort { id: "mic", kind: "microphone", query: "" }, pcm: .Some(pair), state: 1 }
             ports.push_linear(move ep)
             let d = Demand { epoch: 1 }
             sound_controls(mut d, isocast.control.Controller.new(setup), [])
             let m = mixer(setup, [], 0)?
             mute_gate_sync(b, mut m, d)
-            for q in 28u64..48 {
+            for q in 24u64..48 {
                 m.cursor = q * 128
                 source_blocks(mut m, d, ports, true, false, false)?
                 let out = mix_block(b, mut m, 0, d, 0)
@@ -1740,7 +1842,7 @@ test "mute timeline eviction, recreation, missing rows, and 30-second pruning fa
     provide { Host.Disabled } {
         let g = MuteGate { timeline: tl.clone() }
         let (lo, hi) = sound_id_digest("unknown")
-        let v = Voice { name: "unknown", id_lo: lo, id_hi: hi, live: true, external: 33 }
+        let v = Voice { name: "unknown", id_lo: lo, id_hi: hi, live: true, external: EXT_NONE }
         let blk = audiograph.Block { samples: [0.5f32; 256] }
         mute_gate_public_block(g, v, Sound { assigned: true }, 0, 0, 0, mut blk)
         for s in blk.samples { assert s == 0.0f32 }

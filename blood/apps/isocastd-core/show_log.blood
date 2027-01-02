@@ -15,32 +15,65 @@ priv struct ShowSaveJob {
     prune: bool,
 }
 
+priv const MAX_SHOW_GET_WAITERS: u64 = 16
+priv const MAX_SHOW_GET_NONLOCAL: u64 = 4
+priv const MAX_SHOW_GET_PER_NONLOCAL_PEER: u64 = 1
+priv const MAX_SHOW_GET_REQ_ID_BYTES: u64 = 4096
+priv const SHOW_GET_WAIT_US: u64 = 5000000
+
+priv struct ShowGetWaiter {
+    client: u64,
+    remote: bool,
+    peer_key: str,
+    req_id: std.json.Value,
+    params: std.json.Value,
+    result: std.json.Value,
+    deadline_us: u64,
+}
+
+priv struct ShowQueue {
+    jobs: Vec<ShowSaveJob> = [],
+    inflight: bool = false,
+}
+
 priv struct ShowBus {
-    queue: std.sync.Shared<std.sync.Mutex<Vec<ShowSaveJob>>> = std.sync.Shared.new_mutex([]),
+    queue: std.sync.Shared<std.sync.Mutex<ShowQueue>> = std.sync.Shared.new_mutex(ShowQueue {}),
     wake: std.sync.Channel<bool> = std.sync.Channel.new<bool>(1),
 }
 
 priv fn release_show_bus(move bus: ShowBus) {
     let ShowBus { queue, wake } = move bus
-    let _ = queue.with_mutex { mut q => std.mem.take(mut q) }
+    let _ = queue.with_mutex { mut q => std.mem.take(mut q.jobs) }
     std.sync.Shared.release_mutex(move queue)
     std.sync.Channel.release(move wake)
 }
 
 priv fn enqueue_show_job(bus: ShowBus, job: ShowSaveJob) {
     bus.queue.with_mutex { mut q =>
-        if (q.find_index { item => item.path == job.path }) is .Some(idx) {
-            q[idx] = job.clone()
+        if (q.jobs.find_index { item => item.path == job.path }) is .Some(idx) {
+            q.jobs[idx] = job.clone()
         } else {
-            while q.len() >= MAX_QUEUED_SHOW_JOBS { let _ = q.try_remove(0) }
-            q.push(job.clone())
+            while q.jobs.len() >= MAX_QUEUED_SHOW_JOBS { let _ = q.jobs.try_remove(0) }
+            q.jobs.push(job.clone())
         }
     }
     let _ = bus.wake.try_send(true)
 }
 
 priv fn take_show_job(bus: ShowBus) -> Option<ShowSaveJob> {
-    bus.queue.with_mutex { mut q => q.try_remove(0) }
+    bus.queue.with_mutex { mut q =>
+        let next = q.jobs.try_remove(0)
+        if next.is_some() { q.inflight = true }
+        next
+    }
+}
+
+priv fn finish_show_job(bus: ShowBus) {
+    bus.queue.with_mutex { mut q => q.inflight = false }
+}
+
+priv fn show_bus_busy(bus: ShowBus) -> bool {
+    bus.queue.with_mutex { q => q.inflight || !q.jobs.is_empty() }
 }
 
 priv fn private_dir_paths(private_dirs: Vec<str>, path: str) -> bool needs { std.sys.Fs } {
@@ -109,11 +142,13 @@ priv fn show_worker(bus: ShowBus) needs { std.sys.Fs, mediaio.Storage } {
         loop {
             let .Some(job) = take_show_job(bus) else { break }
             write_show_job(job)
+            finish_show_job(bus)
         }
     }
     loop {
         let .Some(job) = take_show_job(bus) else { break }
         write_show_job(job)
+        finish_show_job(bus)
     }
 }
 
@@ -560,15 +595,86 @@ priv fn pump_show_save(mut s: Server, bus: ShowBus, force: bool) needs { Host } 
         prune: !live,
     }
     enqueue_show_job(bus, job)
+    s.show_save_busy = true
     s.show_dirty = false
     s.show_saved_ms = now_ms
     if !live { s.last_show = show.id.clone() }
 }
 
+// Defer `show_get` for a finished show while its save is queued or in flight
+// on show_worker so callers reading the journal file right after `show_get`
+// never race MoveFileExW / atomic rename on Windows.
+priv fn maybe_defer_show_get(mut s: Server, client: u64, caller: isocast.proto.Caller,
+    req: isocast.proto.Request, mut out: isocast.control.Outcome) needs { Host } {
+    if !s.show_worker_active || client == 0 || req.notification || s.book.dir.is_empty() { return }
+    if s.show_waiters.len() >= MAX_SHOW_GET_WAITERS { return }
+    let want = isocast.proto.text(req.params, "show", "")
+    if s.ctl.show is .Some(cur) && (want.is_empty() || want == cur.id) {
+        if cur.ended_at.is_none() && !cur.interrupted { return }
+        if !s.show_dirty && cur.id == s.last_show && !s.show_save_busy { return }
+    } else if want.is_empty() || !s.show_save_busy {
+        return
+    }
+    if req.id.encode().len() > MAX_SHOW_GET_REQ_ID_BYTES { return }
+    let (is_remote, peer_key) = resolved_peer_key(caller)
+    if is_remote {
+        let remote_pending = 0u64
+        let peer_pending = 0u64
+        for w in s.show_waiters {
+            if w.remote {
+                remote_pending += 1
+                if w.peer_key == peer_key { peer_pending += 1 }
+            }
+        }
+        if peer_pending >= MAX_SHOW_GET_PER_NONLOCAL_PEER || remote_pending >= MAX_SHOW_GET_NONLOCAL {
+            return
+        }
+    }
+    let .Immediate(text) = out.reply else { return }
+    if text.is_empty() { return }
+    let parsed = std.json.Value.parse(text) ?? return
+    if !isocast.proto.get(parsed, "error").is_null() { return }
+    let result = isocast.proto.get(parsed, "result")
+    if !result.is_object() { return }
+    s.show_waiters.push(ShowGetWaiter {
+        client,
+        remote: is_remote,
+        peer_key,
+        req_id: req.id.clone(),
+        params: req.params.clone(),
+        result,
+        deadline_us: micros().saturating_add(SHOW_GET_WAIT_US),
+    })
+    out.reply = .Immediate("")
+}
+
+priv fn pump_show_waiters(mut s: Server, bus: ShowBus) -> bool needs { Host } {
+    s.show_save_busy = show_bus_busy(bus)
+    if s.show_waiters.is_empty() { return false }
+    let now_us = micros()
+    if s.show_save_busy && !(s.show_waiters.any { w => now_us >= w.deadline_us }) {
+        return false
+    }
+    let delivered = false
+    let i = 0u64
+    while i < s.show_waiters.len() {
+        if !s.show_save_busy || now_us >= s.show_waiters[i].deadline_us {
+            if s.show_waiters.try_remove(i) is .Some(w) {
+                queue_deferred_result(mut s, w.client, w.req_id, "show_get", w.params, w.result)
+                delivered = true
+            }
+        } else {
+            i += 1
+        }
+    }
+    delivered
+}
+
 priv fn show_save_timeout(s: Server, old: i32) -> i32 needs { Host } {
-    let .Some(show) = s.ctl.show else { return old }
+    let cap = if !s.show_waiters.is_empty() && (old < 0 || old > 5) { 5i32 } else { old }
+    let .Some(show) = s.ctl.show else { return cap }
     let live = show.ended_at.is_none() && !show.interrupted
-    if !live && !s.show_dirty && show.id == s.last_show { return old }
+    if !live && !s.show_dirty && show.id == s.last_show { return cap }
     let now_ms = Host.wall()
     let interval = if !live || (s.show_dirty && s.show_saved_ms == 0) { 0u64 }
         else if s.show_dirty { 250u64 }
@@ -576,7 +682,7 @@ priv fn show_save_timeout(s: Server, old: i32) -> i32 needs { Host } {
     let target = s.show_saved_ms.saturating_add(interval)
     let rem = target.saturating_sub(now_ms)
     let wait = std.num.min(rem, 1000u64).to_i32()
-    if old < 0 || wait < old { wait } else { old }
+    if cap < 0 || wait < cap { wait } else { cap }
 }
 
 priv fn prune_saved_shows(dir: str, keep_id: str) needs { std.sys.Fs, mediaio.Storage } {
@@ -835,7 +941,7 @@ test "saved shows use async writer, bound 50000 switches, scrub secrets, and rec
             s.show_dirty = true
             pump_show_save(mut s, bus, true)
         }
-        assert bus.queue.with_mutex { q => q.len() } == 1
+        assert bus.queue.with_mutex { q => q.jobs.len() } == 1
         let job = take_show_job(bus)
         assert job is .Some(_)
         if job is .Some(j) {
@@ -911,7 +1017,7 @@ test "S6: slow shows disk does not block control saves and coalesces per show pa
                 isocast.control.begin_show(mut s.ctl, "show-b", 2000)
                 s.show_dirty = true
                 pump_show_save(mut s, bus, true)
-                assert bus.queue.with_mutex { q => q.len() } == 2
+                assert bus.queue.with_mutex { q => q.jobs.len() } == 2
 
                 // Unblock disk for in-flight write + coalesced show-a + show-b, then close wake and join worker
                 let _ = release.send(true)

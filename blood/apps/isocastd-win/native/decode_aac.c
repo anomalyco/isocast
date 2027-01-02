@@ -18,6 +18,7 @@
 enum {
     ISO_AAC_TICKS = 141120000,
     ISO_AAC_MAX_OUT_FRAMES = 8192,
+    ISO_AAC_PROV_CAP = 64,
 };
 
 static const unsigned ISO_AAC_RATES[13] = {
@@ -26,7 +27,12 @@ static const unsigned ISO_AAC_RATES[13] = {
 };
 
 typedef void (*IsoPcmSink)(void *ctx, int64_t sample_at, const float *lr,
-                           size_t frames, uint64_t epoch);
+                           size_t frames, int64_t rx_lo, int64_t rx_hi, uint64_t epoch);
+
+typedef struct {
+    uint64_t synth_hns, dur_hns;
+    int64_t at, rx_lo, rx_hi;
+} IsoAacProv;
 
 typedef struct IsoAacDec {
     IMFActivate *activation;
@@ -37,9 +43,109 @@ typedef struct IsoAacDec {
     unsigned out_rate, out_ch;
     bool out_float, adts_mode, failed;
     float last_l, last_r;
-    bool has_last;
+    int64_t last_rx_lo, last_rx_hi;
+    bool has_last, has_prev;
+    int64_t prev_rx_lo, prev_rx_hi;
+    uint64_t synth_ticks;
+    unsigned prov_head, prov_count;
+    IsoAacProv prov[ISO_AAC_PROV_CAP];
     float *scratch;
 } IsoAacDec;
+
+static void prov_merge(bool *have, int64_t *lo, int64_t *hi, int64_t r_lo, int64_t r_hi) {
+    if (r_lo <= 0 || r_hi < r_lo) {
+        *have = true;
+        *lo = -1;
+        *hi = -1;
+        return;
+    }
+    if (!*have) {
+        *have = true;
+        *lo = r_lo;
+        *hi = r_hi;
+        return;
+    }
+    if (*lo <= 0 || *hi < *lo) return;
+    if (r_lo < *lo) *lo = r_lo;
+    if (r_hi > *hi) *hi = r_hi;
+}
+
+static void reset_aac_history(IsoAacDec *a) {
+    a->last_l = a->last_r = 0.0f;
+    a->last_rx_lo = a->last_rx_hi = 0;
+    a->has_last = false;
+    a->has_prev = false;
+    a->prev_rx_lo = a->prev_rx_hi = 0;
+    a->prov_head = a->prov_count = 0;
+    a->synth_ticks = 0;
+}
+
+static uint64_t synth_ticks_to_hns(uint64_t ticks) {
+    uint64_t sec = ticks / (uint64_t)ISO_AAC_TICKS;
+    uint64_t rem = ticks % (uint64_t)ISO_AAC_TICKS;
+    return UINT64_C(10000000) + sec * UINT64_C(10000000) +
+           (rem * UINT64_C(10000000)) / (uint64_t)ISO_AAC_TICKS;
+}
+
+static void prov_push(IsoAacDec *a, uint64_t synth_hns, uint64_t dur_hns,
+                      int64_t at, int64_t rx_lo, int64_t rx_hi) {
+    if (a->prov_count == ISO_AAC_PROV_CAP) {
+        IsoAacProv *first = &a->prov[a->prov_head];
+        unsigned next_i = (a->prov_head + 1u) % ISO_AAC_PROV_CAP;
+        IsoAacProv *second = &a->prov[next_i];
+        bool have = true;
+        prov_merge(&have, &second->rx_lo, &second->rx_hi, first->rx_lo, first->rx_hi);
+        a->prov_head = next_i;
+        --a->prov_count;
+    }
+    unsigned idx = (a->prov_head + a->prov_count) % ISO_AAC_PROV_CAP;
+    a->prov[idx] = (IsoAacProv){ synth_hns, dur_hns, at, rx_lo, rx_hi };
+    ++a->prov_count;
+}
+
+static void prov_take(IsoAacDec *a, bool has_time, uint64_t out_hns, size_t count,
+                      int64_t fallback_at, int64_t *out_at, int64_t *out_lo, int64_t *out_hi) {
+    *out_at = fallback_at;
+    *out_lo = -1;
+    *out_hi = -1;
+    // Require a matching sample timestamp; untimed or unmatched output gets
+    // invalid provenance for that output only without consuming pending entries.
+    if (!has_time || a->prov_count == 0 || count == 0) return;
+    unsigned match = a->prov_count;
+    for (unsigned k = 0; k < a->prov_count; ++k) {
+        IsoAacProv e = a->prov[(a->prov_head + k) % ISO_AAC_PROV_CAP];
+        uint64_t tol = e.dur_hns / 4u;
+        uint64_t diff = out_hns >= e.synth_hns ? out_hns - e.synth_hns : e.synth_hns - out_hns;
+        if (diff <= tol) { match = k; break; }
+    }
+    if (match == a->prov_count) return;
+    unsigned take_n = match + 1u;
+    bool have = false;
+    int64_t lo = -1, hi = -1;
+    if (a->has_prev) prov_merge(&have, &lo, &hi, a->prev_rx_lo, a->prev_rx_hi);
+    IsoAacProv chosen = a->prov[a->prov_head];
+    for (unsigned k = 0; k < take_n; ++k) {
+        IsoAacProv e = a->prov[a->prov_head];
+        prov_merge(&have, &lo, &hi, e.rx_lo, e.rx_hi);
+        chosen = e;
+        a->prev_rx_lo = e.rx_lo;
+        a->prev_rx_hi = e.rx_hi;
+        a->has_prev = true;
+        a->prov_head = (a->prov_head + 1u) % ISO_AAC_PROV_CAP;
+        --a->prov_count;
+    }
+    if (a->out_rate > 0 && count > 1024u) {
+        uint64_t out_dur = ((uint64_t)count * UINT64_C(10000000)) / (uint64_t)a->out_rate;
+        uint64_t out_end = out_hns <= UINT64_MAX - out_dur ? out_hns + out_dur : UINT64_MAX;
+        for (unsigned k = 0; k < a->prov_count; ++k) {
+            IsoAacProv e = a->prov[(a->prov_head + k) % ISO_AAC_PROV_CAP];
+            if (e.synth_hns >= out_end) break;
+            prov_merge(&have, &lo, &hi, e.rx_lo, e.rx_hi);
+        }
+    }
+    *out_at = chosen.at;
+    if (have) { *out_lo = lo; *out_hi = hi; }
+}
 
 static UINT32 enum_aac(IMFActivate ***items) {
     MFT_REGISTER_TYPE_INFO in_info = { MFMediaType_Audio, MFAudioFormat_AAC };
@@ -82,8 +188,7 @@ static void close_mft(IsoAacDec *a) {
     a->in_rate = a->in_ch = a->out_rate = a->out_ch = 0;
     a->out_float = false;
     a->adts_mode = false;
-    a->last_l = a->last_r = 0.0f;
-    a->has_last = false;
+    reset_aac_history(a);
     memset(&a->out_info, 0, sizeof a->out_info);
 }
 
@@ -216,7 +321,8 @@ static bool open_mft(IsoAacDec *a, unsigned ridx, unsigned rate, unsigned ch) {
 }
 
 static void emit_pcm(IsoAacDec *a, const uint8_t *raw, size_t bytes,
-                     int64_t at, uint64_t epoch, IsoPcmSink sink, void *ctx) {
+                     int64_t at, int64_t rx_lo, int64_t rx_hi,
+                     uint64_t epoch, IsoPcmSink sink, void *ctx) {
     size_t bps = a->out_float ? 4u : 2u;
     size_t frame_bytes = bps * a->out_ch;
     if (!frame_bytes || bytes < frame_bytes) return;
@@ -240,7 +346,10 @@ static void emit_pcm(IsoAacDec *a, const uint8_t *raw, size_t bytes,
             a->scratch[2u * j] = isfinite(l) ? l : 0.0f;
             a->scratch[2u * j + 1u] = isfinite(r) ? r : 0.0f;
         }
-        sink(ctx, at, a->scratch, count, epoch);
+        a->last_l = a->last_r = 0.0f;
+        a->last_rx_lo = a->last_rx_hi = 0;
+        a->has_last = false;
+        sink(ctx, at, a->scratch, count, rx_lo, rx_hi, epoch);
         return;
     }
     int64_t dur = (int64_t)count * ISO_AAC_TICKS / (int64_t)a->out_rate;
@@ -308,10 +417,16 @@ static void emit_pcm(IsoAacDec *a, const uint8_t *raw, size_t bytes,
         end_l = (float)sl / 32768.0f;
         end_r = (float)sr / 32768.0f;
     }
+    bool have = false;
+    int64_t emit_lo = -1, emit_hi = -1;
+    prov_merge(&have, &emit_lo, &emit_hi, rx_lo, rx_hi);
+    if (a->has_last) prov_merge(&have, &emit_lo, &emit_hi, a->last_rx_lo, a->last_rx_hi);
     a->last_l = isfinite(end_l) ? end_l : 0.0f;
     a->last_r = isfinite(end_r) ? end_r : 0.0f;
+    a->last_rx_lo = rx_lo;
+    a->last_rx_hi = rx_hi;
     a->has_last = true;
-    sink(ctx, at, a->scratch, (size_t)out_n, epoch);
+    sink(ctx, at, a->scratch, (size_t)out_n, emit_lo, emit_hi, epoch);
 }
 
 static void drain_output(IsoAacDec *a, int64_t at, uint64_t epoch, IsoPcmSink sink, void *ctx) {
@@ -339,6 +454,9 @@ static void drain_output(IsoAacDec *a, int64_t at, uint64_t epoch, IsoPcmSink si
         if (odb.pEvents) IMFCollection_Release(odb.pEvents);
         if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
             if (odb.pSample) IMFSample_Release(odb.pSample);
+            a->last_l = a->last_r = 0.0f;
+            a->last_rx_lo = a->last_rx_hi = 0;
+            a->has_last = false;
             if (!choose_output_type(a)) { close_mft(a); return; }
             provides = (a->out_info.dwFlags &
                 (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
@@ -346,19 +464,28 @@ static void drain_output(IsoAacDec *a, int64_t at, uint64_t epoch, IsoPcmSink si
         }
         if (FAILED(hr)) {
             if (odb.pSample) IMFSample_Release(odb.pSample);
+            if (hr != MF_E_TRANSFORM_NEED_MORE_INPUT) {
+                (void)IMFTransform_ProcessMessage(a->mft, MFT_MESSAGE_COMMAND_FLUSH, 0);
+                reset_aac_history(a);
+            }
             return;
         }
         if (odb.pSample) {
+            LONGLONG sample_hns = 0;
+            bool has_time = SUCCEEDED(IMFSample_GetSampleTime(odb.pSample, &sample_hns)) && sample_hns >= 0;
             IMFMediaBuffer *cb = NULL;
             if (SUCCEEDED(IMFSample_ConvertToContiguousBuffer(odb.pSample, &cb)) && cb) {
                 BYTE *ptr = NULL;
                 DWORD len = 0;
                 if (SUCCEEDED(IMFMediaBuffer_Lock(cb, &ptr, NULL, &len))) {
                     if (ptr && len > 0) {
-                        emit_pcm(a, ptr, (size_t)len, at, epoch, sink, ctx);
                         size_t fb = (a->out_float ? 4u : 2u) * a->out_ch;
+                        size_t count = fb ? (size_t)len / fb : 0u;
+                        int64_t out_at = at, out_lo = -1, out_hi = -1;
+                        prov_take(a, has_time, (uint64_t)sample_hns, count, at, &out_at, &out_lo, &out_hi);
+                        emit_pcm(a, ptr, (size_t)len, out_at, out_lo, out_hi, epoch, sink, ctx);
                         if (fb && a->out_rate) {
-                            at += (int64_t)(len / fb) * ISO_AAC_TICKS / (int64_t)a->out_rate;
+                            at = out_at + (int64_t)count * ISO_AAC_TICKS / (int64_t)a->out_rate;
                         }
                     }
                     (void)IMFMediaBuffer_Unlock(cb);
@@ -371,8 +498,8 @@ static void drain_output(IsoAacDec *a, int64_t at, uint64_t epoch, IsoPcmSink si
 }
 
 void iso_aac_dec_push(IsoAacDec *a, const uint8_t *data, size_t n,
-                      int64_t at, int64_t now, uint64_t epoch,
-                      IsoPcmSink sink, void *ctx) {
+                      int64_t at, int64_t now, int64_t rx_lo, int64_t rx_hi,
+                      uint64_t epoch, IsoPcmSink sink, void *ctx) {
     (void)now;
     if (!a || a->failed || !data || n < 7u || n > 65536u) return;
     const uint8_t *p = data;
@@ -404,12 +531,23 @@ void iso_aac_dec_push(IsoAacDec *a, const uint8_t *data, size_t n,
                 (void)IMFMediaBuffer_Unlock(buf);
                 (void)IMFMediaBuffer_SetCurrentLength(buf, slen);
                 if (SUCCEEDED(IMFSample_AddBuffer(sample, buf))) {
+                    uint64_t frame_ticks = ((uint64_t)1024 * (uint64_t)ISO_AAC_TICKS) / (uint64_t)rate;
+                    uint64_t dur_hns = ((uint64_t)1024 * UINT64_C(10000000)) / (uint64_t)rate;
+                    uint64_t tag_hns = synth_ticks_to_hns(a->synth_ticks);
+                    (void)IMFSample_SetSampleTime(sample, (LONGLONG)tag_hns);
                     HRESULT hr = IMFTransform_ProcessInput(a->mft, a->in_id, sample, 0);
                     if (hr == MF_E_NOTACCEPTING) {
+                        // Drain earlier accepted inputs before recording this one.
                         drain_output(a, at, epoch, sink, ctx);
-                        if (a->mft) hr = IMFTransform_ProcessInput(a->mft, a->in_id, sample, 0);
+                        if (a->mft) {
+                            tag_hns = synth_ticks_to_hns(a->synth_ticks);
+                            (void)IMFSample_SetSampleTime(sample, (LONGLONG)tag_hns);
+                            hr = IMFTransform_ProcessInput(a->mft, a->in_id, sample, 0);
+                        }
                     }
                     if (SUCCEEDED(hr) && a->mft) {
+                        prov_push(a, tag_hns, dur_hns, at, rx_lo, rx_hi);
+                        a->synth_ticks += frame_ticks;
                         drain_output(a, at, epoch, sink, ctx);
                     }
                 }

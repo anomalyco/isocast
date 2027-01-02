@@ -1,0 +1,1676 @@
+namespace isocastd_core
+
+// Location-based ownership for local plugin files and sticky stored ownership
+// for plugin-installed browser pages.
+//
+// Any media path or local browser page inside the plugins folder or inside an
+// installed (or failed-to-load) plugin's linked folder belongs to that plugin,
+// regardless of who added it. It is published only while that plugin is enabled
+// and the path is a regular, symlink-free file inside its own `code`, legacy
+// 0.0.19 `plugin` (for carried-over plugins), or `data` folder (or a
+// not-yet-existing path inside `data` with no symlink in its existing prefix).
+// Files added from `permissions.files` outside those folders stay installed
+// after revocation, matching Rust.
+//
+// Stored `BrowserFile.plugin` records remain for HTTP(S) pages and pages from
+// a removed linked plugin. Stored plugin ownership is sticky: no save clears
+// it; a local person takes a page over by changing its URL or file.
+
+priv const PLUGIN_RECORD_LIMIT: u64 = 2 * 1024 * 1024
+// Matches media_auth.blood's per-section depth limit of 64 (plus 4 for
+// hotkeys.<id>.args.transition starting at 0 in media_auth.blood).
+priv const MEDIA_SCRUB_MAX_DEPTH: u64 = 68
+
+/// Precomputed lexical ownership index, built once per scan pass so the
+/// control loop never resolves ordinary media paths.
+priv struct PluginLocationIndex {
+    bases: Vec<str> = [],
+    linked: Vec<(str, str)> = [],
+    tmp_is_link: bool = false,
+    var_is_link: bool = false,
+}
+
+/// Sticky ownership key for a plugin-installed browser page. Excludes `css`,
+/// `own`, and `enabled` so edits that keep the same URL/file cannot strip
+/// plugin ownership; changing `url` or `file` produces a new key.
+priv fn plugin_browser_key(collection: str, row: std.json.Value) -> str {
+    let path = isocast.proto.text(row, "file", "")
+    let url = isocast.proto.text(row, "url", "").trim().clone()
+    if path.is_empty() && !url.starts_with("file://") &&
+        !url.starts_with("http://") && !url.starts_with("https://") {
+        return ""
+    }
+    let fields: Vec<str> = ["plugin-page-v1", collection.clone(),
+        isocast.proto.text(row, "id", ""), path, url]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(fields)))
+}
+
+priv fn find_plugin_browser_file(files: Vec<BrowserFile>, collection: str, row: std.json.Value) -> Option<BrowserFile> {
+    let key = plugin_browser_key(collection, row)
+    if key.is_empty() { return .None }
+    for f in files {
+        if f.collection == collection && f.key == key && !f.plugin.is_empty() {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+priv fn set_plugin_browser_file(mut files: Vec<BrowserFile>, entry: BrowserFile) -> bool {
+    for f in mut files {
+        if f.collection != entry.collection || f.key != entry.key { continue }
+        // Sticky: never overwrite or clear an existing plugin owner for this key.
+        if !f.plugin.is_empty() { return false }
+        f.local = false
+        f.inferred = false
+        f.plugin = entry.plugin.clone()
+        f.target = entry.target.clone()
+        return true
+    }
+    files.push(BrowserFile { collection: entry.collection.clone(), key: entry.key.clone(), local: false,
+        inferred: false, target: entry.target.clone(), plugin: entry.plugin.clone() })
+    true
+}
+
+priv fn browser_row_unexpanded_file(row: std.json.Value, cfg: Settings) -> str {
+    let path = isocast.proto.text(row, "file", "")
+    if !path.is_empty() { return path }
+    let raw = isocast.proto.text(row, "url", "").trim().clone()
+    if !raw.starts_with("file://") { return "" }
+    let .Ok(u) = try std.url.parse(raw) else { return "" }
+    let decoded = ""
+    if (try std.url.decode_segment(u.path, mut decoded)).is_err() { return "" }
+    if cfg.os == "windows" && decoded.len() > 3 && decoded.byte(2) == ':' {
+        return decoded[1..].clone()
+    }
+    decoded
+}
+
+priv fn expand_tilde_for(home: str, os: str, raw: str) -> str {
+    if home.is_empty() { return raw.clone() }
+    if raw == "~" { return home.clone() }
+    if raw.starts_with("~/") || (os == "windows" && raw.starts_with("~\\")) {
+        let tail = raw[2..raw.len()]
+        return if tail.is_empty() { home.clone() } else { "$home/$tail" }
+    }
+    raw.clone()
+}
+
+priv fn trim_trailing_sep(raw: str, win: bool) -> str {
+    let end = raw.len()
+    while end > 1 {
+        let b = raw.byte(end - 1)
+        if b == '/' || (win && b == '\\') {
+            if win && end == 3 && raw.byte(1) == ':' { break }
+            end -= 1
+        } else { break }
+    }
+    raw[0..end].clone()
+}
+
+/// Expand `~/` and rewrite the configured spelling of `s.cfg.plugins` (plus
+/// macOS `/tmp` and `/var` aliases) to its canonical prefix, leaving every
+/// component below the plugins folder untouched so `validated_bound_path`
+/// still rejects any symlink below it.
+priv fn map_plugin_spelling(s: Server, raw: str) -> str needs { std.sys.Fs } {
+    let os = s.cfg.os
+    let win = os == "windows"
+    let expanded = expand_tilde_for(s.cfg.home, os, raw)
+    if !s.cfg.plugins.is_empty() {
+        let cfg_base = trim_trailing_sep(expand_tilde_for(s.cfg.home, os, s.cfg.plugins), win)
+        let canon_base = trim_trailing_sep(canonical_root_path(cfg_base), win)
+        if !cfg_base.is_empty() && !canon_base.is_empty() && cfg_base != canon_base {
+            if expanded == cfg_base { return canon_base }
+            let pref = "$cfg_base/"
+            if expanded.starts_with(pref) {
+                return "$canon_base${expanded[cfg_base.len()..expanded.len()]}"
+            }
+        }
+    }
+    normalize_macos_tmp_prefix(os, expanded)
+}
+
+priv fn browser_row_raw_file(row: std.json.Value, cfg: Settings) -> str {
+    let path = browser_row_unexpanded_file(row, cfg)
+    expand_tilde_for(cfg.home, cfg.os, path)
+}
+
+/// Record sticky plugin ownership for any newly added or URL/file-changed
+/// browser source row installed by a plugin. Never clears an existing owner.
+priv fn remember_plugin_browser_files(
+    s: Server, mut files: Vec<BrowserFile>, collection: str,
+    before_doc: std.json.Value, after_doc: std.json.Value,
+    caller: isocast.proto.Caller,
+) -> bool needs { std.sys.Fs } {
+    let .Plugin { id, .. } = caller else { return false }
+    let prior_keys: Vec<str> = []
+    for row in isocast.proto.items(isocast.proto.get(before_doc, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "browser" { continue }
+        let k = plugin_browser_key(collection, row)
+        if !k.is_empty() { prior_keys.push(k) }
+    }
+    let changed = false
+    for row in isocast.proto.items(isocast.proto.get(after_doc, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "browser" { continue }
+        let key = plugin_browser_key(collection, row)
+        if key.is_empty() || prior_keys.contains(key) { continue }
+        let is_local = !browser_file_key(collection, row).is_empty()
+        let target = if is_local {
+            let raw_path = browser_row_raw_file(row, s.cfg)
+            if raw_path.is_empty() { "" } else { std.sys.Fs.resolve(raw_path) ?? "" }
+        } else { "" }
+        let entry = BrowserFile { collection: collection.clone(), key, local: false, target, plugin: id.clone() }
+        if set_plugin_browser_file(mut files, entry) { changed = true }
+    }
+    changed
+}
+
+/// Preserve plugin-owned browser page records when copying a collection so a
+/// copy never upgrades a plugin page to a local or shared-root page.
+priv fn copy_plugin_browser_files(mut files: Vec<BrowserFile>, from_col: str, to_col: str, doc: std.json.Value) -> bool {
+    let changed = false
+    for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "browser" { continue }
+        let src_key = plugin_browser_key(from_col, row)
+        if src_key.is_empty() { continue }
+        let found: Option<(str, str)> = .None
+        for f in files {
+            if f.collection == from_col && f.key == src_key && !f.plugin.is_empty() {
+                found = .Some((f.plugin.clone(), f.target.clone()))
+                break
+            }
+        }
+        if found is .Some(pair) {
+            let dst_key = plugin_browser_key(to_col, row)
+            let entry = BrowserFile { collection: to_col.clone(), key: dst_key, local: false, target: pair.1, plugin: pair.0 }
+            if set_plugin_browser_file(mut files, entry) { changed = true }
+        }
+    }
+    changed
+}
+
+/// Lexical path normalization for location-ownership matching (collapses `.`,
+/// `..`, and duplicate/trailing slashes; converts `\` on Windows). Never used
+/// to grant access -- only to detect paths pointing into plugin folders.
+priv fn lexical_norm_path(raw: str, os: str) -> str {
+    if raw.is_empty() { return "" }
+    let win = os == "windows"
+    let s = strip_win_verbatim(os, raw)
+    let text = if win { s.replace("\\", "/") } else { s }
+    let prefix = ""
+    let rest = text.clone()
+    if win && text.len() >= 2 && text.byte(1) == ':' {
+        prefix = text[0..2].clone()
+        rest = text[2..text.len()].clone()
+    } else if text.starts_with("/") {
+        prefix = "/"
+    } else {
+        return ""
+    }
+    let parts: Vec<str> = []
+    for seg in rest.split("/") {
+        if seg.is_empty() || seg == "." { continue }
+        if seg == ".." {
+            if !parts.is_empty() { let _ = parts.pop() ?? "" }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    let joined = join_strs(parts.view_of(), "/")
+    let out = if prefix == "/" { "/$joined" } else { "$prefix/$joined" }
+    if os == "macos" || win { std.text.ascii_lower_str(out) } else { out }
+}
+
+priv fn plugins_base_index(cfg: Settings) -> PluginLocationIndex needs { std.sys.Fs } {
+    let os = cfg.os
+    let tmp_is_link = os == "macos" && (try std.sys.Fs.lstat("/tmp")) is .Ok(st) && (st.kind is .Symlink)
+    let var_is_link = os == "macos" && (try std.sys.Fs.lstat("/var")) is .Ok(st) && (st.kind is .Symlink)
+    let bases: Vec<str> = []
+    if !cfg.plugins.is_empty() {
+        let expanded = expand_tilde_for(cfg.home, os, cfg.plugins)
+        let priv_exp = if tmp_is_link && expanded.starts_with("/tmp/") { "/private$expanded" }
+            else if var_is_link && expanded.starts_with("/var/") { "/private$expanded" }
+            else { expanded.clone() }
+        let cands = [expanded.clone(), priv_exp, canonical_root_path(expanded)]
+        for c in cands {
+            let n = lexical_norm_path(c, os)
+            if !n.is_empty() && n != "/" && !bases.contains(n) { bases.push(n) }
+        }
+    }
+    PluginLocationIndex { bases, linked: [], tmp_is_link, var_is_link }
+}
+
+priv fn build_plugin_location_index(s: Server) -> PluginLocationIndex needs { std.sys.Fs } {
+    let os = s.cfg.os
+    let idx = plugins_base_index(s.cfg)
+    let bases = idx.bases
+    let tmp_is_link = idx.tmp_is_link
+    let var_is_link = idx.var_is_link
+    let linked: Vec<(str, str)> = []
+    for ext in s.extensions {
+        if !ext.linked || ext.source.is_empty() { continue }
+        let src = lexical_norm_path(ext.source, os)
+        if !src.is_empty() && src != "/" { linked.push((src, ext.manifest.id.clone())) }
+    }
+    for issue in s.plugin_issues {
+        if !issue.linked || issue.path.is_empty() { continue }
+        let src = lexical_norm_path(issue.path, os)
+        if !src.is_empty() && src != "/" { linked.push((src, issue.id.clone())) }
+    }
+    PluginLocationIndex { bases, linked, tmp_is_link, var_is_link }
+}
+
+priv fn match_plugin_location_in(idx: PluginLocationIndex, os: str, cand_raw: str) -> Option<str> {
+    let cand = lexical_norm_path(cand_raw, os)
+    if cand.is_empty() { return .None }
+    for base in idx.bases {
+        if cand == base { return .Some("") }
+        let pref = "$base/"
+        if cand.starts_with(pref) {
+            let tail = cand[pref.len()..cand.len()]
+            let seg = match try tail.split_once("/") {
+                .Ok(p) => p.before.clone(),
+                .Err(_) => tail.clone(),
+            }
+            if (try isocast.library.validate_plugin_id(seg)).is_ok() { return .Some(seg) }
+            return .Some("")
+        }
+    }
+    for pair in idx.linked {
+        if cand == pair.0 || cand.starts_with("${pair.0}/") {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// Pure lexical ownership lookup using a precomputed `PluginLocationIndex`.
+/// Expands `~`, ignores ASCII case on macOS/Windows, and matches configured,
+/// `/private`-prefixed, and canonical spellings of `s.cfg.plugins` plus linked
+/// plugin folders without resolving individual media paths on the control loop.
+priv fn plugin_location_owner_in(idx: PluginLocationIndex, home: str, os: str, raw_path: str) -> Option<str> {
+    if raw_path.is_empty() || (idx.bases.is_empty() && idx.linked.is_empty()) { return .None }
+    let expanded = expand_tilde_for(home, os, raw_path)
+    if match_plugin_location_in(idx, os, expanded) is .Some(id) { return .Some(id) }
+    if idx.tmp_is_link && expanded.starts_with("/tmp/") {
+        if match_plugin_location_in(idx, os, "/private$expanded") is .Some(id) { return .Some(id) }
+    } else if idx.var_is_link && expanded.starts_with("/var/") {
+        if match_plugin_location_in(idx, os, "/private$expanded") is .Some(id) { return .Some(id) }
+    }
+    .None
+}
+
+priv fn plugin_location_owner(s: Server, raw_path: str) -> Option<str> needs { std.sys.Fs } {
+    let idx = build_plugin_location_index(s)
+    plugin_location_owner_in(idx, s.cfg.home, s.cfg.os, raw_path)
+}
+
+priv fn plugin_data_root_fs(s: Server, id: str) -> Option<str> needs { std.sys.Fs } {
+    if s.cfg.plugins.is_empty() || id.is_empty() || (try isocast.library.validate_plugin_id(id)).is_err() {
+        return .None
+    }
+    let .Ok(parent) = try std.sys.Fs.resolve("${s.cfg.plugins}/$id") else { return .None }
+    validated_bound_path("$parent/data", s.cfg.os, false)
+}
+
+/// Whether a not-yet-existing path under `data_dir` has a symlink-free,
+/// directory-only existing prefix.
+priv fn missing_data_path_safe(mapped: str, data_dir: str, os: str) -> bool needs { std.sys.Fs } {
+    let win = os == "windows"
+    let .Ok(norm) = try isocast.library.validate_local_path(mapped, win) else { return false }
+    if is_bare_root(norm, win) || same_canonical_root(norm, data_dir, os) { return false }
+    if !isocast.library.is_within(norm, [data_dir.clone()]) { return false }
+    if has_any_symlink_component(mapped, os) { return false }
+    let flavor = path_flavor(os)
+    let probe = mapped.clone()
+    let steps = 0u64
+    while steps < 256 {
+        steps += 1
+        let .Ok(parent) = try std.path.parent_in(flavor, probe) else { return false }
+        if parent == probe || parent.is_empty() { return false }
+        probe = parent
+        match try std.sys.Fs.lstat(probe) {
+            .Ok(st) => {
+                if !(st.kind is .Dir) { return false }
+                return validated_bound_path(probe, os, false).is_some()
+            },
+            .Err(e) => {
+                if !(e.kind is .NotFound) { return false }
+            },
+        }
+    }
+    false
+}
+
+/// Whether a plugin-location-owned media file may be published: `owner_id`
+/// must be an enabled plugin, and `raw_path` must be a regular, symlink-free
+/// file inside its own `code`, legacy 0.0.19 `plugin`, linked `source`, or
+/// `data` folder -- or a not-yet-existing file inside `data` whose existing
+/// prefix has no symlinks (native readers open with O_NOFOLLOW_ANY /
+/// component-wise O_NOFOLLOW / reparse-point rejection).
+priv fn plugin_location_file_allowed(s: Server, owner_id: str, raw_path: str) -> bool needs { std.sys.Fs } {
+    if owner_id.is_empty() { return false }
+    let .Some(idx) = (s.extensions.find_index { e => e.enabled && e.manifest.id == owner_id }) else {
+        return false
+    }
+    let ext = s.extensions[idx]
+    let os = s.cfg.os
+    let win = os == "windows"
+    let expanded = expand_tilde_for(s.cfg.home, os, raw_path)
+    if (try isocast.library.validate_local_path(expanded, win)).is_err() { return false }
+    let mapped = map_plugin_spelling(s, raw_path)
+    let .Ok(norm) = try isocast.library.validate_local_path(mapped, win) else { return false }
+    match try std.sys.Fs.lstat(mapped) {
+        .Ok(st) => {
+            if !(st.kind is .File) { return false }
+            let .Some(valid) = validated_bound_path(mapped, os, true) else { return false }
+            let own = plugin_own_roots_fs(s, ext)
+            if !live_root_allows_file(own.view_of(), os, valid) { return false }
+            if plugin_path_protected_fs(s, ext, valid) { return false }
+            if ext.recordings.is_empty() && path_in_roots_fs(os, valid, recording_roots_fs(s)) {
+                return false
+            }
+            true
+        },
+        .Err(e) => {
+            if !(e.kind is .NotFound) { return false }
+            let .Some(data_dir) = plugin_data_root_fs(s, owner_id) else { return false }
+            if !missing_data_path_safe(mapped, data_dir, os) { return false }
+            if plugin_path_protected_fs(s, ext, norm) { return false }
+            if ext.recordings.is_empty() && path_in_roots_fs(os, norm, recording_roots_fs(s)) {
+                return false
+            }
+            true
+        },
+    }
+}
+
+/// Authorize and build a `PageSpec` for a plugin-owned browser row strictly
+/// against `plugin_id`. Never borrows another plugin's grant or shared roots.
+priv fn publish_plugin_browser_page(s: Server, plugin_id: str, bound_target: str, row: std.json.Value)
+    -> PageSpec needs { std.sys.Fs } fails { Fault } {
+    let id = isocast.proto.text(row, "id", "")
+    if plugin_id.is_empty() {
+        fail fault("sources.$id: browser page is inside the plugins folder with no owning plugin")
+    }
+    let .Some(idx) = (s.extensions.find_index { e => e.enabled && e.manifest.id == plugin_id }) else {
+        fail fault("sources.$id: owning plugin $plugin_id is disabled or removed")
+    }
+    let ext = s.extensions[idx]
+    let is_local = !browser_file_key(s.book.collection, row).is_empty()
+    if is_local {
+        return plugin_local_page_spec(s, ext, row, bound_target) catch { e => fail fault(e.message) }
+    }
+    if ext.manifest.permissions.network.is_empty() {
+        fail fault("sources.$id.url: owning plugin $plugin_id no longer has permissions.network")
+    }
+    let spec = browser_page(row, s.book.roots, s.cfg, true, false)?
+    spec.owner = ext.manifest.id.clone()
+    spec.owner_gen = ext.grant_gen
+    spec
+}
+
+/// Tolerant walk over the same media-like fields `isocast.proto.media_uses`
+/// inspects. Ignores unexpected/non-string values (such as an unknown `files`
+/// field that is not a list of strings) so a valid local setup is never
+/// blanked or aborted. Sets `over_depth` if nesting exceeds `MEDIA_SCRUB_MAX_DEPTH`.
+priv fn collect_tolerant_value(v: std.json.Value, depth: u64, mut out: std.BTreeSet<str>, mut over_depth: bool) {
+    if depth > MEDIA_SCRUB_MAX_DEPTH {
+        over_depth = true
+        return
+    }
+    match v {
+        .List { items } => {
+            for i in 0..items.len() {
+                collect_tolerant_value(items.get(i), depth + 1, mut out, mut over_depth)
+            }
+        },
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let child = values.get(i)
+                if child.is_null() { continue }
+                if k == "files" && child is .List { items } {
+                    for j in 0..items.len() {
+                        if items.get(j) is .Str(p) && !p.is_empty() {
+                            let _ = out.insert(p.clone())
+                        }
+                    }
+                    continue
+                }
+                if child.is_array() || child.is_object() {
+                    collect_tolerant_value(child, depth + 1, mut out, mut over_depth)
+                } else if (k is "file" | "path" | "image" | "audio_file" | "audio_path") &&
+                    child is .Str(p) && !p.is_empty() {
+                    let _ = out.insert(p.clone())
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn collect_candidate_media_paths(raw: std.json.Value) -> (Vec<str>, bool) {
+    let out = std.BTreeSet.new<str>()
+    let over_depth = false
+    if !raw.is_object() { return ([], false) }
+    for key in ["sources", "scenes", "audio", "transition", "transition_presets", "cover"] {
+        if raw.get_view(key) is .Some(cur) && !cur.is_null() {
+            collect_tolerant_value(cur, 0, mut out, mut over_depth)
+        }
+    }
+    if raw.get_view("hotkeys") is .Some(hotkeys) && hotkeys is .Object { values, .. } {
+        for i in 0..values.len() {
+            let row = values.get(i)
+            let .Some(args) = row.get_view("args") else { continue }
+            let .Object { keys: ak, values: av } = args else { continue }
+            let is_shot = isocast.proto.canonical_hotkey_action(row) == "program.screenshot"
+            for j in 0..ak.len() {
+                let k = ak.get(j)
+                let child = av.get(j)
+                if child.is_null() || (is_shot && k == "path") { continue }
+                if k == "files" && child is .List { items } {
+                    for m in 0..items.len() {
+                        if items.get(m) is .Str(p) && !p.is_empty() {
+                            let _ = out.insert(p.clone())
+                        }
+                    }
+                } else if child.is_array() || child.is_object() {
+                    collect_tolerant_value(child, 0, mut out, mut over_depth)
+                } else if (k is "file" | "path" | "image" | "audio_file" | "audio_path") &&
+                    child is .Str(p) && !p.is_empty() {
+                    let _ = out.insert(p.clone())
+                }
+            }
+        }
+    }
+    (out.to_vec_cloned(), over_depth)
+}
+
+priv fn compute_revoked_plugin_media_for(s: Server, raw: std.json.Value) -> (Vec<str>, bool)
+    needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !raw.is_object() { return (out, false) }
+    let idx = build_plugin_location_index(s)
+    if idx.bases.is_empty() && idx.linked.is_empty() { return (out, false) }
+    let (cands, over_depth) = collect_candidate_media_paths(raw)
+    for path in cands {
+        if plugin_location_owner_in(idx, s.cfg.home, s.cfg.os, path) is .Some(owner_id) {
+            if !plugin_location_file_allowed(s, owner_id, path) {
+                out.push(path.clone())
+            }
+        }
+    }
+    out.sort()
+    (out, over_depth)
+}
+
+priv fn sync_revoked_plugin_media(mut s: Server) needs { std.sys.Fs } {
+    let (revoked, over_depth) = compute_revoked_plugin_media_for(s, s.ctl.setup.raw)
+    s.revoked_media = revoked
+    s.revoked_over_depth = over_depth
+}
+
+priv fn has_plugin_owned_assets(s: Server) -> bool needs { std.sys.Fs } {
+    let col = s.book.collection
+    if (s.page_files.any { f => f.collection == col && !f.plugin.is_empty() }) { return true }
+    let idx = build_plugin_location_index(s)
+    if idx.bases.is_empty() && idx.linked.is_empty() { return false }
+    for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "browser" { continue }
+        let rp = browser_row_raw_file(row, s.cfg)
+        if !rp.is_empty() && plugin_location_owner_in(idx, s.cfg.home, s.cfg.os, rp).is_some() {
+            return true
+        }
+    }
+    let (cands, over_depth) = collect_candidate_media_paths(s.ctl.setup.raw)
+    if over_depth { return true }
+    for path in cands {
+        if plugin_location_owner_in(idx, s.cfg.home, s.cfg.os, path).is_some() { return true }
+    }
+    false
+}
+
+priv fn refresh_plugin_views(mut s: Server) needs { std.sys.Fs } {
+    sync_revoked_plugin_media(mut s)
+    refresh_binding_views(mut s)
+    if has_plugin_owned_assets(s) {
+        s.demand.roots_rev += 1
+        s.demand.version += 1
+    }
+}
+
+priv fn slice_has_str(items: [str], needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle { return true }
+    }
+    false
+}
+
+priv fn value_contains_revoked(v: std.json.Value, revoked: [str], depth: u64) -> bool fails { Fault } {
+    if depth > MEDIA_SCRUB_MAX_DEPTH {
+        fail fault("setup: media settings nested too deeply to scrub")
+    }
+    match v {
+        .Str(text) => slice_has_str(revoked, text),
+        .List { items } => {
+            for i in 0..items.len() {
+                if value_contains_revoked(items.get(i), revoked, depth + 1)? { return true }
+            }
+            false
+        },
+        .Object { values, .. } => {
+            for i in 0..values.len() {
+                if value_contains_revoked(values.get(i), revoked, depth + 1)? { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn scrub_revoked_value(v: std.json.Value, revoked: [str], depth: u64) -> std.json.Value fails { Fault } {
+    if depth > MEDIA_SCRUB_MAX_DEPTH {
+        fail fault("setup: media settings nested too deeply to scrub")
+    }
+    if !value_contains_revoked(v, revoked, depth)? { return v.clone() }
+    match v {
+        .Str(text) => if slice_has_str(revoked, text) { isocast.proto.string("") } else { v.clone() },
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() {
+                let item = items.get(i)
+                if item is .Str(text) && slice_has_str(revoked, text) { continue }
+                out.push(scrub_revoked_value(item, revoked, depth + 1)?)
+            }
+            isocast.proto.array(out)
+        },
+        .Object { keys, values } => {
+            let obj = std.json.object()
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let val = values.get(i)
+                if (k == "filters" || k == "audio_filters") && val.is_array() {
+                    let kept: Vec<std.json.Value> = []
+                    for f in isocast.proto.items(val) {
+                        if (try value_contains_revoked(f, revoked, depth + 2)) is .Ok(hit) && !hit {
+                            kept.push(f.clone())
+                        }
+                    }
+                    obj.push(k, isocast.proto.array(kept))
+                    continue
+                }
+                if (k is "transition" | "show_transition" | "hide_transition") && val.is_object() {
+                    let hit = match try value_contains_revoked(val, revoked, depth + 1) {
+                        .Ok(h) => h,
+                        .Err(_) => true,
+                    }
+                    if hit {
+                        obj.push(k, isocast.proto.object([("kind", isocast.proto.string("cut"))]))
+                        continue
+                    }
+                }
+                if k == "transition_from" && val is .Object { keys: tk, values: tv } {
+                    let tobj = std.json.object()
+                    for j in 0..tk.len() {
+                        let tval = tv.get(j)
+                        let hit = match try value_contains_revoked(tval, revoked, depth + 2) {
+                            .Ok(h) => h,
+                            .Err(_) => true,
+                        }
+                        if tval.is_object() && hit {
+                            tobj.push(tk.get(j), isocast.proto.object([("kind", isocast.proto.string("cut"))]))
+                        } else if (try scrub_revoked_value(tval, revoked, depth + 2)) is .Ok(sv) {
+                            tobj.push(tk.get(j), sv)
+                        }
+                    }
+                    obj.push(k, tobj.finish())
+                    continue
+                }
+                if (k is "file" | "path" | "image" | "audio_file" | "audio_path") &&
+                    val is .Str(text) && slice_has_str(revoked, text) {
+                    continue
+                }
+                obj.push(k, scrub_revoked_value(val, revoked, depth + 1)?)
+            }
+            obj.finish()
+        },
+        _ => v.clone(),
+    }
+}
+
+/// Scrub a scene `items` array per item; if scrubbing one item fails (e.g.
+/// nested past `MEDIA_SCRUB_MAX_DEPTH`), drop just that item and keep siblings.
+priv fn scrub_scene_items(items_val: std.json.Value, revoked: [str], depth: u64, drop_touched: bool) -> (std.json.Value, bool) {
+    let .List { items } = items_val else { return (items_val.clone(), false) }
+    let out: Vec<std.json.Value> = []
+    let changed = false
+    for i in 0..items.len() {
+        let item = items.get(i)
+        match try value_contains_revoked(item, revoked, depth + 1) {
+            .Err(_) => {
+                // Drop only this over-deep item.
+                changed = true
+            },
+            .Ok(false) => out.push(item.clone()),
+            .Ok(true) => {
+                changed = true
+                if drop_touched { continue }
+                if (try scrub_revoked_value(item, revoked, depth + 1)) is .Ok(cleaned) {
+                    out.push(cleaned)
+                }
+            },
+        }
+    }
+    if !changed { return (items_val.clone(), false) }
+    (isocast.proto.array(out), true)
+}
+
+priv fn scrub_scene_layout(layout: std.json.Value, revoked: [str], depth: u64, drop_touched: bool) -> (std.json.Value, bool) {
+    let .Object { keys, values } = layout else { return (layout.clone(), false) }
+    let obj = std.json.object()
+    let changed = false
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if k == "items" && v.is_array() {
+            let (ni, ch) = scrub_scene_items(v, revoked, depth + 1, drop_touched)
+            if ch { changed = true }
+            obj.push(k, ni)
+        } else if (k == "vertical" || k == "canvases") && v.is_object() {
+            if k == "vertical" {
+                let (nv, ch) = scrub_scene_layout(v, revoked, depth + 1, drop_touched)
+                if ch { changed = true }
+                obj.push(k, nv)
+            } else if v is .Object { keys: ck, values: cv } {
+                let cobj = std.json.object()
+                for j in 0..ck.len() {
+                    let (nc, ch) = scrub_scene_layout(cv.get(j), revoked, depth + 2, drop_touched)
+                    if ch { changed = true }
+                    cobj.push(ck.get(j), nc)
+                }
+                obj.push(k, cobj.finish())
+            }
+        } else if (k == "filters" || k == "audio_filters") && v.is_array() {
+            let kept: Vec<std.json.Value> = []
+            let fch = false
+            for f in isocast.proto.items(v) {
+                if (try value_contains_revoked(f, revoked, depth + 2)) is .Ok(hit) && !hit {
+                    kept.push(f.clone())
+                } else {
+                    fch = true
+                }
+            }
+            if fch { changed = true }
+            obj.push(k, isocast.proto.array(kept))
+        } else if k == "transition" && v.is_object() {
+            let hit = match try value_contains_revoked(v, revoked, depth + 1) { .Ok(h) => h, .Err(_) => true }
+            if hit {
+                changed = true
+                obj.push(k, isocast.proto.object([("kind", isocast.proto.string("cut"))]))
+            } else {
+                obj.push(k, v)
+            }
+        } else if k == "transition_from" && v is .Object { keys: tk, values: tv } {
+            let tobj = std.json.object()
+            let tch = false
+            for j in 0..tk.len() {
+                let tval = tv.get(j)
+                let hit = match try value_contains_revoked(tval, revoked, depth + 2) { .Ok(h) => h, .Err(_) => true }
+                if tval.is_object() && hit {
+                    tch = true
+                    tobj.push(tk.get(j), isocast.proto.object([("kind", isocast.proto.string("cut"))]))
+                } else if (try scrub_revoked_value(tval, revoked, depth + 2)) is .Ok(sv) {
+                    if !isocast.proto.json_equal(sv, tval) { tch = true }
+                    tobj.push(tk.get(j), sv)
+                } else {
+                    tch = true
+                }
+            }
+            if tch { changed = true }
+            obj.push(k, tobj.finish())
+        } else if v.is_object() && isocast.proto.get(v, "items").is_array() {
+            let (nl, ch) = scrub_scene_layout(v, revoked, depth + 1, drop_touched)
+            if ch { changed = true }
+            obj.push(k, nl)
+        } else {
+            match try scrub_revoked_value(v, revoked, depth + 1) {
+                .Ok(sv) => {
+                    if !isocast.proto.json_equal(sv, v) { changed = true }
+                    obj.push(k, sv)
+                },
+                .Err(_) => {
+                    changed = true
+                    if k == "transition" { obj.push(k, isocast.proto.object([("kind", isocast.proto.string("cut"))])) }
+                },
+            }
+        }
+    }
+    if !changed { return (layout.clone(), false) }
+    (obj.finish(), true)
+}
+
+priv fn strip_mask_filters(filters_val: std.json.Value, dropped: [str]) -> (std.json.Value, bool) {
+    let .List { items } = filters_val else { return (filters_val.clone(), false) }
+    let kept: Vec<std.json.Value> = []
+    let changed = false
+    for i in 0..items.len() {
+        let f = items.get(i)
+        if isocast.proto.text(f, "kind", "") == "source_mask" &&
+            slice_has_str(dropped, isocast.proto.text(f, "mask_source", "")) {
+            changed = true
+        } else {
+            kept.push(f.clone())
+        }
+    }
+    if !changed { return (filters_val.clone(), false) }
+    (isocast.proto.array(kept), true)
+}
+
+priv fn strip_items_source_refs(items_val: std.json.Value, dropped: [str], depth: u64) -> (std.json.Value, bool) {
+    if depth > MEDIA_SCRUB_MAX_DEPTH { return (items_val.clone(), false) }
+    let .List { items } = items_val else { return (items_val.clone(), false) }
+    let out: Vec<std.json.Value> = []
+    let changed = false
+    for i in 0..items.len() {
+        let it = items.get(i)
+        let sid = isocast.proto.text(it, "source", "")
+        let csid = isocast.proto.text(isocast.proto.get(it, "content"), "source", "")
+        if (!sid.is_empty() && slice_has_str(dropped, sid)) ||
+            (!csid.is_empty() && slice_has_str(dropped, csid)) {
+            changed = true
+            continue
+        }
+        let cur = it.clone()
+        let ch = isocast.proto.get(cur, "children")
+        if ch.is_array() {
+            let (nc, cch) = strip_items_source_refs(ch, dropped, depth + 1)
+            if cch { cur = assigned(cur, "children", nc); changed = true }
+        }
+        let fl = isocast.proto.get(cur, "filters")
+        if fl.is_array() {
+            let (nf, fch) = strip_mask_filters(fl, dropped)
+            if fch { cur = assigned(cur, "filters", nf); changed = true }
+        }
+        out.push(cur)
+    }
+    if !changed { return (items_val.clone(), false) }
+    (isocast.proto.array(out), true)
+}
+
+priv fn strip_layout_source_refs(layout: std.json.Value, dropped: [str], depth: u64) -> (std.json.Value, bool) {
+    if depth > MEDIA_SCRUB_MAX_DEPTH { return (layout.clone(), false) }
+    let .Object { keys, values } = layout else { return (layout.clone(), false) }
+    let obj = std.json.object()
+    let changed = false
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if k == "items" && v.is_array() {
+            let (ni, ch) = strip_items_source_refs(v, dropped, depth + 1)
+            if ch { changed = true }
+            obj.push(k, ni)
+        } else if k == "filters" && v.is_array() {
+            let (nf, ch) = strip_mask_filters(v, dropped)
+            if ch { changed = true }
+            obj.push(k, nf)
+        } else if k == "vertical" && v.is_object() {
+            let (nv, ch) = strip_layout_source_refs(v, dropped, depth + 1)
+            if ch { changed = true }
+            obj.push(k, nv)
+        } else if k == "canvases" && v is .Object { keys: ck, values: cv } {
+            let cobj = std.json.object()
+            for j in 0..ck.len() {
+                let (nc, ch) = strip_layout_source_refs(cv.get(j), dropped, depth + 2)
+                if ch { changed = true }
+                cobj.push(ck.get(j), nc)
+            }
+            obj.push(k, cobj.finish())
+        } else if v.is_object() && isocast.proto.get(v, "items").is_array() {
+            let (nl, ch) = strip_layout_source_refs(v, dropped, depth + 1)
+            if ch { changed = true }
+            obj.push(k, nl)
+        } else {
+            obj.push(k, v)
+        }
+    }
+    if !changed { return (layout.clone(), false) }
+    (obj.finish(), true)
+}
+
+priv fn strip_id_list(val: std.json.Value, dropped: [str]) -> (std.json.Value, bool) {
+    let .List { items } = val else { return (val.clone(), false) }
+    let out: Vec<std.json.Value> = []
+    let changed = false
+    for i in 0..items.len() {
+        let it = items.get(i)
+        if it is .Str(id) && slice_has_str(dropped, id) { changed = true }
+        else { out.push(it.clone()) }
+    }
+    if !changed { return (val.clone(), false) }
+    (isocast.proto.array(out), true)
+}
+
+/// Remove dangling references to sources dropped during media scrubbing from
+/// scenes (including nested groups and extra canvases), sibling sources
+/// (sidechain, source_mask, audio_source), recording/ISO routing,
+/// virtual_camera, and failover_rules.
+priv fn strip_dropped_source_refs(raw: std.json.Value, dropped: [str]) -> std.json.Value {
+    if dropped.is_empty() { return raw.clone() }
+    let doc = raw.clone()
+    let srcs = isocast.proto.get(doc, "sources")
+    if srcs.is_array() {
+        let out: Vec<std.json.Value> = []
+        let ch = false
+        for row in isocast.proto.items(srcs) {
+            let cur = row.clone()
+            let af = isocast.proto.get(cur, "audio_filters")
+            if af.is_array() {
+                let naf: Vec<std.json.Value> = []
+                let ach = false
+                for f in isocast.proto.items(af) {
+                    if slice_has_str(dropped, isocast.proto.text(f, "sidechain_source", "")) {
+                        naf.push(assigned(f, "sidechain_source", .Null))
+                        ach = true
+                    } else { naf.push(f.clone()) }
+                }
+                if ach { cur = assigned(cur, "audio_filters", isocast.proto.array(naf)); ch = true }
+            }
+            let vf = isocast.proto.get(cur, "filters")
+            if vf.is_array() {
+                let (nvf, fch) = strip_mask_filters(vf, dropped)
+                if fch { cur = assigned(cur, "filters", nvf); ch = true }
+            }
+            let asrc = isocast.proto.text(cur, "audio_source", "")
+            if !asrc.is_empty() && slice_has_str(dropped, asrc) {
+                cur = assigned(cur, "audio_source", isocast.proto.string("none"))
+                ch = true
+            }
+            out.push(cur)
+        }
+        if ch { doc = assigned(doc, "sources", isocast.proto.array(out)) }
+    }
+    let scs = isocast.proto.get(doc, "scenes")
+    if scs.is_array() {
+        let out: Vec<std.json.Value> = []
+        let ch = false
+        for sc in isocast.proto.items(scs) {
+            let (ns, sch) = strip_layout_source_refs(sc, dropped, 1)
+            if sch { ch = true }
+            out.push(ns)
+        }
+        if ch { doc = assigned(doc, "scenes", isocast.proto.array(out)) }
+    }
+    let rec = isocast.proto.get(doc, "recording")
+    if rec.is_object() {
+        let rch = false
+        let prog = isocast.proto.get(rec, "program")
+        if prog.is_object() {
+            let (na, ach) = strip_id_list(isocast.proto.get(prog, "audio"), dropped)
+            if ach { rec = assigned(rec, "program", assigned(prog, "audio", na)); rch = true }
+        }
+        let iso = isocast.proto.get(rec, "iso")
+        if iso.is_object() {
+            let ich = false
+            let (ns, sch) = strip_id_list(isocast.proto.get(iso, "sources"), dropped)
+            if sch { iso = assigned(iso, "sources", ns); ich = true }
+            let (na, ach) = strip_id_list(isocast.proto.get(iso, "audio"), dropped)
+            if ach { iso = assigned(iso, "audio", na); ich = true }
+            let sa = isocast.proto.get(iso, "source_audio")
+            if sa is .Object { keys, values } {
+                let sobj = std.json.object()
+                let sach = false
+                for i in 0..keys.len() {
+                    let k = keys.get(i)
+                    if slice_has_str(dropped, k) { sach = true; continue }
+                    let (nv, vch) = strip_id_list(values.get(i), dropped)
+                    if vch {
+                        sach = true
+                        if nv is .List { items } && items.len() > 0 { sobj.push(k, nv) }
+                    } else {
+                        sobj.push(k, values.get(i))
+                    }
+                }
+                if sach { iso = assigned(iso, "source_audio", sobj.finish()); ich = true }
+            }
+            if ich { rec = assigned(rec, "iso", iso); rch = true }
+        }
+        if rch { doc = assigned(doc, "recording", rec) }
+    }
+    let vert = isocast.proto.get(doc, "vertical")
+    if vert.is_object() {
+        let vrec = isocast.proto.get(vert, "recording")
+        if vrec.is_object() {
+            let (na, ach) = strip_id_list(isocast.proto.get(vrec, "audio"), dropped)
+            if ach { doc = assigned(doc, "vertical", assigned(vert, "recording", assigned(vrec, "audio", na))) }
+        }
+    }
+    let cvs = isocast.proto.get(doc, "canvases")
+    if cvs.is_array() {
+        let ncvs: Vec<std.json.Value> = []
+        let cch = false
+        for cv in isocast.proto.items(cvs) {
+            let crec = isocast.proto.get(cv, "recording")
+            if crec.is_object() {
+                let (na, ach) = strip_id_list(isocast.proto.get(crec, "audio"), dropped)
+                if ach { ncvs.push(assigned(cv, "recording", assigned(crec, "audio", na))); cch = true; continue }
+            }
+            ncvs.push(cv.clone())
+        }
+        if cch { doc = assigned(doc, "canvases", isocast.proto.array(ncvs)) }
+    }
+    let vc = isocast.proto.get(doc, "virtual_camera")
+    if vc.is_object() && isocast.proto.text(vc, "target", "") == "source" &&
+        slice_has_str(dropped, isocast.proto.text(vc, "source", "")) {
+        doc = assigned(doc, "virtual_camera", assigned(assigned(vc, "target", isocast.proto.string("program")), "source", .Null))
+    }
+    let rules = isocast.proto.get(doc, "failover_rules")
+    if rules.is_array() {
+        let kept: Vec<std.json.Value> = []
+        let rch = false
+        for r in isocast.proto.items(rules) {
+            if slice_has_str(dropped, isocast.proto.text(r, "source", "")) { rch = true }
+            else { kept.push(r.clone()) }
+        }
+        if rch { doc = assigned(doc, "failover_rules", isocast.proto.array(kept)) }
+    }
+    doc
+}
+
+priv fn scrub_revoked_media_pass(raw: std.json.Value, revoked: [str], drop_touched: bool) -> std.json.Value {
+    let doc = raw.clone()
+    let dropped_sources: Vec<str> = []
+    let raw_sources = isocast.proto.get(doc, "sources")
+    if raw_sources.is_array() {
+        let next_sources: Vec<std.json.Value> = []
+        let src_changed = false
+        for row in isocast.proto.items(raw_sources) {
+            let sid = isocast.proto.text(row, "id", "")
+            match try value_contains_revoked(row, revoked, 1) {
+                .Err(_) => {
+                    src_changed = true
+                    if !sid.is_empty() && !dropped_sources.contains(sid) { dropped_sources.push(sid) }
+                },
+                .Ok(false) => next_sources.push(row.clone()),
+                .Ok(true) => {
+                    src_changed = true
+                    if drop_touched {
+                        if !sid.is_empty() && !dropped_sources.contains(sid) { dropped_sources.push(sid) }
+                        continue
+                    }
+                    let without_filters = assigned(assigned(row, "filters", .Null), "audio_filters", .Null)
+                    let own_revoked = match try value_contains_revoked(without_filters, revoked, 1) {
+                        .Ok(h) => h,
+                        .Err(_) => true,
+                    }
+                    if (try scrub_revoked_value(row, revoked, 1)) is .Ok(cleaned) {
+                        let out_row = if own_revoked { assigned(cleaned, "enabled", isocast.proto.value(false)) } else { cleaned }
+                        next_sources.push(out_row)
+                    } else if !sid.is_empty() && !dropped_sources.contains(sid) {
+                        dropped_sources.push(sid)
+                    }
+                },
+            }
+        }
+        if src_changed { doc = assigned(doc, "sources", isocast.proto.array(next_sources)) }
+    }
+    let raw_scenes = isocast.proto.get(doc, "scenes")
+    if raw_scenes.is_array() {
+        let next_scenes: Vec<std.json.Value> = []
+        let sc_changed = false
+        for sc in isocast.proto.items(raw_scenes) {
+            let (ns, ch) = scrub_scene_layout(sc, revoked, 1, drop_touched)
+            if ch { sc_changed = true }
+            next_scenes.push(ns)
+        }
+        if sc_changed { doc = assigned(doc, "scenes", isocast.proto.array(next_scenes)) }
+    }
+    for key in ["audio", "cover"] {
+        let cur = isocast.proto.get(doc, key)
+        if cur.is_null() { continue }
+        match try value_contains_revoked(cur, revoked, 0) {
+            .Ok(false) => {},
+            .Ok(true) => {
+                if drop_touched { doc = assigned(doc, key, .Null) }
+                else if (try scrub_revoked_value(cur, revoked, 0)) is .Ok(sv) { doc = assigned(doc, key, sv) }
+                else { doc = assigned(doc, key, .Null) }
+            },
+            .Err(_) => { doc = assigned(doc, key, .Null) },
+        }
+    }
+    let tr = isocast.proto.get(doc, "transition")
+    if !tr.is_null() {
+        let hit = match try value_contains_revoked(tr, revoked, 0) { .Ok(h) => h, .Err(_) => true }
+        if hit {
+            doc = assigned(doc, "transition", isocast.proto.object([("kind", isocast.proto.string("cut"))]))
+        }
+    }
+    let presets = isocast.proto.get(doc, "transition_presets")
+    if presets is .Object { keys, values } {
+        let obj = std.json.object()
+        let pchanged = false
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let val = values.get(i)
+            let hit = match try value_contains_revoked(val, revoked, 1) { .Ok(h) => h, .Err(_) => true }
+            if hit {
+                obj.push(k, isocast.proto.object([("kind", isocast.proto.string("cut"))]))
+                pchanged = true
+            } else { obj.push(k, val) }
+        }
+        if pchanged { doc = assigned(doc, "transition_presets", obj.finish()) }
+    }
+    let hotkeys = isocast.proto.get(doc, "hotkeys")
+    if hotkeys is .Object { keys, values } {
+        let hobj = std.json.object()
+        let hchanged = false
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let row = values.get(i)
+            let args = isocast.proto.get(row, "args")
+            if !args.is_object() { hobj.push(k, row); continue }
+            match try value_contains_revoked(args, revoked, 0) {
+                .Ok(false) => hobj.push(k, row),
+                .Err(_) => { hchanged = true },
+                .Ok(true) => {
+                    hchanged = true
+                    if drop_touched { continue }
+                    let is_shot = isocast.proto.canonical_hotkey_action(row) == "program.screenshot"
+                    let shot_path = if is_shot { isocast.proto.get(args, "path") } else { std.json.Value.Null }
+                    if (try scrub_revoked_value(args, revoked, 0)) is .Ok(cleaned_in) {
+                        let cleaned_args = if is_shot && !shot_path.is_null() {
+                            assigned(cleaned_in, "path", shot_path)
+                        } else { cleaned_in }
+                        hobj.push(k, assigned(row, "args", cleaned_args))
+                    }
+                },
+            }
+        }
+        if hchanged { doc = assigned(doc, "hotkeys", hobj.finish()) }
+    }
+    if !dropped_sources.is_empty() {
+        doc = strip_dropped_source_refs(doc, dropped_sources.view_of())
+    }
+    doc
+}
+
+/// Scrub revoked plugin-folder media paths (and any entry nested past
+/// `MEDIA_SCRUB_MAX_DEPTH`) without ever blanking unrelated sources/scenes or
+/// aborting publication. If scrubbing an entry makes the setup fail to parse
+/// (or leaves a revoked path behind), drop only the touched entries.
+priv fn scrub_revoked_media_doc(raw: std.json.Value, revoked: [str], over_depth: bool) -> std.json.Value {
+    if revoked.is_empty() && !over_depth { return raw.clone() }
+    let first = scrub_revoked_media_pass(raw, revoked, false)
+    let (rem, rem_over) = collect_candidate_media_paths(first)
+    let clean = !rem_over && !(rem.any { p => slice_has_str(revoked, p) })
+    if clean && (try isocast.proto.from_setup(first)).is_ok() { return first }
+    scrub_revoked_media_pass(raw, revoked, true)
+}
+
+priv fn filter_plugin_media_raw(s: Server, raw: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+    let (revoked, over_depth) = compute_revoked_plugin_media_for(s, raw)
+    scrub_revoked_media_doc(raw, revoked.view_of(), over_depth)
+}
+
+priv fn published_setup_fs(s: Server) -> isocast.proto.Setup needs { std.sys.Fs } {
+    let raw = filter_plugin_media_raw(s, render_setup_raw(s, .LocalPerson { by: "local" }))
+    if (try isocast.proto.from_setup(raw)) is .Ok(parsed) { return parsed }
+    // Last-resort fallback only strips the media sections rather than
+    // republishing a revoked plugin file or aborting the engine.
+    let minimal = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)),
+        ("name", isocast.proto.string(s.ctl.setup.name)),
+        ("canvas", isocast.proto.object([
+            ("width", isocast.proto.value(s.ctl.setup.canvas.width)),
+            ("height", isocast.proto.value(s.ctl.setup.canvas.height)),
+            ("fps", isocast.proto.value(s.ctl.setup.canvas.fps)),
+        ])),
+        ("recording", isocast.proto.get(s.ctl.setup.raw, "recording")),
+        ("sources", isocast.proto.array([])),
+        ("scenes", isocast.proto.array([])),
+    ])
+    isocast.proto.from_setup(minimal) ?? s.ctl.setup.clone()
+}
+
+/// Reject collection-only fields in a profile imported by a restricted caller,
+/// deriving the allowed fields directly from `part(..., true)` (which wraps
+/// `library_part(..., true)` and matches Rust 0.0.19's `Profile` export).
+priv fn check_extra_canvas_recording_routing(rec: std.json.Value, field: str) fails { isocast.proto.RpcError } {
+    if !rec.is_object() { return }
+    for rk in ["audio", "sources", "source_audio"] {
+        let rv = isocast.proto.get(rec, rk)
+        if !rv.is_null() && (!rv.is_array() || rv.len() > 0) && (!rv.is_object() || rv.len() > 0) {
+            fail isocast.proto.denied("$field.$rk: source/audio routing belongs in the collection")
+        }
+    }
+}
+
+priv fn check_restricted_profile_fields(doc: std.json.Value) fails { isocast.proto.RpcError } {
+    let .Object { keys, values } = doc else { return }
+    if !isocast.proto.collect_pasted_keys(doc).is_empty() {
+        fail isocast.proto.invalid("profile.stream.server: contains a pasted stream key; set it with stream_key_set")
+    }
+    let stripped = isocast.proto.merge_patch(doc, isocast.proto.object([
+        ("kind", .Null), ("id", .Null), ("record", .Null), ("output", .Null),
+    ]))
+    let kept = part(stripped, true)
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if v.is_null() || (k is "kind" | "id" | "record" | "output") { continue }
+        if k == "canvas" {
+            if !v.is_object() { fail isocast.proto.invalid("profile.canvas: expected an object") }
+            let kept_c = isocast.proto.get(kept, "canvas")
+            if !isocast.proto.json_equal(strip_json_nulls(v), strip_json_nulls(kept_c)) {
+                fail isocast.proto.denied("profile.canvas: collection field is not allowed in a profile")
+            }
+            continue
+        }
+        if k == "vertical" {
+            if !v.is_object() { fail isocast.proto.invalid("profile.vertical: expected an object") }
+            let kept_v = isocast.proto.get(kept, "vertical")
+            if !isocast.proto.json_equal(strip_json_nulls(v), strip_json_nulls(kept_v)) {
+                fail isocast.proto.denied("profile.vertical: collection field is not allowed in a profile")
+            }
+            check_extra_canvas_recording_routing(isocast.proto.get(v, "recording"), "profile.vertical.recording")?
+            continue
+        }
+        if k == "canvases" {
+            if !v.is_array() { fail isocast.proto.invalid("profile.canvases: expected an array") }
+            let rows = isocast.proto.items(v)
+            if rows.is_empty() { continue }
+            let kept_rows = isocast.proto.items(isocast.proto.get(kept, "canvases"))
+            if rows.len() != kept_rows.len() {
+                fail isocast.proto.invalid("profile.canvases: expected objects")
+            }
+            for j in 0..rows.len() {
+                if !isocast.proto.json_equal(strip_json_nulls(rows[j]), strip_json_nulls(kept_rows[j])) {
+                    fail isocast.proto.denied("profile.canvases[$j]: collection field is not allowed in a profile")
+                }
+                check_extra_canvas_recording_routing(isocast.proto.get(rows[j], "recording"), "profile.canvases[$j].recording")?
+            }
+            continue
+        }
+        if k == "recording" {
+            if v.is_object() {
+                let kept_r = isocast.proto.get(kept, "recording")
+                if !isocast.proto.json_equal(strip_json_nulls(v), strip_json_nulls(kept_r)) {
+                    fail isocast.proto.denied("profile.recording: source/audio routing belongs in the collection")
+                }
+            }
+            continue
+        }
+        if isocast.proto.get(kept, k).is_null() {
+            fail isocast.proto.denied("profile.$k: collection field is not allowed in a profile; supply it in the collection")
+        }
+    }
+}
+
+test "round 2: bound file grants, bound linked folders, account_home, and protected write roots" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, mediaio.Sim, Host.Disabled } {
+        provide { FsBackedStorage } {
+            let d = std.r#test.TempDir.with_prefix("isocast-p111-r2-bind-")?
+            defer d.close()?
+            let root = std.sys.Fs.resolve(d.path())?
+            let home = "$root/scratch-home"
+            let real_home = "$root/real-home"
+            let book_dir = "$root/book"
+            let plugins = "$root/plugins"
+            let personal = "$root/personal"
+            let ext_dir = "$root/ext"
+            let link_src = "$root/lsrc"
+            for dir in ["$home/docs", "$real_home/.ssh", "$real_home/Library/Keychains", "$real_home/pub",
+                        "$book_dir/keys", "$plugins/p/code", "$plugins/p/data/reports",
+                        "$plugins/lk/data", personal.clone(), ext_dir.clone(), link_src.clone()] {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+            std.sys.write_text("$personal/secret.txt", "no")?
+            std.sys.write_text("$ext_dir/ok.txt", "yes")?
+            std.sys.write_text("$real_home/.ssh/id_ed25519", "real-ssh")?
+            std.sys.write_text("$real_home/Library/Keychains/login.keychain-db", "real-kc")?
+            std.sys.write_text("$real_home/pub/a.txt", "pub")?
+            std.sys.write_text("$link_src/isocast-plugin.toml", "id = \"lk\"\nname = \"LK\"\nversion = \"0.1.0\"\napi = 1\n[permissions]\nmethods = [\"files_list\"]\n")?
+
+            let cfg = Settings { os: "macos", home: home.clone(), account_home: real_home.clone(), obs_folder: "",
+                ring_transport: "", ring_service: "", service: "", plugins: plugins.clone(), file_keys: true,
+                report_to: "", twitch: "", youtube: "", kick: "", stalled: "", no_picture: false, gpu_fault: "",
+                screen_script: "", socket: "$root/d.sock", setup: "$book_dir/live.json", cache: "$root/cache",
+                meter: "", shader: "", inject: "", hold: "", log: "$root/logs", require_hw: false }
+            let book = Book { dir: book_dir.clone(), log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+            let setup = isocast.proto.parse_setup("{\"version\":1,\"name\":\"S\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"recording\":{\"folder\":\"$book_dir/keys\",\"program\":{\"encoder\":{\"codec\":\"h264\"}}},\"sources\":[],\"scenes\":[]}")?
+            let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+            defer s.key.wipe()
+            note_recording_root_for(mut s, "$book_dir/keys", true)
+
+            let m = isocast.library.PluginManifest.parse(
+                "{\"id\":\"p\",\"name\":\"P\",\"version\":\"1.0.0\",\"api\":1,\"permissions\":{\"methods\":[\"files_list\"],\"files\":[\"$plugins/p/data/reports\",\"$ext_dir\",\"$real_home\"]}}")?
+            let fb = bind_plugin_files(s, "p", m.permissions.files, .None)
+            assert !(fb.any { b => b.chosen == "$plugins/p/data/reports" })
+            s.extensions.push(Extension { manifest: m, recordings: "write", filters: [], enabled: true, file_bindings: fb })
+            let caller = isocast.proto.Caller.Plugin { id: "p", scopes: ["files_list"] }
+
+            std.sys.Fs.remove_tree("$plugins/p/data/reports")?
+            std.sys.Fs.symlink(personal, "$plugins/p/data/reports")?
+            assert !(plugin_granted_files(s, s.extensions[0]).contains(personal))
+            assert (try files(mut s, caller, "files_list", isocast.proto.object([("path", isocast.proto.string(personal))]))) is .Err(e1) && e1.code == isocast.proto.NOT_PERMITTED
+            assert (try files(mut s, caller, "files_list", isocast.proto.object([("path", isocast.proto.string("$plugins/p/data/reports"))]))) is .Err(e2) && e2.code == isocast.proto.NOT_PERMITTED
+            let fb_re = bind_plugin_files(s, "p", s.extensions[0].manifest.permissions.files, .None)
+            assert !(fb_re.any { b => b.target == personal })
+
+            assert plugin_granted_files(s, s.extensions[0]).contains(ext_dir)
+            std.sys.Fs.rename(ext_dir, "$root/ext-orig")?
+            std.sys.Fs.symlink(personal, ext_dir)?
+            assert !(plugin_granted_files(s, s.extensions[0]).contains(ext_dir))
+            assert !(plugin_granted_files(s, s.extensions[0]).contains(personal))
+            let fb_imp = bind_plugin_files(s, "p", s.extensions[0].manifest.permissions.files, .Some(s.extensions[0].file_bindings.clone()))
+            assert !(fb_imp.any { b => b.target == personal })
+
+            assert allowed_media(s, caller, "$real_home/pub/a.txt")
+            assert !allowed_media(s, caller, "$real_home/.ssh/id_ed25519")
+            assert !allowed_media(s, caller, "$real_home/Library/Keychains/login.keychain-db")
+            assert (try files(mut s, caller, "files_list", isocast.proto.object([("path", isocast.proto.string("$real_home/.ssh"))]))) is .Err(e6) && e6.code == isocast.proto.NOT_PERMITTED
+
+            assert plugin_write_roots(s, s.extensions[0]) == ["$plugins/p/data"]
+            std.sys.write_text("$book_dir/keys/k", "secret")?
+            assert !allowed_media(s, caller, "$book_dir/keys/k")
+
+            let lm = isocast.library.PluginManifest.parse(
+                "{\"id\":\"lk\",\"name\":\"LK\",\"version\":\"0.1.0\",\"api\":1,\"permissions\":{\"methods\":[\"files_list\"]}}")?
+            s.extensions.push(Extension { manifest: lm, recordings: "", filters: [], enabled: true, linked: true, source: link_src.clone() })
+            let lcaller = isocast.proto.Caller.Plugin { id: "lk", scopes: ["files_list"] }
+            assert validated_linked_source(s, link_src, "lk") == .Some(link_src.clone())
+            std.sys.Fs.rename(link_src, "$root/lsrc-orig")?
+            std.sys.Fs.symlink("$real_home/.ssh", link_src)?
+            assert validated_linked_source(s, link_src, "lk").is_none()
+            assert (try files(mut s, lcaller, "files_list", isocast.proto.object([("path", isocast.proto.string(link_src))]))) is .Err(el1) && el1.code == isocast.proto.NOT_PERMITTED
+            assert !allowed_media(s, lcaller, "$real_home/.ssh/id_ed25519")
+            assert (try reload_linked_plugin(mut s, 1, false)).is_err()
+        }
+    }
+}
+
+test "round 2c: tolerant scrub, lexical ownership, legacy plugin/, missing data file, sticky owners, profile and spelling" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, secrets.Secrets.Memory, mediaio.Sim, PluginTestHost, reactor.Reactor.Sim(reactor.Faults {}) } {
+        provide { FsBackedStorage } {
+            let d = std.r#test.TempDir.with_prefix("isocast-p111-r2c-")?
+            defer d.close()?
+            let root = std.sys.Fs.resolve(d.path())?
+            let base = "$root/plugins"
+            let base_alias = "$root/plugins-alias"
+            let book_dir = "$root/book"
+            let shared = "$root/shared"
+            for dir in ["$base/a/code", "$base/a/plugin", "$base/a/data/sub",
+                        "$base/b/code", "$base/b/data", book_dir.clone(), shared.clone()] {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+            std.sys.Fs.symlink(base, base_alias)?
+            std.sys.write_text("$base/a/data/page.html", "<h1>A</h1>")?
+            std.sys.write_text("$base/a/data/show.png", "png-a")?
+            std.sys.write_text("$base/a/data/note.txt", "note-a")?
+            std.sys.write_text("$base/a/data/sting.mov", "mov-a")?
+            std.sys.write_text("$base/a/plugin/legacy.png", "png-leg")?
+            std.sys.write_text("$base/a/plugin/legacy.html", "<h1>Leg</h1>")?
+            std.sys.write_text("$base/b/data/secret.html", "<h1>B</h1>")?
+            std.sys.write_text("$shared/s.html", "<h1>S</h1>")?
+            std.sys.Fs.symlink(shared, "$base/a/data/symdir")?
+            std.sys.Fs.symlink("$shared/s.html", "$base/a/data/sym.html")?
+            std.sys.Fs.symlink("$shared/missing.txt", "$base/a/data/dangling.txt")?
+
+            let setup_json = r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[],"scenes":[{"id":"main","items":[]}]}"#
+            let s = plugin_test_server(base_alias, book_dir, setup_json)?
+            defer s.key.wipe()
+            s.cfg.os = "macos"
+            s.cfg.home = root.clone()
+            s.book.collection = "default"
+            s.book.roots.set([shared.clone()])?
+
+            let ma = isocast.library.PluginManifest.parse(
+                "{\"id\":\"a\",\"name\":\"A\",\"version\":\"1.0.0\",\"api\":1,\"permissions\":{\"methods\":[\"apply_checked\"]}}")?
+            let mb = isocast.library.PluginManifest.parse(
+                "{\"id\":\"b\",\"name\":\"B\",\"version\":\"1.0.0\",\"api\":1,\"permissions\":{\"methods\":[\"apply_checked\"],\"network\":[\"https://example.com\"]}}")?
+            // Plugin `a` is carried over from 0.0.19 (non-empty rust_sha256).
+            s.extensions.push(Extension { manifest: ma, recordings: "", filters: [], enabled: true, listener: 101, grant_gen: 10, rust_sha256: "abc" })
+            s.extensions.push(Extension { manifest: mb, recordings: "", filters: [], enabled: true, listener: 102, grant_gen: 20 })
+            let ca = isocast.proto.Caller.Plugin { id: "a", scopes: ["apply_checked"] }
+            let cb = isocast.proto.Caller.Plugin { id: "b", scopes: ["apply_checked"] }
+
+            // 2. Lexical ownership: ~, uppercase (macOS), configured alias AND canonical spelling, removed plugin.
+            let idx = build_plugin_location_index(s)
+            assert plugin_location_owner_in(idx, s.cfg.home, s.cfg.os, "~/plugins/a/data/show.png") == .Some("a")
+            assert plugin_location_owner_in(idx, s.cfg.home, s.cfg.os, "~/plugins-alias/a/data/show.png") == .Some("a")
+            assert plugin_location_owner_in(idx, s.cfg.home, s.cfg.os, "$root/PLUGINS/A/data/show.png") == .Some("a")
+            assert plugin_location_owner_in(idx, s.cfg.home, s.cfg.os, "$base/gone/data/x.png") == .Some("gone")
+            assert !plugin_location_file_allowed(s, "gone", "$base/gone/data/x.png")
+            assert plugin_location_owner_in(idx, s.cfg.home, s.cfg.os, "$shared/s.html").is_none()
+
+            // 7. Accept ~/ and configured plugins-folder spelling when no component below it is a symlink.
+            let tilde_pg = isocast.proto.parse_json("{\"id\":\"tp\",\"kind\":\"browser\",\"file\":\"~/plugins-alias/a/data/page.html\"}")?
+            let ts = browser_page_for(s, ca, tilde_pg)?
+            assert ts.resolved == "$base/a/data/page.html" && (ts.flags & 12u32) == 12u32
+            // ~/ expands in picture_path and media_path, so canonical ~/ is accepted;
+            // a symlinked plugins-folder prefix cannot be opened under O_NOFOLLOW_ANY
+            // by native media readers, so allowed_media refuses it.
+            assert allowed_media(s, ca, "~/plugins/a/data/show.png")
+            assert !allowed_media(s, ca, "~/plugins-alias/a/data/show.png")
+            assert !allowed_media(s, ca, "$base_alias/a/data/show.png")
+            // selected_file skips every spelling of the plugins folder (including
+            // canonical, configured alias, case-folded, and external symlink to it).
+            let ext_link = "$root/ext-to-plugins"
+            std.sys.Fs.symlink("$base/a/data", ext_link)?
+            assert selected_file("$base/a/data/sym.html", s.cfg, [], true).is_none()
+            assert selected_file("$base_alias/a/data/sym.html", s.cfg, [], true).is_none()
+            assert selected_file("$root/PLUGINS/a/data/sym.html", s.cfg, [], true).is_none()
+            assert selected_file("$base/a/data/show.png", s.cfg, [], true).is_none()
+            assert selected_file("$ext_link/sym.html", s.cfg, [], true).is_none()
+            assert selected_file("$shared/s.html", s.cfg, [], true) == .Some("$shared/s.html")
+            // Symlink below the plugins folder is still rejected!
+            let sym_pg = isocast.proto.parse_json("{\"id\":\"sp\",\"kind\":\"browser\",\"file\":\"$base_alias/a/data/sym.html\"}")?
+            assert (try browser_page_for(s, ca, sym_pg)) is .Err(es) && es.code == isocast.proto.NOT_PERMITTED
+            assert !allowed_media(s, ca, "$base_alias/a/data/sym.html")
+            assert !allowed_media(s, ca, "$base_alias/a/data/symdir/s.html")
+
+            // 3. Carried-over 0.0.19 <plugins>/<id>/plugin/... works like code for media and local pages.
+            assert plugin_location_file_allowed(s, "a", "$base/a/plugin/legacy.png")
+            let leg_pg = isocast.proto.parse_json("{\"id\":\"lp\",\"kind\":\"browser\",\"url\":\"file://$base/a/plugin/legacy.html\"}")?
+            let leg_spec = publish_browser_page(s, leg_pg)?
+            assert leg_spec.owner == "a" && (leg_spec.flags & 12u32) == 12u32
+            // Non-carried-over plugin does NOT get plugin/ root.
+            s.extensions[0].rust_sha256 = ""
+            assert !plugin_location_file_allowed(s, "a", "$base/a/plugin/legacy.png")
+            s.extensions[0].rust_sha256 = "abc"
+
+            // 4. Not-yet-existing file in enabled plugin's data/ is allowed iff no symlink in existing prefix.
+            assert plugin_location_file_allowed(s, "a", "$base/a/data/future.txt")
+            assert plugin_location_file_allowed(s, "a", "$base/a/data/sub/newdir/future.txt")
+            assert !plugin_location_file_allowed(s, "a", "$base/a/data/dangling.txt")
+            assert !plugin_location_file_allowed(s, "a", "$base/a/data/symdir/future.txt")
+            assert !plugin_location_file_allowed(s, "a", "$base/a/code/future.txt")
+
+            // 1. Tolerant walk ignores non-string-list `files` field and never blanks the setup!
+            let weird_doc = isocast.proto.parse_json(
+                "{\"version\":1,\"name\":\"S\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"recording\":{\"folder\":\"/takes\",\"program\":{\"encoder\":{\"codec\":\"h264\"}}},\"sources\":[{\"id\":\"bg\",\"kind\":\"color\",\"color\":\"#112233\",\"files\":42},{\"id\":\"ok\",\"kind\":\"color\",\"color\":\"#223344\",\"files\":[1,\"$base/a/data/future.txt\"]}],\"scenes\":[{\"id\":\"main\",\"items\":[{\"source\":\"bg\"}]}]}")?
+            let weird_out = filter_plugin_media_raw(s, weird_doc)
+            assert isocast.proto.items(isocast.proto.get(weird_out, "sources")).len() == 2
+
+            // Sticky browser ownership across local full-setup save and CSS edit; URL change takes over.
+            let pg_row = isocast.proto.parse_json("{\"id\":\"pg\",\"kind\":\"browser\",\"url\":\"file://$base/a/data/page.html\"}")?
+            let http_row = isocast.proto.parse_json("{\"id\":\"hp\",\"kind\":\"browser\",\"url\":\"https://example.com/\"}")?
+            let doc_pages = assigned(weird_doc, "sources", isocast.proto.array([pg_row.clone(), http_row.clone()]))
+            let pf = s.page_files.clone()
+            assert remember_plugin_browser_files(s, mut pf, "default", .Null, assigned(doc_pages, "sources", isocast.proto.array([pg_row.clone()])), ca)
+            assert remember_plugin_browser_files(s, mut pf, "default", .Null, assigned(doc_pages, "sources", isocast.proto.array([http_row.clone()])), cb)
+            let _ = remember_browser_files(mut pf, "default", doc_pages, true, true, [], [])
+            s.page_files = pf
+            assert find_plugin_browser_file(s.page_files, "default", pg_row) is .Some(bfa) && bfa.plugin == "a"
+            assert find_plugin_browser_file(s.page_files, "default", assigned(http_row, "css", isocast.proto.string("body{}"))) is .Some(bfb) && bfb.plugin == "b"
+            assert find_plugin_browser_file(s.page_files, "default", assigned(http_row, "url", isocast.proto.string("https://other.example/"))).is_none()
+
+            // Deep nesting (16 children groups) + hotkey stinger scrubbed; over-deep item (75) drops ONLY that item!
+            let nested = isocast.proto.object([
+                ("id", isocast.proto.string("leaf")),
+                ("content", isocast.proto.object([("kind", isocast.proto.string("text")), ("file", isocast.proto.string("$base/a/data/note.txt"))])),
+            ])
+            for g in 0..16u64 {
+                nested = isocast.proto.object([("id", isocast.proto.string("g$g")), ("children", isocast.proto.array([nested]))])
+            }
+            let too_deep = isocast.proto.object([("file", isocast.proto.string("$base/a/data/note.txt"))])
+            for _ in 0..75u64 {
+                too_deep = isocast.proto.object([("x", too_deep)])
+            }
+            let keep_item = isocast.proto.object([("id", isocast.proto.string("keep")), ("source", isocast.proto.string("bg"))])
+            let deep_doc = isocast.proto.object([
+                ("version", isocast.proto.value(1u64)),
+                ("name", isocast.proto.string("S")),
+                ("canvas", isocast.proto.object([("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(30u64))])),
+                ("recording", isocast.proto.parse_json(r#"{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}"#)?),
+                ("sources", isocast.proto.parse_json("[{\"id\":\"bg\",\"kind\":\"color\",\"color\":\"#000000\"},{\"id\":\"img\",\"kind\":\"image\",\"path\":\"$base/a/data/show.png\"}]")?),
+                ("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("main")), ("items", isocast.proto.array([keep_item, nested, too_deep]))])])),
+                ("hotkeys", isocast.proto.parse_json("{\"hk1\":{\"action\":\"scene.switch\",\"args\":{\"scene\":\"main\",\"transition\":{\"kind\":\"stinger\",\"file\":\"$base/a/data/sting.mov\"}}}}")?),
+            ])
+            s.extensions[0].enabled = false
+            let scrubbed = filter_plugin_media_raw(s, deep_doc)
+            let sc_txt = scrubbed.encode()
+            assert !sc_txt.contains("note.txt") && !sc_txt.contains("show.png") && !sc_txt.contains("sting.mov")
+            let sc_items = isocast.proto.items(isocast.proto.get(isocast.proto.items(isocast.proto.get(scrubbed, "scenes"))[0], "items"))
+            assert sc_items.len() == 2 && isocast.proto.text(sc_items[0], "id", "") == "keep"
+            let _ = isocast.proto.from_setup(scrubbed)?
+
+            // 5. persist_setup holds back setup writes ONLY when plugin_pages_dirty is true.
+            let p_setup = "$root/live-test.json"
+            s.cfg.setup = p_setup.clone()
+            // Make browser-files.json fail to write by placing a directory at that path.
+            std.sys.Fs.make_dir_all("$book_dir/browser-files.json")?
+            s.page_files_dirty = true
+            s.plugin_pages_dirty = true
+            persist_setup(mut s, "{\"v\":1}")
+            assert s.page_files_dirty && s.plugin_pages_dirty && !(std.sys.Fs.exists(p_setup)?)
+            // Without unsaved plugin owners, setup IS written even though browser-files.json failed!
+            s.plugin_pages_dirty = false
+            persist_setup(mut s, "{\"v\":2}")
+            assert s.page_files_dirty && (std.sys.Fs.exists(p_setup)?)
+            std.sys.Fs.remove_tree("$book_dir/browser-files.json")?
+
+            // 6. Restricted profile import derives from part()/library_part() and accepts a full Rust 0.0.19 Profile.
+            let rust_prof = isocast.proto.parse_json(r#"{"version":1,"name":"Default","canvas":{"fps":60},"audio":{"pan_law":"equal_power"},"recording":{"folder":"/takes","program":{"enabled":true,"filename":"{date}","encoder":{"codec":"h264"},"width":1920,"height":1080},"iso":{"enabled":false,"filename":"{SOURCE}","encoder":{"codec":"h264"},"filtered":false},"keep_free_gb":5.0,"replay":{"seconds":30}},"stream":{"service":"twitch"},"chat":{},"vertical":{"fps":60,"recording":{"enabled":true},"stream":{"service":"youtube"}},"canvases":[{"id":"sq","fps":30}],"hotkeys":{},"developer":{"enabled":false},"governor":{"enabled":true}}"#)?
+            check_restricted_profile_fields(rust_prof)?
+            check_restricted_profile_fields(isocast.proto.parse_json(r#"{"version":1,"name":"P","inhibit_sleep":true,"audio":{"limiter_db":-1.0,"alerts":{"dead_mic_seconds":10}},"recording":{"split_bytes":67108864,"replay":{"seconds":45,"max_memory_mb":512}},"vertical":{"fps":60,"stream":{"service":"youtube","enabled":false,"destinations":[{"id":"yt2","enabled":false,"width":720,"height":1280,"video_bitrate_kbps":4500}]}},"canvases":[{"id":"sq","fps":30,"stream":{"service":"twitch","destinations":[{"id":"tw2","enabled":true,"video_bitrate_kbps":3000}]}}]}"#)?)?
+            let pasted_p = isocast.proto.parse_json(r#"{"name":"P","canvases":[{"id":"sq","stream":{"service":"twitch","destinations":[{"id":"d","server":"rtmps://live.twitch.tv/app/PASTED_TOK"}]}}]}"#)?
+            assert (try check_restricted_profile_fields(pasted_p)) is .Err(epk) && !epk.message.contains("PASTED_TOK")
+            for bad_p in [
+                r#"{"name":"P","scenes":[]}"#,
+                r#"{"name":"P","cover":{"scene":"main"}}"#,
+                r#"{"name":"P","transition":{"kind":"cut"}}"#,
+                r#"{"name":"P","canvas":{"fps":30,"width":1920}}"#,
+                r#"{"name":"P","vertical":{"fps":30,"items":[]}}"#,
+                r#"{"name":"P","recording":{"program":{"audio":["mic"]}}}"#,
+                r#"{"name":"P","display_outputs":[]}"#,
+                r#"{"name":"P","failover_rules":[]}"#,
+                r#"{"name":"P","virtual_camera":{"target":"program"}}"#,
+                r#"{"name":"P","vertical":{"recording":{"audio":["mic"]}}}"#,
+                r#"{"name":"P","canvases":[{"id":"sq","recording":{"audio":["mic"]}}]}"#,
+            ] {
+                assert (try check_restricted_profile_fields(isocast.proto.parse_json(bad_p)?)) is .Err(ep) && ep.code == isocast.proto.NOT_PERMITTED
+            }
+
+            // Large >64 KiB record.json still installs, upgrades, and restores cleanly.
+            let io = reactor.Reactor.open(reactor.Config {})?
+            defer reactor.Reactor.close(move io)
+            let good_wasm = test_gain_wasm(false)
+            let big_src = "$root/big1"
+            let big_v2 = "$root/big2"
+            std.sys.Fs.make_dir_all(big_src)?
+            std.sys.Fs.make_dir_all(big_v2)?
+            let pad = "a".repeat(200)
+            let f_list: Vec<str> = []
+            let f_toml = ""
+            for k in 0..128u64 {
+                let fp = "$root/f-$k-$pad"
+                f_list.push(fp.clone())
+                if k > 0 { f_toml.push(",") }
+                f_toml.push("\"$fp\"")
+            }
+            std.sys.write_text("$big_src/isocast-plugin.toml",
+                "id = \"big\"\nname = \"Big\"\nversion = \"1.0.0\"\napi = 1\n[permissions]\nfiles = [$f_toml]\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n")?
+            std.sys.Fs.write("$big_src/fx.wasm", good_wasm)?
+            std.sys.write_text("$big_v2/isocast-plugin.toml",
+                "id = \"big\"\nname = \"Big\"\nversion = \"2.0.0\"\napi = 1\n[permissions]\nfiles = [$f_toml]\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n")?
+            std.sys.Fs.write("$big_v2/fx.wasm", good_wasm)?
+            let big_grant = isocast.proto.object([("files", isocast.proto.value(f_list))])
+            let _ = plugin_rpc(mut s, mut io, "plugin_add", isocast.proto.object([("path", isocast.proto.string(big_src)), ("grant", big_grant)]))?
+            assert (std.sys.Fs.lstat("$base/big/record.json")?).len > 65536
+            let _ = plugin_rpc(mut s, mut io, "plugin_add", isocast.proto.object([("path", isocast.proto.string(big_v2))]))?
+            let s2 = plugin_test_server(base, book_dir, setup_json)?
+            defer s2.key.wipe()
+            restore_plugins(mut s2, mut io)
+            assert s2.extensions.any { e => e.manifest.id == "big" && e.manifest.version == "2.0.0" && e.file_bindings.len() == 128 }
+        }
+    }
+}
+
+test "revoking every media kind in a realistic setup parses, keeps unrelated sources, and cleans dropped refs" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, secrets.Secrets.Memory, mediaio.Sim, PluginTestHost, reactor.Reactor.Sim(reactor.Faults {}) } {
+        provide { FsBackedStorage } {
+            let d = std.r#test.TempDir.with_prefix("isocast-p111-revoke-")?
+            defer d.close()?
+            let root = std.sys.Fs.resolve(d.path())?
+            let base = "$root/plugins"
+            let book_dir = "$root/book"
+            let keep = "$root/keep"
+            for dir in ["$base/a/code", "$base/a/data", book_dir.clone(), keep.clone()] {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+            for f in ["img.png", "s1.png", "s2.png", "clip1.mp4", "note.txt", "in-img.png",
+                      "in-note.txt", "mask.png", "grade.cube", "sc-mask.png", "sting.mov",
+                      "sc-sting.mov", "from-sting.mov", "preset-sting.mov", "vis-sting.mov",
+                      "cover.png", "hk-sting.mov"] {
+                std.sys.write_text("$base/a/data/$f", "x")?
+            }
+            for f in ["ok.png", "ok-slide.png", "ok.mp4"] {
+                std.sys.write_text("$keep/$f", "ok")?
+            }
+            let seed = r#"{"version":1,"name":"Show","canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[],"scenes":[{"id":"main","items":[]}]}"#
+            let s = plugin_test_server(base, book_dir, seed)?
+            defer s.key.wipe()
+            s.cfg.os = "linux"
+            s.cfg.home = root.clone()
+            s.book.collection = "default"
+            let ma = isocast.library.PluginManifest.parse(
+                "{\"id\":\"a\",\"name\":\"A\",\"version\":\"1.0.0\",\"api\":1,\"permissions\":{\"methods\":[\"apply_checked\"]}}")?
+            s.extensions.push(Extension { manifest: ma, recordings: "", filters: [], enabled: true })
+
+            let pd = "$base/a/data"
+            let doc_parts: Vec<str> = [
+                "{\"version\":1,\"name\":\"Show\",",
+                "\"canvas\":{\"width\":640,\"height\":360,\"fps\":30},",
+                "\"vertical\":{\"width\":360,\"height\":640,\"fps\":30,\"recording\":{\"audio\":[\"p-media\",\"mic\"]}},",
+                "\"canvases\":[{\"id\":\"sq\",\"width\":360,\"height\":360,\"fps\":30}],",
+                "\"recording\":{\"folder\":\"/takes\",",
+                "  \"program\":{\"encoder\":{\"codec\":\"h264\"},\"audio\":[\"mic\",\"p-media\",\"keep-clip\"]},",
+                "  \"iso\":{\"enabled\":true,\"sources\":[\"bg\",\"p-img\",\"p-media\"],\"audio\":[\"mic\",\"p-media\"],",
+                "    \"source_audio\":{\"p-img\":[\"mic\"],\"bg\":[\"p-media\",\"mic\"],\"keep-img\":[\"p-media\"]}}},",
+                "\"virtual_camera\":{\"target\":\"source\",\"source\":\"p-img\"},",
+                "\"failover_rules\":[{\"source\":\"p-media\",\"live\":\"main\",\"fallback\":\"brb\"},{\"source\":\"net\",\"live\":\"main\",\"fallback\":\"brb\"}],",
+                "\"sources\":[",
+                "  {\"id\":\"bg\",\"kind\":\"color\",\"color\":\"#112233\",\"filters\":[{\"id\":\"pm\",\"kind\":\"image_mask\",\"path\":\"$pd/mask.png\"},{\"id\":\"pl\",\"kind\":\"lut\",\"path\":\"$pd/grade.cube\"},{\"id\":\"sm\",\"kind\":\"source_mask\",\"mask_source\":\"p-img\"},{\"id\":\"cc\",\"kind\":\"color_correction\"}]},",
+                "  {\"id\":\"mic\",\"kind\":\"tone\",\"audio_filters\":[{\"id\":\"duck\",\"kind\":\"compressor\",\"sidechain_source\":\"p-media\"}]},",
+                "  {\"id\":\"net\",\"kind\":\"srt\",\"url\":\"srt://127.0.0.1:9000?mode=listener\",\"audio_source\":\"p-media\"},",
+                "  {\"id\":\"keep-img\",\"kind\":\"image\",\"path\":\"$keep/ok.png\"},",
+                "  {\"id\":\"keep-clip\",\"kind\":\"media\",\"files\":[\"$keep/ok.mp4\"]},",
+                "  {\"id\":\"p-img\",\"kind\":\"image\",\"path\":\"$pd/img.png\"},",
+                "  {\"id\":\"p-slide\",\"kind\":\"slideshow\",\"files\":[\"$pd/s1.png\",\"$keep/ok-slide.png\",\"$pd/s2.png\"]},",
+                "  {\"id\":\"p-media\",\"kind\":\"media\",\"files\":[\"$pd/clip1.mp4\"]},",
+                "  {\"id\":\"p-text\",\"kind\":\"text\",\"file\":\"$pd/note.txt\"}",
+                "],",
+                "\"scenes\":[",
+                "  {\"id\":\"main\",",
+                "   \"filters\":[{\"id\":\"scm\",\"kind\":\"image_mask\",\"path\":\"$pd/sc-mask.png\"},{\"id\":\"scsm\",\"kind\":\"source_mask\",\"mask_source\":\"p-img\"}],",
+                "   \"transition\":{\"kind\":\"stinger\",\"file\":\"$pd/sc-sting.mov\"},",
+                "   \"transition_from\":{\"brb\":{\"kind\":\"stinger\",\"file\":\"$pd/from-sting.mov\"}},",
+                "   \"items\":[",
+                "     {\"id\":\"i-bg\",\"source\":\"bg\",\"show_transition\":{\"kind\":\"stinger\",\"file\":\"$pd/vis-sting.mov\"}},",
+                "     {\"id\":\"i-keep\",\"source\":\"keep-img\"},",
+                "     {\"id\":\"i-img\",\"source\":\"p-img\"},",
+                "     {\"id\":\"i-slide\",\"source\":\"p-slide\"},",
+                "     {\"id\":\"i-media\",\"source\":\"p-media\"},",
+                "     {\"id\":\"i-text\",\"source\":\"p-text\"},",
+                "     {\"id\":\"i-in-img\",\"content\":{\"kind\":\"image\",\"path\":\"$pd/in-img.png\"}},",
+                "     {\"id\":\"i-in-txt\",\"content\":{\"kind\":\"text\",\"file\":\"$pd/in-note.txt\"}},",
+                "     {\"id\":\"grp\",\"children\":[{\"id\":\"g-img\",\"source\":\"p-img\"},{\"id\":\"g-keep\",\"source\":\"keep-clip\"}]}",
+                "   ],",
+                "   \"vertical\":{\"items\":[{\"id\":\"v-media\",\"source\":\"p-media\"},{\"id\":\"v-keep\",\"source\":\"keep-img\"}]},",
+                "   \"canvases\":{\"sq\":{\"items\":[{\"id\":\"sq-img\",\"source\":\"p-img\"},{\"id\":\"sq-keep\",\"source\":\"keep-img\"}]}}},",
+                "  {\"id\":\"brb\",\"items\":[{\"id\":\"b-bg\",\"source\":\"bg\"}]}",
+                "],",
+                "\"transition\":{\"kind\":\"stinger\",\"file\":\"$pd/sting.mov\"},",
+                "\"transition_presets\":{\"Bump\":{\"kind\":\"stinger\",\"file\":\"$pd/preset-sting.mov\"},\"Fade\":{\"kind\":\"fade\"}},",
+                "\"cover\":{\"scene\":\"brb\",\"image\":\"$pd/cover.png\",\"mute\":true},",
+                "\"hotkeys\":{\"hk\":{\"keys\":\"f13\",\"action\":\"transition.set\",\"args\":{\"transition\":{\"kind\":\"stinger\",\"file\":\"$pd/hk-sting.mov\"}}}}}",
+            ]
+            let doc = isocast.proto.parse_json(std.text.join(doc_parts, "")
+            )?
+            // While enabled, nothing is revoked.
+            let (rev_on, _) = compute_revoked_plugin_media_for(s, doc)
+            assert rev_on.is_empty()
+
+            // Disable plugin: every single plugin media path is scrubbed, setup parses,
+            // and unrelated sources/media/filters/presets survive.
+            s.extensions[0].enabled = false
+            let (rev_off, _) = compute_revoked_plugin_media_for(s, doc)
+            assert rev_off.len() == 17
+            let scrubbed = filter_plugin_media_raw(s, doc)
+            let txt = scrubbed.encode()
+            assert !txt.contains(pd)
+            assert txt.contains("$keep/ok.png") && txt.contains("$keep/ok.mp4") && txt.contains("$keep/ok-slide.png")
+            let parsed = isocast.proto.from_setup(scrubbed)?
+            for sid in ["bg", "mic", "net", "keep-img", "keep-clip"] {
+                assert parsed.sources.any { r => r.id == sid }
+            }
+            assert isocast.proto.text(isocast.proto.get(scrubbed, "transition"), "kind", "") == "cut"
+            let main_sc = isocast.proto.items(isocast.proto.get(scrubbed, "scenes"))[0]
+            assert isocast.proto.text(isocast.proto.get(main_sc, "transition"), "kind", "") == "cut"
+            assert isocast.proto.text(isocast.proto.get(isocast.proto.get(main_sc, "transition_from"), "brb"), "kind", "") == "cut"
+            let sc_fl = isocast.proto.items(isocast.proto.get(main_sc, "filters"))
+            assert !(sc_fl.any { f => isocast.proto.text(f, "id", "") == "scm" })
+            assert isocast.proto.text(isocast.proto.get(isocast.proto.get(scrubbed, "transition_presets"), "Bump"), "kind", "") == "cut"
+            assert isocast.proto.text(isocast.proto.get(isocast.proto.get(scrubbed, "transition_presets"), "Fade"), "kind", "") == "fade"
+            let bg_row = isocast.proto.items(isocast.proto.get(scrubbed, "sources"))[0]
+            assert isocast.proto.flag(bg_row, "enabled", true)
+            let bg_fl = isocast.proto.items(isocast.proto.get(bg_row, "filters"))
+            assert bg_fl.any { f => isocast.proto.text(f, "id", "") == "cc" }
+            assert !(bg_fl.any { f => isocast.proto.text(f, "id", "") is "pm" | "pl" })
+            assert isocast.proto.flag(isocast.proto.get(scrubbed, "cover"), "mute", false)
+            let hk_tr = isocast.proto.get(isocast.proto.get(isocast.proto.get(isocast.proto.get(scrubbed, "hotkeys"), "hk"), "args"), "transition")
+            assert isocast.proto.text(hk_tr, "kind", "") == "cut"
+            let i_bg = isocast.proto.items(isocast.proto.get(main_sc, "items"))[0]
+            assert isocast.proto.text(isocast.proto.get(i_bg, "show_transition"), "kind", "") == "cut"
+            let pa = isocast.proto.strings(isocast.proto.get(isocast.proto.get(isocast.proto.get(scrubbed, "recording"), "program"), "audio"))
+            assert pa.contains("mic") && pa.contains("keep-clip")
+
+            // Second pass (drop_touched = true): dropped sources AND every reference to them are removed,
+            // while unrelated sources and their placements/routing survive and the setup parses.
+            let dropped_doc = scrub_revoked_media_pass(doc, rev_off.view_of(), true)
+            let d_parsed = isocast.proto.from_setup(dropped_doc)?
+            let d_txt = dropped_doc.encode()
+            assert !d_txt.contains(pd)
+            for sid in ["p-img", "p-slide", "p-media", "p-text", "bg"] {
+                assert !(d_parsed.sources.any { r => r.id == sid })
+            }
+            for sid in ["mic", "net", "keep-img", "keep-clip"] {
+                assert d_parsed.sources.any { r => r.id == sid }
+            }
+            let d_rec = isocast.proto.get(dropped_doc, "recording")
+            assert isocast.proto.strings(isocast.proto.get(isocast.proto.get(d_rec, "program"), "audio")) == ["mic", "keep-clip"]
+            assert isocast.proto.strings(isocast.proto.get(isocast.proto.get(isocast.proto.get(dropped_doc, "vertical"), "recording"), "audio")) == ["mic"]
+            let d_iso = isocast.proto.get(d_rec, "iso")
+            assert isocast.proto.strings(isocast.proto.get(d_iso, "sources")).is_empty()
+            assert isocast.proto.strings(isocast.proto.get(d_iso, "audio")) == ["mic"]
+            assert isocast.proto.get(isocast.proto.get(d_iso, "source_audio"), "p-img").is_null()
+            assert isocast.proto.get(isocast.proto.get(d_iso, "source_audio"), "bg").is_null()
+            assert isocast.proto.get(isocast.proto.get(d_iso, "source_audio"), "keep-img").is_null()
+            assert isocast.proto.text(isocast.proto.get(dropped_doc, "virtual_camera"), "target", "") == "program"
+            assert isocast.proto.get(isocast.proto.get(dropped_doc, "virtual_camera"), "source").is_null()
+            let d_rules = isocast.proto.items(isocast.proto.get(dropped_doc, "failover_rules"))
+            assert d_rules.len() == 1 && isocast.proto.text(d_rules[0], "source", "") == "net"
+            let d_srcs = isocast.proto.items(isocast.proto.get(dropped_doc, "sources"))
+            let d_mic = d_srcs[0]
+            assert isocast.proto.get(isocast.proto.items(isocast.proto.get(d_mic, "audio_filters"))[0], "sidechain_source").is_null()
+            let d_net = d_srcs[1]
+            assert isocast.proto.text(d_net, "audio_source", "") == "none"
+            let d_main = isocast.proto.items(isocast.proto.get(dropped_doc, "scenes"))[0]
+            assert isocast.proto.items(isocast.proto.get(d_main, "filters")).is_empty()
+            let d_items = isocast.proto.items(isocast.proto.get(d_main, "items"))
+            assert d_items.len() == 2
+            assert isocast.proto.text(d_items[0], "id", "") == "i-keep"
+            assert isocast.proto.text(d_items[1], "id", "") == "grp"
+            let d_grp = isocast.proto.items(isocast.proto.get(d_items[1], "children"))
+            assert d_grp.len() == 1 && isocast.proto.text(d_grp[0], "id", "") == "g-keep"
+            let d_vert = isocast.proto.items(isocast.proto.get(isocast.proto.get(d_main, "vertical"), "items"))
+            assert d_vert.len() == 1 && isocast.proto.text(d_vert[0], "id", "") == "v-keep"
+            let d_sq = isocast.proto.items(isocast.proto.get(isocast.proto.get(isocast.proto.get(d_main, "canvases"), "sq"), "items"))
+            assert d_sq.len() == 1 && isocast.proto.text(d_sq[0], "id", "") == "sq-keep"
+        }
+    }
+}

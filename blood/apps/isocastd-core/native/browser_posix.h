@@ -156,7 +156,7 @@ static void web_diagnostic(const char *kind,const uint8_t *bytes,size_t n) {
     if (!hide) {
         for (size_t i=0;i<n;i++) line[i]=bytes[i]<32 || bytes[i]==127 ? ' ' : (char)bytes[i];
         line[n]=0;
-        const char *private[]={"://","page url ","page file ","password","token","bearer",
+        const char *private[]={"://","page url ","page file ","page pfile ","password","token","bearer",
             "secret","key","authorization","cookie"};
         for (size_t i=0;i<sizeof private/sizeof *private;i++)
             if (strcasestr(line,private[i])) hide=true;
@@ -218,10 +218,19 @@ static bool web_session(Web *p) {
     snprintf(width,sizeof width,"%u",p->w);
     snprintf(height,sizeof height,"%u",p->h);
     snprintf(fps,sizeof fps,"%u",p->fps);
-    char *args[10]={path,"--width",width,"--height",height,"--fps",fps};
+    if ((p->options&2) && (p->options&12)) return false;
+#ifndef __APPLE__
+    // Only the macOS browser helper enforces --plugin and --no-network.
+    if (p->options&12) return false;
+#endif
+    char *args[12]={path,"--width",width,"--height",height,"--fps",fps};
     int k=7;
     if (p->options&1) args[k++]="--audio";
     if (p->options&2) args[k++]="--own";
+#ifdef __APPLE__
+    if (p->options&4) args[k++]="--plugin";
+    if (p->options&8) args[k++]="--no-network";
+#endif
     // Do not pass daemon credentials through the environment or argv.
     const char *keys[]={"HOME","USER","LOGNAME","PATH","TMPDIR","LANG","LC_ALL","DISPLAY",
         "XDG_RUNTIME_DIR","WAYLAND_DISPLAY","XAUTHORITY","DBUS_SESSION_BUS_ADDRESS","GDK_BACKEND"};

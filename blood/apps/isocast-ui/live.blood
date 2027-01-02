@@ -15,6 +15,7 @@ pub fn call(mut m: Model, mut out: Vec<Cmd>, method: str, move params: std.json.
     m.next_id += 1
     if edits_setup(method) && !(method is "template_apply" | "init_setup" || method.starts_with("library_")) { m.keep = true }
     if method == "apply" { m.propsx.apply_rev = isocast.proto.get(params, "revision").as_u64() }
+    if method is "replay_start" | "replay_stop" { m.replay_id = id }
     m.pending.push(Pending { id, method: method.clone() })
     out.push(.Call { id, method: method.clone(), params })
 }
@@ -35,6 +36,7 @@ pub fn start_live(mut m: Model) -> Vec<Cmd> {
     m.canvas.grip = .None
     m.past.asking = ""
     m.zoom = Zoom {}
+    m.replay_id = 0
     m.account_told = false
     board_relink(mut m)
     m.advicex = AdviceState {}
@@ -58,17 +60,19 @@ pub fn patch(mut m: Model, mut out: Vec<Cmd>, move p: std.json.Value, message: s
 pub fn patch_live(mut m: Model, mut out: Vec<Cmd>, move p: std.json.Value, message: str, run: str) { queue(mut m, mut out, Edit { patch: p, message: message.clone(), live: true, run: run.clone() }) }
 
 priv fn queue(mut m: Model, mut out: Vec<Cmd>, move e: Edit) {
-    if m.mode is .Live && m.remote_engine && !far_may_edit(m) { m.note = far_edit_why(m); return }
+    if m.mode is .Live && m.remote_engine && !far_may_edit(m) { m.note = far_edit_why(m); m.desk.note_undo = false; return }
     if m.mode is .Live && m.propsx.raw_stale && props_is_scene_snapshot(e.patch) {
         m.note = "The show changed elsewhere; repeat your last scene edit"
+        m.desk.note_undo = false
         ask(mut m, mut out, "get")
         return
     }
+    if m.history_api { m.desk.note_undo = true }
     m.redo_ids.clear()
     let was = m.raw.clone()
+    e.patch = said_to(m, was, e.patch)
     show_patch(mut m, e.patch)
     if !(m.mode is .Live) { return }
-    e.patch = said_to(m, was, e.patch)
     if props_is_scene_snapshot(e.patch) { e.base_rev = .Some(if editing(m) { m.propsx.apply_rev ?? m.revision } else { m.revision }) }
     let n = m.edits.len()
     if n > 0 && !e.run.is_empty() && m.edits[n - 1].run == e.run { m.edits[n - 1] = move e } else { m.edits.push(move e) }
@@ -343,7 +347,12 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
         if method == "screen_pick" { m.ed.picking = "" }
         if method == "projector_close" { m.projector_close_failed = true }
         if method.starts_with("projector_") && method != "projector_list" { ask(mut m, mut out, "projector_list") }
-        if method.starts_with("replay_") && method != "replay_status" { ask(mut m, mut out, "replay_status") }
+        if method is "replay_start" | "replay_stop" {
+            if id >= m.replay_id { m.replay_id = m.next_id }
+            call(mut m, mut out, "replay_status", no_params())
+        } else if method.starts_with("replay_") && method != "replay_status" {
+            ask(mut m, mut out, "replay_status")
+        }
         let dropped_full = if edits_setup(method) { m.boardx.raw_stale = true; ask(mut m, mut out, "get"); board_drop_full_edits(mut m, mut out) } else { false }
         // The edits left need the revision that brings; a recording needn't wait for it.
         if method == "get" || edits_setup(method) && m.edits.is_empty() { next_edit(mut m, mut out) }
@@ -436,9 +445,13 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
         }
         "screen_pick" => screen_pick_done(mut m, mut out, result)
         "replay_status" | "replay_start" | "replay_stop" => {
-            m.replay_running = isocast.proto.text(result, "state", "") == "running"
-            learn(mut m, "replay_status", result)
-            if m.note == REPLAY_SAVED && isocast.proto.flag(result, "memory_limited", false) { m.note = "Replay saved. Its memory limit made it shorter" }
+            let toggle = method is "replay_start" | "replay_stop"
+            if id >= m.replay_id && (toggle || !(asked(m, "replay_start") || asked(m, "replay_stop"))) {
+                m.replay_id = if toggle { m.next_id } else { id + 1 }
+                m.replay_running = isocast.proto.text(result, "state", "") == "running"
+                learn(mut m, "replay_status", result)
+                if m.note == REPLAY_SAVED && isocast.proto.flag(result, "memory_limited", false) { m.note = "Replay saved. Its memory limit made it shorter" }
+            }
         }
         "status" => {
             keep_scene(mut m, mut out, result)
@@ -446,8 +459,20 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
                 if !m.cover_waits() { m.cover_id = id + 1 }
                 cover_told(mut m, result, false)
             }
-            apply_status(mut m, result)
-            m.status_raw = result.clone()
+            let fresh_replay = id >= m.replay_id && !(asked(m, "replay_start") || asked(m, "replay_stop"))
+            if fresh_replay {
+                if isocast.proto.get(result, "replay").is_object() { m.replay_id = id + 1 }
+                apply_status(mut m, result)
+                m.status_raw = result.clone()
+            } else {
+                apply_status_with(mut m, result, false)
+                let prev_rep = m.told("replay_status")
+                m.status_raw = if prev_rep.is_object() && result.is_object() {
+                    isocast.proto.merge_patch(result, jo([("replay", prev_rep)]))
+                } else {
+                    result.clone()
+                }
+            }
             board_tidy(mut m)
             board_flush_prefs(mut m, mut out)
             read_zoom(mut m, id, result)
@@ -523,7 +548,7 @@ pub fn on_reply(mut m: Model, mut out: Vec<Cmd>, text: str) {
                 ask(mut m, mut out, "status")
             }
             if method == "history_undo" { m.template = ""; m.undid = true; m.note = "Undone" }
-            if method == "history_restore" { let said = std.mem.take(mut m.boardx.undo_said); m.note = if !said.is_empty() { said } else if m.redo_ids.is_empty() { "Restored" } else { "Redone" }; let _ = m.redo_ids.pop() ?? "" }
+            if method == "history_restore" { let said = std.mem.take(mut m.boardx.undo_said); m.note = if !said.is_empty() { said } else if m.redo_ids.is_empty() { "Restored" } else { "Redone" }; m.desk.note_undo = true; let _ = m.redo_ids.pop() ?? "" }
             if method is "history_undo" | "history_restore" { m.redo_at = m.revision }
             next_edit(mut m, mut out)
             // Mid-drag the window is ahead of the engine, so its setup waits.
@@ -586,6 +611,14 @@ priv fn on_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) {
         if cam.is_object() { learn(mut m, "virtual_camera_status", cam) }
     } else if kind == "library_changed" { wonder(mut m, mut out, "library", no_params()) }
     else if kind.starts_with("cue_") || kind == "cues_changed" { ask(mut m, mut out, "cue_list") }
+    if kind == "replay" {
+        if !(m.pending.any { q => q.method == "status" && q.id >= m.replay_id }) {
+            call(mut m, mut out, "status", no_params())
+        } else if m.can("replay_status") && !(m.pending.any { q => q.method == "replay_status" && q.id >= m.replay_id }) {
+            call(mut m, mut out, "replay_status", no_params())
+        }
+        return
+    }
     ask(mut m, mut out, "status")
 }
 
@@ -755,7 +788,9 @@ priv fn live_told_ms(rows: Vec<std.json.Value>) -> Option<u64> {
 
 /// A status written before the engine heard our last command would undo it on screen, so
 /// what that command changes waits for its answer, which asks for the status again.
-pub fn apply_status(mut m: Model, v: std.json.Value) {
+pub fn apply_status(mut m: Model, v: std.json.Value) { apply_status_with(mut m, v, true) }
+
+priv fn apply_status_with(mut m: Model, v: std.json.Value, sync_replay: bool) {
     let waits = m.due.contains("start") || asked(m, "start") || asked(m, "stop") || asked(m, "request_stop") || asked(m, "pause") || asked(m, "resume")
     if !waits { apply_recording(mut m, v) }
     if !(m.keep || asked(m, "switch_scene") || asked(m, "take") || asked(m, "preview") || asked(m, "clear_preview") || asked(m, "clear_canvas_preview")) {
@@ -779,6 +814,13 @@ pub fn apply_status(mut m: Model, v: std.json.Value) {
             let ours = if was is .Live { m.now_ms.saturating_sub(m.live_since_ms) } else { 0 }
             let told = live_told_ms(rows) ?? ours
             if !(was is .Live) || told > ours + 1000 || ours > told + 1000 { m.live_since_ms = m.now_ms.saturating_sub(told) }
+        }
+    }
+    if sync_replay && !(asked(m, "replay_start") || asked(m, "replay_stop")) {
+        let rep = isocast.proto.get(v, "replay")
+        if rep.is_object() {
+            m.replay_running = isocast.proto.text(rep, "state", "") == "running"
+            learn(mut m, "replay_status", rep)
         }
     }
     find_cut(mut m, v)

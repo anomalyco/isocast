@@ -36,19 +36,27 @@ priv fn stop(mut c: Controller, mut out: Outcome, req: isocast.proto.Request, me
     .Null
 }
 
+priv fn allowed_during_shutdown(method: isocast.proto.Method, params: std.json.Value) -> bool {
+    match method {
+        .Status | .Get | .Stop | .RequestStop | .StreamStop | .ReplayStop | .Shutdown | .Hello => true,
+        .Cover => isocast.proto.flag(params, "on", false),
+        _ => false,
+    }
+}
+
 priv fn dispatch(mut c: Controller, mut out: Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request, tick: i64, ms: u64) -> std.json.Value fails { isocast.proto.RpcError } {
     let method = isocast.proto.parse_method(req.method)?
     let authority = isocast.proto.attributed(caller, req.by)
     let params = req.params
     isocast.proto.authorize(authority, req.method, params)?
     isocast.proto.check_params(method, params)?
-    if c.shutdown_requested && !(method is .Status | .Stop | .RequestStop | .Get) { fail wrong("shutdown: engine is stopping") }
+    if c.shutdown_requested && !allowed_during_shutdown(method, params) { fail wrong("shutdown: engine is stopping") }
     if isocast.proto.text(params, "canvas", "main") == "vertical" && method is .StreamStart | .StreamStop {
         out.effects.push(.Workspace)
         return .Null
     }
     if isocast.proto.text(params, "canvas", "main") != "main" &&
-        !(method is .Get | .Frame | .Snapshot | .StreamKeySet | .StreamKeyClear | .ReplayStatus | .SwitchScene | .Preview | .Take) {
+        !(method is .Get | .Frame | .Snapshot | .StreamKeySet | .StreamKeyClear | .ReplayStart | .ReplayStop | .ReplaySave | .ReplayStatus | .SwitchScene | .Preview | .Take) {
         fail isocast.proto.RpcError { code: isocast.proto.UNSUPPORTED, message: "canvas: this command supports main" }
     }
     match method {
@@ -88,7 +96,7 @@ priv fn dispatch(mut c: Controller, mut out: Outcome, caller: isocast.proto.Call
         .StreamStop => {
             let only = isocast.proto.strings(isocast.proto.get(params, "only"))
             if !only.is_empty() && !(only == ["main"] && c.setup.stream.destinations.is_empty()) { fail isocast.proto.RpcError { code: isocast.proto.UNSUPPORTED, message: "only: omit to stop all destinations" } }
-            if is_streaming(c) { defer_reply(mut c, mut out, req, true)? }
+            if is_streaming(c) && !c.shutdown_requested { defer_reply(mut c, mut out, req, true)? }
             stop_stream(mut c, mut out, ms)
             streaming(c, ms)
         },
@@ -289,6 +297,17 @@ test "stream stop waits for final counters and shutdown_if_idle refuses a live s
     let done = handle_signal(mut c, .StreamStateChanged { state: .Idle, stats }, 0, 8000)
     assert done.effects[0] is .Respond { json, .. } && json.contains("\"frames_sent\":210") && json.contains("offline")
     assert call(mut c, "shutdown_if_idle", .Null, 9).effects[0] is .Exit
+    // Concurrent handoff peers still read hello while the daemon is stopping.
+    assert call(mut c, "hello", .Null, 10).reply is .Immediate(hi) && !hi.contains("-32001")
+    assert call(mut c, "shutdown_if_idle", .Null, 11).reply is .Immediate(again) && again.contains("shutdown: engine is stopping")
+    // Safe stop/privacy/idempotent commands remain allowed during shutdown; starts and uncover stay refused.
+    assert call(mut c, "stream_stop", .Null, 12).reply is .Immediate(ss) && !ss.contains("-32001")
+    assert call(mut c, "replay_stop", .Null, 13).effects[0] is .Workspace
+    assert call(mut c, "shutdown", .Null, 14).effects[0] is .Exit
+    assert call(mut c, "cover", isocast.proto.parse_json("{\"on\":true}")?, 15).reply is .Immediate(con) && !con.contains("-32001") && c.cover.on
+    assert call(mut c, "cover", isocast.proto.parse_json("{\"on\":false}")?, 16).reply is .Immediate(coff) && coff.contains("shutdown: engine is stopping") && c.cover.on
+    assert call(mut c, "start", .Null, 17).reply is .Immediate(st) && st.contains("shutdown: engine is stopping")
+    assert call(mut c, "stream_start", .Null, 18).reply is .Immediate(sst) && sst.contains("shutdown: engine is stopping")
 }
 
 test "timed start, low disk and transport retries request one stop; stale sessions cannot stop a new take" {

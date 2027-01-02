@@ -70,23 +70,10 @@ priv fn inline_image_wanted(content: std.json.Value, cfg: Settings) -> WantedPic
     }
 }
 
-priv fn scene_layout_objects(sc: std.json.Value) -> Vec<std.json.Value> {
+priv fn scene_layout_objects(sc: std.json.Value, canvas_ids: [str]) -> Vec<std.json.Value> {
     let layouts: Vec<std.json.Value> = [sc.clone()]
-    if sc is .Object { keys, values } {
-        for j in 0..keys.len() {
-            let k = keys.get(j)
-            let v = values.get(j)
-            if k == "vertical" && v.is_object() {
-                layouts.push(v.clone())
-            } else if k == "canvases" && v is .Object { values: cvals, .. } {
-                for ci in 0..cvals.len() {
-                    let cv = cvals.get(ci)
-                    if cv.is_object() { layouts.push(cv.clone()) }
-                }
-            } else if k != "items" && v.is_object() && isocast.proto.get(v, "items").is_array() {
-                layouts.push(v.clone())
-            }
-        }
+    for lay in isocast.proto.scene_extra_layouts(sc, canvas_ids) {
+        layouts.push(lay.clone())
     }
     layouts
 }
@@ -131,8 +118,9 @@ priv fn collect_all_inline_images(setup: isocast.proto.Setup) -> Vec<std.json.Va
     let src_q: Vec<str> = []
     let visits = 0u64
     let truncated = false
+    let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
     for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
-        for lay in scene_layout_objects(sc) {
+        for lay in scene_layout_objects(sc, canvas_ids.view_of()) {
             scan_inline_image_items(isocast.proto.get(lay, "items"), 0, false,
                 mut seen, mut out, mut sc_q, mut src_q, mut visits, mut truncated)
             sc_q.clear()
@@ -149,6 +137,7 @@ priv fn collect_cover_image_contents_checked(setup: isocast.proto.Setup) -> (Vec
     let cover_scene = isocast.proto.text(setup.cover, "scene", "")
     if cover_scene.is_empty() { return ([], false) }
     let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
     let seen_sc = std.BTreeSet.new<str>()
     let seen_src = std.BTreeSet.new<str>()
     let seen_keys = std.BTreeSet.new<str>()
@@ -166,7 +155,7 @@ priv fn collect_cover_image_contents_checked(setup: isocast.proto.Setup) -> (Vec
             if !seen_sc.insert(sid.clone()) { continue }
             for sc in raw_scenes {
                 if isocast.proto.text(sc, "id", "") != sid { continue }
-                for lay in scene_layout_objects(sc) {
+                for lay in scene_layout_objects(sc, canvas_ids.view_of()) {
                     scan_inline_image_items(isocast.proto.get(lay, "items"), 0, false,
                         mut seen_keys, mut out, mut sc_queue, mut src_queue, mut visits, mut truncated)
                 }
@@ -249,11 +238,12 @@ priv fn cover_inline_image_sig_rows(setup: isocast.proto.Setup, mut rows: Vec<st
 priv fn collect_snapshot_inline_images(setup: isocast.proto.Setup, r: SnapRequest, d: Demand) -> Vec<std.json.Value> {
     if r.covered { return collect_cover_image_contents(setup) }
     let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
-    let seen_sc = std.BTreeSet.new<str>()
+    let seen_sc_main = std.BTreeSet.new<str>()
+    let seen_sc_extra = std.BTreeSet.new<str>()
     let seen_src = std.BTreeSet.new<str>()
     let seen_keys = std.BTreeSet.new<str>()
     let out: Vec<std.json.Value> = []
-    let sc_queue: Vec<(str, u32)> = []
+    let sc_queue: Vec<(str, str, u32)> = []
     let src_queue: Vec<(str, u32)> = []
     let visits = 0u64
     let truncated = false
@@ -263,16 +253,24 @@ priv fn collect_snapshot_inline_images(setup: isocast.proto.Setup, r: SnapReques
         let i = if r.program { selected_canvas_scene(d, r.canvas) }
             else { setup.scenes.find_index { sc => sc.id == r.scene } ?? return out }
         if i >= raw_scenes.len() { return out }
-        let _ = seen_sc.insert(isocast.proto.text(raw_scenes[i], "id", ""))
-        let root_items = isocast.proto.get(raw_scenes[i], "items")
+        let root_sc = raw_scenes[i]
+        let root_id = isocast.proto.text(root_sc, "id", "")
+        let root_items = isocast.proto.get(root_sc, "items")
+        let has_extra = false
         if !r.canvas.is_empty() {
-            let lay = snapshot_layout(raw_scenes[i], r.canvas)
-            if lay.is_object() { root_items = isocast.proto.get(lay, "items") }
+            let lay = snapshot_layout(setup, root_sc, r.canvas)
+            if lay.is_object() {
+                has_extra = true
+                root_items = isocast.proto.get(lay, "items")
+            }
         }
+        let eff_cid = if !r.canvas.is_empty() && (has_extra || scene_has_css_layout(root_sc)) { r.canvas.clone() } else { "" }
+        if !eff_cid.is_empty() { let _ = seen_sc_extra.insert(root_id) }
+        else { let _ = seen_sc_main.insert(root_id) }
         let next_sc: Vec<str> = []
         let next_src: Vec<str> = []
         scan_inline_image_items(root_items, 0, true, mut seen_keys, mut out, mut next_sc, mut next_src, mut visits, mut truncated)
-        for s in next_sc { sc_queue.push((s.clone(), 1u32)) }
+        for s in next_sc { sc_queue.push((s.clone(), eff_cid.clone(), 1u32)) }
         for s in next_src { src_queue.push((s.clone(), 0u32)) }
     }
     let sc_i = 0u64
@@ -280,20 +278,29 @@ priv fn collect_snapshot_inline_images(setup: isocast.proto.Setup, r: SnapReques
     while (sc_i < sc_queue.len() || src_i < src_queue.len()) && !truncated {
         while sc_i < sc_queue.len() && !truncated {
             let sid = sc_queue[sc_i].0.clone()
-            let depth = sc_queue[sc_i].1
+            let cid = sc_queue[sc_i].1.clone()
+            let depth = sc_queue[sc_i].2
             sc_i += 1
-            if depth > isocast.proto.MAX_SCENE_NESTING.to_u32() || !seen_sc.insert(sid.clone()) { continue }
+            if depth > isocast.proto.MAX_SCENE_NESTING.to_u32() { continue }
+            let fresh = if !cid.is_empty() { seen_sc_extra.insert(sid.clone()) } else { seen_sc_main.insert(sid.clone()) }
+            if !fresh { continue }
             for sc in raw_scenes {
                 if isocast.proto.text(sc, "id", "") != sid { continue }
                 let rows = isocast.proto.get(sc, "items")
-                if !r.canvas.is_empty() {
-                    let lay = snapshot_layout(sc, r.canvas)
-                    if lay.is_object() { rows = isocast.proto.get(lay, "items") }
+                let has_extra = false
+                if !cid.is_empty() {
+                    let lay = snapshot_layout(setup, sc, cid)
+                    if lay.is_object() {
+                        has_extra = true
+                        rows = isocast.proto.get(lay, "items")
+                    }
                 }
+                let next_cid = if !cid.is_empty() && (has_extra || scene_has_css_layout(sc)) { cid.clone() } else { "" }
+                if !cid.is_empty() && next_cid.is_empty() && !seen_sc_main.insert(sid.clone()) { break }
                 let next_sc: Vec<str> = []
                 let next_src: Vec<str> = []
                 scan_inline_image_items(rows, 0, true, mut seen_keys, mut out, mut next_sc, mut next_src, mut visits, mut truncated)
-                for s in next_sc { sc_queue.push((s.clone(), depth + 1)) }
+                for s in next_sc { sc_queue.push((s.clone(), next_cid.clone(), depth + 1)) }
                 for s in next_src { src_queue.push((s.clone(), 0u32)) }
                 break
             }
@@ -310,7 +317,7 @@ priv fn collect_snapshot_inline_images(setup: isocast.proto.Setup, r: SnapReques
                     let ms = isocast.proto.text(f, "mask_source", "")
                     if !ms.is_empty() && !seen_src.contains(ms) { src_queue.push((ms, mdepth + 1)) }
                     let msc = isocast.proto.text(f, "mask_scene", "")
-                    if !msc.is_empty() && !seen_sc.contains(msc) { sc_queue.push((msc, 0u32)) }
+                    if !msc.is_empty() && !seen_sc_main.contains(msc) { sc_queue.push((msc, "", 0u32)) }
                 }
                 break
             }
@@ -341,15 +348,15 @@ priv fn snap_inline_image_scenes(contents: [std.json.Value]) -> std.json.Value {
     ])])
 }
 
-priv fn collect_known_image_content_files(v: std.json.Value, depth: u64, mut out: Vec<str>) {
+priv fn collect_known_image_content_files(v: std.json.Value, depth: u64, mut out: std.BTreeSet<str>) {
     if depth >= MAX_INLINE_JSON_DEPTH { return }
     if v is .List { items: rows } {
         for i in 0..rows.len() { collect_known_image_content_files(rows.get(i), depth + 1, mut out) }
     } else if v is .Object { keys, values } {
-        let content = isocast.proto.get(v, "content")
-        if content.is_object() && isocast.proto.text(content, "kind", "") == "image" {
+        if v.get_view("content") is .Some(content) && content.is_object() &&
+            isocast.proto.text(content, "kind", "") == "image" {
             let p = isocast.proto.text(content, "path", "")
-            if !p.is_empty() && !out.contains(p) { out.push(p) }
+            if !p.is_empty() { let _ = out.insert(p) }
         }
         for i in 0..keys.len() {
             let child = values.get(i)
@@ -360,32 +367,36 @@ priv fn collect_known_image_content_files(v: std.json.Value, depth: u64, mut out
     }
 }
 
-priv fn resolve_image_content_files(v: std.json.Value, known: Vec<str>, cfg: Settings, roots: [str], depth: u64)
-    -> (std.json.Value, bool) needs { std.sys.Fs } {
-    if depth >= MAX_INLINE_JSON_DEPTH { return (v.clone(), false) }
+priv fn resolve_image_content_files(v: std.json.Value, known: std.BTreeSet<str>, cfg: Settings, roots: [str],
+    depth: u64, mut cache: std.BTreeMap<str, str>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    if depth >= MAX_INLINE_JSON_DEPTH { return .None }
     if v is .List { items: rows } {
         let out: Vec<std.json.Value> = []
         let changed = false
         for i in 0..rows.len() {
-            let (nv, ch) = resolve_image_content_files(rows.get(i), known, cfg, roots, depth + 1)
-            if ch { changed = true }
-            out.push(nv)
+            if resolve_image_content_files(rows.get(i), known, cfg, roots, depth + 1, mut cache) is .Some(nv) {
+                if !changed {
+                    for j in 0..i { out.push(rows.get(j).clone()) }
+                    changed = true
+                }
+                out.push(nv)
+            } else if changed {
+                out.push(rows.get(i).clone())
+            }
         }
-        return if changed { (isocast.proto.array(out), true) } else { (v.clone(), false) }
+        return if changed { .Some(isocast.proto.array(out)) } else { .None }
     }
     if v is .Object { keys, values } {
-        let cur = v.clone()
+        let cur = std.json.Value.Null
         let changed = false
-        let content = isocast.proto.get(cur, "content")
-        if content.is_object() && isocast.proto.text(content, "kind", "") == "image" {
+        if v.get_view("content") is .Some(content) && content.is_object() &&
+            isocast.proto.text(content, "kind", "") == "image" {
             let raw = isocast.proto.text(content, "path", "")
             if !raw.is_empty() && !known.contains(raw) {
-                if selected_file(picture_path(raw, cfg), cfg, roots, true) is .Some(target) {
-                    if target != raw && !picture_path(target, cfg).is_empty() &&
-                        ((try std.sys.Fs.lstat(target)) is .Ok(st) && (st.kind is .File)) {
-                        cur = assigned(cur, "content", assigned(content, "path", isocast.proto.string(target)))
-                        changed = true
-                    }
+                let target = resolve_picture_cached(raw, cfg, roots, true, mut cache)
+                if !target.is_empty() {
+                    cur = assigned(v, "content", assigned(content, "path", isocast.proto.string(target)))
+                    changed = true
                 }
             }
         }
@@ -394,16 +405,15 @@ priv fn resolve_image_content_files(v: std.json.Value, known: Vec<str>, cfg: Set
             if k == "content" { continue }
             let child = values.get(i)
             if child.is_object() || child.is_array() {
-                let (nv, ch) = resolve_image_content_files(child, known, cfg, roots, depth + 1)
-                if ch {
-                    cur = assigned(cur, k, nv)
+                if resolve_image_content_files(child, known, cfg, roots, depth + 1, mut cache) is .Some(nv) {
+                    cur = assigned(if changed { cur } else { v }, k, nv)
                     changed = true
                 }
             }
         }
-        return (cur, changed)
+        return if changed { .Some(cur) } else { .None }
     }
-    (v.clone(), false)
+    .None
 }
 
 priv fn add_image_content_layer(mut scene: compositor.Scene, item: isocast.proto.Item,
@@ -670,6 +680,7 @@ priv fn append_temporal_ring_ids_in(setup: isocast.proto.Setup, allowed: std.BTr
 
 priv fn canvas_temporal_active(setup: isocast.proto.Setup, d: Demand, c: isocast.proto.Canvas) -> bool {
     if d.record && c.recording.is_object() && isocast.proto.flag(c.recording, "enabled", true) { return true }
+    if extra_canvas_replay_or_track(setup, d, c.id) { return true }
     if c.id == "vertical" && (d.portrait || d.portrait_live) { return true }
     if (d.broadcast || d.live || d.portrait || d.portrait_live) && c.stream.is_object() && isocast.proto.flag(c.stream, "enabled", true) { return true }
     for f in d.feeds {
@@ -907,26 +918,14 @@ priv fn setup_variant_mask(setup: isocast.proto.Setup) -> u32 {
     let mask = 1u32
     let .Some(scenes) = setup.raw.get_view("scenes") else { return mask }
     if !scenes.is_array() { return mask }
+    let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
     let visits = 0u64
     for i in 0..scenes.len() {
         if visits >= isocast.proto.MAX_LAYOUT_NODES { break }
         let .Some(sc) = scenes.at_view(i) else { continue }
         if sc.get_view("items") is .Some(its) { collect_item_variants(its, 0, mut visits, mut mask) }
-        if sc.get_view("vertical") is .Some(v) && v.get_view("items") is .Some(its) {
-            collect_item_variants(its, 0, mut visits, mut mask)
-        }
-        if sc.get_view("canvases") is .Some(cvs) && cvs is .Object { values, .. } {
-            if cvs.get_view("items") is .Some(its) { collect_item_variants(its, 0, mut visits, mut mask) }
-            for ci in 0..values.len() {
-                let cv = values.get(ci)
-                if cv.is_object() && cv.get_view("items") is .Some(its) {
-                    collect_item_variants(its, 0, mut visits, mut mask)
-                }
-            }
-        }
-        for c in setup.canvases {
-            if c.id.is_empty() || c.id == "vertical" || c.id == "canvases" { continue }
-            if sc.get_view(c.id) is .Some(cv) && cv.get_view("items") is .Some(its) {
+        for lay in isocast.proto.scene_extra_layouts(sc, canvas_ids.view_of()) {
+            if lay.get_view("items") is .Some(its) {
                 collect_item_variants(its, 0, mut visits, mut mask)
             }
         }
@@ -1288,4 +1287,150 @@ test "inline image collection, Cover fail-closed, scale_filter and temporal wiri
     assert wsc.layers.len() == 2
     assert (wsc.layers.any { l => l.blend is .Screen && l.resample is .Bilinear })
     assert (wsc.layers.any { l => l.blend is .Normal && l.resample is .Point })
+}
+
+test "inline image discovery and picture prewarm ignore reserved and unconfigured direct scene keys" {
+    let setup = isocast.proto.parse_setup(r##"{
+        "version": 1, "name": "InlineDirectKeys",
+        "canvas": {"width": 320, "height": 180, "fps": 20},
+        "canvases": [
+            {"id": "square", "width": 180, "height": 180, "fps": 20},
+            {"id": "transition_from", "width": 180, "height": 180, "fps": 20},
+            {"id": "layout", "width": 180, "height": 180, "fps": 20},
+            {"id": "canvases", "width": 180, "height": 180, "fps": 20},
+            {"id": "transitions", "width": 180, "height": 180, "fps": 20},
+            {"id": "arrangements", "width": 180, "height": 180, "fps": 20}
+        ],
+        "sources": [
+            {"id": "bg", "kind": "color", "color": "#000000"},
+            {"id": "live_pic", "kind": "image", "path": "/live/src.png"},
+            {"id": "inert_pic", "kind": "image", "path": "/inert/src.png"}
+        ],
+        "scenes": [{
+            "id": "live",
+            "items": [],
+            "vertical": {"items": [{"content": {"kind": "image", "path": "/live/vert.png"}}]},
+            "canvases": {
+                "items": [{"content": {"kind": "image", "path": "/inert/cv-direct.png"}}],
+                "transition_from": {"items": [{"content": {"kind": "image", "path": "/live/nested-tf.png"}}]}
+            },
+            "square": {"items": [
+                {"source": "live_pic"},
+                {"content": {"kind": "image", "path": "/live/square.png"}},
+                {"source": "bg", "content": {"kind": "image", "path": "/inert/sq-shadow.png"}}
+            ]},
+            "transition_from": {"items": [
+                {"source": "inert_pic"},
+                {"content": {"kind": "image", "path": "/inert/tf.png"}}
+            ]},
+            "layout": {"items": [{"content": {"kind": "image", "path": "/inert/layout.png"}}]},
+            "transitions": {"items": [{"content": {"kind": "image", "path": "/inert/trs.png"}}]},
+            "arrangements": {"items": [{"content": {"kind": "image", "path": "/inert/arr.png"}}]},
+            "unused-layout": {"items": [
+                {"source": "inert_pic"},
+                {"content": {"kind": "image", "path": "/inert/unused.png"}}
+            ]}
+        }],
+        "cover": {"scene": "live"}
+    }"##)?
+    let all_paths = [isocast.proto.text(c, "path", "") for c in collect_all_inline_images(setup)]
+    assert all_paths.len() == 3
+    assert all_paths.contains("/live/vert.png")
+    assert all_paths.contains("/live/nested-tf.png")
+    assert all_paths.contains("/live/square.png")
+    let cov_paths = [isocast.proto.text(c, "path", "") for c in collect_cover_image_contents(setup)]
+    assert cov_paths.len() == 3
+    for cid in ["layout", "canvases", "transitions", "arrangements", "unused-layout"] {
+        let req = SnapRequest { key: 1, epoch: 1, version: 1, covered: false, cover_sig: "",
+            scene: "live", source: "", canvas: cid.clone(), program: false, jpeg: false, width: 180,
+            after: 0, until: 1, settle: 1 }
+        assert collect_snapshot_inline_images(setup, req, Demand { scene: 0 }).is_empty()
+    }
+    let tf_req = SnapRequest { key: 2, epoch: 1, version: 1, covered: false, cover_sig: "",
+        scene: "live", source: "", canvas: "transition_from", program: false, jpeg: false, width: 180,
+        after: 0, until: 1, settle: 1 }
+    let tf_paths = [isocast.proto.text(c, "path", "") for c in collect_snapshot_inline_images(setup, tf_req, Demand { scene: 0 })]
+    assert tf_paths == ["/live/nested-tf.png"]
+    let used = picture_inputs(setup)
+    assert used.contains("live_pic") && !used.contains("inert_pic")
+    let (cov_srcs, _) = cover_reachable_ids(setup)
+    assert cov_srcs.contains("live_pic") && !cov_srcs.contains("inert_pic")
+    let placed = media_placed_sources(setup)
+    assert placed.contains("live_pic") && !placed.contains("inert_pic")
+    let vid_used = used_video_sources(setup)
+    assert vid_used.contains("live_pic") && !vid_used.contains("inert_pic")
+    let chk_used = checked_needed_sources(setup)
+    assert chk_used.contains("live_pic") && !chk_used.contains("inert_pic")
+
+    // Snapshot inline image discovery propagates the effective canvas only through
+    // explicit overrides or CSS layout, and always walks mask_scene on main.
+    let nest = isocast.proto.parse_setup(r##"{
+        "version": 1, "name": "SnapEffCanvas",
+        "canvas": {"width": 320, "height": 180, "fps": 20},
+        "canvases": [{"id": "transition_from", "width": 180, "height": 180, "fps": 20}],
+        "sources": [
+            {"id": "masked", "kind": "color", "color": "#ffffff", "filters": [{"kind": "source_mask", "mask_scene": "child"}]}
+        ],
+        "scenes": [
+            {"id": "rect_root", "items": [{"scene": "child", "rect": {"x": 0, "y": 0, "width": 320, "height": 180}}],
+             "transition_from": {"items": [{"scene": "child"}]}},
+            {"id": "css_root", "layout": {"display": "flex"}, "items": [{"scene": "child"}]},
+            {"id": "ov_root", "items": [], "canvases": {"transition_from": {"items": [{"scene": "child"}, {"source": "masked"}]}}},
+            {"id": "child",
+             "items": [{"content": {"kind": "image", "path": "/a.png"}}],
+             "canvases": {"transition_from": {"items": [{"content": {"kind": "image", "path": "/b.png"}}]}} }
+        ]
+    }"##)?
+    let r_rect = SnapRequest { key: 1, epoch: 1, version: 1, covered: false, cover_sig: "",
+        scene: "rect_root", source: "", canvas: "transition_from", program: false, jpeg: false, width: 180,
+        after: 0, until: 1, settle: 1 }
+    assert [isocast.proto.text(c, "path", "") for c in collect_snapshot_inline_images(nest, r_rect, Demand {})] == ["/a.png"]
+    let r_css = SnapRequest { key: 2, epoch: 1, version: 1, covered: false, cover_sig: "",
+        scene: "css_root", source: "", canvas: "transition_from", program: false, jpeg: false, width: 180,
+        after: 0, until: 1, settle: 1 }
+    assert [isocast.proto.text(c, "path", "") for c in collect_snapshot_inline_images(nest, r_css, Demand {})] == ["/b.png"]
+    let r_ov = SnapRequest { key: 3, epoch: 1, version: 1, covered: false, cover_sig: "",
+        scene: "ov_root", source: "", canvas: "transition_from", program: false, jpeg: false, width: 180,
+        after: 0, until: 1, settle: 1 }
+    let ov_paths = [isocast.proto.text(c, "path", "") for c in collect_snapshot_inline_images(nest, r_ov, Demand {})]
+    assert ov_paths.len() == 2 && ov_paths.contains("/a.png") && ov_paths.contains("/b.png")
+
+    // A rect-only child reached on an extra canvas and again on main is scanned once.
+    let shared_items: Vec<std.json.Value> = Vec.with_capacity(2048)
+    for k in 0u64..2048 {
+        shared_items.push(isocast.proto.object([
+            ("id", isocast.proto.string("s$k")),
+            ("source", isocast.proto.string("bg")),
+            ("visible", isocast.proto.value(k == 0)),
+        ]))
+    }
+    let dedup_raw = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(20u64))])),
+        ("canvases", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("square")), ("width", isocast.proto.value(180u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(20u64))])])),
+        ("sources", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("bg")), ("kind", isocast.proto.string("color")), ("color", isocast.proto.string("#112233"))])])),
+        ("scenes", isocast.proto.array([
+            isocast.proto.object([
+                ("id", isocast.proto.string("root")),
+                ("items", isocast.proto.array([])),
+                ("square", isocast.proto.object([("items", isocast.proto.array([
+                    isocast.proto.object([("scene", isocast.proto.string("shared"))]),
+                    isocast.proto.object([("scene", isocast.proto.string("via"))]),
+                ]))])),
+            ]),
+            isocast.proto.object([("id", isocast.proto.string("shared")), ("items", isocast.proto.array(shared_items))]),
+            isocast.proto.object([("id", isocast.proto.string("via")), ("items", isocast.proto.array([
+                isocast.proto.object([("scene", isocast.proto.string("shared"))]),
+                isocast.proto.object([("scene", isocast.proto.string("img"))]),
+            ]))]),
+            isocast.proto.object([("id", isocast.proto.string("img")), ("items", isocast.proto.array([
+                isocast.proto.object([("content", isocast.proto.object([("kind", isocast.proto.string("image")), ("path", isocast.proto.string("/after.png"))]))]),
+            ]))]),
+        ])),
+    ])
+    let dedup_setup = isocast.proto.from_setup(dedup_raw)?
+    let r_dedup = SnapRequest { key: 4, epoch: 1, version: 1, covered: false, cover_sig: "",
+        scene: "root", source: "", canvas: "square", program: false, jpeg: false, width: 180,
+        after: 0, until: 1, settle: 1 }
+    assert [isocast.proto.text(c, "path", "") for c in collect_snapshot_inline_images(dedup_setup, r_dedup, Demand {})] == ["/after.png"]
 }

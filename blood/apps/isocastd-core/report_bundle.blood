@@ -1,0 +1,2066 @@
+namespace isocastd_core
+
+// Full redacted bug-report bundle builder, owner-bound 2-slot preview cache,
+// stateful multiline PEM scrubbing, pinned-handle log/manifest/crash readers,
+// Linux coredumpctl parser/collector (single 10 s deadline), and
+// off-control-loop collection worker.
+
+priv const ISSUE_REPOSITORY_URL: str = "https://github.com/anomalyco/isocast"
+priv const REPORT_MAX_FILE: u64 = 4u64 << 20
+priv const REPORT_MAX_DEV_PER_LAUNCH: u64 = 4u64 << 20
+priv const REPORT_MAX_LOGS_TOTAL: u64 = 24u64 << 20
+priv const REPORT_MAX_BUNDLE: u64 = 32u64 << 20
+priv const REPORT_MAX_METRICS: u64 = 4u64 << 20
+priv const REPORT_METRICS_RESERVE: u64 = 128u64 << 10
+priv const REPORT_MAX_ENTRIES: u64 = 1900
+priv const REPORT_MAX_PREVIEWS: u64 = 2
+priv const REPORT_MAX_PREVIEW_BYTES: u64 = 64u64 << 20
+priv const REPORT_PREVIEW_IDLE_MS: u64 = 300000
+priv const REPORT_COLLECT_DEADLINE_MS: u64 = 15000
+priv const REPORT_COREDUMP_DEADLINE_MS: u64 = 10000
+priv const REPORT_LOGS_MAX_BYTES: u64 = 32768
+priv const REPORT_MAX_MANIFEST_PINS: u64 = 16
+priv const REPORT_MAX_MANIFEST_CANDS: u64 = 64
+
+priv struct ReportPreview {
+    id: str,
+    expires_ms: u64,
+    strict: bool,
+    owner: str,
+    version: str,
+    os: str,
+    files: Vec<(str, str)>,
+    redaction: std.json.Value,
+}
+
+priv struct ReportCollectJob {
+    preview: bool = false,
+    submit: bool = false,
+    strict: bool = false,
+    from_preview: bool = false,
+    create_dir: bool = false,
+    isolated: bool = false,
+    launches: u64 = 3,
+    pid: u64 = 0,
+    owner: str = "",
+    plugin_id: str = "",
+    out_dir: str = "",
+    log_dir: str = "",
+    bootstrap_log: str = "",
+    home: str = "",
+    account_home: str = "",
+    os: str = "",
+    stamp: str = "",
+    describe: str = "",
+    version: str = "",
+    profile_path: str = "",
+    gpu_backend: str = "",
+    video_backend: str = "",
+    encoder_backend: str = "",
+    audio_backend: str = "",
+    machine: std.json.Value = .Null,
+    permissions: std.json.Value = .Null,
+    devices: std.json.Value = .Null,
+    status: std.json.Value = .Null,
+    diagnostics: std.json.Value = .Null,
+    setup: std.json.Value = .Null,
+    library: std.json.Value = .Null,
+    plugins: std.json.Value = .Null,
+    is_person: bool = false,
+    plugin_logs: Vec<(str, str)> = [],
+    manifest_folders: Vec<str> = [],
+    allowed_roots: Vec<str> = [],
+    cached_files: Vec<(str, str)> = [],
+    cached_redaction: std.json.Value = .Null,
+    secrets: ReportSecrets = ReportSecrets {},
+    hmac_key: [u8; 32] = [0u8; 32],
+    log_target_seq: u64 = 0,
+}
+
+priv struct ReportCollectDone {
+    error: str = "",
+    preview: bool = false,
+    submit: bool = false,
+    strict: bool = false,
+    owner: str = "",
+    archive: str = "",
+    issue: str = "",
+    version: str = "",
+    os: str = "",
+    files: Vec<(str, str)> = [],
+    zip: Vec<u8> = [],
+    redaction: std.json.Value = .Null,
+}
+
+priv struct ReportCollectState {
+    active: bool = false,
+    client: u64 = 0,
+    id: std.json.Value = .Null,
+    submit: bool = false,
+    pending: Option<ReportCollectJob> = .None,
+}
+
+@derive(Copy)
+priv struct RedactCounts {
+    credentials: u64 = 0,
+    urls: u64 = 0,
+    paths: u64 = 0,
+    home: u64 = 0,
+    devices: u64 = 0,
+    serials: u64 = 0,
+    images: u64 = 0,
+    chat: u64 = 0,
+}
+
+priv struct ReportRedactor {
+    rs: ReportSecrets,
+    home: str,
+    account_home: str = "",
+    strict: bool,
+    hmac_key: [u8; 32],
+    devices: Vec<str> = [],
+    learned_count: u64 = 0,
+    learned_new: bool = false,
+    counts: RedactCounts = RedactCounts {},
+}
+
+priv fn wipe_report_redactor(mut rr: ReportRedactor) {
+    wipe_report_secrets(mut rr.rs)
+    std.mem.volatile_zero(mut rr.hmac_key)
+    wipe_str_vec(mut rr.devices)
+}
+
+@derive(Copy, Eq)
+priv enum CollectKind { Jsonl, Marker, Json, Plain }
+
+priv fn preview_owner(caller: isocast.proto.Caller) -> str {
+    match caller {
+        .LocalPerson { .. } => "person",
+        .LocalMcp { client, .. } => "mcp:$client",
+        .Plugin { id, .. } => "plugin:$id",
+        .RemotePeer { id, .. } => "remote:$id",
+        .ObsWebsocket { id, .. } => "ws:$id",
+    }
+}
+
+priv fn default_report_dir(cfg: Settings) -> str {
+    if cfg.isolated {
+        return sibling_in(path_flavor(cfg.os), cfg.log, "reports") ?? "${cfg.log}.reports"
+    }
+    if cfg.os == "windows" {
+        return "${cfg.home}\\Downloads\\Isocast Reports"
+    }
+    "${cfg.home}/Downloads/Isocast Reports"
+}
+
+priv fn expire_report_previews(mut s: Server, now_ms: u64) {
+    if s.previews.is_empty() { return }
+    s.previews.retain { p => p.expires_ms > now_ms }
+}
+
+priv fn save_report_preview(
+    mut s: Server, now_ms: u64, strict: bool, owner: str,
+    version: str, os: str, files: Vec<(str, str)>, redaction: std.json.Value,
+) -> str needs { Host } fails { isocast.proto.RpcError } {
+    let total = 0u64
+    for row in files { total = total.saturating_add(row.1.len()) }
+    if total > REPORT_MAX_PREVIEW_BYTES {
+        fail isocast.proto.invalid("bug_report: preview exceeds 64 MiB; request fewer launches")
+    }
+    expire_report_previews(mut s, now_ms)
+    while s.previews.len() >= REPORT_MAX_PREVIEWS {
+        let _ = s.previews.try_remove(0)
+    }
+    let nonce = [0u8; 16]
+    Host.random(mut nonce)
+    let id = std.enc.hex_str(nonce)
+    s.previews.push(ReportPreview {
+        id: id.clone(),
+        expires_ms: now_ms.saturating_add(REPORT_PREVIEW_IDLE_MS),
+        strict,
+        owner: owner.clone(),
+        version: version.clone(),
+        os: os.clone(),
+        files: files.clone(),
+        redaction: redaction.clone(),
+    })
+    id
+}
+
+// Authorize preview ownership BEFORE refreshing idle expiry.
+priv fn find_report_preview(
+    mut s: Server, id: str, caller: isocast.proto.Caller, now_ms: u64,
+) -> u64 fails { isocast.proto.RpcError } {
+    let missing = isocast.proto.invalid("params.preview_id: expired or unknown; create a new bug_report preview")
+    if id.is_empty() { fail missing }
+    expire_report_previews(mut s, now_ms)
+    let want_owner = preview_owner(caller)
+    for i in 0..s.previews.len() {
+        if s.previews[i].id == id {
+            if s.previews[i].owner != want_owner {
+                fail isocast.proto.denied("params.preview_id: preview belongs to another caller")
+            }
+            s.previews[i].expires_ms = now_ms.saturating_add(REPORT_PREVIEW_IDLE_MS)
+            return i
+        }
+    }
+    fail missing
+}
+
+priv fn report_result_json(
+    preview_id: Option<str>, archive: str, issue: str,
+    files: [(str, str)], redaction: std.json.Value,
+) -> std.json.Value {
+    let names: Vec<std.json.Value> = []
+    let sizes = std.json.object()
+    for row in files {
+        names.push(isocast.proto.string(row.0))
+        sizes.push(row.0, isocast.proto.value(row.1.len()))
+    }
+    isocast.proto.object([
+        ("preview_id", if preview_id is .Some(id) { isocast.proto.string(id) } else { .Null }),
+        ("file_sizes", sizes.finish()),
+        ("archive", if archive.is_empty() { .Null } else { isocast.proto.string(archive) }),
+        ("issue_body", isocast.proto.string(issue)),
+        ("repository_url", isocast.proto.string(ISSUE_REPOSITORY_URL)),
+        ("files", isocast.proto.array(names)),
+        ("redaction", redaction.clone()),
+    ])
+}
+
+// Matches services/report-worker/src/zip.ts isSafePath.
+priv fn safe_zip_path(name: str) -> bool {
+    if name.is_empty() || name.len() > 1024 { return false }
+    if name.contains("\\") || name.contains("\u{feff}") { return false }
+    if name.len() >= 2 && std.text.is_ascii_alpha(name.byte(0)) && name.byte(1) == ':' { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b <= 31 || b == 127 { return false }
+    }
+    for part in name.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn safe_entry_name(name: str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains("/") && safe_zip_path(name)
+}
+
+priv fn safe_plugin_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+priv fn is_crash_report_name(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    for prefix in [
+        "isocastd-", "isocast-", "isocast-app-", "isocast-ui-", "isocast-rune-",
+        "isocast engine-", "isocast engine_", "isocastcamera-", "isocastcamera_",
+        "isocast_", "isocastd_",
+    ] {
+        if low.starts_with(prefix) { return true }
+    }
+    false
+}
+
+priv fn is_linux_crash_exe(exe: str) -> bool {
+    exe is "isocastd" | "isocast" | "isocast-app" | "isocast-ui" | "isocast-rune"
+        | "isocast-browser" | "isocast-media" | "isocast-vst2" | "isocast-vst3"
+}
+
+priv fn is_coredump_field(field: str) -> bool {
+    field is "PID" | "TID" | "Signal" | "Timestamp" | "Command Line"
+        | "Executable" | "Disk Size" | "Size on Disk" | "Package"
+}
+
+priv fn hmac_pseudonym(key: [u8], value: str) -> str {
+    "[hmac:${std.enc.hex_32(std.crypto.hmac_sha256(key, value))}]"
+}
+
+// Carry PEM private-key block state across lines (plain files, non-JSON lines
+// in JSONL, and coredumpctl info output) so encoded bodies and END lines are
+// never retained after a BEGIN header is stripped. Fails closed to EOF if no
+// matching END line appears.
+priv fn find_pem_begin_label(line: str, from: u64) -> Option<(u64, u64, str)> {
+    let low = std.text.ascii_lower_str(line)
+    let pos = from
+    while (try low.find_from("begin ", pos)) is .Ok(at) {
+        let lstart = at + 6
+        let lend = lstart
+        while lend < low.len() && lend - lstart < 96 {
+            let b = low.byte(lend)
+            if !std.text.is_ascii_alnum(b) && b != ' ' { break }
+            lend += 1
+        }
+        let label = low[lstart..lend].trim()
+        if label.ends_with("private key") {
+            let start = if at >= 5 && line.matches_at(at - 5, "-----") { at - 5 } else { at }
+            let after = if line.matches_at(lend, "-----") { lend + 5 } else { lend }
+            return .Some((start, after, label.clone()))
+        }
+        pos = at + 6
+    }
+    .None
+}
+
+priv fn has_begin_ci(line: str) -> bool {
+    if line.len() < 6 { return false }
+    for i in 0..(line.len() - 5) {
+        let b = line.byte(i)
+        if (b == 'B' || b == 'b') && redact.starts_with_ascii_ci(line[i..line.len()], "begin ") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_base64_like_line(s: str) -> bool {
+    let t = s.trim()
+    if t.starts_with("Proc-Type:") || t.starts_with("DEK-Info:") { return true }
+    if t.len() < 4 || t.len() > 256 { return false }
+    for i in 0..t.len() {
+        if !is_b64_char(t.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn redact_pem_line(line: str, mut pem_label: str, mut count: u64) -> (bool, str) {
+    if pem_label.is_empty() && !has_begin_ci(line) {
+        return (false, line.clone())
+    }
+    let out = ""
+    let pos = 0u64
+    let touched = false
+    while pos < line.len() {
+        if !pem_label.is_empty() {
+            touched = true
+            let low = std.text.ascii_lower_str(line)
+            let needle = "end $pem_label"
+            if (try low.find_from(needle, pos)) is .Ok(at) {
+                let after = at + needle.len()
+                if line.matches_at(after, "-----") { after += 5 }
+                pem_label = ""
+                pos = after
+                out.push("[redacted]")
+            } else {
+                // Entire remainder of line is inside the PEM body.
+                return (true, if out.is_empty() { "" } else { out })
+            }
+        } else if find_pem_begin_label(line, pos) is .Some((start, after, label)) {
+            touched = true
+            count = count.saturating_add(1)
+            if start > pos { out.push(line[pos..start]) }
+            out.push("[redacted]")
+            pem_label = label
+            pos = after
+        } else {
+            out.push(line[pos..line.len()])
+            break
+        }
+    }
+    if !pem_label.is_empty() && line.is_empty() { return (true, "") }
+    (touched, out)
+}
+
+// Report-local bounded prepass matching crates/isocast-diagnostics redact.rs:
+// learn eligible credential-field strings (8..=4096 B, up to 512) before
+// scrubbing structured report input so sibling/later echoes are scrubbed too.
+priv fn learn_report_value(mut rr: ReportRedactor, v: std.json.Value, depth: u64, mut budget: u64) {
+    if depth > 16 || budget == 0 || rr.learned_count >= MAX_LEARNED_SECRETS { return }
+    budget -= 1
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if budget == 0 || rr.learned_count >= MAX_LEARNED_SECRETS { return }
+            let k = keys.get(i)
+            let low = std.text.ascii_lower_str(k)
+            let child = values.get(i)
+            if low.ends_with("_base64") { continue }
+            if is_report_sensitive_key(low) {
+                if child.as_str() is .Some(sv) && is_learnable_secret(sv) {
+                    let before = rr.rs.seeds.len()
+                    push_report_seed(mut rr.rs, sv)
+                    if rr.rs.seeds.len() > before {
+                        rr.learned_count += 1
+                        rr.learned_new = true
+                    }
+                }
+            } else if low == "url" && child.as_str() is .Some(sv) {
+                let nk = netsrc_kind_for_url(isocast.proto.text(v, "kind", ""), sv)
+                if !nk.is_empty() {
+                    budget = budget.saturating_sub(8)
+                    let (toks, _) = netsrc_inline_url_secrets_checked(nk, sv)
+                    defer wipe_str_vec(mut toks)
+                    for t in toks {
+                        if rr.learned_count >= MAX_LEARNED_SECRETS { break }
+                        if is_learnable_secret(t) {
+                            let before = rr.rs.seeds.len()
+                            push_report_seed(mut rr.rs, t)
+                            if rr.rs.seeds.len() > before {
+                                rr.learned_count += 1
+                                rr.learned_new = true
+                            }
+                        }
+                    }
+                }
+            } else if child.is_object() || child.is_array() {
+                learn_report_value(mut rr, child, depth + 1, mut budget)
+            }
+        }
+    } else if v.is_array() {
+        for item in isocast.proto.items(v) {
+            if budget == 0 || rr.learned_count >= MAX_LEARNED_SECRETS { return }
+            if item.is_object() || item.is_array() {
+                learn_report_value(mut rr, item, depth + 1, mut budget)
+            }
+        }
+    }
+}
+
+priv fn add_device_token(mut rr: ReportRedactor, val: str) {
+    let t = val.trim()
+    if t.len() < 3 || t.len() > 256 { return }
+    let low = std.text.ascii_lower_str(t)
+    if low is "default" | "unknown" | "none" | "other" | "null" | "true" | "false" | "main" { return }
+    if !rr.devices.contains(t) && rr.devices.len() < 512 {
+        rr.devices.push(t.clone())
+    }
+}
+
+priv fn collect_device_tokens(mut rr: ReportRedactor, v: std.json.Value, depth: u64) {
+    if depth > 8 { return }
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let child = values.get(i)
+            if k is "displays" | "cameras" | "microphones" | "audio_outputs" {
+                for row in isocast.proto.items(child) {
+                    for f in ["id", "name", "model", "uid"] {
+                        let s = isocast.proto.text(row, f, "")
+                        if !s.is_empty() { add_device_token(mut rr, s) }
+                    }
+                }
+            } else if k is "device_name" | "device_model" {
+                if child.as_str() is .Some(s) { add_device_token(mut rr, s) }
+            } else if child.is_object() || child.is_array() {
+                collect_device_tokens(mut rr, child, depth + 1)
+            }
+        }
+    } else if v.is_array() {
+        for item in isocast.proto.items(v) {
+            if item.is_object() { collect_device_tokens(mut rr, item, depth + 1) }
+        }
+    }
+}
+
+priv fn sort_device_tokens(mut rr: ReportRedactor) {
+    rr.devices.sort_by { a, b =>
+        if a.len() > b.len() { .Less }
+        else if a.len() < b.len() { .Greater }
+        else { a.cmp(b) }
+    }
+}
+
+priv fn redact_report_text(mut rr: ReportRedactor, text: str) -> str {
+    if text.is_empty() { return "" }
+    let s1 = scrub_with_report_secrets(rr.rs, text)
+    if s1 != text { rr.counts.credentials = rr.counts.credentials.saturating_add(1) }
+    let s2 = redact_urls(s1)
+    if s2 != s1 { rr.counts.urls = rr.counts.urls.saturating_add(1) }
+    let s3a = abbreviate_home(s2, rr.home)
+    let s3 = if !rr.account_home.is_empty() && rr.account_home != rr.home {
+        abbreviate_home(s3a, rr.account_home)
+    } else { s3a }
+    if s3 != s2 { rr.counts.home = rr.counts.home.saturating_add(1) }
+    let out = s3
+    if rr.strict {
+        for tok in rr.devices {
+            if out.contains(tok) {
+                out = out.replace(tok, hmac_pseudonym(rr.hmac_key, tok))
+                rr.counts.devices = rr.counts.devices.saturating_add(1)
+            }
+        }
+        let s4 = strict_description(out, rr.hmac_key)
+        if s4 != out {
+            rr.counts.paths = rr.counts.paths.saturating_add(1)
+            out = s4
+        }
+    }
+    if report_unsafe(out).is_some() {
+        rr.counts.credentials = rr.counts.credentials.saturating_add(1)
+        return "[redacted]"
+    }
+    out
+}
+
+priv fn is_strict_path_key(low: str) -> bool {
+    low is "device_name" | "device_model" | "model" | "device"
+        | "path" | "folder" | "file" | "executable" | "logs_folder" | "manifest" | "log" | "socket"
+}
+
+priv fn redact_report_value(mut rr: ReportRedactor, v: std.json.Value, depth: u64) -> std.json.Value {
+    if depth > 24 { return isocast.proto.string("[nested value omitted]") }
+    if v is .Object { keys, values } {
+        let is_browser = isocast.proto.text(v, "kind", "") == "browser"
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let low = std.text.ascii_lower_str(k)
+            let child = values.get(i)
+            if low.ends_with("_base64") {
+                rr.counts.images = rr.counts.images.saturating_add(1)
+                out.push(k, isocast.proto.string("[image omitted]"))
+                continue
+            }
+            if is_chat_payload_key(low) && (child.is_array() || child.is_str()) {
+                rr.counts.chat = rr.counts.chat.saturating_add(1)
+                out.push(k, isocast.proto.string("[chat omitted]"))
+                continue
+            }
+            if is_report_sensitive_key(low) || low == "preview_id" {
+                rr.counts.credentials = rr.counts.credentials.saturating_add(1)
+                out.push(k, isocast.proto.string("[redacted]"))
+                continue
+            }
+            // Mask window/source titles by default; pseudonymize in strict mode.
+            if low == "title" || low == "window_title" {
+                if rr.strict && child.as_str() is .Some(raw_t) && !raw_t.is_empty() {
+                    let scrubbed = scrub_with_report_secrets(rr.rs, raw_t)
+                    if scrubbed != raw_t { rr.counts.credentials = rr.counts.credentials.saturating_add(1) }
+                    rr.counts.paths = rr.counts.paths.saturating_add(1)
+                    out.push(k, isocast.proto.string(hmac_pseudonym(rr.hmac_key, scrubbed)))
+                } else if low == "title" {
+                    rr.counts.serials = rr.counts.serials.saturating_add(1)
+                    out.push(k, isocast.proto.string("[redacted]"))
+                } else {
+                    rr.counts.serials = rr.counts.serials.saturating_add(1)
+                }
+                continue
+            }
+            if low is "serial" | "serial_number" | "serialnumber" | "hardware_serial"
+                | "windows" | "hidden_apps" | "hidden" {
+                rr.counts.serials = rr.counts.serials.saturating_add(1)
+                continue
+            }
+            let clean_k = redact_report_text(mut rr, k)
+            let clean_low = std.text.ascii_lower_str(clean_k)
+            if is_report_sensitive_key(clean_low) || clean_low == "preview_id" || clean_low == "title" {
+                rr.counts.credentials = rr.counts.credentials.saturating_add(1)
+                out.push(clean_k, isocast.proto.string("[redacted]"))
+                continue
+            }
+            if rr.strict && is_strict_path_key(low) && child.as_str() is .Some(raw_s) && !raw_s.is_empty() {
+                let scrubbed = scrub_with_report_secrets(rr.rs, raw_s)
+                if scrubbed != raw_s { rr.counts.credentials = rr.counts.credentials.saturating_add(1) }
+                rr.counts.paths = rr.counts.paths.saturating_add(1)
+                out.push(clean_k, isocast.proto.string(hmac_pseudonym(rr.hmac_key, scrubbed)))
+                continue
+            }
+            if rr.strict && low == "files" && child.is_array() {
+                let frows: Vec<std.json.Value> = []
+                for item in isocast.proto.items(child) {
+                    if item.as_str() is .Some(raw_s) && !raw_s.is_empty() {
+                        let scrubbed = scrub_with_report_secrets(rr.rs, raw_s)
+                        if scrubbed != raw_s { rr.counts.credentials = rr.counts.credentials.saturating_add(1) }
+                        rr.counts.paths = rr.counts.paths.saturating_add(1)
+                        frows.push(isocast.proto.string(hmac_pseudonym(rr.hmac_key, scrubbed)))
+                    } else {
+                        frows.push(redact_report_value(mut rr, item, depth + 1))
+                    }
+                }
+                out.push(clean_k, isocast.proto.array(frows))
+                continue
+            }
+            if is_browser && is_css_field(k) && child.as_str() is .Some(raw_css) {
+                let masked = redact_css_field(raw_css)
+                if masked != raw_css { rr.counts.urls = rr.counts.urls.saturating_add(1) }
+                out.push(clean_k, isocast.proto.string(redact_report_text(mut rr, masked)))
+                continue
+            }
+            out.push(clean_k, redact_report_value(mut rr, child, depth + 1))
+        }
+        return out.finish()
+    }
+    if v.is_array() {
+        let rows: Vec<std.json.Value> = []
+        for item in isocast.proto.items(v) {
+            rows.push(redact_report_value(mut rr, item, depth + 1))
+        }
+        return isocast.proto.array(rows)
+    }
+    if v.as_str() is .Some(text) {
+        return isocast.proto.string(redact_report_text(mut rr, text))
+    }
+    let raw = v.encode()
+    if contains_any_report_secret(rr.rs, raw) {
+        rr.counts.credentials = rr.counts.credentials.saturating_add(1)
+        return isocast.proto.string("[redacted]")
+    }
+    v.clone()
+}
+
+priv fn redact_report_json_text(mut rr: ReportRedactor, raw: str, deadline_us: u64) -> str needs { Host } {
+    if (try std.json.Value.parse(raw)) is .Ok(doc) {
+        let budget = 2048u64
+        learn_report_value(mut rr, doc, 0, mut budget)
+        let clean = redact_report_value(mut rr, doc, 0).encode()
+        if report_unsafe(clean).is_none() { return clean }
+        let rescrub = redact_urls(scrub_with_report_secrets(rr.rs, clean))
+        if report_unsafe(rescrub).is_none() { return rescrub }
+        rr.counts.credentials = rr.counts.credentials.saturating_add(1)
+        return "{\"redacted\":true}"
+    }
+    redact_report_plain(mut rr, raw, deadline_us)
+}
+
+priv fn redact_report_jsonl(
+    mut rr: ReportRedactor, raw_in: str, plugin_id: str, is_marker: bool, deadline_us: u64,
+) -> str needs { Host } {
+    let raw = if has_multiline_seed(rr.rs) { scrub_with_report_secrets(rr.rs, raw_in) } else { raw_in.clone() }
+    let out = std.text.with_capacity(raw.len())
+    let seen = 0u64
+    let pem_label = ""
+    let msg_pem_label = ""
+    let native_withheld = false
+    for line in raw.lines() {
+        seen += 1
+        if (seen & 511u64) == 0 && micros() >= deadline_us {
+            out.push("{\"truncated\":\"collection time limit reached\"}\n")
+            break
+        }
+        let t = line.trim()
+        if t.is_empty() { continue }
+        // If already inside a multiline PEM block from an earlier non-JSON line,
+        // swallow until its matching END line without parsing as JSON.
+        if !pem_label.is_empty() {
+            let (_, after_pem) = redact_pem_line(t, mut pem_label, mut rr.counts.credentials)
+            if plugin_id.is_empty() && !after_pem.is_empty() {
+                out.push(redact_report_text(mut rr, after_pem))
+                out.push("\n")
+            }
+            continue
+        }
+        if (try std.json.Value.parse(t)) is .Ok(doc) {
+            let comp = isocast.proto.text(doc, "component", "")
+            if comp.starts_with("chat") {
+                rr.counts.chat = rr.counts.chat.saturating_add(1)
+                continue
+            }
+            if !is_marker && isocast.proto.get(doc, "message").as_str() is .Some(raw_msg) {
+                let (pem_hit, stripped_msg) = redact_pem_line(raw_msg, mut msg_pem_label, mut rr.counts.credentials)
+                if pem_hit {
+                    let rep_msg = if stripped_msg.is_empty() { "[redacted]" } else { stripped_msg }
+                    doc = put_field(doc, "message", isocast.proto.string(rep_msg))
+                } else if comp == "native" {
+                    let tm = raw_msg.trim()
+                    if tm == "[native text withheld]" {
+                        native_withheld = true
+                    } else if native_withheld && is_base64_like_line(tm) {
+                        rr.counts.credentials = rr.counts.credentials.saturating_add(1)
+                        doc = put_field(doc, "message", isocast.proto.string("[redacted]"))
+                    } else {
+                        native_withheld = false
+                    }
+                }
+            }
+            let budget = 512u64
+            learn_report_value(mut rr, doc, 0, mut budget)
+            let target = if !plugin_id.is_empty() && !is_marker {
+                let .Some(proj) = project_log_row_for_plugin(doc, plugin_id) else { continue }
+                proj
+            } else { doc }
+            let encoded = redact_report_value(mut rr, target, 0).encode()
+            if report_unsafe(encoded).is_some() {
+                rr.counts.credentials = rr.counts.credentials.saturating_add(1)
+                out.push("{\"redacted\":true}\n")
+            } else {
+                out.push(encoded)
+                out.push("\n")
+            }
+        } else {
+            let (_, stripped) = redact_pem_line(t, mut pem_label, mut rr.counts.credentials)
+            if !plugin_id.is_empty() { continue }
+            if stripped.is_empty() { continue }
+            out.push(redact_report_text(mut rr, stripped))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn redact_report_plain(mut rr: ReportRedactor, raw_in: str, deadline_us: u64) -> str needs { Host } {
+    let raw = if has_multiline_seed(rr.rs) { scrub_with_report_secrets(rr.rs, raw_in) } else { raw_in.clone() }
+    let out = std.text.with_capacity(raw.len())
+    let pem_label = ""
+    let seen = 0u64
+    for line in raw.lines() {
+        seen += 1
+        if (seen & 511u64) == 0 && micros() >= deadline_us {
+            out.push("[truncated: collection time limit reached]\n")
+            break
+        }
+        let (touched, stripped) = redact_pem_line(line, mut pem_label, mut rr.counts.credentials)
+        if touched && stripped.is_empty() { continue }
+        let clean = redact_report_text(mut rr, stripped)
+        out.push(clean)
+        out.push("\n")
+    }
+    if report_unsafe(out).is_some() {
+        rr.counts.credentials = rr.counts.credentials.saturating_add(1)
+        return "[redacted]\n"
+    }
+    out
+}
+
+priv struct BundleAcc {
+    files: Vec<(str, str)> = [],
+    seen: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    used: u64 = 0,
+    omitted: Vec<str> = [],
+}
+
+priv fn bundle_insert(mut acc: BundleAcc, name: str, body: str, check_budget: bool) -> bool {
+    if !safe_zip_path(name) || report_unsafe(name).is_some() {
+        acc.omitted.push("skipped entry with unsafe archive path")
+        return false
+    }
+    if acc.files.len() >= REPORT_MAX_ENTRIES {
+        acc.omitted.push("$name: entry count limit reached")
+        return false
+    }
+    let key = std.text.ascii_lower_str(name)
+    if acc.seen.contains(key) {
+        acc.omitted.push("$name: duplicate entry name skipped")
+        return false
+    }
+    if check_budget && (body.len() > REPORT_MAX_FILE || acc.used.saturating_add(body.len()) > REPORT_MAX_BUNDLE) {
+        acc.omitted.push("$name: size/bundle limit")
+        return false
+    }
+    let _ = acc.seen.insert(key)
+    acc.used = acc.used.saturating_add(body.len())
+    acc.files.push((name.clone(), body.clone()))
+    true
+}
+
+priv fn bundle_collect_raw(
+    mut acc: BundleAcc, mut rr: ReportRedactor, entry: str, raw: str,
+    kind: CollectKind, plugin_id: str, deadline_us: u64,
+) needs { Host } {
+    if !safe_zip_path(entry) || report_unsafe(entry).is_some() || contains_any_report_secret(rr.rs, entry) {
+        acc.omitted.push("skipped entry with unsafe archive path")
+        return
+    }
+    if raw.len() > REPORT_MAX_FILE || acc.used.saturating_add(raw.len()) > REPORT_MAX_BUNDLE {
+        acc.omitted.push("$entry: size/type limit")
+        return
+    }
+    let clean = match kind {
+        .Jsonl => redact_report_jsonl(mut rr, raw, plugin_id, false, deadline_us),
+        .Marker => redact_report_jsonl(mut rr, raw, plugin_id, true, deadline_us),
+        .Json => redact_report_json_text(mut rr, raw, deadline_us),
+        .Plain => redact_report_plain(mut rr, raw, deadline_us),
+    }
+    if report_unsafe(clean).is_some() {
+        acc.omitted.push("$entry: withheld by secret scan")
+        return
+    }
+    let _ = bundle_insert(mut acc, entry, clean, true)
+}
+
+priv fn bundle_collect_at(
+    mut acc: BundleAcc, mut rr: ReportRedactor, dir: mediaio.Dir, leaf: str,
+    entry: str, kind: CollectKind, plugin_id: str, deadline_us: u64,
+) needs { Host, mediaio.Storage } {
+    if !safe_zip_path(entry) || report_unsafe(entry).is_some() || contains_any_report_secret(rr.rs, entry) {
+        acc.omitted.push("skipped entry with unsafe archive path")
+        return
+    }
+    let sz = dir_file_size(dir, leaf) ?? {
+        acc.omitted.push("$entry: unreadable or non-regular file")
+        return
+    }
+    if sz > REPORT_MAX_FILE || acc.used.saturating_add(sz) > REPORT_MAX_BUNDLE {
+        acc.omitted.push("$entry: size/type limit")
+        return
+    }
+    match read_dir_file_bounded(dir, leaf, REPORT_MAX_FILE, kind != .Json) {
+        .Ok(raw) => bundle_collect_raw(mut acc, mut rr, entry, raw, kind, plugin_id, deadline_us),
+        .Err(reason) => acc.omitted.push("$entry: $reason"),
+    }
+}
+
+priv fn bundle_collect_path(
+    mut acc: BundleAcc, mut rr: ReportRedactor, path: str, entry: str, kind: CollectKind, deadline_us: u64,
+) needs { Host, std.sys.Fs, mediaio.Storage } {
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, path) ?? return
+    let leaf = std.path.file_name_in(flavor, path) ?? return
+    let slot = Vec.new_linear<mediaio.Dir>()
+    if !open_existing_dir_strict(parent, mut slot) {
+        Vec.drain_with(move slot) { move d => mediaio.Storage.close_dir(move d) ?? () }
+        acc.omitted.push("$entry: unreadable")
+        return
+    }
+    if (try slot.pop_linear()) is .Ok(dir) {
+        bundle_collect_at(mut acc, mut rr, dir, leaf, entry, kind, "", deadline_us)
+        mediaio.Storage.close_dir(move dir) ?? ()
+    }
+    Vec.drain_with(move slot) { move d => mediaio.Storage.close_dir(move d) ?? () }
+}
+
+priv fn build_machine_doctor(raw_machine: std.json.Value, perms: std.json.Value) -> std.json.Value {
+    let probed = isocast.proto.flag(raw_machine, "encoders_probed", false)
+    let software_gpu = isocast.proto.flag(raw_machine, "software_renderer", false)
+    let hw = isocast.proto.strings(isocast.proto.get(raw_machine, "hardware_encoders"))
+    let sw = isocast.proto.strings(isocast.proto.get(raw_machine, "software_encoders"))
+    let machine = if raw_machine.is_object() {
+        drop_field(drop_field(drop_field(raw_machine, "encoders_probed"), "software_encoders"), "software_renderer")
+    } else {
+        isocast.proto.object([])
+    }
+    let checks: Vec<std.json.Value> = []
+    for row in isocast.proto.items(isocast.proto.get(perms, "details")) {
+        let kind = isocast.proto.text(row, "permission", "")
+        let st = isocast.proto.text(row, "state", "unknown")
+        let label = if kind == "system_audio" { "system audio recording" } else { kind.replace("_", " ") }
+        let status = if st == "granted" { "ok" } else { "warning" }
+        checks.push(make_check(CheckEntry { name: "permission: $label", status, detail: st }))
+    }
+    if probed {
+        let det = if hw.is_empty() && sw.is_empty() {
+            "none found; encoding falls back to the CPU"
+        } else if hw.is_empty() {
+            "no hardware encoders; software available: ${sw.len()}"
+        } else {
+            "hardware encoders available: ${hw.len()}"
+        }
+        checks.push(make_check(CheckEntry {
+            name: "video encoders",
+            status: if hw.is_empty() { "warning" } else { "ok" },
+            detail: det,
+        }))
+    }
+    if software_gpu {
+        checks.push(make_check(CheckEntry {
+            name: "gpu",
+            status: "warning",
+            detail: "software renderer active",
+        }))
+    }
+    isocast.proto.object([
+        ("machine", machine),
+        ("checks", isocast.proto.array(checks)),
+        ("scope", isocast.proto.string("machine-only")),
+    ])
+}
+
+priv fn parse_coredump_list(raw: str) -> Vec<std.json.Value> {
+    let t = raw.trim()
+    if !t.starts_with("[") { return [] }
+    if (try std.json.Value.parse(t)) is .Ok(v) && v.is_array() {
+        return isocast.proto.items(v)
+    }
+    let end = 0u64
+    let depth = 0i64
+    let in_str = false
+    let esc = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if in_str {
+            if esc { esc = false }
+            else if b == '\\' { esc = true }
+            else if b == '"' { in_str = false }
+            continue
+        }
+        if b == '"' { in_str = true }
+        else if b == '[' { depth += 1 }
+        else if b == ']' {
+            depth -= 1
+            if depth == 0 { end = i + 1; break }
+        }
+    }
+    if end == 0 { return [] }
+    if (try std.json.Value.parse(t[0..end])) is .Ok(v) && v.is_array() {
+        return isocast.proto.items(v)
+    }
+    []
+}
+
+priv fn select_coredump_entries(entries: [std.json.Value], uid: u64) -> Vec<(u64, u64, str, str)> {
+    let ours: Vec<(u64, u64, str, str)> = []
+    for entry in entries {
+        let euid = isocast.proto.get(entry, "uid").as_u64() ?? continue
+        if euid != uid { continue }
+        let path = isocast.proto.text(entry, "exe", "")
+        if path.is_empty() { continue }
+        let exe = std.path.file_name_in(.Posix, path) ?? continue
+        if !is_linux_crash_exe(exe) { continue }
+        let time = isocast.proto.get(entry, "time").as_u64() ?? continue
+        let pid = isocast.proto.get(entry, "pid").as_u64() ?? continue
+        ours.push((time, pid, exe.clone(), path.clone()))
+    }
+    ours.sort_by { a, b =>
+        if a.0 != b.0 { return if a.0 > b.0 { .Less } else { .Greater } }
+        if a.1 != b.1 { return if a.1 > b.1 { .Less } else { .Greater } }
+        b.2.cmp(a.2)
+    }
+    while ours.len() > 10 { let _ = ours.try_remove(ours.len() - 1) }
+    ours
+}
+
+priv fn filter_coredump_text(info_in: str, mut rr: ReportRedactor) -> str {
+    let info = if has_multiline_seed(rr.rs) { scrub_with_report_secrets(rr.rs, info_in) } else { info_in.clone() }
+    let in_message = false
+    let keep = false
+    let pem_label = ""
+    let out = ""
+    for raw_line in info.lines() {
+        let key = raw_line.trim_start()
+        if key.starts_with("-- Notice:") { continue }
+        let was_in_pem = !pem_label.is_empty()
+        if !in_message && !was_in_pem {
+            if (try key.split_once(":")) is .Ok(pair) && !pair.before.is_empty() {
+                let alpha = for i in 0..pair.before.len() {
+                    let b = pair.before.byte(i)
+                    if !std.text.is_ascii_alpha(b) && b != ' ' { break false }
+                } else { true }
+                if alpha {
+                    in_message = pair.before == "Message"
+                    keep = in_message || is_coredump_field(pair.before)
+                }
+            }
+            if !keep {
+                // Still track PEM state across skipped lines.
+                let _ = redact_pem_line(raw_line, mut pem_label, mut rr.counts.credentials)
+                continue
+            }
+        }
+        let line = raw_line.clone()
+        if !was_in_pem && key.starts_with("Timestamp:") && line.ends_with(" ago)") {
+            let last_open = line.len()
+            let p = 0u64
+            while (try line.find_from(" (", p)) is .Ok(at) {
+                last_open = at
+                p = at + 2
+            }
+            if last_open < line.len() { line = line[0..last_open].clone() }
+        } else if !was_in_pem && key.starts_with("Message:") {
+            if (try line.find(" of user ")) is .Ok(at) {
+                let d_end = at + 9
+                while d_end < line.len() && std.text.is_ascii_digit(line.byte(d_end)) { d_end += 1 }
+                if d_end > at + 9 {
+                    line = "${line[0..at]}${line[d_end..line.len()]}"
+                }
+            }
+        }
+        let (touched, stripped) = redact_pem_line(line, mut pem_label, mut rr.counts.credentials)
+        if !keep || (touched && stripped.is_empty()) { continue }
+        out.push(redact_report_text(mut rr, stripped))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn coredump_summary(name: str, text: str) -> std.json.Value {
+    let pid_line = ""
+    let ts = ""
+    let sig = ""
+    for line in text.lines() {
+        let t = line.trim_start()
+        if pid_line.is_empty() && (try t.strip_prefix("PID:")) is .Ok(v) { pid_line = v.trim() }
+        else if ts.is_empty() && (try t.strip_prefix("Timestamp:")) is .Ok(v) { ts = v.trim() }
+        else if sig.is_empty() && (try t.strip_prefix("Signal:")) is .Ok(v) { sig = v.trim() }
+    }
+    let pid_str = pid_line.clone()
+    let proc = ""
+    if (try pid_line.split_once(" ")) is .Ok(pair) {
+        pid_str = pair.before.trim()
+        let rest = pair.after.trim()
+        if rest.starts_with("(") && rest.ends_with(")") && rest.len() > 2 {
+            proc = rest[1..rest.len()-1].clone()
+        }
+    }
+    let pid_val: std.json.Value = if !pid_str.is_empty() && parse_ascii_digits(pid_str, 0, pid_str.len()) is .Some(n) {
+        isocast.proto.value(n)
+    } else { .Null }
+    isocast.proto.object([
+        ("file", isocast.proto.string(name)),
+        ("pid", pid_val),
+        ("process", if proc.is_empty() { .Null } else { isocast.proto.string(proc) }),
+        ("capture_time", if ts.is_empty() { .Null } else { isocast.proto.string(ts) }),
+        ("signal", if sig.is_empty() { .Null } else { isocast.proto.string(sig) }),
+    ])
+}
+
+priv fn coredump_tool_omission(status: str, output: str) -> Option<str> {
+    if status == "failed" { return .Some("linux-crashes/: coredumpctl unavailable") }
+    if status == "done" {
+        let parts = output.trim().split(" ")
+        let idx = 0u64
+        for part in parts {
+            let t = part.trim()
+            if t.is_empty() { continue }
+            if idx == 1 {
+                if parse_ascii_digits(t, 0, t.len()) is .Some(ver) && ver < 248 {
+                    return .Some("linux-crashes/: coredumpctl requires systemd 248 or later")
+                }
+                return .None
+            }
+            idx += 1
+        }
+    }
+    .None
+}
+
+priv fn call_coredumpctl(params: std.json.Value) -> (str, u64, str) needs { Host } {
+    let raw = Host.os_rpc("coredumpctl", params.encode())
+    if raw.is_empty() { return ("failed", 0, "") }
+    let doc = std.json.Value.parse(raw) ?? return ("failed", 0, "")
+    (isocast.proto.text(doc, "status", "failed"), isocast.proto.number(doc, "uid", 0), isocast.proto.text(doc, "output", ""))
+}
+
+// Single shared 10-second deadline (also capped by the report's overall deadline).
+priv fn collect_linux_coredumps(mut acc: BundleAcc, mut rr: ReportRedactor, outer_deadline_us: u64) needs { Host } {
+    let start_us = micros()
+    let deadline_us = std.num.min(outer_deadline_us, start_us.saturating_add(REPORT_COREDUMP_DEADLINE_MS * 1000))
+    let rem_ms = deadline_us.saturating_sub(micros()) / 1000
+    let list_ms = std.num.min(5000u64, rem_ms)
+    if list_ms == 0 {
+        acc.omitted.push("linux-crashes/: core dump time limit reached")
+        return
+    }
+    let (st, uid, out) = call_coredumpctl(isocast.proto.object([
+        ("op", isocast.proto.string("list")),
+        ("timeout_ms", isocast.proto.value(list_ms)),
+    ]))
+    if st == "timeout" {
+        acc.omitted.push("linux-crashes/: coredumpctl list gave no answer within ${list_ms}ms")
+        return
+    }
+    if st != "done" {
+        let ver_ms = std.num.min(1000u64, deadline_us.saturating_sub(micros()) / 1000)
+        if ver_ms > 0 {
+            let (vst, _, vout) = call_coredumpctl(isocast.proto.object([
+                ("op", isocast.proto.string("version")),
+                ("timeout_ms", isocast.proto.value(ver_ms)),
+            ]))
+            if coredump_tool_omission(vst, vout) is .Some(reason) {
+                acc.omitted.push(reason)
+            }
+        }
+        return
+    }
+    let entries = parse_coredump_list(out)
+    for row in select_coredump_entries(entries.view_of(), uid) {
+        let (time, pid, exe, path) = row
+        let name = "linux-crashes/$time-$pid-$exe.txt"
+        let info_ms = std.num.min(2000u64, deadline_us.saturating_sub(micros()) / 1000)
+        if info_ms == 0 {
+            acc.omitted.push("$name: core dump time limit reached")
+            continue
+        }
+        let since = time / 1000000
+        let (ist, _, info) = call_coredumpctl(isocast.proto.object([
+            ("op", isocast.proto.string("info")),
+            ("timeout_ms", isocast.proto.value(info_ms)),
+            ("since", isocast.proto.value(since)),
+            ("until", isocast.proto.value(since + 1)),
+            ("pid", isocast.proto.value(pid)),
+            ("uid", isocast.proto.value(uid)),
+            ("exe", isocast.proto.string(path)),
+        ]))
+        if ist == "timeout" {
+            acc.omitted.push("$name: coredumpctl info gave no answer within ${info_ms}ms")
+            continue
+        }
+        if ist != "done" {
+            acc.omitted.push("$name: coredumpctl info failed")
+            continue
+        }
+        if info.len() > REPORT_MAX_FILE || acc.used.saturating_add(info.len()) > REPORT_MAX_BUNDLE {
+            acc.omitted.push("$name: size/type limit")
+            continue
+        }
+        let clean = filter_coredump_text(info, mut rr)
+        if report_unsafe(clean).is_some() {
+            acc.omitted.push("$name: withheld by secret scan")
+            continue
+        }
+        let _ = bundle_insert(mut acc, name, clean, true)
+    }
+}
+
+priv fn safe_crash_ext(name: str) -> str {
+    let low = std.text.ascii_lower_str(name)
+    if low.ends_with(".ips") { "ips" }
+    else if low.ends_with(".crash") { "crash" }
+    else { "txt" }
+}
+
+// Collect up to 10 macOS DiagnosticReports using pinned handles and safe
+// generated archive names so raw host filenames never enter the ZIP or index.
+priv fn collect_macos_crashes(mut acc: BundleAcc, mut rr: ReportRedactor, home: str, deadline_us: u64)
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    let dirs: Vec<(str, str)> = []
+    if !home.is_empty() { dirs.push(("user", "$home/Library/Logs/DiagnosticReports")) }
+    dirs.push(("system", "/Library/Logs/DiagnosticReports"))
+    let taken = 0u64
+    for (tag, path) in dirs {
+        if taken >= 10 || micros() >= deadline_us { break }
+        let slot = Vec.new_linear<mediaio.Dir>()
+        if !open_existing_dir_strict(path, mut slot) {
+            Vec.drain_with(move slot) { move d => mediaio.Storage.close_dir(move d) ?? () }
+            continue
+        }
+        if (try slot.pop_linear()) is .Ok(dir) {
+            let names: Vec<str> = []
+            for item in mediaio.Storage.list_dir_at(dir) ?? [] {
+                if micros() >= deadline_us { break }
+                if (item.kind is .File) && safe_entry_name(item.name) && is_crash_report_name(item.name) {
+                    names.push(item.name.clone())
+                }
+            }
+            names.sort()
+            let i = names.len()
+            while i > 0 && taken < 10 {
+                if micros() >= deadline_us {
+                    acc.omitted.push("macos-crashes/: collection time limit reached")
+                    break
+                }
+                i -= 1
+                let leaf = names[i]
+                let idx = if taken < 10 { "0$taken" } else { "$taken" }
+                let entry = "macos-crashes/$tag-$idx.${safe_crash_ext(leaf)}"
+                bundle_collect_at(mut acc, mut rr, dir, leaf, entry, .Plain, "", deadline_us)
+                taken += 1
+            }
+            mediaio.Storage.close_dir(move dir) ?? ()
+        }
+        Vec.drain_with(move slot) { move d => mediaio.Storage.close_dir(move d) ?? () }
+    }
+}
+
+priv fn gather_dir_manifests(
+    dir: mediaio.Dir, mut seen_hashes: std.BTreeSet<str>,
+    mut found: Vec<(str, str)>, mut omitted: Vec<str>, deadline_us: u64,
+) needs { Host, mediaio.Storage } {
+    let names: Vec<str> = []
+    for item in mediaio.Storage.list_dir_at(dir) ?? [] {
+        if micros() >= deadline_us { return }
+        if (item.kind is .File) && item.name.ends_with(".session.json") && safe_entry_name(item.name) {
+            names.push(item.name.clone())
+        }
+    }
+    names.sort()
+    let i = names.len()
+    while i > 0 && found.len() < REPORT_MAX_MANIFEST_CANDS {
+        if micros() >= deadline_us { return }
+        i -= 1
+        let leaf = names[i]
+        match read_dir_file_bounded(dir, leaf, REPORT_MAX_FILE, false) {
+            .Ok(raw) => {
+                let digest = std.enc.hex_32(std.crypto.sha256(raw))
+                if !seen_hashes.insert(digest) { continue }
+                let started = if (try std.json.Value.parse(raw)) is .Ok(doc) {
+                    isocast.proto.text(doc, "started_at", "")
+                } else { "" }
+                let sort_key = if !started.is_empty() { "1:$started:$leaf" } else { "0:$leaf" }
+                found.push((sort_key, raw))
+            },
+            .Err(reason) => omitted.push("manifests/: skipped manifest ($reason)"),
+        }
+    }
+}
+
+// Resolve, authorize, and strictly open manifest folders on the worker (never
+// on the control loop). Plugin reports omit manifests entirely. Descendants
+// are read strictly through directory handles (no symlink traversal).
+priv fn collect_manifests(mut acc: BundleAcc, mut rr: ReportRedactor, job: ReportCollectJob, deadline_us: u64)
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    if !job.plugin_id.is_empty() || job.manifest_folders.is_empty() { return }
+    let win = job.os == "windows"
+    let seen_dirs: Vec<str> = []
+    let seen_hashes = std.BTreeSet.new<str>()
+    let found: Vec<(str, str)> = []
+    for cand in job.manifest_folders {
+        if seen_dirs.len() >= REPORT_MAX_MANIFEST_PINS { break }
+        if micros() >= deadline_us {
+            acc.omitted.push("manifests/: collection time limit reached")
+            break
+        }
+        if cand.is_empty() { continue }
+        if (try isocast.library.validate_local_path(cand, win)).is_err() { continue }
+        let canon = std.sys.Fs.resolve(cand) ?? continue
+        if (try isocast.library.validate_local_path(canon, win)).is_err() { continue }
+        if !job.is_person && !live_root_allows_dir(job.allowed_roots.view_of(), job.os, canon) { continue }
+        if seen_dirs.contains(canon) { continue }
+        seen_dirs.push(canon.clone())
+        let dir = mediaio.Storage.open_dir_strict(canon) ?? continue
+        defer mediaio.Storage.close_dir(move dir) ?? ()
+        gather_dir_manifests(dir, mut seen_hashes, mut found, mut acc.omitted, deadline_us)
+        let subs: Vec<str> = []
+        for item in mediaio.Storage.list_dir_at(dir) ?? [] {
+            if micros() >= deadline_us { break }
+            if (item.kind is .Dir) && safe_entry_name(item.name) {
+                subs.push(item.name.clone())
+            }
+        }
+        subs.sort()
+        let si = subs.len()
+        let opened = 0u64
+        while si > 0 && opened < 10 && found.len() < REPORT_MAX_MANIFEST_CANDS {
+            if micros() >= deadline_us {
+                acc.omitted.push("manifests/: collection time limit reached")
+                break
+            }
+            si -= 1
+            let sub = mediaio.Storage.open_sub_dir(dir, subs[si]) ?? continue
+            defer mediaio.Storage.close_dir(move sub) ?? ()
+            opened += 1
+            gather_dir_manifests(sub, mut seen_hashes, mut found, mut acc.omitted, deadline_us)
+        }
+    }
+    found.sort_by { a, b => b.0.cmp(a.0) }
+    let count = std.num.min(10u64, found.len())
+    for i in 0..count {
+        if micros() >= deadline_us {
+            acc.omitted.push("manifests/: collection time limit reached")
+            break
+        }
+        let idx = if i < 10 { "0$i" } else { "$i" }
+        bundle_collect_raw(mut acc, mut rr, "manifests/$idx.session.json", found[i].1, .Json, "", deadline_us)
+    }
+}
+
+// Select log files using the exact shared ManagedLogName parser, validated
+// marker identity, and exact full-launch equality.
+priv fn select_log_files_at(
+    dir: mediaio.Dir, launches_limit: u64, plugin_only: bool, mut omitted: Vec<str>, deadline_us: u64,
+) -> Vec<(str, ManagedLogKind)> needs { Host, mediaio.Storage } {
+    if launches_limit == 0 { return [] }
+    let all: Vec<(str, ManagedLogName)> = []
+    for item in mediaio.Storage.list_dir_at(dir) ?? [] {
+        if micros() >= deadline_us {
+            omitted.push("logs/: collection time limit reached")
+            break
+        }
+        if !(item.kind is .File) { continue }
+        if parse_managed_log_name(item.name) is .Some(info) {
+            all.push((item.name.clone(), info))
+        }
+    }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let launches = std.BTreeSet.new<str>()
+    let counts = std.BTreeMap.new<str, u64>()
+    let i = all.len()
+    let scanned = 0u64
+    while i > 0 && scanned < 512 {
+        if micros() >= deadline_us {
+            omitted.push("logs/: collection time limit reached")
+            break
+        }
+        i -= 1
+        let name = all[i].0
+        let info = all[i].1
+        if info.kind != .Marker { continue }
+        scanned += 1
+        let text = match read_dir_file_bounded(dir, name, LOG_MAX_MARKER_BYTES, false) {
+            .Ok(t) => t,
+            .Err(_) => continue,
+        }
+        let first = ""
+        for line in text.lines() {
+            let t = line.trim()
+            if !t.is_empty() { first = t.clone(); break }
+        }
+        if !marker_identity_ok(info, first) { continue }
+        let seen = counts.get_cloned(info.process) ?? 0u64
+        if seen >= launches_limit { continue }
+        let _ = counts.insert(info.process.clone(), seen + 1)
+        let _ = launches.insert(info.launch.clone())
+    }
+    let dev_taken = std.BTreeMap.new<str, u64>()
+    let selected: Vec<(str, ManagedLogKind)> = []
+    let j = all.len()
+    while j > 0 {
+        if micros() >= deadline_us { break }
+        j -= 1
+        let name = all[j].0
+        let info = all[j].1
+        if !launches.contains(info.launch) { continue }
+        if plugin_only && (info.kind == .Native || info.kind == .Crash) { continue }
+        if info.kind == .Developer {
+            let size = dir_file_size(dir, name) ?? continue
+            let taken = dev_taken.get_cloned(info.launch) ?? 0u64
+            if taken > 0 && taken.saturating_add(size) > REPORT_MAX_DEV_PER_LAUNCH {
+                omitted.push("logs/$name: older developer-mode segment omitted (isocast logs reads it)")
+                continue
+            }
+            let _ = dev_taken.insert(info.launch.clone(), taken.saturating_add(std.num.max(1u64, size)))
+        }
+        selected.push((name.clone(), info.kind))
+    }
+    selected
+}
+
+priv fn compact_triage(triage_in: std.json.Value, state: std.json.Value) -> std.json.Value {
+    let t = triage_in.clone()
+    if std.text.char_count(t.encode()) > 42000 {
+        t = put_field(t, "last_recording", isocast.proto.string("see status.json"))
+        t = put_field(t, "outputs", isocast.proto.string("see status.json and metrics.jsonl"))
+        t = put_field(t, "hardware", isocast.proto.string("see environment.json"))
+        t = put_field(t, "last_logged_metrics", isocast.proto.string("see metrics.jsonl"))
+        t = put_field(t, "last_recording_metrics", isocast.proto.string("see metrics.jsonl for most recent recording counters"))
+    }
+    if std.text.char_count(t.encode()) > 42000 {
+        t = put_field(t, "interrupted_recordings", isocast.proto.string("see status.json"))
+        t = put_field(t, "native_crashes", isocast.proto.string("see crash files in archive"))
+        t = put_field(t, "retained_rust_crashes", isocast.proto.string("see logs/*.crash.json"))
+        let tl = isocast.proto.items(isocast.proto.get(t, "timeline"))
+        if tl.len() > 5 {
+            let tail: Vec<std.json.Value> = []
+            for i in (tl.len() - 5)..tl.len() { tail.push(tl[i].clone()) }
+            t = put_field(t, "timeline", isocast.proto.array(tail))
+        }
+    }
+    if std.text.char_count(t.encode()) > 42000 {
+        t = put_field(t, "timeline", isocast.proto.string("see logs in archive"))
+        t = put_field(t, "previous_abnormal", isocast.proto.string("see diagnostics.json"))
+        if isocast.proto.get(t, "what_was_running").encode().len() > 4096 {
+            t = put_field(t, "what_was_running", isocast.proto.object([
+                ("state", state.clone()),
+                ("detail", isocast.proto.string("see status.json")),
+            ]))
+        }
+    }
+    t
+}
+
+priv fn write_report_zip(job: ReportCollectJob, files: [(str, str)]) -> Result<(str, Vec<u8>), str>
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    let bytes = report_archive(files)
+    if !verify_report_archive(bytes, files) {
+        return .Err("bug_report: archive verification failed")
+    }
+    let dir = job.out_dir.clone()
+    if job.create_dir {
+        std.sys.Fs.make_dir_all(dir) ?? return .Err("out: cannot create folder")
+        let resolved = std.sys.Fs.resolve(dir) ?? return .Err("out: cannot resolve path")
+        if (try isocast.library.validate_local_path(resolved, job.os == "windows")).is_err() {
+            return .Err("out: resolves outside local paths")
+        }
+        dir = resolved
+    }
+    let nonce = [0u8; 4]
+    Host.random(mut nonce)
+    let name = "isocast-report-${format_launch_stamp(Host.wall())}-${job.pid}-${std.enc.hex_str(nonce)}.zip"
+    let path = if job.os == "windows" { "$dir\\$name" } else { "$dir/$name" }
+    let file = mediaio.Storage.open(path, .{ mode: .CreateNew, no_follow_any: true, file_mode: 0o600 })
+        ?? return .Err("out: cannot create archive")
+    let wrote = try mediaio.Storage.write_at(mut file, 0, bytes)
+    let synced = if wrote.is_ok() { try mediaio.Storage.sync(mut file, .Full) } else { wrote }
+    let closed = try mediaio.Storage.close(move file)
+    if wrote.is_err() || synced.is_err() || closed.is_err() {
+        std.sys.Fs.remove(path) ?? ()
+        return .Err("out: archive write failed")
+    }
+    .Ok((path, bytes))
+}
+
+priv fn verify_bundle_entries_clean(rs: ReportSecrets, files: [(str, str)]) -> bool {
+    for row in files {
+        if !safe_zip_path(row.0) || report_unsafe(row.0).is_some() { return false }
+        if contains_any_report_secret(rs, row.0) || contains_any_report_secret(rs, row.1) { return false }
+    }
+    true
+}
+
+priv fn run_report_collect(mut job: ReportCollectJob) -> ReportCollectDone
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    let rr = ReportRedactor {
+        rs: std.mem.replace(mut job.secrets, ReportSecrets {}),
+        home: job.home.clone(),
+        account_home: job.account_home.clone(),
+        strict: job.strict,
+        hmac_key: job.hmac_key,
+    }
+    std.mem.volatile_zero(mut job.hmac_key)
+    defer wipe_report_redactor(mut rr)
+
+    if job.from_preview {
+        let files = std.mem.replace(mut job.cached_files, [])
+        if !verify_bundle_entries_clean(rr.rs, files.view_of()) {
+            return ReportCollectDone { error: "bug_report: redaction failed" }
+        }
+        let issue = ""
+        for row in files {
+            if row.0 == "ISSUE.md" { issue = row.1.clone() }
+        }
+        if issue.is_empty() { return ReportCollectDone { error: "bug_report: invalid cached preview" } }
+        let (path, zip) = match write_report_zip(job, files.view_of()) {
+            .Ok(pair) => pair,
+            .Err(msg) => return ReportCollectDone { error: msg },
+        }
+        return ReportCollectDone {
+            preview: false, submit: job.submit, strict: job.strict, owner: job.owner.clone(),
+            archive: path, issue, version: job.version.clone(), os: job.os.clone(),
+            files, zip: if job.submit { zip } else { [] }, redaction: job.cached_redaction.clone(),
+        }
+    }
+
+    let is_plugin = !job.plugin_id.is_empty()
+    let deadline_us = micros().saturating_add(REPORT_COLLECT_DEADLINE_MS * 1000)
+    let raw_machine = if job.machine.is_object() { job.machine.clone() } else {
+        let mraw = Host.os_rpc("machine_info", "{}")
+        if !mraw.is_empty() { std.json.Value.parse(mraw) ?? std.json.Value.Null } else { std.json.Value.Null }
+    }
+    let perms = if job.permissions.is_object() { job.permissions.clone() } else {
+        permission_report(job.os, "permissions", .Null) ?? .Null
+    }
+    let doctor = build_machine_doctor(raw_machine, perms)
+    let id = identity(job.stamp)
+    let fields = job.stamp.split(":")
+    let build_num = if fields.len() == 3 && !fields[1].is_empty() { fields[1].clone() } else { "unknown" }
+    let commit = isocast.proto.text(id, "commit", "unknown")
+    let prov = isocast.proto.text(id, "provenance", "dev")
+    let arch = isocast.proto.text(raw_machine, "arch", if job.os == "macos" { "aarch64" } else { "x86_64" })
+    let build_doc = isocast.proto.object([
+        ("version", isocast.proto.string(PRODUCT)),
+        ("commit", isocast.proto.string(commit)),
+        ("profile", isocast.proto.string(if prov == "release" { "release" } else { "debug" })),
+        ("provenance", isocast.proto.string(prov)),
+        ("build", isocast.proto.string(build_num)),
+        ("arch", isocast.proto.string(arch)),
+    ])
+    let machine_os = isocast.proto.text(raw_machine, "os", job.os)
+    let hw_doc = if raw_machine.is_object() {
+        drop_field(drop_field(drop_field(raw_machine, "encoders_probed"), "software_encoders"), "software_renderer")
+    } else { isocast.proto.object([]) }
+    let env_doc = isocast.proto.object([
+        ("os", isocast.proto.string(machine_os)),
+        ("platform", isocast.proto.string(job.os)),
+        ("hardware", hw_doc),
+        ("gpu", isocast.proto.object([
+            ("backend", isocast.proto.string(job.gpu_backend)),
+            ("software_renderer", isocast.proto.value(isocast.proto.flag(raw_machine, "software_renderer", false))),
+        ])),
+        ("backends", isocast.proto.object([
+            ("video", isocast.proto.string(job.video_backend)),
+            ("encoder", isocast.proto.string(job.encoder_backend)),
+            ("audio", isocast.proto.string(job.audio_backend)),
+            ("gpu", isocast.proto.string(job.gpu_backend)),
+        ])),
+    ])
+    let profile_doc: std.json.Value = if !is_plugin && !job.profile_path.is_empty() {
+        if read_regular_text_bounded(job.profile_path, REPORT_MAX_FILE) is .Some(pt) && !pt.is_empty() {
+            std.json.Value.parse(pt) ?? .Null
+        } else { .Null }
+    } else if is_plugin {
+        isocast.proto.object([("omitted", isocast.proto.string("restricted for plugin caller"))])
+    } else { .Null }
+
+    // Prepass: learn eligible credential-field values from raw structured
+    // snapshot documents before scrubbing any file.
+    let lbudget = 4096u64
+    learn_report_value(mut rr, job.setup, 0, mut lbudget)
+    learn_report_value(mut rr, profile_doc, 0, mut lbudget)
+    learn_report_value(mut rr, job.status, 0, mut lbudget)
+    learn_report_value(mut rr, job.library, 0, mut lbudget)
+    learn_report_value(mut rr, job.plugins, 0, mut lbudget)
+    learn_report_value(mut rr, job.devices, 0, mut lbudget)
+    learn_report_value(mut rr, job.diagnostics, 0, mut lbudget)
+    rr.learned_new = false
+
+    if rr.strict {
+        collect_device_tokens(mut rr, job.devices, 0)
+        collect_device_tokens(mut rr, job.setup, 0)
+        collect_device_tokens(mut rr, job.status, 0)
+        sort_device_tokens(mut rr)
+    }
+
+    let acc = BundleAcc {}
+    let clean_env = redact_report_value(mut rr, env_doc, 0)
+    let clean_doctor = redact_report_value(mut rr, doctor, 0)
+    let clean_build = redact_report_value(mut rr, build_doc, 0)
+    let clean_status = redact_report_value(mut rr, job.status, 0)
+    let clean_diag = redact_report_value(mut rr, job.diagnostics, 0)
+    let clean_setup = redact_report_value(mut rr, job.setup, 0)
+    let clean_profile = redact_report_value(mut rr, profile_doc, 0)
+    let clean_library = redact_report_value(mut rr, job.library, 0)
+    let clean_devices = redact_report_value(mut rr, job.devices, 0)
+    let clean_perms = redact_report_value(mut rr, perms, 0)
+    let clean_plugins = redact_report_value(mut rr, job.plugins, 0)
+
+    for (name, val) in [
+        ("environment.json", clean_env.clone()),
+        ("doctor.json", clean_doctor),
+        ("build.json", clean_build.clone()),
+        ("status.json", clean_status.clone()),
+        ("diagnostics.json", clean_diag.clone()),
+        ("setup.json", clean_setup),
+        ("profile.json", clean_profile),
+        ("library.json", clean_library),
+        ("devices.json", clean_devices),
+        ("permissions.json", clean_perms),
+        ("plugins.json", clean_plugins),
+    ] {
+        let enc = val.encode()
+        let safe_enc = if report_unsafe(enc).is_some() { "{\"redacted\":true}" } else { enc }
+        let _ = bundle_insert(mut acc, name, safe_enc, true)
+    }
+
+    for (pid_name, ppath) in job.plugin_logs {
+        if micros() >= deadline_us {
+            acc.omitted.push("plugins/: collection time limit reached")
+            break
+        }
+        if !safe_plugin_id(pid_name) {
+            acc.omitted.push("plugins/: skipped plugin log with invalid id")
+            continue
+        }
+        if (try std.sys.Fs.lstat(ppath)) is .Ok(info) && info.kind is .File {
+            bundle_collect_path(mut acc, mut rr, ppath, "plugins/$pid_name.log", .Plain, deadline_us)
+        }
+        let prev = "$ppath.previous"
+        if (try std.sys.Fs.lstat(prev)) is .Ok(pinfo) && pinfo.kind is .File {
+            bundle_collect_path(mut acc, mut rr, prev, "plugins/$pid_name-previous.log", .Plain, deadline_us)
+        }
+    }
+
+    if !job.log_dir.is_empty() && micros() < deadline_us {
+        let log_slot = Vec.new_linear<mediaio.Dir>()
+        if open_existing_dir_strict(job.log_dir, mut log_slot) {
+            if (try log_slot.pop_linear()) is .Ok(ldir) {
+                let selected_logs = select_log_files_at(ldir, job.launches, is_plugin, mut acc.omitted, deadline_us)
+                for (name, lkind) in selected_logs {
+                    if micros() >= deadline_us {
+                        acc.omitted.push("logs/: collection time limit reached")
+                        break
+                    }
+                    let is_jsonl = lkind is .Structured | .Developer | .Native
+                    if is_jsonl && acc.used >= REPORT_MAX_LOGS_TOTAL {
+                        acc.omitted.push("logs/$name: older log segment omitted to reserve crash/manifest space")
+                        continue
+                    }
+                    let kind = match lkind {
+                        .Marker => CollectKind.Marker,
+                        .Crash => CollectKind.Json,
+                        _ => CollectKind.Jsonl,
+                    }
+                    bundle_collect_at(mut acc, mut rr, ldir, name, "logs/$name", kind, job.plugin_id, deadline_us)
+                }
+                mediaio.Storage.close_dir(move ldir) ?? ()
+            }
+        }
+        Vec.drain_with(move log_slot) { move d => mediaio.Storage.close_dir(move d) ?? () }
+    }
+
+    if !is_plugin && !job.bootstrap_log.is_empty() && micros() < deadline_us {
+        if (try std.sys.Fs.lstat(job.bootstrap_log)).is_ok() {
+            bundle_collect_path(mut acc, mut rr, job.bootstrap_log, "bootstrap.log", .Plain, deadline_us)
+        }
+    }
+
+    if !is_plugin && !job.isolated && micros() < deadline_us {
+        if job.os == "macos" {
+            collect_macos_crashes(mut acc, mut rr, job.home, deadline_us)
+        } else if job.os == "linux" {
+            collect_linux_coredumps(mut acc, mut rr, deadline_us)
+        }
+    }
+
+    if !is_plugin && !job.manifest_folders.is_empty() && micros() < deadline_us {
+        collect_manifests(mut acc, mut rr, job, deadline_us)
+    }
+
+    // If a collected log or manifest taught a new credential during this run,
+    // re-scrub any earlier entry that echoed it.
+    if rr.learned_new {
+        for i in 0..acc.files.len() {
+            if contains_any_report_secret(rr.rs, acc.files[i].1) {
+                let updated = scrub_with_report_secrets(rr.rs, acc.files[i].1)
+                acc.files[i] = (acc.files[i].0.clone(), updated)
+            }
+        }
+    }
+
+    // Extract metrics.jsonl, recent warnings/errors, and crash summaries from
+    // the already-redacted collected files.
+    let metric_lines: Vec<str> = []
+    let last_metrics: std.json.Value = .Null
+    let last_rec_metrics: std.json.Value = .Null
+    let warnings: Vec<std.json.Value> = []
+    let crashes: Vec<std.json.Value> = []
+    let native_crashes: Vec<std.json.Value> = []
+    let scan_lines = 0u64
+    for (name, text) in acc.files {
+        if name.starts_with("linux-crashes/") {
+            native_crashes.push(coredump_summary(name, text))
+            continue
+        }
+        if name.ends_with(".crash.json") {
+            let c = std.json.Value.parse(text) ?? isocast.proto.object([("panic", isocast.proto.string(take_chars(text, 2000)))])
+            crashes.push(c)
+            continue
+        }
+        if !name.ends_with(".jsonl") { continue }
+        for line in text.lines() {
+            scan_lines += 1
+            if (scan_lines & 1023u64) == 0 && micros() >= deadline_us { break }
+            if line.is_empty() { continue }
+            let val = std.json.Value.parse(line) ?? continue
+            let comp = isocast.proto.text(val, "component", "")
+            if comp == "metrics" {
+                let rec = isocast.proto.get(isocast.proto.get(val, "fields"), "recording")
+                if rec.is_object() {
+                    last_rec_metrics = isocast.proto.object([
+                        ("time", isocast.proto.get(val, "time")),
+                        ("launch", isocast.proto.get(val, "launch")),
+                        ("recording", rec),
+                    ])
+                }
+                metric_lines.push(line.clone())
+                let vt = isocast.proto.text(val, "time", "")
+                let lt = isocast.proto.text(last_metrics, "time", "")
+                if last_metrics.is_null() || vt > lt { last_metrics = val.clone() }
+            }
+            let lvl = isocast.proto.text(val, "level", "")
+            if lvl == "warn" || lvl == "error" {
+                warnings.push(val)
+            }
+        }
+    }
+
+    let metrics_budget = std.num.min(
+        REPORT_MAX_METRICS,
+        REPORT_MAX_BUNDLE.saturating_sub(acc.used.saturating_add(REPORT_METRICS_RESERVE)),
+    )
+    let keep_from = metric_lines.len()
+    let kept_bytes = 0u64
+    while keep_from > 0 {
+        let need = metric_lines[keep_from - 1].len() + 1
+        if kept_bytes.saturating_add(need) > metrics_budget { break }
+        kept_bytes += need
+        keep_from -= 1
+    }
+    if keep_from > 0 {
+        acc.omitted.push("metrics.jsonl: $keep_from older metric row(s) omitted to stay within bundle budget (full rows remain in logs/)")
+    }
+    let metrics_text = std.text.with_capacity(kept_bytes)
+    for i in keep_from..metric_lines.len() {
+        metrics_text.push(metric_lines[i])
+        metrics_text.push("\n")
+    }
+    let _ = bundle_insert(mut acc, "metrics.jsonl", metrics_text, false)
+
+    warnings.sort_by { a, b => isocast.proto.text(a, "time", "").cmp(isocast.proto.text(b, "time", "")) }
+    if warnings.len() > 20 {
+        let w_from = warnings.len() - 20
+        let w_tail: Vec<std.json.Value> = []
+        for i in w_from..warnings.len() { w_tail.push(warnings[i].clone()) }
+        warnings = w_tail
+    }
+    for i in 0..warnings.len() {
+        if std.text.char_count(warnings[i].encode()) > 1200 {
+            let w = warnings[i]
+            let wf = isocast.proto.get(w, "fields")
+            let cause = isocast.proto.text(wf, "error_message",
+                isocast.proto.text(isocast.proto.get(isocast.proto.get(wf, "response"), "error"), "message",
+                    isocast.proto.text(wf, "error", "")))
+            warnings[i] = isocast.proto.object([
+                ("time", isocast.proto.get(w, "time")),
+                ("component", isocast.proto.get(w, "component")),
+                ("level", isocast.proto.get(w, "level")),
+                ("message", isocast.proto.string(take_chars(isocast.proto.text(w, "message", ""), 200))),
+                ("error", if cause.is_empty() { .Null } else { isocast.proto.string(take_chars(cause, 600)) }),
+                ("detail", isocast.proto.string("see logs in archive")),
+            ])
+        }
+    }
+
+    let prev_abn = isocast.proto.items(isocast.proto.get(clean_diag, "previous_abnormal"))
+    let latest_abn = if !prev_abn.is_empty() { isocast.proto.text(prev_abn[0], "launch", "") } else { "" }
+    let crash_sig: std.json.Value = .Null
+    let retained_crashes: Vec<std.json.Value> = []
+    let ci = crashes.len()
+    while ci > 0 && retained_crashes.len() < 3 {
+        ci -= 1
+        let c = crashes[ci]
+        let sig = isocast.proto.object([
+            ("launch", isocast.proto.get(c, "launch")),
+            ("panic", isocast.proto.string(take_chars(isocast.proto.text(c, "panic", ""), 2000))),
+            ("thread", isocast.proto.get(c, "thread")),
+        ])
+        if crash_sig.is_null() && !latest_abn.is_empty() && isocast.proto.text(c, "launch", "") == latest_abn {
+            crash_sig = sig.clone()
+        }
+        retained_crashes.push(sig)
+    }
+    let recent_native: Vec<std.json.Value> = []
+    let ni = native_crashes.len()
+    while ni > 0 && recent_native.len() < 3 {
+        ni -= 1
+        recent_native.push(native_crashes[ni].clone())
+    }
+
+    let state_val = isocast.proto.get(clean_status, "state")
+    let state_str = isocast.proto.text(clean_status, "state", "idle")
+    let clean_commit = redact_report_text(mut rr, commit)
+    let raw_version = if clean_commit == "unknown" { PRODUCT } else { "$PRODUCT ($clean_commit)" }
+    let version = redact_report_text(mut rr, raw_version)
+    let os_label = redact_report_text(mut rr, machine_os)
+    let description = redact_report_plain(mut rr, job.describe, deadline_us).trim()
+    let title = report_title_line(description, version)
+    let stream_val = isocast.proto.get(clean_status, "stream")
+    if stream_val.encode().len() > 4096 {
+        stream_val = isocast.proto.object([
+            ("state", isocast.proto.get(stream_val, "state")),
+            ("detail", isocast.proto.string("see status.json for complete stream state")),
+        ])
+    }
+    let triage = isocast.proto.object([
+        ("schema", isocast.proto.value(1u64)),
+        ("title", isocast.proto.string(title)),
+        ("versions", clean_build),
+        ("hardware", isocast.proto.get(clean_env, "hardware")),
+        ("machine_summary", isocast.proto.string(os_label)),
+        ("crash_signature", crash_sig),
+        ("retained_rust_crashes", isocast.proto.array(retained_crashes)),
+        ("native_crashes", isocast.proto.array(recent_native)),
+        ("abnormal_cause", if latest_abn.is_empty() { .Null } else {
+            isocast.proto.string("No clean-exit marker; SIGKILL, power loss or a native crash are possible. See macos-crashes or linux-crashes and final log records.")
+        }),
+        ("last_error", if is_plugin { .Null } else { isocast.proto.get(clean_status, "last_error") }),
+        ("last_warning_or_error", if warnings.is_empty() { .Null } else { warnings[warnings.len() - 1].clone() }),
+        ("timeline", isocast.proto.array(warnings.clone())),
+        ("previous_abnormal", isocast.proto.array(prev_abn.clone())),
+        ("what_was_running", isocast.proto.object([
+            ("observed_at", isocast.proto.string("report time")),
+            ("state", state_val.clone()),
+            ("scene", if is_plugin { .Null } else { isocast.proto.get(clean_status, "scene") }),
+            ("stream", stream_val),
+        ])),
+        ("outputs", isocast.proto.get(clean_status, "live")),
+        ("last_recording", isocast.proto.get(clean_status, "last")),
+        ("interrupted_recordings", isocast.proto.get(clean_status, "interrupted")),
+        ("last_logged_metrics", last_metrics),
+        ("last_recording_metrics", last_rec_metrics),
+    ])
+    let triage_clean = compact_triage(triage, state_val)
+    let triage_json = triage_clean.encode()
+    if rr.learned_new && contains_any_report_secret(rr.rs, triage_json) {
+        triage_json = scrub_with_report_secrets(rr.rs, triage_json)
+    }
+    let quoted = quote_description(description)
+    let issue = "# Isocast bug report\n\nVersion: $version \u{00b7} $os_label \u{00b7} State: $state_str. ${prev_abn.len()} prior abnormal launch(es); ${warnings.len()} recent warning/error entries.\n\n## Description\n\n$quoted\n\n## Agent triage\n\n```json\n$triage_json\n```\n\nReview metrics.jsonl, logs/, status.json, manifests/ and crash reports in the report's zip. No media is included.\n"
+    if std.text.char_count(issue) >= 60000 {
+        return ReportCollectDone { error: "bug_report: issue body exceeds 60000 characters; request fewer launches" }
+    }
+    let _ = bundle_insert(mut acc, "ISSUE.md", issue, false)
+
+    let omitted_vals: Vec<std.json.Value> = []
+    for item in acc.omitted {
+        omitted_vals.push(isocast.proto.string(redact_report_text(mut rr, item)))
+    }
+    let redaction = isocast.proto.object([
+        ("policy", isocast.proto.string("credential fields and text, multiline PEM blocks, base64 image payloads, chat payloads, window titles, hidden app entries, and HTTP/RTMP/WS/RTSP/SRT capability paths removed; serial fields and window lists omitted; home abbreviated; no environment dump or media. Strict mode pseudonymizes known device names, IDs, models, paths and titles with a fresh per-report HMAC-SHA256 digest, never exported. Linux core dump records keep only process, signal, time, command line, executable, size, package and message lines, without the user id.")),
+        ("hash_paths", isocast.proto.value(job.strict)),
+        ("pseudonyms", isocast.proto.string("HMAC-SHA256 with independent random per-report salt")),
+        ("counts", isocast.proto.object([
+            ("credentials", isocast.proto.value(rr.counts.credentials)),
+            ("urls", isocast.proto.value(rr.counts.urls)),
+            ("paths", isocast.proto.value(rr.counts.paths)),
+            ("home", isocast.proto.value(rr.counts.home)),
+            ("devices", isocast.proto.value(rr.counts.devices)),
+            ("serials", isocast.proto.value(rr.counts.serials)),
+            ("images", isocast.proto.value(rr.counts.images)),
+            ("chat", isocast.proto.value(rr.counts.chat)),
+        ])),
+        ("omitted", isocast.proto.array(omitted_vals)),
+    ])
+    let _ = bundle_insert(mut acc, "REDACTION.json", redaction.encode(), false)
+
+    acc.files.sort_by { a, b => a.0.cmp(b.0) }
+    if !verify_bundle_entries_clean(rr.rs, acc.files.view_of()) {
+        return ReportCollectDone { error: "bug_report: redaction failed" }
+    }
+    if job.preview {
+        return ReportCollectDone {
+            preview: true, submit: false, strict: job.strict, owner: job.owner.clone(),
+            issue, version, os: os_label, files: acc.files, redaction,
+        }
+    }
+    let (path, zip) = match write_report_zip(job, acc.files.view_of()) {
+        .Ok(pair) => pair,
+        .Err(msg) => return ReportCollectDone { error: msg },
+    }
+    ReportCollectDone {
+        preview: false, submit: job.submit, strict: job.strict, owner: job.owner.clone(),
+        archive: path, issue, version, os: os_label,
+        files: acc.files, zip: if job.submit { zip } else { [] }, redaction,
+    }
+}
+
+priv fn report_collect_worker(bus: Outbound, logs: LogBus, wake: reactor.Waker)
+    needs { Host, std.sys.Fs, mediaio.Storage, reactor.Reactor } {
+    while (try bus.collect_jobs.recv()) is .Ok(job) {
+        if bus.collect_jobs.is_closed() {
+            wipe_report_secrets(mut job.secrets)
+            std.mem.volatile_zero(mut job.hmac_key)
+            return
+        }
+        if job.log_target_seq > 0 {
+            let wait_until = Host.now_ticks().saturating_add(mediatime.TICKS_PER_SEC / 7)
+            while logs.flushed_seq.load(.Acquire) < job.log_target_seq && Host.now_ticks() < wait_until {
+                let _ = Host.sleep_until(Host.now_ticks().saturating_add(mediatime.TICKS_PER_SEC / 200))
+            }
+        }
+        let done = run_report_collect(mut job)
+        let _ = bus.collect_done.try_send(done)
+        reactor.Reactor.signal(wake) ?? ()
+    }
+}
+
+priv fn build_report_plugins_json(s: Server, only_plugin: str, now_ms: u64) -> std.json.Value {
+    let base = s.cfg.plugins.clone()
+    let ids: Vec<str> = []
+    for item in s.extensions {
+        if !only_plugin.is_empty() && item.manifest.id != only_plugin { continue }
+        ids.push(item.manifest.id.clone())
+    }
+    if only_plugin.is_empty() {
+        for issue in s.plugin_issues { if !ids.contains(issue.id) { ids.push(issue.id.clone()) } }
+    }
+    ids.sort()
+    let rows: Vec<std.json.Value> = []
+    for pid in ids {
+        if (s.extensions.find_index { item => item.manifest.id == pid }) is .Some(ei) {
+            rows.push(plugin_info(base, s.extensions[ei], now_ms))
+        } else if (s.plugin_issues.find_index { it => it.id == pid }) is .Some(ii) {
+            rows.push(plugin_issue_info(base, s.plugin_issues[ii]))
+        }
+    }
+    isocast.proto.object([("folder", isocast.proto.string(base)), ("plugins", isocast.proto.array(rows))])
+}
+
+priv fn build_report_library_json(s: Server) -> std.json.Value {
+    isocast.proto.object([
+        ("collection", isocast.proto.string(current(s.book.lib, .Collection))),
+        ("profile", isocast.proto.string(current(s.book.lib, .Profile))),
+        ("collections", isocast.proto.value(s.book.lib.list(.Collection))),
+        ("profiles", isocast.proto.value(s.book.lib.list(.Profile))),
+        ("folder", isocast.proto.string(s.book.dir)),
+    ])
+}
+
+// Snapshot candidate manifest folder strings on the control thread with zero
+// filesystem I/O. Plugin reports omit manifests entirely; the worker resolves,
+// authorizes against allowed_roots, and strictly opens folders for other callers.
+priv fn build_report_manifest_folders(s: Server, caller: isocast.proto.Caller) -> Vec<str> {
+    if caller is .Plugin { .. } { return [] }
+    let out: Vec<str> = []
+    let rec_folder = s.ctl.setup.recording.folder
+    if !rec_folder.is_empty() { out.push(expand_home_path(s, rec_folder)) }
+    if !s.project_path.is_empty() && !out.contains(s.project_path) { out.push(s.project_path.clone()) }
+    if s.ctl.session is .Some(sess) && !sess.manifest.folder.is_empty() && !out.contains(sess.manifest.folder) {
+        out.push(sess.manifest.folder.clone())
+    }
+    let last_folder = isocast.proto.text(s.ctl.last, "folder", "")
+    if !last_folder.is_empty() && !out.contains(last_folder) { out.push(last_folder) }
+    for r in s.recording_roots {
+        if !r.is_empty() && !out.contains(r) { out.push(r.clone()) }
+    }
+    out
+}
+
+test "default report folder, multiline PEM, title masking, entry name scan, coredump and preview owner" {
+    let base_cfg = Settings {
+        obs_folder: "", home: "/home/alice", os: "linux", ring_transport: "", ring_service: "",
+        service: "dev.isocast.stream", plugins: "", file_keys: true, report_to: "", twitch: "",
+        youtube: "", kick: "", stalled: "", no_picture: false, gpu_fault: "", screen_script: "",
+        socket: "/tmp/e.sock", setup: "", cache: "", meter: "", shader: "", inject: "", hold: "",
+        log: "/tmp/e.logs", require_hw: false, isolated: false,
+    }
+    assert default_report_dir(base_cfg) == "/home/alice/Downloads/Isocast Reports"
+    base_cfg.isolated = true
+    assert default_report_dir(base_cfg) == "/tmp/e.reports"
+    base_cfg.isolated = false
+    base_cfg.os = "windows"
+    base_cfg.home = "C:\\Users\\alice"
+    assert default_report_dir(base_cfg) == "C:\\Users\\alice\\Downloads\\Isocast Reports"
+
+    // Preview ownership separates person, MCP clients, and plugins.
+    assert preview_owner(.LocalPerson { by: "cli" }) == "person"
+    assert preview_owner(.LocalPerson { by: "ui" }) == "person"
+    assert preview_owner(.LocalMcp { client: "mcp:a" }) == "mcp:mcp:a"
+    assert preview_owner(.LocalMcp { client: "mcp:a" }) != preview_owner(.LocalPerson { by: "local" })
+    assert preview_owner(.Plugin { id: "p1", scopes: [] }) == "plugin:p1"
+
+    // Multiline PEM across lines is completely stripped (header, body, END).
+    let begin_hdr = "-----BEGIN RSA "
+    begin_hdr.push("PRIVATE KEY-----")
+    let end_hdr = "-----END RSA "
+    end_hdr.push("PRIVATE KEY-----")
+    let pem_state = ""
+    let pcnt = 0u64
+    let r1 = redact_pem_line("pre $begin_hdr", mut pem_state, mut pcnt)
+    let r2 = redact_pem_line("MIIEpAIBAAKCAQEASECRETBODY12345", mut pem_state, mut pcnt)
+    let r3 = redact_pem_line("$end_hdr post", mut pem_state, mut pcnt)
+    let r4 = redact_pem_line("after ok", mut pem_state, mut pcnt)
+    assert r1.0 && !r1.1.contains("PRIVATE") && pem_state.is_empty()
+    assert r2.0 && r2.1.is_empty()
+    assert r3.0 && !r3.1.contains("END") && r3.1.contains("post")
+    assert !r4.0 && r4.1 == "after ok" && pcnt == 1
+
+    // Title masked by default, pseudonymized in strict mode; learned secret prepass scrubs sibling.
+    let rr = ReportRedactor { rs: ReportSecrets {}, home: "/home/alice", strict: false, hmac_key: [7u8; 32] }
+    defer wipe_report_redactor(mut rr)
+    push_report_seed(mut rr.rs, "dump-secret-canary-77")
+    let doc = std.json.Value.parse(r#"{"title":"Confidential Tax Return","window_title":"Secret Win","api_key":"opaque_learned_val_9988","note":"echo opaque_learned_val_9988"}"#)?
+    let b = 64u64
+    learn_report_value(mut rr, doc, 0, mut b)
+    let cleaned = redact_report_value(mut rr, doc, 0).encode()
+    assert !cleaned.contains("Confidential Tax Return") && !cleaned.contains("Secret Win")
+    assert !cleaned.contains("opaque_learned_val_9988")
+    let rtsp_doc = std.json.Value.parse(r#"{"sources":[{"id":"c","kind":"rtsp","url":"rtsp://192.0.2.1/live;token=BundleMatrixTok77?password=camcorder%2C9xK2mP4"}],"note":"saw BundleMatrixTok77 and camcorder,9xK2mP4 on camcorder"}"#)?
+    let rb = 64u64
+    learn_report_value(mut rr, rtsp_doc, 0, mut rb)
+    let rtsp_clean = redact_report_value(mut rr, rtsp_doc, 0).encode()
+    assert !rtsp_clean.contains("BundleMatrixTok77") && !rtsp_clean.contains("camcorder,9xK2mP4")
+    assert rtsp_clean.contains("on camcorder")
+    rr.strict = true
+    let strict_c = redact_report_value(mut rr, doc, 0)
+    assert isocast.proto.text(strict_c, "title", "").starts_with("[hmac:")
+
+    // Entry name scan catches known secrets in archive paths.
+    assert !verify_bundle_entries_clean(rr.rs, [("logs/dump-secret-canary-77.jsonl", "ok")])
+    assert verify_bundle_entries_clean(rr.rs, [("logs/clean.jsonl", "ok")])
+
+    // Coredump filtering also strips multiline PEM blocks and UID/Hostname/ago/Notice.
+    rr.strict = false
+    let info = "           PID: 12 (isocastd)\n           UID: 1000 (alice)\n      Hostname: private-box\n        Signal: 11 (SEGV)\n     Timestamp: Fri 2027-01-01 00:00:00 UTC (5min ago)\n  Command Line: /home/alice/bin/isocastd dump-secret-canary-77\n    Executable: /home/alice/bin/isocastd\n       Message: Process 12 (isocastd) of user 1000 dumped core.\n$begin_hdr\nPEMBODY_IN_DUMP_999\n$end_hdr\n                #0 0x1234 in main\n-- Notice: trailing\n"
+    let filtered = filter_coredump_text(info, mut rr)
+    assert filtered.contains("PID: 12 (isocastd)") && filtered.contains("#0 0x1234 in main")
+    assert !filtered.contains("PEMBODY_IN_DUMP_999") && !filtered.contains("END RSA")
+    assert !filtered.contains("UID:") && !filtered.contains("private-box") && !filtered.contains("5min ago")
+    assert !filtered.contains("of user 1000") && !filtered.contains("dump-secret-canary-77")
+    assert coredump_tool_omission("done", "systemd 245 (245.4-4)") is .Some(_)
+    assert coredump_tool_omission("done", "systemd 255 (255.4-1)") is .None
+}
+
+test "preview ownership refuses cross-caller reads without refreshing expiry, and ambiguous deferred replies drop" {
+    let s = migrated_cover_test_server(
+        r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":20},"sources":[],"scenes":[]}"#,
+        Paths { os: "linux", dir: "/state", setup: "/state/live.json", cover: "/state/cover.json" },
+    )?
+    s.previews.push(ReportPreview {
+        id: "pv1", expires_ms: 1000, strict: false, owner: "person",
+        version: "0.0.19", os: "linux", files: [("ISSUE.md", "hi")], redaction: .Null,
+    })
+    // MCP caller is denied and expiry stays 1000 (not refreshed to 500 + 300000).
+    assert (try find_report_preview(mut s, "pv1", .LocalMcp { client: "mcp:x" }, 500)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+    assert s.previews[0].expires_ms == 1000
+    // Plugin caller is also denied without refreshing expiry.
+    assert (try find_report_preview(mut s, "pv1", .Plugin { id: "p1", scopes: [] }, 600)).is_err()
+    assert s.previews[0].expires_ms == 1000
+    // Another local-person connection (e.g. CLI) succeeds and refreshes expiry.
+    assert find_report_preview(mut s, "pv1", .LocalPerson { by: "cli" }, 700)? == 0
+    assert s.previews[0].expires_ms == 700 + REPORT_PREVIEW_IDLE_MS
+    // Expired preview is evicted.
+    assert (try find_report_preview(mut s, "pv1", .LocalPerson { by: "cli" }, 700 + REPORT_PREVIEW_IDLE_MS)).is_err()
+    assert s.previews.is_empty()
+
+    // Deferred reply with mismatched method is dropped; duplicate (fd, id) is dropped.
+    s.diag.active = true
+    s.diag.inflight.push(RpcSpan {
+        fd: 5, id_json: "42", method: "plan", started_us: 0,
+        client: isocast.proto.object([]), request: isocast.proto.object([]),
+    })
+    s.diag.reply_method = "chat_read"
+    diag_observe_reply(mut s, 5, r#"{"jsonrpc":"2.0","id":42,"result":{"entries":[{"text":"secret chat"}]}}"#)
+    s.diag.reply_method = ""
+    assert s.diag.inflight.is_empty() && s.diag.done_rpc.is_empty()
+
+    // Untagged deferred reply is also dropped.
+    s.diag.inflight.push(RpcSpan {
+        fd: 5, id_json: "43", method: "plan", started_us: 0,
+        client: isocast.proto.object([]), request: isocast.proto.object([]),
+    })
+    diag_observe_reply(mut s, 5, r#"{"jsonrpc":"2.0","id":43,"result":{}}"#)
+    assert s.diag.inflight.is_empty() && s.diag.done_rpc.is_empty()
+
+    // Concurrent duplicate (fd, id): both dropped even with matching method tag.
+    for _ in 0..2 {
+        s.diag.inflight.push(RpcSpan {
+            fd: 5, id_json: "44", method: "devices", started_us: 0,
+            client: isocast.proto.object([]), request: isocast.proto.object([]),
+        })
+    }
+    s.diag.reply_method = "devices"
+    diag_observe_reply(mut s, 5, r#"{"jsonrpc":"2.0","id":44,"result":{}}"#)
+    diag_observe_reply(mut s, 5, r#"{"jsonrpc":"2.0","id":44,"result":{}}"#)
+    s.diag.reply_method = ""
+    assert s.diag.inflight.is_empty() && s.diag.done_rpc.is_empty()
+
+    // Unique matching method tag succeeds without storing any response body.
+    s.diag.inflight.push(RpcSpan {
+        fd: 5, id_json: "45", method: "devices", started_us: 0,
+        client: isocast.proto.object([]), request: isocast.proto.object([]),
+    })
+    s.diag.reply_method = "devices"
+    diag_observe_reply(mut s, 5, r#"{"jsonrpc":"2.0","id":45,"result":{"secret":"never-logged"}}"#)
+    s.diag.reply_method = ""
+    assert s.diag.done_rpc.len() == 1 && !s.diag.done_rpc[0].reply.error
+    assert !span_fields(s.diag.done_rpc[0], 1.0, false).encode().contains("never-logged")
+}
+
+test "native base64-like detection, case-insensitive PEM, and plugin manifest omission" {
+    assert is_base64_like_line("MIIEpAIBAAKCAQEA1234567890+/=")
+    assert is_base64_like_line("AQAB")
+    assert is_base64_like_line("Proc-Type: 4,ENCRYPTED")
+    assert !is_base64_like_line("normal stderr line with spaces")
+    assert !is_base64_like_line("err: failed")
+    assert !is_base64_like_line("ok")
+    let mixed = "-----bEgIn RSA "
+    mixed.push("PRIVATE KEY-----")
+    let st = ""
+    let cnt = 0u64
+    assert redact_pem_line(mixed, mut st, mut cnt).0 && !st.is_empty()
+    assert redact_pem_line("MIIEbody", mut st, mut cnt).1.is_empty()
+    let end_m = "-----eNd RSA "
+    end_m.push("PRIVATE KEY-----")
+    assert redact_pem_line(end_m, mut st, mut cnt).0 && st.is_empty()
+
+    let s = migrated_cover_test_server(
+        r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":20},"sources":[],"scenes":[],"recording":{"folder":"/recs"}}"#,
+        Paths { os: "linux", dir: "/state", setup: "/state/live.json", cover: "/state/cover.json" },
+    )?
+    assert build_report_manifest_folders(s, .Plugin { id: "p1", scopes: [] }).is_empty()
+    assert !build_report_manifest_folders(s, .LocalPerson { by: "local" }).is_empty()
+    // Even a plugin with recordings=write and a broad files grant gets no manifests
+    // and only its own entry in plugins.json; strict mode hashes log/socket/files.
+    let m1 = isocast.library.PluginManifest.parse(r#"{"id":"p1","name":"P1","version":"1.0.0","api":1,"permissions":{"files":["/Users/real/assets"]}}"#)?
+    let m2 = isocast.library.PluginManifest.parse(r#"{"id":"p2","name":"P2","version":"1.0.0","api":1}"#)?
+    s.extensions.push(Extension { manifest: m1, recordings: "write", filters: [], enabled: true })
+    s.extensions.push(Extension { manifest: m2, recordings: "", filters: [], enabled: true })
+    assert build_report_manifest_folders(s, .Plugin { id: "p1", scopes: ["bug_report"] }).is_empty()
+    let pj = build_report_plugins_json(s, "p1", 0)
+    let prows = isocast.proto.items(isocast.proto.get(pj, "plugins"))
+    assert prows.len() == 1 && isocast.proto.text(prows[0], "id", "") == "p1"
+    let rr_s = ReportRedactor { rs: ReportSecrets {}, home: "/tmp/h", account_home: "/Users/real", strict: true, hmac_key: [7u8; 32] }
+    defer wipe_report_redactor(mut rr_s)
+    let red_pj = redact_report_value(mut rr_s, pj, 0).encode()
+    assert !red_pj.contains("/Users/real") && !red_pj.contains("/p1/log")
+    let rr_n = ReportRedactor { rs: ReportSecrets {}, home: "/tmp/h", account_home: "/Users/real", strict: false, hmac_key: [0u8; 32] }
+    defer wipe_report_redactor(mut rr_n)
+    assert redact_report_text(mut rr_n, "/Users/real/assets/a.png") == "~/assets/a.png"
+    // Browser CSS credentials (including relative/protocol-relative URLs) are masked via redact_css_field.
+    let br_css = isocast.proto.parse_json(r#"{"id":"w","kind":"browser","css":"body{background:url(/bg.png?token=CSS_SECRET_99)}"}"#)?
+    let red_css = redact_report_value(mut rr_n, br_css, 0).encode()
+    assert !red_css.contains("CSS_SECRET_99")
+}
