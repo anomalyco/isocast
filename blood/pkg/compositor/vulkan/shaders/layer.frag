@@ -15,8 +15,11 @@ layout(constant_id = 0) const uint ENABLE_RESAMPLE = 1u;
 // 0: general, 1: plain solid, 2: plain BGRA, 3: plain NV12, 4: plain pattern,
 // 5: styled non-stage (no pattern), 6: filter stage only.
 layout(constant_id = 1) const uint LAYER_MODE = 0u;
-// 1 on CPU drivers: avoid 5x inlined tp_texel, dynamic const-array indexing,
-// and runtime integer division in pattern_rust.
+// CPU-driver pattern_rust mode (0 on hardware GPUs):
+// 1 (Mesa < 25): constant-indexed glyph lookup, single tp_texel loop, and no
+//   runtime integer division.
+// 2 (Mesa >= 25): constant-indexed glyph lookup and single tp_texel loop,
+//   keeping native integer division (faster than limb reduction on Mesa 25+).
 layout(constant_id = 2) const uint SOFT_PATTERN = 0u;
 
 uint word(uint i) {
@@ -206,19 +209,19 @@ vec3 tp_texel(uint ix, uint iy, uint src_w, uint src_h, uint shift, bool flash,
     if (ix >= orig && ix < orig + box_w && iy >= orig && iy < orig + box_h) {
         uint pad = 2u * s;
         if (ix >= orig + pad && iy >= orig + pad) {
-            uint gx = SOFT_PATTERN != 0u ? (max(ix, orig + pad) - (orig + pad)) : (ix - (orig + pad));
-            uint gy = SOFT_PATTERN != 0u ? (max(iy, orig + pad) - (orig + pad)) : (iy - (orig + pad));
+            uint gx = SOFT_PATTERN == 1u ? (max(ix, orig + pad) - (orig + pad)) : (ix - (orig + pad));
+            uint gy = SOFT_PATTERN == 1u ? (max(iy, orig + pad) - (orig + pad)) : (iy - (orig + pad));
             uint adv = 6u * s;
             uint lh = 9u * s;
-            uint line = SOFT_PATTERN != 0u ? tp_div_small(gy, lh, 1.0 / float(lh)) : (gy / lh);
+            uint line = SOFT_PATTERN == 1u ? tp_div_small(gy, lh, 1.0 / float(lh)) : (gy / lh);
             uint gy_in = gy - line * lh;
-            uint col = SOFT_PATTERN != 0u ? tp_div_small(gx, adv, 1.0 / float(adv)) : (gx / adv);
+            uint col = SOFT_PATTERN == 1u ? tp_div_small(gx, adv, 1.0 / float(adv)) : (gx / adv);
             uint gx_in = gx - col * adv;
             if (line < 3u && gy_in < 7u * s && gx_in < 5u * s) {
                 uint ch = tp_char_at(line, col, label_len, w0, w1, w2, frame_lo, total_ms);
-                float inv_s = SOFT_PATTERN != 0u ? (1.0 / float(s)) : 0.0;
-                uint gr = SOFT_PATTERN != 0u ? tp_div_small(gy_in, s, inv_s) : (gy_in / s);
-                uint gc = SOFT_PATTERN != 0u ? tp_div_small(gx_in, s, inv_s) : (gx_in / s);
+                float inv_s = SOFT_PATTERN == 1u ? (1.0 / float(s)) : 0.0;
+                uint gr = SOFT_PATTERN == 1u ? tp_div_small(gy_in, s, inv_s) : (gy_in / s);
+                uint gc = SOFT_PATTERN == 1u ? tp_div_small(gx_in, s, inv_s) : (gx_in / s);
                 uint bits = tp_glyph_row(ch, gr);
                 if ((bits & (16u >> gc)) != 0u) return vec3(1.0);
             }
@@ -250,7 +253,7 @@ vec3 pattern_rust(vec2 st) {
     float fy = tc.y - float(iy0);
     uint period = fps << 2u;
     uint phase, shift;
-    if (SOFT_PATTERN != 0u) {
+    if (SOFT_PATTERN == 1u) {
         float inv_p = 1.0 / float(period);
         uint m = tp_mod_small(65536u, period, inv_p);
         uint r = tp_mod_small(l.hi >> 16u, period, inv_p);
@@ -276,7 +279,7 @@ vec3 pattern_rust(vec2 st) {
         return mix(b0, tp_bar_rgb(ix1, src_w, shift, inv_w), fx);
     }
     uint total_ms;
-    if (SOFT_PATTERN != 0u) {
+    if (SOFT_PATTERN == 1u) {
         float inv_fps = 1.0 / float(fps);
         uint hi16 = l.lo >> 16u;
         uint q1 = tp_div_small(hi16, fps, inv_fps);
@@ -284,6 +287,10 @@ vec3 pattern_rust(vec2 st) {
         uint q0 = tp_div_small(rem, fps, inv_fps);
         uint r0 = rem - q0 * fps;
         total_ms = ((q1 << 16u) + q0) * 1000u + tp_div_small(r0 * 1000u, fps, inv_fps);
+    } else {
+        total_ms = (l.lo / fps) * 1000u + ((l.lo % fps) * 1000u) / fps;
+    }
+    if (SOFT_PATTERN != 0u) {
         bool exact = fx < 1e-4 && fy < 1e-4;
         uint n = exact ? 1u : 4u;
         vec3 c00 = vec3(0.0), c10 = vec3(0.0), c01 = vec3(0.0), c11 = vec3(0.0);
@@ -298,7 +305,6 @@ vec3 pattern_rust(vec2 st) {
         }
         return exact ? c00 : mix(mix(c00, c10, fx), mix(c01, c11, fx), fy);
     }
-    total_ms = (l.lo / fps) * 1000u + ((l.lo % fps) * 1000u) / fps;
     if (fx < 1e-4 && fy < 1e-4) {
         return tp_texel(ix0, iy0, src_w, src_h, shift, flash, s, orig, box_w, box_h, label_len, w0, w1, l.seed, l.lo, total_ms);
     }

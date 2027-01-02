@@ -2,13 +2,13 @@ name: Isocast hardware test
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/hwdry5']
     paths:
       - .github/workflows/hwtest.yml
       - scripts/hwtest/**
   workflow_run:
     workflows: [Blood]
-    branches: [main]
+    branches: [main, 'ci/hwdry5']
     types: [completed]
   workflow_dispatch:
 
@@ -47,7 +47,7 @@ jobs:
       matrix:
         os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm, windows-2025]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       SOURCE_DATE_EPOCH: '1700000000'
       BLOOD_CPU: ${{ (matrix.os == 'ubuntu-24.04' || matrix.os == 'windows-2025') && 'generic' || '' }}
@@ -77,7 +77,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          packages=(libva-dev libvulkan-dev glslang-tools libpipewire-0.3-dev libxcb1-dev libpangocairo-1.0-0 fonts-dejavu-core libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev mesa-vulkan-drivers)
+          packages=(clang-19 lld-19 pkg-config unzip libva-dev libvulkan-dev glslang-tools libpipewire-0.3-dev libxcb1-dev libxcb-randr0-dev libpangocairo-1.0-0 fonts-dejavu-core libfontconfig1-dev libfreetype-dev libharfbuzz-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libgl1-mesa-dev libegl1-mesa-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libwebkitgtk-6.0-dev libgtk-4-dev mesa-vulkan-drivers)
           if ! command -v clang; then packages+=(clang); fi
           if ! command -v ld.lld || ! command -v wasm-ld; then packages+=(lld); fi
           if ! command -v strip; then packages+=(binutils); fi
@@ -116,29 +116,41 @@ jobs:
           set -euo pipefail
           BLOOD_BIN=$(scripts/blood-toolchain.sh --dir "$RUNNER_TEMP/blood" --print-bin)
           export BLOOD_BIN
-          tracks=(isocastd ctl take-qa)
+          core_tracks=(isocastd ctl take-qa)
+          app_tracks=(isocast-ui projector)
           if [[ "$RUNNER_OS" == Linux ]]; then
-            export ISOCAST_PACKAGED_BUILD=1
-            tracks+=(vaapi-smoke isocast-media)
+            export ISOCAST_PACKAGED_BUILD=1 ISOCAST_APP_TARGET=isocast-ui-blood BLOOD_REQUIRE_VK=1
+            if [[ -x /usr/lib/llvm-19/bin/clang ]]; then
+              export BLOOD_CC=/usr/lib/llvm-19/bin/clang BLOOD_LLVM_BIN=/usr/lib/llvm-19/bin
+              export PATH="$BLOOD_LLVM_BIN:$PATH"
+            fi
+            core_tracks+=(vaapi-smoke isocast-media)
+            app_tracks+=(isocast-browser-linux)
+          else
+            app_tracks+=(isocast-browser)
           fi
           export PYTHON
           PYTHON=$(command -v python)
-          pids=()
-          for track in "${tracks[@]}"; do
-            (
-              # scripts/b locks the whole compiler store by default.
-              export BLOOD_LOCK_DIR="$RUNNER_TEMP/locks-$track"
-              export BLOOD_DB_DIR="$RUNNER_TEMP/db-$track" BLOOD_CACHE_DIR="$RUNNER_TEMP/cache-$track"
-              if [[ "$track" != isocastd ]]; then export BLOOD_LTO=off; fi
-              blood/build-all.sh --out "$RUNNER_TEMP/dist" --only "$track"
-            ) &
-            pids+=("$!")
-          done
-          failed=0
-          for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
-          if (( failed )); then exit 1; fi
+          run_wave() {
+            local pids=() track pid failed=0
+            for track in "$@"; do
+              (
+                # scripts/b locks the whole compiler store by default.
+                export BLOOD_LOCK_DIR="$RUNNER_TEMP/locks-$track"
+                export BLOOD_DB_DIR="$RUNNER_TEMP/db-$track" BLOOD_CACHE_DIR="$RUNNER_TEMP/cache-$track"
+                if [[ "$track" != isocastd ]]; then export BLOOD_LTO=off; fi
+                blood/build-all.sh --out "$RUNNER_TEMP/dist" --only "$track"
+              ) &
+              pids+=("$!")
+            done
+            for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+            if (( failed )); then exit 1; fi
+          }
+          run_wave "${core_tracks[@]}"
+          run_wave "${app_tracks[@]}"
           python scripts/hwtest/kit.py pack kits --bin "$RUNNER_TEMP/dist" \
             --blood scripts/b --licenses "$(dirname "$BLOOD_BIN")"
+          python scripts/hwtest/kit.py pack-app kits --bin "$RUNNER_TEMP/dist"
 
       - name: Build Windows kit
         if: runner.os == 'Windows'
@@ -148,20 +160,39 @@ jobs:
           $dist = Join-Path $env:RUNNER_TEMP 'dist'
           $build = (Resolve-Path .\blood\build-windows.ps1).Path
           $null = New-Item -Type Directory -Force -Path $dist
-          $jobs = foreach ($track in 'isocastd','ctl','take-qa') {
-            Start-Job -ArgumentList $build,$exe,$dist,$track -ScriptBlock {
-              param($build,$exe,$dist,$track)
-              $ErrorActionPreference = 'Stop'
-              if ($track -ne 'isocastd') { $env:BLOOD_LTO = 'off' }
-              & $build -Blood $exe -OutDir $dist -Only $track
+          foreach ($wave in @(@('isocastd','ctl','take-qa'), @('isocast-ui','isocast-browser','projector'))) {
+            $jobs = foreach ($track in $wave) {
+              Start-Job -ArgumentList $build,$exe,$dist,$track -ScriptBlock {
+                param($build,$exe,$dist,$track)
+                $ErrorActionPreference = 'Stop'
+                if ($track -ne 'isocastd') { $env:BLOOD_LTO = 'off' }
+                & $build -Blood $exe -OutDir $dist -Only $track
+              }
             }
+            $jobs | Wait-Job | Receive-Job -ErrorAction Stop
+            if ($jobs.State -ne 'Completed') { throw 'A Windows track failed' }
           }
-          $jobs | Wait-Job | Receive-Job -ErrorAction Stop
-          if ($jobs.State -ne 'Completed') { throw 'A Windows track failed' }
+          ./scripts/windows/stage-dxc.ps1 -Destination $dist -ToolsDir (Join-Path $env:RUNNER_TEMP 'package-tools')
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -property installationPath
+          $redist = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory | Where-Object Name -Match '^\d+\.\d+\.\d+$' | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          $crt = Get-ChildItem "$($redist.FullName)\x64" -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+          if (-not $crt) { throw 'x64 app-local Visual C++ CRT not found' }
           python scripts/hwtest/kit.py pack kits --bin $dist --blood $exe --licenses (Join-Path $env:RUNNER_TEMP 'blood')
+          python scripts/hwtest/kit.py pack-app kits --bin $dist --crt $crt.FullName
 
       - name: Verify the piped launcher and isolated daemon over loopback
         run: python scripts/hwtest/kit.py smoke kits
+
+      - name: Live run
+        timeout-minutes: 10
+        continue-on-error: true
+        run: python scripts/hwtest/dry.py
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dry-${{ matrix.os }}
+          path: dryout/
+          retention-days: 1
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -219,7 +250,7 @@ jobs:
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
           shopt -s nullglob
           archives=(isocast-hwtest-*-"$sha"-*.tar.gz isocast-hwtest-*-"$sha"-*.zip)
-          [[ ${#archives[@]} == 4 ]]
+          [[ ${#archives[@]} == 8 ]]
           for file in "${archives[@]}"; do
             digest=$(sha256sum "$file" | cut -d' ' -f1)
             grep -Fq "$file" hwtest.sh hwtest.ps1
@@ -248,7 +279,7 @@ jobs:
           # Retain the immediate predecessor and allow at least a day for
           # cached launchers and downloads. Only delete our own kit archives.
           while IFS= read -r file; do
-            [[ "$file" =~ ^isocast-hwtest-(macos-arm64|linux-x86_64|linux-aarch64|windows-x64)-[0-9a-f]{40}-[0-9a-f]{16}\.(tar\.gz|zip)$ ]] || continue
+            [[ "$file" =~ ^isocast-hwtest-(app-)?(macos-arm64|linux-x86_64|linux-aarch64|windows-x64)-[0-9a-f]{40}-[0-9a-f]{16}\.(tar\.gz|zip)$ ]] || continue
             if [[ -f "$file" || "$file" == *"-${previous:-none}-"* ]]; then continue; fi
             gh release delete-asset edge "$file" --yes
           done < <(jq -r '.assets[] | select((.createdAt | fromdateiso8601) < now-86400) | .name' ../edge.json)

@@ -1,0 +1,254 @@
+/// Compact bottom strip shown only when `ISOCAST_HANDSON_DIR` is set by the
+/// opt-in `hwtest --hands-on` session. Reads `prompt.json` and writes
+/// `answer.txt` atomically so testers can answer without terminal stdin.
+namespace isocast_ui
+
+pub const HANDSON_ROW: f32 = 44.0
+pub const HANDSON_MIN_W: f32 = 960.0
+pub const HANDSON_MIN_H: f32 = 600.0
+
+pub struct HandsonState {
+    pub dir: str = ""
+    pub raw: str = ""
+    pub id: str = ""
+    pub step: str = ""
+    pub title: str = ""
+    pub question: str = ""
+    pub hint: str = ""
+    pub observed: str = ""
+    pub action: str = ""
+    pub done: bool = false
+    pub answered: str = ""
+    pub pending: str = ""
+    pub perms_offered: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum HandsonMsg { Poll, Yes, No, Skip, Quit }
+
+pub fn handson_strip_h(m: Model) -> f32 {
+    if m.handson.dir.is_empty() || m.handson.id.is_empty() { 0.0 } else { HANDSON_ROW }
+}
+
+/// Fits a hands-on window's initial logical size inside the display's visible
+/// work area, leaving room for the Win32 titlebar and frame on Windows.
+pub fn handson_fit_size(want_w: f32, want_h: f32, vis_w: f32, vis_h: f32, is_win: bool) -> Option<(u32, u32)> {
+    if !vis_w.is_finite() || !vis_h.is_finite() || vis_w <= 0.0 || vis_h <= 0.0 { return .None }
+    let (pad_w, pad_h) = if is_win { (16.0f32, 40.0f32) } else { (0.0f32, 0.0f32) }
+    let avail_w = std.num.max(vis_w - pad_w, HANDSON_MIN_W)
+    let avail_h = std.num.max(vis_h - pad_h, HANDSON_MIN_H)
+    let fw = std.num.min(want_w, avail_w).floor()
+    let fh = std.num.min(want_h, avail_h).floor()
+    if fw < want_w || fh < want_h { .Some((fw.to_u32(), fh.to_u32())) } else { .None }
+}
+
+pub fn handson_fit_window(mut w: ui.Window, want_w: f32, want_h: f32) needs { ui.WindowHost } {
+    let .Some(dm) = w.window_display() else { return }
+    let vis = dm.visible_rect()
+    if handson_fit_size(want_w, want_h, vis.w, vis.h, here() is .Windows) is .Some((fw, fh)) {
+        w.set_logical_size(fw, fh)
+    }
+}
+
+pub fn handson_apply_prompt(mut h: HandsonState, raw: str) {
+    if raw == h.raw { return }
+    let doc = isocast.proto.parse_json(raw) ?? return
+    if !doc.is_object() { return }
+    h.raw = raw.clone()
+    h.id = isocast.proto.text(doc, "id", "")
+    h.step = isocast.proto.text(doc, "step", "")
+    h.title = isocast.proto.text(doc, "title", "")
+    h.question = isocast.proto.text(doc, "question", "")
+    h.hint = isocast.proto.text(doc, "hint", "")
+    h.observed = isocast.proto.text(doc, "observed", "")
+    h.action = isocast.proto.text(doc, "action", "")
+    h.done = isocast.proto.flag(doc, "done", false)
+}
+
+priv fn handson_perms_missing(m: Model) -> bool {
+    let all = m.told("permissions")
+    if !all.is_object() { return false }
+    for k in ["screen_recording", "camera", "microphone", "system_audio"] {
+        let (state, _) = guide_perm_raw(m, k)
+        if !state.is_empty() && !(state is "granted" | "authorized" | "allowed") { return true }
+    }
+    false
+}
+
+/// Each ad-hoc macOS build starts ungranted. Check permissions once after
+/// connecting and open the existing Permissions sheet if any access is missing.
+priv fn handson_maybe_open_perms(mut m: Model, mut out: Vec<Cmd>) {
+    if m.handson.dir.is_empty() || m.handson.perms_offered || m.handson.done { return }
+    if m.sheet is .Wizard && m.guidex.page is .Permissions(_) {
+        m.handson.perms_offered = true
+        return
+    }
+    if !guide_on_mac(m) || !(m.mode is .Live) || !m.connected || m.remote_engine { return }
+    if !m.can("permissions") || !(m.sheet is .None) || !(m.leaving_app is .None) { return }
+    let all = m.told("permissions")
+    if all.is_null() {
+        if !asked(m, "permissions") { wonder(mut m, mut out, "permissions", no_params()) }
+        return
+    }
+    if !all.is_object() { return }
+    m.handson.perms_offered = true
+    if handson_perms_missing(m) {
+        guide_update(mut m, mut out, .Permissions)
+    }
+}
+
+pub fn handson_update(mut m: Model, mut out: Vec<Cmd>, msg: HandsonMsg) {
+    match msg {
+        .Poll => handson_maybe_open_perms(mut m, mut out),
+        .Quit => out.push(.Quit),
+        .Yes | .No | .Skip => {
+            if m.handson.id.is_empty() || m.handson.done || m.handson.answered == m.handson.id { return }
+            let ans = match msg { .Yes => "yes", .No => "no", _ => "skip" }
+            m.handson.answered = m.handson.id.clone()
+            m.handson.pending = "${m.handson.id} $ans\n"
+        },
+    }
+}
+
+pub fn handson_sync(mut m: Model) needs { std.sys.Fs } {
+    if m.handson.dir.is_empty() { return }
+    let sep = if here() is .Windows { "\\" } else { "/" }
+    if !m.handson.pending.is_empty() {
+        let body = std.mem.take(mut m.handson.pending)
+        let dest = "${m.handson.dir}${sep}answer.txt"
+        std.sys.Fs.write_atomic(dest, std.bytes.of_str(body).view_of()) catch {
+            e => { m.handson.pending = body; m.note = "Can't save hands-on answer: $e" },
+        }
+    }
+    let src = "${m.handson.dir}${sep}prompt.json"
+    let raw = std.sys.Fs.read_text(src) ?? return
+    handson_apply_prompt(mut m.handson, raw)
+}
+
+pub fn handson_strip(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32) {
+    let h = m.handson
+    if h.dir.is_empty() || h.id.is_empty() { return }
+    let bg = ui.Color.mix_srgb(p.bar, if h.done { p.green } else { p.blue }, 0.12)
+    let st = v.style(ui.Style { bg: .Some(bg) })
+    let head = if h.question.is_empty() { "${h.step}  ${h.title}" } else { "${h.step}  ${h.title} - ${h.question}" }
+    let sub = if h.observed.is_empty() { h.hint.clone() }
+        else if h.hint.is_empty() { h.observed.clone() }
+        else { "${h.hint}  |  ${h.observed}" }
+    let has_phone = !h.done && h.action == "phone"
+    let has_perms = !h.done && h.action == "permissions" && guide_on_mac(m)
+    let extra_w = if has_phone { 132.0 + GAP } else if has_perms { 96.0 + GAP } else { 0.0 }
+    let btns_w = if h.done { 76.0 } else { 54.0 + 50.0 + 54.0 + 2.0 * GAP + extra_w }
+    let room = std.num.max(wide - 2.0 * PAD - 6.0 - GAP - btns_w - GAP, 80.0)
+    let enabled = h.answered != h.id
+    v.col("handson", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: HANDSON_ROW }, style: st }) { mut v =>
+        hairline(mut v, "rule", p.line)
+        v.row("in", ui.Box { h: .Fill, align: .Center, gap: GAP, pad: ui.Insets { left: PAD, right: PAD } }) { mut v =>
+            dot(mut v, "mark", if h.done { p.green } else { p.blue })
+            // Keep buttons on the left so narrow screens never clip Skip or Finish.
+            if h.done {
+                button(mut v, p, "finish", "Finish", .Solid, .Fixed { pt: 76.0 }, 24.0, true, .Handson(.Quit))
+            } else {
+                button(mut v, p, "yes", "Yes", .Solid, .Fixed { pt: 54.0 }, 24.0, enabled, .Handson(.Yes))
+                button(mut v, p, "no", "No", .Plain, .Fixed { pt: 50.0 }, 24.0, enabled, .Handson(.No))
+                button(mut v, p, "skip", "Skip", .Quiet, .Fixed { pt: 54.0 }, 24.0, enabled, .Handson(.Skip))
+                if has_perms {
+                    button(mut v, p, "perms", "Permissions", .Plain, .Fixed { pt: 96.0 }, 24.0, true, .GuideX(.Permissions))
+                } else if has_phone {
+                    button(mut v, p, "phone", "Open Phone & IRL", .Plain, .Fixed { pt: 132.0 }, 24.0, true, .ConnectPhone)
+                }
+            }
+            v.col("copy", ui.Box { w: .Fixed { pt: room }, gap: 2.0 }) { mut v =>
+                one_line(mut v, "head", head, room, strong(), p.ink)
+                one_line(mut v, "sub", sub, room, small(), p.dim)
+            }
+        }
+    }
+    v.describe_live_polite()
+    v.describe_label(head)
+}
+
+test "handson strip stays hidden unless configured and ignores repeat answers" {
+    let m = Model {}
+    assert handson_strip_h(m) == 0.0
+    m.handson.dir = "/tmp/ho"
+    assert handson_strip_h(m) == 0.0
+    handson_apply_prompt(mut m.handson, r#"{"id":"screen","step":"1/8","title":"Screen","question":"Clear?","hint":"Check preview","observed":"waiting","done":false}"#)
+    assert handson_strip_h(m) == HANDSON_ROW
+    let out: Vec<Cmd> = []
+    handson_update(mut m, mut out, .Yes)
+    assert m.handson.pending == "screen yes\n" && m.handson.answered == "screen"
+    m.handson.pending = ""
+    handson_update(mut m, mut out, .No)
+    assert m.handson.pending.is_empty()
+    handson_apply_prompt(mut m.handson, r#"{"id":"done","step":"Done","title":"Saved","done":true}"#)
+    handson_update(mut m, mut out, .Yes)
+    assert m.handson.pending.is_empty()
+    handson_update(mut m, mut out, .Quit)
+    assert out.len() == 1 && out[0] is .Quit
+}
+
+test "handson opens permissions once on macOS when missing and fits small screens" {
+    assert handson_fit_size(1280.0, 800.0, 1920.0, 1080.0, false).is_none()
+    assert handson_fit_size(1280.0, 800.0, 1024.0, 670.0, false) == .Some((1024u32, 670u32))
+    assert handson_fit_size(1280.0, 800.0, 1024.0, 720.0, true) == .Some((1008u32, 680u32))
+    assert handson_fit_size(1280.0, 800.0, 800.0, 500.0, false) == .Some((960u32, 600u32))
+
+    let m = Model { mode: .Live, connected: true, engine_os: "macos", caps: ["permissions", "request_permissions", "shutdown_if_idle"] }
+    m.handson.dir = "/tmp/ho"
+    let out: Vec<Cmd> = []
+    handson_update(mut m, mut out, .Poll)
+    assert out.len() == 1 && asked(m, "permissions") && !m.handson.perms_offered
+    // Do not send a second permissions query while one is in flight.
+    out.clear()
+    handson_update(mut m, mut out, .Poll)
+    assert out.is_empty()
+    // Missing access opens the standalone Permissions sheet once.
+    m.pending.clear()
+    learn(mut m, "permissions", isocast.proto.parse_json(r#"{"screen_recording":"not_granted","camera":"granted","microphone":"granted","system_audio":"granted"}"#) ?? .Null)
+    handson_update(mut m, mut out, .Poll)
+    assert m.handson.perms_offered && m.sheet is .Wizard && m.guidex.page is .Permissions(.Standalone)
+    // Closing it does not reopen it on the next poll.
+    m.sheet = .None
+    out.clear()
+    handson_update(mut m, mut out, .Poll)
+    assert m.sheet is .None && out.is_empty()
+
+    // All granted on macOS stays closed; Linux never queries or opens.
+    let ok = Model { mode: .Live, connected: true, engine_os: "macos", caps: ["permissions"] }
+    ok.handson.dir = "/tmp/ho"
+    learn(mut ok, "permissions", isocast.proto.parse_json(r#"{"screen_recording":"granted","camera":"granted","microphone":"granted","system_audio":"granted"}"#) ?? .Null)
+    handson_update(mut ok, mut out, .Poll)
+    assert ok.handson.perms_offered && ok.sheet is .None
+
+    let lin = Model { mode: .Live, connected: true, engine_os: "linux", caps: ["permissions"] }
+    lin.handson.dir = "/tmp/ho"
+    handson_update(mut lin, mut out, .Poll)
+    assert !lin.handson.perms_offered && out.is_empty() && lin.sheet is .None
+
+    // Buttons sit to the left of the copy at 960x600; Permissions is macOS-only.
+    provide { std.sys.Host } {
+        let vm = demo()
+        vm.engine_os = "macos"
+        vm.handson.dir = "/tmp/ho"
+        handson_apply_prompt(mut vm.handson, r#"{"id":"screen","step":"1/8","title":"Screen","question":"Clear?","hint":"Hint","observed":"waiting","action":"permissions","done":false}"#)
+        let sh = ui.FakeShell {}
+        let sc = ui.Scene.open<Msg>(8192, 960.0, 600.0)
+        settle(mut sc, vm, mut sh)
+        let row = at(["app", "main", "board-strips", "handson", "in"])
+        let .Some(yr) = sc.rect_of(row.child("yes")) else { assert false; return }
+        let .Some(sr) = sc.rect_of(row.child("skip")) else { assert false; return }
+        let .Some(pr) = sc.rect_of(row.child("perms")) else { assert false; return }
+        let .Some(cr) = sc.rect_of(row.child("copy")) else { assert false; return }
+        assert yr.x < sr.x && sr.x < pr.x && pr.x + pr.w <= cr.x && pr.x + pr.w < 400.0
+        vm.engine_os = "linux"
+        let sc_lin = ui.Scene.open<Msg>(8192, 960.0, 600.0)
+        settle(mut sc_lin, vm, mut sh)
+        assert sc_lin.rect_of(row.child("perms")).is_none()
+        handson_apply_prompt(mut vm.handson, r#"{"id":"done","step":"Done","title":"Saved","done":true}"#)
+        let sc_done = ui.Scene.open<Msg>(8192, 960.0, 600.0)
+        settle(mut sc_done, vm, mut sh)
+        let .Some(fr) = sc_done.rect_of(row.child("finish")) else { assert false; return }
+        let .Some(dcr) = sc_done.rect_of(row.child("copy")) else { assert false; return }
+        assert fr.x + fr.w <= dcr.x && fr.x + fr.w < 150.0
+    }
+}

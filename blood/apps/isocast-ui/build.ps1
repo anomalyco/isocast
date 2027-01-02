@@ -129,7 +129,8 @@ try {
             Run-Blood lint isocast-ui
         }
         $bin = Join-Path $OutDir 'isocast-ui-blood.exe'
-        Run-Blood build --release --opt z --lto full isocast_ui.main -o $bin
+        $lto = if ($env:BLOOD_LTO) { $env:BLOOD_LTO } else { 'full' }
+        Run-Blood build --release --opt z --lto $lto isocast_ui.main -o $bin
         Copy-Item "$root\..\assets\fonts" -Destination $OutDir -Recurse -Force
         Write-Host "$bin ($((Get-Item $bin).Length) bytes)"
         if ($Test) {
