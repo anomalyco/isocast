@@ -96,6 +96,7 @@ priv fn snapshot_request(b: Bridge, d: Demand, setup: isocast.proto.Setup) -> Op
     } ?? return .None
     let .Some(r) = next else { return .None }
     if d.covered != r.covered || d.epoch != r.epoch { return .None }
+    if d.version != r.version && (r.restricted_caller || r.filter_text || !r.blocked_text.is_empty()) { return .None }
     let sig = if d.covered && d.version != r.version { cover_media_sig(setup) } else { "" }
     if !cover_frames_match(d.version, d.epoch, sig, r.version, r.epoch, r.cover_sig) { return .None }
     if r.expected_scene is .Some(want) && program_on_air_scene(setup, d) != want { return .None }
@@ -815,8 +816,11 @@ priv fn snapshot_scene_resolved(mut gpu: compositor.Engine, caps: compositor.Bac
     mut screen: StandIn, max_layers: u64)
     -> compositor.Scene needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } fails { Fault } {
     let state = d.clone()
-    let view = View { slot: if full_mode { .None } else { .Some(0u64) },
-        pattern_slot: if full_mode { .Some(pattern_slot) } else { .Some(0u64) },
+    let view = View {
+        slot: if d.covered { lcache.anim.cover_filter_slot } else if full_mode { .None } else { .Some(0u64) },
+        pattern_slot: if full_mode || d.covered { .Some(pattern_slot) } else { .Some(0u64) },
+        starts: if d.covered { lcache.anim.cover_filter_starts.clone() } else { [] },
+        time_ns: if d.covered { lcache.anim.now_ns } else { 0i64 },
         filtered: .Some(!r.jpeg),
         width: setup.canvas.width, height: setup.canvas.height,
         canvas: r.canvas.clone(), source: r.source.clone(), monitor: true, still: true }
@@ -839,6 +843,7 @@ priv fn snapshot_scene_resolved(mut gpu: compositor.Engine, caps: compositor.Bac
     // Covered snapshots receive the rewritten Cover setup and must pair it with
     // the shared Cover solve's file_ver and pre-solved trees rather than a
     // digest recomputed from flattened items.
+    let cover_clocks_ok = false
     let eff_file_ver = if d.covered {
         let cover_scene = isocast.proto.text(setup.cover, "scene", "")
         if !cover_scene.is_empty() &&
@@ -848,6 +853,11 @@ priv fn snapshot_scene_resolved(mut gpu: compositor.Engine, caps: compositor.Bac
             blk.strict = true
             return blk
         }
+        cover_clocks_ok = !cover_scene.is_empty() &&
+            lcache.anim.has_epoch && lcache.anim.initialized &&
+            lcache.anim.shown_version == d.version &&
+            lcache.anim.bank.valid && lcache.anim.bank.version == d.version &&
+            anim_find_cover_on_air(lcache.anim, r.canvas, cover_scene).is_some()
         lcache.anim.cover_file_ver
     } else {
         mix_layout_ver(file_ver, snap_pic_sizes.digest)
@@ -866,7 +876,11 @@ priv fn snapshot_scene_resolved(mut gpu: compositor.Engine, caps: compositor.Bac
     let eff_vals = if use_filtered || r.restricted_caller {
         filter_data_values(raw_vals, r.data_read.view_of())
     } else { raw_vals }
-    let live_anim = !use_filtered && r.jpeg && full_mode && !isolate_cache && !d.covered
+    let live_anim = if d.covered {
+        cover_clocks_ok
+    } else {
+        !use_filtered && r.jpeg && full_mode && !isolate_cache
+    }
     let snap_pre_trees: Vec<SolvedSceneTree> = if use_filtered {
         cache.trees.clone()
     } else if d.covered && isolate_cache {
@@ -890,8 +904,11 @@ priv fn snapshot_scene_resolved(mut gpu: compositor.Engine, caps: compositor.Bac
     // Seed covered isolated snapshots with the bank compiled from the original
     // (un-rewritten) setup so animations on plain groups preserved only in
     // pre-solved trees retain Cover-first priority.
-    if isolate_cache && d.covered && lcache.anim.bank.valid && lcache.anim.bank.version == d.version {
-        snap_lcache.anim.bank = lcache.anim.bank.clone()
+    if isolate_cache && d.covered {
+        if lcache.anim.bank.valid && lcache.anim.bank.version == d.version {
+            snap_lcache.anim.bank = lcache.anim.bank.clone()
+        }
+        seed_cover_anim_clocks(mut snap_lcache.anim, lcache.anim)
     }
     let use_motion = !use_filtered && r.canvas.is_empty() && state.scene == d.scene
     let scene = if isolate_cache {
@@ -928,13 +945,50 @@ priv fn snapshot_scene_resolved(mut gpu: compositor.Engine, caps: compositor.Bac
     scene
 }
 
+priv fn scene_has_delay_or_temporal(scene: compositor.Scene) -> bool {
+    for layer in scene.layers {
+        for p in layer.passes {
+            if p.head[0] == 13.0 { return true }
+        }
+        for b in layer.pass_bindings {
+            if b.delay_id != 0 || b.delay_ms != 0 || b.history_frames != 0 ||
+                b.temporal_item_id != 0 || b.temporal_record_only || b.temporal_freeze {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn snapshot_safe_scene(scene: compositor.Scene, covered: bool) -> compositor.Scene {
+    // Never execute delay or temporal-history passes for a covered readback on
+    // the live GPU; return strict black instead of allocating or evicting rings.
+    if covered && scene_has_delay_or_temporal(scene) {
+        let blk = compositor.Scene.new(scene.logical_width, scene.logical_height, scene.epoch)
+        blk.strict = true
+        return blk
+    }
+    let out = scene.clone()
+    out.active_delays = .None
+    out.prune_temporal_feed = 0
+    out.active_temporal.clear()
+    out.active_temporal_feeds = .None
+    out
+}
+
 priv fn snapshot_submit(mut gpu: compositor.Engine, caps: compositor.BackendCaps, r: SnapRequest,
     scene: compositor.Scene, label: str, seq: u64, revision: u64, notes: Vec<str>) -> SnapFrame needs { compositor.Compositor, Surfaces } fails { Fault } {
     let size = snapshot_fit(scene.logical_width, scene.logical_height, r.width, r.jpeg)?
     let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
     let token = frame.Token.new(19606, 0, (r.key%4294967295+1).to_u32())
     let out = compositor.OutputSpec.new(1, size[0], size[1], .Bgra8, color, token)
-    let plan = compositor.plan(scene, [out], r.epoch, .None, caps) ?? fail fault("snapshot: invalid render plan")
+    let submit_scene = snapshot_safe_scene(scene, r.covered)
+    let plan = compositor.plan(submit_scene, [out.clone()], r.epoch, .None, caps) ?? fail fault("snapshot: invalid render plan")
+    if r.covered && !plan.stage_delays.is_empty() {
+        let blk = compositor.Scene.new(scene.logical_width, scene.logical_height, scene.epoch)
+        blk.strict = true
+        plan = compositor.plan(blk, [out], r.epoch, .None, caps) ?? fail fault("snapshot: invalid render plan")
+    }
     if plan.outputs[0].route is .Passthrough { .. } { fail fault("snapshot: expected a private output") }
     Surfaces.alloc_bank(token.bank(), 1, size[0], size[1], .Bgra8, color) ?? fail fault("snapshot: allocation failed")
     errdefer { Surfaces.free_bank(token.bank()) ?? () }
@@ -984,11 +1038,27 @@ priv fn program_transition_active(trans: TransitionState, motion: Motion, d: Dem
     d.moving && motion.active && d.duration_ticks > 0 && due < d.changed.saturating_add(d.duration_ticks)
 }
 
+priv fn cover_has_blocked_text(setup: isocast.proto.Setup, clips: Vec<Clip>, blocked: Vec<str>) -> bool {
+    if blocked.is_empty() { return false }
+    let reach = build_cover_reach(setup)
+    for k in reach.text_keys {
+        if text_id_blocked(k, blocked) { return true }
+    }
+    for id in reach.media {
+        if text_id_blocked(id, blocked) &&
+            ((clips.any { c => c.text_layer && c.id == id }) ||
+             (setup.sources.any { s => s.id == id && s.kind == "text" })) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compositor.BackendCaps,
     b: Bridge, mut trans: TransitionState, mut extra_trans: ExtraTransitions,
     mut off: OffscreenPool, mut lcache: LayoutCache,
     r: SnapRequest, full_mode: bool, setup: isocast.proto.Setup, d: Demand, index: u64, pattern_slot: u64, due: i64,
-    scene: compositor.Scene, live: Vec<LivePicture>, clips: Vec<Clip>, pic_bank: PictureBank,
+    scene: compositor.Scene, composed_extra: Option<compositor.Scene>, live: Vec<LivePicture>, clips: Vec<Clip>, pic_bank: PictureBank,
     text_bank: TextBank, cfg: Settings,
     feeds: Vec<VideoFeed>, external: External, mut screen: StandIn, scripted: bool, transitioning: bool)
     needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } {
@@ -1136,8 +1206,24 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
     } else if r.program && !d.covered && live_idx < setup.scenes.len() {
         setup.scenes[live_idx].id.clone()
     } else { r.scene.clone() }
+    let cov_prog = d.covered && r.program && r.source.is_empty()
+    let cov_blocked = cov_prog && cover_has_blocked_text(setup, clips, r.blocked_text)
     let answer = try {
-        if r.canvas.is_empty() && r.program && !r.filter_text && !r.restricted_caller {
+        if cov_blocked {
+            let (bw, bh) = if r.canvas.is_empty() {
+                (setup.canvas.width, setup.canvas.height)
+            } else {
+                let ci = setup.canvases.find_index { c => c.id == r.canvas } ?? fail fault("snapshot: unknown canvas")
+                (setup.canvases[ci].width, setup.canvases[ci].height)
+            }
+            let blk = compositor.Scene.new(bw, bh, d.epoch)
+            blk.strict = true
+            snapshot_submit(mut gpu, caps, r, blk, label, seq, d.revision, notes)?
+        } else if cov_prog && r.canvas.is_empty() {
+            snapshot_submit(mut gpu, caps, r, scene, label, seq, d.revision, notes)?
+        } else if cov_prog && composed_extra is .Some(ex_scene) {
+            snapshot_submit(mut gpu, caps, r, ex_scene, label, seq, d.revision, notes)?
+        } else if r.canvas.is_empty() && r.program && !r.filter_text && !r.restricted_caller {
             snapshot_submit(mut gpu, caps, r, scene, label, seq, d.revision, notes)?
         } else if !r.canvas.is_empty() && r.program && !d.covered && !r.filter_text && !r.restricted_caller && full_mode &&
             extra_canvas_wants_transition(extra_trans, d, r.canvas, due) {

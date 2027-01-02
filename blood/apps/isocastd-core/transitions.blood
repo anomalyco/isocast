@@ -867,6 +867,7 @@ priv struct TransitionStinger {
     open: bool = false,
     opening: bool = false,
     tried_audio: bool = false,
+    video_flags: u32 = 0,
     waited: bool = false,
     played: i64 = -1,
     idle_at: u64 = 0,
@@ -1116,6 +1117,7 @@ priv fn rewind_transition_stinger(mut st: TransitionState, idx: u64) needs { Hos
             st.stingers[idx].idle_at = 0
             st.stingers[idx].path = ""
             st.stingers[idx].has_audio = false
+            st.stingers[idx].video_flags = 0
             return
         }
         fail_transition_stinger(mut st, idx)
@@ -1209,6 +1211,7 @@ priv fn open_transition_stinger(mut st: TransitionState, path: str, allow_evict:
         st.stingers[slot].idle_at = 0
         st.stingers[slot].path = ""
         st.stingers[slot].has_audio = false
+        st.stingers[slot].video_flags = 0
         if !busy && !st.stinger_failed.contains(path) {
             record_stinger_clip_error(mut st, clip_slot)
             st.stinger_failed.push(path.clone())
@@ -1257,6 +1260,7 @@ priv fn fail_transition_stinger(mut st: TransitionState, idx: u64) needs { Host,
     st.stingers[idx].idle_at = 0
     st.stingers[idx].path = ""
     st.stingers[idx].has_audio = false
+    st.stingers[idx].video_flags = 0
     if !path.is_empty() && !st.stinger_failed.contains(path) { st.stinger_failed.push(path) }
 }
 
@@ -1276,6 +1280,7 @@ priv fn poll_transition_stinger(mut st: TransitionState, idx: u64) -> i32 needs 
             return -1
         }
         st.stingers[idx].has_audio = (flags & CLIP_FLAG_AUDIO_READER) != 0u32
+        st.stingers[idx].video_flags = flags & CLIP_FLAG_VIDEO_FMT_MASK
         st.stingers[idx].opening = false
         st.stingers[idx].waited = false
         return 1
@@ -1289,6 +1294,7 @@ priv fn poll_transition_stinger(mut st: TransitionState, idx: u64) -> i32 needs 
         st.stingers[idx].waited = false
         st.stingers[idx].path = ""
         st.stingers[idx].has_audio = false
+        st.stingers[idx].video_flags = 0
         return -1
     }
     if st.stingers[idx].tried_audio {
@@ -1296,6 +1302,7 @@ priv fn poll_transition_stinger(mut st: TransitionState, idx: u64) -> i32 needs 
         let path = st.stingers[idx].path.clone()
         st.stingers[idx].tried_audio = false
         st.stingers[idx].has_audio = false
+        st.stingers[idx].video_flags = 0
         if Host.clip_open(clip_slot, path, 1.0, false, false) {
             return 0
         }
@@ -1388,6 +1395,7 @@ priv fn sync_transition_media(
             st.stingers[i].idle_at = 0
             st.stingers[i].path = ""
             st.stingers[i].has_audio = false
+            st.stingers[i].video_flags = 0
             let _ = st.probed_local.remove(p)
             meta_removed = true
         }
@@ -1619,6 +1627,7 @@ priv fn decode_transition_stinger_frame(
         if w == 4u32 && st.stingers[idx].tried_audio {
             st.stingers[idx].tried_audio = false
             st.stingers[idx].has_audio = false
+            st.stingers[idx].video_flags = 0
             if Host.clip_open(clip_slot, path, 1.0, false, false) {
                 st.stingers[idx].opening = true
                 st.active_stinger_slot = .None
@@ -1640,7 +1649,7 @@ priv fn decode_transition_stinger_frame(
     st.active_stinger_audio = st.stingers[idx].has_audio
     st.active_stinger_path = path.clone()
     .Some(frame.SurfaceDesc {
-        width: w, height: h, format: .Bgra8, color: frame.ColorInfo.bt709(),
+        width: w, height: h, format: clip_video_format(st.stingers[idx].video_flags), color: clip_video_color(st.stingers[idx].video_flags),
         token, pts: 0, duration: 1, epoch,
         flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
     })
@@ -2097,6 +2106,10 @@ priv fn program_frame(
     poll_all_transition_stingers(mut st)
     let slot = filter_slot(mut mix, setup.canvas.fps, due, index)
     start_filters(mut mix, setup, d, slot, live, clips)
+    if d.covered {
+        lcache.anim.cover_filter_slot = .Some(slot)
+        lcache.anim.cover_filter_starts = mix.starts.clone()
+    }
     let w = setup.canvas.width
     let h = setup.canvas.height
     let view = View { width: w, height: h, slot: .Some(slot), pattern_slot: .Some(pattern_slot),
@@ -2600,6 +2613,7 @@ priv struct MockTransState {
     busy_open: bool = false,
     fail_frame: bool = false,
     has_audio: bool = true,
+    video_flags: u32 = 0,
     sleep_calls: u64 = 0,
     gens: Vec<u32> = [],
     free_banks: u64 = 0,
@@ -2617,7 +2631,7 @@ priv layer MockTransHost(st: std.sync.Shared<std.sync.Mutex<MockTransState>>): H
         st.with_mutex { s =>
             if s.busy_open { return CLIP_INFO_BUSY }
             if s.fail_frame { return -1 }
-            flags = CLIP_FLAG_VIDEO | (if s.has_audio { CLIP_FLAG_AUDIO_READER | CLIP_FLAG_FILE_AUDIO } else { 0u32 })
+            flags = CLIP_FLAG_VIDEO | s.video_flags | (if s.has_audio { CLIP_FLAG_AUDIO_READER | CLIP_FLAG_FILE_AUDIO } else { 0u32 })
             length = 48000
             1
         }
@@ -2654,6 +2668,9 @@ priv layer MockTransHost(st: std.sync.Shared<std.sync.Mutex<MockTransState>>): H
         }
     }
     fn picture_close(_handle: i64) {}
+    fn still_bind(_slot: u32, _still_id: u64, _token: u64, mut width: u32, mut height: u32) -> bool {
+        width = 64; height = 64; true
+    }
     ..
 }
 
@@ -2954,6 +2971,34 @@ test "video-only stinger clears has_audio from clip_info and transient busy does
         mock.with_mutex { mut s => s.fail_open = false; s.busy_open = false }
         let idx2 = open_transition_stinger(mut st, "/tmp/silent.mov", true) ?? { assert false; return }
         assert poll_transition_stinger(mut st, idx2) == 1
+        release_transitions(mut st)
+    }
+}
+
+test "NV12 stinger uses clip video flags while same-slot luma wipe stays BGRA8" {
+    let mock = std.sync.Shared.new_mutex(MockTransState { has_audio: false, video_flags: CLIP_FLAG_NV12 | CLIP_FLAG_BT601 })
+    defer std.sync.Shared.release_mutex(move mock)
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), reactor.Reactor.Sim(reactor.Faults {}) } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        let cover = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cover)
+        let b = bridge(io.waker(), cover)?
+        defer release_bridge(move b)
+        let st = TransitionState {}
+        ensure_pool_vecs(mut st)
+        let sd = decode_transition_stinger(mut st, "/tmp/nv12.mp4", 0, 30, 1) ?? { assert false; return }
+        assert sd.format is .Nv12
+        assert sd.color.matrix is .Bt601
+        assert st.stingers[0].video_flags == (CLIP_FLAG_NV12 | CLIP_FLAG_BT601)
+
+        st.wipes[0] = TransitionWipe { path: "/tmp/w.png", still_id: 7, width: 64, height: 64, ready: true }
+        let wd = decode_transition_wipe(mut st, b, "/tmp/w.png", 1) ?? { assert false; return }
+        assert wd.format is .Bgra8
+        assert wd.color == frame.ColorInfo.bt709()
+
+        fail_transition_stinger(mut st, 0)
+        assert st.stingers[0].video_flags == 0
         release_transitions(mut st)
     }
 }

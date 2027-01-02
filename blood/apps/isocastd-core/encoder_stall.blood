@@ -1,0 +1,67 @@
+namespace isocastd_core
+
+// HRESULT_FROM_WIN32(WAIT_TIMEOUT) (0x80070102) as a signed 32-bit integer.
+priv const WIN_WAIT_TIMEOUT_HR: i32 = -2147024638
+
+priv fn merge_fallback_reasons(prev: Vec<str>, next: Vec<str>) -> Vec<str> {
+    if prev.is_empty() { return next.clone() }
+    if next.is_empty() { return [] }
+    let out: Vec<str> = []
+    for item in prev {
+        if item.starts_with("NVENC failed:") && !next.contains(item) && !out.contains(item) {
+            out.push(item.clone())
+        }
+    }
+    for item in next {
+        if !out.contains(item) { out.push(item.clone()) }
+    }
+    out
+}
+
+priv fn stall_status_suffix(e: Encoder, code: i32) -> str {
+    if (std.os.target() is .Windows) && code == WIN_WAIT_TIMEOUT_HR &&
+        !e.rec.ever_emitted && e.rec.session_emitted == 0 {
+        " (stalled with no output)"
+    } else {
+        ""
+    }
+}
+
+// After the warm-up drain on Windows, immediately replace any encoder that
+// faulted before emitting a single picture (such as a Media Foundation
+// hardware MFT that accepted input, produced no output, and is now skipped for
+// the rest of the process). Recording outputs with no usable fallback fail
+// startup promptly with the recorded cause instead of entering the take dead.
+priv fn recover_warmup_encoders(b: Bridge, cfg: Settings, mut encs: Vec<Encoder>, epoch: u64)
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces, reactor.Reactor } fails { Fault } {
+    if cfg.os != "windows" { return }
+    if !windows_gpu_loss_reason(cfg).is_empty() { return }
+    for enc in mut encs {
+        if !(enc.rec.phase is .Faulted) || enc.rec.ever_emitted || enc.rec.session_emitted > 0 { continue }
+        match revive_encoder(mut enc, epoch, true, false) {
+            .Ok(_) => {
+                if !enc.fallbacks.is_empty() {
+                    let why = std.text.join(enc.fallbacks, "; ")
+                    warning_notice(b, "${enc.rec.owner_id}: $why; using ${encoder_label(enc)}")
+                }
+            },
+            .Err(why) => {
+                if enc.rec.file_index.is_some() { fail fault(why) }
+                if enc.rec.stream_track is .Some(track) {
+                    enc.rec.stream_failed_sent = true
+                    note_startup_stream_open_failed(b, track, enc.rec.owner_id, why)
+                }
+            },
+        }
+    }
+}
+
+test "merge_fallback_reasons preserves prior NVENC reason without duplicating" {
+    let nv = "NVENC failed: injected NVENC open failure"
+    let mf = "Media Foundation hardware failed: stalled with no output (0x80070102)"
+    assert merge_fallback_reasons([], [mf.clone()]) == [mf.clone()]
+    assert merge_fallback_reasons([nv.clone()], []) == []
+    assert merge_fallback_reasons([nv.clone()], [mf.clone()]) == [nv.clone(), mf.clone()]
+    assert merge_fallback_reasons([nv.clone(), mf.clone()], [nv.clone(), mf.clone()]) == [nv.clone(), mf.clone()]
+    assert merge_fallback_reasons(["Media Foundation hardware failed: old"], [mf.clone()]) == [mf.clone()]
+}

@@ -239,20 +239,32 @@ pub fn replay_edit_problems(c: Controller, next: isocast.proto.Setup) -> Vec<iso
     out
 }
 
-priv fn replay_edit_notes(c: Controller, changes: [isocast.proto.Difference]) -> Vec<str> {
+priv fn replay_edit_notes(c: Controller, next: isocast.proto.Setup, changes: [isocast.proto.Difference], truncated: bool) -> Vec<str> {
     let out: Vec<str> = []
     if c.replay_canvases.is_empty() { return out }
-    if c.replay_canvases.contains("main") && (changes.any { ch =>
-        ch.path.starts_with("recording.replay") || ch.path == "stream" || ch.path.starts_with("stream.")
-    }) {
+    let replay_changed = if truncated {
+        !isocast.proto.json_equal(isocast.proto.get(isocast.proto.get(c.setup.raw, "recording"), "replay"),
+            isocast.proto.get(isocast.proto.get(next.raw, "recording"), "replay"))
+    } else { changes.any { ch => ch.path.starts_with("recording.replay") } }
+    let main_stream_changed = if truncated {
+        !isocast.proto.json_equal(isocast.proto.get(c.setup.raw, "stream"), isocast.proto.get(next.raw, "stream"))
+    } else { changes.any { ch => ch.path == "stream" || ch.path.starts_with("stream.") } }
+    if c.replay_canvases.contains("main") && (replay_changed || main_stream_changed) {
         out.push("the replay buffer is running: it keeps its current format and length until it stops; the changes take effect at its next start (`isocast replay stop`, then `isocast replay start`)")
     }
     for id in c.replay_canvases {
         if id == "main" { continue }
-        let touched = if id == "vertical" {
-            changes.any { ch => ch.path.starts_with("recording.replay") || ch.path == "vertical.stream" || ch.path.starts_with("vertical.stream.") }
+        let touched = if replay_changed {
+            true
+        } else if id == "vertical" {
+            if truncated {
+                !isocast.proto.json_equal(isocast.proto.get(isocast.proto.get(c.setup.raw, "vertical"), "stream"),
+                    isocast.proto.get(isocast.proto.get(next.raw, "vertical"), "stream"))
+            } else { changes.any { ch => ch.path == "vertical.stream" || ch.path.starts_with("vertical.stream.") } }
+        } else if truncated {
+            !isocast.proto.json_equal(isocast.proto.get(c.setup.raw, "canvases"), isocast.proto.get(next.raw, "canvases"))
         } else {
-            changes.any { ch => ch.path.starts_with("recording.replay") || ch.path == "canvases" || ch.path.starts_with("canvases.") || ch.path.starts_with("canvases[") }
+            changes.any { ch => ch.path == "canvases" || ch.path.starts_with("canvases.") || ch.path.starts_with("canvases[") }
         }
         if touched {
             let label = if id == "vertical" { "the vertical replay buffer" } else { "canvas \"$id\"'s replay buffer" }
@@ -399,8 +411,11 @@ priv fn configure_with(mut c: Controller, mut out: Outcome, caller: isocast.prot
     if isocast.proto.text(params, "by", "").len() > 80 { fail isocast.proto.invalid("by: maximum 80 characters") }
     if isocast.proto.text(params, "message", "").len() > 500 { fail isocast.proto.invalid("message: maximum 500 characters") }
     let kept_hk = false
+    let patch_missing: Vec<isocast.proto.Problem> = []
     let doc = if full.is_null() {
-        let patched = isocast.proto.setup_patch(c.setup.raw, patch)
+        let miss_cap = if saved { 0u64 } else if apply { 1u64 } else { isocast.proto.MAX_MISSING_REMOVALS }
+        let (patched, miss) = isocast.proto.setup_patch_checked(c.setup.raw, patch, miss_cap)
+        patch_missing = miss
         if patch.get_view("hotkeys") is .Some(v) && v.is_null() {
             with_field(patched, "hotkeys", isocast.proto.object([]))
         } else { patched }
@@ -441,7 +456,8 @@ priv fn configure_with(mut c: Controller, mut out: Outcome, caller: isocast.prot
     }
     if !saved && full.is_null() && !(apply && !problems.is_empty()) {
         let cap = if apply { 1u64 } else { isocast.proto.MAX_MISSING_REMOVALS.saturating_sub(problems.len()) }
-        for miss in isocast.proto.missing_removals_limit(c.setup.raw, patch, cap) { problems.push(miss.clone()) }
+        let take = std.num.min(cap, patch_missing.len())
+        for i in 0..take { problems.push(patch_missing[i].clone()) }
     }
     if apply && !problems.is_empty() { fail isocast.proto.invalid(problems[0].message) }
     if !apply {
@@ -459,13 +475,21 @@ priv fn configure_with(mut c: Controller, mut out: Outcome, caller: isocast.prot
             }
         }
     }
-    let changes = isocast.proto.diff(c.setup, next)
+    let (changes, diff_truncated) = isocast.proto.diff_bounded(c.setup, next)
     let fresh_warns = if saved { [] } else { isocast.proto.warning_messages(isocast.proto.new_warnings(c.setup, next).view_of()) }
-    let rep_notes = replay_edit_notes(c, changes.view_of())
+    let rep_notes = replay_edit_notes(c, next, changes.view_of(), diff_truncated)
+    if diff_truncated { rep_notes.push(isocast.proto.DIFF_SUMMARY_NOTE.clone()) }
     if !apply {
         let all_notes = fresh_warns.clone()
         for rn in rep_notes { all_notes.push(rn.clone()) }
-        let plan = isocast.proto.plan_result_with_notes(next, c.revision, changes, problems, all_notes.view_of())
+        let plan = if caller is .LocalPerson { .. } {
+            isocast.proto.plan_result_with_notes(next, c.revision, changes, problems, all_notes.view_of())
+        } else {
+            // Defer pasted-key substitution until after shared-view redaction
+            // so field paths and URL/CSS delimiters are masked unmodified.
+            out.pasted_keys = isocast.proto.collect_pasted_keys(next.raw)
+            isocast.proto.plan_result_raw(next, c.revision, changes, problems, all_notes.view_of())
+        }
         return if kept_hk { add_hotkeys_note(plan) } else { plan }
     }
     if raw_unnorm is .Some(raw_next) {
