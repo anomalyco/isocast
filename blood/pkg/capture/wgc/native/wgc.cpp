@@ -35,7 +35,7 @@ enum { INVALID = -1, CONFIG = -2, FULL = -3, DISABLED = -4, TICKS = 141120000, D
 
 typedef struct {
     uint32_t width, height, num, den, flags, pid, id_len, name_len, bundle_len, app_len;
-    uint8_t uid[32], name[512], bundle[512], app[256];
+    uint8_t uid[512], name[512], bundle[512], app[256];
 } Device;
 
 typedef struct {
@@ -169,9 +169,131 @@ static uintptr_t parse_id(const BYTE *id, size_t len, bool window) {
     return value;
 }
 
+static bool has_prefix(const BYTE *id, size_t len, const char *prefix) {
+    size_t n = strlen(prefix);
+    return id && len >= n && !memcmp(id, prefix, n);
+}
+
+static bool ascii_ieq(const char *a, size_t alen, const char *b, size_t blen);
+
+struct MonitorLookup {
+    const char *id;
+    size_t len;
+    HMONITOR found;
+};
+
+static BOOL CALLBACK find_monitor_by_name(HMONITOR monitor, HDC, LPRECT, LPARAM arg) {
+    MONITORINFOEXW info = {};
+    info.cbSize = sizeof(info);
+    if (!GetMonitorInfoW(monitor, &info)) return TRUE;
+    char name[128];
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, info.szDevice, -1, name, sizeof(name), nullptr, nullptr);
+    if (bytes <= 1) return TRUE;
+    MonitorLookup *q = reinterpret_cast<MonitorLookup *>(arg);
+    if (ascii_ieq(name, (size_t)(bytes - 1), q->id, q->len)) {
+        q->found = monitor;
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static size_t wide_to_utf8(const WCHAR *src, size_t max_wchars, char *dst, size_t cap) {
+    size_t wlen = 0;
+    while (wlen < max_wchars && src[wlen]) ++wlen;
+    if (!wlen || !cap) return 0;
+    int n = WideCharToMultiByte(CP_UTF8, 0, src, (int)wlen, dst, (int)cap, nullptr, nullptr);
+    return n > 0 && (size_t)n <= cap ? (size_t)n : 0;
+}
+
+struct DisplayConfigTable {
+    DISPLAYCONFIG_PATH_INFO *paths = nullptr;
+    UINT32 path_count = 0;
+    ~DisplayConfigTable() { free(paths); }
+};
+
+static bool query_display_config(DisplayConfigTable *out) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        UINT32 pc = 0, mc = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pc, &mc) != ERROR_SUCCESS) return false;
+        if (!pc || pc > 4096 || mc > 4096) return false;
+        auto *paths = (DISPLAYCONFIG_PATH_INFO *)calloc(pc, sizeof(DISPLAYCONFIG_PATH_INFO));
+        auto *modes = (DISPLAYCONFIG_MODE_INFO *)calloc(mc ? mc : 1, sizeof(DISPLAYCONFIG_MODE_INFO));
+        if (!paths || !modes) { free(paths); free(modes); return false; }
+        LONG rc = QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pc, paths, &mc, modes, nullptr);
+        free(modes);
+        if (rc == ERROR_INSUFFICIENT_BUFFER) { free(paths); continue; }
+        if (rc != ERROR_SUCCESS) { free(paths); return false; }
+        out->paths = paths;
+        out->path_count = pc;
+        return true;
+    }
+    return false;
+}
+
+static bool source_is_mirrored(const DisplayConfigTable &cfg, const DISPLAYCONFIG_PATH_SOURCE_INFO &src) {
+    UINT32 count = 0;
+    for (UINT32 i = 0; i < cfg.path_count; ++i) {
+        const auto &s = cfg.paths[i].sourceInfo;
+        if (s.adapterId.LowPart == src.adapterId.LowPart &&
+            s.adapterId.HighPart == src.adapterId.HighPart &&
+            s.id == src.id && ++count > 1) return true;
+    }
+    return false;
+}
+
+static size_t source_gdi_utf8(const DISPLAYCONFIG_PATH_INFO &path, char *dst, size_t cap) {
+    DISPLAYCONFIG_SOURCE_DEVICE_NAME req = {};
+    req.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+    req.header.size = sizeof(req);
+    req.header.adapterId = path.sourceInfo.adapterId;
+    req.header.id = path.sourceInfo.id;
+    if (DisplayConfigGetDeviceInfo(&req.header) != ERROR_SUCCESS) return 0;
+    return wide_to_utf8(req.viewGdiDeviceName, ARRAYSIZE(req.viewGdiDeviceName), dst, cap);
+}
+
+static bool target_device_info(const DISPLAYCONFIG_PATH_INFO &path, DISPLAYCONFIG_TARGET_DEVICE_NAME *out) {
+    *out = {};
+    out->header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    out->header.size = sizeof(*out);
+    out->header.adapterId = path.targetInfo.adapterId;
+    out->header.id = path.targetInfo.id;
+    return DisplayConfigGetDeviceInfo(&out->header) == ERROR_SUCCESS && out->monitorDevicePath[0] != 0;
+}
+
+static HMONITOR resolve_monitor(const BYTE *id, size_t len) {
+    if (has_prefix(id, len, "monitor:")) {
+        HMONITOR mon = (HMONITOR)parse_id(id, len, false);
+        MONITORINFO info = {};
+        info.cbSize = sizeof(info);
+        return mon && GetMonitorInfoW(mon, &info) ? mon : nullptr;
+    }
+    MonitorLookup q{(const char *)id, len, nullptr};
+    EnumDisplayMonitors(nullptr, nullptr, find_monitor_by_name, (LPARAM)&q);
+    if (q.found) return q.found;
+    // Match Rust 0.0.19 DISPLAYCONFIG monitorDevicePath IDs (case-insensitive, non-mirrored).
+    DisplayConfigTable cfg;
+    if (!query_display_config(&cfg)) return nullptr;
+    for (UINT32 i = 0; i < cfg.path_count; ++i) {
+        if (source_is_mirrored(cfg, cfg.paths[i].sourceInfo)) continue;
+        DISPLAYCONFIG_TARGET_DEVICE_NAME tgt;
+        if (!target_device_info(cfg.paths[i], &tgt)) continue;
+        char dev_path[512];
+        size_t plen = wide_to_utf8(tgt.monitorDevicePath, ARRAYSIZE(tgt.monitorDevicePath), dev_path, sizeof(dev_path));
+        if (!plen || !ascii_ieq(dev_path, plen, (const char *)id, len)) continue;
+        char gdi[128];
+        size_t glen = source_gdi_utf8(cfg.paths[i], gdi, sizeof(gdi));
+        if (!glen) return nullptr;
+        MonitorLookup by_gdi{gdi, glen, nullptr};
+        EnumDisplayMonitors(nullptr, nullptr, find_monitor_by_name, (LPARAM)&by_gdi);
+        return by_gdi.found;
+    }
+    return nullptr;
+}
+
 struct Enumeration {
     Device *rows;
     size_t capacity, count;
+    const DisplayConfigTable *cfg;
     BOOL append(const Device &d) {
         if (count < capacity) rows[count] = d;
         return ++count <= capacity;
@@ -190,10 +312,61 @@ static BOOL CALLBACK monitor_info(HMONITOR monitor, HDC, LPRECT, LPARAM arg) {
     d.flags = (info.dwFlags & MONITORINFOF_PRIMARY) ? 1 : 0;
     DEVMODEW mode = {};
     mode.dmSize = sizeof(mode);
-    d.num = EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
-            mode.dmDisplayFrequency > 1 ? mode.dmDisplayFrequency : 60;
-    identity(d, (uintptr_t)monitor, false, info.szDevice);
-    return reinterpret_cast<Enumeration *>(arg)->append(d);
+    if (EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode)) {
+        // Use physical mode pixels so sizes match WGC's item size without DPI scaling.
+        if (mode.dmPelsWidth && mode.dmPelsHeight) {
+            d.width = mode.dmPelsWidth;
+            d.height = mode.dmPelsHeight;
+        }
+        d.num = mode.dmDisplayFrequency > 1 ? mode.dmDisplayFrequency : 60;
+    } else {
+        d.num = 60;
+    }
+    d.den = 1;
+    Enumeration *e = reinterpret_cast<Enumeration *>(arg);
+    char gdi[128];
+    size_t gdi_len = wide_to_utf8(info.szDevice, ARRAYSIZE(info.szDevice), gdi, sizeof(gdi));
+    // Prefer Rust 0.0.19's stable DISPLAYCONFIG monitorDevicePath (non-mirrored),
+    // falling back to the GDI device name (e.g. \\.\DISPLAY1) for RDP/mirrored displays.
+    if (gdi_len && e->cfg) {
+        for (UINT32 i = 0; i < e->cfg->path_count; ++i) {
+            if (source_is_mirrored(*e->cfg, e->cfg->paths[i].sourceInfo)) continue;
+            char src_gdi[128];
+            size_t slen = source_gdi_utf8(e->cfg->paths[i], src_gdi, sizeof(src_gdi));
+            if (!slen || !ascii_ieq(src_gdi, slen, gdi, gdi_len)) continue;
+            DISPLAYCONFIG_TARGET_DEVICE_NAME tgt;
+            if (target_device_info(e->cfg->paths[i], &tgt)) {
+                size_t plen = wide_to_utf8(tgt.monitorDevicePath, ARRAYSIZE(tgt.monitorDevicePath),
+                                           (char *)d.uid, sizeof(d.uid));
+                if (plen) d.id_len = (UINT)plen;
+                size_t flen = wide_to_utf8(tgt.monitorFriendlyDeviceName,
+                                           ARRAYSIZE(tgt.monitorFriendlyDeviceName),
+                                           (char *)d.name, sizeof(d.name));
+                if (flen) d.name_len = (UINT)flen;
+            }
+            break;
+        }
+    }
+    if (!d.name_len) {
+        DISPLAY_DEVICEW disp = {};
+        disp.cb = sizeof(disp);
+        if (EnumDisplayDevicesW(info.szDevice, 0, &disp, 0) && disp.DeviceString[0]) {
+            d.name_len = (UINT)wide_to_utf8(disp.DeviceString, ARRAYSIZE(disp.DeviceString),
+                                            (char *)d.name, sizeof(d.name));
+        } else if (gdi_len && gdi_len <= sizeof(d.name)) {
+            memcpy(d.name, gdi, gdi_len);
+            d.name_len = (UINT)gdi_len;
+        }
+    }
+    if (!d.id_len) {
+        if (gdi_len && gdi_len <= sizeof(d.uid)) {
+            memcpy(d.uid, gdi, gdi_len);
+            d.id_len = (UINT)gdi_len;
+        } else {
+            identity(d, (uintptr_t)monitor, false, info.szDevice);
+        }
+    }
+    return e->append(d);
 }
 
 static bool capturable(HWND window, RECT *rect) {
@@ -328,7 +501,9 @@ static BOOL CALLBACK window_info(HWND window, LPARAM arg) {
 extern "C" int32_t blood_wgc_list_devices(Device *rows, size_t cap) {
     if (cap && !rows) return CONFIG;
     if (!blood_wgc_permission_status()) return 0;
-    Enumeration e{rows, cap, 0};
+    DisplayConfigTable cfg;
+    bool has_cfg = query_display_config(&cfg);
+    Enumeration e{rows, cap, 0, has_cfg ? &cfg : nullptr};
     EnumDisplayMonitors(nullptr, nullptr, monitor_info, (LPARAM)&e);
     if (e.count <= cap) EnumWindows(window_info, (LPARAM)&e);
     return e.count > cap ? FULL : (int)e.count;
@@ -694,7 +869,7 @@ static HRESULT start(Source *s, uintptr_t id, bool window, bool cursor) {
 
     ComPtr<IGraphicsCaptureSession2> options;
     if (SUCCEEDED(s->session.As(&options))) {
-        hr = options->put_IsCursorCaptureEnabled(cursor);
+        hr = options->put_IsCursorCaptureEnabled(cursor ? TRUE : FALSE);
         if (FAILED(hr)) return hr;
     } else if (!cursor) return E_NOINTERFACE; // Older sessions always draw the pointer.
     ComPtr<IGraphicsCaptureSession3> border;
@@ -738,10 +913,20 @@ extern "C" int32_t blood_wgc_open(const BYTE *id, size_t len, UINT w, UINT h, UI
         !capacity || capacity > DEPTH || window > 1 || cursor > 1 ||
         (!window && excluded_len) || (excluded_len && !excluded) || (expected_owner_len && !expected_owner) ||
         (format != DXGI_FORMAT_B8G8R8A8_UNORM && format != DXGI_FORMAT_R16G16B16A16_FLOAT)) return CONFIG;
-    uintptr_t target = parse_id(id, len, window != 0);
-    if (!target) return CONFIG;
+    if (!id || !len || len > 512 || memchr(id, 0, len)) return CONFIG;
+    uintptr_t target = 0;
+    if (window) {
+        target = parse_id(id, len, true);
+        if (!target) return CONFIG;
+    } else if (has_prefix(id, len, "monitor:")) {
+        if (!parse_id(id, len, false)) return CONFIG;
+    }
     Apartment apartment;
     if (!apartment.valid() || !supported() || !interactive()) return DISABLED;
+    if (!window) {
+        target = (uintptr_t)resolve_monitor(id, len);
+        if (!target) return CONFIG;
+    }
     RECT rect;
     DWORD pid = 0;
     char owner_path[512] = {};

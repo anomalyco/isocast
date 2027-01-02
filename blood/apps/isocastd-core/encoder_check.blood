@@ -1,0 +1,155 @@
+namespace isocastd_core
+
+// Pre-start check for 10-bit HEVC outputs so certainly unsupported machines
+// or settings refuse `start` before preflight or StartRecording creates any
+// directory or take. Batched into one cached-capability query per `start`.
+
+priv fn hevc10_request(source: str, width: u32, height: u32, auto_size: bool, fps: u32, keyint_sec: u32, enc: std.json.Value) -> std.json.Value {
+    let (mode, kbps, max_kbps, quality) = match recording_control(enc, width) {
+        .Cbr { kbps } => ("cbr", kbps, kbps, 70u32),
+        .Vbr { target_kbps, max_kbps } => ("vbr", target_kbps, max_kbps, 70u32),
+        .Quality { q } => ("quality", 6000u32, 0u32, q.to_u32()),
+        .Qvbr { quality, max_kbps } => ("qvbr", max_kbps, max_kbps, quality.to_u32()),
+        _ => ("unsupported", 0u32, 0u32, 0u32),
+    }
+    let keyint = keyint_sec.saturating_mul(fps)
+    isocast.proto.object([
+        ("source", isocast.proto.string(source)),
+        ("codec", isocast.proto.string("hevc")),
+        ("bit_depth", isocast.proto.value(10u32)),
+        ("width", isocast.proto.value(if auto_size { 0u32 } else { width })),
+        ("height", isocast.proto.value(if auto_size { 0u32 } else { height })),
+        ("auto_size", isocast.proto.value(auto_size)),
+        ("fps", isocast.proto.value(fps)),
+        ("keyint", isocast.proto.value(keyint)),
+        ("mode", isocast.proto.string(mode)),
+        ("kbps", isocast.proto.value(kbps)),
+        ("max_kbps", isocast.proto.value(max_kbps)),
+        ("quality", isocast.proto.value(quality)),
+    ])
+}
+
+priv fn hevc10_output_size(setup: isocast.proto.Setup, f: isocast.proto.ManifestFile) -> (u32, u32, bool) {
+    if f.kind == "iso" {
+        for src in setup.sources {
+            if src.id == f.source && src.kind == "text" {
+                // Match text_iso_dimensions: explicit sizes round up to even in
+                // 16..4096; auto-sized text is measured at runtime (also even 16..4096).
+                let row = source_row(setup, src.id)
+                let has_w = isocast.proto.get(row, "width").as_u64().is_some()
+                let has_h = isocast.proto.get(row, "height").as_u64().is_some()
+                if has_w && has_h {
+                    let ew = std.num.clamp(src.width.saturating_add(1u32) & 0xfffeu32, 16u32, 4096u32)
+                    let eh = std.num.clamp(src.height.saturating_add(1u32) & 0xfffeu32, 16u32, 4096u32)
+                    return (ew, eh, false)
+                }
+                return (f.width, f.height, true)
+            }
+        }
+    }
+    (f.width, f.height, false)
+}
+
+priv fn hevc10_key(req: std.json.Value) -> str {
+    let w = isocast.proto.dimension(req, "width", 0)
+    let h = isocast.proto.dimension(req, "height", 0)
+    let auto_sz = if isocast.proto.flag(req, "auto_size", false) { "1" } else { "0" }
+    let fps = isocast.proto.dimension(req, "fps", 0)
+    let ki = isocast.proto.number(req, "keyint", 0)
+    let mode = isocast.proto.text(req, "mode", "")
+    let kbps = isocast.proto.number(req, "kbps", 0)
+    let peak = isocast.proto.number(req, "max_kbps", 0)
+    let q = isocast.proto.number(req, "quality", 0)
+    "$w:$h:$auto_sz:$fps:$ki:$mode:$kbps:$peak:$q"
+}
+
+priv fn hevc10_requests(setup: isocast.proto.Setup, manifest: isocast.proto.Manifest) -> Vec<std.json.Value> {
+    let r = setup.recording
+    let out: Vec<std.json.Value> = []
+    let seen: Vec<str> = []
+    // open_outputs prepares the program encoder even for an ISO-only take.
+    if !r.enabled && r.codec == "hevc" && r.bit_depth == 10 {
+        let req = hevc10_request("program", r.width, r.height, false, setup.canvas.fps, r.keyint_sec, r.encoder)
+        seen.push(hevc10_key(req))
+        out.push(req)
+    }
+    for f in manifest.files {
+        if f.codec != "hevc" || f.bit_depth != 10 { continue }
+        let enc = std.json.Value.Null
+        if f.kind == "iso" {
+            enc = isocast.proto.get(r.iso, "encoder")
+        } else if f.source != "program" {
+            for c in setup.canvases {
+                if f.source == "${c.id}-program" { enc = isocast.proto.get(c.recording, "encoder") }
+            }
+        }
+        let (w, h, auto_sz) = hevc10_output_size(setup, f)
+        let req = match try isocast.control.file_output(r, enc) {
+            .Ok(eff) => hevc10_request(f.source, w, h, auto_sz, f.fps, eff.keyint_sec, eff.encoder),
+            .Err(_) => hevc10_request(f.source, w, h, auto_sz, f.fps, r.keyint_sec, r.encoder),
+        }
+        let key = hevc10_key(req)
+        if seen.contains(key) { continue }
+        seen.push(key)
+        out.push(req)
+    }
+    out
+}
+
+priv fn parse_encoder_check(source: str, raw: str) fails { Fault } {
+    if raw.is_empty() { return }
+    let res = std.json.Value.parse(raw) ?? fail fault("recording $source.encoder.bit_depth: encoder capability check failed")
+    if !res.is_object() { fail fault("recording $source.encoder.bit_depth: encoder capability check failed") }
+    if !isocast.proto.flag(res, "ok", false) {
+        let fallback = "recording $source.encoder.bit_depth: 10-bit HEVC is not supported on this machine; choose 8 or h264"
+        fail fault(isocast.proto.text(res, "error", fallback))
+    }
+}
+
+priv fn check_hevc10_start(setup: isocast.proto.Setup, manifest: isocast.proto.Manifest) needs { Host } fails { Fault } {
+    let reqs = hevc10_requests(setup, manifest)
+    if reqs.is_empty() { return }
+    let first = isocast.proto.text(reqs[0], "source", "program")
+    let batch = isocast.proto.object([("outputs", isocast.proto.array(reqs))])
+    parse_encoder_check(first, Host.os_rpc("encoder_check", batch.encode()))?
+}
+
+test "hevc10 start probe selects, normalizes text ISOs, deduplicates and parses refusals" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"t_odd","kind":"text","text":"hi","width":800,"height":45},{"id":"t_big","kind":"text","text":"hi","width":5000,"height":8},{"id":"t_auto","kind":"text","text":"hi"}],"vertical":{"width":360,"height":640,"fps":30,"recording":{"encoder":{"codec":"hevc","bit_depth":10}}},"recording":{"folder":"C:/takes","program":{"enabled":false,"encoder":{"codec":"hevc","bit_depth":10}},"iso":{"encoder":{"codec":"hevc","bit_depth":10}}}}"#)?
+    let m = isocast.proto.Manifest {
+        session: "s", take_index: 1, folder: "C:/takes/p", setup: "t", started_at: "2027-01-01T00:00:00Z", host_time_ns: 0,
+        files: [
+            isocast.proto.ManifestFile { path: "a.mov", source: "a", kind: "iso", width: 640, height: 360, fps: 30, codec: "hevc", bit_depth: 10 },
+            isocast.proto.ManifestFile { path: "b.mov", source: "b", kind: "iso", width: 640, height: 360, fps: 30, codec: "hevc", bit_depth: 8 },
+            isocast.proto.ManifestFile { path: "c.mov", source: "c", kind: "iso", width: 640, height: 360, fps: 30, codec: "h264", bit_depth: 8 },
+            isocast.proto.ManifestFile { path: "v.mov", source: "vertical-program", kind: "program", width: 360, height: 640, fps: 30, codec: "hevc", bit_depth: 10 },
+            isocast.proto.ManifestFile { path: "t1.mov", source: "t_odd", kind: "iso", width: 800, height: 45, fps: 30, codec: "hevc", bit_depth: 10 },
+            isocast.proto.ManifestFile { path: "t2.mov", source: "t_big", kind: "iso", width: 5000, height: 8, fps: 30, codec: "hevc", bit_depth: 10 },
+            isocast.proto.ManifestFile { path: "t3.mov", source: "t_auto", kind: "iso", width: 640, height: 360, fps: 30, codec: "hevc", bit_depth: 10 },
+        ],
+    }
+    let reqs = hevc10_requests(setup, m)
+    // Disabled program (640x360) + ISO a (640x360) dedup to 1; plus vertical, t_odd, t_big, t_auto.
+    assert reqs.len() == 5
+    assert isocast.proto.text(reqs[0], "source", "") == "program" && isocast.proto.dimension(reqs[0], "width", 0) == 640
+    assert isocast.proto.text(reqs[1], "source", "") == "vertical-program" && isocast.proto.dimension(reqs[1], "width", 0) == 360
+    assert isocast.proto.number(reqs[0], "keyint", 0) == 60
+    assert isocast.proto.dimension(reqs[2], "width", 0) == 800 && isocast.proto.dimension(reqs[2], "height", 0) == 46
+    assert !isocast.proto.flag(reqs[2], "auto_size", true)
+    assert isocast.proto.dimension(reqs[3], "width", 0) == 4096 && isocast.proto.dimension(reqs[3], "height", 0) == 16
+    assert isocast.proto.flag(reqs[4], "auto_size", false)
+
+    let eight = isocast.proto.parse_setup(r#"{"version":1,"canvas":{"width":640,"height":360,"fps":30},"recording":{"folder":"C:/takes","program":{"encoder":{"codec":"hevc","bit_depth":8}}}}"#)?
+    let m8 = isocast.proto.Manifest {
+        session: "s", take_index: 1, folder: "C:/takes/p", setup: "t", started_at: "2027-01-01T00:00:00Z", host_time_ns: 0,
+        files: [isocast.proto.ManifestFile { path: "p.mov", source: "program", kind: "program", width: 640, height: 360, fps: 30, codec: "hevc", bit_depth: 8 }],
+    }
+    assert hevc10_requests(eight, m8).is_empty()
+
+    assert (try parse_encoder_check("program", "")).is_ok()
+    assert (try parse_encoder_check("program", r#"{"ok":true}"#)).is_ok()
+    let denied = try parse_encoder_check("program", r#"{"ok":false,"error":"no Main10"}"#)
+    assert denied is .Err(e) && e.message == "no Main10"
+    assert (try parse_encoder_check("program", "not-json")).is_err()
+    assert (try parse_encoder_check("program", "[]")).is_err()
+}

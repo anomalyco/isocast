@@ -36,6 +36,7 @@ priv struct FilterAssetSlot {
 }
 
 priv struct FilterSourceWatch {
+    is_scene: bool = false,
     source_id: str,
     lut: bool,
     resolved_path: str,
@@ -43,6 +44,7 @@ priv struct FilterSourceWatch {
 }
 
 priv struct FilterOwnerPath {
+    is_scene: bool = false,
     source_id: str,
     filter_idx: u64,
     lut: bool,
@@ -123,13 +125,13 @@ priv fn queue_filter_mask_state(mut bank: PictureBank, id: str, state: u32) {
 priv fn reconcile_filter_notices(mut bank: PictureBank) {
     let mask_sources: Vec<str> = []
     for w in bank.filter_watch {
-        if !w.lut && !mask_sources.contains(w.source_id) { mask_sources.push(w.source_id.clone()) }
+        if !w.is_scene && !w.lut && !mask_sources.contains(w.source_id) { mask_sources.push(w.source_id.clone()) }
     }
     for sid in mask_sources {
         let broken = false
         let waiting = false
         for w in bank.filter_watch {
-            if w.lut || w.source_id != sid { continue }
+            if w.is_scene || w.lut || w.source_id != sid { continue }
             if w.resolved_path.is_empty() || w.over_limit {
                 broken = true
                 break
@@ -156,15 +158,29 @@ priv fn reconcile_filter_notices(mut bank: PictureBank) {
         }
     }
     for w in bank.filter_watch {
-        if !w.lut { continue }
+        let label = if w.is_scene { "scene ${w.source_id}" } else { w.source_id.clone() }
+        if !w.lut {
+            if !w.is_scene { continue }
+            if w.resolved_path.is_empty() {
+                push_picture_warning(mut bank, .Some("$label: image_mask hidden (invalid or unsupported path)"))
+            } else if w.over_limit {
+                push_picture_warning(mut bank, .Some("$label: image_mask hidden (all 32 filter asset slots are in use)"))
+            } else if (bank.filter_slots.find_index { s => !s.path.is_empty() && !s.lut && s.path == w.resolved_path }) is .Some(si) {
+                if bank.filter_slots[si].failed {
+                    let why = if bank.filter_slots[si].fail_reason.is_empty() { "could not open or decode image_mask" } else { bank.filter_slots[si].fail_reason.clone() }
+                    push_picture_warning(mut bank, .Some("$label: image_mask hidden ($why)"))
+                }
+            }
+            continue
+        }
         if w.resolved_path.is_empty() {
-            push_picture_warning(mut bank, .Some("${w.source_id}: LUT skipped (invalid or unsupported LUT path)"))
+            push_picture_warning(mut bank, .Some("$label: LUT skipped (invalid or unsupported LUT path)"))
         } else if w.over_limit {
-            push_picture_warning(mut bank, .Some("${w.source_id}: LUT skipped (all 32 filter asset slots are in use)"))
+            push_picture_warning(mut bank, .Some("$label: LUT skipped (all 32 filter asset slots are in use)"))
         } else if (bank.filter_slots.find_index { s => !s.path.is_empty() && s.lut && s.path == w.resolved_path }) is .Some(si) {
             if bank.filter_slots[si].failed {
                 let why = if bank.filter_slots[si].fail_reason.is_empty() { "could not open or decode LUT" } else { bank.filter_slots[si].fail_reason.clone() }
-                push_picture_warning(mut bank, .Some("${w.source_id}: LUT skipped ($why)"))
+                push_picture_warning(mut bank, .Some("$label: LUT skipped ($why)"))
             }
         }
     }
@@ -207,6 +223,31 @@ priv fn sync_filter_assets(mut bank: PictureBank, b: Bridge, setup: isocast.prot
             }
         }
     }
+    for sc in setup.scenes {
+        let filters = isocast.proto.items(sc.filters)
+        if filters.is_empty() { continue }
+        for fi in 0..filters.len() {
+            let f = filters[fi]
+            if !isocast.proto.flag(f, "enabled", true) { continue }
+            let kind = isocast.proto.text(f, "kind", "")
+            if kind != "image_mask" && kind != "lut" { continue }
+            let lut = kind == "lut"
+            let raw_p = isocast.proto.text(f, "path", "").trim()
+            let resolved = filter_asset_path(raw_p, cfg, lut)
+            watch.push(FilterSourceWatch { is_scene: true, source_id: sc.id.clone(), lut, resolved_path: resolved.clone() })
+            if !resolved.is_empty() {
+                new_owners.push(FilterOwnerPath { is_scene: true, source_id: sc.id.clone(), filter_idx: fi, lut, path: resolved.clone() })
+                if (wanted_unique.find_index { u => u.0 == lut && u.1 == resolved }) is .Some(ui) {
+                    if !raw_p.is_empty() && !wanted_raws[ui].contains(raw_p) { wanted_raws[ui].push(raw_p) }
+                } else {
+                    wanted_unique.push((lut, resolved))
+                    let rlist: Vec<str> = []
+                    if !raw_p.is_empty() { rlist.push(raw_p) }
+                    wanted_raws.push(move rlist)
+                }
+            }
+        }
+    }
 
     // Identify LUT replacements where an existing LUT changed path from old_path -> new_path
     // and old_path is about to retire. Only LUTs keep a previous fallback while decoding;
@@ -214,7 +255,7 @@ priv fn sync_filter_assets(mut bank: PictureBank, b: Bridge, setup: isocast.prot
     let replace_from: Vec<(bool, str, str)> = []
     for no in new_owners {
         for prev in bank.filter_owners {
-            if no.lut && prev.source_id == no.source_id && prev.filter_idx == no.filter_idx &&
+            if no.lut && prev.is_scene == no.is_scene && prev.source_id == no.source_id && prev.filter_idx == no.filter_idx &&
                 prev.lut == no.lut && prev.path != no.path &&
                 !wanted_unique.contains((prev.lut, prev.path.clone())) {
                 replace_from.push((no.lut, no.path.clone(), prev.path.clone()))
@@ -417,11 +458,12 @@ priv fn report_filter_masks(b: Bridge, mut bank: PictureBank) needs { reactor.Re
     }
 }
 
-/// True if any enabled `image_mask` or `lut` filter on a source in `ids` is still
-/// decoding on `picture_worker` (so snapshots wait up to `r.settle`).
-priv fn filter_assets_pending(bank: PictureBank, ids: std.BTreeSet<str>) -> bool {
+/// True if any enabled `image_mask` or `lut` filter on a source in `source_ids`
+/// or a scene in `scene_ids` is still decoding on `picture_worker`.
+priv fn filter_assets_pending_all(bank: PictureBank, source_ids: std.BTreeSet<str>, scene_ids: std.BTreeSet<str>) -> bool {
     for w in bank.filter_watch {
-        if !ids.contains(w.source_id) || w.resolved_path.is_empty() || w.over_limit { continue }
+        let wanted = if w.is_scene { scene_ids.contains(w.source_id) } else { source_ids.contains(w.source_id) }
+        if !wanted || w.resolved_path.is_empty() || w.over_limit { continue }
         if (bank.filter_slots.find_index { s => !s.path.is_empty() && s.lut == w.lut && s.path == w.resolved_path }) is .Some(si) {
             if bank.filter_slots[si].in_flight || bank.filter_slots[si].needs_send { return true }
         }
@@ -434,6 +476,19 @@ priv fn sources_have_filter_assets(setup: isocast.proto.Setup, ids: std.BTreeSet
     for src in setup.sources {
         if !ids.contains(src.id) || !source_enabled(setup, src.id) { continue }
         for f in isocast.proto.items(src.filters) {
+            if !isocast.proto.flag(f, "enabled", true) { continue }
+            let kind = isocast.proto.text(f, "kind", "")
+            if kind == "image_mask" || kind == "lut" { return true }
+        }
+    }
+    false
+}
+
+/// True if any scene in `ids` has an enabled `image_mask` or `lut` filter.
+priv fn scenes_have_filter_assets(setup: isocast.proto.Setup, ids: std.BTreeSet<str>) -> bool {
+    for sc in setup.scenes {
+        if !ids.contains(sc.id) { continue }
+        for f in isocast.proto.items(sc.filters) {
             if !isocast.proto.flag(f, "enabled", true) { continue }
             let kind = isocast.proto.text(f, "kind", "")
             if kind == "image_mask" || kind == "lut" { return true }

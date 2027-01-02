@@ -10,7 +10,8 @@ priv struct Uplink {
     payloads: Vec<Payload> = [], serial: u64 = 0, stats: isocast.control.StreamStats = isocast.control.StreamStats {},
     vod: bool = false, main_audio: Vec<Waiting> = [], clean_audio: Vec<Waiting> = [],
     first: Option<i64> = .None, pending: Vec<Waiting> = [],
-    audio_origin: Option<i64> = .None, aud: i64 = -1, vid: i64 = -1, last_ms: i64 = -1, last_vid_ms: i64 = -1, idr: u64 = 0, tls_version: str = "", failed: bool = false,
+    audio_origin: Option<i64> = .None, audio_gen: u64 = 0, archive_gen: u64 = 0, audio_ended: bool = false,
+    aud: i64 = -1, vid: i64 = -1, last_ms: i64 = -1, last_vid_ms: i64 = -1, idr: u64 = 0, tls_version: str = "", failed: bool = false,
 }
 
 priv fn client_tls(host: str) -> tlsx.ClientConfig
@@ -118,10 +119,46 @@ priv fn release_ready(mut u: Uplink, flush: bool, frame_ticks: i64) {
     }
 }
 
+priv fn uplink_accepts_audio(u: Uplink) -> bool {
+    !u.failed && !u.audio_ended && u.first.is_some() && u.close_by == 0 && u.publisher.state() is .Live
+}
+
+priv fn record_route_audio_drops(mut d: Publish, stream_drops: u64, archive_drops: u64) {
+    if d.done || !d.live || (d.stop && d.up.is_none()) { return }
+    let add = stream_drops.saturating_add(if d.vod { archive_drops } else { 0u64 })
+    if add == 0 { return }
+    if d.up.take() is .Some(u) {
+        if uplink_accepts_audio(u) {
+            u.stats.audio_dropouts = u.stats.audio_dropouts.saturating_add(add)
+            d.stats.audio_dropouts = d.stats.audio_dropouts.saturating_add(add)
+        }
+        d.up = .Some(u)
+    } else if d.srt_out is .Some(o) && !o.reset && o.origin.is_some() {
+        d.stats.audio_dropouts = d.stats.audio_dropouts.saturating_add(add)
+    }
+}
+
+// Once a draining route sees a newer AAC generation, its own stream's encoder
+// has already flushed and reset for a later route; ignore the foreign packets
+// instead of splicing them in or counting them as dropouts.
+priv fn accept_audio_gen(mut u: Uplink, p: Sample) -> bool {
+    let gen = p.slot
+    if !p.audio || gen == 0 || u.first.is_none() { return true }
+    let seen = if p.archive { u.archive_gen } else { u.audio_gen }
+    if seen == 0 {
+        if p.archive { u.archive_gen = gen } else { u.audio_gen = gen }
+        return true
+    }
+    if gen == seen { return true }
+    if u.drain_by != 0 { u.audio_ended = true; return false }
+    true
+}
+
 priv fn enqueue(mut u: Uplink, p: Sample, move bytes: Vec<u8>) {
     if u.failed { return }
     if !p.audio || !u.vod { enqueue_one(mut u, p, move bytes); return }
-    if u.first.is_none() { return }
+    if u.first.is_none() || !(u.publisher.state() is .Live) { return }
+    if u.audio_ended || !accept_audio_gen(mut u, p) { return }
     let row = Waiting { stamp: p.pts, item: p, data: bytes }
     if p.archive { u.clean_audio.push(row) } else { u.main_audio.push(row) }
     if u.clean_audio.len() > 32 || u.main_audio.len() > 32 { u.failed = true; return }
@@ -134,19 +171,27 @@ priv fn enqueue(mut u: Uplink, p: Sample, move bytes: Vec<u8>) {
 }
 
 priv fn enqueue_one(mut u: Uplink, p: Sample, move bytes: Vec<u8>) {
-    if bytes.is_empty() || !(u.publisher.state() is .Live) { return }
+    if !(u.publisher.state() is .Live) { return }
     if u.first.is_none() {
-        if p.audio || !p.key { return }
+        if p.audio || !p.key || bytes.is_empty() { return }
         u.first = .Some(p.pts)
+    }
+    if p.audio && (u.audio_ended || !accept_audio_gen(mut u, p)) { return }
+    if bytes.is_empty() {
+        if p.audio { u.stats.audio_dropouts += 1 }
+        return
     }
     let stamp = p.pts-(u.first ?? 0)
     if p.audio {
         // The AAC encoder's first output precedes its source by the priming delay.
         if u.audio_origin.is_none() { u.audio_origin = .Some(p.pts) }
         stamp = p.pts-(u.audio_origin ?? 0)
-        u.aud = stamp
-    } else { u.vid = stamp }
-    if stamp < 0 { return }
+    }
+    if stamp < 0 {
+        if p.audio && u.drain_by == 0 { u.stats.audio_dropouts += 1 }
+        return
+    }
+    if p.audio { u.aud = stamp } else { u.vid = stamp }
     u.pending.push(Waiting { stamp, item: p, data: bytes })
     // Pop the video keyframe first when it shares time zero with AAC.
     u.pending.sort_by_key { row => -2*row.stamp - (if row.item.audio { 1i64 } else { 0i64 }) }
@@ -759,6 +804,7 @@ priv fn fanout(mut s: Server, p: Sample, bytes: [u8]) needs { Host } {
         }
         if d.up.take() is .Some(u) {
             if u.close_by == 0 {
+                if d.stop && u.drain_by == 0 { u.drain_by = now + 400000 }
                 u.publisher.on_tick(now)
                 enqueue(mut u, p, bytes.to_vec())
             }
@@ -838,7 +884,7 @@ priv fn finish_publish(mut io: reactor.Loop, mut u: Uplink, mut tls: Vec<tlsx.Co
     if u.drain_by == 0 { u.drain_by = micros()+400000 }
     if u.close_by == 0 {
         let aac = mediatime.TICKS_PER_SEC.to_i64()*1024/48000
-        if !u.failed && u.vid >= 0 && u.aud >= 0 && u.aud+aac+aac/2 < u.vid+frame_ticks && micros() < u.drain_by {
+        if !u.failed && !u.audio_ended && u.vid >= 0 && u.aud >= 0 && u.aud+aac+aac/2 < u.vid+frame_ticks && micros() < u.drain_by {
             return false
         }
         release_ready(mut u, true, frame_ticks)
@@ -1020,5 +1066,178 @@ test "privacy cut keeps drained RTMP and retires plaintext and TLS backlog" {
         let .Some(u) = d.up else { assert false; return }
         assert d.epoch == 2 && u.queue.is_empty() && u.pending.is_empty()
         assert u.failed == (u.fd != 1)
+    }
+}
+
+test "enqueue_one counts empty or backwards stream audio packets as audio dropouts once live" {
+    let cfg = rtmp.Config { video_config: [1], width: 320, height: 180, fps: 30.0, kbps: 600,
+        main: rtmp.Track { config: [17, 144] } }
+    let .Some(endpoint) = rtmp.parse_url("rtmp://127.0.0.1/live") else { assert false; return }
+    let .Some(publisher) = rtmp.Publisher.new(move endpoint, move cfg, rtmp.Options {}) else { assert false; return }
+    let u = Uplink { fd: 1, publisher, queue: ipc.Outbox.new(128)? }
+    // Drive the RTMP publisher into Live state using a simulated handshake & publish start.
+    assert u.publisher.start(1000, [0u8; 1528], b"e2e")
+    let c01: Vec<u8> = [3u8]
+    for _ in 0u64..1536 { c01.push(0u8) }
+    assert u.publisher.on_recv(c01)
+    assert u.publisher.on_recv([0u8; 1536])
+    let conn_body: Vec<u8> = []
+    conn_body.push(2); conn_body.push_u16_be(7); conn_body.push_bytes(b"_result")
+    conn_body.push(0); conn_body.push_u64_be(0x3ff0000000000000u64)
+    conn_body.push(5); conn_body.push(5)
+    let conn_msg: Vec<u8> = [3u8, 0, 0, 0, 0, 0, conn_body.len().to_u8(), 20, 0, 0, 0, 0]
+    conn_msg.push_bytes(conn_body)
+    assert u.publisher.on_recv(conn_msg)
+    let cs_body: Vec<u8> = []
+    cs_body.push(2); cs_body.push_u16_be(7); cs_body.push_bytes(b"_result")
+    cs_body.push(0); cs_body.push_u64_be(0x4010000000000000u64)
+    cs_body.push(5); cs_body.push(0); cs_body.push_u64_be(0x3ff0000000000000u64)
+    let cs_msg: Vec<u8> = [3u8, 0, 0, 0, 0, 0, cs_body.len().to_u8(), 20, 0, 0, 0, 0]
+    cs_msg.push_bytes(cs_body)
+    assert u.publisher.on_recv(cs_msg)
+    let st_body: Vec<u8> = []
+    st_body.push(2); st_body.push_u16_be(8); st_body.push_bytes(b"onStatus")
+    st_body.push(0); st_body.push_u64_be(0u64); st_body.push(5); st_body.push(3)
+    st_body.push_u16_be(4); st_body.push_bytes(b"code")
+    st_body.push(2); st_body.push_u16_be(23); st_body.push_bytes(b"NetStream.Publish.Start")
+    st_body.push(0); st_body.push(0); st_body.push(9)
+    let st_msg: Vec<u8> = [4u8, 0, 0, 0, 0, 0, st_body.len().to_u8(), 20, 1, 0, 0, 0]
+    st_msg.push_bytes(st_body)
+    assert u.publisher.on_recv(st_msg)
+    assert u.publisher.state() is .Live
+
+    // Pre-start audio before the first keyframe is ignored without counting a dropout.
+    let a0 = Sample { token: frame.Token.new(2, 0, 1), len: 0, pts: 0, epoch: 1, key: true, config: false, audio: true, output: 0 }
+    enqueue_one(mut u, a0, [])
+    assert u.stats.audio_dropouts == 0 && u.first.is_none()
+
+    // First video keyframe establishes time zero; empty audio and backwards-PTS audio count as dropouts.
+    let v0 = Sample { token: frame.Token.new(1, 0, 1), len: 3, pts: 1000000, epoch: 1, key: true, config: false, audio: false, output: 0 }
+    enqueue_one(mut u, v0, [1, 2, 3])
+    assert u.first == .Some(1000000) && u.stats.audio_dropouts == 0
+
+    let a1 = Sample { token: frame.Token.new(2, 1, 1), len: 2, pts: 5000000, epoch: 1, key: true, config: false, audio: true, output: 0 }
+    enqueue_one(mut u, a1, [9, 9])
+    assert u.stats.audio_dropouts == 0 && u.audio_origin == .Some(5000000)
+
+    let a_empty = Sample { token: frame.Token.new(2, 2, 1), len: 2, pts: 8010560, epoch: 1, key: true, config: false, audio: true, output: 0 }
+    enqueue_one(mut u, a_empty, [])
+    assert u.stats.audio_dropouts == 1
+
+    let a_back = Sample { token: frame.Token.new(2, 3, 1), len: 2, pts: 1000000, epoch: 1, key: true, config: false, audio: true, output: 0 }
+    enqueue_one(mut u, a_back, [9, 9])
+    assert u.stats.audio_dropouts == 2
+
+    // Empty video does not increment audio_dropouts or dropped_frames here.
+    let v_empty = Sample { token: frame.Token.new(1, 1, 1), len: 3, pts: 5704000, epoch: 1, key: false, config: false, audio: false, output: 0 }
+    enqueue_one(mut u, v_empty, [])
+    assert u.stats.audio_dropouts == 2 && u.stats.dropped_frames == 0
+
+    // Latch AAC generation 1, then enter stop drain (u.drain_by != 0).
+    let a_g1 = Sample { slot: 1, token: frame.Token.new(2, 4, 1), len: 2, pts: 8010560, epoch: 1, key: true, config: false, audio: true, output: 0 }
+    enqueue(mut u, a_g1, [9, 9])
+    assert u.audio_gen == 1 && u.stats.audio_dropouts == 2
+    u.drain_by = 999999999
+    // Untagged backwards-PTS audio during drain is ignored without counting a dropout.
+    let a_drain_back = Sample { token: frame.Token.new(2, 5, 1), len: 2, pts: 1000, epoch: 1, key: true, config: false, audio: true, output: 0 }
+    enqueue_one(mut u, a_drain_back, [9, 9])
+    assert u.stats.audio_dropouts == 2 && !u.audio_ended
+    // Newer AAC generation (quick start of another route after air reset) is ignored
+    // during drain even when stamp >= 0, marks audio_ended, and counts no dropout.
+    let pending_before = u.pending.len()
+    let a_g2 = Sample { slot: 2, token: frame.Token.new(2, 6, 1), len: 2, pts: 5000000, epoch: 1, key: true, config: false, audio: true, output: 0 }
+    enqueue(mut u, a_g2, [9, 9])
+    assert u.audio_ended && u.stats.audio_dropouts == 2 && u.pending.len() == pending_before
+    assert !uplink_accepts_audio(u)
+}
+
+test "wire audio drops are charged only to routes actively accepting audio" {
+    let setup = isocast.proto.from_setup(isocast.proto.parse_json(r#"{"stream":{"server":"rtmp://127.0.0.1/live"}}"#)?)?
+    let cfg = rtmp.Config { video_config: [1], width: 320, height: 180, fps: 30.0, kbps: 600,
+        main: rtmp.Track { config: [17, 144] } }
+    let .Some(endpoint) = rtmp.parse_url("rtmp://127.0.0.1/live") else { assert false; return }
+    let .Some(publisher) = rtmp.Publisher.new(move endpoint, move cfg, rtmp.Options {}) else { assert false; return }
+    let u = Uplink { fd: 1, publisher, queue: ipc.Outbox.new(128)? }
+    assert u.publisher.start(1000, [0u8; 1528], b"e2e")
+    let c01: Vec<u8> = [3u8]
+    for _ in 0u64..1536 { c01.push(0u8) }
+    assert u.publisher.on_recv(c01) && u.publisher.on_recv([0u8; 1536])
+    let cb: Vec<u8> = []
+    cb.push(2); cb.push_u16_be(7); cb.push_bytes(b"_result")
+    cb.push(0); cb.push_u64_be(0x3ff0000000000000u64); cb.push(5); cb.push(5)
+    let cm: Vec<u8> = [3u8, 0, 0, 0, 0, 0, cb.len().to_u8(), 20, 0, 0, 0, 0]
+    cm.push_bytes(cb)
+    assert u.publisher.on_recv(cm)
+    let sb: Vec<u8> = []
+    sb.push(2); sb.push_u16_be(7); sb.push_bytes(b"_result")
+    sb.push(0); sb.push_u64_be(0x4010000000000000u64); sb.push(5); sb.push(0); sb.push_u64_be(0x3ff0000000000000u64)
+    let sm: Vec<u8> = [3u8, 0, 0, 0, 0, 0, sb.len().to_u8(), 20, 0, 0, 0, 0]
+    sm.push_bytes(sb)
+    assert u.publisher.on_recv(sm)
+    let pb: Vec<u8> = []
+    pb.push(2); pb.push_u16_be(8); pb.push_bytes(b"onStatus")
+    pb.push(0); pb.push_u64_be(0u64); pb.push(5); pb.push(3)
+    pb.push_u16_be(4); pb.push_bytes(b"code")
+    pb.push(2); pb.push_u16_be(23); pb.push_bytes(b"NetStream.Publish.Start")
+    pb.push(0); pb.push(0); pb.push(9)
+    let pm: Vec<u8> = [4u8, 0, 0, 0, 0, 0, pb.len().to_u8(), 20, 1, 0, 0, 0]
+    pm.push_bytes(pb)
+    assert u.publisher.on_recv(pm) && u.publisher.state() is .Live
+
+    // RTMP route: live before first keyframe -> not charged.
+    assert !uplink_accepts_audio(u)
+    let d = Publish { id: "main", canvas: "main", track: 0, spec: setup.stream.clone(),
+        key: secrets.Secret.new([]), vod: false, up: .Some(u), start: 0, live: true }
+    defer d.key.wipe()
+    record_route_audio_drops(mut d, 3, 2)
+    assert d.stats.audio_dropouts == 0
+
+    // After first keyframe -> charged stream_drops (and archive_drops only when vod).
+    if d.up.take() is .Some(up) { up.first = .Some(0); d.up = .Some(up) }
+    record_route_audio_drops(mut d, 3, 2)
+    assert d.stats.audio_dropouts == 3
+    d.vod = true
+    record_route_audio_drops(mut d, 1, 2)
+    assert d.stats.audio_dropouts == 6
+    if d.up is .Some(up) { assert up.stats.audio_dropouts == 6 } else { assert false }
+
+    // Stopping after close_by is set (including teardown wait) -> not charged.
+    d.stop = true
+    if d.up.take() is .Some(up) { up.close_by = 12345; d.up = .Some(up) }
+    record_route_audio_drops(mut d, 5, 5)
+    assert d.stats.audio_dropouts == 6
+
+    // Route with neither uplink nor SRT output -> not charged.
+    let bare = Publish { id: "bare", canvas: "main", track: 0, spec: setup.stream.clone(),
+        key: secrets.Secret.new([]), vod: false, start: 0, live: true }
+    defer bare.key.wipe()
+    record_route_audio_drops(mut bare, 4, 0)
+    assert bare.stats.audio_dropouts == 0
+
+    // SRT route: before origin, active, reset, and stopping.
+    provide { Host.Disabled } {
+        let url = validated_srt("srt://127.0.0.1:9000")?
+        let session = srt_session(url)?
+        let mux = mpegts.Muxer.new(.{ pcr_pid: 256, streams: [.{ pid: 256, codec: .H264 }, .{ pid: 257, codec: .Aac }] })?
+        let pipe = SrtPipe { fd: 9, url, session }
+        let out = SrtOutput { pipe, mux, prefix: [], hevc: false }
+        let sd = Publish { id: "srt", canvas: "main", track: 0, spec: setup.stream.clone(),
+            key: secrets.Secret.new([]), vod: false, srt_out: .Some(out), start: 0, live: true }
+        defer {
+            sd.key.wipe()
+            if sd.srt_out.take() is .Some(o) { o.pipe.url.wipe() }
+        }
+        record_route_audio_drops(mut sd, 2, 0)
+        assert sd.stats.audio_dropouts == 0
+        if sd.srt_out.take() is .Some(o) { o.origin = .Some(0); sd.srt_out = .Some(o) }
+        record_route_audio_drops(mut sd, 2, 0)
+        assert sd.stats.audio_dropouts == 2
+        if sd.srt_out.take() is .Some(o) { o.reset = true; sd.srt_out = .Some(o) }
+        record_route_audio_drops(mut sd, 2, 0)
+        assert sd.stats.audio_dropouts == 2
+        if sd.srt_out.take() is .Some(o) { o.reset = false; sd.srt_out = .Some(o) }
+        sd.stop = true
+        record_route_audio_drops(mut sd, 2, 0)
+        assert sd.stats.audio_dropouts == 2
     }
 }

@@ -46,6 +46,7 @@ priv struct Server {
     held: Vec<str> = [], hotkeys: GlobalHotkeysState = GlobalHotkeysState {}, book: Book, cfg: Settings, ctl: isocast.control.Controller, clients: Vec<Client> = [], demand: Demand = Demand {},
     splitting: Option<(u64, str)> = .None,
     stinger_probed: std.BTreeMap<str, i64> = std.BTreeMap.new<str, i64>(), stinger_rev: u64 = 0,
+    mutes: MuteTimeline = MuteTimeline {},
     low_space: bool = false, index_bytes: u64 = 0, committed: u64 = 0, starting: Option<(u64, str)> = .None,
     starting_split: bool = false, starting_setup: bool = false,
     pinned: bool = false, exit: bool = false, metrics: Metrics = Metrics {}, header: Vec<u8> = [],
@@ -136,6 +137,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
     for effect in out.effects {
         match effect {
             .SaveSetupAtomic { json, .. } => {
+                record_mute_state(mut s)
                 persist_setup(mut s, json)
                 setup_failed = s.setup_retry != 0
                 let _ = Host.os_rpc("sync_vst3", json)
@@ -356,6 +358,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
     sync_target_views(mut s)
     sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
     apply_hotkey_holds(mut s)
+    record_mute_state(mut s)
     sync_missing_filter_warnings(mut s)
     program_watch(mut s, false, false)
     mic_watch(mut s, false)
@@ -806,6 +809,7 @@ priv fn validate_start(mut s: Server, req: isocast.proto.Request, caller: isocas
                 if prores && !f.path.ends_with(".mov") { fail fault("recording ${f.source}.encoder.container: use mov for ProRes") }
                 if f.fps != preview.setup.canvas.fps { fail fault("recording.iso: use the canvas frame rate") }
             }
+            if s.cfg.os == "windows" { check_hevc10_start(preview.setup, manifest)? }
             let dir = std.path.parent_in(std.path.host_flavor(), manifest.folder) ?? fail fault("invalid recording folder")
             if manifest.folder.len() > 960 { fail fault("recording folder too long") }
             let seconds = isocast.proto.get(req.params, "seconds").as_f64() ?? 0.0
@@ -1186,6 +1190,7 @@ priv fn dispatch_request(
         output_spec_with(s.ctl.setup, s.ctl.snapshot.devices)
     } else { std.json.Value.Null }
     if req.method == "devices" && dispatch_devices(mut s, id, req, !(caller is .LocalPerson { .. } | .LocalMcp { .. })) { return .Handled { replied: true } }
+    if !hotkey && req.method == "vst3_list" && dispatch_vst3_list(mut s, id, caller, req) { return .Handled { replied: true } }
     if req.method == "init_setup" { refresh_inventory_if_stale(mut s) }
     let tick = command_tick(mut s, req.method)
     let imported: Vec<SrtSecret> = []
@@ -1466,6 +1471,7 @@ priv fn dispatch_request(
     if (try handle_for(mut s, id, req.method, out, person, chose_folder)) is .Err(e) {
         let .Some(before) = checkpoint else { fail e.clone() }
         s.ctl = before
+        record_mute_state(mut s)
         if !same_binding_grants(s.binding_grants.view_of(), before_grants.view_of()) {
             s.binding_grants = before_grants
             save_binding_grants(mut s)

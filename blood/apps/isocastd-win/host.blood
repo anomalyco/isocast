@@ -67,7 +67,9 @@ priv shareable extern service Native {
     fn vst_init() = "iso_vst_init"
     fn vst_env(which: u32, mut out: [u8]) -> i64 = "iso_vst_env"
     fn vst_cache_get(mut out: [u8]) -> u64 = "iso_vst_cache_get"
-    fn vst_cache_set(data: [u8]) = "iso_vst_cache_set"
+    fn vst_cache_set(data: [u8]) -> bool = "iso_vst_cache_set"
+    fn vst_scan_cancel(cancel: bool) = "iso_vst_scan_cancel"
+    fn vst_scan_cancelled() -> bool = "iso_vst_scan_cancelled"
     fn vst_exe_trusted(path: [u8]) -> bool = "iso_vst_exe_trusted"
     fn vst_resolve(path: [u8], mut out: [u8]) -> u64 = "iso_vst_resolve"
     fn vst3_pipe_endpoints(hosting: bool, mut ctrl: [u8], mut audio: [u8], mut clen: u64, mut alen: u64) -> bool = "iso_vst3_pipe_endpoints"
@@ -89,11 +91,176 @@ priv shareable extern service Native {
     fn vst3_ctl_close_all() = "iso_vst3_ctl_close_all"
     fn vst3_ctl_test_pair(mut peer: i32) -> i32 = "iso_vst3_ctl_test_pair"
     fn vst3_audio_step(id: u32, bus: u32, epoch: u64, at: u64, cfg: [u8], mut block: [f32], side: [f32]) -> i32 = "iso_vst3_audio_step"
+    fn vst3_audio_retire(id: u32, bus: u32) = "iso_vst3_audio_retire"
+    fn vst3_audio_latched(id: u32, bus: u32) -> bool = "iso_vst3_audio_latched"
+    fn vst3_audio_demand(bus: u32, mask: u32) = "iso_vst3_audio_demand"
     fn vst3_audio_close(bus: u32) = "iso_vst3_audio_close"
     fn vst3_audio_wait() = "iso_vst3_audio_wait"
 }
 
-priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, capture.mf.Sys, capture.wgc.Sys, capture.dxgi.Sys, audiograph.wasapi.Sys, codec.mf.Sys, codec.openh264.Sys } {
+@derive(Copy)
+priv struct Hevc10Caps { hevc: bool, ten_bit: bool, p010: bool }
+
+priv fn pack_hevc10_caps(c: Hevc10Caps) -> u32 {
+    1u32 | (if c.hevc { 2u32 } else { 0u32 }) | (if c.ten_bit { 4u32 } else { 0u32 }) | (if c.p010 { 8u32 } else { 0u32 })
+}
+
+priv fn unpack_hevc10_caps(bits: u32) -> Hevc10Caps {
+    Hevc10Caps { hevc: (bits & 2) != 0, ten_bit: (bits & 4) != 0, p010: (bits & 8) != 0 }
+}
+
+priv fn encoder_reply(ok: bool, error: str) -> str {
+    if ok { return isocast.proto.object([("ok", isocast.proto.value(true))]).encode() }
+    isocast.proto.object([("ok", isocast.proto.value(false)), ("error", isocast.proto.string(error))]).encode()
+}
+
+priv fn check_encoder_item(args: std.json.Value) -> Option<str> {
+    let source = isocast.proto.text(args, "source", "program")
+    let auto_size = isocast.proto.flag(args, "auto_size", false)
+    let width = isocast.proto.dimension(args, "width", 0)
+    let height = isocast.proto.dimension(args, "height", 0)
+    let fps = isocast.proto.dimension(args, "fps", 0)
+    let keyint64 = isocast.proto.number(args, "keyint", 0)
+    if (!auto_size && (width == 0 || height == 0 || width > 8192 || height > 8192 || ((width | height) & 1) != 0)) ||
+       fps == 0 || keyint64 == 0 || keyint64 > 0xffff_ffff {
+        return .Some("recording $source.encoder: 10-bit HEVC requires even dimensions in 2..8192 and positive fps and keyint_sec")
+    }
+    let mode = isocast.proto.text(args, "mode", "quality")
+    // Use number(), not dimension() (which zeroes values above 65535, e.g. 4K60 80000 kbps).
+    let kbps64 = isocast.proto.number(args, "kbps", 6000)
+    let max64 = isocast.proto.number(args, "max_kbps", kbps64)
+    let q = isocast.proto.number(args, "quality", 70)
+    if mode == "quality" {
+        if q > 100 { return .Some("recording $source.encoder.quality: expected 0..100") }
+    } else if mode == "cbr" || mode == "vbr" {
+        if kbps64 == 0 || kbps64 > 4_294_967 || max64 > 4_294_967 || (mode == "vbr" && kbps64 > max64) {
+            return .Some("recording $source.encoder.bitrate_kbps: expected 1..4294967 with max_bitrate_kbps >= bitrate_kbps")
+        }
+    } else {
+        return .Some("recording $source.encoder.rate_control: Media Foundation 10-bit HEVC supports quality, cbr or vbr")
+    }
+    .None
+}
+
+priv fn check_encoder_caps(source: str, caps: Hevc10Caps) -> str {
+    if !caps.hevc {
+        return encoder_reply(false, "recording $source.encoder.codec: no Media Foundation HEVC encoder is available on this machine; choose h264")
+    }
+    if !caps.ten_bit {
+        return encoder_reply(false, "recording $source.encoder.bit_depth: no Media Foundation HEVC Main10 (10-bit P010) encoder is available on this machine; choose 8 or h264")
+    }
+    if !caps.p010 {
+        return encoder_reply(false, "recording $source.encoder.bit_depth: D3D11 adapter does not support 10-bit P010 output; valid option: 8")
+    }
+    encoder_reply(true, "")
+}
+
+// Cached capabilities only: never opens an encoder session (avoiding session-cap
+// false refusals) and never creates a D3D11 device per `start`.
+priv fn load_hevc10_caps(cache: Atomic<u32>) -> Hevc10Caps needs { std.sys.Fs, compositor.d3d11.Sys, codec.mf.Sys } {
+    let cached = cache.load(.Acquire)
+    if (cached & 1) != 0 { return unpack_hevc10_caps(cached) }
+    let (hevc, ten_bit, hw_p010) = provide { codec.mf.Live } {
+        match try codec.VideoEncoder.capabilities() {
+            .Ok(c) => (c.video.contains(.Hevc), c.ten_bit, c.zero_copy.contains(.P010)),
+            .Err(_) => (false, false, false),
+        }
+    }
+    let p010 = true
+    let cacheable = true
+    // Hardware Main10 already verified native DXGI_FORMAT_P010 SRV/RTV in mf.c.
+    // Only query D3D11 once for a software Main10 MFT; refuse only when confirmed false.
+    if hevc && ten_bit && !hw_p010 {
+        match provide { compositor.d3d11.Live } { try compositor.Compositor.capabilities() } {
+            .Ok(c) => { p010 = c.supports_p010 },
+            .Err(_) => { cacheable = false },
+        }
+    }
+    let caps = Hevc10Caps { hevc, ten_bit: hevc && ten_bit, p010 }
+    if cacheable { cache.store(pack_hevc10_caps(caps), .Release) }
+    caps
+}
+
+priv fn check_encoder(params: str, cache: Atomic<u32>) -> str needs { std.sys.Fs, compositor.d3d11.Sys, codec.mf.Sys } {
+    let doc = std.json.Value.parse(params) ?? .Null
+    let items = isocast.proto.items(isocast.proto.get(doc, "outputs"))
+    let first = ""
+    for row in items {
+        if isocast.proto.text(row, "codec", "") != "hevc" || isocast.proto.dimension(row, "bit_depth", 8) != 10 { continue }
+        if check_encoder_item(row) is .Some(err) { return encoder_reply(false, err) }
+        if first.is_empty() { first = isocast.proto.text(row, "source", "program") }
+    }
+    if first.is_empty() { return encoder_reply(true, "") }
+    check_encoder_caps(first, load_hevc10_caps(cache))
+}
+
+priv fn vcam_unavailable_reason(flags: u32) -> str {
+    if flags != 0 { return "DirectShow registration found. This engine cannot verify or publish to the signed camera components." }
+    "This build lacks the signed 32-bit and 64-bit Isocast Camera components required for DirectShow."
+}
+
+priv fn vcam_rpc_reply(method: str, flags: u32) -> str {
+    let reason = vcam_unavailable_reason(flags)
+    if method == "virtual_camera_start" {
+        return isocast.proto.object([
+            ("code", isocast.proto.value(isocast.proto.WRONG_STATE)),
+            ("message", isocast.proto.string(reason)),
+        ]).encode()
+    }
+    isocast.proto.object([
+        ("state", isocast.proto.string("stopped")),
+        ("transport", isocast.proto.string("unsupported")),
+        ("frames_sent", isocast.proto.value(0u64)),
+        ("frames_dropped", isocast.proto.value(0u64)),
+        ("installable", isocast.proto.value(false)),
+        ("removable", isocast.proto.value(false)),
+        ("unavailable_reason", isocast.proto.string(reason)),
+    ]).encode()
+}
+
+test "check_encoder uses cached capabilities and validates batched 10-bit HEVC outputs" {
+    assert isocast.proto.flag(std.json.Value.parse(check_encoder_caps("program", Hevc10Caps { hevc: true, ten_bit: true, p010: true }))?, "ok", false)
+    assert isocast.proto.text(std.json.Value.parse(check_encoder_caps("program", Hevc10Caps { hevc: false, ten_bit: false, p010: true }))?, "error", "").contains("encoder.codec")
+    assert isocast.proto.text(std.json.Value.parse(check_encoder_caps("program", Hevc10Caps { hevc: true, ten_bit: false, p010: true }))?, "error", "").contains("Main10")
+    assert isocast.proto.text(std.json.Value.parse(check_encoder_caps("program", Hevc10Caps { hevc: true, ten_bit: true, p010: false }))?, "error", "").contains("D3D11")
+
+    // Virtual camera refuses start with WRONG_STATE and reports Rust's status shape.
+    let vs = std.json.Value.parse(vcam_rpc_reply("virtual_camera_status", 0))?
+    assert isocast.proto.text(vs, "state", "") == "stopped" && isocast.proto.text(vs, "transport", "") == "unsupported"
+    assert isocast.proto.get(vs, "mapping").is_null() && isocast.proto.get(vs, "directshow_registered").is_null()
+    assert isocast.proto.text(vs, "unavailable_reason", "").contains("signed 32-bit and 64-bit")
+    let vr = std.json.Value.parse(vcam_rpc_reply("virtual_camera_start", 0))?
+    assert isocast.proto.get(vr, "code").as_i64() == .Some(isocast.proto.WRONG_STATE)
+    assert isocast.proto.text(vr, "message", "") == isocast.proto.text(vs, "unavailable_reason", "")
+    let vr_reg = std.json.Value.parse(vcam_rpc_reply("virtual_camera_start", 3))?
+    assert isocast.proto.get(vr_reg, "code").as_i64() == .Some(isocast.proto.WRONG_STATE)
+    assert isocast.proto.text(vr_reg, "message", "").contains("DirectShow registration found")
+
+    provide { std.sys.MemFs, compositor.d3d11.Sys, codec.mf.Sys } {
+        let ready_cache = Atomic.new(pack_hevc10_caps(Hevc10Caps { hevc: true, ten_bit: true, p010: true }))
+        let ok_batch = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"program","codec":"hevc","bit_depth":10,"width":3840,"height":2160,"fps":60,"keyint":120,"mode":"vbr","kbps":80000,"max_kbps":120000},{"source":"title","codec":"hevc","bit_depth":10,"width":0,"height":0,"auto_size":true,"fps":60,"keyint":120,"mode":"quality","quality":70}]}"#, ready_cache))?
+        assert isocast.proto.flag(ok_batch, "ok", false)
+
+        let cache = Atomic.new(0u32)
+        let h264 = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"program","codec":"h264","bit_depth":8}]}"#, cache))?
+        assert isocast.proto.flag(h264, "ok", false) && cache.load(.Acquire) == 0
+        let odd = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"program","codec":"hevc","bit_depth":10,"width":641,"height":360,"fps":30,"keyint":60}]}"#, cache))?
+        assert !isocast.proto.flag(odd, "ok", true) && isocast.proto.text(odd, "error", "").contains("even dimensions")
+        let qvbr = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"cam","codec":"hevc","bit_depth":10,"width":640,"height":360,"fps":30,"keyint":60,"mode":"qvbr","kbps":6000,"max_kbps":6000,"quality":70}]}"#, cache))?
+        assert !isocast.proto.flag(qvbr, "ok", true) && isocast.proto.text(qvbr, "error", "").contains("recording cam.encoder.rate_control")
+        let zero_ki = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"program","codec":"hevc","bit_depth":10,"width":640,"height":360,"fps":30,"keyint":0}]}"#, cache))?
+        assert !isocast.proto.flag(zero_ki, "ok", true) && isocast.proto.text(zero_ki, "error", "").contains("keyint_sec")
+        let res = std.json.Value.parse(check_encoder(r#"{"outputs":[{"source":"program","codec":"hevc","bit_depth":10,"width":640,"height":360,"fps":30,"keyint":60,"mode":"quality","quality":70}]}"#, cache))?
+        assert (cache.load(.Acquire) & 1) != 0
+        if !codec.mf.hevc10_available() {
+            assert !isocast.proto.flag(res, "ok", true)
+            assert isocast.proto.text(res, "error", "").contains("recording program.encoder.")
+        }
+    }
+}
+
+priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, compositor.d3d11.Sys, capture.mf.Sys, capture.wgc.Sys, audiograph.wasapi.Sys, codec.mf.Sys, codec.openh264.Sys } {
+    let hevc10_cache: Atomic<u32> = Atomic.new(0u32)
     fn inventory(cameras: bool, sound: bool, screens: bool) -> std.json.Value {
         let video: Vec<capture.DeviceInfo> = []
         if cameras {
@@ -102,10 +269,6 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
         }
         if screens {
             let rows = provide { capture.wgc.Live } { capture.Capture.list_devices() ?? [] }
-            for d in rows { if d.kind is .Window { video.push(d.clone()) } }
-        }
-        if screens {
-            let rows = provide { capture.dxgi.Live } { capture.Capture.list_devices() ?? [] }
             for d in rows { video.push(d.clone()) }
         }
         let devices = if sound { provide { audiograph.wasapi.Live } { audiograph.AudioIo.list_devices() ?? [] } } else { [] }
@@ -126,13 +289,18 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
             vst3_reconcile_hosts(params)
             return ""
         }
+        if method == "vst3_list_cancel" {
+            Native.vst_scan_cancel(true)
+            return ""
+        }
         if method.starts_with("vst3_") {
             return vst3_rpc_call(method, params).encode()
         }
         if method == "os_close" {
             Native.vst3_audio_wait()
             Native.vst3_ctl_close_all()
-            Native.vst_cache_set([])
+            let _ = Native.vst_cache_set([])
+            Native.vst_scan_cancel(false)
             let empty = [0u8; 8]
             let _ = Native.hotkeys_rpc("hotkeys_shutdown", "{}", mut empty)
             return ""
@@ -153,6 +321,10 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
                     if caps.video.contains(.Hevc) {
                         if is_hw { hw.push("Media Foundation (HEVC)") } else { sw.push("Media Foundation (HEVC software)") }
                     }
+                    if caps.ten_bit {
+                        if caps.zero_copy.contains(.P010) { hw.push("Media Foundation (HEVC Main10)") }
+                        else { sw.push("Media Foundation (HEVC Main10 software)") }
+                    }
                     if caps.video.contains(.Av1) {
                         if is_hw { hw.push("Media Foundation (AV1)") } else { sw.push("Media Foundation (AV1 software)") }
                     }
@@ -168,6 +340,7 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
             ]))
             return out.encode()
         }
+        if method == "encoder_check" { return check_encoder(params, hevc10_cache) }
         if method == "process_usage" {
             let buf = [0u8; 4096]
             let n = Native.os_info(method, mut buf)
@@ -175,30 +348,8 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
         }
         if method == "permissions" || method == "request_permissions" { return std.json.encode(Native.os_probe(0)) }
         if method == "virtual_camera_status" || method == "virtual_camera_start" || method == "virtual_camera_stop" {
-            let args = std.json.Value.parse(params) ?? .Null
             if method == "virtual_camera_stop" { Native.camera_stop() }
-            if method == "virtual_camera_start" {
-                if !isocast.proto.flag(args, "local", false) {
-                    return "{\"code\":-32000,\"message\":\"Start the camera from a local connection.\"}"
-                }
-                if !Native.camera_start(isocast.proto.number(args, "generation", 0), isocast.proto.dimension(args, "width", 0),
-                    isocast.proto.dimension(args, "height", 0), isocast.proto.dimension(args, "fps", 0)) {
-                    return "{\"code\":-32000,\"message\":\"Cannot create the NV12 camera mapping. Check the frame size and rate.\"}"
-                }
-            }
-            let sent = 0u64
-            let dropped = 0u64
-            let generation = Native.camera_status(mut sent, mut dropped)
-            let flags = Native.os_probe(1)
-            let info = isocast.proto.object([
-                ("transport", isocast.proto.string("shm-win")), ("state", isocast.proto.string(if generation == 0 { "stopped" } else { "running" })),
-                ("frames_sent", isocast.proto.value(sent)), ("frames_dropped", isocast.proto.value(dropped)),
-                ("directshow_registered", isocast.proto.value(flags == 3)),
-                ("mapping", isocast.proto.string(if generation == 0 { "" } else { "Local\\isocast-vcam-${Native.pid()}-$generation" })),
-                ("unavailable_reason", isocast.proto.string(if flags == 3 { "DirectShow registration found; filter compatibility is unverified." }
-                    else { "The DirectShow camera is not registered for both architectures. Only the shared-memory publisher is available." })),
-            ])
-            return info.encode()
+            return vcam_rpc_reply(method, Native.os_probe(1))
         }
         if method != "open_permission_settings" { return "" }
         let permission = isocast.proto.text(std.json.Value.parse(params) ?? .Null, "permission", "")
@@ -223,6 +374,9 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
     fn vst_pcm(id: u32, bus: u32, epoch: u64, at: u64, config: [u8], mut block: [f32], side: [f32]) -> bool {
         vst3_pcm(id, bus, epoch, at, config, mut block, side)
     }
+    fn vst_retire(id: u32, bus: u32) { Native.vst3_audio_retire(id, bus) }
+    fn vst_latched(id: u32, bus: u32) -> bool { Native.vst3_audio_latched(id, bus) }
+    fn vst_demand(bus: u32, mask: u32) { Native.vst3_audio_demand(bus, mask) }
     fn vst_close(bus: u32) { Native.vst3_audio_close(bus) }
     fn filters_close() { Native.vst3_audio_close(VST3_BUSES) }
     // No isolated plugin launcher; never copy or execute a guest.
