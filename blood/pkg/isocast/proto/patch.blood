@@ -559,54 +559,218 @@ priv fn diff_row_key(field: str, row: std.json.Value) -> str {
     else { "" }
 }
 
-priv fn uniquely_keyed(field: str, rows: [std.json.Value]) -> bool {
+/// Maximum number of detailed entries returned by `diff` before collapsing to
+/// a bounded top-level summary.
+pub const MAX_DIFF_CHANGES: u64 = 100000
+/// Maximum estimated encoded JSON bytes of `diff` output before collapsing to
+/// a bounded top-level summary (16 MiB).
+pub const MAX_DIFF_BYTES: u64 = 16777216
+/// Note added to replies when `diff_bounded` collapses a diff to a summary.
+pub const DIFF_SUMMARY_NOTE: str = "changes summarized: full diff exceeds limit"
+/// Distinct placeholders used for omitted sides of a summarized diff entry so
+/// consumers never treat a replacement as a no-op.
+pub const DIFF_OMITTED_BEFORE: str = "[previous value omitted: diff exceeds limit]"
+pub const DIFF_OMITTED_AFTER: str = "[new value omitted: diff exceeds limit]"
+priv const MAX_DIFF_SUMMARY_ENTRIES: u64 = 512
+priv const MAX_DIFF_SUMMARY_PATH: u64 = 64
+
+priv struct DiffSeg { text: str, bracket: bool }
+priv struct DiffState { out: Vec<Difference>, segs: Vec<DiffSeg>, bytes: u64, truncated: bool }
+
+priv fn uniquely_keyed(field: str, rows: buf<std.json.Value>) -> bool {
     let seen = std.BTreeSet.new<str>()
-    for row in rows {
-        let k = diff_row_key(field, row)
+    for i in 0..rows.len() {
+        let k = diff_row_key(field, rows.get(i))
         if k.is_empty() || !seen.insert(k) { return false }
     }
     true
 }
 
-priv fn changed(mut out: Vec<Difference>, path: str, field: str, a: std.json.Value, b: std.json.Value) {
-    if a == b { return }
+priv fn diff_val_len(v: std.json.Value, mut total: u64, limit: u64, depth: u64) -> bool {
+    if depth > 128 || total > limit { return false }
+    match v {
+        .Null => { total = total.saturating_add(4) },
+        .Bool { value } => { total = total.saturating_add(if value { 4 } else { 5 }) },
+        .Number { value } => { total = total.saturating_add(value.text.len()) },
+        .Str { value } => { total = total.saturating_add(std.json.str_encoded_len(value)) },
+        .List { items } => {
+            total = total.saturating_add(2)
+            if total > limit { return false }
+            for i in 0..items.len() {
+                if i > 0 { total = total.saturating_add(1) }
+                if total > limit { return false }
+                if !diff_val_len(items.get(i), mut total, limit, depth + 1) { return false }
+            }
+        },
+        .Object { keys, values } => {
+            total = total.saturating_add(2)
+            if total > limit { return false }
+            for i in 0..keys.len() {
+                if i > 0 { total = total.saturating_add(1) }
+                total = total.saturating_add(std.json.str_encoded_len(keys.get(i))).saturating_add(1)
+                if total > limit { return false }
+                if !diff_val_len(values.get(i), mut total, limit, depth + 1) { return false }
+            }
+        },
+    }
+    total <= limit
+}
+
+priv fn render_diff_path(segs: [DiffSeg]) -> str {
+    let out = ""
+    for i in 0..segs.len() {
+        let s = segs[i]
+        if s.bracket {
+            out.push("[")
+            out.push(s.text)
+            out.push("]")
+        } else {
+            if !out.is_empty() { out.push(".") }
+            out.push(s.text)
+        }
+    }
+    out
+}
+
+priv fn changed_step(mut st: DiffState, seg: str, bracket: bool, path_enc: u64,
+    field: str, a: std.json.Value, b: std.json.Value, depth: u64) {
+    let inner = std.json.str_encoded_len(seg).saturating_sub(2)
+    let sep = if bracket { 2u64 } else if path_enc == 2 { 0u64 } else { 1u64 }
+    let next_enc = path_enc.saturating_add(sep).saturating_add(inner)
+    let pushed = next_enc <= MAX_DIFF_BYTES
+    if pushed { st.segs.push(DiffSeg { text: seg.clone(), bracket }) }
+    changed_in(mut st, next_enc, field, a, b, depth + 1)
+    if pushed { let _ = st.segs.pop() ?? DiffSeg { text: "", bracket: false } }
+}
+
+priv fn changed_in(mut st: DiffState, path_enc: u64, field: str,
+    a: std.json.Value, b: std.json.Value, depth: u64) {
+    if st.truncated || a == b { return }
+    if depth > 128 { st.truncated = true; return }
     if a is .Object { keys, values } && b is .Object { keys: right, values: vals } {
         for i in 0..keys.len() {
+            if st.truncated { return }
             let k = keys.get(i)
-            let name = if path.is_empty() { k.clone() } else { "$path.$k" }
-            changed(mut out, name, k, values.get(i), get(b, k))
+            let av = values.get(i)
+            if b.get_view(k) is .Some(bv) {
+                if av != bv { changed_step(mut st, k, false, path_enc, k, av, bv, depth) }
+            } else if !av.is_null() {
+                changed_step(mut st, k, false, path_enc, k, av, .Null, depth)
+            }
         }
         for i in 0..right.len() {
+            if st.truncated { return }
             let k = right.get(i)
-            if a.get_view(k).is_none() {
-                let name = if path.is_empty() { k.clone() } else { "$path.$k" }
-                changed(mut out, name, k, .Null, vals.get(i))
+            let bv = vals.get(i)
+            if !bv.is_null() && a.get_view(k).is_none() {
+                changed_step(mut st, k, false, path_enc, k, .Null, bv, depth)
             }
         }
         return
     }
-    if is_diff_keyed_field(field) && a.is_array() && b.is_array() && a.len() == b.len() {
-        let left = items(a)
-        let right = items(b)
+    if is_diff_keyed_field(field) && a is .List { items: left } && b is .List { items: right } && left.len() == right.len() {
         let same = uniquely_keyed(field, left) && (for i in 0..left.len() {
-            if diff_row_key(field, left[i]) != diff_row_key(field, right[i]) { break false }
+            if diff_row_key(field, left.get(i)) != diff_row_key(field, right.get(i)) { break false }
         } else { true })
         if same {
             for i in 0..left.len() {
-                let id = diff_row_key(field, left[i])
-                changed(mut out, "$path[$id]", "", left[i], right[i])
+                if st.truncated { return }
+                let lv = left.get(i)
+                let rv = right.get(i)
+                if lv != rv {
+                    let id = diff_row_key(field, lv)
+                    changed_step(mut st, id, true, path_enc, "", lv, rv, depth)
+                }
             }
             return
         }
     }
+    // Check count and encoded byte budget before rendering the path or cloning values.
+    if st.out.len() >= MAX_DIFF_CHANGES { st.truncated = true; return }
+    let next_bytes = st.bytes.saturating_add(48).saturating_add(path_enc)
+    if next_bytes > MAX_DIFF_BYTES ||
+        !diff_val_len(a, mut next_bytes, MAX_DIFF_BYTES, 0) ||
+        !diff_val_len(b, mut next_bytes, MAX_DIFF_BYTES, 0) {
+        st.truncated = true
+        return
+    }
+    st.bytes = next_bytes
     let op = if a.is_null() { "add" } else if b.is_null() { "remove" } else { "change" }
-    out.push(Difference { path: path.clone(), op, from: a.clone(), to: b.clone() })
+    st.out.push(Difference { path: render_diff_path(st.segs.view_of()), op, from: a.clone(), to: b.clone() })
+}
+
+// Emit only complete, short identifier-like top-level names; never truncate an
+// arbitrary key into a prefix that could bypass downstream masking.
+priv fn summary_path(k: str) -> str {
+    if k.is_empty() || k.len() > MAX_DIFF_SUMMARY_PATH { return "setup" }
+    let first = k.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') {
+        return "setup"
+    }
+    let ident = std.bytes.of_str(k).all { b =>
+        (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+    }
+    if ident { k.clone() } else { "setup" }
+}
+
+priv fn push_summary_diff(mut out: Vec<Difference>, mut seen: std.BTreeSet<str>, k: str, op: str) {
+    let path = summary_path(k)
+    let eff_op = if path == "setup" && k != "setup" { "change" } else { op }
+    if !seen.insert(path.clone()) {
+        if path == "setup" && (out.find_index { r => r.path == "setup" }) is .Some(idx) {
+            out[idx] = Difference { path: "setup", op: "change",
+                from: string(DIFF_OMITTED_BEFORE), to: string(DIFF_OMITTED_AFTER) }
+        }
+        return
+    }
+    let from = if eff_op == "add" { std.json.Value.Null } else { string(DIFF_OMITTED_BEFORE) }
+    let to = if eff_op == "remove" { std.json.Value.Null } else { string(DIFF_OMITTED_AFTER) }
+    out.push(Difference { path, op: eff_op.clone(), from, to })
+}
+
+priv fn summarize_diff(a: std.json.Value, b: std.json.Value) -> Vec<Difference> {
+    let out: Vec<Difference> = []
+    let seen = std.BTreeSet.new<str>()
+    if a is .Object { keys, values } && b is .Object { keys: right, values: vals } {
+        for i in 0..keys.len() {
+            if out.len() >= MAX_DIFF_SUMMARY_ENTRIES { break }
+            let k = keys.get(i)
+            let av = values.get(i)
+            if b.get_view(k) is .Some(bv) {
+                if av == bv { continue }
+                let op = if av.is_null() { "add" } else if bv.is_null() { "remove" } else { "change" }
+                push_summary_diff(mut out, mut seen, k, op)
+            } else if !av.is_null() {
+                push_summary_diff(mut out, mut seen, k, "remove")
+            }
+        }
+        for i in 0..right.len() {
+            if out.len() >= MAX_DIFF_SUMMARY_ENTRIES { break }
+            let k = right.get(i)
+            let bv = vals.get(i)
+            if !bv.is_null() && a.get_view(k).is_none() {
+                push_summary_diff(mut out, mut seen, k, "add")
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(Difference { path: "setup", op: "change",
+            from: string(DIFF_OMITTED_BEFORE), to: string(DIFF_OMITTED_AFTER) })
+    }
+    out
+}
+
+/// Compute the differences between `a` and `b`, collapsing to a bounded
+/// top-level summary (and returning `true`) when count or byte limits are hit.
+pub fn diff_bounded(a: Setup, b: Setup) -> (Vec<Difference>, bool) {
+    let st = DiffState { out: [], segs: [], bytes: 0, truncated: false }
+    changed_in(mut st, 2u64, "", a.raw, b.raw, 0)
+    if st.truncated { return (summarize_diff(a.raw, b.raw), true) }
+    (st.out, false)
 }
 
 pub fn diff(a: Setup, b: Setup) -> Vec<Difference> {
-    let changes: Vec<Difference> = []
-    changed(mut changes, "", "", a.raw, b.raw)
-    changes
+    diff_bounded(a, b).0
 }
 
 test "setup_patch matches Rust change.rs for every keyed list, merge_absent, kind change and missing_removals" {
@@ -744,4 +908,91 @@ test "setup_patch_checked indexes duplicates, rekeys, kind changes and nested gr
     let nested = object([("scenes", array([object([("id", string("p")), ("items", array(rows))])]))])
     let (ndoc, nmiss) = setup_patch_checked(object([]), nested, MAX_MISSING_REMOVALS)
     assert nmiss.is_empty() && items(get(ndoc, "scenes")).len() == 1
+}
+
+test "diff_bounded collapses oversized path and entry-count diffs to a bounded summary" {
+    let k1 = "q".repeat(1024)
+    let groups_full = std.json.object()
+    let groups_empty = std.json.object()
+    for g in 0..5 {
+        let leaves = std.json.object()
+        for i in 0..180 { leaves.push("v$i", .Bool { value: true }) }
+        groups_full.push("g$g", leaves.finish())
+        groups_empty.push("g$g", object([]))
+    }
+    let full_tree = groups_full.finish()
+    let empty_tree = groups_empty.finish()
+    for _ in 0..20 {
+        full_tree = object([(k1.clone(), full_tree)])
+        empty_tree = object([(k1.clone(), empty_tree)])
+    }
+    let long_key = "z".repeat(400)
+    let url_key = "https://privateusername:${"P".repeat(256)}@origin"
+    let ok_key = "k".repeat(64)
+    let over_key = "k".repeat(65)
+    let a = from_setup(object([
+        ("name", string("same")),
+        ("scenes", array([object([("id", string("s")), ("extra", full_tree)])])),
+        ("setup", .Bool { value: true }),
+        ("", .Bool { value: false }),
+        ("[", .Bool { value: false }),
+        (long_key, .Bool { value: false }),
+        (url_key, .Bool { value: true }),
+        (ok_key.clone(), .Bool { value: false }),
+        (over_key, .Bool { value: false }),
+    ]))?
+    let b = from_setup(object([
+        ("name", string("same")),
+        ("scenes", array([object([("id", string("s")), ("extra", empty_tree)])])),
+        ("", .Bool { value: true }),
+        ("[", .Bool { value: true }),
+        (ok_key.clone(), .Bool { value: true }),
+    ]))?
+    let (sum, trunc) = diff_bounded(a, b)
+    let sum_enc = std.json.encode(sum)
+    assert trunc && sum.len() == 3
+    assert sum[0].path == "scenes" && sum[0].op == "change"
+    assert sum[0].from == string(DIFF_OMITTED_BEFORE) && sum[0].to == string(DIFF_OMITTED_AFTER) && sum[0].from != sum[0].to
+    // Literal removed `setup` colliding with mapped keys stays a replacement.
+    assert sum[1].path == "setup" && sum[1].op == "change"
+    assert sum[1].from == string(DIFF_OMITTED_BEFORE) && sum[1].to == string(DIFF_OMITTED_AFTER)
+    assert sum[2].path == ok_key
+    assert !sum_enc.contains("privateusername") && !sum_enc.contains("PPPP") && !sum_enc.contains("zzzz")
+    assert !diff(a, b).is_empty()
+    assert std.json.encode(sum).len() < 2048
+
+    // 9,000 ordinary rows stay detailed; > 100,000 rows collapse on the count cap.
+    let ok_full = std.json.object()
+    let ok_empty = std.json.object()
+    for g in 0..45 {
+        let row = std.json.object()
+        for j in 0..200 { row.push("v$j", .Bool { value: true }) }
+        ok_full.push("g$g", row.finish())
+        ok_empty.push("g$g", object([]))
+    }
+    let (ok_diff, ok_trunc) = diff_bounded(from_setup(object([("extra", ok_full.finish())]))?, from_setup(object([("extra", ok_empty.finish())]))?)
+    assert !ok_trunc && ok_diff.len() == 9000
+
+    let g_full = std.json.object()
+    let g_empty = std.json.object()
+    for g in 0..500 {
+        let row = std.json.object()
+        for j in 0..201 { row.push("v$j", .Bool { value: true }) }
+        g_full.push("g$g", row.finish())
+        g_empty.push("g$g", object([]))
+    }
+    let (csum, ctrunc) = diff_bounded(from_setup(object([("extra", g_full.finish())]))?, from_setup(object([("extra", g_empty.finish())]))?)
+    assert ctrunc && csum.len() == 1 && csum[0].path == "extra"
+
+    // Detailed paths stay byte-identical for empty keys (no leading dot).
+    let ea = from_setup(object([("", object([("leaf", .Bool { value: false })])), ("a", object([("", .Bool { value: false })]))]))?
+    let eb = from_setup(object([("", object([("leaf", .Bool { value: true })])), ("a", object([("", .Bool { value: true })]))]))?
+    let (ed, et) = diff_bounded(ea, eb)
+    assert !et && ed.len() == 2 && ed[0].path == "leaf" && ed[1].path == "a."
+
+    // Equal objects with reordered keys produce no changes.
+    let r1 = object([("x", value(1u64)), ("y", value(2u64))])
+    let r2 = object([("y", value(2u64)), ("x", value(1u64))])
+    let (rsum, rtrunc) = diff_bounded(from_setup(r1)?, from_setup(r2)?)
+    assert !rtrunc && rsum.is_empty()
 }

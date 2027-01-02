@@ -1,0 +1,752 @@
+namespace redact
+
+// Precompiled multi-pattern matcher for exact and ASCII case-insensitive secret
+// seeds. Short seeds (4..=64 bytes) live in a compact CSR Aho-Corasick
+// automaton so scan cost is O(|text|) regardless of seed count. Longer seeds
+// (>64 bytes) are probed by a 32-byte distinguishing anchor in a second
+// automaton and verified in place, switching a repeatedly triggered seed to
+// linear-time KMP and failing closed if total verification work hits a cap.
+
+priv const AC_SHORT_MAX: u64 = 64
+priv const AC_ANCHOR_LEN: u64 = 32
+priv const AC_NONE: u32 = 0xffff_ffffu32
+priv const MAX_LONG_VERIFY_WORK: u64 = 4 * 1024 * 1024
+
+priv struct AcBuilder {
+    first: Vec<u32>,
+    sib: Vec<u32>,
+    byte: Vec<u8>,
+    max_len: Vec<u32>,
+    out_head: Vec<u32>,
+    out_idx: Vec<u32>,
+    out_next: Vec<u32>,
+    is_probe: bool,
+}
+
+priv fn ac_builder_new(is_probe: bool) -> AcBuilder {
+    AcBuilder {
+        first: [AC_NONE],
+        sib: [AC_NONE],
+        byte: [0u8],
+        max_len: [0u32],
+        out_head: [AC_NONE],
+        out_idx: [],
+        out_next: [],
+        is_probe,
+    }
+}
+
+priv fn ac_builder_insert(mut b: AcBuilder, pat: str, off: u64, len: u64, pat_idx: u32) {
+    let u = 0u64
+    for k in 0..len {
+        let ch = pat.byte(off + k)
+        let cur = b.first[u]
+        let found = AC_NONE
+        while cur != AC_NONE {
+            if b.byte[cur.to_u64()] == ch {
+                found = cur
+                break
+            }
+            cur = b.sib[cur.to_u64()]
+        }
+        if found == AC_NONE {
+            let id = b.first.len().to_u32()
+            b.first.push(AC_NONE)
+            b.sib.push(b.first[u])
+            b.byte.push(ch)
+            b.max_len.push(0u32)
+            b.out_head.push(AC_NONE)
+            b.first[u] = id
+            u = id.to_u64()
+        } else {
+            u = found.to_u64()
+        }
+    }
+    if b.is_probe {
+        let entry = b.out_idx.len().to_u32()
+        b.out_idx.push(pat_idx)
+        b.out_next.push(b.out_head[u])
+        b.out_head[u] = entry
+    } else {
+        let l32 = len.to_u32()
+        if l32 > b.max_len[u] { b.max_len[u] = l32 }
+    }
+}
+
+priv struct ByteAc {
+    active: bool = false,
+    root: Vec<u32> = [],
+    edge_start: Vec<u32> = [],
+    edge_byte: Vec<u8> = [],
+    edge_to: Vec<u32> = [],
+    link: Vec<u32> = [],
+    max_len: Vec<u32> = [],
+    out_head: Vec<u32> = [],
+    out_idx: Vec<u32> = [],
+    out_next: Vec<u32> = [],
+}
+
+priv fn ac_find_child(edge_start: Vec<u32>, edge_byte: Vec<u8>, edge_to: Vec<u32>, u: u32, ch: u8) -> u32 {
+    let ui = u.to_u64()
+    let lo = edge_start[ui].to_u64()
+    let hi = edge_start[ui + 1].to_u64()
+    if lo == hi { return 0u32 }
+    if hi - lo <= 4 {
+        for k in lo..hi {
+            if edge_byte[k] == ch { return edge_to[k] }
+        }
+        return 0u32
+    }
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mb = edge_byte[mid]
+        if mb == ch { return edge_to[mid] }
+        if mb < ch { lo = mid + 1 } else { hi = mid }
+    }
+    0u32
+}
+
+priv fn ac_builder_finish(mut b: AcBuilder) -> ByteAc {
+    let n = b.first.len()
+    if n <= 1 {
+        b.byte.zeroize()
+        return ByteAc {}
+    }
+    let root = Vec.filled<u32>(256, 0u32)
+    let edge_start = Vec.with_capacity<u32>(n + 1)
+    let edge_byte = Vec.with_capacity_u8(n - 1)
+    let edge_to = Vec.with_capacity<u32>(n - 1)
+    for u in 0..n {
+        let start = edge_byte.len()
+        edge_start.push(start.to_u32())
+        let cur = b.first[u]
+        while cur != AC_NONE {
+            let ch = b.byte[cur.to_u64()]
+            edge_byte.push(ch)
+            edge_to.push(cur)
+            // Keep each node's outgoing edges sorted for bounded binary search.
+            let p = edge_byte.len() - 1
+            while p > start && edge_byte[p - 1] > edge_byte[p] {
+                let tb = edge_byte[p - 1]
+                edge_byte[p - 1] = edge_byte[p]
+                edge_byte[p] = tb
+                let tt = edge_to[p - 1]
+                edge_to[p - 1] = edge_to[p]
+                edge_to[p] = tt
+                p -= 1
+            }
+            cur = b.sib[cur.to_u64()]
+        }
+        if u == 0 {
+            for e in start..edge_byte.len() {
+                root[edge_byte[e].to_u64()] = edge_to[e]
+            }
+        }
+    }
+    edge_start.push(edge_byte.len().to_u32())
+    b.byte.zeroize()
+
+    let link = Vec.filled<u32>(n, 0u32)
+    let queue = Vec.with_capacity<u32>(n)
+    let r_end = edge_start[1].to_u64()
+    for e in 0..r_end { queue.push(edge_to[e]) }
+    let head = 0u64
+    let max_len = std.mem.replace(mut b.max_len, [])
+    while head < queue.len() {
+        let u = queue[head].to_u64()
+        head += 1
+        let lo = edge_start[u].to_u64()
+        let hi = edge_start[u + 1].to_u64()
+        for e in lo..hi {
+            let ch = edge_byte[e]
+            let v = edge_to[e]
+            let f = link[u]
+            while f != 0u32 && ac_find_child(edge_start, edge_byte, edge_to, f, ch) == 0u32 {
+                f = link[f.to_u64()]
+            }
+            let target = if f == 0u32 {
+                root[ch.to_u64()]
+            } else {
+                ac_find_child(edge_start, edge_byte, edge_to, f, ch)
+            }
+            link[v.to_u64()] = target
+            if !b.is_probe && max_len[target.to_u64()] > max_len[v.to_u64()] {
+                max_len[v.to_u64()] = max_len[target.to_u64()]
+            }
+            queue.push(v)
+        }
+    }
+    let out_head = if b.is_probe { std.mem.replace(mut b.out_head, []) } else { [] }
+    let out_idx = if b.is_probe { std.mem.replace(mut b.out_idx, []) } else { [] }
+    let out_next = if b.is_probe { std.mem.replace(mut b.out_next, []) } else { [] }
+    if b.is_probe { max_len.clear() }
+    ByteAc {
+        active: true, root, edge_start, edge_byte, edge_to, link,
+        max_len, out_head, out_idx, out_next,
+    }
+}
+
+priv fn ac_step(ac: ByteAc, state: u32, ch: u8) -> u32 {
+    let st = state
+    while st != 0u32 {
+        let nx = ac_find_child(ac.edge_start, ac.edge_byte, ac.edge_to, st, ch)
+        if nx != 0u32 { return nx }
+        st = ac.link[st.to_u64()]
+    }
+    ac.root[ch.to_u64()]
+}
+
+priv fn ac_wipe(mut ac: ByteAc) {
+    ac.edge_byte.zeroize()
+    for i in 0..ac.root.len() { ac.root[i] = 0u32 }
+    ac.root.clear()
+    ac.edge_start.clear()
+    ac.edge_to.clear()
+    ac.link.clear()
+    ac.max_len.clear()
+    ac.out_head.clear()
+    ac.out_idx.clear()
+    ac.out_next.clear()
+    ac.active = false
+}
+
+priv fn lcp_bytes(a: str, b: str) -> u64 {
+    let lim = std.num.min(a.len(), b.len())
+    let i = 0u64
+    while i < lim && a.byte(i) == b.byte(i) { i += 1 }
+    i
+}
+
+priv fn window_transitions(s: str, off: u64) -> u64 {
+    let count = 0u64
+    for k in 1..AC_ANCHOR_LEN {
+        if s.byte(off + k) != s.byte(off + k - 1) { count += 1 }
+    }
+    count
+}
+
+priv fn choose_anchor_offset(s: str, diff_at: u64) -> u64 {
+    let max_off = s.len() - AC_ANCHOR_LEN
+    if diff_at >= AC_ANCHOR_LEN {
+        if diff_at + 1 >= s.len() { return max_off }
+        return std.num.min(diff_at - AC_ANCHOR_LEN / 2, max_off)
+    }
+    let best_off = 0u64
+    let best_tr = window_transitions(s, 0)
+    if best_tr >= 1 { return 0u64 }
+    for cand in [max_off / 2, max_off] {
+        let tr = window_transitions(s, cand)
+        if tr > best_tr {
+            best_tr = tr
+            best_off = cand
+        }
+    }
+    best_off
+}
+
+priv fn bytes_match_at(s: str, start: u64, pat: str) -> (bool, u64) {
+    let plen = pat.len()
+    for k in 0..plen {
+        if s.byte(start + k) != pat.byte(k) { return (false, k + 1) }
+    }
+    (true, plen)
+}
+
+priv fn kmp_contains(s: str, needle: str) -> bool {
+    if needle.is_empty() || needle.len() > s.len() { return false }
+    let link = Vec.filled<u64>(needle.len(), 0)
+    let j = 0u64
+    for i in 1..needle.len() {
+        while j > 0 && needle.byte(i) != needle.byte(j) { j = link[j - 1] }
+        if needle.byte(i) == needle.byte(j) { j += 1 }
+        link[i] = j
+    }
+    j = 0
+    for i in 0..s.len() {
+        while j > 0 && s.byte(i) != needle.byte(j) { j = link[j - 1] }
+        if s.byte(i) == needle.byte(j) { j += 1 }
+        if j == needle.len() { return true }
+    }
+    false
+}
+
+priv fn contains_outside_mask(s: str, needle: str) -> bool {
+    if needle.is_empty() || needle.len() > s.len() { return false }
+    if !s.contains(MASK) { return s.contains(needle) }
+    for part in s.split(MASK) {
+        if part.contains(needle) { return true }
+    }
+    false
+}
+
+priv struct SeedBank {
+    empty: bool = true,
+    min_len: u64 = std.u64.MAX,
+    min_long_len: u64 = std.u64.MAX,
+    short_exact: Vec<str> = [],
+    mask_seeds: Vec<str> = [],
+    main_ac: ByteAc = ByteAc {},
+    long_seeds: Vec<str> = [],
+    long_offs: Vec<u32> = [],
+    probe_ac: ByteAc = ByteAc {},
+}
+
+priv fn build_seed_bank(seeds: [str], lowercase: bool) -> SeedBank {
+    let bank = SeedBank {}
+    if seeds.is_empty() { return bank }
+    let main_b = ac_builder_new(false)
+    let long_raw: Vec<str> = []
+    for raw in seeds {
+        let len = raw.len()
+        if len == 0 { continue }
+        let val = if lowercase { std.text.ascii_lower_str(raw) } else { raw.clone() }
+        if val == MASK {
+            std.text.zeroize(mut val)
+            continue
+        }
+        if len < 4 {
+            if !bank.short_exact.contains(val) { bank.short_exact.push(val) }
+            else { std.text.zeroize(mut val) }
+            continue
+        }
+        bank.empty = false
+        if len < bank.min_len { bank.min_len = len }
+        if len < MASK.len() && MASK.contains(val) {
+            if !bank.mask_seeds.contains(val) { bank.mask_seeds.push(val) }
+            else { std.text.zeroize(mut val) }
+        } else if len <= AC_SHORT_MAX {
+            ac_builder_insert(mut main_b, val, 0, len, 0u32)
+            std.text.zeroize(mut val)
+        } else {
+            if len < bank.min_long_len { bank.min_long_len = len }
+            long_raw.push(val)
+        }
+    }
+    bank.main_ac = ac_builder_finish(mut main_b)
+    if !long_raw.is_empty() {
+        let order = Vec.with_capacity<u64>(long_raw.len())
+        for i in 0..long_raw.len() { order.push(i) }
+        if order.len() > 1 {
+            order.sort_by { a, b => long_raw[a].cmp(long_raw[b]) }
+        }
+        let probe_b = ac_builder_new(true)
+        let offs = Vec.filled<u32>(long_raw.len(), 0u32)
+        for pos in 0..order.len() {
+            let idx = order[pos]
+            let p = long_raw[idx]
+            let diff_at = 0u64
+            if pos > 0 {
+                let prev = long_raw[order[pos - 1]]
+                diff_at = std.num.max(diff_at, lcp_bytes(p, prev))
+            }
+            if pos + 1 < order.len() {
+                let next = long_raw[order[pos + 1]]
+                diff_at = std.num.max(diff_at, lcp_bytes(p, next))
+            }
+            let off = choose_anchor_offset(p, diff_at)
+            offs[idx] = off.to_u32()
+            ac_builder_insert(mut probe_b, p, off, AC_ANCHOR_LEN, idx.to_u32())
+        }
+        bank.probe_ac = ac_builder_finish(mut probe_b)
+        bank.long_seeds = move long_raw
+        bank.long_offs = move offs
+    }
+    bank
+}
+
+priv fn bank_wipe(mut bank: SeedBank) {
+    for i in 0..bank.short_exact.len() { std.text.zeroize(mut bank.short_exact[i]) }
+    bank.short_exact.clear()
+    for i in 0..bank.mask_seeds.len() { std.text.zeroize(mut bank.mask_seeds[i]) }
+    bank.mask_seeds.clear()
+    for i in 0..bank.long_seeds.len() { std.text.zeroize(mut bank.long_seeds[i]) }
+    bank.long_seeds.clear()
+    bank.long_offs.clear()
+    ac_wipe(mut bank.main_ac)
+    ac_wipe(mut bank.probe_ac)
+    bank.empty = true
+    bank.min_len = std.u64.MAX
+    bank.min_long_len = std.u64.MAX
+}
+
+/// Shared verification-work quota for long-seed probing across an entire
+/// request or log emission (both matchers and all raw/JSON passes).
+pub struct VerifyQuota {
+    priv remaining: u64 = MAX_LONG_VERIFY_WORK,
+    priv hit: bool = false,
+    priv unlimited: bool = false,
+}
+
+pub fn VerifyQuota.new() -> VerifyQuota { VerifyQuota {} }
+
+/// Exact, unbounded quota for off-control-loop callers (such as report
+/// collection and verification) that must never treat a work cap as a match.
+pub fn VerifyQuota.unlimited() -> VerifyQuota {
+    VerifyQuota { remaining: std.u64.MAX, hit: false, unlimited: true }
+}
+
+pub fn VerifyQuota.with_limit(limit: u64) -> VerifyQuota {
+    VerifyQuota { remaining: limit, hit: false, unlimited: false }
+}
+
+pub fn VerifyQuota.exhausted(q: VerifyQuota) -> bool { q.hit }
+
+priv fn quota_charge(mut q: VerifyQuota, cost: u64) -> bool {
+    if q.unlimited { return true }
+    if q.hit { return false }
+    if cost > q.remaining {
+        q.remaining = 0
+        q.hit = true
+        return false
+    }
+    q.remaining -= cost
+    true
+}
+
+// Returns false when the shared long-seed verification quota is exhausted so
+// the caller can fail closed by masking the whole string.
+priv fn bank_mark(bank: SeedBank, mut marks: Vec<u8>, s: str, mut quota: VerifyQuota) -> bool {
+    if quota.hit { return false }
+    let n = s.len()
+    if bank.empty || n < bank.min_len { return true }
+    for ms in bank.mask_seeds { exact_impl(mut marks, s, ms, 1, true) }
+    let cover: Vec<u32> = []
+    if bank.main_ac.active {
+        let st = 0u32
+        for i in 0..n {
+            st = ac_step(bank.main_ac, st, s.byte(i))
+            let ml = bank.main_ac.max_len[st.to_u64()]
+            if ml > 0u32 {
+                if cover.is_empty() { cover = Vec.filled<u32>(n, 0u32) }
+                if ml > cover[i] { cover[i] = ml }
+            }
+        }
+    }
+    if bank.probe_ac.active && n >= bank.min_long_len {
+        let spent: Vec<u64> = []
+        let st = 0u32
+        for i in 0..n {
+            st = ac_step(bank.probe_ac, st, s.byte(i))
+            let cur = bank.probe_ac.out_head[st.to_u64()]
+            if cur == AC_NONE { continue }
+            if spent.is_empty() { spent = Vec.filled<u64>(bank.long_seeds.len(), 0u64) }
+            let end = i + 1
+            while cur != AC_NONE {
+                if !quota_charge(mut quota, 1) { return false }
+                let idx = bank.probe_ac.out_idx[cur.to_u64()].to_u64()
+                cur = bank.probe_ac.out_next[cur.to_u64()]
+                let sp = spent[idx]
+                if sp == std.u64.MAX { continue }
+                let off = bank.long_offs[idx].to_u64()
+                if end < AC_ANCHOR_LEN + off { continue }
+                let start = end - AC_ANCHOR_LEN - off
+                let pat = bank.long_seeds[idx]
+                let plen = pat.len()
+                if plen > n - start { continue }
+                let full_cost = n.saturating_add(plen)
+                if sp > full_cost {
+                    if !quota_charge(mut quota, full_cost) { return false }
+                    spent[idx] = std.u64.MAX
+                    exact_impl(mut marks, s, pat, 1, false)
+                    continue
+                }
+                let (matched, checked) = bytes_match_at(s, start, pat)
+                if !quota_charge(mut quota, checked) { return false }
+                let next_sp = sp.saturating_add(checked)
+                spent[idx] = if next_sp == std.u64.MAX { std.u64.MAX - 1 } else { next_sp }
+                if matched {
+                    let mend = start + plen - 1
+                    if cover.is_empty() { cover = Vec.filled<u32>(n, 0u32) }
+                    let p32 = plen.to_u32()
+                    if p32 > cover[mend] { cover[mend] = p32 }
+                }
+            }
+        }
+    }
+    if !cover.is_empty() {
+        let rem = 0u32
+        let k = n
+        while k > 0 {
+            k -= 1
+            if cover[k] > rem { rem = cover[k] }
+            if rem > 0u32 {
+                marks[k] = 1
+                rem -= 1u32
+            }
+        }
+    }
+    true
+}
+
+// Fail-closed: returns true on any match or if the shared long-seed
+// verification quota is exhausted.
+priv fn bank_contains(bank: SeedBank, s: str, mut quota: VerifyQuota) -> bool {
+    if quota.hit { return true }
+    let n = s.len()
+    if n == 0 { return false }
+    if n < 4 { return bank.short_exact.any { sh => sh == s } }
+    if bank.empty || n < bank.min_len { return false }
+    for ms in bank.mask_seeds {
+        if contains_outside_mask(s, ms) { return true }
+    }
+    if bank.main_ac.active {
+        let st = 0u32
+        for i in 0..n {
+            st = ac_step(bank.main_ac, st, s.byte(i))
+            if bank.main_ac.max_len[st.to_u64()] > 0u32 { return true }
+        }
+    }
+    if bank.probe_ac.active && n >= bank.min_long_len {
+        let spent: Vec<u64> = []
+        let st = 0u32
+        for i in 0..n {
+            st = ac_step(bank.probe_ac, st, s.byte(i))
+            let cur = bank.probe_ac.out_head[st.to_u64()]
+            if cur == AC_NONE { continue }
+            if spent.is_empty() { spent = Vec.filled<u64>(bank.long_seeds.len(), 0u64) }
+            let end = i + 1
+            while cur != AC_NONE {
+                if !quota_charge(mut quota, 1) { return true }
+                let idx = bank.probe_ac.out_idx[cur.to_u64()].to_u64()
+                cur = bank.probe_ac.out_next[cur.to_u64()]
+                let sp = spent[idx]
+                if sp == std.u64.MAX { continue }
+                let off = bank.long_offs[idx].to_u64()
+                if end < AC_ANCHOR_LEN + off { continue }
+                let start = end - AC_ANCHOR_LEN - off
+                let pat = bank.long_seeds[idx]
+                let plen = pat.len()
+                if plen > n - start { continue }
+                let full_cost = n.saturating_add(plen)
+                if sp > full_cost {
+                    if !quota_charge(mut quota, full_cost) { return true }
+                    spent[idx] = std.u64.MAX
+                    if kmp_contains(s, pat) { return true }
+                    continue
+                }
+                let (matched, checked) = bytes_match_at(s, start, pat)
+                if !quota_charge(mut quota, checked) || matched { return true }
+                let next_sp = sp.saturating_add(checked)
+                spent[idx] = if next_sp == std.u64.MAX { std.u64.MAX - 1 } else { next_sp }
+            }
+        }
+    }
+    false
+}
+
+/// Reusable, wipeable multi-pattern matcher for exact and ASCII
+/// case-insensitive secret seeds.
+pub struct SeedMatcher {
+    priv plain: SeedBank = SeedBank {},
+    priv ci: SeedBank = SeedBank {},
+}
+
+pub fn SeedMatcher.new() -> SeedMatcher { SeedMatcher {} }
+
+pub fn SeedMatcher.build(seeds: [str], ci_seeds: [str]) -> SeedMatcher {
+    SeedMatcher {
+        plain: build_seed_bank(seeds, false),
+        ci: build_seed_bank(ci_seeds, true),
+    }
+}
+
+pub fn SeedMatcher.is_empty(m: SeedMatcher) -> bool {
+    m.plain.empty && m.ci.empty
+}
+
+pub fn SeedMatcher.matches_short_exact(m: SeedMatcher, s: str) -> bool {
+    if s.is_empty() || s.len() >= 4 { return false }
+    if (m.plain.short_exact.any { sh => sh == s }) { return true }
+    if !m.ci.short_exact.is_empty() {
+        let low = std.text.ascii_lower_str(s)
+        return m.ci.short_exact.any { sh => sh == low }
+    }
+    false
+}
+
+pub fn SeedMatcher.contains_any_quota(m: SeedMatcher, s: str, mut quota: VerifyQuota) -> bool {
+    if quota.hit { return true }
+    if bank_contains(m.plain, s, mut quota) { return true }
+    let need_ci = if s.len() < 4 { !m.ci.short_exact.is_empty() } else { !m.ci.empty && s.len() >= m.ci.min_len }
+    if need_ci {
+        let low = std.text.ascii_lower_str(s)
+        return bank_contains(m.ci, low, mut quota)
+    }
+    false
+}
+
+/// Exact, unbounded membership check for off-control-loop callers.
+pub fn SeedMatcher.contains_any(m: SeedMatcher, s: str) -> bool {
+    let q = VerifyQuota.unlimited()
+    m.contains_any_quota(s, mut q)
+}
+
+pub fn SeedMatcher.wipe(mut m: SeedMatcher) {
+    bank_wipe(mut m.plain)
+    bank_wipe(mut m.ci)
+}
+
+/// Scrub plain text in one pass against two precompiled seed matchers using a
+/// caller-shared verification quota. Once exhausted, returns `[redacted]` for
+/// this and all subsequent calls sharing `quota`.
+pub fn scrub_with_matchers_quota(s: str, a: SeedMatcher, b: SeedMatcher, mut quota: VerifyQuota) -> str {
+    if quota.hit { return MASK.clone() }
+    let marks = Vec.filled<u8>(s.len(), 0)
+    let term = ""
+    patterns(mut marks, s)
+    pem(mut marks, s, mut term)
+    if !bank_mark(a.plain, mut marks, s, mut quota) || !bank_mark(b.plain, mut marks, s, mut quota) {
+        return MASK.clone()
+    }
+    let need_ci = (!a.ci.empty && s.len() >= a.ci.min_len) || (!b.ci.empty && s.len() >= b.ci.min_len)
+    if need_ci {
+        let lower = std.text.ascii_lower_str(s)
+        if !bank_mark(a.ci, mut marks, lower, mut quota) || !bank_mark(b.ci, mut marks, lower, mut quota) {
+            return MASK.clone()
+        }
+    }
+    emit_marks(s, marks)
+}
+
+/// Exact, unbounded plain-text scrub against two precompiled seed matchers.
+pub fn scrub_with_matchers(s: str, a: SeedMatcher, b: SeedMatcher) -> str {
+    let q = VerifyQuota.unlimited()
+    scrub_with_matchers_quota(s, a, b, mut q)
+}
+
+priv fn write_clean_matchers(n: std.json.DocNode, mut w: std.json.Writer, context: bool,
+    a: SeedMatcher, b: SeedMatcher, mut quota: VerifyQuota) fails { std.json.Bad } {
+    if quota.hit { return }
+    if n.is_object() {
+        let kind = (n.get("type") ?? n).as_str() ?? ""
+        let auth = context || kind == "auth" || kind == "stream" || n.get("server").is_some() || n.get("service").is_some()
+        w.begin_object()
+        let it = n.fields()
+        while it.next(n) is .Some(f) {
+            if quota.hit { return }
+            let name = f.key_str()
+            let key = std.text.ascii_lower_str(name)
+            w.key(scrub_with_matchers_quota(name, a, b, mut quota))
+            if quota.hit { return }
+            if key.ends_with("_base64") {
+                w.str(IMAGE)
+            } else if is_sensitive_key(key) && (key != "key" || auth) {
+                w.str(MASK)
+            } else {
+                write_clean_matchers(f.value, mut w, auth || key.contains("stream") || key.contains("auth"), a, b, mut quota)?
+            }
+        }
+        w.end_object()
+    } else if n.is_array() {
+        w.begin_array()
+        let it = n.elems()
+        while it.next(n) is .Some(elem) {
+            if quota.hit { return }
+            write_clean_matchers(elem, mut w, context, a, b, mut quota)?
+        }
+        w.end_array()
+    } else if n.as_str() is .Some(text) {
+        w.str(scrub_with_matchers_quota(text, a, b, mut quota))
+    } else {
+        let raw = std.text.from_utf8_slice(n.raw_bytes()) ?? "null"
+        if (!a.is_empty() || !b.is_empty()) && scrub_with_matchers_quota(raw, a, b, mut quota) != raw { w.str(MASK) }
+        else { w.raw(raw)? }
+    }
+}
+
+/// Scrub a valid JSON document against two precompiled seed matchers using a
+/// caller-shared verification quota. Returns `.Some("[redacted]")` on quota
+/// exhaustion.
+pub fn scrub_json_with_matchers_quota(text: str, a: SeedMatcher, b: SeedMatcher, mut quota: VerifyQuota) -> Option<str> {
+    if quota.hit { return .Some(MASK.clone()) }
+    let trimmed = text.trim_start_view()
+    if !trimmed.starts_with("{") && !trimmed.starts_with("[") { return .None }
+    let parsed = try std.json.Doc.parse(text)
+    if parsed is .Ok(doc) {
+        let w = std.json.Writer.new()
+        let result = try write_clean_matchers(doc.root(), mut w, false, a, b, mut quota)
+        if result.is_ok() && !quota.hit { return .Some(w.finish()) }
+        return .Some(MASK.clone())
+    }
+    .None
+}
+
+/// Exact, unbounded JSON scrub against two precompiled seed matchers.
+pub fn scrub_json_with_matchers(text: str, a: SeedMatcher, b: SeedMatcher) -> Option<str> {
+    let q = VerifyQuota.unlimited()
+    scrub_json_with_matchers_quota(text, a, b, mut q)
+}
+
+test "SeedMatcher matches scrub_with_seeds on overlapping, long, shared-prefix, UTF-8 and mask-substring seeds" {
+    let long_a = "${"Q".repeat(4000)}0001"
+    let long_b = "${"Q".repeat(4000)}0002"
+    let long_mid_a = "${"A".repeat(200)}MID1${"A".repeat(200)}"
+    let long_mid_b = "${"A".repeat(200)}MID2${"A".repeat(200)}"
+    let long_rep = "Z".repeat(500)
+    let long_utf8 = "${"\u{00e9}".repeat(60)}tail"
+    let plain_a: Vec<str> = ["abcd", "cdefgh", "redacted", "canary-[redacted]-x", long_a.clone(), long_b.clone(), "xy"]
+    let plain_b: Vec<str> = ["bcde", "ghij", long_mid_a.clone(), long_mid_b.clone(), long_rep.clone(), long_utf8.clone()]
+    let ci_a: Vec<str> = ["0123456789abcdef", "ab"]
+    let ci_b: Vec<str> = ["${"m".repeat(100)}end99"]
+    let all_plain: Vec<str> = []
+    for s in plain_a { all_plain.push(s.clone()) }
+    for s in plain_b { all_plain.push(s.clone()) }
+    let all_ci: Vec<str> = []
+    for s in ci_a { all_ci.push(s.clone()) }
+    for s in ci_b { all_ci.push(s.clone()) }
+
+    let ma = SeedMatcher.build(plain_a, ci_a)
+    let mb = SeedMatcher.build(plain_b, ci_b)
+    defer ma.wipe()
+    defer mb.wipe()
+
+    assert ma.matches_short_exact("xy") && ma.matches_short_exact("AB") && !ma.matches_short_exact("xyz")
+    assert ma.contains_any("xy") && !ma.contains_any("has xy inside")
+
+    let samples: Vec<str> = [
+        "ordinary log line with no secrets",
+        "overlap abcdefghij end",
+        "already [redacted], raw redacted, and canary-[redacted]-x",
+        "prefix $long_a and $long_b and ${"Q".repeat(4000)}9999",
+        "mid $long_mid_a and $long_mid_b",
+        "rep ${"Z".repeat(1200)} done",
+        "utf8 $long_utf8 ok",
+        "ci 0123456789AbCdEf and ${"M".repeat(100)}END99",
+        "{\"pass\\u0077ord\":\"secret\",\"msg\":\"abcdefghij\",\"n\":1234}",
+    ]
+    for sample in samples {
+        let want = scrub_with_seeds(sample, all_plain, all_ci)
+        let got = scrub_with_matchers(sample, ma, mb)
+        assert got == want
+    }
+    let j = "{\"pass\\u0077ord\":\"secret\",\"msg\":\"$long_b\",\"k\":\"0123456789ABCDEF\",\"ok\":42}"
+    assert scrub_json_with_matchers(j, ma, mb) == scrub_json_with_seeds(j, all_plain, all_ci)
+
+    // Repeated-byte long seeds exceeding the verification budget fail closed.
+    let many_rep: Vec<str> = []
+    for i in 0u64..128 { many_rep.push("R".repeat(200 + i)) }
+    let mr = SeedMatcher.build(many_rep, [])
+    let empty = SeedMatcher.new()
+    defer mr.wipe()
+    let big = "head ${"R".repeat(40000)} tail"
+    assert mr.contains_any(big)
+    // Unbounded scrub stays exact even on heavy repeated-byte overlaps.
+    assert scrub_with_matchers(big, mr, empty) == "head [redacted] tail"
+    // Short-prefix mismatches do not escalate to a full KMP scan prematurely.
+    let pfx = "north_regional_championship_venue_signal_"
+    let mp = SeedMatcher.build(["${pfx}receiver_${"a".repeat(64)}"], [])
+    defer mp.wipe()
+    let clean_trace = "${pfx}program_return ${pfx}clean_camera_wide ${pfx}close_camera_center ${"x".repeat(4000)}"
+    let qp = VerifyQuota.with_limit(500)
+    assert scrub_with_matchers_quota(clean_trace, mp, empty, mut qp) == clean_trace
+    assert !qp.exhausted()
+    assert !mp.contains_any(clean_trace)
+
+    // A shared VerifyQuota accumulates across calls and masks all remaining text once exhausted.
+    let q = VerifyQuota.with_limit(500)
+    let first = scrub_with_matchers_quota("head ${"R".repeat(600)} tail", mr, empty, mut q)
+    assert q.exhausted() && first == MASK
+    assert scrub_with_matchers_quota("plain remaining text", mr, empty, mut q) == MASK
+    assert scrub_json_with_matchers_quota(r#"{"a":"b"}"#, mr, empty, mut q) == .Some(MASK.clone())
+    assert mr.contains_any_quota("plain remaining text", mut q)
+}

@@ -40,48 +40,162 @@ priv fn slots(values: buf<std.json.Value>, names: buf<str>, array: bool) -> Vec<
     result
 }
 
-priv fn path_for(path: str, name: str, array: bool) -> str {
-    if array { "$path[$name]" } else if path.is_empty() { name.clone() } else { "$path.$name" }
+/// Maximum number of detailed history diff entries before collapsing to a
+/// bounded top-level summary.
+pub const MAX_DIFF_CHANGES: u64 = 100000
+/// Maximum estimated encoded JSON bytes (including the `summary` path copy)
+/// before collapsing to a bounded top-level summary (16 MiB).
+pub const MAX_DIFF_BYTES: u64 = 16777216
+/// Note added to history replies when a diff collapses to a summary.
+pub const DIFF_SUMMARY_NOTE: str = "changes summarized: full diff exceeds limit"
+priv const MAX_SUMMARY_ENTRIES: u64 = 512
+priv const MAX_SUMMARY_PATH: u64 = 64
+priv const OMITTED_BEFORE_JSON: str = "\"[previous value omitted: diff exceeds limit]\""
+priv const OMITTED_AFTER_JSON: str = "\"[new value omitted: diff exceeds limit]\""
+
+priv struct PathSeg { priv text: str, priv array: bool }
+priv struct WalkState { priv out: Vec<Change>, priv segs: Vec<PathSeg>, priv bytes: u64, priv truncated: bool }
+
+priv fn val_encoded_len(v: std.json.Value, mut total: u64, limit: u64, depth: u64) -> bool {
+    if depth > 128 || total > limit { return false }
+    match v {
+        .Null => { total = total.saturating_add(4) },
+        .Bool { value } => { total = total.saturating_add(if value { 4 } else { 5 }) },
+        .Number { value } => { total = total.saturating_add(value.text.len()) },
+        .Str { value } => { total = total.saturating_add(std.json.str_encoded_len(value)) },
+        .List { items } => {
+            total = total.saturating_add(2)
+            if total > limit { return false }
+            for i in 0..items.len() {
+                if i > 0 { total = total.saturating_add(1) }
+                if total > limit { return false }
+                if !val_encoded_len(items.get(i), mut total, limit, depth + 1) { return false }
+            }
+        },
+        .Object { keys, values } => {
+            total = total.saturating_add(2)
+            if total > limit { return false }
+            for i in 0..keys.len() {
+                if i > 0 { total = total.saturating_add(1) }
+                total = total.saturating_add(std.json.str_encoded_len(keys.get(i))).saturating_add(1)
+                if total > limit { return false }
+                if !val_encoded_len(values.get(i), mut total, limit, depth + 1) { return false }
+            }
+        },
+    }
+    total <= limit
+}
+
+priv fn render_path(segs: [PathSeg]) -> str {
+    let out = ""
+    for i in 0..segs.len() {
+        let s = segs[i]
+        if s.array {
+            out.push("[")
+            out.push(s.text)
+            out.push("]")
+        } else {
+            if !out.is_empty() { out.push(".") }
+            out.push(s.text)
+        }
+    }
+    out
+}
+
+priv fn child_path_enc(path_enc: u64, name: str, array: bool, depth: u64) -> u64 {
+    let inner = std.json.str_encoded_len(name).saturating_sub(2)
+    let sep = if array { 2u64 } else if path_enc == 2 { 0u64 } else { 1u64 }
+    path_enc.saturating_add(sep).saturating_add(inner)
+}
+
+// Charge 2x encoded path length so `history_diff`'s `summary` array stays bounded too.
+priv fn emit_change(mut st: WalkState, op: Op, path_enc: u64, before: std.json.Value, after: std.json.Value) {
+    if st.truncated { return }
+    if st.out.len() >= MAX_DIFF_CHANGES { st.truncated = true; return }
+    let next = st.bytes.saturating_add(48).saturating_add(path_enc.saturating_mul(2))
+    if next > MAX_DIFF_BYTES ||
+        !val_encoded_len(before, mut next, MAX_DIFF_BYTES, 0) ||
+        !val_encoded_len(after, mut next, MAX_DIFF_BYTES, 0) {
+        st.truncated = true
+        return
+    }
+    st.bytes = next
+    st.out.push(Change { op, path: render_path(st.segs.view_of()),
+        before_json: before.encode(), after_json: after.encode() })
+}
+
+priv fn emit_child(mut st: WalkState, op: Op, path_enc: u64, name: str, array: bool,
+    depth: u64, before: std.json.Value, after: std.json.Value) {
+    let next_enc = child_path_enc(path_enc, name, array, depth)
+    if next_enc > MAX_DIFF_BYTES { st.truncated = true; return }
+    st.segs.push(PathSeg { text: name.clone(), array })
+    emit_change(mut st, op, next_enc, before, after)
+    let _ = st.segs.pop() ?? PathSeg { text: "", array: false }
+}
+
+priv fn walk_child(mut st: WalkState, path_enc: u64, name: str, array: bool,
+    depth: u64, a: std.json.Value, b: std.json.Value) {
+    if st.truncated || a == b { return }
+    let next_enc = child_path_enc(path_enc, name, array, depth)
+    let pushed = next_enc <= MAX_DIFF_BYTES
+    if pushed { st.segs.push(PathSeg { text: name.clone(), array }) }
+    walk(a, b, next_enc, depth + 1, mut st)
+    if pushed { let _ = st.segs.pop() ?? PathSeg { text: "", array: false } }
+}
+
+priv fn str_list_encoded_len(xs: [str]) -> u64 {
+    let total = 2u64
+    for i in 0..xs.len() {
+        if i > 0 { total = total.saturating_add(1) }
+        total = total.saturating_add(std.json.str_encoded_len(xs[i]))
+    }
+    total
 }
 
 priv fn merge(a: buf<std.json.Value>, b: buf<std.json.Value>, left: Vec<Slot>, right: Vec<Slot>,
-              array: bool, path: str, mut changes: Vec<Change>) {
+              array: bool, path_enc: u64, depth: u64, mut st: WalkState) {
     let i = 0u64
     let k = 0u64
     let old: Vec<Slot> = []
     let new: Vec<Slot> = []
-    while i < left.len() || k < right.len() {
+    while (i < left.len() || k < right.len()) && !st.truncated {
         if k == right.len() || (i < left.len() && left[i].name < right[k].name) {
-            changes.push(Change { op: .Remove, path: path_for(path, left[i].name, array),
-                before_json: a.get(left[i].pos).encode(), after_json: "null" })
+            emit_child(mut st, .Remove, path_enc, left[i].name, array, depth, a.get(left[i].pos), .Null)
             i += 1
         } else if i == left.len() || right[k].name < left[i].name {
-            changes.push(Change { op: .Add, path: path_for(path, right[k].name, array),
-                before_json: "null", after_json: b.get(right[k].pos).encode() })
+            emit_child(mut st, .Add, path_enc, right[k].name, array, depth, .Null, b.get(right[k].pos))
             k += 1
         } else {
-            walk(a.get(left[i].pos), b.get(right[k].pos), path_for(path, left[i].name, array), mut changes)
+            walk_child(mut st, path_enc, left[i].name, array, depth, a.get(left[i].pos), b.get(right[k].pos))
             if array { old.push(left[i].clone()); new.push(right[k].clone()) }
             i += 1
             k += 1
         }
     }
-    if array {
+    if array && !st.truncated {
         old.sort_by { x, y => x.pos.cmp(y.pos) }
         new.sort_by { x, y => x.pos.cmp(y.pos) }
         let before = [v.name.clone() for v in old]
         let after = [v.name.clone() for v in new]
         if before != after {
-            changes.push(Change { op: .Replace, path: path.clone(),
+            if st.out.len() >= MAX_DIFF_CHANGES { st.truncated = true; return }
+            let next = st.bytes.saturating_add(48).saturating_add(path_enc.saturating_mul(2))
+                .saturating_add(str_list_encoded_len(before.view_of()))
+                .saturating_add(str_list_encoded_len(after.view_of()))
+            if next > MAX_DIFF_BYTES { st.truncated = true; return }
+            st.bytes = next
+            st.out.push(Change { op: .Replace, path: render_path(st.segs.view_of()),
                 before_json: std.json.encode(before), after_json: std.json.encode(after) })
         }
     }
 }
 
-priv fn walk(a: std.json.Value, b: std.json.Value, path: str, mut changes: Vec<Change>) {
+priv fn walk(a: std.json.Value, b: std.json.Value, path_enc: u64, depth: u64, mut st: WalkState) {
+    if st.truncated || a == b { return }
+    if depth > 128 { st.truncated = true; return }
     if a is .Object { keys: ak, values: av } {
         if b is .Object { keys: bk, values: bv } {
-            merge(av, bv, slots(av, ak, false), slots(bv, bk, false), false, path, mut changes)
+            merge(av, bv, slots(av, ak, false), slots(bv, bk, false), false, path_enc, depth, mut st)
             return
         }
     }
@@ -91,35 +205,171 @@ priv fn walk(a: std.json.Value, b: std.json.Value, path: str, mut changes: Vec<C
             let left = slots(av, blank, true)
             let right = slots(bv, blank, true)
             if left.len() == av.len() && right.len() == bv.len() {
-                merge(av, bv, left, right, true, path, mut changes)
+                merge(av, bv, left, right, true, path_enc, depth, mut st)
                 return
             }
             for i in 0..std.num.max(av.len(), bv.len()) {
-                let child = "$path[$i]"
+                if st.truncated { return }
+                let idx = "$i"
                 if i >= av.len() {
-                    changes.push(Change { op: .Add, path: child, before_json: "null", after_json: bv.get(i).encode() })
+                    emit_child(mut st, .Add, path_enc, idx, true, depth, .Null, bv.get(i))
                 } else if i >= bv.len() {
-                    changes.push(Change { op: .Remove, path: child, before_json: av.get(i).encode(), after_json: "null" })
-                } else { walk(av.get(i), bv.get(i), child, mut changes) }
+                    emit_child(mut st, .Remove, path_enc, idx, true, depth, av.get(i), .Null)
+                } else {
+                    walk_child(mut st, path_enc, idx, true, depth, av.get(i), bv.get(i))
+                }
             }
             return
         }
     }
-    if a != b { changes.push(Change { op: .Replace, path: path.clone(), before_json: a.encode(), after_json: b.encode() }) }
+    emit_change(mut st, .Replace, path_enc, a, b)
+}
+
+// Emit only complete, short identifier-like top-level names; never truncate an
+// arbitrary key into a prefix that could bypass downstream masking.
+priv fn summary_path(k: str) -> str {
+    if k.is_empty() || k.len() > MAX_SUMMARY_PATH { return "setup" }
+    let first = k.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') {
+        return "setup"
+    }
+    let ident = std.bytes.of_str(k).all { b =>
+        (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+    }
+    if ident { k.clone() } else { "setup" }
+}
+
+priv fn push_summary_change(mut out: Vec<Change>, mut seen: std.BTreeSet<str>, k: str, op: Op) {
+    let path = summary_path(k)
+    let eff_op = if path == "setup" && k != "setup" { Op.Replace } else { op }
+    if !seen.insert(path.clone()) {
+        if path == "setup" && (out.find_index { r => r.path == "setup" }) is .Some(idx) {
+            out[idx] = Change { op: .Replace, path: "setup",
+                before_json: OMITTED_BEFORE_JSON.clone(), after_json: OMITTED_AFTER_JSON.clone() }
+        }
+        return
+    }
+    let before_json = if eff_op == .Add { "null" } else { OMITTED_BEFORE_JSON.clone() }
+    let after_json = if eff_op == .Remove { "null" } else { OMITTED_AFTER_JSON.clone() }
+    out.push(Change { op: eff_op, path, before_json, after_json })
+}
+
+priv fn summarize_changes(a: std.json.Value, b: std.json.Value) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let seen = std.BTreeSet.new<str>()
+    if a is .Object { keys: ak, values: av } && b is .Object { keys: bk, values: bv } {
+        let left = slots(av, ak, false)
+        let right = slots(bv, bk, false)
+        let i = 0u64
+        let k = 0u64
+        while (i < left.len() || k < right.len()) && out.len() < MAX_SUMMARY_ENTRIES {
+            if k == right.len() || (i < left.len() && left[i].name < right[k].name) {
+                push_summary_change(mut out, mut seen, left[i].name, .Remove)
+                i += 1
+            } else if i == left.len() || right[k].name < left[i].name {
+                push_summary_change(mut out, mut seen, right[k].name, .Add)
+                k += 1
+            } else {
+                if av.get(left[i].pos) != bv.get(right[k].pos) {
+                    push_summary_change(mut out, mut seen, left[i].name, .Replace)
+                }
+                i += 1
+                k += 1
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(Change { op: .Replace, path: "setup",
+            before_json: OMITTED_BEFORE_JSON.clone(), after_json: OMITTED_AFTER_JSON.clone() })
+    }
+    out.sort_by { x, y => x.path.cmp(y.path) }
+    out
+}
+
+priv fn compare_bounded(a: std.json.Value, b: std.json.Value) -> (Vec<Change>, bool) {
+    let st = WalkState { out: [], segs: [], bytes: 0, truncated: false }
+    walk(a, b, 2u64, 0, mut st)
+    if st.truncated { return (summarize_changes(a, b), true) }
+    st.out.sort_by { x, y => x.path.cmp(y.path) }
+    (st.out, false)
 }
 
 priv fn compare(a: std.json.Value, b: std.json.Value) -> Vec<Change> {
-    let changes: Vec<Change> = []
-    walk(a, b, "", mut changes)
-    changes.sort_by { x, y => x.path.cmp(y.path) }
-    changes
+    compare_bounded(a, b).0
 }
 
-pub fn Journal.diff(j: Journal, from_id: str, to: Target) -> Vec<Change> fails { Error } {
+pub fn Journal.diff_bounded(j: Journal, from_id: str, to: Target) -> (Vec<Change>, bool) fails { Error } {
     let from = index(j, from_id)?
     let after = match to {
         .Version(id) => document(j.entries[index(j, id)?].setup_json)?,
         .Live(json) => document(json)?,
     }
-    compare(document(j.entries[from].setup_json)?, after)
+    compare_bounded(document(j.entries[from].setup_json)?, after)
+}
+
+pub fn Journal.diff(j: Journal, from_id: str, to: Target) -> Vec<Change> fails { Error } {
+    j.diff_bounded(from_id, to)?.0
+}
+
+test "history diff, restore and undo collapse oversized diffs to a bounded summary" {
+    let k1 = "q".repeat(1024)
+    let gf = std.json.object()
+    let ge = std.json.object()
+    for g in 0..4 {
+        let leaves = std.json.object()
+        for i in 0..150 { leaves.push("v$i", .Bool { value: true }) }
+        gf.push("g$g", leaves.finish())
+        ge.push("g$g", std.json.object().finish())
+    }
+    let full = gf.finish()
+    let empty = ge.finish()
+    for _ in 0..20 {
+        let f = std.json.object()
+        f.push(k1, full)
+        full = f.finish()
+        let e = std.json.object()
+        e.push(k1, empty)
+        empty = e.finish()
+    }
+    let url_key = "https://privateusername:${"P".repeat(256)}@origin"
+    let da = std.json.object()
+    da.push("extra", full)
+    da.push("setup", .Bool { value: true })
+    da.push("z".repeat(400), .Bool { value: false })
+    da.push(url_key, .Bool { value: true })
+    da.push("[", .Bool { value: false })
+    da.push("", .Bool { value: false })
+    let db = std.json.object()
+    db.push("extra", empty)
+    db.push("[", .Bool { value: true })
+    db.push("", .Bool { value: true })
+    let ja = da.finish().encode()
+    let jb = db.finish().encode()
+    let j = Journal.new()
+    let first = j.record(.{ collection: "a", revision: 1, ts_ms: 1 }, ja)?
+    let second = j.record(.{ collection: "a", revision: 2, ts_ms: 2 }, jb)?
+    let (changes, trunc) = j.diff_bounded(first.id, .Version(second.id.clone()))?
+    assert trunc && changes.len() == 2 && changes[0].path == "extra" && changes[1].path == "setup"
+    assert changes[0].op == .Replace && changes[0].before_json != changes[0].after_json
+    assert changes[1].op == .Replace && changes[1].before_json == OMITTED_BEFORE_JSON && changes[1].after_json == OMITTED_AFTER_JSON
+    // Also verify literal `setup` added after sorting before a later mapped key (`~bad`) becomes Replace.
+    let ca = std.json.object()
+    ca.push("extra", document(ja)?.get("extra") ?? .Null)
+    let cb = std.json.object()
+    cb.push("extra", document(jb)?.get("extra") ?? .Null)
+    cb.push("setup", .Bool { value: true })
+    cb.push("~bad", .Bool { value: true })
+    let (cc, ct) = compare_bounded(ca.finish(), cb.finish())
+    assert ct && cc.len() == 2 && cc[1].path == "setup" && cc[1].op == .Replace
+    assert cc[1].before_json == OMITTED_BEFORE_JSON && cc[1].after_json == OMITTED_AFTER_JSON
+    assert (try std.json.Value.parse(changes[0].before_json)).is_ok()
+    assert (try std.json.Value.parse(changes[0].after_json)).is_ok()
+    let uplan = j.undo("a", 1, .None, jb)?
+    assert uplan.truncated && uplan.changes.len() == 2 && uplan.setup_json == ja
+    let rplan = j.restore(first.id, .None, .All, true, jb)?
+    assert rplan.truncated && rplan.changes.len() == 2
+
+    // Detailed paths stay byte-identical for empty keys (no leading dot).
+    let (ed, et) = compare_bounded(document(r#"{"":{"leaf":1},"a":{"":1}}"#)?, document(r#"{"":{"leaf":2},"a":{"":2}}"#)?)
+    assert !et && ed.len() == 2 && ed[0].path == "a." && ed[1].path == "leaf"
 }
