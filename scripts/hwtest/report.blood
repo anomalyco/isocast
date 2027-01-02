@@ -1,6 +1,15 @@
 namespace hwprobe
 
-priv struct Machine { system: str, gpu: str = "GPU unknown", detail: str = "" }
+priv struct Machine { system: str, gpu: str = "GPU unknown", detail: str = "", has_hw_enc: bool = false }
+
+priv fn note_sw_fallback(detail: str, had_reason: bool, has_hw_enc: bool) -> (str, bool) {
+    if !detail.starts_with("MF software") { return (detail.clone(), false) }
+    if had_reason { return (detail.clone(), true) }
+    if has_hw_enc {
+        return ("MF software (hardware encoder present, used software)${detail.strip_prefix("MF software") ?? ""}", true)
+    }
+    (detail.clone(), false)
+}
 priv fn os_name() -> str { if win() { "Windows" } else if linux() { "Linux" } else { "macOS" } }
 
 // Match desktop names and CPU families locally. Adapter names go through
@@ -190,7 +199,7 @@ priv fn attribute(data: str, key: str) -> str {
 priv fn machine(r: Run, watch: std.sys.SignalWatcher, raw: std.json.Value) -> Machine needs { Meter, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals } fails { Problem } {
     let cpu = model(text(raw, "chip"))
     let mem = ((field(raw, "memory_gb").as_f64() ?? 0.0)+0.5).to_u64()
-    let summary = Machine { system: os_name() }
+    let summary = Machine { system: os_name(), has_hw_enc: !rows(field(raw, "hardware_encoders")).is_empty() }
     let boards: Vec<str> = []
     let virtuals: Vec<str> = []
     let desktop = ""
@@ -332,6 +341,7 @@ priv fn report(kit: str, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
     if summary is .Ok(v) { info = machine(common, watch, std.json.Value.parse(v.detail) ?? .Null) ?? return 130 }
     let passed = 0u64
     let slow = 0u64
+    let sw_fb = 0u64
     let failed = 0u64
     let skipped = 0u64
     let first = if only.is_empty() { "h264" } else { only.clone() }
@@ -362,7 +372,9 @@ priv fn report(kit: str, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
                 .Ok(v) => {
                     passed += 1
                     let tag = if v.slow { slow += 1; "SLOW" } else { "PASS" }
-                    body.push("| $name | $tag | ${v.detail} |\n")
+                    let (obs, is_fb) = if win() && codec_check(name) { note_sw_fallback(v.detail, v.sw_fallback, info.has_hw_enc) } else { (v.detail.clone(), false) }
+                    if is_fb { sw_fb += 1 }
+                    body.push("| $name | $tag | $obs |\n")
                 },
                 .Err(.Interrupted) => return 130,
                 .Err(.Skip(why)) => { skipped += 1; body.push("| $name | SKIP | $why |\n") },
@@ -388,8 +400,10 @@ priv fn report(kit: str, args: Vec<str>, watch: std.sys.SignalWatcher) -> u8
     if interrupted(watch) { return 130 }
     let slow_tag = if slow > 0 { " ($slow slow)" } else { "" }
     let slow_note = if slow > 0 { ", $slow slow" } else { "" }
-    let md = "$passed/${passed+failed} passed$slow_tag | ${info.system} | ${info.gpu} | ${commit[0..8]}\n\n"
-    md.push("${info.detail}\n\nIsocast edge `$commit`; $failed failed$slow_note, $skipped skipped")
+    let fb_tag = if sw_fb > 0 { " ($sw_fb software fallback)" } else { "" }
+    let fb_note = if sw_fb > 0 { ", $sw_fb software fallback" } else { "" }
+    let md = "$passed/${passed+failed} passed$slow_tag$fb_tag | ${info.system} | ${info.gpu} | ${commit[0..8]}\n\n"
+    md.push("${info.detail}\n\nIsocast edge `$commit`; $failed failed$slow_note$fb_note, $skipped skipped")
     if short { md.push(" (quick)") }
     md.push("\n\n$body")
     if !failures.is_empty() { md.push("\nScrubbed diagnostics:\n$failures") }
@@ -447,6 +461,24 @@ test "heavy_drops flags 10 percent or more frame loss" {
     assert drop_percent(631, 1202) == 65
     assert heavy_drops(631, 1202)
     assert heavy_drops(90, 10)
+    let (d1, f1) = note_sw_fallback("MF software; 5.0% CPU", false, true)
+    assert f1 && d1.contains("hardware encoder present")
+    let (d2, f2) = note_sw_fallback("MF software (fell back from hardware: ActivateObject (0x8007000E)); 5.0% CPU", true, true)
+    assert f2 && d2.contains("0x8007000E")
+    let (_, f3) = note_sw_fallback("MF software; 5.0% CPU", false, false)
+    assert !f3
+    // Real build_manifest_encoder reason strings pass through clean_fallback_reason.
+    let amd = "program/h264: Media Foundation hardware failed: ActivateObject (0x8007000E); recording with Media Foundation software encoder"
+    let amd_c = clean_fallback_reason(amd, ["alice"], 220)
+    assert amd_c == "Media Foundation hardware failed: ActivateObject (0x8007000E)"
+    let nv = "program/h264: NVENC failed: encoder.nvenc: initialize constant-QP video encoder with spatial AQ8: NVENC error 8: Frame Dimension less than the minimum supported value.; Media Foundation hardware failed: SetOutputType (0xC00D6D76); recording with Media Foundation software encoder"
+    let nv_c = clean_fallback_reason(nv, ["alice"], 220)
+    assert nv_c.contains("NVENC failed:") && nv_c.contains("SetOutputType (0xC00D6D76)") && !nv_c.contains("redacted")
+    // Exact 0x + 8 hex stays visible only in clean_fallback_reason; clean() still redacts it.
+    assert clean("ActivateObject (0x8007000E)", [], 140) == "ActivateObject redacted"
+    assert clean_fallback_reason("0x8007000E1 8007000E 0x8007000E", [], 140) == "redacted redacted 0x8007000E"
+    assert clean_fallback_reason("0x8007000E", ["8007000e"], 140) == "redacted"
+    assert clean_fallback_reason("failed C:\\Users\\alice\\x", ["alice"], 140) == "failed redacted"
     assert !heavy_drops(91, 9)
     assert !heavy_drops(1800, 50)
     assert !heavy_drops(0, 0)
