@@ -177,8 +177,8 @@ typedef struct {
     uint64_t handoff_id;
     int code;
     enum { EX_OK, EX_TIMEOUT, EX_CANCEL, EX_ERROR, EX_BAD_REPLY, EX_IO } last_ex;
-    bool user_cancelled, denied, backend_failed;
-    char dbus_err[128], error[192], reply[768];
+    bool is_pick, user_cancelled, denied, backend_failed;
+    char dbus_err[128], error[256], reply[768];
 } PortalJob;
 
 static const char desktop[] = "org.freedesktop.portal.Desktop";
@@ -430,9 +430,10 @@ static bool extract_dict_str(DBusMessage *msg, const char *want_key, char *out, 
     return false;
 }
 
-static bool extract_first_stream(DBusMessage *msg, uint32_t *out_node, uint32_t *out_w, uint32_t *out_h) {
+static bool extract_first_stream(DBusMessage *msg, uint32_t *out_node, uint32_t *out_w,
+                                 uint32_t *out_h, uint32_t *out_source_type) {
     DBusMessageIter it, arr;
-    *out_node = 0; *out_w = 0; *out_h = 0;
+    *out_node = 0; *out_w = 0; *out_h = 0; *out_source_type = 0;
     if (!db.message_iter_init(msg, &it) || !db.message_iter_next(&it) ||
         db.message_iter_get_arg_type(&it) != DBUS_TYPE_ARRAY) return false;
     db.message_iter_recurse(&it, &arr);
@@ -475,6 +476,11 @@ static bool extract_first_stream(DBusMessage *msg, uint32_t *out_node, uint32_t 
                                         }
                                     }
                                 }
+                            } else if (pk && strcmp(pk, "source_type") == 0 && db.message_iter_next(&pe) &&
+                                       db.message_iter_get_arg_type(&pe) == DBUS_TYPE_VARIANT) {
+                                db.message_iter_recurse(&pe, &pv);
+                                if (db.message_iter_get_arg_type(&pv) == DBUS_TYPE_UINT32)
+                                    db.message_iter_get_basic(&pv, out_source_type);
                             }
                         }
                         db.message_iter_next(&props);
@@ -654,6 +660,70 @@ save:
     return false;
 }
 
+/* Refuse a stream of the wrong kind with tab-name-neutral guidance (matching
+ * crates/isocast-platform-linux/src/portal.rs check_shared). A portal that
+ * omits source_type (or reports an unrecognized value) is trusted. */
+static bool check_shared_type(uint32_t requested_types, uint32_t shared_type,
+                              bool is_pick, char *err, size_t cap) {
+    if (shared_type != 1u && shared_type != 2u && shared_type != 4u) return true;
+    const char *again = is_pick ? "choose again and pick" : "start the source again and choose";
+    if (requested_types == 2u) {
+        if (shared_type == 2u) return true;
+        const char *got = (shared_type == 4u) ? "region or virtual screen" : "screen";
+        snprintf(err, cap,
+                 "window source: a %s was chosen in the desktop's sharing dialog, not a window; "
+                 "%s a window, or use a display source to record a screen",
+                 got, again);
+        return false;
+    }
+    if (shared_type == 1u || shared_type == 4u) return true;
+    snprintf(err, cap,
+             "display source: a window was chosen in the desktop's sharing dialog, not a screen; "
+             "%s a screen, or use a window source to record one window",
+             again);
+    return false;
+}
+
+/* Read-only check for a non-empty remembered restore token; never consumes or
+ * rewrites portal-grants.json. */
+static bool grant_exists(const char *dir, const char *key) {
+    char path[PATH_MAX], ke[320], existing[16384];
+    int n = snprintf(path, sizeof path, "%s/portal-grants.json", dir);
+    if (!*dir || !*key || n <= 0 || (size_t)n >= sizeof path) return false;
+    portal_json_escape(key, ke, sizeof ke);
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size >= sizeof existing) {
+        close(fd);
+        return false;
+    }
+    ssize_t got = read(fd, existing, (size_t)st.st_size);
+    close(fd);
+    if (got != st.st_size || memchr(existing, 0, (size_t)got)) return false;
+    existing[got] = 0;
+    const char *p = grant_space(existing);
+    if (*p != '{') return false;
+    p = grant_space(p + 1);
+    size_t klen = strlen(ke);
+    while (*p == '"') {
+        const char *k = end_quote(p + 1);
+        const char *colon = k ? grant_space(k + 1) : NULL;
+        const char *v = colon && *colon == ':' ? grant_space(colon + 1) : NULL;
+        const char *end = v && *v == '"' ? end_quote(v + 1) : NULL;
+        if (!end) return false;
+        if (klen == (size_t)(k - p - 1) && !memcmp(p + 1, ke, klen)) {
+            return end > v + 1;
+        }
+        p = grant_space(end + 1);
+        if (*p != ',') break;
+        p = grant_space(p + 1);
+        if (*p != '"') return false;
+    }
+    return false;
+}
+
 enum Step { CREATE, SELECT_SOURCES, START, OPEN_REMOTE };
 
 static DBusMessage *portal_call(PortalJob *job, enum Step step) {
@@ -784,11 +854,16 @@ static void portal_run_flow(PortalJob *job) {
     strcpy(job->error, "ScreenCast Start failed or timed out");
     msg = portal_call(job, START);
     if (!msg) return;
-    valid = extract_first_stream(msg, &s->node_id, &s->width, &s->height);
+    uint32_t source_type = 0;
+    valid = extract_first_stream(msg, &s->node_id, &s->width, &s->height, &source_type);
     extract_dict_str(msg, "restore_token", job->replacement, sizeof job->replacement);
     db.message_unref(msg);
-    /* An empty/invalid stream list after Start is not a backend failure (no X11 fallback). */
+    /* An empty/invalid stream list or wrong source_type after Start is not a backend failure (no X11 fallback). */
     if (!valid) { strcpy(job->error, "desktop portal returned no PipeWire stream"); return; }
+    if (!check_shared_type(job->types, source_type, job->is_pick, job->error, sizeof job->error)) {
+        job->replacement[0] = '\0';
+        return;
+    }
 
     strcpy(job->error, "OpenPipeWireRemote failed");
     msg = portal_call(job, OPEN_REMOTE);
@@ -1035,6 +1110,7 @@ static bool enqueue(PortalJob *job, const char *key, const char *dir, uint32_t t
     strcpy(job->state_dir, dir);
     job->types = types;
     job->cursor = cursor;
+    job->is_pick = (job == jobs);
     pthread_cond_signal(&changed);
     return true;
 }
@@ -1072,6 +1148,43 @@ uint64_t iso_portal_pick_poll(uint8_t *out, size_t cap) {
     if (done) jobs[0].state = IDLE;
     pthread_mutex_unlock(&portal_lock);
     return (uint64_t)n;
+}
+
+uint64_t iso_portal_selection(const uint8_t *args, size_t alen, uint8_t *out, size_t cap) {
+    if (!args || !out || cap < 64) return 0;
+    char key[160], dir[PATH_MAX];
+    const char *json = (const char *)args;
+    if (!json_str_field(json, alen, "key", key, sizeof key) || !*key ||
+        !json_str_field(json, alen, "state_dir", dir, sizeof dir)) {
+        return 0;
+    }
+    bool live = false, restoring_now = false, is_failed = false;
+    uint32_t w = 0, h = 0;
+    uint64_t now = portal_now_ms();
+    pthread_mutex_lock(&portal_lock);
+    for (int i = 0; i < PORTAL_MAX; ++i) {
+        PortalSession *s = &sessions[i];
+        if (s->id && !strcmp(s->key, key) && s->expires > now) {
+            live = true;
+            w = s->width;
+            h = s->height;
+            break;
+        }
+    }
+    if (!live) {
+        restoring_now = restoring(key) != NULL;
+        is_failed = failed_index(key) != failed_count;
+    }
+    pthread_mutex_unlock(&portal_lock);
+    int n;
+    if (live) {
+        n = snprintf((char *)out, cap, "{\"state\":\"live\",\"width\":%u,\"height\":%u}", w, h);
+    } else if (restoring_now || (!is_failed && grant_exists(dir, key))) {
+        n = snprintf((char *)out, cap, "{\"state\":\"remembered\",\"width\":0,\"height\":0}");
+    } else {
+        n = snprintf((char *)out, cap, "{\"state\":\"needs_pick\"}");
+    }
+    return (n > 0 && (size_t)n < cap) ? (uint64_t)n : 0;
 }
 
 void iso_portal_pick_cancel(void) {

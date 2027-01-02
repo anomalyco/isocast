@@ -5,9 +5,6 @@ namespace isocastd_core
 // names and uses the original request, including the Rust frame spellings.
 priv fn snapshot_check(req: isocast.proto.Request) -> isocast.proto.Request {
     let check = req.clone()
-    if isocast.proto.get(req.params, "canvas").is_str() {
-        check.params = assigned(check.params, "canvas", isocast.proto.string("main"))
-    }
     if req.method == "frame" && req.params.is_object() {
         let p = req.params
         let width = isocast.proto.get(p, "max_width")
@@ -43,7 +40,16 @@ priv struct SnapView {
 
 priv fn snapshot_view(setup: isocast.proto.Setup, p: std.json.Value, jpeg: bool)
     -> SnapView fails { isocast.proto.RpcError } {
-    let v = SnapView { canvas: isocast.proto.text(p, "canvas", "main"),
+    snapshot_view_for(setup, p, jpeg, true)?
+}
+
+priv fn snapshot_view_for(setup: isocast.proto.Setup, p: std.json.Value, jpeg: bool, show_canvases: bool)
+    -> SnapView fails { isocast.proto.RpcError } {
+    let raw_canvas = isocast.proto.get(p, "canvas")
+    if !raw_canvas.is_null() && raw_canvas.as_str().is_none() {
+        fail isocast.proto.invalid("canvas: expected a canvas id string")
+    }
+    let v = SnapView { canvas: raw_canvas.as_str() ?? "main",
         preview: isocast.proto.flag(p, "preview", false), source: isocast.proto.text(p, "source", "") }
     let name = isocast.proto.text(p, if jpeg { "target" } else { "scene" }, if jpeg { "program" } else { "" })
     if jpeg && name == "vertical" && !(setup.sources.any { src => src.id == name }) { name = "vertical-program" }
@@ -56,7 +62,13 @@ priv fn snapshot_view(setup: isocast.proto.Setup, p: std.json.Value, jpeg: bool)
         break
     }
     if v.canvas == "main" { v.canvas = "" }
-    else if !(setup.canvases.any { c => c.id == v.canvas }) { fail isocast.proto.invalid("canvas: unknown canvas") }
+    else if !(setup.canvases.any { c => c.id == v.canvas }) {
+        if !show_canvases { fail isocast.proto.invalid("canvas: unknown canvas") }
+        let ids: Vec<str> = ["main"]
+        for c in setup.canvases { if !c.id.is_empty() && !ids.contains(c.id) { ids.push(c.id.clone()) } }
+        let list = std.text.join(ids, ", ")
+        fail isocast.proto.invalid("canvas: unknown canvas '${v.canvas}'; canvases: $list")
+    }
     if jpeg || name.starts_with("scene:") {
         if (try name.strip_prefix("scene:")) is .Ok(id) {
             if id.is_empty() { fail isocast.proto.invalid("target: expected scene:ID") }
@@ -68,6 +80,7 @@ priv fn snapshot_view(setup: isocast.proto.Setup, p: std.json.Value, jpeg: bool)
         }
     } else { v.scene = name }
     if !v.source.is_empty() && !v.scene.is_empty() { fail isocast.proto.invalid("snapshot: give a source or a scene, not both") }
+    if !v.source.is_empty() && !v.canvas.is_empty() { fail isocast.proto.invalid("canvas: omit canvas for a source") }
     v.program = v.scene.is_empty() && v.source.is_empty() && !v.preview
     v
 }
@@ -138,7 +151,7 @@ priv fn source_enabled(setup: isocast.proto.Setup, id: str) -> bool {
 
 priv fn source_has_video(src: isocast.proto.Source, row: std.json.Value) -> bool {
     match src.kind {
-        "camera" | "display" | "window" | "application" | "browser" | "srt" | "whip" |
+        "camera" | "display" | "window" | "application" | "browser" | "srt" | "rtmp" | "rtsp" | "whip" |
         "image" | "slideshow" | "chat" | "test_pattern" | "ramp10" | "solid" | "color" | "text" => true,
         "media" => {
             let files = isocast.proto.strings(isocast.proto.get(row, "files"))
@@ -206,7 +219,7 @@ priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.
     -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
     if req.notification { return .Null }
     let p = req.params
-    let v = snapshot_view(s.ctl.setup, p, jpeg)?
+    let v = snapshot_view_for(s.ctl.setup, p, jpeg, caller is .LocalPerson { .. })?
     let target = if jpeg { isocast.proto.text(p, "target", "program") } else { isocast.proto.text(p, "scene", "") }
     let ambiguous = jpeg && !v.canvas.is_empty() && (s.ctl.setup.sources.any { src => src.id == target })
     if s.ctl.cover.on && !(caller is .LocalPerson { .. }) && (!v.program || ambiguous) {
@@ -308,14 +321,22 @@ priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.
     let filter_text = !blocked_text.is_empty() || ((caller is .Plugin { .. }) && !s.ctl.cover.on &&
         render_setup_raw(s, caller) != render_setup_raw(s, .LocalPerson { by: "local" }))
     let restricted_caller = caller is .Plugin { .. }
+    let timeout_us = ms * 1000
+    let settle_us = settle_ms * 1000
+    // Match Rust's ensure_engine() before timeout: start a `frame` request's
+    // timeout once the engine reaches .Running (with a 15 s cold-start cap).
+    let wait_running = jpeg && !(s.ctl.engine_state is .Running)
+    let init_until = if wait_running { now.saturating_add(std.num.max(timeout_us, 15_000_000u64)) } else { now.saturating_add(timeout_us) }
+    let init_settle = if wait_running { init_until } else { now.saturating_add(settle_us) }
     let request = SnapRequest { key: s.snap_next, epoch: s.demand.epoch, covered: s.ctl.cover.on,
         version: s.demand.version, cover_sig: if s.ctl.cover.on && v.source.is_empty() { cover_media_sig(s.ctl.setup) } else { "" },
         scene: v.scene.clone(), source: v.source.clone(), canvas: v.canvas.clone(), program: v.program, jpeg, quality: parse_frame_quality(p),
-        width, after: isocast.proto.number(p, "after", 0), until: now+ms*1000, settle: now+settle_ms*1000,
+        width, after: isocast.proto.number(p, "after", 0), until: init_until, settle: init_settle,
         filter_text, blocked_text, restricted_caller, data_read: plugin_data_read(s, caller) }
     if jpeg && !s.ctl.shutdown_requested { s.idle_until = std.num.max(s.idle_until, Host.wall()+FRAME_IDLE_MS) }
     s.snap_queue.push(SnapJob { client: req.client_id, peer: snap_peer, req_id_json: id,
-        remote: is_remote, peer_key, caller: caller.clone(), cover_epoch: s.ctl.cover.epoch, target, request })
+        remote: is_remote, peer_key, caller: caller.clone(), cover_epoch: s.ctl.cover.epoch, target, request,
+        wait_running, timeout_us, settle_us })
     sync_snap_demand(mut s)
     .Null
 }
@@ -471,7 +492,13 @@ priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host, Surfaces } {
     }
     let now = micros()
     let i = 0u64
+    let engine_running = s.ctl.engine_state is .Running
     while i < s.snap_queue.len() {
+        if engine_running && s.snap_queue[i].wait_running {
+            s.snap_queue[i].wait_running = false
+            s.snap_queue[i].request.until = now.saturating_add(s.snap_queue[i].timeout_us)
+            s.snap_queue[i].request.settle = now.saturating_add(s.snap_queue[i].settle_us)
+        }
         let job = s.snap_queue[i]
         if !snapshot_client(s, job) {
             let _ = s.snap_queue.try_remove(i)
@@ -549,7 +576,7 @@ priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host, Surfaces } {
             if ready is .Some(pic) && pic.key == key && pic.epoch == s.demand.epoch {
                 slot.request = .None
                 slot.encoding = key
-            } else if ready.is_none() && slot.request.is_none() {
+            } else if ready.is_none() && (slot.request.is_none() || (slot.request is .Some(r) && r.key == key && r.until != s.snap_queue[0].request.until)) {
                 slot.request = .Some(s.snap_queue[0].request.clone())
             }
         }

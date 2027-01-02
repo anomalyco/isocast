@@ -1,0 +1,1009 @@
+/// Network source inspector rows (RTMP, RTSP, SRT extras, WHIP), Add Source
+/// helpers, live status tracking, and masked write-only credential actions.
+namespace isocast_ui
+
+pub struct LinkNetRow {
+    pub source: str = "",
+    pub kind: str = "",
+    pub state: str = "idle",
+    pub connected: bool = false,
+    pub has_credential: bool = false,
+    pub kbps: u64 = 0,
+    pub stale: bool = false,
+    pub error: str = "",
+}
+
+pub struct LinkNetState {
+    pub rows: Vec<LinkNetRow> = [],
+    pub add_rtmp_mode: str = "listen",
+    pub cred_source: str = "",
+    pub key: LinkSecret = LinkSecret {},
+    pub user: str = "",
+    pub pass: LinkSecret = LinkSecret {},
+    pub srt_pass: LinkSecret = LinkSecret {},
+    pub gen_source: str = "",
+    pub gen_key: str = "",
+    pub err_source: str = "",
+    pub err: str = "",
+    pub busy: bool = false,
+    priv pending_rtsp_user: str = "",
+    priv pending_rtsp_pass: str = "",
+    pub pending_rtsp_source: str = "",
+    pub pending_rtsp_url: str = "",
+    pub pending_rtsp_req: u64 = 0,
+    pub pending_rtsp_ahead: u64 = 0,
+    pub pending_rtsp_wait: bool = false,
+    pub pending_rtsp_confirmed: bool = false,
+    pub pending_rtsp_rev: u64 = 0,
+}
+
+pub fn link_net_drop_pending_rtsp(mut n: LinkNetState) {
+    std.text.zeroize(mut n.pending_rtsp_user)
+    std.text.zeroize(mut n.pending_rtsp_pass)
+    n.pending_rtsp_user = ""
+    n.pending_rtsp_pass = ""
+    n.pending_rtsp_source = ""
+    n.pending_rtsp_url = ""
+    n.pending_rtsp_req = 0
+    n.pending_rtsp_ahead = 0
+    n.pending_rtsp_wait = false
+    n.pending_rtsp_confirmed = false
+    n.pending_rtsp_rev = 0
+}
+
+pub fn link_net_wipe_gen(mut n: LinkNetState) {
+    std.text.zeroize(mut n.gen_key)
+    n.gen_key = ""
+    n.gen_source = ""
+}
+
+pub fn link_net_wipe_drafts(mut n: LinkNetState) {
+    n.key.wipe()
+    std.text.zeroize(mut n.user)
+    n.user = ""
+    n.pass.wipe()
+    n.srt_pass.wipe()
+    n.cred_source = ""
+    link_net_wipe_gen(mut n)
+    link_net_drop_pending_rtsp(mut n)
+}
+
+priv fn link_net_ensure_source(mut n: LinkNetState, id: str) {
+    if n.cred_source != id {
+        n.key.wipe()
+        std.text.zeroize(mut n.user)
+        n.user = ""
+        n.pass.wipe()
+        n.srt_pass.wipe()
+        n.cred_source = id.clone()
+    }
+    if n.err_source != id { n.err = ""; n.err_source = "" }
+    if n.gen_source != id { link_net_wipe_gen(mut n) }
+}
+
+priv fn link_net_upsert(mut n: LinkNetState, row: LinkNetRow) {
+    if row.source.is_empty() { return }
+    if (n.rows.find_index { r => r.source == row.source }) is .Some(i) {
+        n.rows[i] = row.clone()
+    } else if n.rows.len() < 32 {
+        n.rows.push(row.clone())
+    }
+}
+
+priv fn link_net_find(m: Model, id: str) -> Option<LinkNetRow> {
+    for r in m.linkx.net.rows {
+        if r.source == id { return .Some(r.clone()) }
+    }
+    .None
+}
+
+priv fn link_net_parse_row(v: std.json.Value) -> LinkNetRow {
+    let kbps_f = isocast.proto.get(v, "bitrate_kbps").as_f64() ?? 0.0
+    let kbps = if kbps_f > 0.0 && kbps_f.is_finite() { kbps_f.to_u64() } else { 0u64 }
+    LinkNetRow {
+        source: isocast.proto.text(v, "source", ""),
+        kind: isocast.proto.text(v, "kind", ""),
+        state: isocast.proto.text(v, "state", "idle"),
+        connected: isocast.proto.flag(v, "connected", false),
+        has_credential: isocast.proto.flag(v, "has_credential", false),
+        kbps,
+        stale: isocast.proto.flag(v, "stale", false),
+        error: isocast.proto.text(v, "error", ""),
+    }
+}
+
+priv fn link_net_read_list(mut m: Model, list: std.json.Value) {
+    if !list.is_array() { return }
+    for item in isocast.proto.items(list) {
+        link_net_upsert(mut m.linkx.net, link_net_parse_row(item))
+    }
+}
+
+priv fn link_net_read_ingest_links(mut m: Model, ing: std.json.Value) {
+    for item in isocast.proto.items(isocast.proto.get(ing, "links")) {
+        let kind = isocast.proto.text(item, "kind", "")
+        if kind != "srt" && kind != "whip" { continue }
+        let id = isocast.proto.text(item, "source", "")
+        let connected = isocast.proto.flag(item, "connected", false)
+        let enabled = isocast.proto.flag(item, "enabled", false)
+        let hs = isocast.proto.text(item, "state", "offline")
+        let state = if connected { "connected" } else if enabled { "listening" } else { "idle" }
+        link_net_upsert(mut m.linkx.net, LinkNetRow {
+            source: id,
+            kind,
+            state,
+            connected,
+            has_credential: isocast.proto.flag(item, "encrypted", false),
+            kbps: isocast.proto.number(item, "bitrate_kbps", 0),
+            stale: connected && hs != "healthy",
+            error: isocast.proto.text(item, "error", ""),
+        })
+    }
+}
+
+priv fn link_net_plain_error(msg: str) -> str {
+    let low = std.text.ascii_lower_str(msg)
+    if low.contains("local person") { return "Change this on the engine computer" }
+    if low.contains("omit the stream path") { return "Remove the stream name from Address first" }
+    if low.contains("valid url") { return "Enter a valid address first" }
+    if low.contains("empty") { return "Enter a value first" }
+    "Could not update credentials"
+}
+
+priv fn link_net_reply(mut m: Model, mut out: Vec<Cmd>, method: str, err: std.json.Value, res: std.json.Value) -> bool {
+    if method == "netsrc_status" {
+        if err.is_null() {
+            let list = isocast.proto.get(res, "sources")
+            if list.is_array() { link_net_read_list(mut m, list) }
+            else if res.is_object() { link_net_upsert(mut m.linkx.net, link_net_parse_row(res)) }
+        }
+        return true
+    }
+    if method is "source_credential_set" | "source_credential_clear" {
+        m.linkx.net.busy = false
+        if !err.is_null() {
+            m.linkx.net.err = link_net_plain_error(isocast.proto.text(err, "message", ""))
+            return true
+        }
+        let id = isocast.proto.text(res, "source", "")
+        let has = isocast.proto.flag(res, "has_credential", false)
+        m.linkx.net.err = ""
+        m.linkx.net.err_source = ""
+        if (m.linkx.net.rows.find_index { r => r.source == id }) is .Some(i) {
+            m.linkx.net.rows[i].has_credential = has
+        } else if !id.is_empty() {
+            link_net_upsert(mut m.linkx.net, LinkNetRow { source: id.clone(), has_credential: has })
+        }
+        let gen = isocast.proto.text(res, "stream_key", "")
+        defer std.text.zeroize(mut gen)
+        if !gen.is_empty() && !link_restricted(m) {
+            link_net_wipe_gen(mut m.linkx.net)
+            m.linkx.net.gen_source = id.clone()
+            m.linkx.net.gen_key = gen.clone()
+        } else if method == "source_credential_clear" {
+            link_net_wipe_gen(mut m.linkx.net)
+        }
+        if m.can("netsrc_status") && !id.is_empty() {
+            wonder(mut m, mut out, "netsrc_status", jo([("source", js(id))]))
+        }
+        return true
+    }
+    false
+}
+
+priv fn link_net_open_kind(m: Model) -> str {
+    if m.ed.open.is_empty() { return "" }
+    let row = look_up(m.raw, "sources@${m.ed.open}")
+    if row.is_object() { return isocast.proto.text(row, "kind", "") }
+    ""
+}
+
+priv fn link_net_has_any(m: Model) -> bool {
+    rows_of(m.raw, "sources").any { r => isocast.proto.text(r, "kind", "") is "rtmp" | "rtsp" }
+}
+
+priv fn link_net_enabled_count(m: Model) -> u64 {
+    let n = 0u64
+    for r in rows_of(m.raw, "sources") {
+        let k = isocast.proto.text(r, "kind", "")
+        if (k == "rtmp" || k == "rtsp") && isocast.proto.flag(r, "enabled", true) { n += 1 }
+    }
+    n
+}
+
+priv fn link_net_next_rtmp_port(m: Model) -> u64 {
+    let port = 1935u64
+    for _ in 0..16 {
+        let used = rows_of(m.raw, "sources").any { r =>
+            isocast.proto.text(r, "kind", "") == "rtmp" &&
+                isocast.proto.flag(r, "enabled", true) &&
+                isocast.proto.netsrc_mode(r) == "listen" &&
+                isocast.proto.number(r, "port", 1935) == port
+        }
+        if !used { return port }
+        port += 1
+    }
+    port
+}
+
+priv fn link_net_has_userinfo(url: str) -> bool {
+    let .Ok(sp) = try url.split_once("://") else { return false }
+    let rest = sp.after
+    let sl = rest.find("/") ?? rest.len()
+    let qm = rest.find("?") ?? rest.len()
+    let end = std.num.min(sl, qm)
+    rest[0..end].contains("@")
+}
+
+priv fn link_net_clean_secret(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b < 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+/// Splits optional `user:pass@` out of an RTSP/RTSPS URL so credentials never
+/// enter the setup, undo history, or notes. Error text never echoes input.
+priv fn link_net_split_rtsp_url(raw: str) -> Result<(str, str, str), str> {
+    let t = raw.trim()
+    if !link_net_has_userinfo(t) { return .Ok((t.clone(), "", "")) }
+    if !t.starts_with("rtsp://") && !t.starts_with("rtsps://") {
+        return .Err("Use an rtsp:// or rtsps:// address")
+    }
+    let .Ok(sp) = try t.split_once("://") else { return .Err("Enter a valid RTSP address") }
+    let rest = sp.after
+    let end = std.num.min(rest.find("/") ?? rest.len(), rest.find("?") ?? rest.len())
+    let auth = rest[0..end]
+    let at = auth.rfind("@") ?? return .Err("Enter a valid RTSP address")
+    let host_part = auth[(at + 1)..auth.len()]
+    if host_part.is_empty() || host_part.starts_with(":") {
+        return .Err("Include a camera host, like rtsp://192.168.1.50:554/stream")
+    }
+    let u = std.url.parse_view(t) ?? return .Err("Enter a valid RTSP address")
+    let colon = u.userinfo.find(":") ?? return .Err("Include username and password as user:pass@host")
+    let user = std.text.with_capacity(u.userinfo.len())
+    let pass = std.text.with_capacity(u.userinfo.len())
+    if (try std.url.decode_segment(u.userinfo[..colon], mut user)).is_err() ||
+        (try std.url.decode_segment(u.userinfo[(colon + 1)..], mut pass)).is_err() {
+        std.text.zeroize(mut user)
+        std.text.zeroize(mut pass)
+        return .Err("Could not read credentials from the RTSP address")
+    }
+    if user.is_empty() || user.len() > 256 || user.contains(":") || !link_net_clean_secret(user) ||
+        !link_net_clean_secret(pass) || user.len() + 1 + pass.len() > 4096 {
+        std.text.zeroize(mut user)
+        std.text.zeroize(mut pass)
+        return .Err("Use printable username and password (no ':' in username)")
+    }
+    let clean = "${sp.before}://$host_part${rest[end..rest.len()]}"
+    .Ok((clean, user, pass))
+}
+
+/// Splits optional `passphrase` and `pbkeylen` out of an SRT URL.
+/// Returns `(clean_url, passphrase, pbkeylen)` with `pbkeylen == 0` when none.
+priv fn link_net_split_srt_url(raw: str) -> Result<(str, str, u8), str> {
+    let t = raw.trim()
+    if t.is_empty() { return .Ok(("", "", 0u8)) }
+    let .Ok(u) = (try srt.parse_url(t)) else { return .Err("Not a valid SRT URL") }
+    let pw_bytes = u.passphrase()
+    if pw_bytes.is_empty() && u.pbkeylen == 0 {
+        let wu = u
+        props_srt_wipe(mut wu)
+        return .Ok((t.clone(), "", 0u8))
+    }
+    if pw_bytes.is_empty() {
+        let wu = u
+        props_srt_wipe(mut wu)
+        return .Err("Include a passphrase with pbkeylen")
+    }
+    if u.mode != .Listener {
+        let wu = u
+        props_srt_wipe(mut wu)
+        return .Err("SRT passphrases require listener mode")
+    }
+    let kl = if u.pbkeylen == 0 { 16u8 } else { u.pbkeylen }
+    let pass = std.text.from_utf8_slice(pw_bytes) ?? ""
+    if pass.len() < 10 || pass.len() > 79 || !(kl == 16u8 || kl == 24u8 || kl == 32u8) {
+        std.text.zeroize(mut pass)
+        let wu = u
+        props_srt_wipe(mut wu)
+        return .Err("Use 10 to 79 characters for the passphrase")
+    }
+    let clean = props_srt_build(u.host, u.port, "listener", u.latency.to_u64(), u.stream_id, u.maxbw)
+    let wu = u
+    props_srt_wipe(mut wu)
+    .Ok((clean, pass, kl))
+}
+
+priv struct LinkRtspCred {
+    source: str,
+    url: str,
+    user: str,
+    pass: str,
+}
+
+priv fn link_net_queue_rtsp_cred(mut m: Model, mut out: Vec<Cmd>, cred: LinkRtspCred, sent_id: u64, ahead: u64, send_now: bool) {
+    if cred.source.is_empty() || cred.user.is_empty() || link_restricted(m) { return }
+    if m.mode is .Demo {
+        if (m.linkx.net.rows.find_index { r => r.source == cred.source }) is .Some(i) {
+            m.linkx.net.rows[i].has_credential = true
+        } else {
+            link_net_upsert(mut m.linkx.net, LinkNetRow { source: cred.source.clone(), kind: "rtsp", has_credential: true })
+        }
+        return
+    }
+    if send_now {
+        m.linkx.net.busy = true
+        m.linkx.net.err_source = cred.source.clone()
+        wonder(mut m, mut out, "source_credential_set", jo([("source", js(cred.source)), ("username", js(cred.user)), ("password", js(cred.pass))]))
+        return
+    }
+    link_net_drop_pending_rtsp(mut m.linkx.net)
+    m.linkx.net.pending_rtsp_user = cred.user.clone()
+    m.linkx.net.pending_rtsp_pass = cred.pass.clone()
+    m.linkx.net.pending_rtsp_source = cred.source.clone()
+    m.linkx.net.pending_rtsp_url = cred.url.clone()
+    m.linkx.net.pending_rtsp_req = sent_id
+    m.linkx.net.pending_rtsp_ahead = ahead
+    m.linkx.net.pending_rtsp_wait = true
+}
+
+priv fn link_net_queue_srt_pass(mut m: Model, mut out: Vec<Cmd>, id: str, pass: str, kl: u8, sent_id: u64, ahead: u64, send_now: bool) {
+    if id.is_empty() || pass.is_empty() || link_restricted(m) { return }
+    if m.mode is .Demo {
+        m.linkx.has_passphrase = true
+        m.linkx.saved_pbkeylen = kl
+        return
+    }
+    if send_now {
+        call(mut m, mut out, "srt_key_set", jo([("source", js(id)), ("passphrase", js(pass)), ("pbkeylen", jn(kl.to_u64()))]))
+        return
+    }
+    link_drop_pending_key(mut m.linkx)
+    m.linkx.pending_key = pass.clone()
+    m.linkx.pending_key_source = id.clone()
+    m.linkx.pending_key_len = kl
+    m.linkx.pending_key_req = sent_id
+    m.linkx.pending_key_ahead = ahead
+    m.linkx.pending_key_wait = true
+}
+
+priv fn link_net_setup_has_rtsp(result: std.json.Value, id: str, url: str) -> bool {
+    if id.is_empty() { return false }
+    let setup = if isocast.proto.get(result, "setup").is_object() { isocast.proto.get(result, "setup") } else { result.clone() }
+    if !setup.is_object() { return false }
+    for row in isocast.proto.items(isocast.proto.get(setup, "sources")) {
+        if isocast.proto.text(row, "id", "") == id && isocast.proto.text(row, "kind", "") == "rtsp" &&
+            (url.is_empty() || isocast.proto.text(row, "url", "") == url) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn link_net_flush_pending_rtsp(mut m: Model, mut out: Vec<Cmd>, result: std.json.Value) {
+    if !m.linkx.net.pending_rtsp_confirmed || m.linkx.net.pending_rtsp_source.is_empty() { return }
+    if link_restricted(m) { link_net_drop_pending_rtsp(mut m.linkx.net); return }
+    let rev = isocast.proto.number(result, "revision", 0)
+    if m.linkx.net.pending_rtsp_rev > 0 && rev < m.linkx.net.pending_rtsp_rev {
+        ask(mut m, mut out, "get")
+        return
+    }
+    let src_id = m.linkx.net.pending_rtsp_source.clone()
+    let want_url = m.linkx.net.pending_rtsp_url.clone()
+    if !link_net_setup_has_rtsp(result, src_id, want_url) {
+        link_net_drop_pending_rtsp(mut m.linkx.net)
+        return
+    }
+    let user = m.linkx.net.pending_rtsp_user.clone()
+    let pass = m.linkx.net.pending_rtsp_pass.clone()
+    defer { std.text.zeroize(mut user); std.text.zeroize(mut pass) }
+    link_net_drop_pending_rtsp(mut m.linkx.net)
+    if !user.is_empty() {
+        m.linkx.net.busy = true
+        m.linkx.net.err_source = src_id.clone()
+        wonder(mut m, mut out, "source_credential_set", jo([("source", js(src_id)), ("username", js(user)), ("password", js(pass))]))
+    }
+}
+
+priv fn link_net_on_apply(mut m: Model, mut out: Vec<Cmd>, id: u64, err: std.json.Value, res: std.json.Value) {
+    if !m.linkx.net.pending_rtsp_wait { return }
+    let is_ours = if m.linkx.net.pending_rtsp_req != 0 {
+        id == m.linkx.net.pending_rtsp_req
+    } else if m.linkx.net.pending_rtsp_ahead > 0 {
+        m.linkx.net.pending_rtsp_ahead -= 1
+        false
+    } else {
+        true
+    }
+    if !is_ours { return }
+    m.linkx.net.pending_rtsp_wait = false
+    m.linkx.net.pending_rtsp_req = 0
+    if !err.is_null() {
+        link_net_drop_pending_rtsp(mut m.linkx.net)
+        return
+    }
+    m.linkx.net.pending_rtsp_confirmed = true
+    m.linkx.net.pending_rtsp_rev = isocast.proto.number(res, "revision", 0)
+    if isocast.proto.get(res, "setup").is_object() {
+        link_net_flush_pending_rtsp(mut m, mut out, res)
+    } else {
+        ask(mut m, mut out, "get")
+    }
+}
+
+priv fn link_net_check_url(kind: str, raw: str) -> (bool, str) {
+    let t = raw.trim()
+    if t.is_empty() { return (false, "Enter an address") }
+    if t.contains(" ") || t.contains("#") { return (false, "Address cannot contain spaces or #") }
+    if link_net_has_userinfo(t) {
+        return (false, "Enter credentials in the inspector after adding")
+    }
+    if kind == "rtmp" {
+        if !t.starts_with("rtmp://") && !t.starts_with("rtmps://") {
+            return (false, "Use an rtmp:// or rtmps:// address")
+        }
+        let .Ok(sp) = try t.split_once("://") else { return (false, "Enter a valid RTMP address") }
+        let sl = sp.after.find("/") ?? return (false, "Include an app path, like rtmp://host/live")
+        if sl == 0 || sl + 1 >= sp.after.len() { return (false, "Include a host and app path") }
+        return (true, "")
+    }
+    if !t.starts_with("rtsp://") && !t.starts_with("rtsps://") {
+        return (false, "Use an rtsp:// or rtsps:// address")
+    }
+    let .Ok(sp) = try t.split_once("://") else { return (false, "Enter a valid RTSP address") }
+    if sp.after.is_empty() || sp.after.starts_with("/") || sp.after.starts_with(":") {
+        return (false, "Include a camera host, like rtsp://192.168.1.50:554/stream")
+    }
+    (true, "")
+}
+
+priv fn link_net_send_url(m: Model, row: std.json.Value) -> str {
+    let bind = isocast.proto.text(row, "bind", "127.0.0.1")
+    let host = if bind == "0.0.0.0" || bind == "::" {
+        let lan = link_lan_addresses(m)
+        if !lan.is_empty() { lan[0].clone() } else { "127.0.0.1" }
+    } else { bind }
+    let shown_host = if host.contains(":") && !host.starts_with("[") { "[$host]" } else { host }
+    let port = isocast.proto.number(row, "port", 1935)
+    let app = isocast.proto.text(row, "app", "live")
+    let app_s = if app.is_empty() { "live" } else { app }
+    "rtmp://$shown_host:$port/$app_s"
+}
+
+priv fn link_net_audio_label(m: Model, pick: str) -> str {
+    if pick.is_empty() || pick == "own" { return "From this feed" }
+    if pick == "none" { return "None" }
+    for r in rows_of(m.raw, "sources") {
+        if isocast.proto.text(r, "id", "") == pick {
+            let nm = isocast.proto.text(r, "name", "")
+            return if nm.is_empty() { pick.clone() } else { nm }
+        }
+    }
+    pick.clone()
+}
+
+priv fn link_net_audio_choices(m: Model, id: str) -> Vec<Choice> {
+    let row = look_up(m.raw, "sources@$id")
+    let cur = isocast.proto.text(row, "audio_source", "own")
+    let now = if cur.is_empty() { "own" } else { cur }
+    let out: Vec<Choice> = [
+        Choice { label: "From this feed", value: js("own"), on: now == "own" },
+        Choice { label: "None", value: js("none"), on: now == "none" },
+    ]
+    for r in rows_of(m.raw, "sources") {
+        let sid = isocast.proto.text(r, "id", "")
+        let sk = isocast.proto.text(r, "kind", "")
+        if sid.is_empty() || sid == id || !sound_kind(sk) { continue }
+        let nm = isocast.proto.text(r, "name", "")
+        out.push(Choice { label: if nm.is_empty() { sid.clone() } else { nm }, value: js(sid), on: now == sid })
+    }
+    out
+}
+
+priv fn link_net_bind_choices(m: Model, id: str) -> Vec<Choice> {
+    let cur = isocast.proto.text(look_up(m.raw, "sources@$id"), "bind", "127.0.0.1")
+    let opts: Vec<str> = ["127.0.0.1"]
+    for a in link_lan_addresses(m) {
+        if !opts.contains(a) { opts.push(a.clone()) }
+    }
+    if !opts.contains("0.0.0.0") { opts.push("0.0.0.0") }
+    if !cur.is_empty() && !opts.contains(cur) { opts.push(cur.clone()) }
+    [Choice { label: link_addr_label(a), value: js(a), on: a == cur } for a in opts]
+}
+
+priv fn link_net_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) -> bool {
+    if rest == "add-rtmp-mode" {
+        let mode = value.as_str() ?? "listen"
+        m.linkx.net.add_rtmp_mode = if mode == "pull" { "pull" } else { "listen" }
+        m.ed.failed = ""
+        return true
+    }
+    if !rest.starts_with("net/") { return false }
+    let tail = rest[4..rest.len()].clone()
+    let .Ok(sp) = try tail.split_once("/") else { return true }
+    let id = sp.before.clone()
+    let field = sp.after.clone()
+    if field == "user" {
+        if link_restricted(m) { return true }
+        link_net_ensure_source(mut m.linkx.net, id)
+        m.linkx.net.user = (value.as_str() ?? "").trim().clone()
+        return true
+    }
+    if field == "audio" {
+        if !far_may_edit(m) { return true }
+        let pick = value.as_str() ?? "own"
+        let _ = edit_now(mut m, mut out, jo([("sources", ja([jo([("id", js(id)), ("audio_source", js(pick))])]))]), "Change audio source")
+        return true
+    }
+    if link_restricted(m) { return true }
+    if field == "mode" {
+        let mode = if (value.as_str() ?? "") == "pull" { "pull" } else { "listen" }
+        let row = look_up(m.raw, "sources@$id")
+        if mode == "listen" {
+            let port = isocast.proto.number(row, "port", link_net_next_rtmp_port(m))
+            let app = isocast.proto.text(row, "app", "live")
+            let bind = isocast.proto.text(row, "bind", "127.0.0.1")
+            let _ = edit_now(mut m, mut out, jo([("sources", ja([jo([("id", js(id)), ("mode", js("listen")), ("bind", js(bind)), ("port", jn(port)), ("app", js(if app.is_empty() { "live" } else { app })), ("url", .Null)])]))]), "Switch RTMP mode")
+        } else {
+            let url = isocast.proto.text(row, "url", "")
+            let p = if url.is_empty() {
+                jo([("id", js(id)), ("mode", js("pull")), ("enabled", jn(false))])
+            } else {
+                jo([("id", js(id)), ("mode", js("pull"))])
+            }
+            let _ = edit_now(mut m, mut out, jo([("sources", ja([p]))]), "Switch RTMP mode")
+        }
+        return true
+    }
+    if field == "bind" {
+        let b = (value.as_str() ?? "127.0.0.1").trim().clone()
+        if !b.is_empty() {
+            let _ = edit_now(mut m, mut out, jo([("sources", ja([jo([("id", js(id)), ("bind", js(b))])]))]), "Change RTMP bind address")
+        }
+        return true
+    }
+    if field == "port" {
+        let raw = value.as_f64() ?? 1935.0
+        let port = if raw.is_finite() { std.num.clamp(raw, 1.0, 65535.0).to_u64() } else { 1935u64 }
+        let _ = edit_now(mut m, mut out, jo([("sources", ja([jo([("id", js(id)), ("port", jn(port))])]))]), "Change RTMP port")
+        return true
+    }
+    if field == "app" {
+        let app = (value.as_str() ?? "").trim().clone()
+        if !app.is_empty() {
+            let _ = edit_now(mut m, mut out, jo([("sources", ja([jo([("id", js(id)), ("app", js(app))])]))]), "Change RTMP app")
+        }
+        return true
+    }
+    if field == "url" {
+        let row = look_up(m.raw, "sources@$id")
+        let kind = isocast.proto.text(row, "kind", "")
+        let cur = isocast.proto.text(row, "url", "")
+        let u = (value.as_str() ?? "").trim().clone()
+        defer std.text.zeroize(mut u)
+        let user = ""
+        let pass = ""
+        defer { std.text.zeroize(mut user); std.text.zeroize(mut pass) }
+        let clean = u.clone()
+        if kind == "rtsp" {
+            match link_net_split_rtsp_url(u) {
+                .Ok((c, usr, pw)) => { clean = c; user = usr; pass = pw },
+                .Err(why) => { m.linkx.net.err_source = id; m.linkx.net.err = why; return true },
+            }
+            if !user.is_empty() && !m.can("source_credential_set") {
+                m.linkx.net.err_source = id
+                m.linkx.net.err = "This engine can't store RTSP credentials"
+                return true
+            }
+        }
+        let (ok, why) = link_net_check_url(kind, clean)
+        if !ok {
+            m.linkx.net.err_source = id
+            m.linkx.net.err = why
+            return true
+        }
+        m.linkx.net.err = ""
+        m.linkx.net.err_source = ""
+        if clean == cur {
+            if !user.is_empty() {
+                link_net_queue_rtsp_cred(mut m, mut out, LinkRtspCred { source: id.clone(), url: clean.clone(), user: user.clone(), pass: pass.clone() }, 0u64, 0u64, true)
+            }
+            return true
+        }
+        let immediate = m.mode is .Live && !editing(m) && m.edits.is_empty()
+        let sent_id = if immediate { m.next_id } else { 0u64 }
+        let ahead = if m.mode is .Live { link_applies_ahead(m) } else { 0u64 }
+        if edit_now(mut m, mut out, jo([("sources", ja([jo([("id", js(id)), ("url", js(clean))])]))]), "Change address") && !user.is_empty() {
+            link_net_queue_rtsp_cred(mut m, mut out, LinkRtspCred { source: id.clone(), url: clean.clone(), user: user.clone(), pass: pass.clone() }, sent_id, ahead, false)
+        }
+        return true
+    }
+    if field == "stale" {
+        let raw = value.as_f64() ?? 3.0
+        let ms = if raw.is_finite() { std.num.clamp((raw * 1000.0).round(), 250.0, 60000.0).to_u64() } else { 3000u64 }
+        let _ = edit_now(mut m, mut out, jo([("sources", ja([jo([("id", js(id)), ("stale_ms", jn(ms))])]))]), "Change stale timeout")
+        return true
+    }
+    if field == "bonding" {
+        let b = value.as_str() ?? "none"
+        let _ = edit_now(mut m, mut out, jo([("sources", ja([jo([("id", js(id)), ("bonding", js(b))])]))]), "Change SRT bonding")
+        return true
+    }
+    true
+}
+
+priv fn link_net_choices(m: Model, rest: str) -> Vec<Choice> {
+    if !rest.starts_with("net/") { return [] }
+    let tail = rest[4..rest.len()].clone()
+    let .Ok(sp) = try tail.split_once("/") else { return [] }
+    if sp.after == "audio" { return link_net_audio_choices(m, sp.before) }
+    if sp.after == "bind" { return link_net_bind_choices(m, sp.before) }
+    []
+}
+
+priv fn link_net_status_text(m: Model, p: Pal, id: str, enabled: bool) -> (str, ui.Color) {
+    if !enabled { return ("Off", p.faint) }
+    let .Some(r) = link_net_find(m, id) else {
+        return (if m.mode is .Live { "Idle" } else { "Not connected" }, p.faint)
+    }
+    if r.connected {
+        if r.stale { return ("No recent media", p.dim) }
+        if r.kbps > 0 { return ("Connected \u{00b7} ${grouped(r.kbps)} kb/s", p.green_ink) }
+        return ("Connected", p.green_ink)
+    }
+    match r.state {
+        "listening" => ("Waiting for stream", p.dim)
+        "waiting_for_key" => ("Needs stream key", p.red_ink)
+        "connecting" => ("Connecting", p.dim)
+        "reconnecting" => ("Reconnecting", if r.error.is_empty() { p.dim } else { p.red_ink })
+        "off" => ("Off", p.faint)
+        _ => ("Not connected", p.faint)
+    }
+}
+
+priv fn link_net_status_row(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, enabled: bool) {
+    let (txt, col) = link_net_status_text(m, p, id, enabled)
+    side_row(mut v, p, "net-st", "Status") { mut v =>
+        one_line(mut v, "t", txt, SIDE_CONTROL, body(), col)
+    }
+}
+
+priv fn link_net_stale_val(ms: u64) -> std.json.Value {
+    if ms % 1000 == 0 { jn(ms / 1000) } else { jn(ms.to_f64() / 1000.0) }
+}
+
+priv fn link_net_stale_text(ms: u64) -> str {
+    if ms % 1000 == 0 { "${ms / 1000} s" } else { "${ms.to_f64() / 1000.0} s" }
+}
+
+priv fn link_net_audio_row(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json.Value) {
+    let pick = isocast.proto.text(row, "audio_source", "own")
+    let lbl = link_net_audio_label(m, pick)
+    side_row(mut v, p, "net-aud", "Audio") { mut v =>
+        if far_may_edit(m) { pop(mut v, p, "pick", lbl, SIDE_CONTROL, "linkx:net/$id/audio") }
+        else { one_line(mut v, "t", lbl, SIDE_CONTROL, body(), p.dim) }
+    }
+}
+
+priv fn link_net_err_row(m: Model, mut v: ui.View<Msg>, p: Pal, id: str) {
+    if m.linkx.net.err_source == id && !m.linkx.net.err.is_empty() {
+        v.row("net-err", ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, pad: ui.Insets { left: SIDE_LABEL + GAP } }) { mut v =>
+            one_line(mut v, "t", m.linkx.net.err, SIDE_CONTROL, small(), p.red_ink)
+        }
+    }
+}
+
+/// Inspector rows for an RTMP source (listen or pull).
+pub fn link_net_rtmp_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json.Value) {
+    let locked = link_restricted(m)
+    let enabled = isocast.proto.flag(row, "enabled", true)
+    let mode = isocast.proto.netsrc_mode(row)
+    let has_cred = if link_net_find(m, id) is .Some(r) { r.has_credential } else { false }
+    let active_key = m.linkx.net.cred_source == id && !m.linkx.net.key.is_empty()
+    let shown_key = if m.linkx.net.cred_source == id { m.linkx.net.key.shown.clone() } else { ui.TextField {} }
+    link_net_status_row(m, mut v, p, id, enabled)
+    side_row(mut v, p, "rtmp-mode", "Mode") { mut v =>
+        if locked {
+            say(mut v, "t", if mode == "listen" { "Receive" } else { "Pull" }, body(), p.dim)
+        } else {
+            segments(mut v, p, "pick", .Fixed { pt: 160.0 }, [("Receive", js("listen")), ("Pull", js("pull"))], js(mode), "linkx:net/$id/mode")
+        }
+    }
+    if mode == "listen" {
+        let send_url = link_net_send_url(m, row)
+        v.row("rtmp-send", ui.Box { align: .Start, gap: GAP, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
+            let lst = v.style(ui.Style { font: body(), color: .Some(p.dim) })
+            v.text_box("label", "Send to", .Fixed { pt: SIDE_LABEL }, .Hug, lst)
+            v.col("val", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                let ust = v.style(ui.Style { font: mono(), color: .Some(p.ink) })
+                v.text_box("u", send_url.clone(), .Fill, .Hug, ust)
+                button(mut v, p, "copy", "Copy", .Quiet, .Hug, 22.0, true, .LinkX(.NetCopy(send_url.clone())))
+            }
+        }
+        let bind = isocast.proto.text(row, "bind", "127.0.0.1")
+        let port = isocast.proto.number(row, "port", 1935)
+        let app = isocast.proto.text(row, "app", "live")
+        side_row(mut v, p, "rtmp-bind", "Address") { mut v =>
+            if locked { one_line(mut v, "t", link_addr_label(bind), SIDE_CONTROL, body(), p.dim) }
+            else { pop(mut v, p, "pick", link_addr_label(bind), SIDE_CONTROL, "linkx:net/$id/bind") }
+        }
+        side_row(mut v, p, "rtmp-port", "Port") { mut v =>
+            if locked { say(mut v, "t", "$port", mono(), p.dim) }
+            else { number(m, mut v, p, "n", jn(port), 76.0, "", "linkx:net/$id/port") }
+        }
+        side_row(mut v, p, "rtmp-app", "App") { mut v =>
+            if locked { one_line(mut v, "t", app, SIDE_CONTROL, mono(), p.dim) }
+            else { entry(m, mut v, p, "field", "live", app, .Fill, "linkx:net/$id/app") }
+        }
+    } else {
+        let url = isocast.proto.text(row, "url", "")
+        side_row(mut v, p, "rtmp-url", "Address") { mut v =>
+            if locked { one_line(mut v, "t", if url.is_empty() { "Not set" } else { url }, SIDE_CONTROL, body(), p.dim) }
+            else { entry(m, mut v, p, "field", "rtmp://host/live/stream", url, .Fill, "linkx:net/$id/url") }
+        }
+    }
+    side_row(mut v, p, "rtmp-key", "Stream key") { mut v =>
+        if locked {
+            say(mut v, "t", if has_cred { "Saved" } else { "None" }, body(), p.dim)
+        } else {
+            let hint = if has_cred { "Saved" } else if mode == "listen" { "Required" } else { "Optional" }
+            let st = field_style(mut v, p, shown_key.value.is_empty())
+            let owner = id.clone()
+            v.text_field("secret", hint, shown_key, ui.FieldSpec { w: .Fill, h: .Fixed { pt: FIELD_H }, font: .Some(body()), style: st }) { move c => Msg.LinkX(.NetKey { id: owner.clone(), change: c }) }
+            v.on_key(.Enter, ui.Mods {}, .LinkX(.NetKeySave(id.clone())))
+            keeps_arrows(m, mut v)
+            if active_key {
+                button(mut v, p, "save", "Save", .Solid, .Hug, FIELD_H, m.ready() && !m.linkx.net.busy, .LinkX(.NetKeySave(id.clone())))
+            } else if has_cred {
+                button(mut v, p, "clear", "Clear", .Quiet, .Hug, FIELD_H, m.ready() && !m.linkx.net.busy, .LinkX(.NetCredClear(id.clone())))
+            }
+        }
+    }
+    if !locked && mode == "listen" {
+        if m.linkx.net.gen_source == id && !m.linkx.net.gen_key.is_empty() {
+            let gk = m.linkx.net.gen_key.clone()
+            side_row(mut v, p, "rtmp-gen", "New key") { mut v =>
+                one_line(mut v, "k", gk.clone(), SIDE_CONTROL - 104.0, mono(), p.ink)
+                button(mut v, p, "copy", "Copy", .Plain, .Hug, FIELD_H, true, .LinkX(.NetCopy(gk.clone())))
+                button(mut v, p, "hide", "Hide", .Quiet, .Hug, FIELD_H, true, .LinkX(.NetKeyHide))
+            }
+        } else {
+            side_row(mut v, p, "rtmp-gen", "") { mut v =>
+                button(mut v, p, "gen", "Generate key", .Plain, .Hug, FIELD_H, m.ready() && !m.linkx.net.busy, .LinkX(.NetKeyGen(id.clone())))
+            }
+        }
+    }
+    link_net_err_row(m, mut v, p, id)
+    link_net_audio_row(m, mut v, p, id, row)
+    let stale_ms = isocast.proto.number(row, "stale_ms", 3000)
+    side_row(mut v, p, "rtmp-stale", "Stale after") { mut v =>
+        if locked { say(mut v, "t", link_net_stale_text(stale_ms), body(), p.dim) }
+        else { number(m, mut v, p, "n", link_net_stale_val(stale_ms), 76.0, "s", "linkx:net/$id/stale") }
+    }
+    side_row(mut v, p, "rtmp-on", "Enabled") { mut v =>
+        if !far_may_edit(m) || (locked && !enabled) { say(mut v, "t", if enabled { "On" } else { "Off" }, body(), p.dim) }
+        else { toggle_to(mut v, p, "on", enabled, "edit:sources@$id/enabled") }
+    }
+}
+
+/// Inspector rows for an RTSP source.
+pub fn link_net_rtsp_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json.Value) {
+    let locked = link_restricted(m)
+    let enabled = isocast.proto.flag(row, "enabled", true)
+    let url = isocast.proto.text(row, "url", "")
+    let allow_md5 = isocast.proto.flag(row, "allow_md5", true)
+    let has_cred = if link_net_find(m, id) is .Some(r) { r.has_credential } else { false }
+    let same = m.linkx.net.cred_source == id
+    let user_val = if same { m.linkx.net.user.clone() } else { "" }
+    let shown_pw = if same { m.linkx.net.pass.shown.clone() } else { ui.TextField {} }
+    let can_save = same && (!m.linkx.net.user.is_empty() || !m.linkx.net.pass.is_empty())
+    link_net_status_row(m, mut v, p, id, enabled)
+    side_row(mut v, p, "rtsp-url", "Address") { mut v =>
+        if locked { one_line(mut v, "t", if url.is_empty() { "Not set" } else { url }, SIDE_CONTROL, body(), p.dim) }
+        else { entry(m, mut v, p, "field", "rtsp://host:554/stream", url, .Fill, "linkx:net/$id/url") }
+    }
+    if locked {
+        side_row(mut v, p, "rtsp-auth", "Login") { mut v =>
+            say(mut v, "t", if has_cred { "Saved" } else { "None" }, body(), p.dim)
+        }
+    } else {
+        let hint = if has_cred { "Saved" } else { "Optional" }
+        side_row(mut v, p, "rtsp-user", "Username") { mut v =>
+            entry(m, mut v, p, "field", hint, user_val, .Fill, "linkx:net/$id/user")
+        }
+        side_row(mut v, p, "rtsp-pass", "Password") { mut v =>
+            let st = field_style(mut v, p, shown_pw.value.is_empty())
+            let owner = id.clone()
+            v.text_field("secret", hint, shown_pw, ui.FieldSpec { w: .Fill, h: .Fixed { pt: FIELD_H }, font: .Some(body()), style: st }) { move c => Msg.LinkX(.NetPass { id: owner.clone(), change: c }) }
+            v.on_key(.Enter, ui.Mods {}, .LinkX(.NetRtspSave(id.clone())))
+            keeps_arrows(m, mut v)
+            if can_save {
+                button(mut v, p, "save", "Save", .Solid, .Hug, FIELD_H, m.ready() && !m.linkx.net.busy, .LinkX(.NetRtspSave(id.clone())))
+            } else if has_cred {
+                button(mut v, p, "clear", "Clear", .Quiet, .Hug, FIELD_H, m.ready() && !m.linkx.net.busy, .LinkX(.NetCredClear(id.clone())))
+            }
+        }
+    }
+    link_net_err_row(m, mut v, p, id)
+    side_row(mut v, p, "rtsp-md5", "Legacy MD5") { mut v =>
+        if locked { say(mut v, "t", if allow_md5 { "On" } else { "Off" }, body(), p.dim) }
+        else { toggle_to(mut v, p, "on", allow_md5, "edit:sources@$id/allow_md5") }
+    }
+    link_net_audio_row(m, mut v, p, id, row)
+    let stale_ms = isocast.proto.number(row, "stale_ms", 3000)
+    side_row(mut v, p, "rtsp-stale", "Stale after") { mut v =>
+        if locked { say(mut v, "t", link_net_stale_text(stale_ms), body(), p.dim) }
+        else { number(m, mut v, p, "n", link_net_stale_val(stale_ms), 76.0, "s", "linkx:net/$id/stale") }
+    }
+    side_row(mut v, p, "rtsp-on", "Enabled") { mut v =>
+        if !far_may_edit(m) || (locked && !enabled) { say(mut v, "t", if enabled { "On" } else { "Off" }, body(), p.dim) }
+        else { toggle_to(mut v, p, "on", enabled, "edit:sources@$id/enabled") }
+    }
+}
+
+/// Extra SRT inspector rows: bonding, masked passphrase, audio source, and Phone setup shortcut.
+pub fn link_net_srt_extra(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json.Value, is_listener: bool) {
+    let locked = link_restricted(m)
+    if is_listener {
+        let bond = isocast.proto.text(row, "bonding", "none")
+        let bval = if bond is "backup" | "broadcast" { bond } else { "none" }
+        side_row(mut v, p, "srt-bond", "Bonding") { mut v =>
+            if locked {
+                say(mut v, "t", if bval == "backup" { "Backup" } else if bval == "broadcast" { "Broadcast" } else { "Off" }, body(), p.dim)
+            } else {
+                segments(mut v, p, "pick", .Fill, [("Off", js("none")), ("Backup", js("backup")), ("Both", js("broadcast"))], js(bval), "linkx:net/$id/bonding")
+            }
+        }
+        let has_pw = m.linkx.has_passphrase || isocast.proto.flag(row, "encrypted", false)
+        let same = m.linkx.net.cred_source == id
+        let shown = if same { m.linkx.net.srt_pass.shown.clone() } else { ui.TextField {} }
+        side_row(mut v, p, "srt-pw", "Passphrase") { mut v =>
+            if locked {
+                say(mut v, "t", if has_pw { "Saved" } else { "None" }, body(), p.dim)
+            } else {
+                let st = field_style(mut v, p, shown.value.is_empty())
+                let owner = id.clone()
+                v.text_field("secret", if has_pw { "Saved" } else { "Optional" }, shown, ui.FieldSpec { w: .Fill, h: .Fixed { pt: FIELD_H }, font: .Some(body()), style: st }) { move c => Msg.LinkX(.NetSrtPass { id: owner.clone(), change: c }) }
+                v.on_key(.Enter, ui.Mods {}, .LinkX(.NetSrtSave(id.clone())))
+                keeps_arrows(m, mut v)
+                if same && !m.linkx.net.srt_pass.is_empty() {
+                    button(mut v, p, "save", "Save", .Solid, .Hug, FIELD_H, m.ready(), .LinkX(.NetSrtSave(id.clone())))
+                } else if has_pw {
+                    button(mut v, p, "clear", "Clear", .Quiet, .Hug, FIELD_H, m.ready(), .LinkX(.NetSrtClear(id.clone())))
+                }
+            }
+        }
+    }
+    link_net_err_row(m, mut v, p, id)
+    link_net_audio_row(m, mut v, p, id, row)
+}
+
+/// Inspector rows for a WHIP source (video + Opus audio).
+pub fn link_net_whip_rows(m: Model, mut v: ui.View<Msg>, p: Pal, id: str, row: std.json.Value) {
+    let enabled = isocast.proto.flag(row, "enabled", true)
+    link_net_status_row(m, mut v, p, id, enabled)
+    side_row(mut v, p, "whip-id", "Source ID") { mut v =>
+        one_line(mut v, "t", id, SIDE_CONTROL, mono(), p.ink)
+    }
+    let ep = if m.linkx.whip.running { "https://${link_whip_host_port(m)}/whip/$id" } else { "" }
+    side_row(mut v, p, "whip-ep", "Endpoint") { mut v =>
+        if ep.is_empty() {
+            say(mut v, "t", "Off", body(), p.faint)
+        } else {
+            one_line(mut v, "u", ep.clone(), SIDE_CONTROL - 56.0, mono(), p.dim)
+            button(mut v, p, "copy", "Copy", .Quiet, .Hug, FIELD_H, true, .LinkX(.NetCopy(ep.clone())))
+        }
+    }
+    link_net_audio_row(m, mut v, p, id, row)
+    side_row(mut v, p, "whip-on", "Enabled") { mut v =>
+        toggle_to(mut v, p, "on", enabled, "edit:sources@$id/enabled")
+    }
+    side_row(mut v, p, "whip-phone", "") { mut v =>
+        button(mut v, p, "open", "Phone setup\u{2026}", .Quiet, .Hug, FIELD_H, true, .ConnectPhone)
+    }
+}
+
+priv fn link_net_screens(mut out: Vec<(str, Model)>) {
+    let add_rtmp = after([.Ed(.Kind("rtmp"))])
+    out.push(("add-rtmp", move add_rtmp))
+
+    let rtmp_in = after([.Ed(.Kind("rtmp")), .Ed(.Typed)])
+    rtmp_in.linkx.net.rows = [LinkNetRow { source: "rtmp", kind: "rtmp", state: "listening", has_credential: true }]
+    rtmp_in.linkx.net.gen_source = "rtmp"
+    rtmp_in.linkx.net.gen_key = "9f4c2a1b8e7d0635"
+    out.push(("inspector-rtmp-listen", move rtmp_in))
+
+    let rtsp_in = after([.Ed(.Kind("rtsp")), .Form(.Typed { to: "add:text", text: "rtsp://192.168.1.50:554/stream1" }), .Ed(.Typed), .Ed(.Open("rtsp"))])
+    rtsp_in.linkx.net.rows = [LinkNetRow { source: "rtsp", kind: "rtsp", state: "connected", connected: true, has_credential: true, kbps: 4120 }]
+    out.push(("inspector-rtsp", move rtsp_in))
+
+    let whip_in = after([.Ed(.Kind("whip")), .Ed(.Typed), .Ed(.Open("whip"))])
+    whip_in.linkx.whip.running = true
+    whip_in.linkx.whip.bind = "192.168.1.20"
+    whip_in.linkx.whip.port = 8443
+    whip_in.linkx.net.rows = [LinkNetRow { source: "whip", kind: "whip", state: "connected", connected: true, kbps: 2850 }]
+    out.push(("inspector-whip", move whip_in))
+}
+
+test "pasted RTSP userinfo and SRT passphrase stay out of setup, undo and notes" {
+    // RTSP split: plain, percent-encoded, IPv6, invalid without echoing secret.
+    assert link_net_split_rtsp_url("rtsp://10.0.0.5:554/s") == .Ok(("rtsp://10.0.0.5:554/s", "", ""))
+    assert link_net_split_rtsp_url("rtsps://op:p%40ss:word@[2001:db8::1]/hq?mode=x") == .Ok(("rtsps://[2001:db8::1]/hq?mode=x", "op", "p@ss:word"))
+    assert link_net_split_rtsp_url("rtsp://onlyuser@10.0.0.5/s") is .Err(e1) && !e1.contains("onlyuser")
+
+    // SRT split: listener extracts passphrase + pbkeylen; caller refused without echoing.
+    assert link_net_split_srt_url("srt://127.0.0.1:9000?mode=listener&latency=200&passphrase=velvetmango42&pbkeylen=32")
+        == .Ok(("srt://127.0.0.1:9000?mode=listener&latency=200", "velvetmango42", 32u8))
+    assert link_net_split_srt_url("srt://127.0.0.1:9000?mode=caller&passphrase=velvetmango42") is .Err(e2) && !e2.contains("velvetmango42")
+    assert link_net_split_srt_url("srt://127.0.0.1:9000?mode=listener&pbkeylen=32") is .Err(_)
+
+    // Demo mode: Add Source RTSP + SRT, inspect m.raw, m.undo, m.note, m.ed.text.
+    let d = demo()
+    let _ = update(mut d, .Ed(.Kind("rtsp")))
+    let _ = update(mut d, .Form(.Typed { to: "add:text", text: "rtsp://camuser:s3cr3tpw9@10.0.0.9:554/live" }))
+    let _ = update(mut d, .Ed(.Typed))
+    assert d.sheet is .None
+    assert isocast.proto.text(look_up(d.raw, "sources@rtsp"), "url", "") == "rtsp://10.0.0.9:554/live"
+    assert !d.raw.encode().contains("s3cr3tpw9") && !d.raw.encode().contains("camuser")
+    assert !d.note.contains("s3cr3tpw9") && !d.ed.text.contains("s3cr3tpw9")
+    for b in d.undo { assert !b.raw.encode().contains("s3cr3tpw9") && !b.raw.encode().contains("camuser") }
+    assert link_net_find(d, "rtsp") is .Some(rr) && rr.has_credential
+
+    // Live mode: Add Source RTSP sends clean apply, then source_credential_set only after confirmed get.
+    let base_raw = isocast.proto.parse_json(r#"{"version":1,"name":"L","canvas":{"width":1280,"height":720,"fps":30},"sources":[],"scenes":[{"id":"main","name":"Main","items":[]},{"id":"brb","name":"BRB","items":[]},{"id":"low","name":"Low","items":[]}],"recording":{"folder":"/tmp","program":{"audio":[]}}}"#)?
+    let lm = Model { mode: .Live, connected: true, engine: .Up, next_id: 1, revision: 1, raw: base_raw.clone(), caps: ["remote_pair_cancel", "source_credential_set", "netsrc_status", "srt_key_set"] }
+    apply_show(mut lm, base_raw)
+    let _ = update(mut lm, .Ed(.Kind("rtsp")))
+    let _ = update(mut lm, .Form(.Typed { to: "add:text", text: "rtsp://viewer:p%40ssword1@127.0.0.1:8554/s1" }))
+    let c1 = update(mut lm, .Ed(.Typed))
+    assert call_of(c1, "apply") && !call_of(c1, "source_credential_set")
+    let ap_txt = params_of(c1, "apply").encode()
+    assert !ap_txt.contains("viewer") && !ap_txt.contains("ssword1")
+    assert !lm.raw.encode().contains("ssword1") && !lm.note.contains("ssword1") && !lm.ed.text.contains("ssword1")
+    for b in lm.undo { assert !b.raw.encode().contains("ssword1") }
+    let aid = lm.pending[lm.pending.len() - 1].id
+    let c2 = update(mut lm, .Reply("{\"id\":$aid,\"result\":{\"revision\":2}}"))
+    assert !call_of(c2, "source_credential_set") && call_of(c2, "get")
+    let gid = lm.pending[lm.pending.len() - 1].id
+    let c3 = update(mut lm, .Reply("{\"id\":$gid,\"result\":{\"revision\":2,\"setup\":{\"sources\":[{\"id\":\"rtsp\",\"kind\":\"rtsp\",\"url\":\"rtsp://127.0.0.1:8554/s1\"}]}}}"))
+    assert call_of(c3, "source_credential_set")
+    let cp = params_of(c3, "source_credential_set")
+    assert isocast.proto.text(cp, "username", "") == "viewer" && isocast.proto.text(cp, "password", "") == "p@ssword1"
+    assert lm.linkx.net.pending_rtsp_source.is_empty()
+
+    // Phone panel SRT URL paste strips passphrase into masked LinkSecret.
+    let pm = demo()
+    let _ = update(mut pm, .IrlUrl("srt://127.0.0.1:9000?mode=listener&latency=120&passphrase=hiddenphrase1&pbkeylen=24"))
+    assert pm.irl.url == "srt://127.0.0.1:9000?mode=listener&latency=120"
+    assert pm.linkx.secret.len() == 13 && !pm.linkx.secret.shown.value.contains("hiddenphrase1") && pm.linkx.pbkeylen == 24u8
+
+    // Phone panel failover scene menus.
+    let _ = update(mut pm, .Form(.Put { to: "linkx:fo/fallback", value: js("brb") }))
+    let _ = update(mut pm, .Form(.Put { to: "linkx:fo/degraded", value: js("ending") }))
+    let _ = update(mut pm, .Form(.Put { to: "linkx:fo/offline", value: js("brb") }))
+    assert pm.irl.fallback == "brb" && pm.linkx.degraded == "ending" && pm.linkx.offline == "brb"
+    assert link_choices(pm, "fo/degraded").len() == pm.scenes.len() + 1
+    assert link_choices(pm, "fo/fallback")[0].label == "Stay on scene"
+    assert link_choices(pm, "fo/offline")[0].label == "None"
+}
+
+test "sheet over open inspector at 1100x680 has no layout findings" {
+    provide { std.sys.Host } {
+        let m = demo()
+        let _ = update(mut m, .Ed(.Open("camera")))
+        let _ = update(mut m, .PropsX(.Audio))
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+        settle(mut w, m, mut sh)
+        let n1 = findings(w)
+        let m2 = demo()
+        let _ = update(mut m2, .Ed(.Open("camera")))
+        let _ = update(mut m2, .ConnectPhone)
+        let sh2 = ui.FakeShell {}
+        let w2 = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+        settle(mut w2, m2, mut sh2)
+        let n2 = findings(w2)
+        assert n1 == 0 && n2 == 0
+    }
+}

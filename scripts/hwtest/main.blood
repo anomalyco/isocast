@@ -1,6 +1,70 @@
 namespace hwprobe
 
 priv enum Problem { Cisco, Failed(str), Skip(str), Interrupted }
+priv struct Verdict { detail: str, slow: bool = false }
+priv fn ok_verdict(detail: str) -> Verdict { Verdict { detail: detail.clone() } }
+
+priv fn safe_abs_path(s: str) -> bool {
+    if !s.starts_with("/") || s.contains(":") { return false }
+    let bytes: [u8] = s
+    if !(bytes.all { b => b >= 0x20 && b != 0x7f }) { return false }
+    for part in s.split("/") {
+        if part == ".." { return false }
+    }
+    true
+}
+
+priv fn safe_path_list(raw: str) -> str {
+    let kept: Vec<str> = []
+    for entry in raw.split(":") {
+        if safe_abs_path(entry) { kept.push(entry.clone()) }
+    }
+    std.text.join(kept, ":")
+}
+
+priv fn safe_driver_name(raw: str) -> bool {
+    if raw.is_empty() || raw.len() > 32 { return false }
+    let bytes: [u8] = raw
+    bytes.all { b => letter(b) || std.text.is_ascii_digit(b) || b == '_' || b == '-' }
+}
+
+priv fn is_nixos() -> bool needs { std.sys.Fs, std.sys.Env } {
+    if (try std.sys.Fs.lstat("/etc/NIXOS")).is_ok() { return true }
+    if std.sys.Env.var_non_empty("NIX_LD") is .Some(v) && safe_abs_path(v) { return true }
+    let os_rel = std.sys.Fs.read_text("/etc/os-release") ?? ""
+    std.text.ascii_lower_str(attribute(os_rel, "ID")) == "nixos"
+}
+
+// Pass only validated driver, library and font paths needed on NixOS and
+// custom-driver Linux hosts (absolute paths without ".." or control bytes;
+// on NixOS these may include Home Manager profiles such as ~/.nix-profile).
+// Never forward LD_PRELOAD, LD_AUDIT, LD_DEBUG, Vulkan layers, HOME,
+// XDG_*_HOME, ISOCAST_*, BLOOD_* or credentials.
+priv fn push_linux_runtime_env(mut env: Vec<str>) needs { std.sys.Env, std.sys.Fs } {
+    for key in ["NIX_LD", "FONTCONFIG_FILE", "SPA_PLUGIN_DIR", "PIPEWIRE_MODULE_DIR",
+        "NIX_SSL_CERT_FILE", "SSL_CERT_FILE"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) && safe_abs_path(v) { env.push("$key=$v") }
+    }
+    for key in ["NIX_LD_LIBRARY_PATH", "VK_DRIVER_FILES", "VK_ICD_FILENAMES",
+        "LIBVA_DRIVERS_PATH", "LIBGL_DRIVERS_PATH", "GBM_BACKENDS_PATH",
+        "__EGL_VENDOR_LIBRARY_DIRS", "GST_PLUGIN_SYSTEM_PATH_1_0", "FONTCONFIG_PATH"] {
+        if std.sys.Env.var_non_empty(key) is .Some(v) {
+            let filtered = safe_path_list(v)
+            if !filtered.is_empty() { env.push("$key=$filtered") }
+        }
+    }
+    if std.sys.Env.var_non_empty("LIBVA_DRIVER_NAME") is .Some(v) && safe_driver_name(v) {
+        env.push("LIBVA_DRIVER_NAME=$v")
+    }
+    if is_nixos() {
+        for key in ["LD_LIBRARY_PATH", "XDG_DATA_DIRS"] {
+            if std.sys.Env.var_non_empty(key) is .Some(v) {
+                let filtered = safe_path_list(v)
+                if !filtered.is_empty() { env.push("$key=$filtered") }
+            }
+        }
+    }
+}
 priv struct Run {
     kit: str, dir: str, socket: str, meter: str, env: Vec<str>, seeds: Vec<str>, name: str, short: bool,
 }
@@ -45,6 +109,9 @@ priv fn config(kit: str, name: str, short: bool) -> Run needs { std.sys.Env, std
         env.push("SystemRoot=$system")
         env.push("WINDIR=$system")
         env.push("PATH=$system\\System32;$system")
+    } else if linux() {
+        env.push("PATH=/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin")
+        push_linux_runtime_env(mut env)
     } else { env.push("PATH=/usr/bin:/bin:/usr/sbin:/sbin") }
     let mode = if device(name) { "devices" } else if codec_check(name) { "encoder" } else { "private" }
     env.push("ISOCAST_HWTEST=$mode")
@@ -108,7 +175,7 @@ priv fn run_tool(r: Run, watch: std.sys.SignalWatcher, tool: str, args: Vec<str>
 
 priv fn rpc(r: Run, watch: std.sys.SignalWatcher, method: str, params: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Signals } fails { Problem } {
     let out = run_tool(r, watch, "isocast-ctl", ["--json", "--no-start", "--socket", r.socket.clone(), "call", method.clone(), params.clone()],
-        if method == "hello" { 2 } else if method == "shutdown" { 3 } else { 15 })?
+        if method == "hello" { 2 } else if method == "shutdown" { 3 } else if method == "screen_pick" { 190 } else { 15 })?
     if !(out.status is .Code { code: 0 }) {
         let raw = "${out.stdout} ${out.stderr}"
         fail issue(raw, method, r)
@@ -126,11 +193,21 @@ priv fn launch(r: Run) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs } 
         stderr: .File { path: path(r.dir, "stderr.log"), append: true }, own_group: true, reset_sigpipe: true }) ?? fail .Failed("daemon launch failed")
 }
 
+priv fn exit_label(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "code $code",
+        .Signal { number } => "signal $number",
+        .Unknown => "unknown status",
+    }
+}
+
 priv fn ready(r: Run, watch: std.sys.SignalWatcher, mut child: std.sys.IoChild)
     needs { std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Clock } fails { Problem } {
     let until = std.sys.Clock.now()+15000000000
     while std.sys.Clock.now() < until {
-        if (child.try_wait() ?? fail .Failed("daemon wait failed")).is_some() { fail .Failed("daemon exited") }
+        if (child.try_wait() ?? fail .Failed("daemon wait failed")) is .Some(st) {
+            fail .Failed("daemon exited (${exit_label(st)})")
+        }
         let answer = try call(r, watch, "hello")
         if answer is .Err(.Interrupted) { fail .Interrupted }
         if answer is .Ok(hello) {
@@ -147,6 +224,7 @@ priv fn ready(r: Run, watch: std.sys.SignalWatcher, mut child: std.sys.IoChild)
 priv extern service Meter {
     priv fn unlink(name: [u8]) = "hwprobe_unlink_meter"
     priv fn win_info(mut dst: [u8]) -> u64 = "hwprobe_win_info"
+    priv fn x11_pick(heading: [u8], labels: [u8]) -> i32 = "hwprobe_x11_pick"
 }
 
 priv fn discard(r: Run) needs { Meter, std.sys.Fs } {
@@ -177,6 +255,25 @@ priv fn issue(raw: str, method: str, r: Run) -> Problem {
         if optional && (raw.contains("no compatible encoder") || raw.contains("Error.Disabled") ||
             raw.contains("Error.Unsupported") || raw.contains("unsupported codec")) { return .Skip("no compatible encoder") }
     }
+    if method == "screen_pick" {
+        let lower = std.text.ascii_lower_str(raw)
+        if lower.contains("sharing dialog cancelled") || lower.contains("x11 sharing cancelled") {
+            return .Skip("sharing cancelled")
+        }
+        if lower.contains("denied") || lower.contains("permission") {
+            return .Skip("permission unavailable")
+        }
+        if lower.contains("sharing dialog timed out") || lower.contains("x11 picker timed out") {
+            return .Skip("sharing dialog timed out")
+        }
+        if lower.contains("portal unavailable") || lower.contains("libdbus") ||
+            lower.contains("not an x11 session") || lower.contains("cannot connect to x11 display") ||
+            lower.contains("no x11 screen") || lower.contains("no x11 displays available") ||
+            lower.contains("libxcb") {
+            return .Skip("screen sharing unavailable")
+        }
+        return .Failed("screen_pick: ${diagnostic(raw)}")
+    }
     if device(name) { return .Failed("$method: ${diagnostic(raw)}") }
     let msg = raw.trim().strip_prefix("error: ") ?? raw.trim()
     let detail = msg.strip_prefix("$method: ") ?? msg
@@ -189,12 +286,80 @@ priv fn end_daemon(r: Run, watch: std.sys.SignalWatcher, mut child: std.sys.IoCh
         if interrupted(watch) { fail .Interrupted }
         let exit = child.wait_within(50000000) ?? fail .Failed("daemon wait failed")
         if exit is .Some(.Code { code: 0 }) { return }
-        if exit.is_some() { fail .Failed("daemon exited abnormally") }
+        if exit is .Some(st) { fail .Failed("daemon exited abnormally (${exit_label(st)})") }
     }
     fail .Failed("shutdown timed out")
 }
 
-priv fn recovery(r: Run, watch: std.sys.SignalWatcher) -> str
+priv fn status_error(status: std.json.Value, seeds: [str]) -> str {
+    for row in rows(field(field(status, "last"), "errors")) {
+        let msg = (row.as_str() ?? "").trim()
+        if !msg.is_empty() { return clean(msg, seeds, 180) }
+    }
+    ""
+}
+
+priv fn engine_error(r: Run, status: std.json.Value) -> str needs { std.sys.Fs } {
+    let from_status = status_error(status, r.seeds)
+    if !from_status.is_empty() { return from_status }
+    let filename = path(r.dir, "stderr.log")
+    let stat = std.sys.Fs.lstat(filename) ?? return ""
+    if !(stat.kind is .File) || stat.len > 8388608 { return "" }
+    let raw = std.sys.Fs.read_text(filename) ?? return ""
+    let lines = raw.split("\n")
+    let found = ""
+    for i in lines.len().saturating_sub(80)..lines.len() {
+        let line = lines[i].trim()
+        let rest = (line.strip_prefix("media: ") ?? "").trim()
+        if !rest.is_empty() { found = clean(rest, r.seeds, 180) }
+    }
+    found
+}
+
+priv fn recording_died(r: Run, status: std.json.Value) -> Problem needs { std.sys.Fs } {
+    let why = engine_error(r, status)
+    if why.is_empty() { .Failed("recording stopped early") } else { .Failed("recording: $why") }
+}
+
+priv fn check_recording(r: Run, watch: std.sys.SignalWatcher) -> std.json.Value
+    needs { std.sys.Process, std.sys.Fs, std.sys.Signals } fails { Problem } {
+    let st = call(r, watch, "status")?
+    if text(st, "state") == "idle" { fail recording_died(r, st) }
+    st
+}
+
+priv fn wait_recording(r: Run, watch: std.sys.SignalWatcher, ms: u64)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Signals, std.sys.Clock } fails { Problem } {
+    let until = std.sys.Clock.now() + ms*1000000
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { break }
+        let left_ms = (until - now + 999999) / 1000000
+        wait_ms(watch, std.num.min(left_ms, 1000u64))?
+        let _ = check_recording(r, watch)?
+    }
+}
+
+priv fn prefer_engine_error(r: Run, watch: std.sys.SignalWatcher, move err: Problem) -> Problem
+    needs { std.sys.Process, std.sys.Fs, std.sys.Signals } {
+    if !(err is .Failed(_)) { return err }
+    match try call(r, watch, "status") {
+        .Err(.Interrupted) => .Interrupted,
+        .Ok(st) => {
+            if text(st, "state") == "idle" {
+                let why = engine_error(r, st)
+                if !why.is_empty() { return .Failed("recording: $why") }
+            }
+            err
+        },
+        .Err(_) => {
+            let why = engine_error(r, .Null)
+            if !why.is_empty() { .Failed("recording: $why") } else { err }
+        },
+    }
+}
+
+priv fn recovery(r: Run, watch: std.sys.SignalWatcher) -> Verdict
     needs { Meter, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Problem } {
     let manifest = ""
     {
@@ -210,7 +375,8 @@ priv fn recovery(r: Run, watch: std.sys.SignalWatcher) -> str
         let until = std.sys.Clock.now()+25000000000
         while std.sys.Clock.now() < until {
             wait_ms(watch, 1000)?
-            let live = field(call(r, watch, "status")?, "live")
+            let st = check_recording(r, watch)?
+            let live = field(st, "live")
             let files_now = rows(field(live, "files"))
             if files_now.len() == 1 && (field(files_now[0], "committed_seconds").as_f64() ?? 0.0) >= 3.0 { committed = true; break }
         }
@@ -226,13 +392,59 @@ priv fn recovery(r: Run, watch: std.sys.SignalWatcher) -> str
         if text(read_json(manifest)?, "status") == "interrupted" { break }
         wait_ms(watch, 400)?
     }
-    let detail = check_take(r, watch, manifest, true)?
+    let take = check_take(r, watch, manifest, true)?
     end_daemon(r, watch, mut restarted)?
-    "killed, restarted, recovered; $detail"
+    ok_verdict("killed, restarted, recovered; ${take.detail}")
 }
 
-priv fn execute_check(r: Run, watch: std.sys.SignalWatcher) -> str
+priv fn run_recording(r: Run, watch: std.sys.SignalWatcher) -> (str, std.json.Value, std.json.Value)
     needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock } fails { Problem } {
+    let note = ""
+    let duration = if r.short { 2500u64 } else if r.name.starts_with("prores") { 6000u64 }
+        else if r.name == "iso" || r.name == "h264" { 30000u64 } else { 18000u64 }
+    if r.name == "audio" {
+        audio_check(r, watch)?
+    } else if r.name == "replay" {
+        let _ = call(r, watch, "replay_start")?
+        wait_recording(r, watch, if r.short { 7000 } else { 25000 })?
+        let clip = call(r, watch, "replay_save")?
+        let _ = call(r, watch, "replay_stop")?
+        let _ = inspect(r, watch, text(clip, "path"))?
+        if num(clip, "frames") < 2 { fail .Failed("empty replay") }
+        note = "${num(clip, "frames")} replay frames"
+    } else if r.name == "stream" {
+        let _ = call(r, watch, "stream_start")?
+        wait_recording(r, watch, if r.short { 6500 } else { 26000 })?
+        let received = call(r, watch, "srt_status")?
+        let _ = call(r, watch, "stream_stop")?
+        let _ = rpc(r, watch, "srt", r#"{"enabled":false}"#)?
+        let video = num(received, "video_units")
+        let audio = num(received, "aac_units")
+        if video < 2 || audio < 2 { fail .Failed("loopback received $video video, $audio AAC units") }
+        note = "loopback SRT: $video video, $audio AAC units"
+    } else if r.name == "controls" {
+        wait_recording(r, watch, if r.short { 2000 } else { 8500 })?
+        if field(call(r, watch, "pause")?, "paused").as_bool() != .Some(true) { fail .Failed("pause ignored") }
+        wait_recording(r, watch, 1500)?
+        let resumed = call(r, watch, "resume")?
+        if field(resumed, "paused").as_bool() != .Some(false) || (field(resumed, "paused_seconds").as_f64() ?? 0.0) < 1.0 {
+            fail .Failed("resume did not account for pause")
+        }
+        wait_recording(r, watch, if r.short { 1800 } else { 8000 })?
+        let _ = call(r, watch, "split")?
+        wait_recording(r, watch, if r.short { 3500 } else { 9000 })?
+    } else if r.name is "composite" | "media" | "cover" | "snapshot" {
+        wait_recording(r, watch, if r.short { 1500 } else { 4000 })?
+        note = scene_check(r, watch)?
+        wait_recording(r, watch, if r.short { 900 } else if r.name == "composite" { 26000 } else if r.name == "cover" { 12000 } else { 8000 })?
+    } else { wait_recording(r, watch, duration)? }
+    let current = check_recording(r, watch)?
+    let stopped = call(r, watch, "stop")?
+    (note, current, stopped)
+}
+
+priv fn execute_check(r: Run, watch: std.sys.SignalWatcher) -> Verdict
+    needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { Problem } {
     let port = 30000u64 + std.sys.Clock.now()%24000
     apply_setup(r, watch, port)?
     if r.name == "doctor" {
@@ -242,6 +454,8 @@ priv fn execute_check(r: Run, watch: std.sys.SignalWatcher) -> str
         let problems: Vec<str> = []
         let warnings = 0u64
         for check in checks {
+            // The kit fetches OpenH264 itself when a later check needs it.
+            if text(check, "name") == "codec: OpenH264" && text(check, "status") == "problem" { warnings += 1; continue }
             if text(check, "status") == "problem" {
                 problems.push(clean("${text(check, "name")}: ${text(check, "detail")}", r.seeds, 120))
             }
@@ -249,86 +463,48 @@ priv fn execute_check(r: Run, watch: std.sys.SignalWatcher) -> str
         }
         if !problems.is_empty() { fail .Failed(std.text.join(problems, "; ")) }
         let hw = if rows(field(field(doctor, "machine"), "hardware_encoders")).is_empty() { "; no hardware reported" } else { "" }
-        return "${checks.len()} checks; warnings: $warnings$hw"
+        return ok_verdict("${checks.len()} checks; warnings: $warnings$hw")
     }
     if r.name == "encoders" {
         let opts = rows(call(r, watch, "encoder_options")?)
         if !(opts.any { row => text(row, "codec") == "h264" }) { fail .Failed("no H.264 option") }
-        return "${opts.len()} format options"
+        return ok_verdict("${opts.len()} format options")
     }
     if linux() && r.name == "media" {
         let out = run_tool(r, watch, "isocast-media", ["media-v3", "check", "${std.sys.Process.pid()}"], 12)?
-        if out.stdout.contains("missing: H.264") || out.stdout.contains("GStreamer could not start") ||
-            out.stderr.contains("error while loading shared libraries: libgst") {
-            fail .Skip("GStreamer H.264 decoder unavailable")
-        }
-        if !out.stdout.contains("H.264:") { fail .Failed("media decoder probe failed") }
+        if media_probe_problem(out.stdout, out.stderr) is .Some(p) { fail p }
     }
-    if device(r.name) { return devices(r, watch)? }
+    if device(r.name) { return ok_verdict(devices(r, watch)?) }
     if r.name == "stream" {
         let _ = rpc(r, watch, "srt", "{\"host\":\"127.0.0.1\",\"bind\":\"127.0.0.1\",\"port\":$port}")?
     }
     let _ = call(r, watch, "start")?
-    let note = ""
-    let duration = if r.short { 2500u64 } else if r.name.starts_with("prores") { 6000u64 }
-        else if r.name == "iso" || r.name == "h264" { 30000u64 } else { 18000u64 }
-    if r.name == "audio" {
-        audio_check(r, watch)?
-    } else if r.name == "replay" {
-        let _ = call(r, watch, "replay_start")?
-        wait_ms(watch, if r.short { 7000 } else { 25000 })?
-        let clip = call(r, watch, "replay_save")?
-        let _ = call(r, watch, "replay_stop")?
-        let _ = inspect(r, watch, text(clip, "path"))?
-        if num(clip, "frames") < 2 { fail .Failed("empty replay") }
-        note = "${num(clip, "frames")} replay frames"
-    } else if r.name == "stream" {
-        let _ = call(r, watch, "stream_start")?
-        wait_ms(watch, if r.short { 6500 } else { 26000 })?
-        let received = call(r, watch, "srt_status")?
-        let _ = call(r, watch, "stream_stop")?
-        let _ = rpc(r, watch, "srt", r#"{"enabled":false}"#)?
-        let video = num(received, "video_units")
-        let audio = num(received, "aac_units")
-        if video < 2 || audio < 2 { fail .Failed("loopback received $video video, $audio AAC units") }
-        note = "loopback SRT: $video video, $audio AAC units"
-    } else if r.name == "controls" {
-        wait_ms(watch, if r.short { 2000 } else { 8500 })?
-        if field(call(r, watch, "pause")?, "paused").as_bool() != .Some(true) { fail .Failed("pause ignored") }
-        wait_ms(watch, 1500)?
-        let resumed = call(r, watch, "resume")?
-        if field(resumed, "paused").as_bool() != .Some(false) || (field(resumed, "paused_seconds").as_f64() ?? 0.0) < 1.0 {
-            fail .Failed("resume did not account for pause")
-        }
-        wait_ms(watch, if r.short { 1800 } else { 8000 })?
-        let _ = call(r, watch, "split")?
-        wait_ms(watch, if r.short { 3500 } else { 9000 })?
-    } else if r.name is "composite" | "media" | "cover" | "snapshot" {
-        wait_ms(watch, if r.short { 1500 } else { 4000 })?
-        note = scene_check(r, watch)?
-        wait_ms(watch, if r.short { 900 } else if r.name == "composite" { 26000 } else if r.name == "cover" { 12000 } else { 8000 })?
-    } else { wait_ms(watch, duration)? }
-    let current = call(r, watch, "status")?
-    let stopped = call(r, watch, "stop")?
+    let (note, current, stopped) = match try run_recording(r, watch) {
+        .Ok(res) => res,
+        .Err(e) => fail prefer_engine_error(r, watch, move e),
+    }
     if r.name == "controls" {
         let takes = rows(field(stopped, "takes"))
         if takes.len() != 2 { fail .Failed("split did not produce two takes") }
         let first = takes[0].as_str() ?? ""
         let second = takes[1].as_str() ?? ""
         if first == second || rows(field(read_json(first)?, "pauses")).len() != 1 { fail .Failed("missing pause or repeated take") }
-        let _ = check_take(r, watch, first, false)?
-        let _ = check_take(r, watch, second, false)?
-        return "pause, resume, split; 2 valid takes"
+        let t1 = check_take(r, watch, first, false)?
+        let t2 = check_take(r, watch, second, false)?
+        let slow = t1.slow || t2.slow
+        let suffix = if slow { "; heavy frame loss" } else { "" }
+        return Verdict { detail: "pause, resume, split; 2 valid takes$suffix", slow }
     }
-    let detail = check_take(r, watch, text(stopped, "manifest"), false)?
+    let take = check_take(r, watch, text(stopped, "manifest"), false)?
     if codec_check(r.name) {
         let cpu = if field(current, "cpu_percent").as_f64() is .Some(n) { "${(n*10.0).to_u64()/10}.${(n*10.0).to_u64()%10}% CPU" } else { "CPU n/a" }
-        return "${backend(r)?}; $cpu; $detail"
+        return Verdict { detail: "${backend(r)?}; $cpu; ${take.detail}", slow: take.slow }
     }
-    if note.is_empty() { detail } else { "$note; $detail" }
+    let detail = if note.is_empty() { take.detail } else { "$note; ${take.detail}" }
+    Verdict { detail, slow: take.slow }
 }
 
-priv fn once(r: Run, watch: std.sys.SignalWatcher) -> str
+priv fn once(r: Run, watch: std.sys.SignalWatcher) -> Verdict
     needs { Meter, std.sys.Process, std.sys.Signals, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { Problem } {
     if r.name == "recovery" { return recovery(r, watch)? }
     if r.name == "vaapi" {
@@ -337,8 +513,13 @@ priv fn once(r: Run, watch: std.sys.SignalWatcher) -> str
         let out = run_tool(r, watch, "vaapi-smoke", ["--4k", "--json", "--out", r.dir.clone()], 40)?
         let v = std.json.Value.parse(out.stdout) ?? fail .Failed("VA-API probe failed")
         if text(v, "status") == "unavailable" { fail .Skip("no VA-API encoder") }
-        if !(out.status is .Code { code: 0 }) || text(v, "status") != "ok" { fail .Failed("VA-API encode failed") }
-        return "${rows(field(v, "results")).len()} profiles"
+        if !(out.status is .Code { code: 0 }) || text(v, "status") != "ok" {
+            if out.stdout.len() <= 1048576 {
+                std.sys.Fs.write_atomic(path(r.dir, "vaapi.json"), std.bytes.of_str(out.stdout).view_of()) ?? ()
+            }
+            fail .Failed("VA-API encode failed")
+        }
+        return ok_verdict("${rows(field(v, "results")).len()} profiles")
     }
     let child = launch(r)?
     defer std.sys.IoChild.abort(move child)
@@ -347,20 +528,57 @@ priv fn once(r: Run, watch: std.sys.SignalWatcher) -> str
         std.sys.Stdio.eprintln("Isolated engine ready for ten minutes; Ctrl-C to close. Socket: ${r.socket}")
         wait_ms(watch, 600000)?
         end_daemon(r, watch, mut child)?
-        return "closed"
+        return ok_verdict("closed")
     }
     if r.name == "summary" {
         let raw = field(call(r, watch, "doctor")?, "machine").encode()
         end_daemon(r, watch, mut child)?
-        return raw
+        return ok_verdict(raw)
     }
     let outcome = try execute_check(r, watch)
     if outcome is .Err(.Interrupted) || interrupted(watch) { fail .Interrupted }
     let ended = try end_daemon(r, watch, mut child)
     if ended is .Err(.Interrupted) { fail .Interrupted }
-    let detail = outcome?
+    let verdict = outcome?
     ended?
-    detail
+    verdict
+}
+
+priv fn parse_x11_pick(raw: [u8]) -> Option<(str, Vec<u8>)> {
+    if raw.is_empty() || raw.len() > 65536 { return .None }
+    let body = std.text.from_utf8_slice(raw) ?? return .None
+    let doc = std.json.Value.parse(body) ?? return .None
+    let pair = rows(doc)
+    if pair.len() != 2 { return .None }
+    let heading = pair[0].as_str() ?? return .None
+    let items = rows(pair[1])
+    if items.is_empty() || items.len() > 64 { return .None }
+    let packed: Vec<u8> = []
+    for item in items {
+        let label = item.as_str() ?? return .None
+        let bytes: [u8] = label
+        if bytes.is_empty() { packed.push('?') }
+        else {
+            for b in bytes { packed.push(if b == 0 { '?' } else { b }) }
+        }
+        packed.push(0u8)
+    }
+    .Some((heading.clone(), packed))
+}
+
+priv fn run_x11_pick() -> u8 needs { Meter, std.sys.Stdio } {
+    if !linux() { return 2 }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if buf.len() > 65536 { return 1 }
+        let n = std.sys.Stdio.read_in_max(mut buf, 65537 - buf.len()) ?? return 1
+        if n == 0 { break }
+    }
+    let .Some((heading, packed)) = parse_x11_pick(buf.view_of()) else { return 1 }
+    let choice = Meter.x11_pick(heading, packed.view_of())
+    if choice < -1 { return 1 }
+    std.sys.Stdio.write_out("$choice\n") ?? return 1
+    0
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random } {
@@ -370,6 +588,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Proc
 priv fn run() -> u8 needs { Meter, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Random } {
     let args = std.os.args()
     if args.len() == 0 { return 2 }
+    if args.len() == 1 && args[0] == "--x11-pick" { return run_x11_pick() }
     let watch = std.sys.Signals.open([.Int, .Hup, .Term, .Quit]) ?? return 2
     defer { std.sys.Signals.close(move watch) ?? () }
     report(args[0], args, watch)

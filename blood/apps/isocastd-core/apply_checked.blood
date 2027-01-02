@@ -1584,9 +1584,10 @@ priv fn pump_apply_checked_at(mut s: Server, bus: SnapBus, now: u64) needs { Hos
                 if !settled { s.checked_jobs[i].timed_out = true }
                 let touched_audio = checked_has_running_audio(s, s.checked_jobs[i].new_setup, s.checked_jobs[i].wait_ids)
                 let no_fresh = s.levels_seq == s.checked_jobs[i].levels_seq_before
+                let has_source_row = s.levels.any { m => m.present }
                 let need_levels = !checked_privacy_changed(s, s.checked_jobs[i]) &&
-                    ((s.checked_jobs[i].want_levels && no_fresh) ||
-                     (touched_audio && (no_fresh || build_live_levels(s).is_empty())))
+                    ((s.checked_jobs[i].want_levels && (no_fresh || !has_source_row)) ||
+                     (touched_audio && (no_fresh || !has_source_row)))
                 if need_levels {
                     let fps = std.num.max(1u32, s.checked_jobs[i].new_setup.canvas.fps).to_u64()
                     s.checked_jobs[i].levels_seq_before = s.levels_seq
@@ -1599,7 +1600,7 @@ priv fn pump_apply_checked_at(mut s: Server, bus: SnapBus, now: u64) needs { Hos
                 enter_checked_rendering(mut s, i, now)
             },
             .WaitingLevels => {
-                let got_levels = s.levels_seq != s.checked_jobs[i].levels_seq_before
+                let got_levels = s.levels_seq != s.checked_jobs[i].levels_seq_before && (s.levels.any { m => m.present })
                 if !got_levels && !checked_privacy_changed(s, s.checked_jobs[i]) && now < s.checked_jobs[i].levels_until_us {
                     i += 1
                     continue
@@ -1997,7 +1998,7 @@ test "apply_checked bounds render and compose waits, enforces snap caps, and kee
         assert err_raw.contains("not fully saved")
         s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
 
-        // WaitingLevels holds until one post-edit levels_seq bump (even with empty wait_ids),
+        // WaitingLevels holds until one post-edit levels_seq bump with a source row (even with empty wait_ids),
         // exits immediately on Cover/privacy change with empty levels, and scales with fps.
         assert checked_levels_wait_us(10) > checked_levels_wait_us(60)
         assert checked_levels_wait_us(1) <= CHECKED_LEVELS_MAX_WAIT_US
@@ -2036,5 +2037,31 @@ test "apply_checked bounds render and compose waits, enforces snap caps, and kee
         assert s.checked_jobs.is_empty()
         let cov_raw = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
         assert cov_raw.contains("\"levels\":[]")
+        s.clients[0].out.consume(s.clients[0].out.len()) ?? ()
+        s.ctl.cover.on = false
+
+        // P102-R2 B6: a program-only level must not end WaitingLevels before a source row arrives.
+        let psetup = isocast.proto.parse_setup(r##"{"version":1,"name":"P","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone"}],"scenes":[{"id":"main","items":[]}]}"##)?
+        s.ctl.setup = psetup.clone()
+        s.reopen = false
+        s.levels = [Level {}; 32]
+        s.program_level = Level { present: true }
+        assert !build_live_levels(s).is_empty()
+        s.levels_seq = 10
+        s.checked_jobs.push(ApplyCheckedJob {
+            id: 19, client: 10, peer: 1, req_id_json: "19", revision: s.ctl.revision,
+            before_setup: psetup.clone(), new_setup: psetup,
+            cover_epoch: s.ctl.cover.epoch, demand_epoch: s.demand.epoch,
+            phase: .WaitingLevels, levels_seq_before: 10, levels_until_us: 100000, want_pictures: false,
+        })
+        s.levels_seq = 11
+        pump_apply_checked_at(mut s, bus, 2000)
+        assert s.checked_jobs.len() == 1 && s.checked_jobs[0].phase is .WaitingLevels
+        s.levels[0] = Level { present: true, peak: 0.25f32, rms: 0.1f32 }
+        s.levels_seq = 12
+        pump_apply_checked_at(mut s, bus, 3000)
+        assert s.checked_jobs.is_empty()
+        let ok_lv = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        assert ok_lv.contains("\"mic\"") && ok_lv.contains("\"program\"")
     }
 }

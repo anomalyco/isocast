@@ -255,11 +255,15 @@ priv fn compute_canvas_masks(setup: isocast.proto.Setup, raw_sources: [std.json.
         } else if cover_blocks_kind(covered, cover_mute, src.kind) {
             on_air = false
         }
-        let active = enabled && mode != "monitor_only" && on_air && (names.any { id => id == src.id })
+        let suppressed = i < raw_sources.len() && isocast.proto.ingest_audio_muted(raw_sources[i])
+        let direct = on_air && (names.any { id => id == src.id })
+        let delegated = !covered && (src.kind != "media" || on_air) &&
+            isocast.proto.ingest_audio_delegated_on(raw_sources, names, shown.view_of(), src.id)
+        let active = enabled && !suppressed && mode != "monitor_only" && (direct || delegated)
         let bit = 1u32 << k.to_u32()
         if active { active_mask |= bit }
         if cover_safe { cover_mask |= bit }
-        if enabled && on_air { on_air_mask |= bit }
+        if enabled && !suppressed && on_air { on_air_mask |= bit }
     }
     (active_mask, cover_mask, on_air_mask)
 }
@@ -283,7 +287,8 @@ priv fn apply_main_sound_masks(mut d: Demand, setup: isocast.proto.Setup, raw_so
         let routing = if i < raw_sources.len() { isocast.proto.get(raw_sources[i], "audio") } else { std.json.Value.Null }
         let mode = isocast.proto.text(routing, "monitor", "off")
         let enabled = if i < raw_sources.len() { isocast.proto.flag(raw_sources[i], "enabled", true) } else { true }
-        let mon = enabled && !covered && (mode == "monitor_only" || mode == "monitor_and_output")
+        let suppressed = i < raw_sources.len() && isocast.proto.ingest_audio_muted(raw_sources[i])
+        let mon = enabled && !suppressed && !covered && (mode == "monitor_only" || mode == "monitor_and_output")
         if isocast.proto.flag(routing, "follow_scene", false) {
             mon = mon && main_shown.contains(src.id)
         }
@@ -1261,6 +1266,7 @@ priv fn reset_bus_public_state(mut m: Mixer, mut tracked: Vec<VoiceAudience>, ep
     }
     m.tail = 0.0
     m.mute.fades.clear()
+    meter_reset(mut m, epoch, m.meters.version)
     tracked.clear()
 }
 
@@ -1644,6 +1650,7 @@ priv fn filter_quantum_once(b: Bridge, mut m: Mixer, bus_d: Demand, d: Demand,
             m.voices[j].attack = false
         }
         let main_blk = if canvas_voice_allowed(m, d, 0, j, archive, at) { blk.clone() } else { audiograph.Block.silence() }
+        if running && !archive { meter_record_voice(mut m, d, j, main_blk) }
         if j == 0 && m.tail != 0.0 {
             for i in 0u64..128 {
                 let fade = m.tail * (1.0f32 - (i + 1).to_f32() / 128.0f32)
@@ -1883,6 +1890,7 @@ priv fn encode_rec_bus(b: Bridge, mut route: Router, mut m: Mixer,
         let (wet, main_mixed, has_stinger, stinger) = filter_quantum_once(
             b, mut m, bus_d, d, ports, 0u32, true, false, m.cursor < end, end_limit)?
         if bank.rec_shared_mask != 0u16 {
+            if m.cursor < end { meter_record_program(mut m, d, main_mixed) }
             if !m.audible && block_is_audible(main_mixed) { m.audible = true }
             let chunks = m.frame.push(m.generation, at * 2940, main_mixed) ?? fail fault("AAC framing")
             for chunk in chunks {
@@ -1914,8 +1922,7 @@ priv fn encode_rec_bus(b: Bridge, mut route: Router, mut m: Mixer,
     sync_failed_rec_mask(mut bank)
     report_rec_audio_owners(b, mut bank, d.take)
     if drain && !final { clear_align(mut m) }
-    let n = audiograph.encode_shm_frame(m.graph.snapshot(), mut m.bytes) ?? fail fault("meter encoding")
-    ipc.Shm.publish(mut shm, d.epoch, m.bytes[0..n]) ?? fail fault("meter publish")
+    publish_meter_shm(mut m, mut shm, d.epoch)?
     if final {
         if bank.rec_shared_mask != 0u16 {
             codec.AudioEncoder.flush(mut aac[0]) ?? fail fault("AAC drain")
@@ -2177,6 +2184,7 @@ priv fn encode_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
         let (wet, main_mixed, has_stinger, stinger) = filter_quantum_once(
             b, mut m, bus_d, d, ports, bus, false, archive, m.cursor < end, end_limit)?
         if st.shared_mask != 0u16 && !shared_rates.is_empty() {
+            if !archive && m.cursor < end { meter_record_program(mut m, d, main_mixed) }
             if !archive && block_is_audible(main_mixed) { m.audible = true; any_audible = true }
             let chunks = m.frame.push(m.generation, at * 2940, main_mixed) ?? fail fault("AAC framing")
             for chunk in chunks {
@@ -2222,8 +2230,7 @@ priv fn encode_stream_bus(b: Bridge, mut route: Router, mut m: Mixer,
     }
     if drain && !final { clear_align(mut m) }
     if !archive {
-        let n = audiograph.encode_shm_frame(m.graph.snapshot(), mut m.bytes) ?? fail fault("meter encoding")
-        ipc.Shm.publish(mut shm, d.epoch, m.bytes[0..n]) ?? fail fault("meter publish")
+        publish_meter_shm(mut m, mut shm, d.epoch)?
     }
     if final {
         if st.main_active {
@@ -3246,4 +3253,73 @@ test "audio.limiter_db clamps owned extra-canvas mixes independently and resets 
     pass.samples[0] = 1.4f32
     limit_canvas_block(mut out, .None, 1, mut pass)
     assert pass.samples[0] == 1.4f32 && out.limiter.is_none()
+}
+
+test "network sources: groups, nested scenes, per-canvas mix, monitor follow_scene, and cover.mute=false silence" {
+    let setup = isocast.proto.parse_setup(r##"{
+        "version": 1, "name": "NetMix",
+        "canvas": {"width": 1280, "height": 720, "fps": 30},
+        "vertical": {"width": 720, "height": 1280, "follow_main": true},
+        "cover": {"mute": false},
+        "sources": [
+            {"id": "rtmp1", "kind": "rtmp", "mode": "listen", "bind": "127.0.0.1", "port": 1935, "app": "live", "audio": {"follow_scene": true, "monitor": "monitor_and_output"}},
+            {"id": "rtsp1", "kind": "rtsp", "url": "rtsp://127.0.0.1:8554/s", "audio_source": "lav", "audio": {"follow_scene": true, "monitor": "monitor_and_output"}},
+            {"id": "whip1", "kind": "whip", "audio": {"follow_scene": true, "monitor": "monitor_only"}},
+            {"id": "srt1", "kind": "srt", "url": "srt://127.0.0.1:9000?mode=listener", "audio": {"follow_scene": false, "monitor": "monitor_and_output"}},
+            {"id": "lav", "kind": "mic"},
+            {"id": "host", "kind": "mic"}
+        ],
+        "scenes": [
+            {"id": "sub", "items": [{"id": "w", "source": "whip1", "visible": true, "rect": {"x":0,"y":0,"width":640,"height":360}}]},
+            {"id": "main",
+             "items": [
+                {"id": "g", "visible": true, "rect": {"x":0,"y":0,"width":1280,"height":720}, "children": [
+                    {"id": "r1", "source": "rtmp1", "visible": true, "rect": {"x":0,"y":0,"width":640,"height":360}},
+                    {"id": "r2", "source": "rtsp1", "visible": true, "rect": {"x":0,"y":0,"width":640,"height":360}}
+                ]},
+                {"id": "ns", "scene": "sub", "visible": true, "rect": {"x":0,"y":0,"width":640,"height":360}}
+             ],
+             "vertical": {"items": [
+                {"id": "hg", "visible": false, "rect": {"x":0,"y":0,"width":720,"height":1280}, "children": [
+                    {"id": "vr2", "source": "rtsp1", "visible": true, "rect": {"x":0,"y":0,"width":720,"height":640}}
+                ]},
+                {"id": "vr1", "source": "rtmp1", "visible": true, "rect": {"x":0,"y":0,"width":720,"height":640}}
+             ]}},
+            {"id": "away", "items": []}
+        ],
+        "recording": {"folder": "/takes", "program": {"audio": ["rtmp1", "rtsp1", "whip1", "srt1", "host"]}}
+    }"##)?
+    let c = isocast.control.Controller.new(setup)
+    c.scene = "main"
+    let d = Demand {}
+    canvas_sound_controls(mut d, c, [])
+    // Slots: 0=rtmp1, 1=rtsp1 (delegates to lav), 2=whip1 (monitor_only), 3=srt1, 4=lav, 5=host.
+    assert d.sounds[0].active && d.sounds[0].monitor
+    assert !d.sounds[1].active && !d.sounds[1].monitor
+    assert !d.sounds[2].active && d.sounds[2].monitor
+    assert d.sounds[3].active && d.sounds[3].monitor
+    assert d.sounds[4].active && d.sounds[5].active
+    // Vertical override hides rtsp1's group -> rtmp1, srt1, host active; rtsp1 and delegated lav silent.
+    let raw = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let placed = isocast.proto.placed_sources_anywhere(setup)
+    let names = program_audio_list(setup)
+    let (vm, _, _) = compute_canvas_masks(setup, raw.view_of(), placed.view_of(), names.view_of(), "main", "", "vertical", false, false)
+    assert (vm & 1u32) != 0 && (vm & 2u32) == 0 && (vm & 4u32) == 0 && (vm & 8u32) != 0 && (vm & 16u32) == 0 && (vm & 32u32) != 0
+    // Switching to "away" turns off follow_scene monitoring and delegation, keeps srt1 (follow_scene=false).
+    c.scene = "away"
+    let d2 = Demand {}
+    canvas_sound_controls(mut d2, c, [])
+    assert !d2.sounds[0].active && !d2.sounds[0].monitor
+    assert !d2.sounds[2].monitor && !d2.sounds[4].active
+    assert d2.sounds[3].active && d2.sounds[3].monitor
+    // Cover with cover.mute = false: all 4 network sources, monitoring, and delegation stay silent; direct mic "host" stays active.
+    c.scene = "main"
+    c.cover.on = true
+    c.cover.mute = false
+    let dc = Demand { covered: true, cover_mute: false }
+    canvas_sound_controls(mut dc, c, [])
+    for k in 0u64..5 { assert !dc.sounds[k].active && !dc.sounds[k].monitor }
+    assert dc.sounds[5].active && !dc.sounds[5].monitor
+    assert !isocast.proto.cover_mic_kind("srt") && !isocast.proto.cover_mic_kind("whip")
+    assert !isocast.proto.cover_mic_kind("rtmp") && !isocast.proto.cover_mic_kind("rtsp")
 }

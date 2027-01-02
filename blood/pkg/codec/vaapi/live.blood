@@ -20,6 +20,7 @@ pub shareable extern service Sys {
     priv fn config(id: u64, mut bytes: [u8], mut format: u32) -> u64 = "blood_vaapi_config"
     priv fn install(id: u64, bytes: [u8]) -> i32 = "blood_vaapi_install"
     priv fn status(id: u64) -> i32 = "blood_vaapi_status"
+    priv fn diag(id: u64, mut out: RawDiag, mut nals: [u8]) -> u32 = "blood_vaapi_diag"
     priv fn occupied(id: u64) -> u32 = "blood_vaapi_occupied"
     priv fn read(token: u64, mut dst: [u8]) -> u64 = "blood_vaapi_read"
     priv fn release(token: u64) = "blood_vaapi_release"
@@ -88,8 +89,64 @@ priv fn receive(s: codec.VideoSession) -> Option<frame.PacketDesc> needs { Sys, 
 
 pub fn needs_restart(status: i32) -> bool { status == 1 || status == 3 || status == 5 || status == 6 || status == 24 }
 
+@repr(C)
+@derive(Copy)
+priv struct RawDiag {
+    step: u32 = 0, frame: u32 = 0, entry: u32 = 0, packed: u32 = 0, ctu: u32 = 0, flags: u32 = 0,
+    coded_w: u32 = 0, coded_h: u32 = 0, segments: u32 = 0, seg_status: u32 = 0,
+    bit_offset: u32 = 0, coded_bytes: u32 = 0, nal_count: u32 = 0,
+}
+
+/// Negotiated session settings, failing VA step and first mapped coded buffer.
+pub struct Diagnostics {
+    pub step: str, pub frame: u32, pub entry: str, pub packed: u32, pub ctu: u32,
+    pub coded_width: u32, pub coded_height: u32,
+    pub has_block_sizes: bool, pub has_features: bool, pub low_delay_b: bool,
+    pub amp: bool, pub sao: bool, pub cu_qp_delta: bool, pub smoothing: bool,
+    pub has_coded: bool, pub bad_segment: bool, pub segments: u32,
+    pub segment_status: u32, pub bit_offset: u32, pub coded_bytes: u32,
+    pub nal_types: Vec<u8>, pub nals_truncated: bool,
+}
+
+priv fn step_name(step: u32) -> str {
+    match step {
+        0 => "none", 1 => "import_prime", 2 => "upload_image", 3 => "params",
+        4 => "vaBeginPicture", 5 => "vaRenderPicture", 6 => "vaEndPicture",
+        7 => "vaQuerySurfaceStatus", 8 => "vaSyncSurface", 9 => "vaMapBuffer",
+        10 => "coded_buf", 11 => "enqueue", 12 => "vaUnmapBuffer",
+        other => "step($other)",
+    }
+}
+
+priv fn entry_name(entry: u32) -> str {
+    match entry { 6 => "EncSlice", 8 => "EncSliceLP", other => "entry($other)" }
+}
+
+priv fn decode_diag(raw: RawDiag, nals: [u8]) -> Diagnostics {
+    let keep = std.num.min(raw.nal_count.to_u64(), nals.len())
+    let types: Vec<u8> = []
+    for i in 0..keep { types.push(nals[i]) }
+    let f = raw.flags
+    Diagnostics {
+        step: step_name(raw.step), frame: raw.frame, entry: entry_name(raw.entry),
+        packed: raw.packed, ctu: raw.ctu, coded_width: raw.coded_w, coded_height: raw.coded_h,
+        has_block_sizes: f & 2 != 0, has_features: f & 4 != 0, low_delay_b: f & 8 != 0,
+        amp: f & 16 != 0, sao: f & 32 != 0, cu_qp_delta: f & 64 != 0, smoothing: f & 128 != 0,
+        has_coded: f & 1 != 0, bad_segment: f & 256 != 0, segments: raw.segments,
+        segment_status: raw.seg_status, bit_offset: raw.bit_offset, coded_bytes: raw.coded_bytes,
+        nal_types: move types, nals_truncated: f & 512 != 0,
+    }
+}
+
 pub fn last_status(s: codec.VideoSession) -> i32 needs { Sys, Scope } {
     Sys.status(handle(s) ?? std.u64.MAX)
+}
+
+pub fn last_diagnostics(s: codec.VideoSession) -> Option<Diagnostics> needs { Sys, Scope } {
+    let raw = RawDiag {}
+    let nals = Vec.filled(16, 0u8)
+    if Sys.diag(handle(s) ?? std.u64.MAX, mut raw, mut nals) == 0 { return .None }
+    .Some(decode_diag(raw, nals))
 }
 
 /// Return exactly one token per accepted input. Only its owner may recycle it.
@@ -235,6 +292,11 @@ test "device discovery and invalid configuration are safe without a driver" {
             assert caps.engine == .H26x
         }
         assert !needs_restart(0)
+        let d = decode_diag(RawDiag { step: 6, frame: 1, entry: 8, packed: 7, ctu: 64,
+            flags: 1 | 2 | 4 | 8 | 16 | 64 | 512, coded_w: 1920, coded_h: 1080,
+            segments: 2, seg_status: 0x0100001a, coded_bytes: 99, nal_count: 3 }, [32u8, 33, 19, 0])
+        assert d.step == "vaEndPicture" && d.entry == "EncSliceLP" && d.low_delay_b && d.has_coded
+        assert d.nal_types == [32u8, 33, 19] && d.nals_truncated && !d.sao && !d.bad_segment
         let c = codec.VideoConfig.h264(321, 240, mediatime.Rate.new(30, 1)?)
         match try codec.VideoEncoder.open(c) {
             .Ok(s) => { codec.VideoEncoder.close(move s); assert false },

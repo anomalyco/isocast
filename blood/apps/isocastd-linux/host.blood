@@ -29,6 +29,7 @@ priv shareable extern service Native {
     fn unlink(path: [u8]) = "iso_unlink"
     fn wall() -> u64 = "iso_wall"
     fn tz_offset(unix_sec: i64) -> i32 = "iso_tz_offset"
+    fn stdin_closed() -> bool = "iso_stdin_closed"
     fn pid() -> u64 = "iso_pid"
     fn random(mut dst: [u8]) = "iso_random"
     fn relay_read(mut dst: [u8]) -> i32 = "iso_relay_read"
@@ -67,6 +68,7 @@ priv shareable extern service Native {
     fn ring_receive() = "iso_ring_receive"
     fn clip_open(i: u32, path: [u8], speed: f64, looping: bool, audio: bool) -> bool = "iso_clip_open"
     fn clip_info(i: u32, mut flags: u32, mut length: u64) -> i32 = "iso_clip_info"
+    fn clip_error(args: [u8], mut out: [u8]) -> u64 = "iso_clip_error"
     fn clip_hold(i: u32) = "iso_clip_hold"
     fn clip_frame(i: u32, token: u64, slot: u64, fps: u32, mut w: u32, mut h: u32) -> bool = "iso_clip_frame"
     fn clip_pcm(i: u32, start: u64, mut dst: [f32]) -> bool = "iso_clip_pcm"
@@ -86,6 +88,7 @@ priv shareable extern service Native {
     fn portal_pick_start(args: [u8], mut out: [u8]) -> u64 = "iso_portal_pick_start"
     fn portal_pick_poll(mut out: [u8]) -> u64 = "iso_portal_pick_poll"
     fn portal_pick_cancel() = "iso_portal_pick_cancel"
+    fn portal_selection(args: [u8], mut out: [u8]) -> u64 = "iso_portal_selection"
     fn portal_shutdown() = "iso_portal_shutdown"
     fn portal_claim(key: [u8], kind: u32, cursor: bool, state_dir: [u8], mut fd: i32, mut node: u32, mut session: u64) -> bool = "iso_portal_claim"
     fn portal_claim_ex(key: [u8], kind: u32, cursor: bool, state_dir: [u8], mut fd: i32, mut node: u32, mut session: u64, mut is_x11: u32, mut x11_handle: u64) -> bool = "iso_portal_claim_ex"
@@ -147,7 +150,7 @@ priv shareable extern service Native {
     fn vst2_audio_wait() = "iso_vst2_audio_wait"
 }
 
-priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, capture.v4l2.Sys, capture.pipewire.Sys, audiograph.pipewire.Sys, codec.nvenc.Sys, codec.vaapi.Sys, codec.openh264.Sys } {
+priv layer Live(encoder_pref: str, vaapi_dev: str): isocastd_core.Host needs { Native, EncCapsCache, std.sys.Fs, capture.v4l2.Sys, capture.pipewire.Sys, audiograph.pipewire.Sys, codec.nvenc.Sys, codec.vaapi.Sys, codec.openh264.Sys } {
     fn inventory(cameras: bool, sound: bool, screens: bool) -> std.json.Value {
         let video: Vec<capture.DeviceInfo> = []
         if cameras {
@@ -164,6 +167,9 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, capture.v4l2.Sys
         isocastd_core.inventory(video, devices)
     }
     fn os_rpc(method: str, params: str) -> str {
+        if method == "stdin_closed" {
+            return if Native.stdin_closed() { "1" } else { "0" }
+        }
         if method == "tz_offset" {
             let sec = std.num.parse_i64(params) ?? 0i64
             return "${Native.tz_offset(sec)}"
@@ -190,6 +196,7 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, capture.v4l2.Sys
             let sw: Vec<str> = []
             provide { codec.nvenc.Live } {
                 if (try codec.VideoEncoder.capabilities()) is .Ok(caps) {
+                    EncCapsCache.record_nv(caps)
                     if caps.video.contains(.H264) { hw.push("NVIDIA NVENC (H.264)") }
                     if caps.video.contains(.Hevc) { hw.push("NVIDIA NVENC (HEVC)") }
                     if caps.video.contains(.Av1) { hw.push("NVIDIA NVENC (AV1)") }
@@ -197,13 +204,14 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, capture.v4l2.Sys
             }
             provide { codec.vaapi.Live } {
                 if (try codec.VideoEncoder.capabilities()) is .Ok(caps) {
+                    EncCapsCache.record_va(caps)
                     if caps.video.contains(.H264) { hw.push("VA-API (H.264)") }
                     if caps.video.contains(.Hevc) { hw.push("VA-API (HEVC)") }
                     if caps.video.contains(.Av1) { hw.push("VA-API (AV1)") }
                 }
             }
             provide { codec.openh264.Live } {
-                if (try codec.VideoEncoder.capabilities()).is_ok() { sw.push("OpenH264 (software)") }
+                if (try codec.VideoEncoder.capabilities()).is_ok() { EncCapsCache.record_soft(); sw.push("OpenH264 (software)") }
             }
             let out = isocast.proto.merge_patch(base, isocast.proto.object([
                 ("hardware_encoders", isocast.proto.value(hw)),
@@ -211,6 +219,10 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, capture.v4l2.Sys
                 ("encoders_probed", isocast.proto.value(true)),
             ]))
             return out.encode()
+        }
+        if method == "encoder_check" {
+            if check_linux_encoder_static(params) is .Some(reply) { return reply }
+            return check_linux_encoder_with(params, encoder_pref, load_linux_enc_caps(encoder_pref, vaapi_dev))
         }
         if method == "process_usage" || method == "native_relay_status" || method == "linux_checks" ||
             method == "openh264_install_start" || method == "openh264_install_poll" || method == "openh264_install_cancel" ||
@@ -249,6 +261,16 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, capture.v4l2.Sys
             return if n > 0 && n <= buf.len() { std.text.from_utf8_slice(buf[0..n]) ?? "" } else { "" }
         }
         if method == "screen_pick_cancel" { Native.portal_pick_cancel() }
+        if method == "screen_pick_status" {
+            let buf = [0u8; 256]
+            let n = Native.portal_selection(params, mut buf)
+            return if n > 0 && n <= buf.len() { std.text.from_utf8_slice(buf[0..n]) ?? "" } else { "" }
+        }
+        if method == "clip_error" {
+            let buf = [0u8; 1024]
+            let n = Native.clip_error(params, mut buf)
+            return if n > 0 && n <= buf.len() { std.text.from_utf8_lossy(buf[0..n]) } else { "" }
+        }
         if method == "sync_vst3" {
             vst3_reconcile_hosts(params)
             return ""
@@ -260,8 +282,15 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, capture.v4l2.Sys
         if method.starts_with("vst3_") {
             return vst3_rpc_call(method, params).encode()
         }
+        if method == "obs_probe_read" {
+            let buf = Vec.zeroed_u8(524352u64)
+            let req = "obs_probe_read:$params"
+            let n = Native.os_info(req, mut buf)
+            return if n > 0 && n <= buf.len() { std.text.from_utf8_slice(buf[0..n]) ?? "" } else { "" }
+        }
         if method == "os_close" {
             let empty = [0u8; 8]
+            let _ = Native.os_info("obs_probe_stop", mut empty)
             let _ = Native.hotkeys_rpc("hotkeys_shutdown", "{}", mut empty)
             Native.vst3_audio_wait()
             Native.vst2_audio_wait()
@@ -450,6 +479,24 @@ test "still pool stages, binds, drops and re-stages all 384 slots without id col
                 assert !Native.still_bind(0u32, ids[i], tok2.bits(), mut w, mut h)
             }
             let _ = round
+        }
+    }
+}
+
+test "svg_spawn reports missing helper via exec-status pipe without leaking slots" {
+    provide { Native } {
+        let data = [60u8, 115u8, 118u8, 103u8, 47u8, 62u8]
+        let buf = [0u8; 64]
+        for _ in 0u64..12 {
+            let h = Native.svg_spawn("/nonexistent/isocastd-svg-helper", 16u32, 16u32, data)
+            assert h >= 0
+            let rc = 0i64
+            for _ in 0u64..200 {
+                rc = Native.svg_poll(h, mut buf)
+                if rc != 0 { break }
+            }
+            Native.svg_close(h)
+            assert rc == -2
         }
     }
 }
