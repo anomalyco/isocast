@@ -20,30 +20,35 @@ priv fn is_client_restricted(s: Server, client: u64) -> bool {
     client_is_restricted(s, client)
 }
 
-priv fn finalize_reply_result(restricted: bool, id: std.json.Value, value: std.json.Value) -> str {
+priv fn finalize_reply_result_for(restricted: bool, method: str, id: std.json.Value, value: std.json.Value) -> str {
     if !restricted { return isocast.proto.success(id, value) }
     let budget = RedactBudget {}
     let out = std.bytes.Bytes.with_capacity(256)
     out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     write_redacted_value(id, "", mut budget, mut out)
     out.push_str(",\"result\":")
-    write_redacted_value(value, "", mut budget, mut out)
+    write_redacted_value_in(value, "", reply_root_ctx(method), mut budget, mut out)
     out.push_byte('}')
-    out.into_str() ?? isocast.proto.success(id, redact_shared_value(value))
+    out.into_str() ?? isocast.proto.success(id, redact_shared_value_for(method, value))
+}
+
+priv fn finalize_reply_result(restricted: bool, id: std.json.Value, value: std.json.Value) -> str {
+    finalize_reply_result_for(restricted, "", id, value)
 }
 
 priv fn finalize_reply_error(s: Server, restricted: bool, id: std.json.Value, err: isocast.proto.RpcError) -> str {
-    let msg = scrub(s, err.message)
-    let clean = if restricted && msg.contains("://") { redact_text_urls(msg) } else { msg }
+    // Mask URLs before exact-seed scrubbing so a learned seed cannot erase "://".
+    let pre = if restricted && err.message.contains("://") { redact_text_urls(err.message) } else { err.message.clone() }
+    let clean = scrub(s, pre)
     isocast.proto.failure(id, isocast.proto.RpcError { code: err.code, message: clean })
 }
 
-priv fn finalize_reply_json(s: Server, restricted: bool, raw: str) -> str {
+priv fn finalize_reply_json_for(s: Server, restricted: bool, method: str, raw: str) -> str {
     if raw.is_empty() { return "" }
     let has_err = raw.contains("\"error\"")
     let has_url = restricted && bytes_may_have_scheme(raw)
     if !has_err && !has_url { return raw.clone() }
-    let doc = std.json.Doc.parse(raw) ?? return (if has_url { redact_text_urls(scrub(s, raw)) } else { scrub(s, raw) })
+    let doc = std.json.Doc.parse(raw) ?? return (if has_url { scrub(s, redact_text_urls(raw)) } else { scrub(s, raw) })
     let root = doc.root()
     if root.get("error") is .Some(err_node) && err_node.get("code") is .Some(code_node) {
         if code_node.as_i64() is .Some(code) {
@@ -63,7 +68,7 @@ priv fn finalize_reply_json(s: Server, restricted: bool, raw: str) -> str {
             out.push_str("null")
         }
         out.push_str(",\"result\":")
-        write_redacted_doc(res_node, "", mut budget, mut out)
+        write_redacted_doc_in(res_node, "", reply_root_ctx(method), mut budget, mut out)
         out.push_byte('}')
         let req_id = if root.get("id") is .Some(id_node) { id_node.to_value() } else { std.json.Value.Null }
         return out.into_str() ?? finalize_reply_error(s, restricted, req_id, isocast.proto.RpcError {
@@ -71,6 +76,19 @@ priv fn finalize_reply_json(s: Server, restricted: bool, raw: str) -> str {
         })
     }
     raw.clone()
+}
+
+priv fn finalize_reply_json(s: Server, restricted: bool, raw: str) -> str {
+    finalize_reply_json_for(s, restricted, "", raw)
+}
+
+priv fn scrub_plan_reply_pasted(raw: str, pasted: [str]) -> str {
+    if pasted.is_empty() || raw.is_empty() { return raw.clone() }
+    let msg = std.json.Value.parse(raw) ?? return isocast.proto.redact_pasted_text(raw, pasted)
+    let res = isocast.proto.get(msg, "result")
+    if !res.is_object() { return raw.clone() }
+    let scrubbed = isocast.proto.scrub_plan_pasted(res, pasted)
+    isocast.proto.success(isocast.proto.get(msg, "id"), scrubbed)
 }
 
 priv fn deferred_authorize(
@@ -145,7 +163,7 @@ priv fn queue_deferred_result(
     match deferred_authorize(s, client, method, params, false) {
         .Dead => {},
         .Denied(err) => queue_rpc_reply(mut s, client, method, finalize_reply_error(s, true, req_id, err)),
-        .Allowed { restricted } => queue_rpc_reply(mut s, client, method, finalize_reply_result(restricted, req_id, value)),
+        .Allowed { restricted } => queue_rpc_reply(mut s, client, method, finalize_reply_result_for(restricted, method, req_id, value)),
     }
 }
 
@@ -159,7 +177,7 @@ priv fn queue_deferred_json(
             let msg = std.json.Value.parse(raw) ?? .Null
             queue_rpc_reply(mut s, client, method, finalize_reply_error(s, true, isocast.proto.get(msg, "id"), err))
         },
-        .Allowed { restricted } => queue_rpc_reply(mut s, client, method, finalize_reply_json(s, restricted, raw)),
+        .Allowed { restricted } => queue_rpc_reply(mut s, client, method, finalize_reply_json_for(s, restricted, method, raw)),
     }
 }
 
