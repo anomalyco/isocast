@@ -25,6 +25,18 @@ priv const OBS_COLLECTION_LIMIT: u64 = 16777216
 priv const OBS_SCAN_MAX_ENTRIES: u64 = 512
 priv const OBS_SCAN_COLLECTION_BYTES: u64 = 33554432
 priv const OBS_SCAN_PROFILE_BYTES: u64 = 16777216
+priv const OBS_DISCOVER_MAX_SCAN_ENTRIES: u64 = 4096
+priv const OBS_DISCOVER_MAX_READ_BYTES: u64 = 134217728
+priv const OBS_DISCOVER_MAX_PROFILE_BYTES: u64 = 8388608
+priv const OBS_DISCOVER_MAX_REPLY_BYTES: u64 = 2097152
+priv const OBS_DISCOVER_ERROR_RESERVE: u64 = 1024
+priv const OBS_DISCOVER_MAX_NAME_BYTES: u64 = 1024
+priv const OBS_DISCOVER_MAX_SERVICE_BYTES: u64 = 256
+priv const OBS_DISCOVER_MAX_FIELD_BYTES: u64 = 128
+priv const OBS_DISCOVER_MAX_SERVER_BYTES: u64 = 512
+priv const OBS_DISCOVER_MAX_SUMMARY_BYTES: u64 = 512
+priv const OBS_DISCOVER_MAX_ERROR_BYTES: u64 = 512
+priv const OBS_DISCOVER_MAX_PATH_BYTES: u64 = 4096
 
 priv fn obs_path_like(raw: str, ext: str) -> bool {
     raw.contains("/") || raw.contains("\\") || raw.contains(":") || raw.contains("..") ||
@@ -95,7 +107,7 @@ priv fn obs_resolve_path_for(s: Server, caller: isocast.proto.Caller, raw: str, 
         }
         let final_path = std.sys.Fs.resolve(resolved) ?? fail isocast.proto.invalid("$field: OBS file or folder not found")
         if (try isocast.library.validate_local_path(final_path, win)).is_err() ||
-            !isocast.library.is_within(final_path, allowed) ||
+            !live_root_allows_dir(allowed.view_of(), s.cfg.os, final_path) ||
             plugin_path_protected(s, ext, final_path) {
             fail isocast.proto.denied(denied_msg)
         }
@@ -104,40 +116,84 @@ priv fn obs_resolve_path_for(s: Server, caller: isocast.proto.Caller, raw: str, 
         }
         return final_path
     }
-    let shared = [r.clone() for r in s.book.roots.get()]
+    let shared = [r.clone() for r in s.book.roots.fs_paths()]
     let denied_msg = "$field: outside shared folders; add the OBS folder with folder_roots_set"
     let resolved = authorize_input_path(s, raw, shared, field, denied_msg) catch {
         _ => fail isocast.proto.denied(denied_msg),
     }
     let final_path = std.sys.Fs.resolve(resolved) ?? fail isocast.proto.invalid("$field: OBS file or folder not found")
     if (try isocast.library.validate_local_path(final_path, win)).is_err() ||
-        !isocast.library.is_within(final_path, shared) {
+        !live_root_allows_dir(shared.view_of(), s.cfg.os, final_path) {
         fail isocast.proto.denied(denied_msg)
     }
     final_path
 }
 
-/// Single-descriptor, no-follow, bounded UTF-8 read for all OBS files (zeroizes raw bytes).
-priv fn obs_read_bounded_file(resolved: str, field: str, limit: u64) -> str
-    needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+priv enum ObsBytesRead {
+    Ok(std.bytes.Bytes),
+    Budget,
+    Err(isocast.proto.RpcError),
+}
+
+priv enum ObsTextRead {
+    Ok(str),
+    Budget,
+    Err(isocast.proto.RpcError),
+}
+
+/// Single-descriptor, no-follow read bounded by both a per-file limit and an aggregate byte cap.
+priv fn obs_read_bounded_bytes(resolved: str, field: str, file_limit: u64, mut used: u64, cap: u64) -> ObsBytesRead
+    needs { std.sys.Fs } {
     let fd = std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) catch {
-        _ => fail isocast.proto.invalid("$field: cannot inspect OBS file"),
+        _ => return .Err(isocast.proto.invalid("$field: cannot inspect OBS file")),
     }
     defer std.sys.Fs.close_quiet(move fd)
-    let info = std.sys.Fs.stat_fd(fd) ?? fail isocast.proto.invalid("$field: cannot inspect OBS file")
-    if !(info.kind is .File) || info.len > limit {
-        fail isocast.proto.invalid("$field: expected a regular OBS file up to $limit bytes")
+    let info = std.sys.Fs.stat_fd(fd) ?? return .Err(isocast.proto.invalid("$field: cannot inspect OBS file"))
+    if !(info.kind is .File) || info.len > file_limit {
+        return .Err(isocast.proto.invalid("$field: expected a regular OBS file up to $file_limit bytes"))
     }
+    let rem = cap.saturating_sub(used)
+    if info.len > rem { return .Budget }
+    let limit = std.num.min(file_limit, rem)
     let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit) catch {
         e => {
             if e.kind is .Invalid {
-                fail isocast.proto.invalid("$field: expected a regular OBS file up to $limit bytes")
+                used = used.saturating_add(limit)
+                if limit < file_limit { return .Budget }
+                return .Err(isocast.proto.invalid("$field: expected a regular OBS file up to $file_limit bytes"))
             }
-            fail isocast.proto.invalid("$field: cannot read OBS file as UTF-8")
+            used = used.saturating_add(info.len)
+            return .Err(isocast.proto.invalid("$field: cannot read OBS file as UTF-8"))
         },
     }
-    defer bytes.zeroize()
-    std.text.from_utf8_slice(bytes.view_of()) ?? fail isocast.proto.invalid("$field: cannot read OBS file as UTF-8")
+    used = used.saturating_add(bytes.len())
+    .Ok(move bytes)
+}
+
+priv fn obs_read_budgeted_text(resolved: str, field: str, file_limit: u64, mut used: u64, cap: u64) -> ObsTextRead
+    needs { std.sys.Fs } {
+    match obs_read_bounded_bytes(resolved, field, file_limit, mut used, cap) {
+        .Ok(bytes) => {
+            defer bytes.zeroize()
+            match try std.text.from_utf8_slice(bytes.view_of()) {
+                .Ok(text) => .Ok(text),
+                .Err(_) => .Err(isocast.proto.invalid("$field: cannot read OBS file as UTF-8")),
+            }
+        },
+        .Budget => .Budget,
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Single-descriptor, no-follow, bounded UTF-8 read for all OBS files (zeroizes raw bytes).
+priv fn obs_read_bounded_file(resolved: str, field: str, limit: u64) -> str
+    needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    let used = 0u64
+    match obs_read_budgeted_text(resolved, field, limit, mut used, limit) {
+        .Ok(text) => text,
+        .Budget => fail isocast.proto.invalid("$field: expected a regular OBS file up to $limit bytes"),
+        .Err(e) => fail e,
+    }
 }
 
 priv fn obs_named_subdir(s: Server, caller: isocast.proto.Caller, sub: str, field: str) -> str
@@ -182,13 +238,13 @@ priv fn obs_resolve_named_collection(s: Server, caller: isocast.proto.Caller, na
         if obs_is_plugin_hidden_rec(s, caller, cand) { continue }
         let stem = entry.name[0..entry.name.len()-5].clone()
         if std.text.eq_ignore_ascii_case(stem, name) { return cand }
-        let info = std.sys.Fs.lstat(cand) ?? continue
-        if !(info.kind is .File) || info.len > OBS_COLLECTION_LIMIT { continue }
-        if total_bytes.saturating_add(info.len) > OBS_SCAN_COLLECTION_BYTES { continue }
-        total_bytes = total_bytes.saturating_add(info.len)
-        let text = obs_read_bounded_file(cand, "collection", OBS_COLLECTION_LIMIT) ?? continue
-        let doc = isocast.proto.parse_json(text) ?? continue
-        if isocast.proto.text(doc, "name", "") == name { return cand }
+        let .Ok(bytes) = obs_read_bounded_bytes(cand, "collection", OBS_COLLECTION_LIMIT, mut total_bytes, OBS_SCAN_COLLECTION_BYTES) else { continue }
+        defer bytes.zeroize()
+        let .Ok(doc) = try std.json.Doc.parse_bytes_with(bytes.view_of(), std.json.ParseOptions { max_depth: 48 }) else { continue }
+        if doc.root().get("name") is .Some(nv) && nv.as_str_bytes() is .Some(nb) &&
+            nb.len() == name.len() && (std.text.from_utf8_slice(nb) ?? "") == name {
+            return cand
+        }
     }
     fail isocast.proto.invalid("collection: OBS collection \"$name\" not found")
 }
@@ -222,12 +278,9 @@ priv fn obs_resolve_named_profile(s: Server, caller: isocast.proto.Caller, name:
         if !isocast.library.is_within(ini_cand, [cand.clone()]) { continue }
         if obs_is_plugin_hidden_rec(s, caller, ini_cand) { continue }
         if std.text.eq_ignore_ascii_case(entry.name, name) { return cand }
-        let info = std.sys.Fs.lstat(ini_cand) ?? continue
-        if !(info.kind is .File) || info.len > OBS_INI_LIMIT { continue }
-        if total_bytes.saturating_add(info.len) > OBS_SCAN_PROFILE_BYTES { continue }
-        total_bytes = total_bytes.saturating_add(info.len)
-        let ini = obs_read_bounded_file(ini_cand, "profile", OBS_INI_LIMIT) ?? continue
-        if ini_value(ini, "Name") == name { return cand }
+        let .Ok(ini) = obs_read_budgeted_text(ini_cand, "profile", OBS_INI_LIMIT, mut total_bytes, OBS_SCAN_PROFILE_BYTES) else { continue }
+        let (pname, over) = ini_value_bounded(ini, "Name", OBS_DISCOVER_MAX_NAME_BYTES)
+        if !over && pname == name { return cand }
     }
     fail isocast.proto.invalid("profile: OBS profile \"$name\" not found")
 }
@@ -324,9 +377,66 @@ priv fn obs_file(s: Server, caller: isocast.proto.Caller, path: str, limit: u64)
     obs_file_in(s, caller, "", path, limit)?
 }
 
-priv fn obs_import_in(s: Server, caller: isocast.proto.Caller, root: str, collection: str, profile: str, include_key: bool) -> isocast.obs.ImportResult
-    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
-    obs_import_impl(s, caller, root, collection, profile, include_key, false, false, 0, 0, 0)?
+priv enum ObsProfileRead {
+    Ok(isocast.obs.ImportResult),
+    Budget,
+    Err(isocast.proto.RpcError),
+}
+
+priv fn obs_import_profile_budgeted(s: Server, caller: isocast.proto.Caller, root: str, profile: str,
+    mut read_used: u64, read_cap: u64, mut prof_used: u64, prof_cap: u64) -> ObsProfileRead
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    let resolved = match try obs_resolve_path_for(s, caller, profile, "profile") {
+        .Ok(p) => p,
+        .Err(e) => return .Err(e),
+    }
+    let (prof_dir, was_ini) = obs_strip_basic_ini(resolved)
+    let ini_path = if was_ini { resolved } else {
+        match try obs_resolve_path_for(s, caller, "$prof_dir/basic.ini", "profile") {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+    }
+    if (try obs_require_root(root, ini_path)) is .Err(e) { return .Err(e) }
+    let ini_rem = std.num.min(read_cap.saturating_sub(read_used), prof_cap.saturating_sub(prof_used))
+    let ini_delta = 0u64
+    let ini_res = obs_read_budgeted_text(ini_path, "profile", OBS_INI_LIMIT, mut ini_delta, ini_rem)
+    read_used = read_used.saturating_add(ini_delta)
+    prof_used = prof_used.saturating_add(ini_delta)
+    let ini = match ini_res {
+        .Ok(t) => t,
+        .Budget => return .Budget,
+        .Err(e) => return .Err(e),
+    }
+    let service = ""
+    defer std.text.zeroize(mut service)
+    if (try std.sys.Fs.lstat("$prof_dir/service.json")).is_ok() {
+        let svc_path = match try obs_resolve_path_for(s, caller, "$prof_dir/service.json", "profile") {
+            .Ok(p) => p,
+            .Err(e) => return .Err(e),
+        }
+        if !isocast.library.is_within(svc_path, [prof_dir]) {
+            return .Err(isocast.proto.denied("profile: outside OBS profile folder"))
+        }
+        if (try obs_require_root(root, svc_path)) is .Err(e) { return .Err(e) }
+        let svc_rem = std.num.min(read_cap.saturating_sub(read_used), prof_cap.saturating_sub(prof_used))
+        let svc_delta = 0u64
+        let svc_res = obs_read_budgeted_text(svc_path, "profile", OBS_INI_LIMIT, mut svc_delta, svc_rem)
+        read_used = read_used.saturating_add(svc_delta)
+        prof_used = prof_used.saturating_add(svc_delta)
+        match svc_res {
+            .Ok(t) => service = t,
+            .Budget => return .Budget,
+            .Err(e) => return .Err(e),
+        }
+    }
+    match try obs_run_import(s, caller, ObsImportArgs {
+        data: "{\"sources\":[]}", ini, service: service.clone(),
+        include_key: true, probe: false, canvas_w: 0, canvas_h: 0, fps: 0,
+    }) {
+        .Ok(r) => .Ok(r),
+        .Err(e) => .Err(e),
+    }
 }
 
 priv fn obs_import_opts(s: Server, caller: isocast.proto.Caller, collection: str, profile: str, include_key: bool,
@@ -335,20 +445,153 @@ priv fn obs_import_opts(s: Server, caller: isocast.proto.Caller, collection: str
     obs_import_impl(s, caller, "", collection, profile, include_key, false, probe, canvas_w, canvas_h, 0)?
 }
 
-priv fn ini_value(text: str, field: str) -> str {
+priv fn ini_value_bounded(text: str, field: str, max_bytes: u64) -> (str, bool) {
     let clean = text.strip_prefix("\u{feff}") ?? text
     for line in clean.lines() {
-        if (try line.split_once("=")) is .Ok(pair) && pair.before.trim() == field { return pair.after.trim().clone() }
+        if (try line.split_once("=")) is .Ok(pair) && pair.before.trim() == field {
+            let val = pair.after.trim()
+            if val.len() > max_bytes { return (truncate_utf8(val, max_bytes), true) }
+            return (val.clone(), false)
+        }
     }
-    ""
+    ("", false)
 }
 
-priv fn obs_setting(texts: [str], field: str) -> str {
-    for t in texts {
-        let v = ini_value(t, field)
-        if !v.is_empty() { return v }
+/// Exact upper bound on the JSON-encoded byte length of a UTF-8 string, including quotes.
+priv fn obs_json_str_cost(text: str) -> u64 {
+    let total = 2u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let add = if b < 0x20u8 { 6u64 } else if b == '"' || b == '\\' { 2u64 } else { 1u64 }
+        total = total.saturating_add(add)
     }
-    ""
+    total
+}
+
+priv fn obs_push_error(mut errors: Vec<std.json.Value>, mut reply_bytes: u64, reply_cap: u64,
+    file: str, message: str) -> bool {
+    let f = truncate_utf8(file, OBS_DISCOVER_MAX_PATH_BYTES)
+    let m = truncate_utf8(message, OBS_DISCOVER_MAX_ERROR_BYTES)
+    let cost = obs_json_str_cost(f).saturating_add(obs_json_str_cost(m)).saturating_add(32u64)
+    if reply_bytes.saturating_add(cost) > reply_cap { return false }
+    reply_bytes = reply_bytes.saturating_add(cost)
+    errors.push(isocast.proto.object([("file", isocast.proto.string(f)), ("message", isocast.proto.string(m))]))
+    true
+}
+
+priv struct ObsColSummary {
+    name: str = "",
+    scenes: u64 = 0,
+    sources: u64 = 0,
+    rw: u64 = 0,
+    rh: u64 = 0,
+    err: str = "",
+}
+
+priv struct ObsColCacheEntry {
+    dev: u64,
+    inode: u64,
+    inode_hi: u64,
+    len: u64,
+    mtime_ns: i64,
+    summary: ObsColSummary,
+}
+
+priv enum ObsColRead {
+    Ok(ObsColSummary),
+    Budget,
+    Err(isocast.proto.RpcError),
+}
+
+priv fn obs_doc_u64(n: std.json.DocNode, key: str) -> u64 {
+    if n.get(key) is .Some(v) && v.as_u64() is .Some(x) { return x }
+    0
+}
+
+priv fn obs_summarize_collection(bytes: [u8]) -> ObsColSummary {
+    let .Ok(doc) = try std.json.Doc.parse_bytes_with(bytes, std.json.ParseOptions { max_depth: 48 }) else {
+        return ObsColSummary { err: "not a scene collection (not valid JSON)" }
+    }
+    let root = doc.root()
+    let .Some(raw_srcs) = root.get("sources") else {
+        return ObsColSummary { err: "not a scene collection (no `sources` list)" }
+    }
+    if !raw_srcs.is_array() {
+        return ObsColSummary { err: "not a scene collection (no `sources` list)" }
+    }
+    let name = ""
+    if root.get("name") is .Some(nv) && nv.as_str_bytes() is .Some(nb) {
+        if nb.len() > OBS_DISCOVER_MAX_NAME_BYTES {
+            return ObsColSummary { err: "can't import scene collection: name exceeds $OBS_DISCOVER_MAX_NAME_BYTES bytes" }
+        }
+        name = std.text.from_utf8_slice(nb) ?? ""
+    }
+    let scene_count = 0u64
+    let source_count = 0u64
+    let it = raw_srcs.elems()
+    while it.next(raw_srcs) is .Some(src) {
+        let is_scene = false
+        let is_group = false
+        if src.get("id") is .Some(idv) && idv.as_str_bytes() is .Some(idb) {
+            if idb == b"scene" { is_scene = true }
+            else if idb == b"group" { is_group = true }
+        }
+        if is_scene { scene_count += 1 }
+        else if !is_group { source_count += 1 }
+    }
+    let rw = 0u64
+    let rh = 0u64
+    if root.get("resolution") is .Some(res) && res.is_object() {
+        rw = obs_doc_u64(res, "x")
+        rh = obs_doc_u64(res, "y")
+    }
+    ObsColSummary { name, scenes: scene_count, sources: source_count, rw, rh }
+}
+
+/// Inspect and summarize one OBS scene collection, reusing cached summaries for identical files.
+priv fn obs_read_collection_summary(resolved: str, mut cache: Vec<ObsColCacheEntry>, mut used: u64, cap: u64) -> ObsColRead
+    needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) catch {
+        _ => return .Err(isocast.proto.invalid("path: cannot inspect OBS file")),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? return .Err(isocast.proto.invalid("path: cannot inspect OBS file"))
+    if !(info.kind is .File) || info.len > OBS_COLLECTION_LIMIT {
+        return .Err(isocast.proto.invalid("path: expected a regular OBS file up to $OBS_COLLECTION_LIMIT bytes"))
+    }
+    let has_id = info.inode != 0 || info.inode_hi != 0
+    if has_id {
+        for entry in cache {
+            if entry.dev == info.dev && entry.inode == info.inode && entry.inode_hi == info.inode_hi &&
+                entry.len == info.len && entry.mtime_ns == info.modified.ns {
+                return .Ok(entry.summary.clone())
+            }
+        }
+    }
+    let rem = cap.saturating_sub(used)
+    if info.len > rem { return .Budget }
+    let limit = std.num.min(OBS_COLLECTION_LIMIT, rem)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit) catch {
+        e => {
+            if e.kind is .Invalid {
+                used = used.saturating_add(limit)
+                if limit < OBS_COLLECTION_LIMIT { return .Budget }
+                return .Err(isocast.proto.invalid("path: expected a regular OBS file up to $OBS_COLLECTION_LIMIT bytes"))
+            }
+            used = used.saturating_add(info.len)
+            return .Err(isocast.proto.invalid("path: cannot read OBS file as UTF-8"))
+        },
+    }
+    defer bytes.zeroize()
+    used = used.saturating_add(bytes.len())
+    let summary = obs_summarize_collection(bytes.view_of())
+    if has_id && cache.len() < OBS_SCAN_MAX_ENTRIES {
+        cache.push(ObsColCacheEntry {
+            dev: info.dev, inode: info.inode, inode_hi: info.inode_hi,
+            len: info.len, mtime_ns: info.modified.ns, summary: summary.clone(),
+        })
+    }
+    .Ok(summary)
 }
 
 priv fn obs_encoder_label(id: str) -> str {
@@ -393,8 +636,12 @@ priv struct ObsProfileMeta {
 }
 
 priv fn obs_pick_profile(all: [ObsProfileMeta], cur_dir: str, cur_name: str, col_name: str, rw: u64, rh: u64) -> str {
-    for p in all {
-        if p.name == col_name || p.dir == col_name { return p.path.clone() }
+    if !col_name.is_empty() {
+        for p in all {
+            if (!p.name.is_empty() && p.name == col_name) || (!p.dir.is_empty() && p.dir == col_name) {
+                return p.path.clone()
+            }
+        }
     }
     let has_res = rw > 0 && rh > 0
     for p in all {
@@ -408,6 +655,15 @@ priv fn obs_pick_profile(all: [ObsProfileMeta], cur_dir: str, cur_name: str, col
     ""
 }
 
+priv fn obs_sort_entries_current_first(mut items: Vec<mediaio.DirEntry>, first: str) {
+    items.sort_by { a, b =>
+        let ac = !first.is_empty() && a.name == first
+        let bc = !first.is_empty() && b.name == first
+        if ac != bc { if ac { std.Ordering.Less } else { std.Ordering.Greater } }
+        else { a.name.cmp(b.name) }
+    }
+}
+
 priv fn obs_sort_rows(mut rows: Vec<std.json.Value>) {
     rows.sort_by { a, b =>
         let ac = isocast.proto.flag(a, "current", false)
@@ -418,6 +674,12 @@ priv fn obs_sort_rows(mut rows: Vec<std.json.Value>) {
 }
 
 priv fn discover_obs(s: Server, caller: isocast.proto.Caller, p: std.json.Value) -> std.json.Value needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    discover_obs_with_budget(s, caller, p, OBS_DISCOVER_MAX_READ_BYTES, OBS_DISCOVER_MAX_PROFILE_BYTES, OBS_DISCOVER_MAX_REPLY_BYTES)?
+}
+
+priv fn discover_obs_with_budget(s: Server, caller: isocast.proto.Caller, p: std.json.Value,
+    read_cap: u64, prof_cap: u64, reply_cap: u64) -> std.json.Value
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
     let given = isocast.proto.text(p, "folder", "").trim().clone()
     let raw = if given.is_empty() { s.cfg.obs_folder.clone() } else { given }
     if raw.is_empty() { fail isocast.proto.invalid("folder: isocastd can't find this user's home folder, so give OBS's settings folder") }
@@ -436,7 +698,7 @@ priv fn discover_obs(s: Server, caller: isocast.proto.Caller, p: std.json.Value)
             }
             resolved
         } else {
-            let roots: Vec<str> = [r.clone() for r in s.book.roots.get()]
+            let roots: Vec<str> = [r.clone() for r in s.book.roots.fs_paths()]
             authorize_input_path(s, path, roots, "folder", "folder: outside shared folders")?
         }
     } else {
@@ -444,43 +706,113 @@ priv fn discover_obs(s: Server, caller: isocast.proto.Caller, p: std.json.Value)
     }
     let found = (try std.sys.Fs.stat(folder)) is .Ok(st) && st.kind is .Dir
     if local && found { folder = obs_path(s, caller, folder)? }
+    let out_folder = truncate_utf8(folder, OBS_DISCOVER_MAX_PATH_BYTES)
     let cols: Vec<std.json.Value> = []
     let profiles: Vec<std.json.Value> = []
     let metas: Vec<ObsProfileMeta> = []
     let errors: Vec<std.json.Value> = []
+    let skipped_profiles: Vec<str> = []
+    let skipped_cols: Vec<str> = []
+    let read_used = 0u64
+    let prof_used = 0u64
+    let reply_bytes = obs_json_str_cost(out_folder).saturating_add(96u64)
+    let soft_reply_cap = if reply_cap > OBS_DISCOVER_ERROR_RESERVE { reply_cap - OBS_DISCOVER_ERROR_RESERVE } else { reply_cap }
+    let reply_full = false
     if found {
-        let globals: Vec<str> = []
+        let cur_prof_dir = ""
+        let cur_prof_dir_set = false
+        let cur_prof_name = ""
+        let cur_prof_name_set = false
+        let cur_col_file = ""
+        let cur_col_file_set = false
+        let cur_col_name = ""
+        let cur_col_name_set = false
         for ini_name in ["user.ini", "global.ini"] {
-            if (try obs_file_in(s, caller, folder, "$folder/$ini_name", 1048576)) is .Ok(txt) { globals.push(txt) }
+            if cur_prof_dir_set && cur_prof_name_set && cur_col_file_set && cur_col_name_set { break }
+            let .Ok(resolved_ini) = try obs_contained(s, caller, folder, "$folder/$ini_name") else { continue }
+            let .Ok(txt) = obs_read_budgeted_text(resolved_ini, "path", OBS_INI_LIMIT, mut read_used, read_cap) else { continue }
+            if !cur_prof_dir_set {
+                let (v, over) = ini_value_bounded(txt, "ProfileDir", OBS_DISCOVER_MAX_NAME_BYTES)
+                if !v.is_empty() || over { cur_prof_dir_set = true; if !over { cur_prof_dir = v } }
+            }
+            if !cur_prof_name_set {
+                let (v, over) = ini_value_bounded(txt, "Profile", OBS_DISCOVER_MAX_NAME_BYTES)
+                if !v.is_empty() || over { cur_prof_name_set = true; if !over { cur_prof_name = v } }
+            }
+            if !cur_col_file_set {
+                let (v, over) = ini_value_bounded(txt, "SceneCollectionFile", OBS_DISCOVER_MAX_NAME_BYTES)
+                if !v.is_empty() || over { cur_col_file_set = true; if !over { cur_col_file = v } }
+            }
+            if !cur_col_name_set {
+                let (v, over) = ini_value_bounded(txt, "SceneCollection", OBS_DISCOVER_MAX_NAME_BYTES)
+                if !v.is_empty() || over { cur_col_name_set = true; if !over { cur_col_name = v } }
+            }
         }
-        let cur_prof_dir = obs_setting(globals, "ProfileDir")
-        let cur_prof_name = obs_setting(globals, "Profile")
-        let cur_col_file = obs_setting(globals, "SceneCollectionFile")
-        let cur_col_name = obs_setting(globals, "SceneCollection")
         if (try obs_contained(s, caller, folder, "$folder/basic/profiles")) is .Ok(dir) {
             let items = mediaio.Storage.list_dir(dir) ?? []
-            items.sort_by { a, b => a.name.cmp(b.name) }
+            let want_prof = if cur_prof_dir_set { cur_prof_dir.clone() } else { cur_prof_name.clone() }
+            obs_sort_entries_current_first(mut items, want_prof)
+            let scanned = 0u64
             for item in items {
-                if profiles.len() + errors.len() >= 512 { break }
+                if profiles.len() + errors.len() >= OBS_SCAN_MAX_ENTRIES { break }
+                if item.kind is .File { continue }
+                if scanned >= OBS_DISCOVER_MAX_SCAN_ENTRIES { break }
+                scanned += 1
                 let entry = "$dir/${item.name}"
                 let ini_path = "$entry/basic.ini"
                 if !(item.kind is .Dir) {
                     let is_dir = (try std.sys.Fs.stat(entry)) is .Ok(st) && st.kind is .Dir
                     if !is_dir { continue }
                 }
-                if (try obs_contained(s, caller, folder, entry)) is .Err(e) {
-                    if e.code == isocast.proto.NOT_PERMITTED {
-                        errors.push(isocast.proto.object([("file", isocast.proto.string(ini_path)), ("message", isocast.proto.string("couldn't read the profile: ${e.message}"))]))
+                if ini_path.len() > OBS_DISCOVER_MAX_PATH_BYTES {
+                    if !obs_push_error(mut errors, mut reply_bytes, soft_reply_cap, ini_path,
+                        "couldn't read the profile: path exceeds $OBS_DISCOVER_MAX_PATH_BYTES bytes") {
+                        reply_full = true; break
                     }
                     continue
                 }
-                let result = try obs_import_in(s, caller, folder, "", ini_path, true)
-                let .Ok(report) = result else {
-                    let why = if result is .Err(e) { e.message.clone() } else { "unreadable or invalid OBS profile" }
-                    errors.push(isocast.proto.object([("file", isocast.proto.string(ini_path)), ("message", isocast.proto.string("couldn't read the profile: $why"))]))
+                if (try obs_contained(s, caller, folder, entry)) is .Err(e) {
+                    if e.code == isocast.proto.NOT_PERMITTED {
+                        let why = truncate_utf8(e.message, OBS_DISCOVER_MAX_ERROR_BYTES)
+                        if !obs_push_error(mut errors, mut reply_bytes, soft_reply_cap, ini_path,
+                            "couldn't read the profile: $why") {
+                            reply_full = true; break
+                        }
+                    }
                     continue
                 }
-                let doc = isocast.proto.parse_json(report.setup_json)?
+                if read_used >= read_cap || prof_used >= prof_cap {
+                    if skipped_profiles.len() < OBS_SCAN_MAX_ENTRIES { skipped_profiles.push(ini_path) }
+                    else { break }
+                    continue
+                }
+                let report = match obs_import_profile_budgeted(s, caller, folder, ini_path, mut read_used, read_cap, mut prof_used, prof_cap) {
+                    .Ok(r) => r,
+                    .Budget => {
+                        if skipped_profiles.len() < OBS_SCAN_MAX_ENTRIES { skipped_profiles.push(ini_path) }
+                        continue
+                    },
+                    .Err(e) => {
+                        let why = truncate_utf8(e.message, OBS_DISCOVER_MAX_ERROR_BYTES)
+                        if !obs_push_error(mut errors, mut reply_bytes, soft_reply_cap, ini_path,
+                            "couldn't read the profile: $why") {
+                            reply_full = true; break
+                        }
+                        continue
+                    },
+                }
+                let has_key = false
+                if report.stream_key.take() is .Some(bytes) {
+                    has_key = !bytes.is_empty()
+                    bytes.zeroize()
+                }
+                let .Ok(doc) = try isocast.proto.parse_json(report.setup_json) else {
+                    if !obs_push_error(mut errors, mut reply_bytes, soft_reply_cap, ini_path,
+                        "couldn't read the profile: unreadable or invalid OBS profile") {
+                        reply_full = true; break
+                    }
+                    continue
+                }
                 let canvas = isocast.proto.get(doc, "canvas")
                 let cw = isocast.proto.number(canvas, "width", 0)
                 let ch = isocast.proto.number(canvas, "height", 0)
@@ -490,20 +822,50 @@ priv fn discover_obs(s: Server, caller: isocast.proto.Caller, p: std.json.Value)
                 let ow = isocast.proto.number(video, "width", 0)
                 let oh = isocast.proto.number(video, "height", 0)
                 let name = if report.profile_name.is_empty() { item.name.clone() } else { report.profile_name.clone() }
-                let is_cur = if !cur_prof_dir.is_empty() { item.name == cur_prof_dir } else { !cur_prof_name.is_empty() && name == cur_prof_name }
-                let has_key = false
-                if report.stream_key.take() is .Some(bytes) {
-                    has_key = !bytes.is_empty()
-                    bytes.zeroize()
+                if name.len() > OBS_DISCOVER_MAX_NAME_BYTES {
+                    if !obs_push_error(mut errors, mut reply_bytes, soft_reply_cap, ini_path,
+                        "couldn't read the profile: name exceeds $OBS_DISCOVER_MAX_NAME_BYTES bytes") {
+                        reply_full = true; break
+                    }
+                    continue
                 }
+                let is_cur = if cur_prof_dir_set {
+                    !cur_prof_dir.is_empty() && item.name == cur_prof_dir
+                } else {
+                    !cur_prof_name.is_empty() && name == cur_prof_name
+                }
+                let encoder = truncate_utf8(report.obs_encoder, OBS_DISCOVER_MAX_FIELD_BYTES)
+                let container = truncate_utf8(report.obs_container, OBS_DISCOVER_MAX_FIELD_BYTES)
+                let rec_folder = truncate_utf8(isocast.proto.text(rec, "folder", ""), OBS_DISCOVER_MAX_PATH_BYTES)
                 let st = isocast.proto.get(doc, "stream")
                 let svc_val = isocast.proto.get(st, "service")
+                let has_svc = svc_val.is_str()
+                let svc = if has_svc { truncate_utf8(svc_val.as_str() ?? "", OBS_DISCOVER_MAX_FIELD_BYTES) } else { "" }
                 let vkbps = isocast.proto.number(st, "video_bitrate_kbps", 0)
-                let obs_svc = if svc_val.is_str() {
-                    if report.obs_service.is_empty() { svc_val.as_str() ?? "" } else { report.obs_service.clone() }
+                let obs_svc = if has_svc {
+                    let raw_svc = if report.obs_service.is_empty() { svc.clone() } else { report.obs_service.clone() }
+                    truncate_utf8(raw_svc, OBS_DISCOVER_MAX_SERVICE_BYTES)
                 } else { "" }
-                let summary = obs_profile_summary(report.has_canvas, cw, ch, ow, oh, report.has_fps, fps,
-                    report.obs_encoder, report.obs_container, obs_svc, vkbps)
+                let srv = if has_svc {
+                    truncate_utf8(isocast.proto.text(st, "server", ""), OBS_DISCOVER_MAX_SERVER_BYTES)
+                } else { "" }
+                let summary = truncate_utf8(obs_profile_summary(report.has_canvas, cw, ch, ow, oh, report.has_fps, fps,
+                    encoder, container, obs_svc, vkbps), OBS_DISCOVER_MAX_SUMMARY_BYTES)
+                let cost = obs_json_str_cost(name)
+                    .saturating_add(obs_json_str_cost(ini_path))
+                    .saturating_add(obs_json_str_cost(encoder))
+                    .saturating_add(obs_json_str_cost(container))
+                    .saturating_add(obs_json_str_cost(rec_folder))
+                    .saturating_add(obs_json_str_cost(svc))
+                    .saturating_add(obs_json_str_cost(obs_svc))
+                    .saturating_add(obs_json_str_cost(srv))
+                    .saturating_add(obs_json_str_cost(summary))
+                    .saturating_add(256u64)
+                if reply_bytes.saturating_add(cost) > soft_reply_cap {
+                    reply_full = true
+                    break
+                }
+                reply_bytes = reply_bytes.saturating_add(cost)
                 let row = std.json.object()
                 row.push("name", isocast.proto.string(name))
                 row.push("path", isocast.proto.string(ini_path))
@@ -515,77 +877,142 @@ priv fn discover_obs(s: Server, caller: isocast.proto.Caller, p: std.json.Value)
                     row.push("output", isocast.proto.array([isocast.proto.value(ow), isocast.proto.value(oh)]))
                 }
                 if report.has_fps { row.push("fps", isocast.proto.value(fps)) }
-                if !report.obs_encoder.is_empty() { row.push("encoder", isocast.proto.string(report.obs_encoder)) }
-                if !report.obs_container.is_empty() { row.push("container", isocast.proto.string(report.obs_container)) }
-                let rec_folder = isocast.proto.text(rec, "folder", "")
+                if !encoder.is_empty() { row.push("encoder", isocast.proto.string(encoder)) }
+                if !container.is_empty() { row.push("container", isocast.proto.string(container)) }
                 if !rec_folder.is_empty() { row.push("recording_folder", isocast.proto.string(rec_folder)) }
-                if svc_val.is_str() {
+                if has_svc {
                     let srow = std.json.object()
-                    srow.push("service", svc_val)
+                    srow.push("service", isocast.proto.string(svc))
                     srow.push("obs_service", isocast.proto.string(obs_svc))
-                    let srv = isocast.proto.get(st, "server")
-                    if srv.is_str() && !(srv.as_str() ?? "").is_empty() { srow.push("server", srv) }
+                    if !srv.is_empty() { srow.push("server", isocast.proto.string(srv)) }
                     if vkbps > 0 { srow.push("video_kbps", isocast.proto.value(vkbps)) }
                     srow.push("key_in_file", isocast.proto.value(has_key))
                     row.push("stream", srow.finish())
                 }
                 row.push("summary", isocast.proto.string(summary))
                 profiles.push(row.finish())
-                metas.push(ObsProfileMeta { dir: item.name.clone(), name, path: ini_path, has_canvas: report.has_canvas, cw, ch })
+                let meta_dir = if item.name.len() <= OBS_DISCOVER_MAX_NAME_BYTES { item.name.clone() } else { "" }
+                metas.push(ObsProfileMeta { dir: meta_dir, name, path: ini_path, has_canvas: report.has_canvas, cw, ch })
             }
         }
         obs_sort_rows(mut profiles)
-        if (try obs_contained(s, caller, folder, "$folder/basic/scenes")) is .Ok(dir) {
+        if !reply_full && (try obs_contained(s, caller, folder, "$folder/basic/scenes")) is .Ok(dir) {
             let items = mediaio.Storage.list_dir(dir) ?? []
-            items.sort_by { a, b => a.name.cmp(b.name) }
+            let want_col = if cur_col_file_set && !cur_col_file.is_empty() { "$cur_col_file.json" }
+                else if !cur_col_file_set && !cur_col_name.is_empty() { "$cur_col_name.json" }
+                else { "" }
+            obs_sort_entries_current_first(mut items, want_col)
+            let cache: Vec<ObsColCacheEntry> = []
+            let scanned = 0u64
             for item in items {
-                if cols.len() + profiles.len() + errors.len() >= 512 { break }
+                if cols.len() + profiles.len() + errors.len() >= OBS_SCAN_MAX_ENTRIES { break }
                 if !item.name.ends_with(".json") { continue }
+                if scanned >= OBS_DISCOVER_MAX_SCAN_ENTRIES { break }
+                scanned += 1
                 let file = "$dir/${item.name}"
-                let text = match try obs_file_in(s, caller, folder, file, 16777216) {
-                    .Ok(t) => t,
+                if file.len() > OBS_DISCOVER_MAX_PATH_BYTES {
+                    if !obs_push_error(mut errors, mut reply_bytes, soft_reply_cap, file,
+                        "couldn't read the scene collection: path exceeds $OBS_DISCOVER_MAX_PATH_BYTES bytes") {
+                        reply_full = true; break
+                    }
+                    continue
+                }
+                let resolved = match try obs_contained(s, caller, folder, file) {
+                    .Ok(r) => r,
                     .Err(e) => {
-                        errors.push(isocast.proto.object([("file", isocast.proto.string(file)), ("message", isocast.proto.string("couldn't read the scene collection: ${e.message}"))]))
+                        let why = truncate_utf8(e.message, OBS_DISCOVER_MAX_ERROR_BYTES)
+                        if !obs_push_error(mut errors, mut reply_bytes, soft_reply_cap, file,
+                            "couldn't read the scene collection: $why") {
+                            reply_full = true; break
+                        }
                         continue
                     },
                 }
-                let parsed = std.json.Value.parse(text) ?? {
-                    errors.push(isocast.proto.object([("file", isocast.proto.string(file)), ("message", isocast.proto.string("not a scene collection (not valid JSON)"))]))
+                let info = match obs_read_collection_summary(resolved, mut cache, mut read_used, read_cap) {
+                    .Ok(sum) => sum,
+                    .Budget => {
+                        if skipped_cols.len() < OBS_SCAN_MAX_ENTRIES { skipped_cols.push(file) }
+                        else if read_used >= read_cap && cache.is_empty() { break }
+                        continue
+                    },
+                    .Err(e) => {
+                        let why = truncate_utf8(e.message, OBS_DISCOVER_MAX_ERROR_BYTES)
+                        if !obs_push_error(mut errors, mut reply_bytes, soft_reply_cap, file,
+                            "couldn't read the scene collection: $why") {
+                            reply_full = true; break
+                        }
+                        continue
+                    },
+                }
+                if !info.err.is_empty() {
+                    if !obs_push_error(mut errors, mut reply_bytes, soft_reply_cap, file, info.err) {
+                        reply_full = true; break
+                    }
                     continue
                 }
-                let raw_srcs = isocast.proto.get(parsed, "sources")
-                if !raw_srcs.is_array() {
-                    errors.push(isocast.proto.object([("file", isocast.proto.string(file)), ("message", isocast.proto.string("not a scene collection (no `sources` list)"))]))
-                    continue
+                let raw_stem = item.name[0..item.name.len()-5].clone()
+                let name = if info.name.is_empty() {
+                    if raw_stem.len() > OBS_DISCOVER_MAX_NAME_BYTES {
+                        if !obs_push_error(mut errors, mut reply_bytes, soft_reply_cap, file,
+                            "can't import scene collection: file name exceeds $OBS_DISCOVER_MAX_NAME_BYTES bytes") {
+                            reply_full = true; break
+                        }
+                        continue
+                    }
+                    raw_stem.clone()
+                } else {
+                    info.name
                 }
-                let stem = item.name[0..item.name.len()-5].clone()
-                let raw_name = isocast.proto.text(parsed, "name", "")
-                let name = if raw_name.is_empty() { stem.clone() } else { raw_name }
-                let scene_count = 0u64
-                let source_count = 0u64
-                for src in isocast.proto.items(raw_srcs) {
-                    let k = isocast.proto.text(src, "id", "")
-                    if k == "scene" { scene_count += 1 }
-                    else if k != "group" { source_count += 1 }
+                let paired = obs_pick_profile(metas, cur_prof_dir, cur_prof_name, name, info.rw, info.rh)
+                let is_cur = if cur_col_file_set {
+                    !cur_col_file.is_empty() && raw_stem == cur_col_file
+                } else {
+                    !cur_col_name.is_empty() && name == cur_col_name
                 }
-                let res = isocast.proto.get(parsed, "resolution")
-                let rw = isocast.proto.number(res, "x", 0)
-                let rh = isocast.proto.number(res, "y", 0)
-                let paired = obs_pick_profile(metas, cur_prof_dir, cur_prof_name, name, rw, rh)
-                let is_cur = if !cur_col_file.is_empty() { stem == cur_col_file } else { !cur_col_name.is_empty() && name == cur_col_name }
+                let cost = obs_json_str_cost(name)
+                    .saturating_add(obs_json_str_cost(file))
+                    .saturating_add(obs_json_str_cost(paired))
+                    .saturating_add(160u64)
+                if reply_bytes.saturating_add(cost) > soft_reply_cap {
+                    reply_full = true
+                    break
+                }
+                reply_bytes = reply_bytes.saturating_add(cost)
                 let row = std.json.object()
                 row.push("name", isocast.proto.string(name))
                 row.push("file", isocast.proto.string(file))
-                row.push("scenes", isocast.proto.value(scene_count))
-                row.push("sources", isocast.proto.value(source_count))
+                row.push("scenes", isocast.proto.value(info.scenes))
+                row.push("sources", isocast.proto.value(info.sources))
                 row.push("current", isocast.proto.value(is_cur))
                 if !paired.is_empty() { row.push("profile", isocast.proto.string(paired)) }
                 cols.push(row.finish())
             }
         }
+        if !reply_full {
+            for sp in skipped_profiles {
+                if cols.len() + profiles.len() + errors.len() >= OBS_SCAN_MAX_ENTRIES { break }
+                if !obs_push_error(mut errors, mut reply_bytes, soft_reply_cap, sp,
+                    "skipped OBS profile after reaching the discovery read limit") {
+                    reply_full = true; break
+                }
+            }
+        }
+        if !reply_full {
+            for sc in skipped_cols {
+                if cols.len() + profiles.len() + errors.len() >= OBS_SCAN_MAX_ENTRIES { break }
+                if !obs_push_error(mut errors, mut reply_bytes, soft_reply_cap, sc,
+                    "skipped OBS scene collection after reaching the discovery read limit") {
+                    reply_full = true; break
+                }
+            }
+        }
+        if reply_full && cols.len() + profiles.len() + errors.len() < OBS_SCAN_MAX_ENTRIES {
+            let _ = obs_push_error(mut errors, mut reply_bytes, reply_cap, "",
+                "omitted some OBS entries after reaching the discovery output limit")
+        }
         obs_sort_rows(mut cols)
     }
-    isocast.proto.object([("folder", isocast.proto.string(folder)), ("found", isocast.proto.value(found)), ("collections", isocast.proto.array(cols)), ("profiles", isocast.proto.array(profiles)), ("errors", isocast.proto.array(errors))])
+    isocast.proto.object([("folder", isocast.proto.string(out_folder)), ("found", isocast.proto.value(found)), ("collections", isocast.proto.array(cols)), ("profiles", isocast.proto.array(profiles)), ("errors", isocast.proto.array(errors))])
 }
 
 priv fn scene_references_any(rows: [std.json.Value], targets: [str], depth: u64) -> bool {
@@ -946,6 +1373,7 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
         let account = isocast.control.key_account(next.stream.service, next.stream.server)
         if saved_secret(s, account) is .Some(prev) { defer prev.wipe(); pin_credential(mut s.pins, account, prev.expose()) }
         if !persist_secret(s, account, secret, false) { fail wrong_state("profile: secret store unavailable") }
+        if !clear_key_binding(mut s, account) { fail wrong_state("profile: cannot update stream key binding") }
         pin_credential(mut s.pins, account, secret.expose())
         s.account = ""
         s.keys_sig = ""
@@ -1241,5 +1669,162 @@ test "obs_discover and library_import_obs allow LocalPerson with empty roots, bl
         if r2 is .Err(e) { std.r#test.assert_msg(false, "r2: ${e.code} ${e.message}") }
         let prog2 = isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "recording"), "program")
         assert isocast.proto.strings(isocast.proto.get(prog2, "audio")) == ["mic", "desk"]
+    }
+}
+
+test "obs_discover bounds strings, errors, reply size and total bytes read while counting many sources" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let obs = "/home/u/.config/obs-studio"
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: obs.clone(), ring_transport: "", ring_service: "",
+            service: "", plugins: "/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "/book/setup.json",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let s = Server { local: 1, book, cfg: cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(default_setup(cfg)?) }
+        for d in ["/book/collections", "/book/profiles", "$obs/basic/profiles/P1", "$obs/basic/scenes"] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        // Multi-byte UTF-8 names up to 1024 bytes are kept in full without prefix collisions.
+        let name_255 = "\u{754c}".repeat(85)
+        let name_258 = "\u{754c}".repeat(86)
+        let short_json = "{\"name\":\"$name_255\",\"sources\":[{\"id\":\"scene\"}]}"
+        let long_json = "{\"name\":\"$name_258\",\"sources\":[{\"id\":\"scene\"},{\"id\":\"group\"},{\"id\":\"color_source\"}]}"
+        std.sys.write_text("$obs/basic/scenes/01_short.json", short_json)?
+        atomic("$obs/basic/scenes/01_short.json", short_json)?
+        std.sys.write_text("$obs/basic/scenes/01_long.json", long_json)?
+        atomic("$obs/basic/scenes/01_long.json", long_json)?
+        // Names over 1024 bytes are reported as unimportable errors rather than truncated.
+        let over_json = "{\"name\":\"${"n".repeat(1025)}\",\"sources\":[]}"
+        std.sys.write_text("$obs/basic/scenes/03_over.json", over_json)?
+        atomic("$obs/basic/scenes/03_over.json", over_json)?
+        // Collection with many sources is still listed with exact counts.
+        let many_parts: Vec<str> = []
+        for i in 0u64..600 {
+            let kind = if i < 20 { "scene" } else if i < 30 { "group" } else { "image_source" }
+            many_parts.push("{\"id\":\"$kind\"}")
+        }
+        let many_json = "{\"name\":\"Big Show\",\"sources\":[${std.text.join(many_parts, ",")}]}"
+        std.sys.write_text("$obs/basic/scenes/02_many.json", many_json)?
+        atomic("$obs/basic/scenes/02_many.json", many_json)?
+        // Profile with oversized container, service and server fields stays bounded.
+        let p_ini = "[General]\nName=P1\n[SimpleOutput]\nRecFormat2=${"f".repeat(200)}\n"
+        let p_svc = "{\"type\":\"${"t".repeat(400)}\",\"settings\":{\"service\":\"${"s".repeat(400)}\",\"server\":\"rtmps://${"h".repeat(300)}/live\"}}"
+        std.sys.write_text("$obs/basic/profiles/P1/basic.ini", p_ini)?
+        std.sys.write_text("$obs/basic/profiles/P1/service.json", p_svc)?
+        atomic("$obs/basic/profiles/P1/basic.ini", p_ini)?
+        std.sys.write_text("$obs/user.ini", "[Basic]\nSceneCollection=$name_258\n")?
+
+        let person = isocast.proto.Caller.LocalPerson { by: "app" }
+        let found = discover_obs(s, person, .Null)?
+        let cols = isocast.proto.items(isocast.proto.get(found, "collections"))
+        assert cols.len() == 3
+        let seen_255 = false
+        let seen_258 = false
+        let seen_big = false
+        for c in cols {
+            let cn = isocast.proto.text(c, "name", "")
+            if cn == name_255 {
+                seen_255 = true
+                assert !isocast.proto.flag(c, "current", false)
+            } else if cn == name_258 {
+                seen_258 = true
+                assert isocast.proto.flag(c, "current", false)
+                assert isocast.proto.number(c, "scenes", 0) == 1
+                assert isocast.proto.number(c, "sources", 0) == 1
+            } else if cn == "Big Show" {
+                seen_big = true
+                assert isocast.proto.number(c, "scenes", 0) == 20
+                assert isocast.proto.number(c, "sources", 0) == 570
+            }
+        }
+        assert seen_255 && seen_258 && seen_big
+        let ferrs = isocast.proto.items(isocast.proto.get(found, "errors"))
+        assert ferrs.len() == 1
+        assert isocast.proto.text(ferrs[0], "file", "") == "$obs/basic/scenes/03_over.json"
+        assert isocast.proto.text(ferrs[0], "message", "").contains("name exceeds 1024 bytes")
+
+        let profs = isocast.proto.items(isocast.proto.get(found, "profiles"))
+        assert profs.len() == 1
+        assert isocast.proto.text(profs[0], "container", "").len() <= OBS_DISCOVER_MAX_FIELD_BYTES
+        assert isocast.proto.text(profs[0], "summary", "").len() <= OBS_DISCOVER_MAX_SUMMARY_BYTES
+        let pst = isocast.proto.get(profs[0], "stream")
+        assert isocast.proto.text(pst, "obs_service", "").len() <= OBS_DISCOVER_MAX_SERVICE_BYTES
+        assert isocast.proto.text(pst, "server", "").len() <= OBS_DISCOVER_MAX_SERVER_BYTES
+
+        // Tight read cap skips the larger collection, keeps the smaller ones, and reports its exact path.
+        let capped = discover_obs_with_budget(s, person, .Null, 4096, 2048, OBS_DISCOVER_MAX_REPLY_BYTES)?
+        let ccols = isocast.proto.items(isocast.proto.get(capped, "collections"))
+        let cerrs = isocast.proto.items(isocast.proto.get(capped, "errors"))
+        assert ccols.len() == 2
+        assert cerrs.any { e =>
+            isocast.proto.text(e, "file", "") == "$obs/basic/scenes/02_many.json" &&
+                isocast.proto.text(e, "message", "").contains("discovery read limit")
+        }
+
+        // Tight reply cap omits excess rows and stays within the cap.
+        let small_reply = discover_obs_with_budget(s, person, .Null, OBS_DISCOVER_MAX_READ_BYTES, OBS_DISCOVER_MAX_PROFILE_BYTES, 1400)?
+        assert small_reply.encode().len() <= 1400
+
+        // Error helper bounds both file and message.
+        let errs: Vec<std.json.Value> = []
+        let rb = 0u64
+        assert obs_push_error(mut errs, mut rb, OBS_DISCOVER_MAX_REPLY_BYTES, "p".repeat(6000), "m".repeat(2000))
+        assert isocast.proto.text(errs[0], "file", "").len() == OBS_DISCOVER_MAX_PATH_BYTES
+        assert isocast.proto.text(errs[0], "message", "").len() == OBS_DISCOVER_MAX_ERROR_BYTES
+    }
+}
+
+test "obs_discover visits current profile and collection before budget exhaustion and keeps wide selectors" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let obs = "/home/u/obs"
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: obs.clone(), ring_transport: "", ring_service: "",
+            service: "", plugins: "/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "/book/setup.json",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let s = Server { local: 1, book, cfg: cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(default_setup(cfg)?) }
+        // 100 3-byte UTF-8 characters (300 bytes) models a valid Windows filename/directory component.
+        let wide_dir = "\u{754c}".repeat(100)
+        for d in ["/book/collections", "/book/profiles", "$obs/basic/profiles/A", "$obs/basic/profiles/$wide_dir", "$obs/basic/scenes"] {
+            std.sys.Fs.make_dir_all(d)?
+        }
+        let pad_ini = "# ${"p".repeat(600)}\n"
+        let p_a = "[General]\nName=A\n[Video]\nBaseCX=1920\nBaseCY=1080\n$pad_ini"
+        let p_z = "[Video]\nBaseCX=1920\nBaseCY=1080\n$pad_ini"
+        std.sys.write_text("$obs/basic/profiles/A/basic.ini", p_a)?
+        atomic("$obs/basic/profiles/A/basic.ini", p_a)?
+        std.sys.write_text("$obs/basic/profiles/$wide_dir/basic.ini", p_z)?
+        atomic("$obs/basic/profiles/$wide_dir/basic.ini", p_z)?
+        let pad = "x".repeat(800)
+        for stem in ["A", "B", "C"] {
+            let body = "{\"name\":\"$stem\",\"pad\":\"$pad\",\"sources\":[]}"
+            std.sys.write_text("$obs/basic/scenes/$stem.json", body)?
+            atomic("$obs/basic/scenes/$stem.json", body)?
+        }
+        // Current collection sorts after A/B/C and has no JSON name, so it falls back to the 300-byte stem.
+        let z_body = "{\"pad\":\"$pad\",\"sources\":[]}"
+        std.sys.write_text("$obs/basic/scenes/$wide_dir.json", z_body)?
+        atomic("$obs/basic/scenes/$wide_dir.json", z_body)?
+        let uini = "[Basic]\nProfileDir=$wide_dir\nSceneCollectionFile=$wide_dir\n"
+        std.sys.write_text("$obs/user.ini", uini)?
+
+        // Budget fits user.ini (~640B) + 1 profile (~640B, prof_cap=800) + 2 collections (~840B each).
+        let person = isocast.proto.Caller.LocalPerson { by: "app" }
+        let res = discover_obs_with_budget(s, person, .Null, 3200, 800, OBS_DISCOVER_MAX_REPLY_BYTES)?
+        let profs = isocast.proto.items(isocast.proto.get(res, "profiles"))
+        assert profs.len() == 1
+        assert isocast.proto.text(profs[0], "name", "") == wide_dir
+        assert isocast.proto.flag(profs[0], "current", false)
+        let cols = isocast.proto.items(isocast.proto.get(res, "collections"))
+        assert cols.len() == 2
+        assert isocast.proto.text(cols[0], "name", "") == wide_dir
+        assert isocast.proto.flag(cols[0], "current", false)
+        assert isocast.proto.text(cols[0], "profile", "") == "$obs/basic/profiles/$wide_dir/basic.ini"
+        assert isocast.proto.text(cols[1], "name", "") == "A"
+        let errs = isocast.proto.items(isocast.proto.get(res, "errors"))
+        let err_files = [isocast.proto.text(e, "file", "") for e in errs]
+        assert err_files.contains("$obs/basic/profiles/A/basic.ini")
+        assert err_files.contains("$obs/basic/scenes/B.json")
+        assert err_files.contains("$obs/basic/scenes/C.json")
     }
 }
