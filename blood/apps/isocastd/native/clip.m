@@ -669,7 +669,7 @@ uint64_t iso_png(const uint8_t *pixels, size_t count, uint32_t w, uint32_t h, bo
 }
 
 // --- Atomic no-follow picture file handles & immutable still surfaces ---
-enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 136, STILL_BIND_SLOTS = 72 };
+enum { PIC_FILE_SLOTS = 16, STILL_POOL_SLOTS = 384, STILL_BIND_SLOTS = 256 };
 
 static pthread_mutex_t pic_file_lock = PTHREAD_MUTEX_INITIALIZER;
 static int pic_fds[PIC_FILE_SLOTS];
@@ -788,7 +788,9 @@ bool iso_still_bind(uint32_t slot, uint64_t still_id, uint64_t token, uint32_t *
                 still_bound[i] = 0;
             }
         }
+        (void)blood_iosurf_free_bank(19170);
         (void)blood_iosurf_free_bank(19200);
+        (void)blood_iosurf_free_bank(19201);
         return true;
     }
     if (slot >= STILL_BIND_SLOTS) return false;

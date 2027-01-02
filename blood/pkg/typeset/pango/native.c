@@ -80,6 +80,8 @@ enum { SCALE = 1024, ARGB32 = 0, WORD_CHAR = 2, ITALIC = 2, END = 3 };
     F(cr, void, cairo_destroy, (cairo_t *)) \
     F(cr, void, cairo_set_source_rgba, (cairo_t *, double, double, double, double)) \
     F(cr, void, cairo_set_line_width, (cairo_t *, double)) \
+    F(cr, void, cairo_set_line_join, (cairo_t *, int)) \
+    F(cr, void, cairo_set_line_cap, (cairo_t *, int)) \
     F(cr, void, cairo_move_to, (cairo_t *, double, double)) \
     F(cr, void, cairo_arc, (cairo_t *, double, double, double, double, double)) \
     F(cr, void, cairo_rectangle, (cairo_t *, double, double, double, double)) \
@@ -242,7 +244,10 @@ int32_t blood_pg_list_fonts(uint64_t owner, uint8_t *out, size_t capacity) {
 typedef struct {
     uint32_t canvas_width, canvas_height, x, y, width, height, wrap, limit, ellipsis;
     uint32_t horizontal, vertical, line_height, background, padding, radius, stroke, stroke_color;
+    int32_t shadow_x, shadow_y;
+    uint32_t shadow_color, flags;
 } BoxInfo;
+enum { PG_FLAG_NO_WRAP = 1u, PG_FLAG_EXACT_LH = 2u };
 typedef struct {
     uint32_t family, text, size, weight, italic, color;
     int32_t tracking;
@@ -310,7 +315,7 @@ static PangoLayout *layout(PangoContext *ctx, const Run *runs, size_t n, const u
     api.pango_layout_set_text(l, text + a, (int)(z - a) + (shorten ? 3 : 0));
     api.pango_layout_set_attributes(l, attrs);
     api.pango_attr_list_unref(attrs);
-    api.pango_layout_set_width(l, width * SCALE);
+    api.pango_layout_set_width(l, width < 0 ? -1 : width * SCALE);
     api.pango_layout_set_wrap(l, WORD_CHAR);
     return l;
 }
@@ -336,8 +341,12 @@ static void background(cairo_t *cr, const BoxInfo *b) {
         }
         api.cairo_fill(cr);
     }
-    unsigned pad = b->padding;
-    api.cairo_rectangle(cr, x+pad, y+pad, w-2*pad, h-2*pad);
+    if (b->flags & PG_FLAG_NO_WRAP) {
+        api.cairo_rectangle(cr, x, y, w, h);
+    } else {
+        unsigned pad = b->padding;
+        api.cairo_rectangle(cr, x+pad, y+pad, w-2*pad, h-2*pad);
+    }
     api.cairo_clip(cr);
 }
 
@@ -346,10 +355,11 @@ static int visual_order(const void *a, const void *b) {
     return (int)left->x - (int)right->x;
 }
 
-static Row measure(PangoLayoutLine *line, unsigned min) {
+static Row measure(PangoLayoutLine *line, unsigned min, int exact) {
     Row r = { .line = line };
     api.pango_layout_line_get_pixel_extents(line, NULL, &r.rect);
-    r.height = r.rect.height > (int)min ? (unsigned)r.rect.height : min;
+    if (exact && min > 0) r.height = min;
+    else r.height = r.rect.height > (int)min ? (unsigned)r.rect.height : min;
     return r;
 }
 
@@ -368,11 +378,22 @@ int32_t blood_pg_layout(uint64_t owner, const BoxInfo *b, const Run *runs, size_
         b->x >= b->canvas_width || b->y >= b->canvas_height ||
         b->width > b->canvas_width - b->x || b->height > b->canvas_height - b->y ||
         b->stroke > 256 || b->padding > 16384 || b->line_height > 16384 ||
+        b->shadow_x < -1000 || b->shadow_x > 1000 || b->shadow_y < -1000 || b->shadow_y > 1000 ||
         (length && (!pixels || length != (size_t)b->canvas_width * b->canvas_height * 4))) return -1;
-    unsigned pad = b->padding + b->stroke;
-    if (b->width <= pad * 2 || b->height <= pad * 2) return -1;
-    unsigned width = b->width - 2 * pad, height = b->height - 2 * pad;
+    int has_shadow = (b->shadow_color & 255) != 0;
+    unsigned sx_neg = has_shadow && b->shadow_x < 0 ? (unsigned)(-b->shadow_x) : 0u;
+    unsigned sx_pos = has_shadow && b->shadow_x > 0 ? (unsigned)(b->shadow_x) : 0u;
+    unsigned sy_neg = has_shadow && b->shadow_y < 0 ? (unsigned)(-b->shadow_y) : 0u;
+    unsigned sy_pos = has_shadow && b->shadow_y > 0 ? (unsigned)(b->shadow_y) : 0u;
+    unsigned pad_l = b->padding + b->stroke + sx_neg;
+    unsigned pad_r = b->padding + b->stroke + sx_pos;
+    unsigned pad_t = b->padding + b->stroke + sy_neg;
+    unsigned pad_b = b->padding + b->stroke + sy_pos;
+    if (b->width <= pad_l + pad_r || b->height <= pad_t + pad_b) return -1;
+    unsigned width = b->width - pad_l - pad_r, height = b->height - pad_t - pad_b;
     unsigned wrap = b->wrap && b->wrap < width ? b->wrap : width;
+    int no_wrap = (b->flags & PG_FLAG_NO_WRAP) != 0;
+    int exact_lh = (b->flags & PG_FLAG_EXACT_LH) != 0;
     *out = (Output){0};
     char *text = malloc(bytes + slot_count * 3 + 4);
     Slot *gaps = calloc(slot_count + 1, sizeof(*gaps));
@@ -408,13 +429,13 @@ int32_t blood_pg_layout(uint64_t owner, const BoxInfo *b, const Run *runs, size_
     api.cairo_font_options_set_antialias(options, 2);
     api.pango_cairo_context_set_font_options(context, options);
     api.cairo_font_options_destroy(options);
-    PangoLayout *full = layout(context, runs, count, strings, text, 0, n, wrap, 0);
+    PangoLayout *full = layout(context, runs, count, strings, text, 0, n, no_wrap ? -1 : (int)wrap, 0);
     PangoLayout *tail = NULL;
     unsigned base = 0;
     while (n) {
         PangoLayoutLine *line = api.pango_layout_get_line_readonly(full, (int)out->lines);
         if (!line) break;
-        Row row = measure(line, b->line_height);
+        Row row = measure(line, b->line_height, exact_lh);
         if (!row.height) row.height = 1;
         if ((b->limit && out->lines >= b->limit) || row.height > height - out->height) {
             out->cut = 1;
@@ -422,18 +443,27 @@ int32_t blood_pg_layout(uint64_t owner, const BoxInfo *b, const Run *runs, size_
         }
         rows[out->lines++] = row;
         out->height += row.height;
-        if (row.rect.width > (int)wrap) out->cut = 1;
+        if (!no_wrap && row.rect.width > (int)wrap) out->cut = 1;
     }
     if (out->cut && out->lines && b->ellipsis) {
         Row *last = rows + out->lines - 1;
         base = api.pango_layout_line_get_start_index(last->line);
         unsigned end = base + api.pango_layout_line_get_length(last->line);
         memcpy(text + end, "\xe2\x80\xa6", 3);
-        tail = layout(context, runs, count, strings, text, base, end, wrap, 1);
-        Row row = measure(api.pango_layout_get_line_readonly(tail, 0), b->line_height);
+        tail = layout(context, runs, count, strings, text, base, end, (int)wrap, 1);
+        Row row = measure(api.pango_layout_get_line_readonly(tail, 0), b->line_height, exact_lh);
         out->height -= last->height;
         if (row.height > height - out->height) --out->lines;
         else { *last = row; out->height += row.height; }
+    }
+    for (unsigned i = 0; i < out->lines; ++i) {
+        int rw = rows[i].rect.width;
+        unsigned w = rw <= 0 ? 0u : (!no_wrap && rw > (int)wrap ? wrap : (unsigned)rw);
+        if (w > out->width) out->width = w;
+    }
+    unsigned align_w = width;
+    if (no_wrap && out->width > width) {
+        align_w = out->width < 8192u ? out->width : 8192u;
     }
     cairo_surface_t *surface = NULL;
     cairo_t *cr = NULL;
@@ -443,18 +473,26 @@ int32_t blood_pg_layout(uint64_t owner, const BoxInfo *b, const Run *runs, size_
         cr = api.cairo_create(surface);
         background(cr, b);
     }
-    unsigned y = b->y + pad + align(b->vertical, height - out->height);
+    unsigned y = b->y + pad_t + align(b->vertical, height - out->height);
     size_t next = 0;
     for (unsigned i = 0; i < out->lines; ++i) {
         Row r = rows[i];
-        unsigned w = r.rect.width > (int)wrap ? wrap : (unsigned)r.rect.width;
-        if (w > out->width) out->width = w;
-        int x = (int)(b->x + pad + align(b->horizontal, width - w)) - r.rect.x;
+        unsigned w = r.rect.width <= 0 ? 0u : (!no_wrap && r.rect.width > (int)wrap ? wrap : (unsigned)r.rect.width);
+        unsigned extra = align_w > w ? align_w - w : 0u;
+        int x = (int)(b->x + pad_l + align(b->horizontal, extra)) - r.rect.x;
         int baseline = (int)y + ((int)r.height - r.rect.height) / 2 - r.rect.y;
         if (cr) {
-            if (b->stroke) {
+            if (has_shadow) {
+                color(cr, b->shadow_color);
+                api.cairo_move_to(cr, x + b->shadow_x, baseline + b->shadow_y);
+                api.pango_cairo_layout_line_path(cr, r.line);
+                api.cairo_fill(cr);
+            }
+            if (b->stroke && (b->stroke_color & 255)) {
                 color(cr, b->stroke_color);
                 api.cairo_set_line_width(cr, b->stroke * 2);
+                api.cairo_set_line_join(cr, 1);
+                api.cairo_set_line_cap(cr, 1);
                 api.cairo_move_to(cr, x, baseline);
                 api.pango_cairo_layout_line_path(cr, r.line);
                 api.cairo_stroke(cr);
@@ -476,8 +514,8 @@ int32_t blood_pg_layout(uint64_t owner, const BoxInfo *b, const Run *runs, size_
             api.pango_layout_line_index_to_x(r.line, gap.index - shift, 1, &right);
             if (abs(right - left) != (int)s->width * SCALE) continue;
             int sx = x + (left < right ? left : right) / SCALE, sy = baseline - (int)s->height;
-            if (sx < (int)(b->x + pad) || sy < (int)(b->y + pad) ||
-                sx + s->width > b->x + pad + width || sy + s->height > b->y + pad + height) continue;
+            if (sx < (int)(b->x + pad_l) || sy < (int)(b->y + pad_t) ||
+                sx + s->width > b->x + pad_l + width || sy + s->height > b->y + pad_t + height) continue;
             slots[out->count++] = (Position){s->id, (unsigned)sx, (unsigned)sy, s->width, s->height};
         }
         if (out->count > first + 1) qsort(slots + first, out->count - first, sizeof(Position), visual_order);

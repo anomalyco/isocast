@@ -27,7 +27,10 @@ struct BoxInfo {
     U canvas_width, canvas_height, x, y, width, height;
     U wrap, limit, ellipsis, horizontal, vertical;
     U line_height, background, padding, radius, stroke, stroke_color;
+    int32_t shadow_x, shadow_y;
+    U shadow_color, flags;
 };
+enum { DW_FLAG_NO_WRAP = 1u, DW_FLAG_EXACT_LH = 2u };
 struct Run {
     U family, text, size, weight, italic, color;
     int32_t tracking;
@@ -220,7 +223,9 @@ public:
     ID2D1Factory *factory;
     ID2D1RenderTarget *target;
     ID2D1Brush *brush;
+    ID2D1StrokeStyle *stroke_style = nullptr;
     float width;
+    bool fill_only = false;
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override {
         *out = nullptr;
         if (id != __uuidof(IUnknown) && id != __uuidof(IDWritePixelSnapping) &&
@@ -248,7 +253,8 @@ public:
             run->bidiLevel & 1, sink.Get());
         if (FAILED(hr) || FAILED(sink->Close())) return E_FAIL;
         target->SetTransform(D2D1::Matrix3x2F::Translation(x, y));
-        target->DrawGeometry(path.Get(), brush, width);
+        if (fill_only) target->FillGeometry(path.Get(), brush);
+        else target->DrawGeometry(path.Get(), brush, width, stroke_style);
         target->SetTransform(D2D1::Matrix3x2F::Identity());
         return S_OK;
     }
@@ -271,7 +277,8 @@ struct Canvas {
     ComPtr<IWICBitmap> bitmap;
     ComPtr<ID2D1Factory> factory;
     ComPtr<ID2D1RenderTarget> target;
-    ComPtr<ID2D1SolidColorBrush> fill, edge;
+    ComPtr<ID2D1SolidColorBrush> fill, edge, shadow_brush;
+    ComPtr<ID2D1StrokeStyle> round_stroke;
     bool drawing = false;
 
     ~Canvas() { if (drawing) target->EndDraw(); }
@@ -306,7 +313,11 @@ struct Canvas {
             FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())) ||
             FAILED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target)) ||
             FAILED(target->CreateSolidColorBrush(color(b.background), &fill)) ||
-            FAILED(target->CreateSolidColorBrush(color(b.stroke_color), &edge))) return false;
+            FAILED(target->CreateSolidColorBrush(color(b.stroke_color), &edge)) ||
+            FAILED(target->CreateSolidColorBrush(color(b.shadow_color), &shadow_brush))) return false;
+        auto sp = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+            D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        (void)factory->CreateStrokeStyle(sp, nullptr, 0, &round_stroke);
         target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         target->BeginDraw();
         drawing = true;
@@ -326,12 +337,23 @@ struct Canvas {
     }
 
     bool draw(const BoxInfo &b, IDWriteTextLayout *line, float x, float y) {
+        if (b.shadow_color & 255) {
+            Outline sh;
+            sh.factory = factory.Get();
+            sh.target = target.Get();
+            sh.brush = shadow_brush.Get();
+            sh.width = 0.0f;
+            sh.fill_only = true;
+            if (FAILED(line->Draw(nullptr, &sh, x + float(b.shadow_x), y + float(b.shadow_y)))) return false;
+        }
         if (b.stroke && (b.stroke_color & 255)) {
             Outline stroke;
             stroke.factory = factory.Get();
             stroke.target = target.Get();
             stroke.brush = edge.Get();
+            stroke.stroke_style = round_stroke.Get();
             stroke.width = 2.0f * b.stroke;
+            stroke.fill_only = false;
             if (FAILED(line->Draw(nullptr, &stroke, x, y))) return false;
         }
         target->DrawTextLayout({x,y}, line, fill.Get(), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
@@ -504,7 +526,7 @@ struct Paragraph {
         return true;
     }
 
-    bool row(U first, U start, U end, U wrap, U width, U y, U height, bool sign, bool rtl) {
+    bool row(U first, U start, U end, U wrap, float align_w, U pad_l, U y, U height, bool sign, bool rtl, bool no_wrap) {
         ComPtr<IDWriteTextLayout> line;
         DWRITE_TEXT_METRICS m;
         // A sign after a hard break also needs to be visible. If it spills,
@@ -527,28 +549,38 @@ struct Paragraph {
             }
         }
         U visible = U(ceilf(m.width));
-        if (visible > wrap) { visible = wrap; out.cut = 1; }
+        if (!no_wrap && visible > wrap) { visible = wrap; out.cut = 1; }
         if (visible > out.width) out.width = visible;
         DWRITE_LINE_METRICS lm;
         U n;
         if (FAILED(line->GetLineMetrics(&lm, 1, &n)) || n != 1) return false;
-        float left = float(b.padding + b.stroke) + roundf((float(width) - m.width) * b.horizontal * .5f) - m.left;
+        float free_w = align_w > m.width ? (align_w - m.width) : 0.0f;
+        float left = float(pad_l) + roundf(free_w * b.horizontal * .5f) - m.left;
         float top = y + floorf((float(height) - lm.height) * .5f);
         if (!placements(line.Get(), first, start, end, left, top + lm.baseline)) return false;
         return !t.canvas.target || t.canvas.draw(b, line.Get(), left, top);
     }
 
     U line_height(const DWRITE_LINE_METRICS &m) const {
+        if ((b.flags & DW_FLAG_EXACT_LH) && b.line_height > 0) return b.line_height;
         U h = U(ceilf(m.height));
         return h > b.line_height ? h : b.line_height;
     }
 
     bool layout() {
-        U inset = b.padding + b.stroke, width = b.width - 2 * inset, height = b.height - 2 * inset;
+        bool has_shadow = (b.shadow_color & 255) != 0;
+        U sx_neg = has_shadow && b.shadow_x < 0 ? U(-b.shadow_x) : 0u;
+        U sx_pos = has_shadow && b.shadow_x > 0 ? U(b.shadow_x) : 0u;
+        U sy_neg = has_shadow && b.shadow_y < 0 ? U(-b.shadow_y) : 0u;
+        U sy_pos = has_shadow && b.shadow_y > 0 ? U(b.shadow_y) : 0u;
+        U pad_l = b.padding + b.stroke + sx_neg, pad_r = b.padding + b.stroke + sx_pos;
+        U pad_t = b.padding + b.stroke + sy_neg, pad_b = b.padding + b.stroke + sy_pos;
+        U width = b.width - pad_l - pad_r, height = b.height - pad_t - pad_b;
         U wrap = b.wrap && b.wrap < width ? b.wrap : width;
+        bool no_wrap = (b.flags & DW_FLAG_NO_WRAP) != 0;
         ComPtr<IDWriteTextLayout> flow;
         U n;
-        if (!t.shape(0, t.length, 0, wrap, true, false, t.rtl(0, t.length), &flow)) return false;
+        if (!t.shape(0, t.length, 0, wrap, !no_wrap, false, t.rtl(0, t.length), &flow)) return false;
         HRESULT hr = flow->GetLineMetrics(nullptr, 0, &n);
         if (FAILED(hr) && hr != E_NOT_SUFFICIENT_BUFFER) return false;
         Buffer<DWRITE_LINE_METRICS> lines;
@@ -559,8 +591,16 @@ struct Paragraph {
             ++out.lines;
             out.height += h;
         }
+        float align_w = float(width);
+        if (no_wrap) {
+            DWRITE_TEXT_METRICS fm;
+            if (SUCCEEDED(flow->GetMetrics(&fm)) && ceilf(fm.width) > align_w) {
+                float w = ceilf(fm.width);
+                align_w = w < 8192.0f ? w : 8192.0f;
+            }
+        }
         const bool hidden = out.cut != 0;
-        U y = inset + (height - out.height) * b.vertical / 2;
+        U y = pad_t + (height - out.height) * b.vertical / 2;
         U start = 0, first = 0;
         bool right = false;
         for (U i = 0; i < out.lines; ++i) {
@@ -577,7 +617,7 @@ struct Paragraph {
             bool sign = hidden && b.ellipsis && i + 1 == out.lines;
             if (sign) while (end > start && (t.text[end-1] == ' ' || t.text[end-1] == '\t')) --end;
             U h = line_height(lm);
-            if ((end != start || sign) && !row(first, start, end, wrap, width, y, h, sign, right)) return false;
+            if ((end != start || sign) && !row(first, start, end, wrap, align_w, pad_l, y, h, sign, right, no_wrap)) return false;
             y += h;
             start += lm.length;
         }
@@ -594,9 +634,14 @@ extern "C" int32_t blood_dw_layout(uint64_t owner, const BoxInfo *b, const Run *
         b->canvas_width * b->canvas_height > 67108864 || b->x >= b->canvas_width || b->y >= b->canvas_height ||
         b->width > b->canvas_width - b->x || b->height > b->canvas_height - b->y ||
         b->horizontal > 2 || b->vertical > 2 || b->padding > 16384 || b->stroke > 256 ||
-        b->line_height > 16384 || b->radius > 16384 || 2 * (b->padding + b->stroke) >= b->width ||
-        2 * (b->padding + b->stroke) >= b->height ||
+        b->line_height > 16384 || b->radius > 16384 ||
+        b->shadow_x < -1000 || b->shadow_x > 1000 || b->shadow_y < -1000 || b->shadow_y > 1000 ||
         (length && (!pixels || length != size_t(b->canvas_width) * b->canvas_height * 4))) return -1;
+    bool has_shadow = (b->shadow_color & 255) != 0;
+    U sx = has_shadow ? U(b->shadow_x < 0 ? -b->shadow_x : b->shadow_x) : 0u;
+    U sy = has_shadow ? U(b->shadow_y < 0 ? -b->shadow_y : b->shadow_y) : 0u;
+    if (2 * (b->padding + b->stroke) + sx >= b->width ||
+        2 * (b->padding + b->stroke) + sy >= b->height) return -1;
     *out = {};
     Apartment apartment;
     if (!apartment.ready()) return -1;
