@@ -109,6 +109,9 @@ priv enum FilterPrimKind {
     Composite,
     Merge,
     Blend,
+    ComponentTransfer,
+    Morphology,
+    Turbulence,
 }
 
 @derive(Copy)
@@ -159,6 +162,15 @@ priv struct FilterPrim {
     priv blend_mode: FilterBlendMode = .Normal,
     // Merge inputs
     priv merge_ins: Vec<Span>,
+    // ComponentTransfer (empty unless kind is .ComponentTransfer, then 4 entries: R, G, B, A)
+    priv ct_funcs: Vec<TransferFunc> = [],
+    // Morphology
+    priv morph_dilate: bool = false,
+    // Turbulence (baseFrequency stored in sx/sy)
+    priv turb_fractal: bool = false,
+    priv turb_stitch: bool = false,
+    priv turb_octaves: u32 = 1,
+    priv turb_seed: i64 = 0,
 }
 
 priv struct FilterDef {
@@ -403,6 +415,61 @@ priv fn parse_filter_primitive(
             else if span_eq(data, m, "color") { p.blend_mode = .Color }
             else if span_eq(data, m, "luminosity") { p.blend_mode = .Luminosity }
             else { p.blend_mode = .Normal }
+        }
+        return .Some(move p)
+    }
+    if span_eq(data, tag, "feComponentTransfer") {
+        let p = filter_prim_base(data, attrs, .ComponentTransfer, default_ci, flood_col, flood_op)
+        p.ct_funcs = [
+            transfer_func_identity(),
+            transfer_func_identity(),
+            transfer_func_identity(),
+            transfer_func_identity(),
+        ]
+        return .Some(move p)
+    }
+    if span_eq(data, tag, "feMorphology") {
+        let p = filter_prim_base(data, attrs, .Morphology, default_ci, flood_col, flood_op)
+        if find_attr(data, attrs, "operator") is .Some(os) {
+            let o = trim_span(data, os)
+            if span_eq(data, o, "dilate") { p.morph_dilate = true }
+            else { p.morph_dilate = false }
+        }
+        if find_attr(data, attrs, "radius") is .Some(rs) {
+            if parse_opt_number_pair(data, rs) is .Some((rx, ry)) {
+                p.sx = rx; p.sy = ry
+            }
+        }
+        return .Some(move p)
+    }
+    if span_eq(data, tag, "feTurbulence") {
+        let p = filter_prim_base(data, attrs, .Turbulence, default_ci, flood_col, flood_op)
+        if find_attr(data, attrs, "type") is .Some(ts) {
+            if span_eq(data, trim_span(data, ts), "fractalNoise") { p.turb_fractal = true }
+        }
+        if find_attr(data, attrs, "stitchTiles") is .Some(ss) {
+            if span_eq(data, trim_span(data, ss), "stitch") { p.turb_stitch = true }
+        }
+        if find_attr(data, attrs, "baseFrequency") is .Some(bs) {
+            if parse_opt_number_pair(data, bs) is .Some((bx, by)) {
+                p.sx = bx; p.sy = by
+            }
+        }
+        if find_attr(data, attrs, "numOctaves") is .Some(ns) {
+            let nv = parse_f64_span(data, ns, 1.0)
+            p.turb_octaves = if !nv.is_finite() || nv <= 0.0 {
+                0u32
+            } else {
+                clamp_f64(std.f64.floor(nv), 0.0, MAX_TURBULENCE_OCTAVES.to_f64()).to_u32()
+            }
+        }
+        if find_attr(data, attrs, "seed") is .Some(ds) {
+            let sv = parse_f64_span(data, ds, 0.0)
+            p.turb_seed = if sv.is_finite() {
+                clamp_f64(sv, -2_147_483_648.0, 2_147_483_647.0).to_i64()
+            } else {
+                0i64
+            }
         }
         return .Some(move p)
     }
@@ -1510,6 +1577,52 @@ priv fn apply_filter_to_layer(
                     fb_put(mut pool, move img2.pixels)
                     FilterImg { w: fw, h: fh, ci: p.color_interp, pixels: move out_px }
                 }
+            }
+            .ComponentTransfer => {
+                let .Some(img) = resolve_filter_input_pooled(
+                    doc, p.in1, src_graphic, prev_opt,
+                    named_keys.view_of(), named_imgs.view_of(), p.color_interp,
+                    mut pool, mut ctx,
+                ) else { return }
+                filter_component_transfer(doc, mut img, p.ct_funcs.view_of(), mut ctx.path_commands)
+                move img
+            }
+            .Morphology => {
+                let .Some(img) = resolve_filter_input_pooled(
+                    doc, p.in1, src_graphic, prev_opt,
+                    named_keys.view_of(), named_imgs.view_of(), p.color_interp,
+                    mut pool, mut ctx,
+                ) else { return }
+                if p.sx.is_finite() && p.sy.is_finite() && p.sx >= 0.0 && p.sy >= 0.0 {
+                    let rx_px = std.f64.floor(clamp_f64(p.sx * prim_sx, 0.0, MAX_MORPH_RADIUS.to_f64()) + 0.5).to_u64()
+                    let ry_px = std.f64.floor(clamp_f64(p.sy * prim_sy, 0.0, MAX_MORPH_RADIUS.to_f64()) + 0.5).to_u64()
+                    if rx_px > 0u64 || ry_px > 0u64 {
+                        let .Some(tmp) = fb_take(mut pool, mut ctx, false) else { return }
+                        filter_morphology_with_tmp(mut img, rx_px, ry_px, p.morph_dilate, mut tmp)
+                        fb_put(mut pool, move tmp)
+                    }
+                }
+                move img
+            }
+            .Turbulence => {
+                let octs = std.num.min(p.turb_octaves, MAX_TURBULENCE_OCTAVES)
+                let extra_work = work_step.saturating_mul(std.num.max(octs.to_u64(), 1u64)).saturating_mul(4u64)
+                if ctx.layer_work_bytes > MAX_RENDER_LAYER_WORK_BYTES ||
+                   extra_work > MAX_RENDER_LAYER_WORK_BYTES - ctx.layer_work_bytes {
+                    return
+                }
+                ctx.layer_work_bytes = ctx.layer_work_bytes.saturating_add(extra_work)
+                let .Some(out_px) = fb_take(mut pool, mut ctx, false) else { return }
+                let tx = if p.x.set { resolve_filter_dim(p.x, fdef.prim_units, bx, bw, ref_w) } else { rx }
+                let ty = if p.y.set { resolve_filter_dim(p.y, fdef.prim_units, by, bh, ref_h) } else { ry }
+                let tw = if p.w.set { resolve_filter_size(p.w, fdef.prim_units, bw, ref_w) } else { rw }
+                let th = if p.h.set { resolve_filter_size(p.h, fdef.prim_units, bh, ref_h) } else { rh }
+                filter_turbulence_into(
+                    mut out_px, fw, fh, fx0, fy0, ctm_sx, ctm_sy,
+                    p.sx, p.sy, octs, p.turb_seed, p.turb_fractal, p.turb_stitch,
+                    tx, ty, tw, th,
+                )
+                FilterImg { w: fw, h: fh, ci: p.color_interp, pixels: move out_px }
             }
         }
         // Release previous result buffer before storing the new one.
