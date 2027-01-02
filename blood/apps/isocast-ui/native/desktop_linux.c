@@ -502,9 +502,100 @@ void ish_desktop_menus(const uint8_t *words, size_t len) {
 // No updater is loaded on this host.
 uint32_t ish_desktop_updates(uint32_t now) { (void)now; return 0; }
 
-// Only the window's own connection can change its pointer or tell one key from another that types the same.
+// pkg/ui's PointerCursor has no diagonal resize shapes (NWSE/NESW), its Linux
+// shell folds numpad keysyms onto standard keys, and it exports no wl_surface,
+// wl_pointer, wl_keyboard or xcb_connection_t handle. Both remain no-ops until
+// pkg/ui adds those hooks.
 void ish_desktop_slant(uint32_t way) { (void)way; }
 void ish_desktop_listen(uint32_t on) { (void)on; }
+
+// Opens an existing directory (or a file's parent directory, never executing a
+// file) with xdg-open when ui.desktop's Linux stub returns Unsupported.
+// Returns 1 if xdg-open was found and spawned, 0 otherwise.
+uint32_t ish_linux_open_dir(const uint8_t *path, size_t len) {
+    if (!path || len == 0 || len >= PATH_MAX || path[0] != '/' || memchr(path, 0, len)) return 0u;
+    char dir[PATH_MAX];
+    memcpy(dir, path, len);
+    dir[len] = '\0';
+    struct stat st;
+    if (stat(dir, &st) != 0) return 0u;
+    if (!S_ISDIR(st.st_mode)) {
+        char *slash = strrchr(dir, '/');
+        if (!slash) return 0u;
+        if (slash == dir) dir[1] = '\0';
+        else *slash = '\0';
+        if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return 0u;
+    }
+    const char *env_path = getenv("PATH");
+    if (!env_path || !env_path[0]) env_path = "/usr/local/bin:/usr/bin:/bin";
+    char exe[PATH_MAX];
+    bool found = false;
+    const char *cur = env_path;
+    while (*cur) {
+        const char *colon = strchr(cur, ':');
+        size_t seg = colon ? (size_t)(colon - cur) : strlen(cur);
+        if (seg > 0 && seg + 10u < sizeof exe && cur[0] == '/') {
+            memcpy(exe, cur, seg);
+            memcpy(exe + seg, "/xdg-open", 10u);
+            if (access(exe, X_OK) == 0 && stat(exe, &st) == 0 && S_ISREG(st.st_mode)) {
+                found = true;
+                break;
+            }
+        }
+        if (!colon) break;
+        cur = colon + 1;
+    }
+    if (!found) return 0u;
+    // Double-fork so the launcher is reparented and never leaves a zombie.
+    pid_t pid = fork();
+    if (pid < 0) return 0u;
+    if (pid == 0) {
+        (void)setsid();
+        pid_t grand = fork();
+        if (grand != 0) _exit(grand < 0 ? 127 : 0);
+        signal(SIGPIPE, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        // Close inherited descriptors >= 3 that lacked O_CLOEXEC (ASCII parse, no libc strtol).
+        DIR *dfd = opendir("/proc/self/fd");
+        if (dfd) {
+            int dir_fd = dirfd(dfd);
+            struct dirent *de;
+            while ((de = readdir(dfd)) != NULL) {
+                const char *s = de->d_name;
+                if (!s[0]) continue;
+                int fd = 0;
+                bool digits = true;
+                for (const char *q = s; *q; ++q) {
+                    if (*q < '0' || *q > '9' || fd > (INT_MAX - 9) / 10) { digits = false; break; }
+                    fd = fd * 10 + (*q - '0');
+                }
+                if (digits && fd >= 3 && fd != dir_fd) close(fd);
+            }
+            closedir(dfd);
+        } else {
+            long max_fd = sysconf(_SC_OPEN_MAX);
+            if (max_fd < 0 || max_fd > 4096) max_fd = 4096;
+            for (int fd = 3; fd < (int)max_fd; ++fd) close(fd);
+        }
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        char *argv[] = { exe, dir, NULL };
+        execve(exe, argv, environ);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 1u : 0u;
+}
 
 void ish_desktop_look(uint32_t flags, uint32_t layout) {
     atomic_store(&g_look, flags);
@@ -928,4 +1019,11 @@ void ish_proc_stop_all(void) {
         }
     }
     pthread_mutex_unlock(&g_proc_lock);
+}
+
+int32_t ish_desktop_tz_offset(int64_t unix_sec) {
+    time_t t = (time_t)unix_sec;
+    struct tm lt;
+    if (!localtime_r(&t, &lt)) return 0;
+    return (int32_t)lt.tm_gmtoff;
 }

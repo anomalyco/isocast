@@ -7,6 +7,24 @@ namespace isocast_ui
 pub const LOOK_EDIT: u32 = 1u32
 pub const LOOK_LOCKED: u32 = 2u32
 pub const LOOK_BUSY: u32 = 4u32
+pub const LOOK_STUDIO: u32 = 8u32
+pub const LOOK_STATUS: u32 = 16u32
+pub const LOOK_SELECTED: u32 = 32u32
+pub const LOOK_MODAL: u32 = 64u32
+pub const LOOK_SCENES: u32 = 128u32
+pub const LOOK_SOURCES: u32 = 256u32
+pub const LOOK_MIXER: u32 = 512u32
+pub const LOOK_TRANSITIONS: u32 = 1024u32
+pub const LOOK_CONTROLS: u32 = 2048u32
+pub const LOOK_VERTICAL: u32 = 4096u32
+pub const LOOK_READY: u32 = 8192u32
+pub const LOOK_PALETTE: u32 = 16384u32
+
+/// Only macOS keeps a Dock icon that can reopen a closed window.
+pub fn outlives_window(os: std.os.Os) -> bool { os is .MacOs }
+
+/// Window-close message for `os`: hide on macOS, ask/quit everywhere else.
+pub fn close_msg(os: std.os.Os) -> Msg { if outlives_window(os) { Msg.Hide } else { Msg.QuitAsk } }
 
 /// What to do about updates, and what comes back: whether there's anything to look with, and whether it looks by itself.
 pub const UPDATES_ASK: u32 = 0u32
@@ -34,6 +52,10 @@ pub service UiDesktop {
     fn listen(on: bool)
     /// Looks for a newer app, or sets whether it does by itself, as `ask` says; what's so after.
     fn updates(ask: u32) -> u32
+    /// Fallback directory opener on Linux (via xdg-open) when `ui.desktop` is unsupported.
+    fn open_dir(path: str) -> bool
+    /// Local UTC offset in seconds east of UTC at `unix_sec`.
+    fn tz_offset(unix_sec: i64) -> i32
 }
 
 pub layer UiDesktop.Noop: UiDesktop {
@@ -48,6 +70,8 @@ pub layer UiDesktop.Noop: UiDesktop {
     fn updates(_ask: u32) -> u32 { 0u32 }
     fn slant(_way: u32) {}
     fn listen(_on: bool) {}
+    fn open_dir(_path: str) -> bool { false }
+    fn tz_offset(_unix_sec: i64) -> i32 { 0i32 }
 }
 
 pub extern service MacDesktop {
@@ -61,6 +85,7 @@ pub extern service MacDesktop {
     fn updates(ask: u32) -> u32 = "ish_desktop_updates"
     fn slant(way: u32) = "ish_desktop_slant"
     fn listen(on: u32) = "ish_desktop_listen"
+    fn tz_offset(unix_sec: i64) -> i32 = "ish_desktop_tz_offset"
     fn proc_executable(path: [u8]) -> u32 = "ish_proc_executable"
     fn proc_spawn(exe: [u8], args: [u8], id: [u8], socket: [u8], prefs: [u8]) -> i32 = "ish_proc_spawn"
     fn proc_write(handle: i32, data: [u8]) -> u32 = "ish_proc_write"
@@ -69,6 +94,7 @@ pub extern service MacDesktop {
     fn proc_stop_all() = "ish_proc_stop_all"
     @target(os: "windows") fn update_info() -> u8 = "ish_update_info"
     @target(os: "windows") fn rollback_update(path: [u8], signature: [u8], socket: [u8]) -> u8 = "ish_rollback_update"
+    @target(os: "linux") fn open_dir(path: [u8]) -> u32 = "ish_linux_open_dir"
 }
 
 priv fn mac_folder(which: u32) -> str needs { MacDesktop } {
@@ -80,7 +106,7 @@ priv fn mac_folder(which: u32) -> str needs { MacDesktop } {
 }
 
 pub layer UiDesktop.Mac: UiDesktop needs { MacDesktop } {
-    fn open(events: i32) -> bool { MacDesktop.open(events); true }
+    fn open(events: i32) -> bool { MacDesktop.open(events); outlives_window(here()) }
     fn close() { MacDesktop.close() }
     fn resources() -> str { mac_folder(0u32) }
     fn program_folder() -> str { mac_folder(1u32) }
@@ -91,6 +117,8 @@ pub layer UiDesktop.Mac: UiDesktop needs { MacDesktop } {
     fn updates(ask: u32) -> u32 { MacDesktop.updates(ask) }
     fn slant(way: u32) { MacDesktop.slant(way) }
     fn listen(on: bool) { MacDesktop.listen(if on { 1u32 } else { 0u32 }) }
+    fn open_dir(path: str) -> bool { if std.os.target() is .Linux { MacDesktop.open_dir(path) == 1u32 } else { false } }
+    fn tz_offset(unix_sec: i64) -> i32 { MacDesktop.tz_offset(unix_sec) }
 }
 
 /// What the View menu lists: the version for About, then the layouts ⌃1 to ⌃9 open.
@@ -107,7 +135,22 @@ pub fn update_waits(m: Model, os: std.os.Os) -> bool { os is .Windows && m.mode 
 /// What the menus tick and grey out, and whether an update has to wait.
 pub fn menu_look(m: Model) -> u32 {
     let busy = m.busy() || update_waits(m, here())
-    (if m.desk.edit { LOOK_EDIT } else { 0u32 }) | (if m.desk.locked { LOOK_LOCKED } else { 0u32 }) | (if busy { LOOK_BUSY } else { 0u32 })
+    let t = m.tree()
+    (if m.desk.edit { LOOK_EDIT } else { 0u32 })
+        | (if m.desk.locked { LOOK_LOCKED } else { 0u32 })
+        | (if busy { LOOK_BUSY } else { 0u32 })
+        | (if m.studio { LOOK_STUDIO } else { 0u32 })
+        | (if !m.framex.hide_status { LOOK_STATUS } else { 0u32 })
+        | (if m.find_source(m.source_sel).is_some() { LOOK_SELECTED } else { 0u32 })
+        | (if !frame_menu_allowed(m) { LOOK_MODAL } else { 0u32 })
+        | (if t.has(.Scenes) { LOOK_SCENES } else { 0u32 })
+        | (if t.has(.Sources) { LOOK_SOURCES } else { 0u32 })
+        | (if t.has(.Mixer) { LOOK_MIXER } else { 0u32 })
+        | (if m.ed.open == CHANGE { LOOK_TRANSITIONS } else { 0u32 })
+        | (if t.has(.Controls) { LOOK_CONTROLS } else { 0u32 })
+        | (if t.has(.Vertical) { LOOK_VERTICAL } else { 0u32 })
+        | (if m.ready() { LOOK_READY } else { 0u32 })
+        | (if frame_palette_toggle_allowed(m) { LOOK_PALETTE } else { 0u32 })
 }
 
 /// One line from the desktop.
@@ -116,21 +159,15 @@ pub fn desktop_event(mut m: Model, mut out: Vec<Cmd>, line: str) {
     match what {
         "reopen" => m.hidden = false
         "update-quit" => { if std.os.windows() && menu_look(m) & LOOK_BUSY == 0u32 { ask_to_leave(mut m, mut out) } }
-        "menu" | "layout" => {
-            // A question about quitting comes first; the menus wait for its answer.
+        "menu" => {
             m.hidden = false
-            if !(m.leaving_app is .None) { return }
-            match rest {
-                "palette" => desk_update(mut m, mut out, .Palette)
-                "edit" => desk_update(mut m, mut out, .Edit)
-                "lock" => desk_update(mut m, mut out, .Lock)
-                "daylight" => desk_update(mut m, mut out, .Daylight)
-                "settings" => { for x in move apply(mut m, .Settings) { out.push(move x) } }
-                n => {
-                    let at: Option<u64> = try std.num.parse_u64(n)
-                    if at is .Some(i) { desk_update(mut m, mut out, .Open(i)) }
-                }
-            }
+            frame_run_menu(mut m, mut out, rest)
+        }
+        "layout" => {
+            m.hidden = false
+            if !frame_menu_allowed(m) { return }
+            let at: Option<u64> = try std.num.parse_u64(rest)
+            if at is .Some(i) { desk_update(mut m, mut out, .Open(i)) }
         }
         "engine" => engine_event(mut m, mut out, rest)
         "identity" => compare_builds(mut m, mut out, rest)
@@ -143,7 +180,7 @@ priv fn engine_event(mut m: Model, mut out: Vec<Cmd>, what: str) {
     if !(m.mode is .Live) || m.connected { return }
     if what == "starting" { m.engine = .Starting; m.engine_why = "" }
     else if what == "up" { out.push(.Link) }
-    else if (try std.text.strip_prefix(what, "down ")) is .Ok(why) { m.engine = .Down; m.engine_why = why; m.replacing = false }
+    else if (try std.text.strip_prefix(what, "down ")) is .Ok(why) { m.engine = .Down; m.engine_why = why; m.replacing = false; m.guidex.restarting = false }
 }
 
 priv fn running_build(m: Model) -> Option<isocast.handoff.BuildIdentity> {
@@ -431,7 +468,7 @@ pub fn lose_engine(mut m: Model) -> bool {
     m.edits.clear()
     m.due.clear()
     draft_refused(mut m, "The engine stopped before it took these changes")
-    if m.wiz.starting { m.wiz.starting = false; m.wiz.failed = "The engine stopped. Start again" }
+    guide_lost_engine(mut m)
     learn(mut m, "hotkeys_get", .Null)
     m.replacing = false
     m.handoff_pending = false
@@ -471,6 +508,8 @@ pub fn lose_engine(mut m: Model) -> bool {
     if !(m.cover is .Off) { m.cover_want = m.cover_want || m.covered; cover_unknown(mut m) }
     m.cover_revision = 0
     m.installing = ""
+    frame_reset_link(mut m)
+    m.framex.was_covered = m.covered
     again
 }
 
@@ -492,11 +531,16 @@ test "a menu does what its keys do, brings a closed window back, and waits while
     let kept = update(mut m, .Desktop("layout 3"))
     assert !m.hidden && m.desk.at == 3 && kept.len() == 1
     let _ = update(mut m, .Desktop("menu palette"))
+    assert m.desk.palette && (menu_look(m) & LOOK_PALETTE) != 0u32
+    let _ = update(mut m, .Desktop("menu palette"))
+    assert !m.desk.palette && (menu_look(m) & LOOK_PALETTE) == 0u32
+    let _ = update(mut m, .Desktop("menu palette"))
     assert m.desk.palette
     let _ = update(mut m, .Desk(.Escape))
     let _ = update(mut m, .Desktop("menu lock"))
     let _ = update(mut m, .Desktop("menu daylight"))
-    assert m.desk.locked && m.desk.daylight && menu_look(m) == LOOK_LOCKED
+    let base_bits = LOOK_EDIT | LOOK_LOCKED | LOOK_BUSY
+    assert m.desk.locked && m.desk.daylight && (menu_look(m) & base_bits) == LOOK_LOCKED && (menu_look(m) & LOOK_STATUS) != 0u32
     let _ = update(mut m, .Desktop("menu settings"))
     assert m.sheet is .Settings && menu_words(m).starts_with("$VERSION\nClassic\n")
     let _ = update(mut m, .Hide)
@@ -504,7 +548,18 @@ test "a menu does what its keys do, brings a closed window back, and waits while
     assert !m.hidden
     let n = live_model()
     n.rec = .Recording
-    assert update(mut n, .QuitAsk).is_empty() && n.leaving_app is .Asking && menu_look(n) == LOOK_BUSY
+    assert update(mut n, .QuitAsk).is_empty() && n.leaving_app is .Asking && (menu_look(n) & base_bits) == LOOK_BUSY && (menu_look(n) & LOOK_MODAL) != 0u32
+    // Only macOS hides on window close; Linux and Windows ask/quit instead of stranding the process.
+    assert outlives_window(.MacOs) && !outlives_window(.Linux) && !outlives_window(.Windows)
+    assert close_msg(.MacOs) is .Hide && close_msg(.Linux) is .QuitAsk && close_msg(.Windows) is .QuitAsk
+    let lx = live_model()
+    lx.docked = outlives_window(.Linux)
+    lx.rec = .Recording
+    assert update(mut lx, close_msg(.Linux)).is_empty() && !lx.hidden && lx.leaving_app is .Asking
+    let idle = live_model()
+    idle.docked = outlives_window(.Linux)
+    let q = update(mut idle, close_msg(.Linux))
+    assert !idle.hidden && q.len() == 1 && q[0] is .Quit
     let _ = update(mut n, .Desktop("menu edit"))
     assert !n.desk.edit
 }

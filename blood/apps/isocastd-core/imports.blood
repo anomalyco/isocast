@@ -2,52 +2,294 @@ namespace isocastd_core
 
 // Resolve every file independently: a permitted profile directory can
 // contain a symlink to a file outside the caller's configured roots.
+// Only a local person skips the shared-folder check for OBS files.
 priv fn obs_path(s: Server, caller: isocast.proto.Caller, raw: str) -> str needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
-    let path = if raw.starts_with("~/") { "${s.cfg.home}/${raw[2..raw.len()]}" } else { raw.clone() }
-    if !std.path.is_abs_in(std.path.host_flavor(), path) || isocast.library.has_traversal(path) { fail isocast.proto.invalid("path: expected an absolute path without traversal") }
-    let resolved = std.sys.Fs.resolve(path) ?? fail isocast.proto.invalid("path: OBS file or folder not found")
-    if caller is .Plugin { .. } {
-        let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("path: plugin not enabled")
-        let allowed = plugin_file_roots(s, ext)
-        if !isocast.library.is_within(resolved, allowed) || (ext.recordings.is_empty() && path_in_recording_roots(s, resolved, hidden_recording_roots(s))) {
-            fail isocast.proto.denied("path: outside allowed plugin folders")
-        }
-    } else if !s.book.roots.allows(resolved) {
-        fail isocast.proto.denied("path: outside shared folders; add the OBS folder with folder_roots_set")
+    obs_resolve_path_for(s, caller, raw, "path")?
+}
+
+priv fn obs_contained(s: Server, caller: isocast.proto.Caller, root: str, raw: str) -> str needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let resolved = obs_path(s, caller, raw)?
+    if !isocast.library.is_within(resolved, [root.clone()]) {
+        fail isocast.proto.denied("path: symlink leaves the OBS settings folder")
     }
     resolved
 }
 
-priv fn obs_file(s: Server, caller: isocast.proto.Caller, path: str, limit: u64) -> str needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
-    let resolved = obs_path(s, caller, path)?
+priv fn obs_file_in(s: Server, caller: isocast.proto.Caller, root: str, path: str, limit: u64) -> str needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let resolved = if root.is_empty() { obs_path(s, caller, path)? } else { obs_contained(s, caller, root, path)? }
+    obs_read_bounded_file(resolved, "path", limit)?
+}
+
+priv const OBS_INI_LIMIT: u64 = 1048576
+priv const OBS_COLLECTION_LIMIT: u64 = 16777216
+priv const OBS_SCAN_MAX_ENTRIES: u64 = 512
+priv const OBS_SCAN_COLLECTION_BYTES: u64 = 33554432
+priv const OBS_SCAN_PROFILE_BYTES: u64 = 16777216
+
+priv fn obs_path_like(raw: str, ext: str) -> bool {
+    raw.contains("/") || raw.contains("\\") || raw.contains(":") || raw.contains("..") ||
+        raw.starts_with("~") || raw.ascii_lower_str().ends_with(ext)
+}
+
+priv fn obs_is_windows_device(name: str) -> bool {
+    let stem = if (try name.split_once(".")) is .Ok(p) { p.before.trim_end() } else { name.trim_end() }
+    let lower = std.text.ascii_lower_str(stem)
+    match lower {
+        "con" | "prn" | "aux" | "nul" | "conin$$" | "conout$$" => true,
+        _ => {
+            if !lower.starts_with("com") && !lower.starts_with("lpt") { return false }
+            let suffix = lower[3..lower.len()].clone()
+            !suffix.is_empty() && "123456789\u{00b9}\u{00b2}\u{00b3}".contains(suffix) && suffix.char_count() == 1
+        },
+    }
+}
+
+priv fn obs_valid_bare_name(name: str, field: str) fails { isocast.proto.RpcError } {
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." ||
+        name.ends_with(" ") || name.ends_with(".") || obs_is_windows_device(name) {
+        fail isocast.proto.invalid("$field: expected a plain OBS name")
+    }
+    for c: u32 in name.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == '/' || c == '\\' || c == ':' {
+            fail isocast.proto.invalid("$field: expected a plain OBS name")
+        }
+    }
+}
+
+priv fn obs_strip_basic_ini(path: str) -> (str, bool) {
+    let lower = path.ascii_lower_str()
+    if path.len() > 10 && (lower.ends_with("/basic.ini") || lower.ends_with("\\basic.ini")) {
+        return (path[0..path.len()-10].clone(), true)
+    }
+    (path.clone(), false)
+}
+
+priv fn obs_is_plugin_hidden_rec(s: Server, caller: isocast.proto.Caller, resolved: str) -> bool
+    needs { Host, std.sys.Fs, mediaio.Storage } {
+    if !(caller is .Plugin { .. }) { return false }
+    let .Some(ext) = live_plugin(s, caller) else { return true }
+    ext.recordings.is_empty() && path_in_recording_roots(s, resolved, hidden_recording_roots(s))
+}
+
+priv fn obs_check_plugin_hidden_rec(s: Server, caller: isocast.proto.Caller, resolved: str, field: str)
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    if !(caller is .Plugin { .. }) { return }
+    let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("$field: plugin not enabled")
+    if ext.recordings.is_empty() && path_in_recording_roots(s, resolved, hidden_recording_roots(s)) {
+        fail isocast.proto.denied("$field: plugin needs recordings grant")
+    }
+}
+
+priv fn obs_resolve_path_for(s: Server, caller: isocast.proto.Caller, raw: str, field: str) -> str
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    if caller is .LocalPerson { .. } {
+        return resolve_local_path(s, raw, field)?
+    }
+    let win = s.cfg.os == "windows"
+    if caller is .Plugin { .. } {
+        let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("$field: plugin not enabled")
+        let allowed = plugin_file_roots(s, ext)
+        let denied_msg = "$field: outside allowed plugin folders"
+        let resolved = authorize_input_path(s, raw, allowed, field, denied_msg) catch {
+            _ => fail isocast.proto.denied(denied_msg),
+        }
+        let final_path = std.sys.Fs.resolve(resolved) ?? fail isocast.proto.invalid("$field: OBS file or folder not found")
+        if (try isocast.library.validate_local_path(final_path, win)).is_err() ||
+            !isocast.library.is_within(final_path, allowed) {
+            fail isocast.proto.denied(denied_msg)
+        }
+        if ext.recordings.is_empty() && path_in_recording_roots(s, final_path, hidden_recording_roots(s)) {
+            fail isocast.proto.denied("$field: plugin needs recordings grant")
+        }
+        return final_path
+    }
+    let shared = [r.clone() for r in s.book.roots.get()]
+    let denied_msg = "$field: outside shared folders; add the OBS folder with folder_roots_set"
+    let resolved = authorize_input_path(s, raw, shared, field, denied_msg) catch {
+        _ => fail isocast.proto.denied(denied_msg),
+    }
+    let final_path = std.sys.Fs.resolve(resolved) ?? fail isocast.proto.invalid("$field: OBS file or folder not found")
+    if (try isocast.library.validate_local_path(final_path, win)).is_err() ||
+        !isocast.library.is_within(final_path, shared) {
+        fail isocast.proto.denied(denied_msg)
+    }
+    final_path
+}
+
+/// Single-descriptor, no-follow, bounded UTF-8 read for all OBS files (zeroizes raw bytes).
+priv fn obs_read_bounded_file(resolved: str, field: str, limit: u64) -> str
+    needs { std.sys.Fs } fails { isocast.proto.RpcError } {
     let fd = std.sys.Fs.open(resolved, .ReadNonBlockNoFollow) catch {
-        _ => fail isocast.proto.invalid("path: cannot inspect OBS file"),
+        _ => fail isocast.proto.invalid("$field: cannot inspect OBS file"),
     }
     defer std.sys.Fs.close_quiet(move fd)
-    let info = std.sys.Fs.stat_fd(fd) ?? fail isocast.proto.invalid("path: cannot inspect OBS file")
+    let info = std.sys.Fs.stat_fd(fd) ?? fail isocast.proto.invalid("$field: cannot inspect OBS file")
     if !(info.kind is .File) || info.len > limit {
-        fail isocast.proto.invalid("path: expected a regular OBS file up to $limit bytes")
+        fail isocast.proto.invalid("$field: expected a regular OBS file up to $limit bytes")
     }
     let bytes = std.sys.Fs.read_regular_bounded_fd(fd, limit) catch {
         e => {
             if e.kind is .Invalid {
-                fail isocast.proto.invalid("path: expected a regular OBS file up to $limit bytes")
+                fail isocast.proto.invalid("$field: expected a regular OBS file up to $limit bytes")
             }
-            fail isocast.proto.invalid("path: cannot read OBS file as UTF-8")
+            fail isocast.proto.invalid("$field: cannot read OBS file as UTF-8")
         },
     }
     defer bytes.zeroize()
-    std.text.from_utf8_slice(bytes.view_of()) ?? fail isocast.proto.invalid("path: cannot read OBS file as UTF-8")
+    std.text.from_utf8_slice(bytes.view_of()) ?? fail isocast.proto.invalid("$field: cannot read OBS file as UTF-8")
 }
 
-priv fn obs_import(s: Server, caller: isocast.proto.Caller, collection: str, profile: str, include_key: bool) -> isocast.obs.ImportResult
+priv fn obs_named_subdir(s: Server, caller: isocast.proto.Caller, sub: str, field: str) -> str
     needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
-    let path = if has_separator(profile) { profile.clone() } else { "${s.cfg.obs_folder}/basic/profiles/$profile" }
-    let folder = if path.ends_with("/basic.ini") { path[0..path.len()-10].clone() } else { path.clone() }
-    let ini = if profile.is_empty() { "" } else { obs_file(s, caller, "$folder/basic.ini", 1048576)? }
-    let service = if !profile.is_empty() && (std.sys.Fs.exists("$folder/service.json") ?? false) {
-        obs_file(s, caller, "$folder/service.json", 1048576)?
-    } else { "" }
+    if caller is .Plugin { .. } && live_plugin(s, caller).is_none() {
+        fail isocast.proto.denied("$field: plugin not enabled")
+    }
+    if s.cfg.obs_folder.is_empty() { fail isocast.proto.invalid("$field: OBS folder not configured") }
+    let win = s.cfg.os == "windows"
+    let real_obs = std.sys.Fs.resolve(s.cfg.obs_folder) ?? fail isocast.proto.invalid("$field: OBS $sub folder not found")
+    if (try isocast.library.validate_local_path(real_obs, win)).is_err() {
+        fail isocast.proto.denied("$field: outside OBS folder")
+    }
+    let base = std.sys.Fs.resolve("$real_obs/basic/$sub") ?? fail isocast.proto.invalid("$field: OBS $sub folder not found")
+    if (try isocast.library.validate_local_path(base, win)).is_err() ||
+        !isocast.library.is_within(base, [real_obs]) {
+        fail isocast.proto.denied("$field: outside OBS folder")
+    }
+    obs_check_plugin_hidden_rec(s, caller, base, field)?
+    base
+}
+
+priv fn obs_resolve_named_collection(s: Server, caller: isocast.proto.Caller, name: str) -> str
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    obs_valid_bare_name(name, "collection")?
+    let base = obs_named_subdir(s, caller, "scenes", "collection")?
+    let direct = "$base/$name.json"
+    if (try std.sys.Fs.lstat(direct)).is_ok() {
+        let res = std.sys.Fs.resolve(direct) ?? fail isocast.proto.denied("collection: outside OBS scenes folder")
+        if !isocast.library.is_within(res, [base.clone()]) { fail isocast.proto.denied("collection: outside OBS scenes folder") }
+        obs_check_plugin_hidden_rec(s, caller, res, "collection")?
+        return res
+    }
+    let scanned = 0u64
+    let total_bytes = 0u64
+    for entry in mediaio.Storage.list_dir(base) ?? [] {
+        if scanned >= OBS_SCAN_MAX_ENTRIES || total_bytes >= OBS_SCAN_COLLECTION_BYTES { break }
+        scanned += 1
+        if !(entry.kind is .File) || !entry.name.ascii_lower_str().ends_with(".json") { continue }
+        let cand = std.sys.Fs.resolve("$base/${entry.name}") ?? continue
+        if !isocast.library.is_within(cand, [base.clone()]) { continue }
+        if obs_is_plugin_hidden_rec(s, caller, cand) { continue }
+        let stem = entry.name[0..entry.name.len()-5].clone()
+        if std.text.eq_ignore_ascii_case(stem, name) { return cand }
+        let info = std.sys.Fs.lstat(cand) ?? continue
+        if !(info.kind is .File) || info.len > OBS_COLLECTION_LIMIT { continue }
+        if total_bytes.saturating_add(info.len) > OBS_SCAN_COLLECTION_BYTES { continue }
+        total_bytes = total_bytes.saturating_add(info.len)
+        let text = obs_read_bounded_file(cand, "collection", OBS_COLLECTION_LIMIT) ?? continue
+        let doc = isocast.proto.parse_json(text) ?? continue
+        if isocast.proto.text(doc, "name", "") == name { return cand }
+    }
+    fail isocast.proto.invalid("collection: OBS collection \"$name\" not found")
+}
+
+priv fn obs_resolve_named_profile(s: Server, caller: isocast.proto.Caller, name: str) -> str
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    obs_valid_bare_name(name, "profile")?
+    let base = obs_named_subdir(s, caller, "profiles", "profile")?
+    let direct = "$base/$name"
+    if (try std.sys.Fs.lstat(direct)).is_ok() {
+        let res = std.sys.Fs.resolve(direct) ?? fail isocast.proto.denied("profile: outside OBS profiles folder")
+        if !isocast.library.is_within(res, [base.clone()]) { fail isocast.proto.denied("profile: outside OBS profiles folder") }
+        obs_check_plugin_hidden_rec(s, caller, res, "profile")?
+        if (try std.sys.Fs.lstat("$res/basic.ini")).is_ok() {
+            let ini_res = std.sys.Fs.resolve("$res/basic.ini") ?? fail isocast.proto.denied("profile: outside OBS profile folder")
+            if !isocast.library.is_within(ini_res, [res.clone()]) { fail isocast.proto.denied("profile: outside OBS profile folder") }
+            obs_check_plugin_hidden_rec(s, caller, ini_res, "profile")?
+            return res
+        }
+    }
+    let scanned = 0u64
+    let total_bytes = 0u64
+    for entry in mediaio.Storage.list_dir(base) ?? [] {
+        if scanned >= OBS_SCAN_MAX_ENTRIES || total_bytes >= OBS_SCAN_PROFILE_BYTES { break }
+        scanned += 1
+        if !(entry.kind is .Dir) { continue }
+        let cand = std.sys.Fs.resolve("$base/${entry.name}") ?? continue
+        if !isocast.library.is_within(cand, [base.clone()]) { continue }
+        if obs_is_plugin_hidden_rec(s, caller, cand) { continue }
+        let ini_cand = std.sys.Fs.resolve("$cand/basic.ini") ?? continue
+        if !isocast.library.is_within(ini_cand, [cand.clone()]) { continue }
+        if obs_is_plugin_hidden_rec(s, caller, ini_cand) { continue }
+        if std.text.eq_ignore_ascii_case(entry.name, name) { return cand }
+        let info = std.sys.Fs.lstat(ini_cand) ?? continue
+        if !(info.kind is .File) || info.len > OBS_INI_LIMIT { continue }
+        if total_bytes.saturating_add(info.len) > OBS_SCAN_PROFILE_BYTES { continue }
+        total_bytes = total_bytes.saturating_add(info.len)
+        let ini = obs_read_bounded_file(ini_cand, "profile", OBS_INI_LIMIT) ?? continue
+        if ini_value(ini, "Name") == name { return cand }
+    }
+    fail isocast.proto.invalid("profile: OBS profile \"$name\" not found")
+}
+
+/// Read-only `import_obs` resolver following Rust's `roots.rs` contract:
+/// - `LocalPerson` may read any valid local path or bare OBS name.
+/// - Path-like inputs (including `:` drive/ADS forms) from `.Plugin` are
+///   confined to `plugin_file_roots` (never shared `folder_roots`), and from
+///   other restricted callers to `s.book.roots`.
+/// - Bare names resolve strictly inside the engine-chosen `s.cfg.obs_folder`
+///   (`basic/{scenes,profiles}`) with symlink confinement and bounded reads
+///   (matching Rust `roots.rs:970-978`), and `.Plugin` callers without a
+///   `recordings` grant are blocked from `hidden_recording_roots` on every
+///   collection, `basic.ini` and `service.json` path.
+/// (`obs_import` below retains the stricter `obs_path` root-grant gate for
+/// `library_import_obs` and `obs_discover`.)
+priv fn obs_require_root(root: str, resolved: str) fails { isocast.proto.RpcError } {
+    if !root.is_empty() && !isocast.library.is_within(resolved, [root.clone()]) {
+        fail isocast.proto.denied("path: symlink leaves the OBS settings folder")
+    }
+}
+
+priv fn obs_import_impl(s: Server, caller: isocast.proto.Caller, root: str, collection: str, profile: str, include_key: bool, allow_bare: bool) -> isocast.obs.ImportResult
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let ini = ""
+    let service = ""
+    if !profile.is_empty() {
+        let prof_is_path = obs_path_like(profile, ".ini")
+        if prof_is_path || !allow_bare {
+            let raw_prof = if prof_is_path { profile.clone() } else { "${s.cfg.obs_folder}/basic/profiles/$profile" }
+            let resolved = obs_resolve_path_for(s, caller, raw_prof, "profile")?
+            let (prof_dir, was_ini) = obs_strip_basic_ini(resolved)
+            let ini_path = if was_ini { resolved } else { obs_resolve_path_for(s, caller, "$prof_dir/basic.ini", "profile")? }
+            obs_require_root(root, ini_path)?
+            ini = obs_read_bounded_file(ini_path, "profile", OBS_INI_LIMIT)?
+            if (try std.sys.Fs.lstat("$prof_dir/service.json")).is_ok() {
+                let svc_path = obs_resolve_path_for(s, caller, "$prof_dir/service.json", "profile")?
+                if !isocast.library.is_within(svc_path, [prof_dir]) {
+                    fail isocast.proto.denied("profile: outside OBS profile folder")
+                }
+                obs_require_root(root, svc_path)?
+                service = obs_read_bounded_file(svc_path, "profile", OBS_INI_LIMIT)?
+            }
+        } else {
+            let prof_dir = obs_resolve_named_profile(s, caller, profile)?
+            let ini_path = std.sys.Fs.resolve("$prof_dir/basic.ini") ?? fail isocast.proto.invalid("profile: OBS file or folder not found")
+            if !isocast.library.is_within(ini_path, [prof_dir.clone()]) {
+                fail isocast.proto.denied("profile: outside OBS profile folder")
+            }
+            obs_require_root(root, ini_path)?
+            obs_check_plugin_hidden_rec(s, caller, ini_path, "profile")?
+            ini = obs_read_bounded_file(ini_path, "profile", OBS_INI_LIMIT)?
+            if (try std.sys.Fs.lstat("$prof_dir/service.json")).is_ok() {
+                let svc_path = std.sys.Fs.resolve("$prof_dir/service.json") ?? fail isocast.proto.invalid("profile: OBS file or folder not found")
+                if !isocast.library.is_within(svc_path, [prof_dir]) {
+                    fail isocast.proto.denied("profile: outside OBS profile folder")
+                }
+                obs_require_root(root, svc_path)?
+                obs_check_plugin_hidden_rec(s, caller, svc_path, "profile")?
+                service = obs_read_bounded_file(svc_path, "profile", OBS_INI_LIMIT)?
+            }
+        }
+    }
     defer std.text.zeroize(mut service)
     let opts = isocast.obs.Options { include_stream_key: include_key }
     if !profile.is_empty() {
@@ -55,83 +297,288 @@ priv fn obs_import(s: Server, caller: isocast.proto.Caller, collection: str, pro
         if !service.is_empty() { opts.service_json = .Some(std.bytes.of_str(service)) }
     }
     let data = if collection.is_empty() { "{\"sources\":[]}" } else {
-        let path = if has_separator(collection) { collection.clone() } else { "${s.cfg.obs_folder}/basic/scenes/$collection.json" }
-        obs_file(s, caller, path, 16777216)?
+        let col_is_path = obs_path_like(collection, ".json")
+        let col_path = if col_is_path || !allow_bare {
+            let raw_col = if col_is_path { collection.clone() } else { "${s.cfg.obs_folder}/basic/scenes/$collection.json" }
+            obs_resolve_path_for(s, caller, raw_col, "collection")?
+        } else {
+            let named = obs_resolve_named_collection(s, caller, collection)?
+            obs_check_plugin_hidden_rec(s, caller, named, "collection")?
+            named
+        }
+        obs_require_root(root, col_path)?
+        obs_read_bounded_file(col_path, "collection", OBS_COLLECTION_LIMIT)?
     }
     isocast.obs.import_collection(std.bytes.of_str(data), opts) catch { e => fail isocast.proto.invalid("OBS import: $e") }
 }
 
+priv fn obs_import_for(s: Server, caller: isocast.proto.Caller, collection: str, profile: str, include_key: bool) -> isocast.obs.ImportResult
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    obs_import_impl(s, caller, "", collection, profile, include_key, true)?
+}
+
+priv fn obs_file(s: Server, caller: isocast.proto.Caller, path: str, limit: u64) -> str needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    obs_file_in(s, caller, "", path, limit)?
+}
+
+priv fn obs_import_in(s: Server, caller: isocast.proto.Caller, root: str, collection: str, profile: str, include_key: bool) -> isocast.obs.ImportResult
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    obs_import_impl(s, caller, root, collection, profile, include_key, false)?
+}
+
+priv fn obs_import(s: Server, caller: isocast.proto.Caller, collection: str, profile: str, include_key: bool) -> isocast.obs.ImportResult
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    obs_import_impl(s, caller, "", collection, profile, include_key, false)?
+}
+
 priv fn ini_value(text: str, field: str) -> str {
-    for line in text.lines() {
-        if (try line.split_once("=")) is .Ok(pair) && pair.before.trim() == field { return pair.after.trim() }
+    let clean = text.strip_prefix("\u{feff}") ?? text
+    for line in clean.lines() {
+        if (try line.split_once("=")) is .Ok(pair) && pair.before.trim() == field { return pair.after.trim().clone() }
     }
     ""
 }
 
-priv fn discover_obs(s: Server, caller: isocast.proto.Caller, p: std.json.Value) -> std.json.Value needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
-    let raw = isocast.proto.text(p, "folder", s.cfg.obs_folder)
-    let path = if raw.starts_with("~/") { "${s.cfg.home}/${raw[2..raw.len()]}" } else { raw.clone() }
-    if !std.path.is_abs_in(std.path.host_flavor(), path) || isocast.library.has_traversal(path) { fail isocast.proto.invalid("folder: expected an absolute path without traversal") }
-    let found = std.sys.Fs.exists(path) ?? false
-    let folder = if found { obs_path(s, caller, path)? } else { path.clone() }
-    if caller is .Plugin { .. } {
-        let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("folder: plugin not enabled")
-        let allowed = plugin_file_roots(s, ext)
-        if !isocast.library.is_within(folder, allowed) || (ext.recordings.is_empty() && path_in_recording_roots(s, folder, hidden_recording_roots(s))) {
-            fail isocast.proto.denied("folder: outside allowed plugin folders")
+priv fn obs_setting(texts: [str], field: str) -> str {
+    for t in texts {
+        let v = ini_value(t, field)
+        if !v.is_empty() { return v }
+    }
+    ""
+}
+
+priv fn obs_encoder_label(id: str) -> str {
+    let lower = std.text.ascii_lower_str(id)
+    if lower.contains("prores") { "ProRes" }
+    else if lower.contains("hevc") || lower.contains("265") { "HEVC" }
+    else if lower.contains("av1") { "AV1" }
+    else if lower.contains("x264") { "x264" }
+    else if lower.contains("264") || lower.contains("avc") { "H.264" }
+    else { id.clone() }
+}
+
+priv fn obs_profile_summary(has_canvas: bool, cw: u64, ch: u64, ow: u64, oh: u64, has_fps: bool, fps: u64,
+    encoder: str, container: str, obs_service: str, video_kbps: u64) -> str {
+    let parts: Vec<str> = []
+    if has_canvas {
+        if ow > 0 && oh > 0 && (ow != cw || oh != ch) {
+            parts.push("$cw\u{00d7}$ch \u{2192} $ow\u{00d7}$oh")
+        } else {
+            parts.push("$cw\u{00d7}$ch")
         }
-    } else if !s.book.roots.allows(folder) { fail isocast.proto.denied("folder: outside shared folders") }
+    }
+    if has_fps && fps > 0 { parts.push("$fps fps") }
+    if !encoder.is_empty() { parts.push(obs_encoder_label(encoder)) }
+    if !container.is_empty() {
+        parts.push(match container {
+            "fragmented_mp4" => "MP4 (fragmented)",
+            "fragmented_mov" => "MOV (fragmented)",
+            "hybrid_mp4" => "MP4 (hybrid)",
+            _ => std.text.ascii_upper_str(container),
+        })
+    }
+    if !obs_service.is_empty() {
+        let label = if obs_service == "rtmp_custom" { "Custom server" } else { obs_service.clone() }
+        if video_kbps > 0 { parts.push("$label $video_kbps kb/s") } else { parts.push(label) }
+    }
+    std.text.join(parts, " \u{00b7} ")
+}
+
+priv struct ObsProfileMeta {
+    dir: str, name: str, path: str, has_canvas: bool, cw: u64, ch: u64,
+}
+
+priv fn obs_pick_profile(all: [ObsProfileMeta], cur_dir: str, cur_name: str, col_name: str, rw: u64, rh: u64) -> str {
+    for p in all {
+        if p.name == col_name || p.dir == col_name { return p.path.clone() }
+    }
+    let has_res = rw > 0 && rh > 0
+    for p in all {
+        let is_cur = (!cur_dir.is_empty() && p.dir == cur_dir) || (cur_dir.is_empty() && !cur_name.is_empty() && p.name == cur_name)
+        let fits = !has_res || (p.has_canvas && p.cw == rw && p.ch == rh)
+        if is_cur && fits { return p.path.clone() }
+    }
+    for p in all {
+        if !has_res || (p.has_canvas && p.cw == rw && p.ch == rh) { return p.path.clone() }
+    }
+    ""
+}
+
+priv fn obs_sort_rows(mut rows: Vec<std.json.Value>) {
+    rows.sort_by { a, b =>
+        let ac = isocast.proto.flag(a, "current", false)
+        let bc = isocast.proto.flag(b, "current", false)
+        if ac != bc { if ac { std.Ordering.Less } else { std.Ordering.Greater } }
+        else { isocast.proto.text(a, "name", "").cmp(isocast.proto.text(b, "name", "")) }
+    }
+}
+
+priv fn discover_obs(s: Server, caller: isocast.proto.Caller, p: std.json.Value) -> std.json.Value needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let given = isocast.proto.text(p, "folder", "").trim().clone()
+    let raw = if given.is_empty() { s.cfg.obs_folder.clone() } else { given }
+    if raw.is_empty() { fail isocast.proto.invalid("folder: isocastd can't find this user's home folder, so give OBS's settings folder") }
+    let path = validate_raw_local_path(s, raw, "folder")?
+    let local = caller is .LocalPerson { .. }
+    // For restricted callers, resolve and confine through authorize_input_path
+    // before calling stat so symlinks to outside targets cannot leak type/existence.
+    let folder = if !local {
+        if caller is .Plugin { .. } {
+            let ext = live_plugin(s, caller) ?? fail isocast.proto.denied("folder: plugin not enabled")
+            let allowed = plugin_file_roots(s, ext)
+            let resolved = authorize_input_path(s, path, allowed, "folder", "folder: outside allowed plugin folders")?
+            if ext.recordings.is_empty() && path_in_recording_roots(s, resolved, hidden_recording_roots(s)) {
+                fail isocast.proto.denied("folder: outside allowed plugin folders")
+            }
+            resolved
+        } else {
+            let roots: Vec<str> = [r.clone() for r in s.book.roots.get()]
+            authorize_input_path(s, path, roots, "folder", "folder: outside shared folders")?
+        }
+    } else {
+        path.clone()
+    }
+    let found = (try std.sys.Fs.stat(folder)) is .Ok(st) && st.kind is .Dir
+    if local && found { folder = obs_path(s, caller, folder)? }
     let cols: Vec<std.json.Value> = []
     let profiles: Vec<std.json.Value> = []
+    let metas: Vec<ObsProfileMeta> = []
     let errors: Vec<std.json.Value> = []
     if found {
-        let global = obs_file(s, caller, "$folder/global.ini", 1048576) ?? ""
-        let current = ini_value(global, "Profile")
-        let active = ini_value(global, "SceneCollection")
-        for kind in ["profiles", "scenes"] {
-            let dir = obs_path(s, caller, "$folder/basic/$kind") ?? continue
-            for item in mediaio.Storage.list_dir(dir) ?? [] {
-                if cols.len()+profiles.len()+errors.len() >= 512 { break }
-                let path = "$dir/${item.name}"
-                let collection = kind == "scenes"
-                if collection && (!(item.kind is .File) || !item.name.ends_with(".json")) { continue }
-                if !collection && !(item.kind is .Dir) { continue }
-                let result = try obs_import(s, caller, if collection { path.clone() } else { "" }, if collection { "" } else { path.clone() }, !collection)
-                let .Ok(report) = result else {
-                    errors.push(isocast.proto.object([("file", isocast.proto.string(path)), ("message", isocast.proto.string("Unreadable or invalid OBS document"))]))
+        let globals: Vec<str> = []
+        for ini_name in ["user.ini", "global.ini"] {
+            if (try obs_file_in(s, caller, folder, "$folder/$ini_name", 1048576)) is .Ok(txt) { globals.push(txt) }
+        }
+        let cur_prof_dir = obs_setting(globals, "ProfileDir")
+        let cur_prof_name = obs_setting(globals, "Profile")
+        let cur_col_file = obs_setting(globals, "SceneCollectionFile")
+        let cur_col_name = obs_setting(globals, "SceneCollection")
+        if (try obs_contained(s, caller, folder, "$folder/basic/profiles")) is .Ok(dir) {
+            let items = mediaio.Storage.list_dir(dir) ?? []
+            items.sort_by { a, b => a.name.cmp(b.name) }
+            for item in items {
+                if profiles.len() + errors.len() >= 512 { break }
+                let entry = "$dir/${item.name}"
+                let ini_path = "$entry/basic.ini"
+                if !(item.kind is .Dir) {
+                    let is_dir = (try std.sys.Fs.stat(entry)) is .Ok(st) && st.kind is .Dir
+                    if !is_dir { continue }
+                }
+                if (try obs_contained(s, caller, folder, entry)) is .Err(e) {
+                    if e.code == isocast.proto.NOT_PERMITTED {
+                        errors.push(isocast.proto.object([("file", isocast.proto.string(ini_path)), ("message", isocast.proto.string("couldn't read the profile: ${e.message}"))]))
+                    }
                     continue
                 }
-                if collection {
-                    cols.push(isocast.proto.object([("name", isocast.proto.string(report.name)), ("file", isocast.proto.string(path)), ("current", isocast.proto.value(report.name == active)),
-                        ("sources", isocast.proto.value(report.sources_imported)), ("scenes", isocast.proto.value(report.scenes_imported)),
-                        ("profile", if current.is_empty() { .Null } else { isocast.proto.string(current) })]))
-                } else {
-                    let doc = isocast.proto.parse_json(report.setup_json)?
-                    let canvas = isocast.proto.get(doc, "canvas")
-                    let ini = obs_file(s, caller, "$path/basic.ini", 1048576) ?? ""
-                    let name = ini_value(ini, "Name")
-                    if name.is_empty() { name = item.name.clone() }
-                    let video = isocast.proto.get(isocast.proto.get(doc, "recording"), "program")
-                    let row = isocast.proto.object([("name", isocast.proto.string(name)), ("current", isocast.proto.value(name == current)), ("path", isocast.proto.string(path)),
-                        ("canvas", isocast.proto.array([isocast.proto.get(canvas, "width"), isocast.proto.get(canvas, "height")])), ("fps", isocast.proto.get(canvas, "fps")),
-                        ("summary", isocast.proto.string("OBS profile: $name")), ("container", isocast.proto.get(isocast.proto.get(doc, "recording"), "container"))])
-                    if !isocast.proto.get(video, "width").is_null() { row = assigned(row, "output", isocast.proto.array([isocast.proto.get(video, "width"), isocast.proto.get(video, "height")])) }
-                    let has_key = false
-                    if report.stream_key.take() is .Some(bytes) {
-                        has_key = !bytes.is_empty()
-                        bytes.zeroize()
-                    }
-                    let st = isocast.proto.get(doc, "stream")
-                    if isocast.proto.get(st, "service").is_str() {
-                        let service = isocast.proto.get(st, "service")
-                        row = assigned(row, "stream", isocast.proto.object([("obs_service", service.clone()), ("service", service),
-                            ("video_kbps", isocast.proto.get(st, "video_bitrate_kbps")), ("server", isocast.proto.get(st, "server")),
-                            ("key_in_file", isocast.proto.value(has_key))]))
-                    }
-                    profiles.push(row)
+                let result = try obs_import_in(s, caller, folder, "", ini_path, true)
+                let .Ok(report) = result else {
+                    let why = if result is .Err(e) { e.message.clone() } else { "unreadable or invalid OBS profile" }
+                    errors.push(isocast.proto.object([("file", isocast.proto.string(ini_path)), ("message", isocast.proto.string("couldn't read the profile: $why"))]))
+                    continue
                 }
+                let doc = isocast.proto.parse_json(report.setup_json)?
+                let canvas = isocast.proto.get(doc, "canvas")
+                let cw = isocast.proto.number(canvas, "width", 0)
+                let ch = isocast.proto.number(canvas, "height", 0)
+                let fps = isocast.proto.number(canvas, "fps", 0)
+                let rec = isocast.proto.get(doc, "recording")
+                let video = isocast.proto.get(rec, "program")
+                let ow = isocast.proto.number(video, "width", 0)
+                let oh = isocast.proto.number(video, "height", 0)
+                let name = if report.profile_name.is_empty() { item.name.clone() } else { report.profile_name.clone() }
+                let is_cur = if !cur_prof_dir.is_empty() { item.name == cur_prof_dir } else { !cur_prof_name.is_empty() && name == cur_prof_name }
+                let has_key = false
+                if report.stream_key.take() is .Some(bytes) {
+                    has_key = !bytes.is_empty()
+                    bytes.zeroize()
+                }
+                let st = isocast.proto.get(doc, "stream")
+                let svc_val = isocast.proto.get(st, "service")
+                let vkbps = isocast.proto.number(st, "video_bitrate_kbps", 0)
+                let obs_svc = if svc_val.is_str() {
+                    if report.obs_service.is_empty() { svc_val.as_str() ?? "" } else { report.obs_service.clone() }
+                } else { "" }
+                let summary = obs_profile_summary(report.has_canvas, cw, ch, ow, oh, report.has_fps, fps,
+                    report.obs_encoder, report.obs_container, obs_svc, vkbps)
+                let row = std.json.object()
+                row.push("name", isocast.proto.string(name))
+                row.push("path", isocast.proto.string(ini_path))
+                row.push("current", isocast.proto.value(is_cur))
+                if report.has_canvas {
+                    row.push("canvas", isocast.proto.array([isocast.proto.value(cw), isocast.proto.value(ch)]))
+                }
+                if ow > 0 && oh > 0 && (!report.has_canvas || ow != cw || oh != ch) {
+                    row.push("output", isocast.proto.array([isocast.proto.value(ow), isocast.proto.value(oh)]))
+                }
+                if report.has_fps { row.push("fps", isocast.proto.value(fps)) }
+                if !report.obs_encoder.is_empty() { row.push("encoder", isocast.proto.string(report.obs_encoder)) }
+                if !report.obs_container.is_empty() { row.push("container", isocast.proto.string(report.obs_container)) }
+                let rec_folder = isocast.proto.text(rec, "folder", "")
+                if !rec_folder.is_empty() { row.push("recording_folder", isocast.proto.string(rec_folder)) }
+                if svc_val.is_str() {
+                    let srow = std.json.object()
+                    srow.push("service", svc_val)
+                    srow.push("obs_service", isocast.proto.string(obs_svc))
+                    let srv = isocast.proto.get(st, "server")
+                    if srv.is_str() && !(srv.as_str() ?? "").is_empty() { srow.push("server", srv) }
+                    if vkbps > 0 { srow.push("video_kbps", isocast.proto.value(vkbps)) }
+                    srow.push("key_in_file", isocast.proto.value(has_key))
+                    row.push("stream", srow.finish())
+                }
+                row.push("summary", isocast.proto.string(summary))
+                profiles.push(row.finish())
+                metas.push(ObsProfileMeta { dir: item.name.clone(), name, path: ini_path, has_canvas: report.has_canvas, cw, ch })
             }
         }
+        obs_sort_rows(mut profiles)
+        if (try obs_contained(s, caller, folder, "$folder/basic/scenes")) is .Ok(dir) {
+            let items = mediaio.Storage.list_dir(dir) ?? []
+            items.sort_by { a, b => a.name.cmp(b.name) }
+            for item in items {
+                if cols.len() + profiles.len() + errors.len() >= 512 { break }
+                if !item.name.ends_with(".json") { continue }
+                let file = "$dir/${item.name}"
+                let text = match try obs_file_in(s, caller, folder, file, 16777216) {
+                    .Ok(t) => t,
+                    .Err(e) => {
+                        errors.push(isocast.proto.object([("file", isocast.proto.string(file)), ("message", isocast.proto.string("couldn't read the scene collection: ${e.message}"))]))
+                        continue
+                    },
+                }
+                let parsed = std.json.Value.parse(text) ?? {
+                    errors.push(isocast.proto.object([("file", isocast.proto.string(file)), ("message", isocast.proto.string("not a scene collection (not valid JSON)"))]))
+                    continue
+                }
+                let raw_srcs = isocast.proto.get(parsed, "sources")
+                if !raw_srcs.is_array() {
+                    errors.push(isocast.proto.object([("file", isocast.proto.string(file)), ("message", isocast.proto.string("not a scene collection (no `sources` list)"))]))
+                    continue
+                }
+                let stem = item.name[0..item.name.len()-5].clone()
+                let raw_name = isocast.proto.text(parsed, "name", "")
+                let name = if raw_name.is_empty() { stem.clone() } else { raw_name }
+                let scene_count = 0u64
+                let source_count = 0u64
+                for src in isocast.proto.items(raw_srcs) {
+                    let k = isocast.proto.text(src, "id", "")
+                    if k == "scene" { scene_count += 1 }
+                    else if k != "group" { source_count += 1 }
+                }
+                let res = isocast.proto.get(parsed, "resolution")
+                let rw = isocast.proto.number(res, "x", 0)
+                let rh = isocast.proto.number(res, "y", 0)
+                let paired = obs_pick_profile(metas, cur_prof_dir, cur_prof_name, name, rw, rh)
+                let is_cur = if !cur_col_file.is_empty() { stem == cur_col_file } else { !cur_col_name.is_empty() && name == cur_col_name }
+                let row = std.json.object()
+                row.push("name", isocast.proto.string(name))
+                row.push("file", isocast.proto.string(file))
+                row.push("scenes", isocast.proto.value(scene_count))
+                row.push("sources", isocast.proto.value(source_count))
+                row.push("current", isocast.proto.value(is_cur))
+                if !paired.is_empty() { row.push("profile", isocast.proto.string(paired)) }
+                cols.push(row.finish())
+            }
+        }
+        obs_sort_rows(mut cols)
     }
     isocast.proto.object([("folder", isocast.proto.string(folder)), ("found", isocast.proto.value(found)), ("collections", isocast.proto.array(cols)), ("profiles", isocast.proto.array(profiles)), ("errors", isocast.proto.array(errors))])
 }
@@ -271,6 +718,17 @@ priv fn normalize_import_recording_folder(s: Server, caller: isocast.proto.Calle
     out
 }
 
+priv fn obs_free_name(lib: isocast.library.Library, kind: isocast.library.Kind, base: str) -> str {
+    let existing = lib.list(kind)
+    let stem = if base.trim().is_empty() { "OBS" } else { base.trim().clone() }
+    if !(existing.any { e => std.text.eq_ignore_ascii_case(e.name, stem) }) { return stem }
+    for n in 2u64..1000 {
+        let cand = "$stem $n"
+        if !(existing.any { e => std.text.eq_ignore_ascii_case(e.name, cand) }) { return cand }
+    }
+    stem
+}
+
 priv fn inactive_caller(caller: isocast.proto.Caller) -> isocast.proto.Caller {
     let limits = isocast.proto.install_limits(caller)
     limits.hidden = []
@@ -285,7 +743,7 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
     let collection = isocast.proto.get(p, "collection")
     let profile = isocast.proto.get(p, "profile")
     let activate = isocast.proto.flag(p, "switch", false)
-    if activate && live_output(s) { fail wrong_state("switch: stop active outputs first") }
+    if activate && output_busy(s) { fail wrong_state("switch: stop active outputs first") }
     let name = isocast.proto.text(p, "name", "")
     let notes: Vec<str> = []
     let skipped: Vec<std.json.Value> = []
@@ -298,26 +756,35 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
         let report = obs_import(s, caller, col, prof, isocast.proto.flag(p, "stream_key", false))?
         if report.stream_key.take() is .Some(bytes) { key = move bytes }
         let doc = isocast.proto.parse_json(report.setup_json)?
-        if caller is .LocalPerson { .. } { doc = local_clips(.Null, doc, s.cfg, s.book.roots.get()) }
+        if caller is .LocalPerson { .. } {
+            doc = onboard_expand_folder(local_clips(.Null, doc, s.cfg, s.book.roots.get()), s.cfg)
+        }
         if !isocast.proto.get(isocast.proto.get(doc, "stream"), "service").is_str() { doc = assigned(doc, "stream", .Null) }
         for warning in report.warnings { notes.push(scrub(s, warning.message)) }
         for row in report.skipped { skipped.push(isocast.proto.object([("kind", isocast.proto.string(row.obs_type)), ("obs", isocast.proto.string(row.id)), ("reason", isocast.proto.string(row.reason))])) }
         if !col.is_empty() {
-            collection = library_part(doc, false)
+            // part(_, false) keeps recording.program.audio in the collection.
+            collection = part(doc, false)
             let size = edit_fields(isocast.proto.get(collection, "canvas"), p, ["width", "height"], [])?
             collection = assigned(collection, "canvas", size)
             collection = skip_overlimit_obs_scenes(collection, mut notes, mut skipped)
+        } else {
+            collection = .Null
         }
         if !prof.is_empty() {
             let recording = isocast.proto.get(doc, "recording")
             let container = isocast.proto.text(recording, "container", "mov")
-            if container == "mov" || container == "mp4" {
+            if container == "mov" || container == "mp4" || container == "mkv" {
                 let encoder = isocast.proto.object([("container", isocast.proto.string(container))])
-                let program = isocast.proto.object([("encoder", encoder)])
+                let program = isocast.proto.object([("enabled", isocast.proto.value(true)), ("encoder", encoder)])
                 doc = isocast.proto.merge_patch(doc, isocast.proto.object([("recording", isocast.proto.object([("container", .Null), ("program", program)]))]))
             }
-            let base = if prof.ends_with("/basic.ini") { prof[0..prof.len()-10].clone() } else { prof.clone() }
-            profile = assigned(library_part(doc, true), "name", isocast.proto.string(std.path.file_name_in(std.path.host_flavor(), base) ?? "OBS profile"))
+            let base = obs_strip_basic_ini(prof).0
+            let pname = if !report.profile_name.is_empty() { report.profile_name.clone() }
+                else { std.path.file_name_in(std.path.host_flavor(), base) ?? "OBS profile" }
+            profile = assigned(part(doc, true), "name", isocast.proto.string(pname))
+        } else {
+            profile = .Null
         }
     } else if !whole.is_null() {
         if !collection.is_null() || !profile.is_null() { fail isocast.proto.invalid("setup: omit collection and profile") }
@@ -332,7 +799,7 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
         fail isocast.proto.invalid("profile.sources: supply sources in the collection only")
     }
     let lib = s.book.lib.clone()
-    lib.set_locked(live_output(s))
+    lib.set_locked(output_busy(s))
     let dir = s.book.dir
     let entries = std.json.object()
     let merged = s.ctl.setup.raw.clone()
@@ -342,6 +809,7 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
         isocast.proto.authorize_data_bindings(authority, .Null, whole)?
     }
     let collection_id = ""
+    let profile_id = ""
     let writes: Vec<(str, str)> = []
     for kind in [isocast.library.Kind.Collection, isocast.library.Kind.Profile] {
         let scene = kind == .Collection
@@ -366,18 +834,27 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
             fail isocast.proto.denied("collection: stream settings belong to the profile")
         }
         isocast.proto.authorize_streams(authority, s.ctl.setup, incoming, true)?
-        if !name.is_empty() { doc = assigned(doc, "name", isocast.proto.string(name)) }
+        if !name.is_empty() {
+            doc = assigned(doc, "name", isocast.proto.string(name))
+        } else if obs {
+            let want = isocast.proto.text(doc, "name", if scene { "Imported from OBS" } else { "OBS profile" })
+            doc = assigned(doc, "name", isocast.proto.string(obs_free_name(lib, kind, want)))
+        }
         let id = lib.import_json(kind, doc.encode(), activate) catch { e => fail library_error(e) }
         if activate && scene { check_listener_collection(s, id)? }
         let label = if scene { "collection" } else { "profile" }
         let path = if scene { "$dir/collections/$id.toml" } else { "$dir/profiles/$id.json" }
         let value = isocast.proto.merge_patch(doc, isocast.proto.object([("kind", .Null), ("id", .Null)]))
         if scene {
+            if !(caller is .LocalPerson { .. }) {
+                isocast.proto.check_imported_hotkeys(isocast.proto.get(s.ctl.setup.raw, "hotkeys"), isocast.proto.get(value, "hotkeys"), false)?
+            } else {
+                check_stable_hotkeys(.Null, isocast.proto.get(value, "hotkeys"))?
+            }
             // Do not inherit a previous collection's arrangements or sources.
             collection_id = id.clone()
-            for k in ["vertical", "canvases", "sources", "scenes", "transition_presets"] {
-                merged = assigned(merged, k, .Null)
-            }
+            merged = prefs_clear_collection_fields(merged)
+            merged = assigned(merged, "recording", isocast.proto.get(part(merged, true), "recording"))
             merged = isocast.proto.merge_patch(assigned(merged, "active_scene", .Null), value)
             merged = assigned(merged, "preview_scene", isocast.proto.get(value, "preview_scene"))
             if profile.is_null() {
@@ -394,8 +871,11 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
                 isocast.proto.authorize_change(col_check, s.ctl.setup, isocast.proto.from_setup(col_target)?)?
             }
         } else {
-            if obs && !(caller is .LocalPerson { .. }) {
-                isocast.proto.check_cover_on_preserved(isocast.proto.get(s.ctl.setup.raw, "hotkeys"), isocast.proto.get(value, "hotkeys"))?
+            profile_id = id.clone()
+            if !(caller is .LocalPerson { .. }) {
+                isocast.proto.check_imported_hotkeys(isocast.proto.get(s.ctl.setup.raw, "hotkeys"), isocast.proto.get(value, "hotkeys"), true)?
+            } else {
+                check_stable_hotkeys(.Null, isocast.proto.get(value, "hotkeys"))?
             }
             if !isocast.proto.get(value, "stream").is_null() || !whole.is_null() { merged = assigned(merged, "stream", .Null) }
             merged = isocast.proto.merge_patch(merged, assigned(value, "name", .Null))
@@ -425,7 +905,16 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
         isocast.proto.authorize_change(inactive_caller(authority), s.ctl.setup, next)?
     }
     check_sources(mut s, caller, merged, false)?
-    if activate { let _ = isocast.control.apply_document(mut s.ctl, mut out, authority, merged, true)? }
+    if activate {
+        let _ = apply_switch_doc(mut s, mut out, authority, merged, true, false)?
+        let prev_prof_id = current(s.book.lib, .Profile)
+        let prev_prof_name = if (try s.book.lib.get(.Profile, prev_prof_id)) is .Ok(e) { e.name.clone() } else { prev_prof_id.clone() }
+        if !collection.is_null() {
+            prefs_preserve_outgoing(dir, .Collection, s.book.collection, s.ctl.setup.raw, prev_prof_id, prev_prof_name)?
+        } else if !profile.is_null() {
+            prefs_preserve_outgoing(dir, .Profile, prev_prof_id, s.ctl.setup.raw, prev_prof_id, prev_prof_name)?
+        }
+    }
     for pair in writes { atomic(pair.0, pair.1) ?? fail wrong_state("library: document write failed") }
     if !key.is_empty() {
         let secret = secrets.Secret.new(key)
@@ -455,7 +944,14 @@ priv fn import_documents(mut s: Server, mut out: isocast.control.Outcome, caller
     s.book.lib = lib
     s.book.collection = next_col
     for note in commit_collection_switch(mut s, caller, prev_col, s.book.collection.clone())? { notes.push(note.clone()) }
-    if activate { let _ = isocast.control.apply_document(mut s.ctl, mut out, authority, merged, false)? }
+    if activate { let _ = apply_switch_doc(mut s, mut out, authority, merged, false, false)? }
+    if !collection_id.is_empty() && !profile_id.is_empty() {
+        emit_library_changed(s, mut out, "imported", .None, .None)
+    } else if !collection_id.is_empty() {
+        emit_library_changed(s, mut out, "imported", .Some("collection"), .Some(collection_id))
+    } else if !profile_id.is_empty() {
+        emit_library_changed(s, mut out, "imported", .Some("profile"), .Some(profile_id))
+    }
     entries.push("current_collection", isocast.proto.string(s.book.collection))
     entries.push("current_profile", isocast.proto.string(current(s.book.lib, .Profile)))
     entries.push("notes", isocast.proto.value(notes))
@@ -597,5 +1093,133 @@ test "obs_file enforces regular file and size bound on one opened descriptor" {
         }
         assert (try obs_file(s, person, big_file, 1024)) is .Err(e) && e.code == isocast.proto.INVALID_PARAMS &&
             e.message.contains("up to 1024 bytes")
+    }
+}
+
+test "import_obs confines plugin paths, rejects bad bare names, bounds and confines scans, and checks hidden recording roots" {
+    for bad in ["", ".", "..", "CON", "nul.txt", "LPT9", "com1", "a\u{0}b", "a\nb", "trail.", "trail ", "a/b", "a\\b", "D:foo"] {
+        assert (try obs_valid_bare_name(bad, "collection")).is_err()
+    }
+    assert (try obs_valid_bare_name("Main Show", "collection")).is_ok()
+    assert obs_strip_basic_ini("/a/b/BASIC.INI") == ("/a/b", true)
+    assert obs_strip_basic_ini("C:\\obs\\p\\basic.ini") == ("C:\\obs\\p", true)
+    assert obs_strip_basic_ini("/a/b/prof") == ("/a/b/prof", false)
+
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, mediaio.Sim, Host.Disabled } {
+        let d = std.r#test.TempDir.with_prefix("isocast-obs-b4")?
+        defer d.close()?
+        let base = std.sys.Fs.resolve(d.path())?
+        let os_name = if std.os.target() is .MacOs { "macos" } else { "linux" }
+        let shared = "$base/shared"
+        let outside = "$base/outside"
+        let plugins = "$base/plugins"
+        let pdata = "$plugins/imp/data"
+        let pcode = "$plugins/imp/code"
+        let obs = "$base/obs"
+        let rec = "$pdata/prof/rec"
+        for dir in [shared.clone(), outside.clone(), pdata.clone(), pcode.clone(),
+            "$obs/basic/scenes", "$obs/basic/profiles/Good", "$obs/basic/profiles/LinkIni", rec.clone()] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        let col_json = r#"{"name":"Show","sources":[]}"#
+        std.sys.write_text("$shared/s.json", col_json)?
+        std.sys.write_text("$pdata/own.json", col_json)?
+        std.sys.write_text("$outside/secret.ini", "[General]\nName=SecretName\n")?
+        std.sys.write_text("$obs/basic/scenes/Show.json", col_json)?
+        std.sys.write_text("$obs/basic/profiles/Good/basic.ini", "[General]\nName=Good\n[Video]\nBaseCX=1280\nBaseCY=720\nFPSCommon=30\n")?
+        std.sys.Fs.symlink("$outside/secret.ini", "$obs/basic/profiles/LinkIni/basic.ini")?
+        std.sys.write_text("$pdata/prof/basic.ini", "[General]\nName=P\n[Video]\nBaseCX=1280\nBaseCY=720\nFPSCommon=30\n")?
+        std.sys.write_text("$rec/service.json", r#"{"type":"rtmp_common","settings":{"service":"Twitch","server":"auto"}}"#)?
+        std.sys.Fs.symlink("$rec/service.json", "$pdata/prof/service.json")?
+
+        let cfg = Settings { os: os_name, home: base.clone(), obs_folder: obs.clone(), ring_transport: "", ring_service: "",
+            service: "", plugins, file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "$base/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup("{\"version\":1,\"name\":\"S\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"recording\":{\"folder\":\"$rec\",\"program\":{\"encoder\":{\"codec\":\"h264\"}}},\"sources\":[],\"scenes\":[]}")?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        defer s.key.wipe()
+        s.book.roots.set([shared.clone()])?
+        note_recording_root_for(mut s, rec, true)
+        let m = isocast.library.PluginManifest.parse(r#"{"id":"imp","name":"Imp","version":"1.0.0","api":1,"permissions":{"methods":["import_obs"]}}"#)?
+        s.extensions.push(Extension { manifest: m, recordings: "", filters: [], enabled: true })
+        let plugin = isocast.proto.Caller.Plugin { id: "imp", scopes: ["import_obs"] }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "c" }
+
+        // Plugin cannot read shared folder_roots, CAN read its own data folder.
+        assert (try obs_import_for(s, plugin, "$shared/s.json", "", false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        assert (try obs_import_for(s, plugin, "$pdata/own.json", "", false)).is_ok()
+        // MCP can read shared folder_roots, cannot read plugin data folder.
+        assert (try obs_import_for(s, mcp, "$shared/s.json", "", false)).is_ok()
+        assert (try obs_import_for(s, mcp, "$pdata/own.json", "", false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        // Symlinked service.json into nested hidden recording root is refused for plugin without recordings.
+        assert (try obs_import_for(s, plugin, "$pdata/own.json", "$pdata/prof", false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        // Symlinked basic.ini outside profile dir is refused on direct lookup.
+        assert (try obs_import_for(s, mcp, "Show", "LinkIni", false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        // Bare-name OBS folder overlapping a hidden recording root is refused for plugin without recordings.
+        note_recording_root_for(mut s, "$obs/basic/profiles/Good", true)
+        assert (try obs_import_for(s, plugin, "Show", "Good", false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        // Symlinked basic/scenes escaping obs_folder is refused.
+        let obs2 = "$base/obs2"
+        std.sys.Fs.make_dir_all("$obs2/basic")?
+        std.sys.Fs.symlink(outside, "$obs2/basic/scenes")?
+        s.cfg.obs_folder = obs2
+        assert (try obs_import_for(s, mcp, "Show", "", false)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+    }
+}
+
+test "obs_discover and library_import_obs allow LocalPerson with empty roots, block restricted callers, pair profile path and keep audio" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "/home/u/.config/obs-studio", ring_transport: "", ring_service: "",
+            service: "", plugins: "/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "/book/setup.json",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let s = Server { local: 1, book, cfg: cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(default_setup(cfg)?) }
+        for d in ["/book/collections", "/book/profiles", "/home/u/.config/obs-studio/basic/profiles/Main_Dir",
+                  "/home/u/.config/obs-studio/basic/scenes"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/home/u/.config/obs-studio/user.ini", "[Basic]\nProfileDir=Main_Dir\nSceneCollectionFile=My_Stream\n")?
+        std.sys.write_text("/home/u/.config/obs-studio/basic/profiles/Main_Dir/basic.ini",
+            "[General]\nName=Main\n[Video]\nBaseCX=1920\nBaseCY=1080\nFPSCommon=60\n[SimpleOutput]\nRecFormat2=mkv\nRecEncoder=obs_x264\nFilePath=~/Videos/OBS\n")?
+        atomic("/home/u/.config/obs-studio/basic/profiles/Main_Dir/basic.ini", "x")?
+        let col_json = r#"{"name":"My Stream!","sources":[{"name":"Mic","id":"pulse_input_capture"},{"name":"Desk","id":"pulse_output_capture"},{"name":"Live","id":"scene","settings":{"items":[]}}]}"#
+        std.sys.write_text("/home/u/.config/obs-studio/basic/scenes/My_Stream.json", col_json)?
+        atomic("/home/u/.config/obs-studio/basic/scenes/My_Stream.json", col_json)?
+        let person = isocast.proto.Caller.LocalPerson { by: "app" }
+        // Restricted callers are denied when shared-folder roots are empty.
+        for caller in [isocast.proto.Caller.LocalMcp { client: "c" },
+                       isocast.proto.Caller.RemotePeer { id: "1", name: "p", can_apply: true },
+                       isocast.proto.Caller.ObsWebsocket { id: "2" }] {
+            assert (try discover_obs(s, caller, .Null)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+            assert (try obs_path(s, caller, "/home/u/.config/obs-studio/basic/scenes/My_Stream.json")) is .Err(e2) && e2.code == isocast.proto.NOT_PERMITTED
+        }
+        // LocalPerson succeeds with empty roots.
+        let found = discover_obs(s, person, .Null)?
+        assert isocast.proto.flag(found, "found", false)
+        let cols = isocast.proto.items(isocast.proto.get(found, "collections"))
+        let profs = isocast.proto.items(isocast.proto.get(found, "profiles"))
+        assert cols.len() == 1 && profs.len() == 1
+        let cfile = isocast.proto.text(cols[0], "file", "")
+        let cprof = isocast.proto.text(cols[0], "profile", "")
+        assert isocast.proto.text(cols[0], "name", "") == "My Stream!" && isocast.proto.flag(cols[0], "current", false)
+        assert cprof == isocast.proto.text(profs[0], "path", "") && cprof.ends_with("/Main_Dir/basic.ini")
+        assert isocast.proto.flag(profs[0], "current", false)
+        // Importing collection + profile preserves program.audio, mkv container and expanded folder.
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let params = isocast.proto.object([("collection", isocast.proto.string(cfile)), ("profile", isocast.proto.string(cprof)), ("switch", isocast.proto.value(true))])
+        let r1 = try import_documents(mut s, mut out, person, params, true)
+        if r1 is .Err(e) { std.r#test.assert_msg(false, "r1: ${e.code} ${e.message}") }
+        let prog = isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "recording"), "program")
+        assert isocast.proto.strings(isocast.proto.get(prog, "audio")) == ["mic", "desk"]
+        assert s.ctl.setup.recording.container == "mkv"
+        assert s.ctl.setup.recording.folder == "/home/u/Videos/OBS"
+        // Importing collection alone (no profile) also preserves program.audio and disambiguates duplicate names.
+        let only = isocast.proto.object([("collection", isocast.proto.string(cfile)), ("switch", isocast.proto.value(true))])
+        let r2 = try import_documents(mut s, mut out, person, only, true)
+        if r2 is .Err(e) { std.r#test.assert_msg(false, "r2: ${e.code} ${e.message}") }
+        let prog2 = isocast.proto.get(isocast.proto.get(s.ctl.setup.raw, "recording"), "program")
+        assert isocast.proto.strings(isocast.proto.get(prog2, "audio")) == ["mic", "desk"]
     }
 }

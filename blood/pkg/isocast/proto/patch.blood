@@ -3,22 +3,96 @@ namespace isocast.proto
 /// Convert a typed wire record to a DOM subtree for composing envelopes.
 pub fn value<T: std.Json>(v: T) -> std.json.Value { std.json.Value.parse(std.json.encode(v)) ?? .Null }
 
-priv fn identity(path: str) -> str {
-    match path {
-        "sources" | "scenes" | "canvases" | "destinations" => "id",
-        "items" => "source",
-        _ => "",
+/// What identifies a scene item in `items` or `children`: its `id`, else its
+/// `source`, else its `scene` (empty when anonymous). Matches Rust's `item_key`
+/// for scene items; `filters` and `audio_filters` remain unkeyed.
+pub fn item_key(row: std.json.Value) -> str {
+    let id = text(row, "id", "")
+    if !id.is_empty() { return id }
+    let src = text(row, "source", "")
+    if !src.is_empty() { return src }
+    text(row, "scene", "")
+}
+
+priv fn is_keyed_field(field: str) -> bool {
+    field is "sources" | "scenes" | "canvases" | "destinations" | "items" | "children"
+}
+
+priv fn is_item_list(field: str) -> bool { field is "items" | "children" }
+
+priv fn row_key(field: str, row: std.json.Value) -> str {
+    if is_item_list(field) { item_key(row) }
+    else if is_keyed_field(field) { text(row, "id", "") }
+    else { "" }
+}
+
+/// True when every row has a non-empty, distinct key.
+priv fn uniquely_keyed(field: str, rows: [std.json.Value]) -> bool {
+    let seen: Vec<str> = []
+    for row in rows {
+        let k = row_key(field, row)
+        if k.is_empty() || seen.contains(k) { return false }
+        seen.push(k)
     }
+    true
+}
+
+/// True when every scene item in `rows` has a non-empty `item_key` (duplicates allowed,
+/// matching Rust's `change.rs::keyed`).
+priv fn all_keyed(rows: [std.json.Value]) -> bool {
+    rows.all { row => !item_key(row).is_empty() }
+}
+
+/// Strips `null` object members recursively, and drops literal `remove: true`
+/// tombstones inside `items` and `children` arrays so one is never stored.
+priv fn strip_nulls(v: std.json.Value, in_items: bool) -> std.json.Value {
+    if v is .Object { keys, values } {
+        let out = std.json.object()
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let val = values.get(i)
+            if !val.is_null() { out.push(k, strip_nulls(val, is_item_list(k))) }
+        }
+        return out.finish()
+    }
+    if v.is_array() {
+        let out: Vec<std.json.Value> = []
+        for x in items(v) {
+            if in_items && flag(x, "remove", false) { continue }
+            out.push(strip_nulls(x, false))
+        }
+        return array(out)
+    }
+    v.clone()
 }
 
 priv fn combine(base: std.json.Value, patch: std.json.Value, field: str, keyed: bool) -> std.json.Value {
-    let key = identity(field)
-    if keyed && !key.is_empty() && patch.is_array() && patch.len() > 0 {
+    if keyed && is_keyed_field(field) && patch.is_array() && patch.len() > 0 {
         let rows = items(base)
-        for change in items(patch) {
-            let id = text(change, key, "")
+        let changes = items(patch)
+        if is_item_list(field) {
+            if !base.is_array() || !all_keyed(changes) || (!rows.is_empty() && !all_keyed(rows)) {
+                return strip_nulls(patch, true)
+            }
+            for change in changes {
+                let id = item_key(change)
+                let remove = flag(change, "remove", false)
+                if (rows.find_index { row => item_key(row) == id }) is .Some(i) {
+                    if remove { let _ = rows.remove(i) ?? .Null }
+                    else {
+                        let next = combine(rows[i], change, "", true)
+                        rows[i] = next
+                    }
+                } else if !remove {
+                    rows.push(strip_nulls(change, false))
+                }
+            }
+            return array(rows)
+        }
+        for change in changes {
+            let id = text(change, "id", "")
             if id.is_empty() { return patch.clone() }
-            if (rows.find_index { row => text(row, key, "") == id }) is .Some(i) {
+            if (rows.find_index { row => text(row, "id", "") == id }) is .Some(i) {
                 if flag(change, "remove", false) { let _ = rows.remove(i) ?? .Null }
                 else {
                     let next = combine(rows[i], change, "", true)
@@ -47,8 +121,13 @@ priv fn combine(base: std.json.Value, patch: std.json.Value, field: str, keyed: 
 /// Unmodified RFC 7386: null removes a member; arrays replace wholesale.
 pub fn merge_patch(base: std.json.Value, patch: std.json.Value) -> std.json.Value { combine(base, patch, "", false) }
 
-/// The Isocast patch dialect additionally addresses scenes/sources by id and
-/// scene items by source. Empty arrays explicitly clear the collection.
+/// The Isocast patch dialect additionally addresses sources, scenes, canvases
+/// and destinations by `id`, and scene `items` and `children` by `item_key`
+/// (`id`, else `source`, else `scene`). Matching Rust's `merge_patch`, when
+/// `base` is an array and every entry of both lists is keyed, entries merge by
+/// first matching key (even with duplicates); otherwise the list replaces
+/// wholesale with `null` members and `remove: true` entries dropped. Empty
+/// arrays explicitly clear the list.
 pub fn setup_patch(base: std.json.Value, patch: std.json.Value) -> std.json.Value { combine(base, patch, "", true) }
 
 @derive(std.Json)
@@ -71,16 +150,15 @@ priv fn changed(mut out: Vec<Difference>, path: str, field: str, a: std.json.Val
         }
         return
     }
-    if !identity(field).is_empty() && a.is_array() && b.is_array() && a.len() == b.len() {
+    if is_keyed_field(field) && a.is_array() && b.is_array() && a.len() == b.len() {
         let left = items(a)
         let right = items(b)
-        let same = for i in 0..left.len() {
-            let id = text(left[i], identity(field), "")
-            if id.is_empty() || id != text(right[i], identity(field), "") { break false }
-        } else { true }
+        let same = uniquely_keyed(field, left) && (for i in 0..left.len() {
+            if row_key(field, left[i]) != row_key(field, right[i]) { break false }
+        } else { true })
         if same {
             for i in 0..left.len() {
-                let id = text(left[i], identity(field), "")
+                let id = row_key(field, left[i])
                 changed(mut out, "$path[$id]", "", left[i], right[i])
             }
             return
@@ -94,4 +172,55 @@ pub fn diff(a: Setup, b: Setup) -> Vec<Difference> {
     let changes: Vec<Difference> = []
     changed(mut changes, "", "", a.raw, b.raw)
     changes
+}
+
+test "setup_patch keys items and children by id, source or scene and replaces ambiguous lists whole" {
+    let base = parse_json(r#"{"scenes":[{"id":"s","items":[{"source":"cam","rect":{"x":1}},{"scene":"sub","rect":{"x":2}},{"id":"grp","children":[{"source":"a","rect":{"x":3}},{"id":"a-2","source":"a","rect":{"x":4}}]}]}]}"#)?
+    // Add and edit a second placement of `cam` by `id` without touching the first.
+    let added = setup_patch(base, parse_json(r#"{"scenes":[{"id":"s","items":[{"id":"cam-2","source":"cam","rect":{"x":9},"crop":null}]}]}"#)?)
+    let list = items(get(items(get(added, "scenes"))[0], "items"))
+    assert list.len() == 4 && number(get(list[0], "rect"), "x", 0) == 1 && number(get(list[3], "rect"), "x", 0) == 9 && list[3].get_view("crop").is_none()
+    // Edit nested child `a-2` and nested scene `sub` in place.
+    let edited = setup_patch(added, parse_json(r#"{"scenes":[{"id":"s","items":[{"id":"cam-2","rect":{"x":10}},{"scene":"sub","rect":{"x":20}},{"id":"grp","children":[{"id":"a-2","rect":{"x":40}}]}]}]}"#)?)
+    let el = items(get(items(get(edited, "scenes"))[0], "items"))
+    assert number(get(el[0], "rect"), "x", 0) == 1 && number(get(el[1], "rect"), "x", 0) == 20 && number(get(el[3], "rect"), "x", 0) == 10
+    let kids = items(get(el[2], "children"))
+    assert kids.len() == 2 && number(get(kids[0], "rect"), "x", 0) == 3 && number(get(kids[1], "rect"), "x", 0) == 40
+    // Remove `cam-2` by `id` only; reorder via remove-then-insert.
+    let dropped = setup_patch(edited, parse_json(r#"{"scenes":[{"id":"s","items":[{"id":"cam-2","remove":true}]}]}"#)?)
+    assert items(get(items(get(dropped, "scenes"))[0], "items")).len() == 3
+    let reordered = setup_patch(parse_json(r#"{"items":[{"source":"a"},{"id":"a-2","source":"a"}]}"#)?,
+        parse_json(r#"{"items":[{"source":"a","remove":true},{"id":"a-2","remove":true},{"id":"a-2","source":"a"},{"source":"a"}]}"#)?)
+    assert item_key(items(get(reordered, "items"))[0]) == "a-2" && item_key(items(get(reordered, "items"))[1]) == "a"
+    // Anonymous sibling or anonymous patch entry replaces wholesale and never stores a literal `remove: true` entry.
+    let anon = parse_json(r##"{"items":[{"source":"a"},{"style":{"background":"#000"}}]}"##)?
+    let anon_gone = setup_patch(anon, parse_json(r#"{"items":[{"source":"a","crop":null},{"source":"b","remove":true}]}"#)?)
+    assert items(get(anon_gone, "items")).len() == 1 && items(get(anon_gone, "items"))[0].get_view("crop").is_none()
+    let anon_only_rm = setup_patch(anon, parse_json(r#"{"items":[{"source":"a","remove":true}]}"#)?)
+    assert items(get(anon_only_rm, "items")).is_empty()
+    let anon_nested_rm = setup_patch(parse_json(r#"{"items":[{"source":"a"}]}"#)?,
+        parse_json(r#"{"items":[{"id":"g","children":[{"source":"x","remove":true},{"source":"y"},{"source":"y"}]}]}"#)?)
+    let gkids = items(get(items(get(anon_nested_rm, "items"))[1], "children"))
+    assert gkids.len() == 2 && !flag(gkids[0], "remove", false) && text(gkids[1], "source", "") == "y"
+    // Duplicate-key lists merge by first matching key (matching Rust `change.rs::merge_patch`).
+    let dups = parse_json(r#"{"items":[{"source":"a","rect":{"x":1}},{"source":"a","rect":{"x":2}},{"source":"b","rect":{"x":3}}]}"#)?
+    let hide_b = items(get(setup_patch(dups, parse_json(r#"{"items":[{"source":"b","visible":false}]}"#)?), "items"))
+    assert hide_b.len() == 3 && number(get(hide_b[0], "rect"), "x", 0) == 1 && number(get(hide_b[1], "rect"), "x", 0) == 2
+    assert number(get(hide_b[2], "rect"), "x", 0) == 3 && !flag(hide_b[2], "visible", true)
+    let hide_a = items(get(setup_patch(dups, parse_json(r#"{"items":[{"source":"a","visible":false},{"source":"a","visible":false}]}"#)?), "items"))
+    assert hide_a.len() == 3 && !flag(hide_a[0], "visible", true) && number(get(hide_a[0], "rect"), "x", 0) == 1
+    assert number(get(hide_a[1], "rect"), "x", 0) == 2 && number(get(hide_a[2], "rect"), "x", 0) == 3
+    let drop_one_a = items(get(setup_patch(dups, parse_json(r#"{"items":[{"source":"a","remove":true}]}"#)?), "items"))
+    assert drop_one_a.len() == 2 && number(get(drop_one_a[0], "rect"), "x", 0) == 2 && text(drop_one_a[1], "source", "") == "b"
+    // Explicit empty array merges all-keyed entries by first match (matching Rust); absent list strips nulls/tombstones and keeps duplicates.
+    let empty_dup = items(get(setup_patch(parse_json(r#"{"items":[]}"#)?, parse_json(r#"{"items":[{"source":"a","rect":{"x":1}},{"source":"a","visible":false}]}"#)?), "items"))
+    assert empty_dup.len() == 1 && number(get(empty_dup[0], "rect"), "x", 0) == 1 && !flag(empty_dup[0], "visible", true)
+    let absent = setup_patch(parse_json(r#"{}"#)?, parse_json(r#"{"items":[{"id":"gone","remove":true},{"source":"a"}]}"#)?)
+    assert items(get(absent, "items")).len() == 1
+    let absent_dup = setup_patch(parse_json(r#"{}"#)?, parse_json(r#"{"items":[{"source":"a","rect":{"x":1}},{"source":"a","rect":{"x":2}}]}"#)?)
+    assert items(get(absent_dup, "items")).len() == 2
+    // Empty array clears.
+    assert items(get(setup_patch(dropped, parse_json(r#"{"scenes":[{"id":"s","items":[]}]}"#)?), "scenes"))[0].get_view("items").is_some()
+    let cleared = setup_patch(parse_json(r#"{"items":[{"source":"a"}]}"#)?, parse_json(r#"{"items":[]}"#)?)
+    assert items(get(cleared, "items")).is_empty()
 }

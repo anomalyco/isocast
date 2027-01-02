@@ -27,6 +27,10 @@ priv fn stop(mut c: Controller, mut out: Outcome, req: isocast.proto.Request, me
     }
     let accepted = isocast.proto.object([("session_id", isocast.proto.value(s.number)), ("session", isocast.proto.string(s.manifest.session)),
         ("files", isocast.proto.value(isocast.proto.paths(s.manifest))), ("finalizing", isocast.proto.value(true))])
+    if !(c.rec_state is .Stopping | .Idle) && c.session.take() is .Some(cur) {
+        cur.asked_stop = true
+        c.session = .Some(cur)
+    }
     request_stop(mut c, mut out)
     if method is .RequestStop || req.notification { return accepted }
     .Null
@@ -289,6 +293,36 @@ test "timed start, low disk and transport retries request one stop; stale sessio
     assert call(mut c, "request_stop", .Null, 1).effects.is_empty()
 }
 
+test "stopped sets by_itself only when neither a caller nor a planned deadline stopped it" {
+    let c = example()?
+    let _ = call(mut c, "watch", .Null, 0)
+    // 1. Spontaneous / disk-low stop -> by_itself: true.
+    let s1 = result(call(mut c, "start", .Null, 1))?
+    let id1 = isocast.proto.text(s1, "session", "")
+    let _ = handle_signal(mut c, .RecordingStarted(id1.clone()), 0, 100)
+    let _ = handle_signal(mut c, .DiskLow, 100, 200)
+    let _ = call(mut c, "stop", .Null, 2)
+    let done1 = handle_signal(mut c, .RecordingStopped(Report { session: id1, take: 1, files: [FileStats { source: "program", frames: 10, duration_seconds: 1.0 }] }), 200, 300)
+    let ev1 = done1.events.find { e => e.json.contains("\"type\":\"stopped\"") } ?? fail isocast.proto.invalid("missing stopped")
+    assert isocast.proto.flag(isocast.proto.get(isocast.proto.parse_json(ev1.json)?, "params"), "by_itself", false)
+    // 2. Caller stop -> by_itself omitted (false).
+    let s2 = result(call(mut c, "start", .Null, 3))?
+    let id2 = isocast.proto.text(s2, "session", "")
+    let _ = handle_signal(mut c, .RecordingStarted(id2.clone()), 300, 400)
+    let _ = call(mut c, "request_stop", .Null, 4)
+    let done2 = handle_signal(mut c, .RecordingStopped(Report { session: id2, take: 1, files: [FileStats { source: "program", frames: 10, duration_seconds: 1.0 }] }), 400, 500)
+    let ev2 = done2.events.find { e => e.json.contains("\"type\":\"stopped\"") } ?? fail isocast.proto.invalid("missing stopped")
+    assert !isocast.proto.flag(isocast.proto.get(isocast.proto.parse_json(ev2.json)?, "params"), "by_itself", false)
+    // 3. Planned duration deadline -> by_itself omitted (false).
+    let s3 = result(call(mut c, "start", isocast.proto.parse_json("{\"seconds\":0.5}")?, 5))?
+    let id3 = isocast.proto.text(s3, "session", "")
+    let _ = handle_signal(mut c, .RecordingStarted(id3.clone()), 500, 600)
+    let _ = handle_signal(mut c, .Tick, 900000000, 1200)
+    let done3 = handle_signal(mut c, .RecordingStopped(Report { session: id3, take: 1, files: [FileStats { source: "program", frames: 15, duration_seconds: 0.5 }] }), 900000000, 1300)
+    let ev3 = done3.events.find { e => e.json.contains("\"type\":\"stopped\"") } ?? fail isocast.proto.invalid("missing stopped")
+    assert !isocast.proto.flag(isocast.proto.get(isocast.proto.parse_json(ev3.json)?, "params"), "by_itself", false)
+}
+
 test "wire unknown method returns the request id and notifications stay silent" {
     let c = example()?
     let err = call(mut c, "missing", .Null, 0)
@@ -343,4 +377,22 @@ test "source-keyed setup patches keep the scene rectangle and unrelated inputs" 
     let params = isocast.proto.parse_json("{\"revision\":0,\"patch\":{\"scenes\":[{\"id\":\"main\",\"items\":[{\"source\":\"bars\",\"rect\":{\"x\":6}}]}]}}")?
     let _ = result(call(mut c, "apply", params, 0))?
     assert c.setup.scenes[0].items[0].x == 6.0 && c.setup.sources[0].id == "bars"
+}
+
+test "developer mode defaults to 24h, persists in setup and turns off cleanly" {
+    let c = example()?
+    assert !c.debug.enabled && c.debug.auto_off_hours == 24
+    assert call(mut c, "debug_set", isocast.proto.object([]), 10).reply is .Immediate(err) && err.contains("-32602")
+    let on = call(mut c, "debug_set", isocast.proto.parse_json(r#"{"enabled":true,"auto_off_hours":24}"#)?, 10)
+    assert on.effects.any { e => e is .SaveSetupAtomic { .. } }
+    assert on.effects.any { e => e is .SetDebug(d) && d.enabled && d.auto_off_hours == 24 }
+    let st = result(on)?
+    assert isocast.proto.flag(st, "enabled", false) && isocast.proto.number(st, "auto_off_hours", 0) == 24
+    assert isocast.proto.get(st, "since").is_str() && isocast.proto.get(st, "auto_off_at").is_str()
+    let reloaded = Controller.new(isocast.proto.parse_setup(isocast.proto.setup_json(c.setup))?)
+    assert reloaded.debug.enabled && reloaded.debug.auto_off_hours == 24
+    let expired = handle_signal(mut c, .Tick, 0, 10000 + 24 * 3600000)
+    assert !c.debug.enabled && c.debug.auto_off_hours == 24
+    assert expired.effects.any { e => e is .SaveSetupAtomic { .. } }
+    assert !isocast.proto.flag(isocast.proto.get(c.setup.raw, "developer"), "enabled", true)
 }

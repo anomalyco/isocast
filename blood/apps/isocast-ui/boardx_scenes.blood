@@ -1,0 +1,612 @@
+/// Multi-canvas stream stopping, scene reordering/shortcuts/thumbnails, and
+/// extra command-palette entries with alias and settings search.
+namespace isocast_ui
+
+/// Short fallback prompt for a narrow Controls dock confirmation (D1).
+pub fn board_short_ask(ask: Ask) -> str {
+    match ask { .Stop => "Stop recording?", .EndLive => "End stream?", _ => "Go live?" }
+}
+
+// Multi-canvas streaming (C3).
+
+/// Every `(canvas, stream_row)` in a status reply across `streams`/`stream`,
+/// `vertical_streams`, and `canvases[].streams`.
+pub fn board_stream_pairs(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    let main_list = isocast.proto.items(isocast.proto.get(v, "streams"))
+    if !main_list.is_empty() {
+        for d in main_list { out.push((isocast.proto.text(d, "canvas", "main"), d.clone())) }
+    } else {
+        let row = isocast.proto.get(v, "stream")
+        if row.is_object() {
+            let dests = isocast.proto.items(isocast.proto.get(row, "destinations"))
+            if dests.is_empty() {
+                out.push((isocast.proto.text(row, "canvas", "main"), row.clone()))
+            } else {
+                out.push((isocast.proto.text(row, "canvas", "main"), row.clone()))
+                for d in dests { out.push((isocast.proto.text(d, "canvas", "main"), d.clone())) }
+            }
+        }
+    }
+    let saw_vertical = false
+    for c in isocast.proto.items(isocast.proto.get(v, "canvases")) {
+        let cid = isocast.proto.text(c, "id", "")
+        if cid == "vertical" { saw_vertical = true }
+        for d in isocast.proto.items(isocast.proto.get(c, "streams")) {
+            let on = if !cid.is_empty() { cid.clone() } else { isocast.proto.text(d, "canvas", "main") }
+            out.push((on, d.clone()))
+        }
+    }
+    if !saw_vertical {
+        for d in isocast.proto.items(isocast.proto.get(v, "vertical_streams")) {
+            out.push(("vertical", d.clone()))
+        }
+    }
+    out
+}
+
+/// Distinct canvases known to have an active stream (live, connecting or reconnecting).
+pub fn board_active_canvases_known(m: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in m.boardx.streams {
+        if board_stream_active(s.state) && !out.contains(s.canvas) { out.push(s.canvas.clone()) }
+    }
+    if out.is_empty() && m.status_raw.is_object() {
+        for (canvas, row) in board_stream_pairs(m.status_raw) {
+            if board_stream_active(isocast.proto.text(row, "state", "")) && !out.contains(canvas) {
+                out.push(canvas.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Sends `stream_stop` for every active canvas, defaulting to `main` when a
+/// stream was started locally before any status reply named its canvas.
+pub fn board_stop_streams(mut m: Model, mut out: Vec<Cmd>) {
+    let canvases = board_active_canvases_known(m)
+    if asked(m, "stream_start") && !canvases.contains("main") { canvases.push("main") }
+    if canvases.is_empty() { canvases.push("main") }
+    for canvas in canvases {
+        call(mut m, mut out, "stream_stop", jo([("canvas", js(canvas))]))
+    }
+}
+
+/// Sends `request_stop` (or `stop` while quitting or on engines without it),
+/// pinning the active recording session when known.
+pub fn board_stop_recording(mut m: Model, mut out: Vec<Cmd>) {
+    let sess = isocast.proto.text(m.status_raw, "session", "")
+    m.boardx.asked_stop = true
+    m.boardx.stop_session = sess.clone()
+    let params = if sess.is_empty() { no_params() } else { jo([("session", js(sess))]) }
+    let method = if !(m.leaving_app is .Stopping) && m.can("request_stop") { "request_stop" } else { "stop" }
+    call(mut m, mut out, method, params)
+}
+
+// Scene reordering, menu, shortcuts and layout miniatures (D3, K2).
+
+pub fn board_drop_index(index: u64, y: f32, row_h: f32, count: u64) -> u64 {
+    let h = std.num.max(row_h, 1.0)
+    std.num.clamp((index.to_f32() + y / h + 0.5).floor(), 0.0, count.to_f32()).to_u64()
+}
+
+pub fn board_grid_drop_index(index: u64, cols: u64, x: f32, y: f32, cell_w: f32, row_h: f32, count: u64) -> u64 {
+    if cols == 0 { return board_drop_index(index, y, row_h, count) }
+    let r0 = (index / cols).to_f32()
+    let c0 = (index % cols).to_f32()
+    let r = std.num.max((r0 + y / std.num.max(row_h, 1.0)).floor(), 0.0)
+    let c = std.num.clamp((c0 + x / std.num.max(cell_w, 1.0) + 0.5).floor(), 0.0, cols.to_f32())
+    std.num.clamp(r * cols.to_f32() + c, 0.0, count.to_f32()).to_u64()
+}
+
+priv fn board_scene_row_id(m: Model, id: str) -> Option<ui.Id> {
+    let i = m.find_scene(id) ?? return .None
+    let t = m.tree()
+    let leaf = t.leaf_of(.Scenes) ?? return .None
+    let pid = t.nodes[leaf].id
+    let w = 0.0f32
+    for a in place_now(m, ui.Size { w: m.desk.room.w - m.side(), h: m.desk.room.h }) {
+        if a.id == pid { w = a.w }
+    }
+    let cols = scene_columns(w)
+    let body = dock_id(m, .Scenes)
+    if cols == 0 { .Some(body.child("list").index(i)) }
+    else { .Some(body.child("grid").child("list").child("r").index(i / cols).index(i % cols)) }
+}
+
+priv fn board_step_scene(mut m: Model, mut out: Vec<Cmd>, id: str, up: bool) {
+    let .Some(i) = m.find_scene(id) else { return }
+    let to = if up { i.saturating_sub(1) } else { i + 2 }
+    board_move_scene(mut m, mut out, id, to, true)
+}
+
+/// Drops any queued full-setup edits once the base setup can no longer be
+/// guaranteed to match `m.revision`, and asks for a fresh `get`.
+pub fn board_drop_full_edits(mut m: Model, mut out: Vec<Cmd>) -> bool {
+    let .Some(first) = (m.edits.find_index { e => e.full }) else { return false }
+    let kept: Vec<Edit> = []
+    for i in 0..m.edits.len() {
+        let e = m.edits[i]
+        if e.full { continue }
+        if i > first && (e.base_rev.is_some() || props_is_scene_snapshot(e.patch)) { break }
+        kept.push(e.clone())
+    }
+    m.edits = kept
+    m.boardx.raw_stale = true
+    m.note = "The setup changed elsewhere. Your change wasn't applied; try again."
+    ask(mut m, mut out, "get")
+    true
+}
+
+/// Advances queued full-setup edits only when our own `apply` moved the
+/// revision by exactly one with no unseen gap; otherwise drops them.
+pub fn board_edit_replied(mut m: Model, mut out: Vec<Cmd>, method: str, prev_rev: u64, result: std.json.Value) {
+    let has_rev = !isocast.proto.get(result, "revision").is_null()
+    if method == "apply" && has_rev && !m.boardx.raw_stale && m.revision == prev_rev + 1 {
+        for e in mut m.edits {
+            if e.full && e.base == prev_rev { e.base = m.revision }
+        }
+        return
+    }
+    m.boardx.raw_stale = true
+    let _ = board_drop_full_edits(mut m, mut out)
+}
+
+/// Scenes merge by id in `setup_patch`, so reordering replaces the raw setup
+/// via `apply { setup }`, preserving every omitted field and canvas layout.
+pub fn board_move_scene(mut m: Model, mut out: Vec<Cmd>, id: str, to: u64, keep_focus: bool) {
+    if !m.ready() || !m.raw.is_object() { return }
+    if m.mode is .Live && (m.boardx.raw_stale || m.propsx.raw_stale || asked(m, "get") || (m.pending.any { p => edits_setup(p.method) && p.method != "apply" })) {
+        m.note = "The setup changed elsewhere. Try again."
+        ask(mut m, mut out, "get")
+        return
+    }
+    let scenes = rows_of(m.raw, "scenes")
+    let .Some(from) = (scenes.find_index { sc => isocast.proto.text(sc, "id", "") == id }) else { return }
+    if to > scenes.len() || from == to || from + 1 == to { return }
+    let scene = scenes.remove(from) ?? return
+    let dest = if to > from { to - 1 } else { to }
+    scenes.insert(dest, scene) ?? return
+    let next = isocast.proto.merge_patch(m.raw, jo([("scenes", ja(scenes))]))
+    let why = first_problem(m.raw, next)
+    if !why.is_empty() { m.note = why; return }
+    remember(mut m)
+    m.redo_ids.clear()
+    apply_show(mut m, next)
+    if keep_focus { m.desk.focus_at = board_scene_row_id(m, id) }
+    if !(m.mode is .Live) { return }
+    m.edits.push(Edit { patch: next, message: "Reorder scenes", full: true, base: m.revision })
+    next_edit(mut m, mut out)
+}
+
+priv fn board_go_scene(mut m: Model, mut out: Vec<Cmd>, id: str) {
+    if m.find_scene(id).is_none() { return }
+    let active = if m.studio { m.preview.clone() } else { m.program.clone() }
+    if active != id {
+        for x in move update(mut m, .Select(id.clone())) { out.push(move x) }
+    }
+    m.desk.focus_at = board_scene_row_id(m, id)
+}
+
+priv fn board_ask_drop_scene(mut m: Model, id: str) {
+    if !m.ready() || m.find_scene(id).is_none() { return }
+    if m.scenes.len() < 2 { m.note = "A show keeps at least one scene"; return }
+    if m.recording() || m.on_air() {
+        let name = m.scene_name(id)
+        if m.program == id {
+            m.problem = "\u{201c}$name\u{201d} is on air. Switch to another scene first."
+            return
+        }
+        for c in isocast.proto.items(isocast.proto.get(m.status_raw, "canvases")) {
+            let cid = isocast.proto.text(c, "id", "")
+            if !cid.is_empty() && isocast.proto.text(c, "scene", "") == id {
+                m.problem = "\u{201c}$name\u{201d} is on air on the ${board_canvas_label(m, cid)} canvas. Switch to another scene first."
+                return
+            }
+        }
+    }
+    m.ed.ask = "scene:$id"
+}
+
+priv fn board_scene_choices(m: Model, id: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let i = m.find_scene(id)
+    out.push(Choice { label: "Rename", value: js("rename") })
+    out.push(Choice { label: "Duplicate", value: js("copy") })
+    if i is .Some(k) && k > 0 { out.push(Choice { label: "Move up", value: js("up") }) }
+    if i is .Some(k) && k + 1 < m.scenes.len() { out.push(Choice { label: "Move down", value: js("down") }) }
+    out.push(Choice { label: "Switch later\u{2026}", value: js("later") })
+    if m.scenes.len() > 1 { out.push(Choice { label: "Delete", value: js("delete"), grave: true }) }
+    out
+}
+
+priv fn board_scene_put(mut m: Model, mut out: Vec<Cmd>, id: str, act: str) {
+    match act {
+        "rename" => editor_update(mut m, mut out, .Rename(id.clone())),
+        "copy" => editor_update(mut m, mut out, .Duplicate(id.clone())),
+        "up" => board_step_scene(mut m, mut out, id, true),
+        "down" => board_step_scene(mut m, mut out, id, false),
+        "later" => board_open_cue(mut m, id),
+        "delete" => board_ask_drop_scene(mut m, id),
+        _ => {}
+    }
+}
+
+pub fn board_scene_row_body(m: Model, mut v: ui.View<Msg>, p: Pal, s: Scene, i: u64, w: f32, tall: f32, near: bool, light: Option<ui.Color>) {
+    aside(mut v, "n", "${i + 1}", 14.0, small(), p.faint)
+    if m.ed.naming == s.id { name_entry(m, mut v, p, std.num.min(tall - 4.0, FIELD_H)); return }
+    one_line(mut v, "name", s.name, w - 2.0 * PAD - 14.0 - GAP - (if near { 22.0 + GAP } else { 0.0 }) - (if light.is_some() { 6.0 + GAP } else { 0.0 }), if light.is_some() { strong() } else { body() }, p.ink)
+    if near { more_key(mut v, p, "More for ${s.name}", "boardx:scene/${s.id}") }
+    if light is .Some(c) { dot(mut v, "tally", c) }
+}
+
+/// Attaches click, double-click rename, context menu, drag-to-reorder and
+/// focus-owned keyboard shortcuts (matching scenes.rs) to a scene row or tile.
+pub fn board_scene_wire(m: Model, mut v: ui.View<Msg>, id: str, i: u64, cols: u64, cell_w: f32, row_h: f32) {
+    let n = m.scenes.len()
+    v.on_click(.Select(id.clone()))
+    let menu = "boardx:scene/$id"
+    let dbl = id.clone()
+    let ready = m.ready()
+    v.on_input_masked(ui.InputMask.of(.Down)) { move e => match e.kind {
+        .Down { button, clicks, .. } => {
+            if button is .Right { ui.Reply.Send(Msg.Form(.Open { to: menu.clone(), x: e.x, y: e.y, w: 0.0 })) }
+            else if ready && button is .Left && clicks >= 2u32 { ui.Reply.Send(Msg.Ed(.Rename(dbl.clone()))) }
+            else { .Pass }
+        }
+        _ => .Pass
+    } }
+    let owner = id.clone()
+    let moving = m.boardx.scene_drop.is_some() && m.boardx.scene_drag == id
+    v.on_drag { e =>
+        let at = board_grid_drop_index(i, cols, e.x - e.rect.x, e.y - e.rect.y, cell_w, row_h, n)
+        match e.kind {
+            .Start => .None,
+            .Move => if ready && n > 1 && (moving || (e.x - e.start_x).abs() + (e.y - e.start_y).abs() > 4.0) {
+                .Some(Msg.BoardX(.SceneDrag { id: owner.clone(), at }))
+            } else { .None },
+            .End => if moving { .Some(Msg.BoardX(.SceneDrop { id: owner.clone(), at })) }
+                else { .Some(Msg.Select(owner.clone())) },
+            .Cancel => if moving { .Some(Msg.BoardX(.SceneDragCancel)) } else { .None },
+        }
+    }
+    if !ready || n == 0 { return }
+    let last = n - 1
+    v.on_key(.Up, ui.Mods { opt: true }, .BoardX(.SceneStep { id: id.clone(), up: true }))
+    v.on_key(.Down, ui.Mods { opt: true }, .BoardX(.SceneStep { id: id.clone(), up: false }))
+    v.on_key(.Up, ui.Mods {}, .BoardX(.SceneGo(m.scenes[i.saturating_sub(1)].id.clone())))
+    v.on_key(.Down, ui.Mods {}, .BoardX(.SceneGo(m.scenes[std.num.min(i + 1, last)].id.clone())))
+    v.on_key(.Home, ui.Mods {}, .BoardX(.SceneGo(m.scenes[0].id.clone())))
+    v.on_key(.End, ui.Mods {}, .BoardX(.SceneGo(m.scenes[last].id.clone())))
+    v.on_key(.F { n: 2u8 }, ui.Mods {}, .Ed(.Rename(id.clone())))
+    v.on_key(.Char { ch: 100u32 }, ui.Mods { cmd: true }, .Ed(.Duplicate(id.clone())))
+    v.on_key(.Delete, ui.Mods {}, .BoardX(.SceneAskDrop(id.clone())))
+    v.on_key(.Backspace, ui.Mods {}, .BoardX(.SceneAskDrop(id.clone())))
+    v.on_key(.Enter, ui.Mods {}, .Select(id.clone()))
+}
+
+/// An honest miniature of a scene's actual visible item layout (no fake
+/// countdown or pretend live video while per-scene image slots are absent).
+pub fn board_scene_thumb(m: Model, mut v: ui.View<Msg>, p: Pal, scene: str, w: f32, h: f32) {
+    let bg = v.style(ui.Style { bg: .Some(p.well), clip_children: true })
+    let (cw, ch) = canvas_size(m)
+    let sx = if cw > 0.0 { w / cw.to_f32() } else { 0.0 }
+    let sy = if ch > 0.0 { h / ch.to_f32() } else { 0.0 }
+    let items = rows_of(look_up(m.raw, "scenes@$scene"), "items")
+    v.stack("pic", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: bg }) { mut v =>
+        let drawn = 0u64
+        for idx in 0..items.len() {
+            if drawn >= 12 { break }
+            let it = items[idx]
+            if !isocast.proto.flag(it, "visible", true) { continue }
+            let sid = isocast.proto.text(it, "source", "")
+            let src = if sid.is_empty() { std.json.Value.Null } else { look_up(m.raw, "sources@$sid") }
+            let kind = isocast.proto.text(src, "kind", "")
+            if kind is "mic" | "microphone" | "system_audio" | "application_audio" | "tone" { continue }
+            let r = isocast.proto.get(it, "rect")
+            let rx = (isocast.proto.get(r, "x").as_f64() ?? 0.0).to_f32() * sx
+            let ry = (isocast.proto.get(r, "y").as_f64() ?? 0.0).to_f32() * sy
+            let rw = (isocast.proto.get(r, "width").as_f64() ?? cw).to_f32() * sx
+            let rh = (isocast.proto.get(r, "height").as_f64() ?? ch).to_f32() * sy
+            let x0 = std.num.clamp(rx, 0.0, w)
+            let y0 = std.num.clamp(ry, 0.0, h)
+            let x1 = std.num.clamp(rx + rw, 0.0, w)
+            let y1 = std.num.clamp(ry + rh, 0.0, h)
+            if x1 - x0 < 2.0 || y1 - y0 < 2.0 { continue }
+            let fill = if kind == "color" && read_color(isocast.proto.text(src, "color", "")) is .Some(c) { c.1 }
+                else if kind is "display" | "window" | "application" { rgba(0x282830u32, 0.9) }
+                else if kind is "camera" | "media" | "srt" | "whip" | "test_pattern" { rgba(0x484856u32, 0.9) }
+                else if kind is "text" | "chat" { rgba(0x6e6e7au32, 0.65) }
+                else { rgba(0x2a2a32u32, 0.85) }
+            let box_st = v.style(ui.Style { bg: .Some(fill), border_w: 1.0, border: .Some(rgba(0x8e8e9au32, 0.45)) })
+            put_at(mut v, "i$drawn", half(x0), half(y0), half(x1 - x0), half(y1 - y0), box_st) { _v => () }
+            drawn += 1
+        }
+        if drawn == 0 {
+            v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                say(mut v, "t", "Empty", tiny(), rgb(ON_VIDEO_DIM))
+            }
+        }
+    }
+}
+
+// Command palette additions & synonym/alias matching (K2).
+
+priv fn board_apply_preset(mut m: Model, mut out: Vec<Cmd>, name: str) {
+    if !m.ready() { return }
+    let presets = look_up(m.raw, "transition_presets")
+    let val = isocast.proto.get(presets, name)
+    if !val.is_object() { return }
+    m.fades = isocast.proto.text(val, "kind", "cut") != "cut"
+    if m.fades { m.change = val.clone() }
+    m.ed.want = ""
+    patch(mut m, mut out, change_patch(m, val), "Transition: $name")
+}
+
+priv fn board_open_setting(mut m: Model, mut out: Vec<Cmd>, page: Page, find: str) {
+    if !(m.sheet is .Settings) {
+        m.set.page = page
+        open_settings(mut m, mut out)
+    } else {
+        settings_update(mut m, mut out, .Page(page))
+    }
+    if !find.is_empty() {
+        settings_update(mut m, mut out, .Find(find.clone()))
+    }
+}
+
+priv fn board_setting_title(page: Page, key: str) -> str {
+    match (page, key) {
+        (.Output, "folder") => "Recording folder",
+        (.Output, "program") => "Record the program",
+        (.Output, "file-name") => "Recording file name",
+        (.Output, "codec") => "Recording codec",
+        (.Output, "container") => "Recording file type",
+        (.Output, "size") => "Recording resolution",
+        (.Output, "rate") => "Rate control",
+        (.Output, "level") => "Recording quality",
+        (.Output, "bitrate") => "Recording bitrate",
+        (.Output, "most") => "Maximum bitrate",
+        (.Output, "depth") => "Recording bit depth",
+        (.Output, "keyint") => "Keyframe interval",
+        (.Output, "iso") => "Record ISO files",
+        (.Output, "iso-sources") => "ISO sources",
+        (.Output, "iso-name") => "ISO file name",
+        (.Output, "iso-codec") => "ISO codec",
+        (.Output, "iso-depth") => "ISO bit depth",
+        (.Output, "iso-level") => "ISO quality",
+        (.Output, "iso-kind") => "ISO file type",
+        (.Output, "iso-filtered") => "ISO filters",
+        (.Output, "free") => "Minimum free disk space",
+        (.Output, "replay") => "Replay buffer length",
+        (.Output, "replay-memory") => "Replay memory limit",
+        (.Output, "canvas-file") => "Extra canvas recording",
+        (.Output, "pins") => "Keep at full frame rate",
+        (.Output, "governor") => "Automatic quality",
+        (.Output, "thin") => "Allow ISO frame thinning",
+        (.Video, "preset") => "Canvas preset",
+        (.Video, "size") => "Canvas size",
+        (.Video, "fps") => "Frame rate",
+        (.Video, "color") => "Color space",
+        (.Video, "canvas") => "Additional canvases",
+        (.Audio, "mic") => "Microphone device",
+        (.Audio, "bitrate") => "Audio bitrate",
+        (.Audio, "rate") => "Sample rate",
+        (.Audio, "balance") => "Balance law",
+        (.Audio, "filters") => "Microphone sound filters",
+        (.Audio, "out") => "Monitoring output device",
+        (.Audio, "hear-mic") => "Monitor microphone",
+        (.Audio, "hear-desk") => "Monitor desktop audio",
+        (.Audio, "talking") => "Talking while muted alert",
+        (.Audio, "dead") => "Silent microphone alert",
+        (.Audio, "silent") => "Silent program alert",
+        (.Audio, "vod-row") => "Twitch VOD track",
+        (.Stream, "service") => "Stream service",
+        (.Stream, "server") => "Stream server",
+        (.Stream, "key") => "Stream key",
+        (.Stream, "size") => "Stream resolution",
+        (.Stream, "video") => "Stream video bitrate",
+        (.Stream, "audio") => "Stream audio bitrate",
+        (.Stream, "tune") => "Test and optimize stream",
+        (.Stream, "account") => "Stream accounts",
+        (.Stream, "reconnect") => "Reconnect automatically",
+        (.Stream, "delay") => "Reconnect delay",
+        (.Stream, "retries") => "Reconnect retries",
+        (.Stream, "dest") => "Stream destinations",
+        (.Cover, "scene") => "Cover scene",
+        (.Cover, "mute") => "Cover audio",
+        (.Cover, "app") => "Hidden apps",
+        (.General, "theme") => "Theme",
+        (.General, "layout") => "Workspace layout",
+        (.General, "library") => "Profiles and scene collections",
+        (.General, "obs") => "Import from OBS",
+        (.General, "may") => "Permissions",
+        (.General, "vcam") => "Virtual camera settings",
+        (.General, "version") => "Version and updates",
+        (.General, "auto-update") => "Automatic updates",
+        (.General, "snapping") => "Source snapping",
+        (.General, "snap-distance") => "Snap distance",
+        (.General, "preview-rate") => "Preview frame rate",
+        (.General, "projector-rate") => "Projector frame rate",
+        (.General, "preview-width") => "Preview width",
+        (.Advanced, "ws") => "OBS WebSocket",
+        (.Advanced, "ws-bind") => "OBS WebSocket bind address",
+        (.Advanced, "ws-port") => "OBS WebSocket port",
+        (.Advanced, "ws-pass") => "OBS WebSocket password",
+        (.Advanced, "osc") => "OSC control",
+        (.Advanced, "plugin") => "Plugins",
+        (.Advanced, "chip") => "Computer info",
+        (.Advanced, "check") => "System checks",
+        (.Advanced, "load") => "Encoder capacity",
+        (.Advanced, "measure") => "Measure encoders",
+        (.Advanced, "log") => "Logs and bug report",
+        (.Advanced, "developer") => "Developer mode",
+        _ => "",
+    }
+}
+
+priv fn board_push_setting(m: Model, mut all: Vec<Command>, page: Page, key: str, words: str, needs: str) {
+    if (!needs.is_empty() && !m.can(needs)) || elsewhere(key, here()) { return }
+    if key == "auto-update" && (!m.set.updates || std.os.windows()) { return }
+    let title = board_setting_title(page, key)
+    if title.is_empty() { return }
+    let parts = [w.clone() for w in words.split(" ") if !w.is_empty() && !(w is "own" | "files")]
+    let first = if parts.len() >= 2 { "${parts[0]} ${parts[1]}" } else if !parts.is_empty() { parts[0].clone() } else { "" }
+    all.push(Command {
+        title,
+        kind: page.title(),
+        symbol: page.symbol(),
+        also: "settings $words",
+        msg: .BoardX(.OpenSetting { page, find: first }),
+    })
+}
+
+pub fn board_commands(m: Model, mut all: Vec<Command>) {
+    // Show recordings folder.
+    let folder = isocast.proto.text(look_up(m.raw, "recording"), "folder", "").trim().clone()
+    if !m.remote_engine && !folder.is_empty() {
+        all.push(Command {
+            title: "Show recordings",
+            symbol: .Folder,
+            also: "open recording folder files output folder videos",
+            msg: .Ed(.Reveal(folder)),
+        })
+    }
+    // Named marker while recording.
+    if board_can_mark(m) {
+        all.push(Command {
+            title: "Add marker\u{2026}",
+            symbol: .Pin,
+            also: "chapter marker timestamp",
+            msg: .BoardX(.OpenMarker),
+        })
+    }
+    // Cues.
+    if m.ready() && !m.scenes.is_empty() {
+        all.push(Command {
+            title: "Add cue\u{2026}",
+            kind: "Cues",
+            symbol: .Timer,
+            also: "timer schedule automatic scene switcher switch later",
+            msg: .BoardX(.OpenCue("")),
+        })
+    }
+    if !m.cues.is_empty() || m.cues_held {
+        if m.cues_held {
+            all.push(Command { title: "Release cues", kind: "Cues", symbol: .Timer, also: "resume cues unhold", msg: .CueHold })
+        } else {
+            all.push(Command { title: "Hold cues", kind: "Cues", symbol: .Timer, also: "pause cues", msg: .CueHold })
+        }
+        for c in m.cues {
+            all.push(Command { title: "Cancel cue: ${c.label}", kind: "Cues", symbol: .Close, msg: .CueCancel(c.id.clone()) })
+        }
+    }
+    // Virtual camera.
+    if m.can("virtual_camera_status") {
+        let vc = m.told("virtual_camera_status")
+        if vc.is_object() {
+            let st = isocast.proto.text(vc, "state", "")
+            let running = st is "running" | "on" | "started" | "active"
+            let busy = st is "starting" | "stopping"
+            let unavail = isocast.proto.text(vc, "unavailable_reason", "")
+            let installable = isocast.proto.flag(vc, "installable", false)
+            if running && !busy {
+                all.push(Command { title: "Stop virtual camera", symbol: .Camera, also: "stop virtual cam webcam", msg: call_msg("virtual_camera_stop", no_params()) })
+            } else if !running && !busy && unavail.is_empty() && !installable {
+                all.push(Command { title: "Start virtual camera", symbol: .Camera, also: "virtual webcam start virtual cam", msg: call_msg("virtual_camera_start", no_params()) })
+            } else if !busy {
+                all.push(Command { title: "Virtual camera setup\u{2026}", symbol: .Camera, also: "virtual webcam start virtual cam", msg: .Ed(.Page(.General)) })
+            }
+        }
+    }
+    // Profiles and scene collections.
+    let lib = m.told("library")
+    if lib.is_object() {
+        for (field, kind_key, what, place) in [("profiles", "profile", "profile", "Profile"), ("collections", "collection", "scene collection", "Collection")] {
+            for e in isocast.proto.items(isocast.proto.get(lib, field)) {
+                let id = isocast.proto.text(e, "id", "")
+                if id.is_empty() || !isocast.proto.text(e, "problem", "").is_empty() { continue }
+                let name = isocast.proto.text(e, "name", id)
+                let cur = isocast.proto.flag(e, "current", false)
+                all.push(Command {
+                    title: "Switch to $what $name",
+                    kind: if cur { "In use" } else { place.clone() },
+                    symbol: .List,
+                    also: "project $kind_key",
+                    msg: if cur { .Nop } else { put_msg("library:$kind_key", js(id)) },
+                })
+            }
+        }
+    }
+    // Transitions and transition presets.
+    if m.ready() {
+        let now = m.change_now()
+        let now_kind = isocast.proto.text(now, "kind", "cut")
+        for (label, _, id) in CHANGES {
+            let is_stinger = id == "stinger"
+            all.push(Command {
+                title: if is_stinger { "Set transition to $label\u{2026}" } else { "Set transition to $label" },
+                kind: if now_kind == id { "In use" } else { "Transition" },
+                symbol: .Blend,
+                also: "scene transition",
+                msg: if is_stinger { .Ed(.Open(CHANGE)) } else { put_msg("change:kind", js(id)) },
+            })
+        }
+        if look_up(m.raw, "transition_presets") is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let label = keys.get(i).clone()
+                let on = same_args(values.get(i), now)
+                all.push(Command {
+                    title: "Set transition to $label",
+                    kind: if on { "In use" } else { "Transition" },
+                    symbol: .Blend,
+                    also: "transition preset",
+                    msg: if on { .Nop } else { .BoardX(.TransitionPreset(label)) },
+                })
+            }
+        }
+    }
+    // Individual settings and their synonyms.
+    for (g, key, words, needs) in FINDABLE { board_push_setting(m, mut all, g, key, words, needs) }
+    for (g, key, words, needs) in FINDABLE_MORE { board_push_setting(m, mut all, g, key, words, needs) }
+}
+
+priv fn board_initials(title: str) -> str {
+    let out = ""
+    let prev_space = true
+    for c in std.text.ascii_lower_str(title).chars() {
+        let alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if alnum && prev_space { out.push_char(c) }
+        prev_space = !alnum
+    }
+    out
+}
+
+/// Ranks palette matches: title/kind word starts first, then title/kind
+/// substrings, then alias/synonym word starts and initials, then alias substrings.
+pub fn board_filter_commands(all: Vec<Command>, query: str) -> Vec<Command> {
+    let words = [w.clone() for w in std.text.ascii_lower_str(query).split(" ") if !w.is_empty()]
+    if words.is_empty() { return all.clone() }
+    let t1: Vec<Command> = []
+    let t2: Vec<Command> = []
+    let t3: Vec<Command> = []
+    let t4: Vec<Command> = []
+    let one = if words.len() == 1 && words[0].len() >= 2 { words[0].clone() } else { "" }
+    for c in all {
+        let main = " ${std.text.ascii_lower_str(c.title)} ${std.text.ascii_lower_str(c.kind)}"
+        if (words.all { w => main.contains(w) }) {
+            if (words.all { w => main.contains(" $w") }) { t1.push(c.clone()) } else { t2.push(c.clone()) }
+            continue
+        }
+        let full = if c.also.is_empty() { main } else { "$main ${std.text.ascii_lower_str(c.also)}" }
+        if (words.all { w => full.contains(w) }) {
+            if (words.all { w => full.contains(" $w") }) { t3.push(c.clone()) } else { t4.push(c.clone()) }
+            continue
+        }
+        if !one.is_empty() && board_initials(c.title).contains(one) { t3.push(c.clone()) }
+    }
+    for c in t2 { t1.push(c.clone()) }
+    for c in t3 { t1.push(c.clone()) }
+    for c in t4 { t1.push(c.clone()) }
+    t1
+}
