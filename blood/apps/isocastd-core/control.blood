@@ -35,7 +35,7 @@ priv struct Server {
     projectors: Projectors = Projectors {}, shared: Vec<str> = ["", "", "", ""], next_ring: u64 = 1,
     parameter_sets: Vec<Vec<u8>> = [[], [], [], [], [], []],
     unplugged: bool = false, hidden: Vec<std.json.Value> = [], rates: Rates = Rates {}, frames_peer: u64 = 0, frames_id: u64 = 0, offers: Vec<isocast.proto.Request> = [], replay_saves: Vec<isocast.proto.Request> = [],
-    microphones: Vec<MicWatch> = [], silent: bool = false, quiet_from: u64 = 0, env_key: bool = false, account: str = "", local: u64, extensions: Vec<Extension> = [], recording_roots: Vec<str> = [], project_root: str = "", project_path: str = "",
+    microphones: Vec<MicWatch> = [], silent: bool = false, quiet_from: u64 = 0, env_key: bool = false, account: str = "", local: u64, extensions: Vec<Extension> = [], recording_roots: Vec<str> = [], root_bindings: Vec<RootBinding> = [], project_root: str = "", project_path: str = "",
     levels: [Level; 32] = [Level {}; 32], project_json: str = "", room: Room = Room {},
     reopen: bool = false, engine_retry_at: i64 = 0, engine_retry_step: u32 = 0, engine_warned: str = "", showing: Vec<Showing> = [], scene_tick: i64 = 0, portrait_offset: f64 = 0.0,
     portrait: Option<Uplink> = .None, portrait_header: Vec<u8> = [], portrait_at: u64 = 0,
@@ -45,6 +45,7 @@ priv struct Server {
     splitting: Option<(u64, str)> = .None,
     stinger_probed: std.BTreeMap<str, i64> = std.BTreeMap.new<str, i64>(), stinger_rev: u64 = 0,
     low_space: bool = false, index_bytes: u64 = 0, committed: u64 = 0, starting: Option<(u64, str)> = .None,
+    starting_split: bool = false, starting_setup: bool = false,
     pinned: bool = false, exit: bool = false, metrics: Metrics = Metrics {}, header: Vec<u8> = [],
     link: Option<Uplink> = .None, key: secrets.Secret, pins: CredentialPins = CredentialPins {}, incident: Option<isocast.proto.Incident> = .None,
 }
@@ -52,14 +53,17 @@ priv struct Server {
 priv fn queue(mut s: Server, client: u64, text: str) {
     if text.is_empty() { return }
     if ws_capture_reply(mut s, client, text) { return }
-    for peer in mut s.clients {
-        if peer.fd != client { continue }
-        if peer.frame_epoch != 0 { peer.frame_started = true }
-        if peer.out.is_empty() && text.len() >= 262144 && text.len() <= 2097152 {
-            peer.out = ipc.Outbox.new((text.len()+1+262144).to_u32()) ?? { peer.drop = true; return }
-        }
-        if (try peer.out.try_push(text)).is_err() || (try peer.out.try_push("\n")).is_err() { peer.drop = true }
+    let .Some(i) = (s.clients.find_index { peer => peer.fd == client }) else { return }
+    if s.clients[i].drop { return }
+    if s.clients[i].frame_epoch != 0 { s.clients[i].frame_started = true }
+    let existing = s.clients[i].out.len()
+    let need = text.len() + 1
+    if need >= 262144 || (s.clients[i].snap_bytes == 0 && existing <= 65536 && existing + need > 262144) {
+        queue_large(mut s, i, text)
         return
+    }
+    if (try s.clients[i].out.try_push(text)).is_err() || (try s.clients[i].out.try_push("\n")).is_err() {
+        s.clients[i].drop = true
     }
 }
 
@@ -70,16 +74,20 @@ priv fn save_manifest(m: isocast.proto.Manifest) needs { mediaio.Storage } fails
 priv fn answer_start(mut s: Server, ok: bool, reason: str) needs { Host, std.sys.Fs, mediaio.Storage } {
     if s.starting.take() is .Some(pending) {
         let (client, text) = pending
+        let method = if s.starting_split { "split" } else { "start" }
+        let params = deferred_start_params(!s.starting_split && s.starting_setup)
+        s.starting_split = false
+        s.starting_setup = false
         if ok {
             retry_final_manifests(mut s)
             let session_id = if s.ctl.session is .Some(cur) { cur.manifest.session.clone() } else { "" }
             let final_reply = annotate_split_reply(text, unresolved_manifest_errors(s.pending_manifests, session_id))
-            queue(mut s, client, final_reply)
+            queue_deferred_json(mut s, client, method, params, final_reply)
         }
         else {
             let obj = isocast.proto.parse_json(text) ?? .Null
-            queue(mut s, client, isocast.proto.failure(isocast.proto.get(obj, "id"),
-                isocast.proto.invalid(if reason.is_empty() { "start: no complete audio/video fragment" } else { "start: $reason" })))
+            let err = isocast.proto.invalid(if reason.is_empty() { "start: no complete audio/video fragment" } else { "start: $reason" })
+            queue_deferred_error(mut s, client, isocast.proto.get(obj, "id"), method, params, err)
         }
     }
 }
@@ -108,6 +116,16 @@ priv fn persist_setup(mut s: Server, json: str) needs { Host, std.sys.Fs, mediai
 
 priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
     needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    handle_for(mut s, client, "apply", out, false, false)?
+}
+
+priv fn handle_method(mut s: Server, client: u64, method: str, out: isocast.control.Outcome)
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    handle_for(mut s, client, method, out, false, false)?
+}
+
+priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control.Outcome, local_person: bool, chose_folder: bool)
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
     let manifest_failed = false
     let setup_failed = false
     let unsaved = false
@@ -125,16 +143,17 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 s.vst_bypassed = false
                 s.levels = [Level {}; 32]
                 let filters = excluded_apps(s.ctl.setup)
-                if filters != s.exclusions && s.demand.running {
+                if filters != s.exclusions {
                     privacy_cut(mut s)
-                    if !setup_failed && out.reply is .Immediate(text) && !text.is_empty() {
-                        await_draw(mut s, client, text)
+                    ws_privacy_cut(mut s)
+                    if s.demand.running && !setup_failed && out.reply is .Immediate(text) && !text.is_empty() {
+                        await_draw(mut s, client, text, if method.is_empty() { "apply" } else { method })
                     }
                 }
                 s.exclusions = filters
                 s.staged = .Null
                 room_config(mut s)
-                note_recording_root(mut s, s.ctl.setup.recording.folder)
+                note_recording_root_for(mut s, s.ctl.setup.recording.folder, chose_folder)
                 s.plan.roots_dirty = true
                 cache_volume(mut s.net, s.ctl.setup.recording.folder)
                 if !s.key.expose().is_empty() && !s.ctl.keys.contains("main") { s.ctl.keys.push("main") }
@@ -150,7 +169,7 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 if manifest.take_index == 1 { std.sys.Fs.create_dir_mode(dir, 0o700) ?? fail fault("create project folder: $dir") }
                 s.project_path = dir.clone()
                 s.project_root = std.path.parent_in(std.path.host_flavor(), dir) ?? ""
-                note_recording_root(mut s, s.project_root)
+                note_recording_root_for(mut s, s.project_root, local_person)
                 s.plan.roots_dirty = true
                 s.project_json = isocast.proto.object([("version", isocast.proto.value(1u64)),
                     ("id", isocast.proto.string(manifest.session)), ("prefix", isocast.proto.string((std.path.file_name_in(std.path.host_flavor(), dir) ?? "").strip_suffix("Untitled") ?? "")),
@@ -179,7 +198,7 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 s.committed = 0
                 // Do not acknowledge a new recording until every output has
                 // published its first recoverable audio/video fragment.
-                if out.reply is .Immediate(reply) { s.starting = .Some((client, reply.clone())) }
+                if out.reply is .Immediate(reply) { s.starting = .Some((client, reply.clone())); s.starting_split = false }
                 s.low_space = false
                 s.progress_at = Host.wall()
                 s.cover_edges.clear()
@@ -268,6 +287,7 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 s.demand.duration_ticks = 0
                 s.demand.cover_time = 0.0
                 privacy_cut(mut s)
+                ws_privacy_cut(mut s)
                 if s.ctl.session is .Some(take) && !take.manifest.covers.is_empty() {
                     let idx = take.manifest.covers.len()-1
                     let span = take.manifest.covers[idx]
@@ -278,7 +298,7 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
                 }
                 apply_cover_persist(mut s, mut delivery, c)
                 if c.on && s.demand.running && delivery.reply is .Immediate(text) && !text.is_empty() {
-                    await_draw(mut s, client, text)
+                    await_draw(mut s, client, text, "cover")
                 }
                 s.levels = [Level {}; 32]
             },
@@ -289,11 +309,12 @@ priv fn handle(mut s: Server, client: u64, out: isocast.control.Outcome)
             },
             .ClearSecret(account) => { if account == current_account(s) { s.key.wipe(); if s.env_key { s.env_key = false; s.keys_sig = "" }; s.account = account.clone() } },
             .Respond { client: dest, json, .. } => {
+                let respond_method = deferred_respond_method(json)
                 if manifest_failed {
                     let reply = std.json.Value.parse(json) ?? .Null
-                    queue(mut s, dest, isocast.proto.success(isocast.proto.get(reply, "id"), s.ctl.last))
-                } else if unsaved { queue(mut s, dest, manifest_error(json)) }
-                else { queue(mut s, dest, json) }
+                    queue_deferred_result(mut s, dest, isocast.proto.get(reply, "id"), respond_method, .Null, s.ctl.last)
+                } else if unsaved { queue_deferred_json(mut s, dest, respond_method, .Null, manifest_error(json)) }
+                else { queue_deferred_json(mut s, dest, respond_method, .Null, json) }
             },
             .Exit => { flush_showing(mut s); clear_hotkey_holds(mut s); s.demand.portrait = false; s.pinned = false; s.idle_until = 0; s.exit = true },
             _ => {},
@@ -432,8 +453,8 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 18], 
         let canceled = next.manifest.clone()
         if s.splitting.take() is .Some(cut) {
             let obj = isocast.proto.parse_json(cut.1) ?? .Null
-            queue(mut s, cut.0, isocast.proto.failure(isocast.proto.get(obj, "id"),
-                isocast.proto.RpcError { code: isocast.proto.WRONG_STATE, message: "split: stopped before the scheduled cut" }))
+            queue_deferred_error(mut s, cut.0, isocast.proto.get(obj, "id"), "split", .Null,
+                isocast.proto.RpcError { code: isocast.proto.WRONG_STATE, message: "split: stopped before the scheduled cut" })
         }
         canceled.status = "failed"
         canceled.stopped_at = .Some(isocast.proto.timestamp(Host.wall()))
@@ -463,6 +484,8 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 18], 
         notify(mut s, .SplitCompleted(report))?
         // Like start, return paths only after the new take is recoverable.
         s.starting = s.splitting.take()
+        s.starting_split = s.starting.is_some()
+        s.starting_setup = false
     } else {
         s.demand.record = false
         s.demand.session = 0
@@ -476,7 +499,7 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 18], 
     }
 }
 
-priv struct Showing { peer: u64, epoch: u64, on: bool, when: u64, text: str, camera: Option<CameraDraw> = .None }
+priv struct Showing { peer: u64, epoch: u64, on: bool, when: u64, text: str, camera: Option<CameraDraw> = .None, method: str = "cover" }
 
 priv fn message(mut s: Server, msg: Notice)
     needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
@@ -1188,6 +1211,7 @@ priv fn dispatch_request(
     let prior_srt: Option<isocast.control.Controller> = if !imported.is_empty() { .Some(s.ctl.clone()) } else { .None }
     let old_keys = s.ctl.keys.clone()
     let before_pages = if source_edits.is_empty() { [] } else { browser_file_keys(s.book.collection, s.ctl.setup.raw) }
+    let before_folder = s.ctl.setup.recording.folder.clone()
     let before_bindings_raw = s.ctl.setup.raw.clone()
     let before_bindings_col = s.book.collection.clone()
     let before_grants = s.binding_grants.clone()
@@ -1381,21 +1405,17 @@ priv fn dispatch_request(
             out.reply = .Immediate(isocast.proto.success(req.id, isocast.proto.merge_patch(result, extra)))
         }
     }
-    if out.reply is .Immediate(text) && text.contains("\"error\"") {
+    if hotkey && out.reply is .Immediate(text) && text.contains("\"error\"") {
         let msg = std.json.Value.parse(text) ?? .Null
         let error = isocast.proto.get(msg, "error")
         if isocast.proto.get(error, "code").as_i64() is .Some(code) {
-            let scrubbed = isocast.proto.RpcError { code, message: scrub(s, isocast.proto.text(error, "message", "request failed")) }
-            if hotkey { return .Failed(scrubbed) }
-            out.reply = .Immediate(isocast.proto.failure(req.id, scrubbed))
+            return .Failed(isocast.proto.RpcError { code, message: scrub(s, isocast.proto.text(error, "message", "request failed")) })
         }
     }
     if hotkey { out.reply = .Immediate(queued_json.clone()) }
     let person = caller is .LocalPerson { .. }
-    if !hotkey && !person && out.reply is .Immediate(raw) && raw.contains("://") {
-        let msg = std.json.Value.parse(raw) ?? .Null
-        let result = isocast.proto.get(msg, "result")
-        if !result.is_null() { out.reply = .Immediate(isocast.proto.success(req.id, redact_shared_value(result))) }
+    if !hotkey && out.reply is .Immediate(raw) {
+        out.reply = .Immediate(finalize_reply_json(s, !person, raw))
     }
     if (out.effects.any { e => e is .SaveSetupAtomic { .. } }) {
         if remember_browser_files(mut s.page_files, s.book.collection, s.ctl.setup.raw, person, supplied_setup || req.method == "import_obs", source_edits, before_pages) {
@@ -1407,7 +1427,11 @@ priv fn dispatch_request(
             }
         }
     }
-    if (try handle(mut s, id, out)) is .Err(e) {
+    let had_starting = s.starting.is_some()
+    let sent = isocast.proto.get(req_in.params, "patch")
+    let chose_folder = person && (s.ctl.setup.recording.folder != before_folder ||
+        (["recording", "record", "output"].any { k => isocast.proto.get(isocast.proto.get(sent, k), "folder").is_str() }))
+    if (try handle_for(mut s, id, req.method, out, person, chose_folder)) is .Err(e) {
         let .Some(before) = checkpoint else { fail e.clone() }
         s.ctl = before
         if !same_binding_grants(s.binding_grants.view_of(), before_grants.view_of()) {
@@ -1422,6 +1446,7 @@ priv fn dispatch_request(
         }
         return .Handled { replied: true }
     }
+    if !had_starting && s.starting.is_some() && req.method == "start" { s.starting_setup = supplied_setup }
     if s.binding_grants_dirty && s.setup_retry == 0 { s.setup_retry = Host.wall() + 500 }
     sync_key(mut s)
     s.scene_tick = 0
@@ -1526,4 +1551,220 @@ test "shutdown_if_idle refuses every kind of live work and allows idle previews 
     // 7. Already shutting down.
     s.ctl.shutdown_requested = true
     assert (try check_shutdown_if_idle(s, caller, req)) is .Err(e) && e.code == isocast.proto.WRONG_STATE && e.message == "the daemon is already shutting down"
+}
+
+priv const MAX_CLIENT_OUTBOX: u64 = 16777216
+priv const MAX_LOCAL_LARGE_OUTBOX: u64 = 67108864
+priv const MAX_REMOTE_PEER_LARGE_OUTBOX: u64 = 8388608
+priv const MAX_REMOTE_TOTAL_LARGE_OUTBOX: u64 = 16777216
+
+/// Extract the raw JSON-RPC id token from a serialized reply prefix without
+/// parsing the full multi-megabyte result payload.
+priv fn reply_id_json(text: str) -> Option<str> {
+    let prefix = "{\"jsonrpc\":\"2.0\",\"id\":"
+    if !text.starts_with(prefix) { return .None }
+    let start = prefix.len()
+    if start >= text.len() { return .None }
+    let end = start
+    if text.byte(start) == '"' {
+        end = start + 1
+        let limit = std.num.min(text.len(), start + 512)
+        let esc = false
+        while end < limit {
+            let b = text.byte(end)
+            end += 1
+            if esc { esc = false; continue }
+            if b == '\\' { esc = true; continue }
+            if b == '"' { break }
+        }
+        if end >= text.len() || text.byte(end) != ',' { return .None }
+    } else {
+        let limit = std.num.min(text.len(), start + 64)
+        while end < limit && text.byte(end) != ',' { end += 1 }
+        if end == start || end >= text.len() || text.byte(end) != ',' { return .None }
+    }
+    let raw = text[start..end].clone()
+    let doc = std.json.Doc.parse(raw) ?? return .None
+    let r = doc.root()
+    if r.is_str() || r.is_number() || r.is_null() { .Some(raw) } else { .None }
+}
+
+priv fn queue_large_allowed(s: Server, i: u64, total: u64) -> bool {
+    if s.clients[i].out.len() > 65536 || total > MAX_CLIENT_OUTBOX { return false }
+    if s.clients[i].remote {
+        let rid = s.clients[i].remote_id
+        let remote_total = total
+        let peer_total = total
+        for k in 0..s.clients.len() {
+            if k == i || !s.clients[k].remote || s.clients[k].frame_epoch != 0 { continue }
+            let sb = s.clients[k].snap_bytes
+            remote_total = remote_total.saturating_add(sb)
+            if s.clients[k].remote_id == rid { peer_total = peer_total.saturating_add(sb) }
+        }
+        return remote_total <= MAX_REMOTE_TOTAL_LARGE_OUTBOX && peer_total <= MAX_REMOTE_PEER_LARGE_OUTBOX
+    }
+    let local_total = total
+    for k in 0..s.clients.len() {
+        if k == i || s.clients[k].remote { continue }
+        local_total = local_total.saturating_add(s.clients[k].snap_bytes)
+    }
+    local_total <= MAX_LOCAL_LARGE_OUTBOX
+}
+
+priv fn queue_large(mut s: Server, i: u64, text: str) {
+    let existing = s.clients[i].out.len()
+    let need = text.len() + 1
+    let total = existing + need
+    if need >= 262144 && s.clients[i].snap_bytes != 0 && total <= s.clients[i].snap_bytes {
+        if (try s.clients[i].out.try_push(text)).is_err() || (try s.clients[i].out.try_push("\n")).is_err() {
+            s.clients[i].drop = true
+        }
+        return
+    }
+    if queue_large_allowed(s, i, total) {
+        let cap = std.num.min(MAX_CLIENT_OUTBOX + 262144, total + 262144)
+        if (try ipc.Outbox.new(cap.to_u32())) is .Ok(grown) {
+            let old = std.mem.replace(mut s.clients[i].out, move grown)
+            let ok = true
+            while !old.is_empty() {
+                let span = old.peek()
+                let n = span.len()
+                if (try s.clients[i].out.try_push(span)).is_err() || (try old.consume(n)).is_err() {
+                    ok = false
+                    break
+                }
+            }
+            if ok && (try s.clients[i].out.try_push(text)).is_ok() && (try s.clients[i].out.try_push("\n")).is_ok() {
+                s.clients[i].snap_bytes = total
+                return
+            }
+            s.clients[i].drop = true
+            return
+        }
+    }
+    // Keep the peer connected by returning a compact RPC error when a reply
+    // cannot grow its outbox, instead of letting another client's backlog drop it.
+    if reply_id_json(text) is .Some(id_raw) {
+        let msg = if total > MAX_CLIENT_OUTBOX {
+            "reply exceeds maximum output size"
+        } else {
+            "reply not sent: output queue full; the request may have completed, so check before retrying"
+        }
+        let err = "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32000,\"message\":\"$msg\"}}"
+        if (try s.clients[i].out.try_push(err)).is_err() || (try s.clients[i].out.try_push("\n")).is_err() {
+            s.clients[i].drop = true
+        }
+        return
+    }
+    s.clients[i].drop = true
+}
+
+test "queue isolates local replies from remote backlogs and returns errors instead of dropping" {
+    let s = hotkeys_test_server(r##"{"version":1,"name":"Q","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/r","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","color":"#112233"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}]}"##)?
+    // Two remote identities fill the full 16 MiB remote large-reply share (8 MiB each).
+    s.clients.push(Client { fd: 21, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(262144)?, remote: true, remote_id: "peer-a", snap_bytes: MAX_REMOTE_PEER_LARGE_OUTBOX })
+    s.clients.push(Client { fd: 22, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(262144)?, remote: true, remote_id: "peer-b", snap_bytes: MAX_REMOTE_PEER_LARGE_OUTBOX })
+    // Third remote peer requesting a 1 MiB setup reply gets a JSON-RPC error on an open connection.
+    s.clients.push(Client { fd: 23, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(262144)?, remote: true, remote_id: "peer-c" })
+    // Same-identity remote peer over its 8 MiB share also gets an error on an open connection.
+    s.clients.push(Client { fd: 24, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(262144)?, remote: true, remote_id: "peer-a" })
+    // Local clients are unaffected by the full remote share.
+    s.clients.push(Client { fd: 31, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(262144)? })
+    let pref_peer = Client { fd: 32, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(262144)? }
+    pref_peer.out.try_push("{\"event\":1}\n")?
+    s.clients.push(pref_peer)
+    let slow_peer = Client { fd: 33, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(262144)? }
+    slow_peer.out.try_push("x".repeat(262000))?
+    s.clients.push(slow_peer)
+    s.clients.push(Client { fd: 34, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(262144)? })
+
+    let reply1m = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"pad\":\"${"r".repeat(1048576)}\"}}"
+    queue(mut s, 23, reply1m)
+    let c23 = s.clients.find_index { c => c.fd == 23 } ?? { assert false; return }
+    assert !s.clients[c23].drop
+    let err23 = std.text.from_utf8_slice(s.clients[c23].out.peek()) ?? ""
+    assert err23.contains("\"id\":7") && err23.contains("\"error\"") && err23.contains("output queue full")
+
+    let reply_a = "{\"jsonrpc\":\"2.0\",\"id\":\"a1\",\"result\":{\"pad\":\"${"a".repeat(1048576)}\"}}"
+    queue(mut s, 24, reply_a)
+    let c24 = s.clients.find_index { c => c.fd == 24 } ?? { assert false; return }
+    assert !s.clients[c24].drop
+    assert (std.text.from_utf8_slice(s.clients[c24].out.peek()) ?? "").contains("\"id\":\"a1\"")
+
+    // With remote share 100% full, local 1 MiB and 2.5 MiB setup replies still succeed!
+    queue(mut s, 31, reply1m)
+    let c31 = s.clients.find_index { c => c.fd == 31 } ?? { assert false; return }
+    assert !s.clients[c31].drop && s.clients[c31].out.len() == reply1m.len() + 1 && s.clients[c31].snap_bytes == reply1m.len() + 1
+
+    let reply25m = "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"pad\":\"${"b".repeat(2621440)}\"}}"
+    queue(mut s, 32, reply25m)
+    let c32 = s.clients.find_index { c => c.fd == 32 } ?? { assert false; return }
+    assert !s.clients[c32].drop && s.clients[c32].out.len() == 12 + reply25m.len() + 1
+    assert (std.text.from_utf8_slice(s.clients[c32].out.peek()[0..12]) ?? "") == "{\"event\":1}\n"
+
+    // A slow reader backed up past 64 KiB still drops on small pushes without growing.
+    queue(mut s, 33, "y".repeat(300))
+    let c33 = s.clients.find_index { c => c.fd == 33 } ?? { assert false; return }
+    assert s.clients[c33].drop
+
+    // A reply above MAX_CLIENT_OUTBOX returns an RPC error on an open connection.
+    let over = "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"pad\":\"${"z".repeat(MAX_CLIENT_OUTBOX)}\"}}"
+    queue(mut s, 34, over)
+    let c34 = s.clients.find_index { c => c.fd == 34 } ?? { assert false; return }
+    assert !s.clients[c34].drop
+    assert (std.text.from_utf8_slice(s.clients[c34].out.peek()) ?? "").contains("\"id\":99")
+}
+
+test "unrelated local apply does not approve a repointed recording root; naming recording.folder does" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, Surfaces.Disabled, reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }), ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        let d = std.r#test.TempDir.with_prefix("isocast-ctrl-root")?
+        defer d.close()?
+        let base = std.sys.Fs.resolve(d.path())?
+        let os_name = if std.os.target() is .MacOs { "macos" } else { "linux" }
+        let book_dir = "$base/book"
+        let first_dir = "$base/first"
+        let second_dir = "$base/second"
+        let link_dir = "$base/active-link"
+        for dir in [book_dir.clone(), first_dir.clone(), second_dir.clone(), "$base/home"] {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+        std.sys.Fs.symlink(first_dir, link_dir)?
+
+        let cfg = Settings { os: os_name, home: "$base/home", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "$base/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "$base/d.sock", setup: "$book_dir/live.json",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "$base/logs", require_hw: false }
+        let book = Book { dir: book_dir, log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup("{\"version\":1,\"name\":\"Desk\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"recording\":{\"folder\":\"$link_dir\",\"program\":{\"encoder\":{\"codec\":\"h264\"}}},\"sources\":[{\"id\":\"tone\",\"kind\":\"tone\"}],\"scenes\":[{\"id\":\"main\",\"items\":[]}]}")?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        note_recording_root_for(mut s, link_dir, true)
+        assert all_recording_roots(s).contains(first_dir)
+        assert !all_recording_roots(s).contains(second_dir)
+
+        // Repoint the active link to second_dir; an unrelated local apply signed "app" must not approve second_dir.
+        std.sys.Fs.remove(link_dir)?
+        std.sys.Fs.symlink(second_dir, link_dir)?
+        let app_caller = isocast.proto.attributed(.LocalPerson { by: "local" }, "app")
+        let unrelated = isocast.proto.Request {
+            id: isocast.proto.value(1u64),
+            method: "apply",
+            params: isocast.proto.parse_json(r#"{"revision":0,"patch":{"name":"Renamed"}}"#)?,
+        }
+        let _ = dispatch_request(mut s, mut io, 999, 0, 0, app_caller.clone(), unrelated, "", false, "")?
+        assert s.ctl.revision == 1
+        assert !all_recording_roots(s).contains(second_dir)
+
+        // A local patch explicitly naming recording.folder approves the new target.
+        let explicit = isocast.proto.Request {
+            id: isocast.proto.value(2u64),
+            method: "apply",
+            params: isocast.proto.parse_json("{\"revision\":1,\"patch\":{\"recording\":{\"folder\":\"$link_dir\"}}}")?,
+        }
+        let _ = dispatch_request(mut s, mut io, 999, 0, 0, app_caller, explicit, "", false, "")?
+        assert s.ctl.revision == 2
+        assert all_recording_roots(s).contains(second_dir)
+    }
 }
