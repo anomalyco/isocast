@@ -7,6 +7,9 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <pthread.h>
 #include <stdio.h>
 #include <stddef.h>
@@ -1643,6 +1646,8 @@ static void destroy(Engine *e) {
     free(e);
 }
 
+static int open_engines;
+
 int32_t blood_vk_open(uint32_t depth, const uint8_t *dir, size_t nd, const uint8_t *cache, size_t nc,
                       uint32_t *id, uint32_t *gen) {
     if (!depth || depth > DEPTH || !nd || nd >= PATH_MAX || nc >= PATH_MAX ||
@@ -1666,6 +1671,7 @@ int32_t blood_vk_open(uint32_t depth, const uint8_t *dir, size_t nd, const uint8
             s->engine = e;
             *id = i;
             *gen = ++s->gen;
+            __atomic_add_fetch(&open_engines, 1, __ATOMIC_SEQ_CST);
             return unlock(i, 0);
         }
         unlock(i, 0);
@@ -1679,5 +1685,13 @@ int32_t blood_vk_close(uint32_t id, uint32_t gen) {
     if (!e) return STALE;
     slots[id].engine = NULL;
     destroy(e);
-    return unlock(id, 0);
+    int rc = unlock(id, 0);
+    int left = __atomic_sub_fetch(&open_engines, 1, __ATOMIC_SEQ_CST);
+    (void)left;
+#ifdef __GLIBC__
+    /* Release freed per-thread arena heaps (e.g. driver/LLVM shader buffers)
+     * so repeated engine restarts across worker-pool threads do not retain RSS. */
+    if (!left) (void)malloc_trim(0);
+#endif
+    return rc;
 }

@@ -534,16 +534,20 @@ priv fn put_back(mut m: Model, b: Backup) {
 
 /// Picks a source, or none. An open inspector goes along to it.
 pub fn pick_source(mut m: Model, id: str) {
+    if m.source_sel != id { m.stagex.color_to = ""; m.stagex.color_text = "" }
     m.source_sel = id.clone()
-    if !m.ed.open.is_empty() && !id.is_empty() && (m.ed.open != id || m.propsx.open_source) { m.ed.open = id.clone(); m.ed.plugin = ""; m.ed.want = ""; m.propsx.open_source = false; props_reset_inspector(mut m) }
+    m.propsx.marked = []
+    m.propsx.marked_scene = ""
+    m.propsx.text_focused = false
+    let inspectable = !id.is_empty() && (props_item_at(m.raw, m.edited(), id).is_some() || look_up(m.raw, "sources@$id").is_object())
+    if !m.ed.open.is_empty() && inspectable && (m.ed.open != id || m.propsx.open_source) { m.ed.open = id.clone(); m.ed.plugin = ""; m.ed.want = ""; m.propsx.open_source = false; props_reset_inspector(mut m) }
 }
 
-/// Asks in the row before the picked source goes.
+/// Asks before the picked source (or multi-selection) goes.
 priv fn ask_drop(mut m: Model) {
-    let .Some(i) = m.find_source(m.source_sel) else { return }
-    if m.sources[i].locked { m.note = "Unlock ${m.sources[i].name} to remove it"; return }
-    reveal(mut m, .Sources, false)
-    m.ed.ask = "source:${m.source_sel}"
+    if m.find_source(m.source_sel).is_none() { return }
+    let sel = m.source_sel.clone()
+    props_ask_remove(mut m, sel)
 }
 
 priv fn set_source(mut m: Model, mut out: Vec<Cmd>, id: str, visible: Option<bool>, opacity: Option<f32>, commit: bool) {
@@ -603,6 +607,7 @@ pub fn update(mut m: Model, move msg: Msg) -> Vec<Cmd> {
     if !m.propsx.naming.is_empty() && (msg is .Select(_) | .Take | .Cut | .Studio | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .AddSource | .Record | .Set(.RecordKey(_))) { props_update(mut m, mut out, .Named) }
     if msg is .Select(_) | .PickSource(_) | .Canvas(.Press { .. }) | .Canvas(.Crop { .. }) | .Take | .Cut | .Studio { m.ed.ask = "" }
     for x in move apply(mut m, move msg) { out.push(move x) }
+    frame_sync_holds(mut m, mut out)
     if m.ed.scene != m.edited() && m.raw.is_object() {
         m.typing = [t.clone() for t in m.typing if !(t.to.starts_with("rect:") || t.to.starts_with("crop:") || t.to.starts_with("edit:scenes@") || props_scene_typed(t.to))]
         m.propsx.naming = ""
@@ -659,7 +664,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             m.sources[i].locked = on
             patch(mut m, mut out, item_patch(m, id, jo([("locked", jn(on))])), "${if on { "Lock" } else { "Unlock" }} ${m.sources[i].name}")
         }
-        .PickSource(id) => pick_source(mut m, if m.source_sel == id { "" } else { id })
+        .PickSource(id) => pick_source(mut m, if m.source_sel == id && m.propsx.marked.is_empty() { "" } else { id })
         .Opacity { id, value, commit } => set_source(mut m, mut out, id, .None, .Some(value), commit)
         .AddSource => { if m.sheet is .Settings && m.set.dirty { m.set.failed = "Apply or cancel your changes first" } else { let kind = m.ed.kind.clone(); open_add(mut m, mut out, kind) } }
         .RemoveSource => ask_drop(mut m)
@@ -836,8 +841,9 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .Unsample => leave_sample(mut m, mut out)
         .Hide => { if m.docked { m.hidden = true } else { ask_to_leave(mut m, mut out) } }
         .QuitAsk => ask_to_leave(mut m, mut out)
-        .QuitKeep => out.push(.Quit)
+        .QuitKeep => { frame_release_holds(mut m, mut out); out.push(.Quit) }
         .QuitStop => {
+            frame_release_holds(mut m, mut out)
             m.leaving_app = .Stopping
             m.leaving_ms = m.now_ms
             m.problem = ""
@@ -876,7 +882,7 @@ priv fn ask_to_leave(mut m: Model, mut out: Vec<Cmd>) {
     } else if saving(m) {
         m.leaving_app = .Saving
         m.leaving_ms = m.now_ms
-    } else { m.leaving_app = .None; out.push(.Quit) }
+    } else { m.leaving_app = .None; frame_release_holds(mut m, mut out); out.push(.Quit) }
 }
 
 /// Whether an edit is still on its way to the engine.
@@ -904,6 +910,7 @@ priv fn show_sample(mut m: Model) {
     let away_t = if m.remote_engine { m.farx.target.clone() } else { "" }
     let away_p = if m.remote_engine { m.farx.pin.clone() } else { "" }
     let next = Model { away_from: m.socket.clone(), farx: FarState { away_target: away_t, away_pin: away_p, saved_name: m.farx.saved_name.clone(), saved_addr: m.farx.saved_addr.clone(), paired: m.farx.paired.clone(), paired_loaded: m.farx.paired_loaded }, desk: m.desk.clone(), prefs: m.prefs.clone(), monitor_px: m.monitor_px, native: m.native, docked: m.docked, ..demo_at(m.now_ms) }
+    next.framex.hide_status = next.desk.hide_status
     prime(mut next)
     m = next
     sync_studio(mut m)
@@ -918,6 +925,7 @@ priv fn leave_sample(mut m: Model, mut out: Vec<Cmd>) {
         farx: FarState { target, pin: pin.clone(), engine_id: pin, saved_name: if is_remote { m.farx.saved_name.clone() } else { "" }, saved_addr: if is_remote { m.farx.saved_addr.clone() } else { "" }, want_link: is_remote, paired: m.farx.paired.clone(), paired_loaded: m.farx.paired_loaded },
         desk: m.desk.clone(), prefs: m.prefs.clone(), monitor_px: m.monitor_px, native: m.native, docked: m.docked,
         templates: m.templates.clone(), now_ms: m.now_ms }
+    next.framex.hide_status = next.desk.hide_status
     m = next
     sync_studio(mut m)
     if !is_remote { out.push(.Engine) }

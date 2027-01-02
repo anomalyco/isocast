@@ -105,6 +105,31 @@ pub fn encode_shm_frame(m: MeterSnapshot, mut dst: [u8]) -> u64 fails { Error } 
     size
 }
 
+/// Encode an all-silence AGM1 frame without allocating, used when a privacy
+/// epoch advances before the graph has processed a quantum in the new epoch.
+pub fn encode_silent_shm_frame(inputs: u64, buses: u64, epoch: u64, sequence: u64, mut dst: [u8]) -> u64 fails { Error } {
+    let count = inputs.saturating_add(buses)
+    if inputs > 65535 || buses > 65535 { fail .Capacity }
+    let size = 32 + count * 44
+    if dst.len() < size { fail .Capacity }
+    std.bytes.store_u32_le_slice(mut dst, 0, 0x314d4741)
+    std.bytes.store_u32_le_slice(mut dst, 4, size.to_u32())
+    std.bytes.store_u64_le_slice(mut dst, 8, epoch)
+    std.bytes.store_u64_le_slice(mut dst, 16, sequence)
+    std.bytes.store_u32_le_slice(mut dst, 24, inputs.to_u32())
+    std.bytes.store_u32_le_slice(mut dst, 28, buses.to_u32())
+    let floor_bits = (-120.0f32).to_bits()
+    for i in 0..count {
+        let base = 32 + i * 44
+        for j in 0u64..9 {
+            let bits = if j == 6 || j == 7 { floor_bits } else { 0u32 }
+            std.bytes.store_u32_le_slice(mut dst, base + j * 4, bits)
+        }
+        std.bytes.store_u64_le_slice(mut dst, base + 36, 0u64)
+    }
+    size
+}
+
 /// Decode a stable copy, after checking the enclosing seqlock.
 pub fn decode_shm_frame(src: [u8]) -> MeterSnapshot fails { Error } {
     if src.len() < 32 || std.bytes.load_u32_le(src, 0) != 0x314d4741 { fail .InvalidBlock }
@@ -160,4 +185,13 @@ test "K-weighted loudness, mono-left detection and seqlock payload round-trip" {
     let _ = encode_shm_frame(e.snapshot(), mut wire)?
     let decoded = decode_shm_frame(wire)?
     assert decoded.rows[0].clips == 128 && decoded.rows[0].true_peak_l > 1.0
+    let s_before = std.perf.heap_allocs()
+    let s_len = encode_silent_shm_frame(2, 1, 9, 42, mut wire)?
+    assert std.perf.heap_allocs() == s_before && s_len == 32 + 3 * 44
+    let silent = decode_shm_frame(wire[0..s_len])?
+    assert silent.epoch == 9 && silent.sequence == 42 && silent.inputs() == 2 && silent.buses() == 1
+    for r in silent.meters() {
+        assert r.peak_l == 0.0 && r.peak_r == 0.0 && r.rms_l == 0.0 && r.rms_r == 0.0
+        assert r.momentary == -120.0 && r.short_term == -120.0 && r.clips == 0
+    }
 }
