@@ -69,6 +69,6 @@ fi
 if [ ! -f package.lock ]; then cp apps/isocastd-linux/package.lock package.lock; fi
 "$BLOOD" pkg fetch
 "$BLOOD" load .
-"$BLOOD" build --release --opt z --lto full isocastd_linux.main -o "$bin"
+"$BLOOD" build --release --opt "${BLOOD_OPT:-2}" --lto "${BLOOD_LTO:-full}" isocastd_linux.main -o "$bin"
 strip "$bin"
 echo "stripped bytes: $(wc -c < "$bin")"
