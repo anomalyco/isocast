@@ -60,7 +60,7 @@ priv fn wasm_live_lead(m: Mixer, d: Demand, fps: u32) -> u64 {
     for j in 0..m.voices.len() {
         let v = m.voices[j]
         if !v.live || v.guests.is_empty() { continue }
-        let ctl = d.sounds[j]
+        let ctl = voice_control(m, d, j)
         if !(ctl.active || ctl.monitor || ctl.isolated || ctl.key) { continue }
         let active = ctl.filter < 32 || v.guests.any { t => (!t.pub_off && t.pub_id != 0) || (!t.iso_off && t.iso_id != 0) }
         if !active { continue }
@@ -320,39 +320,45 @@ priv fn flush_wasm_misses(bus: WasmBus) needs { Host } {
     }
 }
 
-@overflow(wrap)
-priv fn wasm_name_hash(s: str) -> u64 {
-    let h = 14695981039346656037u64
-    for i in 0u64..s.len() { h = (h ^ s.byte(i).to_u64()) * 1099511628211u64 }
-    if h == 0 { 1u64 } else { h }
+priv fn next_wasm_priv_gen(mut ms: WasmMediaState) -> u64 {
+    let gen = ms.next_priv_gen
+    ms.next_priv_gen = if gen >= 0xfffffu64 { 1u64 } else { gen + 1 }
+    gen
 }
 
 priv fn update_monitor_privacy(bus: WasmBus, m: Mixer, d: Demand, disk: bool, live: bool, listening: bool) {
     let has_out = disk || live || d.remote > 0
+    let n = std.num.min(m.voices.len(), 32u64)
     bus.media.with { mut ms =>
-        for j in 0..std.num.min(m.voices.len(), 32u64) {
+        let old_names = ms.voice_names.clone()
+        let old_voices = ms.voices
+        let next_names = Vec.filled(32, "")
+        let next_voices = [WasmVoiceState {}; 32]
+        for j in 0u64..n {
             if m.voices[j].guests.is_empty() { continue }
-            let nh = wasm_name_hash(m.voices[j].name)
-            if ms.voices[j].name_hash != 0 && ms.voices[j].name_hash != nh {
-                ms.voices[j].was_mon_only = false
-                ms.voices[j].pub_primed = false
-                ms.voices[j].iso_primed = false
-                ms.voices[j].priv_gen += 1
+            let name = m.voices[j].name
+            let st = if (old_names.find_index { prior => prior == name }) is .Some(prev_idx) && prev_idx < 32 {
+                old_voices[prev_idx]
+            } else {
+                WasmVoiceState { priv_gen: next_wasm_priv_gen(mut ms) }
             }
-            ms.voices[j].name_hash = nh
-            let ctl = d.sounds[j]
+            let ctl = voice_control(m, d, j)
             let is_public = has_out && (ctl.active || ctl.key)
             let is_mon_only = listening && ctl.monitor && !is_public
             if is_mon_only {
-                ms.voices[j].was_mon_only = true
-            } else if is_public && ms.voices[j].was_mon_only {
+                st.was_mon_only = true
+            } else if is_public && st.was_mon_only {
                 // Transition from private monitor-only to public mix: bump
                 // priv_gen so the worker destroys the VM and linear memory
                 // and outputs reject every pre-switch sample.
-                ms.voices[j].was_mon_only = false
-                ms.voices[j].priv_gen += 1
+                st.was_mon_only = false
+                st.priv_gen = next_wasm_priv_gen(mut ms)
             }
+            next_names[j] = name.clone()
+            next_voices[j] = st
         }
+        ms.voice_names = next_names
+        ms.voices = next_voices
     }
 }
 
@@ -479,7 +485,8 @@ priv fn wasm_insert(bus: WasmBus, mut m: Mixer, j: u64, index: u64, d: Demand, r
     let off = if iso { m.voices[j].guests[index].iso_off } else { m.voices[j].guests[index].pub_off }
     let side = m.voices[j].guests[index].side
     let key_opt = m.voices[j].guests[index].key
-    if id == 0 || off || d.sounds[j].filter >= 32 { return }
+    let ctl = voice_control(m, d, j)
+    if id == 0 || off || ctl.filter >= 32 { return }
     if m.wasm_role != 0 {
         let pipe = bus.media.with { mut ms => ms.pipe_frames }
         let data = WasmInBlock { at: pos, epoch, reset, samples: [0.0; 256], key: [0.0; 256], has_key: false }
@@ -487,7 +494,7 @@ priv fn wasm_insert(bus: WasmBus, mut m: Mixer, j: u64, index: u64, d: Demand, r
             data.samples[2 * i] = input.samples[i]
             data.samples[2 * i + 1] = input.samples[i + 128]
         }
-        if !iso && side && key_opt is .Some(k) && public_key(m, d, k) && d.sounds[k].gain != 0.0 {
+        if !iso && side && key_opt is .Some(k) && public_key(m, d, k) && voice_control(m, d, k).gain != 0.0 {
             data.has_key = true
             for i in 0u64..128 {
                 data.key[2 * i] = clean_filtered_sample(m.voices[k].raw.samples[i])
@@ -591,7 +598,7 @@ priv fn wasm_capture_ready_end(m: Mixer, d: Demand, ports: Vec<Endpoint>, target
         if (mask & (1u32 << j.to_u32())) == 0u32 { continue }
         let v = m.voices[j]
         if !v.live || v.external <= 32 { continue }
-        let ctl = d.sounds[j]
+        let ctl = voice_control(m, d, j)
         let lead = lead_frames(v.comp_latency)
         let need_base = m.origin + lead
         for p in ports {
@@ -688,9 +695,9 @@ priv fn step_pub_voice(b: Bridge, mut pub_feed: Mixer, j: u64, d: Demand, ports:
                 // before its Wasm filters without touching the key voice's own
                 // filter, suppressor, or latency-alignment state.
                 let at = pub_feed.cursor.to_i64()
-                let ctl = d.sounds[k]
+                let ctl = voice_control(pub_feed, d, k)
                 let past = at >= pub_feed.floor && at - ctl.offset >= pub_feed.floor
-                let pub_ok = ctl.cover_safe || past
+                let pub_ok = ctl.assigned && (ctl.cover_safe || past)
                 if pub_feed.voices[k].live { pub_ok = pub_ok && !d.covered && pub_feed.cursor >= pub_feed.public_from }
                 let key_blk = if pub_ok && ctl.key && ctl.gain != 0.0 {
                     let start = cursor_start(pub_feed.voices[k], pub_feed.origin, pub_feed.tone_base, pub_feed.cursor)
@@ -778,20 +785,23 @@ priv fn wasm_prepare(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports: Ve
         pub_feed.epoch = d.epoch
         let has_out = disk || live || d.remote > 0
         let feed_d = d.clone()
-        for j in 0..pub_feed.voices.len() {
-            if disk && j < mix.voices.len() {
+        for j in 0..std.num.min(pub_feed.voices.len(), 32u64) {
+            if disk && j < mix.voices.len() && pub_feed.voices[j].name == mix.voices[j].name {
                 pub_feed.voices[j].began = mix.voices[j].began
                 pub_feed.voices[j].active = mix.voices[j].active
-            } else if live && j < air.voices.len() {
+            } else if live && j < air.voices.len() && pub_feed.voices[j].name == air.voices[j].name {
                 pub_feed.voices[j].began = air.voices[j].began
                 pub_feed.voices[j].active = air.voices[j].active
             }
-            let ctl = d.sounds[j]
-            feed_d.sounds[j].active = (has_out && (ctl.active || ctl.key)) || (listening && (ctl.monitor || ctl.key))
+            let ctl = voice_control(pub_feed, d, j)
+            feed_d.sounds[j] = ctl
+            if ctl.assigned {
+                feed_d.sounds[j].active = (has_out && (ctl.active || ctl.key)) || (listening && (ctl.monitor || ctl.key))
+            }
         }
         for j in 0..std.num.min(pub_feed.voices.len(), 32u64) {
             if !(pub_feed.voices[j].guests.any { t => !t.pub_off && t.pub_id != 0 }) { continue }
-            let ctl = d.sounds[j]
+            let ctl = voice_control(pub_feed, d, j)
             let prog_on = disk && ctl.active && ctl.gain != 0.0
             let vod_on = d.live && d.vod && ctl.active && ctl.vod && ctl.gain != 0.0
             let air_on = live && ctl.active && ctl.gain != 0.0
@@ -863,15 +873,17 @@ priv fn wasm_prepare(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports: Ve
             else { samples(frame_no + ahead_frames, fps).saturating_sub(latency) + 128 }
         if next_iso > 0 {
             let iso_d = d.clone()
-            for j in 0..iso_feed.voices.len() {
-                if j < mix.voices.len() {
+            for j in 0..std.num.min(iso_feed.voices.len(), 32u64) {
+                if j < mix.voices.len() && iso_feed.voices[j].name == mix.voices[j].name {
                     iso_feed.voices[j].began = mix.voices[j].began
                     iso_feed.voices[j].active = mix.voices[j].active
                 }
                 let want = iso_feed.voices[j].guests.any { t => !t.iso_off && t.iso_id != 0 }
+                let ctl = voice_control(iso_feed, d, j)
+                iso_d.sounds[j] = ctl
                 iso_d.sounds[j].active = false
                 iso_d.sounds[j].key = false
-                iso_d.sounds[j].isolated = want && d.sounds[j].isolated
+                iso_d.sounds[j].isolated = want && ctl.isolated
             }
             for j in 0..iso_feed.voices.len() {
                 if iso_d.sounds[j].isolated {
@@ -939,19 +951,21 @@ priv fn wasm_flush_stage(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports
         pub_feed.floor = if d.edge == 0 { -480000i64 } else { samples(slot.to_u64(), fps).to_i64() + (d.edge - due) / 2940 }
         pub_feed.epoch = d.epoch
         let feed_d = d.clone()
-        for j in 0..pub_feed.voices.len() {
-            if from_disk && j < mix.voices.len() {
+        for j in 0..std.num.min(pub_feed.voices.len(), 32u64) {
+            if from_disk && j < mix.voices.len() && pub_feed.voices[j].name == mix.voices[j].name {
                 pub_feed.voices[j].began = mix.voices[j].began
                 pub_feed.voices[j].active = mix.voices[j].active
-            } else if !from_disk && j < air.voices.len() {
+            } else if !from_disk && j < air.voices.len() && pub_feed.voices[j].name == air.voices[j].name {
                 pub_feed.voices[j].began = air.voices[j].began
                 pub_feed.voices[j].active = air.voices[j].active
             }
-            feed_d.sounds[j].active = d.sounds[j].active || d.sounds[j].key
+            let ctl = voice_control(pub_feed, d, j)
+            feed_d.sounds[j] = ctl
+            if ctl.assigned { feed_d.sounds[j].active = ctl.active || ctl.key }
         }
         for j in 0..std.num.min(pub_feed.voices.len(), 32u64) {
             if !(pub_feed.voices[j].guests.any { t => !t.pub_off && t.pub_id != 0 }) { continue }
-            let ctl = d.sounds[j]
+            let ctl = voice_control(pub_feed, d, j)
             if !((ctl.active || ctl.key) && ctl.gain != 0.0) { continue }
             let lead = lead_frames(pub_feed.voices[j].comp_latency)
             let base_off = if !pub_feed.voices[j].live && pub_feed.voices[j].clip.is_none() { pub_feed.tone_base } else { 0i64 }
@@ -1000,15 +1014,17 @@ priv fn wasm_flush_stage(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports
         iso_feed.tone_base = mix.tone_base
         iso_feed.filtered = true
         let iso_d = d.clone()
-        for j in 0..iso_feed.voices.len() {
-            if j < mix.voices.len() {
+        for j in 0..std.num.min(iso_feed.voices.len(), 32u64) {
+            if j < mix.voices.len() && iso_feed.voices[j].name == mix.voices[j].name {
                 iso_feed.voices[j].began = mix.voices[j].began
                 iso_feed.voices[j].active = mix.voices[j].active
             }
             let want = iso_feed.voices[j].guests.any { t => !t.iso_off && t.iso_id != 0 }
+            let ctl = voice_control(iso_feed, d, j)
+            iso_d.sounds[j] = ctl
             iso_d.sounds[j].active = false
             iso_d.sounds[j].key = false
-            iso_d.sounds[j].isolated = want && d.sounds[j].isolated
+            iso_d.sounds[j].isolated = want && ctl.isolated
         }
         let end_iso = ((iso_end + 127) / 128) * 128
         for j in 0..iso_feed.voices.len() {
@@ -1117,8 +1133,10 @@ test "Wasm inserts share one public cache across shifted outputs and isolate ISO
     assert prog.voices[0].comp_latency == 1029 && prog.voices[0].keys.contains(1)
     let d = Demand { wasm: 1, epoch: 1 }
     d.sounds[0].filter = 0
+    bind_sound(mut d.sounds[0], "a", pub_feed.graph_gen)
     d.sounds[1].key = true
     d.sounds[1].gain = 1.0
+    bind_sound(mut d.sounds[1], "b", pub_feed.graph_gen)
     pub_feed.voices[1].audible = true
     pub_feed.voices[1].raw.samples[128] = -0.5
     let ep1 = wasm_eff_epoch(1, 0)
@@ -1216,6 +1234,7 @@ test "Wasm held worker misses one step without resetting guest and emits one war
         bus.media.with { mut ms => wasm_attach(mut m, ms.layout, ms.caches, 1024) }
         let d = Demand { wasm: 1, epoch: 1 }
         d.sounds[0].filter = 0
+        bind_sound(mut d.sounds[0], "a", m.graph_gen)
         // Establish steady state on block 0, then hold the worker during block 1 (at=128).
         let b0 = WasmBatch { id: 1, epoch: ep1, blocks: [WasmInBlock { at: 0, epoch: ep1, reset: true, samples: [1.0; 256], key: [0.0; 256], has_key: false }] }
         let b1 = WasmBatch { id: 1, epoch: ep1, blocks: [WasmInBlock { at: 128, epoch: ep1, reset: false, samples: [1.0; 256], key: [0.0; 256], has_key: false }] }
@@ -2340,4 +2359,57 @@ test "Wasm monitor_only 500 ms echo leaks zero pre-switch audio when switched to
         // Monitor heard the loud private audio; public mix heard ZERO pre-switch echo!
         assert mon_peak > 0.35f32 && pub_leak_peak == 0.0f32
     }
+}
+
+test "reordering a monitor_only Wasm source into a new slot bumps privacy generation and rejects stale controls" {
+    let raw_mon = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"mic","kind":"microphone","audio":{"monitor":"monitor_only"},"audio_filters":[{"kind":"t/echo"}]},{"id":"other","kind":"tone"}],"recording":{"program":{"audio":["mic"]}}}"#
+    let raw_moved = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"other","kind":"tone"},{"id":"mic","kind":"microphone","audio":{"monitor":"monitor_and_output"},"audio_filters":[{"kind":"t/echo"}]}],"recording":{"program":{"audio":["mic"]}}}"#
+    let s1 = isocast.proto.parse_setup(raw_mon)?
+    let s2 = isocast.proto.parse_setup(raw_moved)?
+    let spec = WasmSpec { source: "mic", source_sig: "mic", path: "sources[0].audio_filters[0]", kind: "t/echo",
+        id: "0", order: 0, owner: "t", generation: 1, grant: isocast.proto.object([]),
+        definition: isocast.proto.object([]), given: isocast.proto.object([]), iso: false }
+    let bus = wasm_bus()
+    defer free_wasm(move bus)
+    let m1 = mixer(s1, [], 0)?
+    let d1 = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    sound_controls(mut d1, isocast.control.Controller.new(s1), [spec.clone()])
+    update_monitor_privacy(bus, m1, d1, true, false, true)
+    let gen_before = bus.media.with { mut ms =>
+        assert ms.voices[0].was_mon_only && ms.voice_names[0] == "mic"
+        ms.voices[0].priv_gen
+    }
+    let m2 = mixer(s2, [], 0)?
+    let d2 = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    sound_controls(mut d2, isocast.control.Controller.new(s2), [spec.clone()])
+    update_monitor_privacy(bus, m2, d2, true, false, true)
+    let (gen_after, slot0_name) = bus.media.with { mut ms => (ms.voices[1].priv_gen, ms.voice_names[0].clone()) }
+    assert gen_after != gen_before && slot0_name.is_empty()
+
+    // An already-public Wasm source shifted to a different slot keeps its generation and feed state.
+    bus.media.with { mut ms =>
+        ms.voices[1].pub_primed = true
+        ms.voices[1].pub_cursor = 4096
+    }
+    let raw_shifted = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":60},"sources":[{"id":"mic","kind":"microphone","audio":{"monitor":"monitor_and_output"},"audio_filters":[{"kind":"t/echo"}]}],"recording":{"program":{"audio":["mic"]}}}"#
+    let s3 = isocast.proto.parse_setup(raw_shifted)?
+    let m3 = mixer(s3, [], 0)?
+    let d3 = Demand { wasm: 1, epoch: 1, running: true, record: true }
+    sound_controls(mut d3, isocast.control.Controller.new(s3), [spec.clone()])
+    update_monitor_privacy(bus, m3, d3, true, false, true)
+    let (gen_kept, primed_kept, cursor_kept, slot1_empty) = bus.media.with { mut ms =>
+        (ms.voices[0].priv_gen, ms.voices[0].pub_primed, ms.voices[0].pub_cursor, ms.voice_names[1].is_empty())
+    }
+    assert gen_kept == gen_after && primed_kept && cursor_kept == 4096 && slot1_empty
+
+    // Stale controls from before reorder cannot feed the Wasm filter at the moved slot.
+    let layout = WasmLayout { revision: 1, serial: 1, has_active: true, routes: [
+        WasmRoute { source: "mic", order: 0, side: false, pub_id: 1, pub_delay: 0, pub_off: false }] }
+    let feed = mixer(s2, [], 0)?
+    feed.wasm_role = 1
+    wasm_attach(mut feed, layout, [], 1024)
+    let pcm = audiograph.Block { samples: [0.5; 256] }
+    wasm_insert(bus, mut feed, 1, 0, d1, 0, 0, mut pcm)
+    let staged_n = bus.media.with { mut ms => ms.staged.len() }
+    assert staged_n == 0
 }

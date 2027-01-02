@@ -67,215 +67,288 @@ priv fn source_audio_fields(src: std.json.Value) -> (bool, f64, f64, i64, str) {
     (muted, gain, balance, offset, monitor)
 }
 
-/// Diff two Worlds to produce OBS scene, input, scene-item and transition events.
+priv fn event_data_budget(used_bytes: u64, kind: str) -> u64 {
+    let overhead = 72u64 + std.json.str_encoded_len(kind)
+    if overhead >= MAX_EVENT_BYTES { return 0 }
+    let per_ev = MAX_EVENT_BYTES - overhead
+    if used_bytes >= MAX_DIFF_EVENT_BYTES { return 0 }
+    let rem = MAX_DIFF_EVENT_BYTES - used_bytes
+    if rem <= overhead { return 0 }
+    std.num.min(per_ev, rem - overhead)
+}
+
+priv fn push_diff_event(mut out: Vec<ObsEvent>, mut used_bytes: u64, subscription: u32, kind: str, data: std.json.Value) {
+    if out.len() >= MAX_DIFF_EVENTS { return }
+    let cap = event_data_budget(used_bytes, kind)
+    if cap == 0 { return }
+    let .Some(dlen) = json_encoded_len(data, cap) else { return }
+    used_bytes = used_bytes.saturating_add(72u64).saturating_add(std.json.str_encoded_len(kind)).saturating_add(dlen)
+    out.push(ev(subscription, kind, data))
+}
+
+/// Diff two Worlds to produce bounded OBS scene, input, scene-item and transition events.
 pub fn diff_worlds(old: World, next: World) -> Vec<ObsEvent> {
     let out: Vec<ObsEvent> = []
+    let used_bytes = 0u64
     let old_scenes = old.scenes()
     let new_scenes = next.scenes()
     let old_ids = [isocast.proto.text(s, "id", "") for s in old_scenes]
     let new_ids = [isocast.proto.text(s, "id", "") for s in new_scenes]
+    let old_id_set = std.BTreeSet.new<str>()
+    let new_id_set = std.BTreeSet.new<str>()
+    for s in old_ids { let _ = old_id_set.insert(s.clone()) }
+    for s in new_ids { let _ = new_id_set.insert(s.clone()) }
     let list_changed = false
-    for sc in old_scenes {
-        let sid = isocast.proto.text(sc, "id", "")
-        if !new_ids.contains(sid) {
+    for sid in old_ids {
+        if !new_id_set.contains(sid) {
             list_changed = true
-            out.push(ev(obsws.SCENES, "SceneRemoved", isocast.proto.object([
-                ("sceneName", isocast.proto.string(old.scene_name(sid))),
-                ("sceneUuid", isocast.proto.string(uuid("scene", sid))),
-                ("isGroup", isocast.proto.value(false)),
-            ])))
+            if out.len() < MAX_DIFF_EVENTS && old.scene_name_len(sid) + 128 <= event_data_budget(used_bytes, "SceneRemoved") {
+                push_diff_event(mut out, mut used_bytes, obsws.SCENES, "SceneRemoved", isocast.proto.object([
+                    ("sceneName", isocast.proto.string(old.scene_name(sid))),
+                    ("sceneUuid", isocast.proto.string(uuid("scene", sid))),
+                    ("isGroup", isocast.proto.value(false)),
+                ]))
+            }
         }
     }
-    for sc in new_scenes {
-        let sid = isocast.proto.text(sc, "id", "")
-        if !old_ids.contains(sid) {
+    for sid in new_ids {
+        if !old_id_set.contains(sid) {
             list_changed = true
-            out.push(ev(obsws.SCENES, "SceneCreated", isocast.proto.object([
-                ("sceneName", isocast.proto.string(next.scene_name(sid))),
-                ("sceneUuid", isocast.proto.string(uuid("scene", sid))),
-                ("isGroup", isocast.proto.value(false)),
-            ])))
+            if out.len() < MAX_DIFF_EVENTS && next.scene_name_len(sid) + 128 <= event_data_budget(used_bytes, "SceneCreated") {
+                push_diff_event(mut out, mut used_bytes, obsws.SCENES, "SceneCreated", isocast.proto.object([
+                    ("sceneName", isocast.proto.string(next.scene_name(sid))),
+                    ("sceneUuid", isocast.proto.string(uuid("scene", sid))),
+                    ("isGroup", isocast.proto.value(false)),
+                ]))
+            }
         } else if old.scene_name(sid) != next.scene_name(sid) {
             list_changed = true
-            out.push(ev(obsws.SCENES, "SceneNameChanged", isocast.proto.object([
-                ("sceneUuid", isocast.proto.string(uuid("scene", sid))),
-                ("oldSceneName", isocast.proto.string(old.scene_name(sid))),
-                ("sceneName", isocast.proto.string(next.scene_name(sid))),
-            ])))
+            let need = old.scene_name_len(sid).saturating_add(next.scene_name_len(sid)).saturating_add(128u64)
+            if out.len() < MAX_DIFF_EVENTS && need <= event_data_budget(used_bytes, "SceneNameChanged") {
+                push_diff_event(mut out, mut used_bytes, obsws.SCENES, "SceneNameChanged", isocast.proto.object([
+                    ("sceneUuid", isocast.proto.string(uuid("scene", sid))),
+                    ("oldSceneName", isocast.proto.string(old.scene_name(sid))),
+                    ("sceneName", isocast.proto.string(next.scene_name(sid))),
+                ]))
+            }
         }
     }
-    if list_changed || old_ids != new_ids {
-        out.push(ev(obsws.SCENES, "SceneListChanged", isocast.proto.object([
-            ("scenes", isocast.proto.array(next.scene_list())),
-        ])))
+    if (list_changed || old_ids != new_ids) && out.len() < MAX_DIFF_EVENTS {
+        let cap = event_data_budget(used_bytes, "SceneListChanged")
+        if cap > 32 {
+            let sb = SizeBudget.new(cap - 16)
+            if next.try_scene_list_bounded(mut sb) is .Some(rows) {
+                push_diff_event(mut out, mut used_bytes, obsws.SCENES, "SceneListChanged", isocast.proto.object([
+                    ("scenes", isocast.proto.array(rows)),
+                ]))
+            }
+        }
     }
 
     // Inputs
     for src in old.sources() {
+        if out.len() >= MAX_DIFF_EVENTS { break }
         let sid = isocast.proto.text(src, "id", "")
         if next.source(sid).is_none() {
-            out.push(ev(obsws.INPUTS, "InputRemoved", isocast.proto.object([
-                ("inputName", isocast.proto.string(old.input_name(sid))),
-                ("inputUuid", isocast.proto.string(uuid("input", sid))),
-            ])))
+            if old.input_name_len(sid) + 128 <= event_data_budget(used_bytes, "InputRemoved") {
+                push_diff_event(mut out, mut used_bytes, obsws.INPUTS, "InputRemoved", isocast.proto.object([
+                    ("inputName", isocast.proto.string(old.input_name(sid))),
+                    ("inputUuid", isocast.proto.string(uuid("input", sid))),
+                ]))
+            }
         }
     }
     for src in next.sources() {
+        if out.len() >= MAX_DIFF_EVENTS { break }
         let sid = isocast.proto.text(src, "id", "")
-        let name = next.input_name(sid)
+        let name_len = next.input_name_len(sid)
         let u = uuid("input", sid)
         let .Some(before) = old.source(sid) else {
-            let data = next.input_entry(src)
-            data = json_set(data, "inputSettings", settings_of(src))
-            data = json_set(data, "defaultInputSettings", isocast.proto.object([]))
-            out.push(ev(obsws.INPUTS, "InputCreated", data))
+            let cap = event_data_budget(used_bytes, "InputCreated")
+            let base_bytes = next.input_entry_bytes(src).saturating_add(64u64)
+            if base_bytes < cap {
+                let s_new = settings_of(src)
+                if json_encoded_len(s_new, cap - base_bytes).is_some() {
+                    let data = next.input_entry(src)
+                    data = json_set(data, "inputSettings", s_new)
+                    data = json_set(data, "defaultInputSettings", isocast.proto.object([]))
+                    push_diff_event(mut out, mut used_bytes, obsws.INPUTS, "InputCreated", data)
+                }
+            }
             continue
         }
+        let name = next.input_name(sid)
         let old_name = old.input_name(sid)
         if old_name != name {
-            out.push(ev(obsws.INPUTS, "InputNameChanged", isocast.proto.object([
-                ("inputUuid", isocast.proto.string(u)),
-                ("oldInputName", isocast.proto.string(old_name)),
-                ("inputName", isocast.proto.string(name)),
-            ])))
+            let need = old.input_name_len(sid).saturating_add(name_len).saturating_add(128u64)
+            if need <= event_data_budget(used_bytes, "InputNameChanged") {
+                push_diff_event(mut out, mut used_bytes, obsws.INPUTS, "InputNameChanged", isocast.proto.object([
+                    ("inputUuid", isocast.proto.string(u)),
+                    ("oldInputName", isocast.proto.string(old_name)),
+                    ("inputName", isocast.proto.string(name)),
+                ]))
+            }
         }
         let (a_muted, a_gain, a_bal, a_off, a_mon) = source_audio_fields(before)
         let (b_muted, b_gain, b_bal, b_off, b_mon) = source_audio_fields(src)
-        if a_muted != b_muted {
-            out.push(ev(obsws.INPUTS, "InputMuteStateChanged", isocast.proto.object([
+        if a_muted != b_muted && name_len + 128 <= event_data_budget(used_bytes, "InputMuteStateChanged") {
+            push_diff_event(mut out, mut used_bytes, obsws.INPUTS, "InputMuteStateChanged", isocast.proto.object([
                 ("inputName", isocast.proto.string(name)),
                 ("inputUuid", isocast.proto.string(u)),
                 ("inputMuted", isocast.proto.value(b_muted)),
-            ])))
+            ]))
         }
-        if a_gain != b_gain {
-            out.push(ev(obsws.INPUTS, "InputVolumeChanged", isocast.proto.object([
+        if a_gain != b_gain && name_len + 160 <= event_data_budget(used_bytes, "InputVolumeChanged") {
+            push_diff_event(mut out, mut used_bytes, obsws.INPUTS, "InputVolumeChanged", isocast.proto.object([
                 ("inputName", isocast.proto.string(name)),
                 ("inputUuid", isocast.proto.string(u)),
                 ("inputVolumeMul", isocast.proto.value(db_to_mul(b_gain))),
                 ("inputVolumeDb", isocast.proto.value(b_gain)),
-            ])))
+            ]))
         }
-        if a_bal != b_bal {
-            out.push(ev(obsws.INPUTS, "InputAudioBalanceChanged", isocast.proto.object([
+        if a_bal != b_bal && name_len + 140 <= event_data_budget(used_bytes, "InputAudioBalanceChanged") {
+            push_diff_event(mut out, mut used_bytes, obsws.INPUTS, "InputAudioBalanceChanged", isocast.proto.object([
                 ("inputName", isocast.proto.string(name)),
                 ("inputUuid", isocast.proto.string(u)),
                 ("inputAudioBalance", isocast.proto.value((b_bal + 1.0) / 2.0)),
-            ])))
+            ]))
         }
-        if a_off != b_off {
-            out.push(ev(obsws.INPUTS, "InputAudioSyncOffsetChanged", isocast.proto.object([
+        if a_off != b_off && name_len + 140 <= event_data_budget(used_bytes, "InputAudioSyncOffsetChanged") {
+            push_diff_event(mut out, mut used_bytes, obsws.INPUTS, "InputAudioSyncOffsetChanged", isocast.proto.object([
                 ("inputName", isocast.proto.string(name)),
                 ("inputUuid", isocast.proto.string(u)),
                 ("inputAudioSyncOffset", isocast.proto.value(b_off)),
-            ])))
+            ]))
         }
-        if a_mon != b_mon {
-            out.push(ev(obsws.INPUTS, "InputAudioMonitorTypeChanged", isocast.proto.object([
+        if a_mon != b_mon && name_len + 160 <= event_data_budget(used_bytes, "InputAudioMonitorTypeChanged") {
+            push_diff_event(mut out, mut used_bytes, obsws.INPUTS, "InputAudioMonitorTypeChanged", isocast.proto.object([
                 ("inputName", isocast.proto.string(name)),
                 ("inputUuid", isocast.proto.string(u)),
                 ("monitorType", isocast.proto.string(monitor_type(b_mon))),
-            ])))
+            ]))
         }
         let s_new = settings_of(src)
         if settings_of(before) != s_new {
-            out.push(ev(obsws.INPUTS, "InputSettingsChanged", isocast.proto.object([
-                ("inputName", isocast.proto.string(name)),
-                ("inputUuid", isocast.proto.string(u)),
-                ("inputSettings", s_new),
-            ])))
+            let cap = event_data_budget(used_bytes, "InputSettingsChanged")
+            let base_bytes = name_len.saturating_add(128u64)
+            if base_bytes < cap && json_encoded_len(s_new, cap - base_bytes).is_some() {
+                push_diff_event(mut out, mut used_bytes, obsws.INPUTS, "InputSettingsChanged", isocast.proto.object([
+                    ("inputName", isocast.proto.string(name)),
+                    ("inputUuid", isocast.proto.string(u)),
+                    ("inputSettings", s_new),
+                ]))
+            }
         }
     }
 
     // Scene items in scenes present in both setups
     for sc in new_scenes {
+        if out.len() >= MAX_DIFF_EVENTS { break }
         let sid = isocast.proto.text(sc, "id", "")
         let .Some(before) = old.scene(sid) else { continue }
+        let sname_len = next.scene_name_len(sid)
         let sname = next.scene_name(sid)
         let suuid = uuid("scene", sid)
         let old_list = isocast.proto.items(isocast.proto.get(before, "items"))
         let new_list = isocast.proto.items(isocast.proto.get(sc, "items"))
         let oids = [item_id(sid, old_list[i], i) for i in 0..old_list.len()]
         let nids = [item_id(sid, new_list[i], i) for i in 0..new_list.len()]
+        let old_pos = std.BTreeMap.new<i64, u64>()
+        let new_set = std.BTreeSet.new<i64>()
+        for i in 0..oids.len() {
+            if !old_pos.contains(oids[i]) { old_pos.insert(oids[i], i) }
+        }
+        for i in 0..nids.len() { let _ = new_set.insert(nids[i]) }
         for i in 0..old_list.len() {
+            if out.len() >= MAX_DIFF_EVENTS { break }
             let iid = oids[i]
-            if !nids.contains(iid) {
-                let (src_name, src_uuid, _, _) = old.item_source(old_list[i])
-                out.push(ev(obsws.SCENE_ITEMS, "SceneItemRemoved", isocast.proto.object([
-                    ("sceneName", isocast.proto.string(sname)),
-                    ("sceneUuid", isocast.proto.string(suuid)),
-                    ("sourceName", isocast.proto.string(src_name)),
-                    ("sourceUuid", isocast.proto.string(src_uuid)),
-                    ("sceneItemId", isocast.proto.value(iid)),
-                ])))
+            if !new_set.contains(iid) {
+                let (src_len, _) = old.item_source_lens(old_list[i])
+                if sname_len.saturating_add(src_len).saturating_add(192u64) <= event_data_budget(used_bytes, "SceneItemRemoved") {
+                    let (src_name, src_uuid, _, _) = old.item_source(old_list[i])
+                    push_diff_event(mut out, mut used_bytes, obsws.SCENE_ITEMS, "SceneItemRemoved", isocast.proto.object([
+                        ("sceneName", isocast.proto.string(sname)),
+                        ("sceneUuid", isocast.proto.string(suuid)),
+                        ("sourceName", isocast.proto.string(src_name)),
+                        ("sourceUuid", isocast.proto.string(src_uuid)),
+                        ("sceneItemId", isocast.proto.value(iid)),
+                    ]))
+                }
             }
         }
         for i in 0..new_list.len() {
+            if out.len() >= MAX_DIFF_EVENTS { break }
             let iid = nids[i]
-            let was_idx = oids.find_index { x => x == iid }
-            let .Some(oi) = was_idx else {
-                let (src_name, src_uuid, _, _) = next.item_source(new_list[i])
-                out.push(ev(obsws.SCENE_ITEMS, "SceneItemCreated", isocast.proto.object([
-                    ("sceneName", isocast.proto.string(sname)),
-                    ("sceneUuid", isocast.proto.string(suuid)),
-                    ("sourceName", isocast.proto.string(src_name)),
-                    ("sourceUuid", isocast.proto.string(src_uuid)),
-                    ("sceneItemId", isocast.proto.value(iid)),
-                    ("sceneItemIndex", isocast.proto.value(i)),
-                ])))
+            let .Some(oi) = old_pos.get_cloned(iid) else {
+                let (src_len, _) = next.item_source_lens(new_list[i])
+                if sname_len.saturating_add(src_len).saturating_add(216u64) <= event_data_budget(used_bytes, "SceneItemCreated") {
+                    let (src_name, src_uuid, _, _) = next.item_source(new_list[i])
+                    push_diff_event(mut out, mut used_bytes, obsws.SCENE_ITEMS, "SceneItemCreated", isocast.proto.object([
+                        ("sceneName", isocast.proto.string(sname)),
+                        ("sceneUuid", isocast.proto.string(suuid)),
+                        ("sourceName", isocast.proto.string(src_name)),
+                        ("sourceUuid", isocast.proto.string(src_uuid)),
+                        ("sceneItemId", isocast.proto.value(iid)),
+                        ("sceneItemIndex", isocast.proto.value(i)),
+                    ]))
+                }
                 continue
             }
             let was = old_list[oi]
             let cur = new_list[i]
             let cur_vis = isocast.proto.flag(cur, "visible", true)
-            if isocast.proto.flag(was, "visible", true) != cur_vis {
-                out.push(ev(obsws.SCENE_ITEMS, "SceneItemEnableStateChanged", isocast.proto.object([
+            if isocast.proto.flag(was, "visible", true) != cur_vis && sname_len + 160 <= event_data_budget(used_bytes, "SceneItemEnableStateChanged") {
+                push_diff_event(mut out, mut used_bytes, obsws.SCENE_ITEMS, "SceneItemEnableStateChanged", isocast.proto.object([
                     ("sceneName", isocast.proto.string(sname)),
                     ("sceneUuid", isocast.proto.string(suuid)),
                     ("sceneItemId", isocast.proto.value(iid)),
                     ("sceneItemEnabled", isocast.proto.value(cur_vis)),
-                ])))
+                ]))
             }
             let cur_lock = isocast.proto.flag(cur, "locked", false)
-            if isocast.proto.flag(was, "locked", false) != cur_lock {
-                out.push(ev(obsws.SCENE_ITEMS, "SceneItemLockStateChanged", isocast.proto.object([
+            if isocast.proto.flag(was, "locked", false) != cur_lock && sname_len + 160 <= event_data_budget(used_bytes, "SceneItemLockStateChanged") {
+                push_diff_event(mut out, mut used_bytes, obsws.SCENE_ITEMS, "SceneItemLockStateChanged", isocast.proto.object([
                     ("sceneName", isocast.proto.string(sname)),
                     ("sceneUuid", isocast.proto.string(suuid)),
                     ("sceneItemId", isocast.proto.value(iid)),
                     ("sceneItemLocked", isocast.proto.value(cur_lock)),
-                ])))
+                ]))
             }
         }
-        let kept_old = [x for x in oids if nids.contains(x)]
-        let kept_new = [x for x in nids if oids.contains(x)]
-        if kept_old != kept_new {
-            let rows = [isocast.proto.object([("sceneItemId", isocast.proto.value(nids[i])), ("sceneItemIndex", isocast.proto.value(i))]) for i in 0..nids.len()]
-            out.push(ev(obsws.SCENE_ITEMS, "SceneItemListReindexed", isocast.proto.object([
-                ("sceneName", isocast.proto.string(sname)),
-                ("sceneUuid", isocast.proto.string(suuid)),
-                ("sceneItems", isocast.proto.array(rows)),
-            ])))
+        let kept_old = [x for x in oids if new_set.contains(x)]
+        let kept_new = [x for x in nids if old_pos.contains(x)]
+        if kept_old != kept_new && out.len() < MAX_DIFF_EVENTS {
+            let cap = event_data_budget(used_bytes, "SceneItemListReindexed")
+            let est = sname_len.saturating_add(144u64).saturating_add(nids.len().saturating_mul(48u64))
+            if est <= cap {
+                let rows = [isocast.proto.object([("sceneItemId", isocast.proto.value(nids[i])), ("sceneItemIndex", isocast.proto.value(i))]) for i in 0..nids.len()]
+                push_diff_event(mut out, mut used_bytes, obsws.SCENE_ITEMS, "SceneItemListReindexed", isocast.proto.object([
+                    ("sceneName", isocast.proto.string(sname)),
+                    ("sceneUuid", isocast.proto.string(suuid)),
+                    ("sceneItems", isocast.proto.array(rows)),
+                ]))
+            }
         }
     }
 
     // Transition
-    if old.has_setup() && next.has_setup() {
+    if old.has_setup() && next.has_setup() && out.len() < MAX_DIFF_EVENTS {
         let ta = isocast.proto.get(old.setup, "transition")
         let tb = isocast.proto.get(next.setup, "transition")
         let old_name = preset_name(old.setup, ta)
         let new_name = preset_name(next.setup, tb)
-        if old_name != new_name {
-            out.push(ev(obsws.TRANSITIONS, "CurrentSceneTransitionChanged", isocast.proto.object([
+        if old_name != new_name && std.json.str_encoded_len(new_name) + 128 <= event_data_budget(used_bytes, "CurrentSceneTransitionChanged") {
+            push_diff_event(mut out, mut used_bytes, obsws.TRANSITIONS, "CurrentSceneTransitionChanged", isocast.proto.object([
                 ("transitionName", isocast.proto.string(new_name)),
                 ("transitionUuid", isocast.proto.string(uuid("transition", new_name))),
-            ])))
+            ]))
         }
         let da = transition_duration(ta)
         let db = transition_duration(tb)
         if da != db {
-            out.push(ev(obsws.TRANSITIONS, "CurrentSceneTransitionDurationChanged", isocast.proto.object([
+            push_diff_event(mut out, mut used_bytes, obsws.TRANSITIONS, "CurrentSceneTransitionDurationChanged", isocast.proto.object([
                 ("transitionDuration", isocast.proto.value(db)),
-            ])))
+            ]))
         }
     }
     out
@@ -324,7 +397,7 @@ priv fn Tracker.apply_setup_diff(mut t: Tracker, live: std.json.Value) -> Vec<Ob
     let rev = isocast.proto.number(live, "revision", 0)
     let setup = isocast.proto.get(live, "setup")
     if rev == t.world.revision && setup == t.world.setup { return [] }
-    let next = World { revision: rev, setup, program: t.world.program.clone(), preview: t.world.preview.clone() }
+    let next = World.from_parts(rev, setup, t.world.program, t.world.preview)
     let old = t.world.clone()
     t.world = next
     diff_worlds(old, t.world)
@@ -464,9 +537,13 @@ pub fn Tracker.sync_state(mut t: Tracker, live: std.json.Value, status: std.json
 }
 
 pub fn meter_levels_event(w: World, levels: Vec<(str, f64, f64)>) -> ObsEvent {
+    let b = SizeBudget.new(MAX_EVENT_BYTES - 128)
+    let _ = b.try_charge(16u64)
     let inputs: Vec<std.json.Value> = []
     for (src_id, rms_db, peak_db) in levels {
         if w.source(src_id).is_none() { continue }
+        let sep = if inputs.is_empty() { 0u64 } else { 1u64 }
+        if !b.try_charge(sep + 160u64 + w.input_name_len(src_id)) { continue }
         let mag = db_to_mul(std.f64.max(rms_db, -100.0))
         let peak = db_to_mul(std.f64.max(peak_db, -100.0))
         let ch = isocast.proto.array([isocast.proto.value(mag), isocast.proto.value(peak), isocast.proto.value(peak)])

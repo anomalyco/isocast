@@ -13,7 +13,7 @@ pub fn may_call(role: Role, method: str) -> bool {
         "virtual_camera_remove" | "request_permissions" | "open_permission_settings" |
         "screen_pick" | "remote_enable" | "remote_disable" | "remote_pair" |
         "remote_pair_begin" | "remote_pair_finish" | "remote_pair_cancel" |
-        "remote_revoke" | "remote_set_role" => false,
+        "remote_revoke" | "remote_set_role" | "report_file" => false,
 
         "vst3_list" | "bug_report" | "take_export_nle" => false,
 
@@ -37,7 +37,7 @@ pub fn may_call(role: Role, method: str) -> bool {
         "stream_destination_set" | "canvas_add" | "canvas_set" | "canvas_remove" |
         "library" | "library_get" | "library_create" | "library_rename" | "library_delete" |
         "library_switch" | "library_import" | "library_import_obs" | "plugin_list" |
-        "data_set" | "data_delete" | "logs" | "report_file" | "hotkeys_get" | "hotkeys_set" |
+        "data_set" | "data_delete" | "logs" | "hotkeys_get" | "hotkeys_set" |
         "hotkeys_actions" | "hotkeys_input" | "debug_status" | "list_projects" |
         "rename_project" | "estimate_capacity" | "obs_discover" | "speed_test" |
         "optimize" | "remote_clients" | "machine_profile" | "gpu_adapter" | "folder_roots" |
@@ -66,12 +66,81 @@ pub fn Policy.may_call(policy: Policy, role: Role, method: str) -> bool {
     }
 }
 
+/// Shared classifier for credential-bearing stream/setup field names, reused by
+/// both setup validation (`isocast.proto`) and remote client transport preflight.
+pub fn is_stream_credential_field(field: str) -> bool {
+    if field is "service" | "server" | "video_bitrate_kbps" | "rate_control"
+        | "keyframe_interval_seconds" | "keyint_sec" | "audio_bitrate_kbps"
+        | "width" | "height" | "reconnect" | "enabled" | "destinations" | "codec"
+        | "id" | "max_retries" | "delay_seconds" {
+        return false
+    }
+    if field.is_empty() || field.len() > 128 { return false }
+    let key = std.text.ascii_lower_str(field)
+    match key {
+        "password" | "passwd" | "pwd" | "pass" | "passphrase" | "token" | "secret"
+        | "auth" | "oauth" | "bearer" | "jwt" | "authorization" | "credential" | "credentials"
+        | "cred" | "creds" | "cookie" | "cookies" | "apikey" | "accesstoken" | "refreshtoken"
+        | "authtoken" | "sessiontoken" | "bearertoken" | "oauthtoken" | "clientsecret"
+        | "privatekey" | "streamkey" | "key" | "streamid" | "sig" | "signature" | "hmac" | "pin" => return true,
+        _ => {},
+    }
+    if key.ends_with("password") || key.ends_with("passwd") || key.ends_with("passphrase")
+        || key.ends_with("token") || key.ends_with("secret") || key.ends_with("auth")
+        || key.ends_with("credential") || key.ends_with("credentials") || key.ends_with("cookie")
+        || key.ends_with("apikey") || key.ends_with("streamkey") || key.ends_with("privatekey")
+        || key.ends_with("accesskey") || key.ends_with("secretkey") || key.ends_with("signature") {
+        return true
+    }
+    let start = 0u64
+    let n = key.len()
+    let last = ""
+    for i in 0..(n + 1) {
+        let sep = i == n || key.byte(i) == '_' || key.byte(i) == '-' || key.byte(i) == '.'
+        if !sep { continue }
+        let seg = key[start..i].clone()
+        last = seg.clone()
+        if seg is "password" | "passwd" | "passphrase" | "pwd" | "token" | "secret"
+            | "auth" | "oauth" | "bearer" | "jwt" | "credential" | "credentials"
+            | "cookie" | "cookies" | "signature" | "sig" | "hmac" | "streamid" | "apikey" {
+            return true
+        }
+        start = i + 1
+    }
+    last is "key" | "pass" | "cred" | "creds" | "authorization" | "pin"
+}
+
+@derive(Copy, Eq)
+priv enum CredHit {
+    None
+    Credentials
+    RtmpExtraPath
+}
+
+priv fn merge_hit(a: CredHit, b: CredHit) -> CredHit {
+    if a == .Credentials || b == .Credentials { return .Credentials }
+    if a == .RtmpExtraPath || b == .RtmpExtraPath { return .RtmpExtraPath }
+    .None
+}
+
 priv fn flag_enabled_in_object(node: std.json.DocNode, name: str) -> bool {
     if node.is_null() { return false }
     if !node.is_object() { return true }
     let it = node.fields()
     while it.next(node) is .Some(f) {
         if f.key_str() == name && !f.value.is_null() && f.value.as_bool() != .Some(false) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn field_present_in_object(node: std.json.DocNode, name: str) -> bool {
+    if node.is_null() { return false }
+    if !node.is_object() { return true }
+    let it = node.fields()
+    while it.next(node) is .Some(f) {
+        if f.key_str() == name && !f.value.is_null() {
             return true
         }
     }
@@ -96,80 +165,536 @@ priv fn doc_has_server(node: std.json.DocNode, depth: u64) -> bool {
     false
 }
 
-priv fn rtmp_query_unsafe(lower: str) -> bool {
-    let .Ok(parts) = try std.text.split_once(lower, "?") else { return false }
-    let query = match try std.text.split_once(parts.after, "#") {
-        .Ok(q) => q.before,
-        .Err(_) => parts.after.clone(),
+priv fn hex_digit_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// Percent-decode ASCII text strictly; returns `.None` on truncated or invalid
+/// `%XX` escapes so callers fail closed on ambiguous parameter names.
+priv fn decode_percent_strict(raw: str) -> Option<str> {
+    if !raw.contains("%") { return .Some(raw.clone()) }
+    let out = std.text.with_capacity(raw.len())
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '%' {
+            if i + 2 >= n { return .None }
+            let hi = hex_digit_val(raw.byte(i + 1)) ?? return .None
+            let lo = hex_digit_val(raw.byte(i + 2)) ?? return .None
+            let c = (hi << 4) | lo
+            if c < 32 || c >= 127 { return .None }
+            std.text.push_byte(mut out, c)
+            i += 3
+            continue
+        }
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let width = if b < 224 { 2u64 } else if b < 240 { 3u64 } else { 4u64 }
+            if i + width > n { return .None }
+            out.push(raw[i..(i + width)])
+            i += width
+        }
     }
+    .Some(out)
+}
+
+priv fn decode_percent_lossy(raw: str) -> str {
+    if !raw.contains("%") { return raw.clone() }
+    let out = std.text.with_capacity(raw.len())
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '%' && i + 2 < n {
+            if hex_digit_val(raw.byte(i + 1)) is .Some(hi) && hex_digit_val(raw.byte(i + 2)) is .Some(lo) {
+                let c = (hi << 4) | lo
+                if c >= 32 && c < 127 {
+                    std.text.push_byte(mut out, c)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let width = if b < 224 { 2u64 } else if b < 240 { 3u64 } else { 4u64 }
+            if i + width > n { break }
+            out.push(raw[i..(i + width)])
+            i += width
+        }
+    }
+    out
+}
+
+/// Trim leading and trailing Unicode whitespace and ASCII control characters.
+priv fn trim_url_edges(raw: str) -> str {
+    let trimmed = raw.trim()
+    let start = 0u64
+    let end = trimmed.len()
+    while start < end && (trimmed.byte(start) <= 32 || trimmed.byte(start) == 127) { start += 1 }
+    while end > start && (trimmed.byte(end - 1) <= 32 || trimmed.byte(end - 1) == 127) { end -= 1 }
+    trimmed[start..end].clone()
+}
+
+/// Allow exact redaction placeholders returned by shared views (`[redacted]` or
+/// `%5Bredacted%5D`) so unchanged setups can still round-trip through plan/apply.
+priv fn is_redacted_placeholder(raw: str) -> bool {
+    let t = trim_url_edges(raw)
+    if t == "[redacted]" { return true }
+    let .Some(dec) = decode_percent_strict(t) else { return false }
+    dec == "[redacted]"
+}
+
+priv fn is_safe_token_value(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '.' || b == '-' || b == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn is_ascii_int(s: str, allow_neg: bool) -> bool {
+    if s.is_empty() { return false }
+    let i = 0u64
+    if allow_neg && s.byte(0) == '-' {
+        if s.len() == 1 { return false }
+        i = 1
+    }
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_ascii_alnum_b(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Match Twitch-shaped `live_<4+ digits>_<10+ key chars>` tokens without
+/// false-matching ordinary file names such as `live_chat_overlay.html`.
+priv fn matches_live_stream_key(s: str) -> bool {
+    let n = s.len()
+    if n < 20 || !s.contains("live_") { return false }
+    let i = 0u64
+    while i + 20 <= n {
+        let found = s.find_from("live_", i) ?? return false
+        if found == 0 || (!is_ascii_alnum_b(s.byte(found - 1)) && s.byte(found - 1) != '_') {
+            let p = found + 5
+            while p < n && s.byte(p) >= '0' && s.byte(p) <= '9' { p += 1 }
+            if p - (found + 5) >= 4 && p < n && s.byte(p) == '_' {
+                let ks = p + 1
+                let e = ks
+                while e < n && (is_ascii_alnum_b(s.byte(e)) || s.byte(e) == '_' || s.byte(e) == '-') { e += 1 }
+                if e - ks >= 10 { return true }
+            }
+        }
+        i = found + 5
+    }
+    false
+}
+
+/// Match `Basic <base64>` only when the payload decodes to printable ASCII
+/// containing `:`, avoiding ordinary phrases like `Basic Overlay` or `basic blue`.
+priv fn looks_like_basic_auth(val: str) -> bool {
+    let low = std.text.ascii_lower_str(val)
+    if !low.starts_with("basic ") { return false }
+    let tok = trim_url_edges(val[6..val.len()].clone())
+    if tok.len() < 4 || tok.len() > 4096 || tok.len() % 4 != 0 { return false }
+    let .Ok(decoded) = try std.enc.base64_decode_vec(tok, .Standard) else { return false }
+    let has_colon = false
+    for b in decoded {
+        if b < 32 || b >= 127 { return false }
+        if b == ':' { has_colon = true }
+    }
+    has_colon
+}
+
+priv fn looks_like_secret_value(raw_val: str) -> bool {
+    let val = trim_url_edges(decode_percent_lossy(raw_val))
+    if matches_live_stream_key(val) { return true }
+    let low = std.text.ascii_lower_str(val)
+    if low.starts_with("bearer ") && !trim_url_edges(val[7..val.len()].clone()).is_empty() { return true }
+    if looks_like_basic_auth(val) { return true }
+    if val.len() >= 20 && val.starts_with("eyJ") {
+        let dots = 0u64
+        for i in 0..val.len() {
+            if val.byte(i) == '.' { dots += 1 }
+        }
+        if dots >= 2 { return true }
+    }
+    false
+}
+
+/// Shared URL query/fragment parameter name classifier built on
+/// `is_stream_credential_field` plus URL-specific session/code names.
+priv fn is_credential_param_name(raw_key: str) -> bool {
+    let cleaned = trim_url_edges(raw_key)
+    if cleaned.is_empty() { return false }
+    let .Some(raw_dec) = decode_percent_strict(cleaned) else { return true }
+    let decoded = trim_url_edges(raw_dec)
+    if decoded.is_empty() || decoded.len() > 128 { return true }
+    if is_stream_credential_field(decoded) { return true }
+    let key = std.text.ascii_lower_str(decoded)
+    match key {
+        "session" | "sessionid" | "sid" | "pw" | "idtoken"
+        | "access_code" | "auth_code" | "oauth_code"
+        | "proxy-authorization" | "sdp" | "ice-pwd" | "ice_pwd"
+        | "crashreporterkey" => return true,
+        _ => {},
+    }
+    if key.ends_with("sessionid") { return true }
+    let start = 0u64
+    let n = key.len()
+    let last = ""
+    for i in 0..(n + 1) {
+        let sep = i == n || key.byte(i) == '_' || key.byte(i) == '-' || key.byte(i) == '.'
+        if !sep { continue }
+        let seg = key[start..i].clone()
+        last = seg.clone()
+        if seg == "sessionid" { return true }
+        start = i + 1
+    }
+    last is "pwd" | "pw" | "sid"
+}
+
+priv fn is_setup_credential_key(field: str, in_stream: bool, in_source: bool) -> bool {
+    let low = std.text.ascii_lower_str(field)
+    if in_stream {
+        return is_stream_credential_field(field) || low is "pbkeylen" | "encryption" | "crypto"
+    }
+    if low is "passphrase" | "pbkeylen" | "stream_key" | "streamkey" | "stream-key" {
+        return true
+    }
+    if in_source {
+        if low is "encryption" | "crypto" { return true }
+        return low != "key" && is_stream_credential_field(field)
+    }
+    if low is "key" | "pin" | "pass" | "sig" { return false }
+    is_stream_credential_field(field)
+}
+
+priv fn is_scheme_byte(b: u8, first: bool) -> bool {
+    if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { return true }
+    if first { return false }
+    (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+}
+
+priv fn valid_scheme(s: str) -> bool {
+    if s.is_empty() || s.len() > 24 { return false }
+    for i in 0..s.len() {
+        if !is_scheme_byte(s.byte(i), i == 0) { return false }
+    }
+    true
+}
+
+priv fn split_url_components(url: str) -> (str, str, str, Option<str>, Option<str>) {
+    let scheme = ""
+    let rest = url.clone()
+    if (try std.text.split_once(url, "://")) is .Ok(parts) {
+        scheme = std.text.ascii_lower_str(parts.before)
+        rest = parts.after.clone()
+    } else if url.starts_with("//") {
+        rest = url[2..url.len()].clone()
+    } else if (try std.text.split_once(url, ":")) is .Ok(parts) {
+        scheme = std.text.ascii_lower_str(parts.before)
+        rest = parts.after.clone()
+    }
+    let n = rest.len()
+    let hash = rest.find("#") ?? n
+    let before_hash = rest[0..hash].clone()
+    let frag: Option<str> = if hash < n { .Some(rest[(hash + 1)..n].clone()) } else { .None }
+    let q_pos = before_hash.find("?") ?? before_hash.len()
+    let before_q = before_hash[0..q_pos].clone()
+    let query: Option<str> = if q_pos < before_hash.len() {
+        .Some(before_hash[(q_pos + 1)..before_hash.len()].clone())
+    } else { .None }
+    let slash = before_q.find("/") ?? before_q.len()
+    let authority = before_q[0..slash].clone()
+    let path = before_q[slash..before_q.len()].clone()
+    (scheme, authority, path, query, frag)
+}
+
+priv fn srt_query_has_credentials(query: str, in_source: bool) -> bool {
     if query.is_empty() { return true }
     for item in query.split("&") {
         let .Ok(pair) = try std.text.split_once(item, "=") else { return true }
-        let k = pair.before
-        if k != "app" && k != "backup" && k != "region" && k != "tag" && k != "vhost" {
+        let .Some(raw_k) = decode_percent_strict(trim_url_edges(pair.before)) else { return true }
+        let k = std.text.ascii_lower_str(trim_url_edges(raw_k))
+        let v = pair.after
+        if k == "streamid" {
+            // SRT streamid routinely carries publish secrets or access-control
+            // credentials (#!::r=...,m=publish,s=...); allow only exact
+            // redaction placeholders so unchanged setups can round-trip.
+            if !is_redacted_placeholder(v) { return true }
+        } else if k == "mode" {
+            let lv = std.text.ascii_lower_str(v)
+            if !(lv is "caller" | "listener" | "rendezvous") { return true }
+        } else if k == "latency" {
+            if !is_ascii_int(v, false) { return true }
+        } else if k == "pbkeylen" {
+            if in_source || !is_ascii_int(v, false) { return true }
+        } else if k == "maxbw" {
+            if !is_ascii_int(v, true) { return true }
+        } else {
             return true
         }
     }
     false
 }
 
-priv fn url_has_userinfo(lower: str) -> bool {
-    let .Ok(parts) = try std.text.split_once(lower, "://") else { return false }
-    let rest = parts.after
-    let end = rest.len()
-    for i in 0..rest.len() {
-        let b = rest.byte(i)
-        if b == '/' || b == '?' || b == '#' { end = i; break }
+priv fn rtmp_query_has_credentials(query: str) -> bool {
+    if query.is_empty() { return true }
+    for item in query.split("&") {
+        let .Ok(pair) = try std.text.split_once(item, "=") else { return true }
+        let .Some(raw_k) = decode_percent_strict(trim_url_edges(pair.before)) else { return true }
+        let k = std.text.ascii_lower_str(trim_url_edges(raw_k))
+        if !(k is "app" | "backup" | "region" | "tag" | "vhost") { return true }
+        if !is_safe_token_value(pair.after) || looks_like_secret_value(pair.after) { return true }
     }
-    rest[0..end].contains("@")
+    false
 }
 
-priv fn has_setup_credentials(node: std.json.DocNode, in_stream: bool, depth: u64) -> bool {
-    if depth > 128 { return true }
+priv fn param_item_has_credentials(item: str) -> bool {
+    if item.is_empty() { return false }
+    if (try std.text.split_once(item, "=")) is .Ok(pair) {
+        if is_credential_param_name(pair.before) {
+            return !is_redacted_placeholder(pair.after)
+        }
+        return !is_redacted_placeholder(pair.after) && looks_like_secret_value(pair.after)
+    }
+    looks_like_secret_value(item)
+}
+
+/// Inspect both `&`-delimited and `;`-delimited query/fragment parameters.
+/// Allow exact `[redacted]` placeholders followed by another `;key=val` item
+/// while still refusing bare suffixes after `;` on credential values.
+priv fn params_have_credentials(raw: str) -> bool {
+    for amp in raw.split("&") {
+        if amp.contains(";") {
+            let all_kv = for semi in amp.split(";") {
+                if !semi.is_empty() && !semi.contains("=") { break false }
+            } else { true }
+            if !all_kv && param_item_has_credentials(amp) { return true }
+            for semi in amp.split(";") {
+                if param_item_has_credentials(semi) { return true }
+            }
+        } else if param_item_has_credentials(amp) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fragment_has_credentials(frag: str) -> bool {
+    if (try std.text.split_once(frag, "?")) is .Ok(pair) {
+        if pair.before.contains("=") && params_have_credentials(pair.before) { return true }
+        return params_have_credentials(pair.after)
+    }
+    if frag.contains("=") { return params_have_credentials(frag) }
+    looks_like_secret_value(frag)
+}
+
+priv fn path_has_secret_segment(path: str, strict_ingest: bool) -> CredHit {
+    if strict_ingest && (path.contains("@") || path.contains("=")) { return .Credentials }
+    let hit = CredHit.None
+    let non_empty = 0u64
+    for seg in path.split("/") {
+        if seg.is_empty() { continue }
+        non_empty += 1
+        if looks_like_secret_value(seg) { return .Credentials }
+        if strict_ingest && non_empty > 1 && !is_redacted_placeholder(seg) {
+            hit = .RtmpExtraPath
+        }
+    }
+    hit
+}
+
+priv fn has_control_or_ws(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b <= 32 || b == 127 { return true }
+    }
+    false
+}
+
+/// Inspect a normalized URL (leading/trailing whitespace and controls stripped)
+/// across SRT, RTMP(S), RTSP(S), HTTP(S), WS(S), file and other schemes.
+priv fn url_has_credentials(url: str, in_source: bool, is_url_field: bool) -> CredHit {
+    if url.is_empty() { return .None }
+    let (scheme, authority, path, query, frag) = split_url_components(url)
+    let is_ingest = scheme is "srt" | "rtmp" | "rtmps"
+    if has_control_or_ws(url) && (is_ingest || url.contains("@") || url.contains("?") || url.contains("#") || url.contains("=")) {
+        return .Credentials
+    }
+    if authority.contains("@") { return .Credentials }
+    if is_ingest && authority.contains("%") { return .Credentials }
+    if is_url_field && (scheme is "http" | "https" | "ws" | "wss" | "rtsp" | "rtsps") {
+        if !url.contains("://") || authority.is_empty() { return .Credentials }
+    }
+    if scheme == "srt" {
+        if !url.contains("://") { return .Credentials }
+        if !path.is_empty() && path != "/" { return .Credentials }
+        if frag.is_some() { return .Credentials }
+        if query is .Some(q) && srt_query_has_credentials(q, in_source) { return .Credentials }
+        return .None
+    }
+    if scheme == "rtmp" || scheme == "rtmps" {
+        if !url.contains("://") { return .Credentials }
+        if frag.is_some() { return .Credentials }
+        if query is .Some(q) && rtmp_query_has_credentials(q) { return .Credentials }
+        return path_has_secret_segment(path, true)
+    }
+    let hit = path_has_secret_segment(path, false)
+    if hit != .None { return hit }
+    if query is .Some(q) && params_have_credentials(q) { return .Credentials }
+    if frag is .Some(f) && fragment_has_credentials(f) { return .Credentials }
+    .None
+}
+
+priv fn string_has_url_credentials(raw: str, is_url_field: bool, in_stream: bool, in_source: bool) -> CredHit {
+    let trimmed = trim_url_edges(raw)
+    if trimmed.is_empty() { return .None }
+    if in_stream && looks_like_secret_value(trimmed) { return .Credentials }
+    let hit = CredHit.None
+    if is_url_field || !has_control_or_ws(trimmed) {
+        if (try std.text.split_once(trimmed, "://")) is .Ok(parts) && valid_scheme(parts.before) {
+            hit = merge_hit(hit, url_has_credentials(trimmed, in_source, is_url_field))
+            if hit == .Credentials { return .Credentials }
+        } else if is_url_field {
+            if trimmed.starts_with("//") {
+                hit = merge_hit(hit, url_has_credentials(trimmed, in_source, true))
+                if hit == .Credentials { return .Credentials }
+            } else if (try std.text.split_once(trimmed, ":")) is .Ok(parts) && parts.before.len() >= 2 && valid_scheme(parts.before) {
+                hit = merge_hit(hit, url_has_credentials(trimmed, in_source, true))
+                if hit == .Credentials { return .Credentials }
+            }
+        }
+    }
+    if !raw.contains("://") { return hit }
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let found = raw.find_from("://", i) ?? break
+        let s = found
+        while s > 0 && is_scheme_byte(raw.byte(s - 1), false) { s -= 1 }
+        let scheme = raw[s..found].clone()
+        if valid_scheme(scheme) {
+            let open_quote: u8 = if s > 0 && (raw.byte(s - 1) == '"' || raw.byte(s - 1) == '\'') {
+                raw.byte(s - 1)
+            } else { 0u8 }
+            let open_paren = s > 0 && raw.byte(s - 1) == '('
+            let open_brace = s > 0 && raw.byte(s - 1) == '{'
+            let end = found + 3
+            while end < n {
+                let b = raw.byte(end)
+                if b <= 32 || b == 127 || b == '<' || b == '>' { break }
+                if open_quote != 0 && b == open_quote { break }
+                if open_quote == 0 && b == '"' { break }
+                if open_paren && b == ')' { break }
+                if open_brace && b == '}' { break }
+                end += 1
+            }
+            let trim_end = end
+            while trim_end > found + 3 && (raw.byte(trim_end - 1) == ',' || raw.byte(trim_end - 1) == '}') {
+                trim_end -= 1
+            }
+            hit = merge_hit(hit, url_has_credentials(raw[s..trim_end].clone(), in_source, false))
+            if hit == .Credentials { return .Credentials }
+            i = end
+        } else {
+            i = found + 3
+        }
+    }
+    hit
+}
+
+priv fn is_url_field_name(k: str) -> bool {
+    k is "server" | "url" | "uri" | "href" | "endpoint" | "address"
+}
+
+priv fn has_setup_credentials(
+    node: std.json.DocNode,
+    in_stream: bool,
+    in_source: bool,
+    in_scene: bool,
+    skip_map_keys: bool,
+    is_url_field: bool,
+    depth: u64,
+) -> CredHit {
+    if depth > 128 { return .Credentials }
+    let hit = CredHit.None
     if node.is_object() {
         let it = node.fields()
         while it.next(node) is .Some(f) {
-            let k = std.text.ascii_lower_str(f.key_str())
-            if !f.value.is_null() && (k == "passphrase" || k == "pbkeylen" ||
-                k == "stream_key" || k == "streamkey" || k == "stream-key" ||
-                (in_stream && k == "key")) {
-                return true
+            let raw_k = f.key_str()
+            let k = std.text.ascii_lower_str(raw_k)
+            if !skip_map_keys && !f.value.is_null() && is_setup_credential_key(raw_k, in_stream, in_source) {
+                return .Credentials
             }
-            let child_stream = in_stream || k == "stream" || k == "destinations"
-            if has_setup_credentials(f.value, child_stream, depth + 1) { return true }
+            let child_stream = in_stream || (!skip_map_keys && (k == "stream" || k == "destinations"))
+            let child_source = (in_source && k != "stream" && k != "destinations") || (!skip_map_keys && k == "sources")
+            let child_scene = (!skip_map_keys && k == "scenes")
+                || (in_scene && k != "canvases" && k != "transition_from" && k != "stream" && k != "destinations" && k != "sources")
+            let child_skip_map = !skip_map_keys && f.value.is_object() &&
+                (k == "source_audio" || k == "transition_presets" ||
+                 (in_scene && (k == "canvases" || k == "transition_from")))
+            let child_url = !skip_map_keys && is_url_field_name(k)
+            hit = merge_hit(hit, has_setup_credentials(f.value, child_stream, child_source, child_scene, child_skip_map, child_url, depth + 1))
+            if hit == .Credentials { return .Credentials }
         }
     } else if node.is_array() {
         let it = node.elems()
         while it.next(node) is .Some(el) {
-            if has_setup_credentials(el, in_stream, depth + 1) { return true }
+            hit = merge_hit(hit, has_setup_credentials(el, in_stream, in_source, in_scene, false, is_url_field, depth + 1))
+            if hit == .Credentials { return .Credentials }
         }
     } else if node.as_str() is .Some(s) {
-        let lower = std.text.ascii_lower_str(s)
-        if lower.starts_with("srt://") &&
-            (lower.contains("passphrase=") || url_has_userinfo(lower)) {
-            return true
-        }
-        if (lower.starts_with("rtmp://") || lower.starts_with("rtmps://")) &&
-            (url_has_userinfo(lower) || rtmp_query_unsafe(lower)) {
-            return true
-        }
+        return string_has_url_credentials(s, is_url_field, in_stream, in_source)
     }
-    false
+    hit
 }
 
 priv fn carries_setup_credentials(method: str) -> bool {
     match method {
         "plan" | "apply" | "apply_checked" | "start" | "doctor" | "tune" |
-        "estimate_capacity" | "library_import" | "template_apply" | "cue_set" => true,
+        "estimate_capacity" | "library_import" | "import_obs" | "template_apply" |
+        "cue_set" | "canvas_add" | "canvas_set" | "hotkeys_set" => true,
         _ => false,
     }
 }
 
+priv fn credential_denial_reason(method: str, hit: CredHit) -> Option<str> {
+    match hit {
+        .None => .None,
+        .Credentials => .Some("$method with credentials is local-only; select --engine local"),
+        .RtmpExtraPath => .Some("$method: RTMP server URL has an extra path after the app name; set stream keys separately or select --engine local"),
+    }
+}
+
 /// Client-side preflight for a remote method before prompting for secrets or
-/// reading stdin. Fails closed for any method not permitted to a remote peer.
+/// reading stdin. Refuses every method the engine's remote dispatch denies,
+/// including methods rejected by MethodOnly policy (`bug_report`,
+/// `take_export_nle`, `report_file`) and methods restricted to local callers
+/// (`projector_*`, `unhide_app`, `stream_destination_add`, `stream_destination_remove`).
 pub fn remote_method_denied(method: str) -> Option<str> {
-    if may_call(.Admin, method) || method == "vst3_list" ||
-        method == "bug_report" || method == "take_export_nle" {
+    if method is "projector_list" | "projector_open" | "projector_close" | "projector_place"
+        | "unhide_app" | "stream_destination_add" | "stream_destination_remove" {
+        return .Some("$method is local-only; select --engine local")
+    }
+    if may_call(.Admin, method) || method == "vst3_list" {
         return .None
     }
     .Some("$method is local-only; select --engine local")
@@ -191,18 +716,13 @@ pub fn remote_call_denied(method: str, params_raw: [u8]) -> Option<str> {
         if !Policy.Vst3List(rescan).may_call(.Admin, method) {
             return .Some("vst3_list with rescan is local-only; select --engine local")
         }
-    } else if method == "bug_report" {
-        let submit = flag_enabled_in_object(root, "submit")
-        if !Policy.BugReport(submit).may_call(.Admin, method) {
-            return .Some("bug_report with submit is local-only; select --engine local")
+    } else if method == "library_import_obs" {
+        if flag_enabled_in_object(root, "stream_key") {
+            return .Some("library_import_obs with stream_key is local-only; select --engine local")
         }
-    } else if method == "take_export_nle" {
-        let replace = flag_enabled_in_object(root, "replace")
-        if !Policy.TakeExportNle(replace).may_call(.Admin, method) {
-            return .Some("take_export_nle with replace is local-only; select --engine local")
+        if field_present_in_object(root, "collection") {
+            return .Some("library_import_obs with collection is local-only; select --engine local")
         }
-    } else if method == "library_import_obs" && flag_enabled_in_object(root, "stream_key") {
-        return .Some("library_import_obs with stream_key is local-only; select --engine local")
     } else if method == "speed_test" && flag_enabled_in_object(root, "allow_live") {
         return .Some("speed_test with allow_live is local-only; select --engine local")
     }
@@ -210,8 +730,29 @@ pub fn remote_call_denied(method: str, params_raw: [u8]) -> Option<str> {
         method.starts_with("stream_destination_")) && doc_has_server(root, 0) {
         return .Some("$method with server is local-only; select --engine local")
     }
-    if carries_setup_credentials(method) && has_setup_credentials(root, false, 0) {
-        return .Some("$method with stream or SRT credentials is local-only; select --engine local")
+    let stream_method = method == "speed_test" || method == "stream_destination_set"
+    if carries_setup_credentials(method) || stream_method || method == "optimize" {
+        let hit = has_setup_credentials(root, stream_method, false, false, false, false, 0)
+        if credential_denial_reason(method, hit) is .Some(reason) {
+            return .Some(reason)
+        }
+    }
+    if method == "import_obs" && root.is_object() {
+        let it = root.fields()
+        while it.next(root) is .Some(f) {
+            if f.key_str() == "collection" && f.value.as_str() is .Some(raw_col) {
+                let col_trim = trim_url_edges(raw_col)
+                if col_trim.starts_with("{") || col_trim.starts_with("[") {
+                    let sub_doc = std.json.Doc.parse_with(col_trim, opts) catch {
+                        std.json.Bad { .. } => return .Some("import_obs: invalid collection JSON"),
+                    }
+                    let hit = has_setup_credentials(sub_doc.root(), false, false, false, false, false, 0)
+                    if credential_denial_reason("import_obs", hit) is .Some(reason) {
+                        return .Some(reason)
+                    }
+                }
+            }
+        }
     }
     .None
 }
@@ -225,7 +766,7 @@ test "machine and trust operations never cross the remote boundary" {
                    "virtual_camera_remove", "request_permissions", "open_permission_settings",
                    "screen_pick", "remote_enable", "remote_disable", "remote_pair",
                    "remote_pair_begin", "remote_pair_finish", "remote_pair_cancel",
-                   "remote_revoke", "remote_set_role", "future_method",
+                   "remote_revoke", "remote_set_role", "report_file", "future_method",
                    "", "Status", "status\x00", "vst3_list", "bug_report", "take_export_nle"] {
         for role in [Role.Viewer, Role.Operator, Role.Admin] { assert !may_call(role, method) }
     }
@@ -251,41 +792,133 @@ test "client remote policy denies local-only methods, flags and setup credential
     for method in ["stream_key_set", "stream_key_clear", "websocket_enable", "websocket_disable",
                    "remote_enable", "remote_disable", "remote_pair_begin", "remote_pair_finish",
                    "remote_pair_cancel", "remote_revoke", "remote_set_role", "shutdown",
-                   "shutdown_if_idle", "folder_roots_set", "shared_frames", "set_stream_key"] {
+                   "shutdown_if_idle", "folder_roots_set", "shared_frames", "set_stream_key",
+                   "bug_report", "report_file", "take_export_nle", "projector_list", "projector_open",
+                   "projector_close", "projector_place", "unhide_app",
+                   "stream_destination_add", "stream_destination_remove"] {
         assert remote_method_denied(method).is_some()
         assert remote_call_denied(method, []).is_some()
     }
     for method in ["status", "remote_status", "start", "stop", "marker", "files_list",
-                   "vst3_list", "bug_report", "take_export_nle", "plan", "apply", "apply_checked"] {
+                   "vst3_list", "plan", "apply", "apply_checked", "stream_destination_set"] {
         assert remote_method_denied(method).is_none()
         assert remote_call_denied(method, []).is_none()
     }
     assert remote_call_denied("vst3_list", "{\"rescan\":false}").is_none()
     assert remote_call_denied("vst3_list", "{\"rescan\":true}").is_some()
     assert remote_call_denied("vst3_list", "{\"rescan\":false,\"rescan\":true}").is_some()
-    assert remote_call_denied("bug_report", "{\"submit\":false}").is_none()
+    assert remote_call_denied("bug_report", "{\"submit\":false,\"preview\":true,\"describe\":\"note\"}").is_some()
     assert remote_call_denied("bug_report", "{\"submit\":true}").is_some()
-    assert remote_call_denied("take_export_nle", "{\"replace\":false}").is_none()
+    assert remote_call_denied("report_file", "{\"preview_id\":\"id\",\"file\":\"ISSUE.md\"}").is_some()
+    assert remote_call_denied("take_export_nle", "{\"replace\":false}").is_some()
     assert remote_call_denied("take_export_nle", "{\"replace\":true}").is_some()
-    assert remote_call_denied("library_import_obs", "{\"stream_key\":false}").is_none()
+    assert remote_call_denied("library_import_obs", "{\"stream_key\":false,\"profile\":\"Default\"}").is_none()
     assert remote_call_denied("library_import_obs", "{\"stream_key\":true}").is_some()
+    assert remote_call_denied("library_import_obs", "{\"collection\":\"Main\"}").is_some()
     assert remote_call_denied("speed_test", "{\"allow_live\":true}").is_some()
     assert remote_call_denied("speed_test", "{\"server\":\"rtmps://example.invalid/live\"}").is_some()
-    assert remote_call_denied("stream_destination_add", "{\"service\":\"twitch\"}").is_none()
-    assert remote_call_denied("stream_destination_add", "{\"service\":\"twitch\",\"server\":\"rtmps://example.invalid/live\"}").is_some()
-    assert remote_call_denied("plan", "{\"patch\":{\"stream\":{\"video_bitrate_kbps\":4500}}}").is_none()
-    assert remote_call_denied("plan", "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:15555?mode=caller\"}}}").is_none()
-    assert remote_call_denied("plan", "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:9000?latency=75&pbkeylen=16\"}}}").is_none()
-    assert remote_call_denied("apply", "{\"patch\":{\"stream\":{\"server\":\"rtmps://a.rtmp.youtube.com/live2?backup=1\"}}}").is_none()
-    assert remote_call_denied("apply", "{\"patch\":{\"stream\":{\"server\":\"rtmps://host.example/app?region=us&tag=main\"}}}").is_none()
-    assert remote_call_denied("apply", "{\"patch\":{\"stream\":{\"server\":\"rtmps://host.example/app?token=example\"}}}").is_some()
-    assert remote_call_denied("plan", "{\"patch\":{\"stream\":{\"server\":\"rtmp://host.example/app?auth=example\"}}}").is_some()
-    assert remote_call_denied("plan", "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:15555?mode=caller&passphrase=example\"}}}").is_some()
-    assert remote_call_denied("plan", "{\"patch\":{\"stream\":{\"server\":\"SRT://127.0.0.1:15555?PassPhrase=example\"}}}").is_some()
-    assert remote_call_denied("apply", "{\"patch\":{\"stream\":{\"passphrase\":\"example\"}}}").is_some()
-    assert remote_call_denied("apply", "{\"patch\":{\"stream\":{\"pbkeylen\":16}}}").is_some()
-    assert remote_call_denied("apply", "{\"patch\":{\"stream\":{\"key\":\"example\"}}}").is_some()
-    assert remote_call_denied("apply", "{\"patch\":{\"stream\":{\"server\":\"rtmps://user:pass@example.invalid/app\"}}}").is_some()
-    assert remote_call_denied("apply", "{\"patch\":{\"sources\":[{\"kind\":\"hotkey\",\"key\":\"cmd+k\"}]}}").is_none()
+    assert remote_call_denied("stream_destination_set", "{\"id\":\"main\",\"video_bitrate_kbps\":4500}").is_none()
+    assert remote_call_denied("stream_destination_set", "{\"id\":\"main\",\"server\":\"rtmps://example.invalid/live\"}").is_some()
+    assert remote_call_denied("stream_destination_set", "{\"id\":\"main\",\"password\":\"secret\"}").is_some()
     assert remote_call_denied("status", "{").is_some()
+}
+
+test "client remote policy allows ordinary text, file names, redacted links and user-chosen names" {
+    for patch in [
+        "{\"patch\":{\"stream\":{\"video_bitrate_kbps\":4500}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:15555?mode=caller\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:9000?latency=75&pbkeylen=16\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:9000?streamid=[redacted]\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:9000?streamid=%5Bredacted%5D\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"rtmps://a.rtmp.youtube.com/live2?backup=1\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"rtmps://a.rtmp.youtube.com/live2/?backup=1\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"rtmps://host.example/app?region=us&tag=main\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"rtmps://live.twitch.tv/app/[redacted]\"}}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:9/overlay?theme=dark\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:9/overlay?access_token=[redacted]&theme=dark\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:9/o?access_token=[redacted];theme=dark\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:8080/live_chat_overlay.html\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"file:///Users/me/Overlays/live_scoreboard.html\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"file:///Users/me/Basic%20Overlay/index.html\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://localhost:3000/o?style=basic%20blue\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"text\",\"id\":\"note\",\"text\":\"https://twitch.tv/example  Questions? Ask in chat\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"text\",\"id\":\"note\",\"text\":\"https://discord.gg/abc #gaming\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"text\",\"id\":\"note\",\"text\":\"https://x.com/example @example\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"text\",\"id\":\"note\",\"text\":\"https://a.b/?token=[redacted] now\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"text\",\"id\":\"note\",\"text\":\"see https://a.b/?token=[redacted], thanks\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"text\",\"id\":\"note\",\"text\":\"see {https://a.b/?token=[redacted]}\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"hotkey\",\"key\":\"cmd+k\"}]}}",
+        "{\"patch\":{\"recording\":{\"iso\":{\"source_audio\":{\"pin\":[\"mic\"],\"chroma-key\":[\"mic\"]}}}}}",
+        "{\"patch\":{\"transition_presets\":{\"green-key\":{\"kind\":\"fade\",\"duration_ms\":300}}}}",
+        "{\"patch\":{\"scenes\":[{\"id\":\"main\",\"canvases\":{\"backstage-pass\":{\"items\":[{\"source\":\"cam\"}]}},\"transition_from\":{\"secret-intro\":{\"kind\":\"cut\"}}}]}}",
+    ] {
+        assert remote_call_denied("plan", patch).is_none()
+        assert remote_call_denied("apply", patch).is_none()
+    }
+}
+
+test "client remote policy normalizes URLs and catches stream, SRT, browser and typo credentials" {
+    for patch in [
+        "{\"patch\":{\"stream\":{\"password\":\"example\"}}}",
+        "{\"patch\":{\"stream\":{\"token\":\"example\"}}}",
+        "{\"patch\":{\"stream\":{\"clientSecret\":\"example\"}}}",
+        "{\"patch\":{\"stream\":{\"api_key\":\"example\"}}}",
+        "{\"patch\":{\"stream\":{\"passphrase\":\"example\"}}}",
+        "{\"patch\":{\"stream\":{\"pbkeylen\":16}}}",
+        "{\"patch\":{\"stream\":{\"key\":\"example\"}}}",
+        "{\"patch\":{\"stream\":{\"encryption\":\"aes\"}}}",
+        "{\"patch\":{\"stream\":{\"reconnect\":{\"token\":\"example\"}}}}",
+        "{\"patch\":{\"vertical\":{\"stream\":{\"password\":\"example\"}}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"rtmps://host.example/app?token=example\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\" rtmp://127.0.0.1/app?token=example\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"\\tsrt://127.0.0.1:9000?passphrase=example \"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"SRT://127.0.0.1:15555?PassPhrase=example\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:9000?streamid=%23!::r=live,m=publish,s=example\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:9000?streamid=pub123\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:9000?streamid=pre-[redacted]-post\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"srt://127.0.0.1:9000?latency=75;passphrase=example\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"rtmps://user:pass@example.invalid/app\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"rtmp://host.example/app?region=us;token=example\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"rtmp://host.example/app/\u{6c}ive_12345678_abcdefABCDEF\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"rtmp:127.0.0.1/app?token=example\"}}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://user:example@127.0.0.1:9/\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\" http://user:O'Brien@127.0.0.1:9/\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http:/user:pass@127.0.0.1:9/\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"https:///user:pass@127.0.0.1:9/\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"https://a.b/  Questions?\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:9/overlay?access_token=example\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:9/overlay?title=O'Brien&access_token=example\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:9/overlay?theme=dark;access_token=example\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:9/overlay?access_token=[redacted];example\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:9/overlay?api%5Fkey=example\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:9/overlay?%20key=example\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:9/overlay#access_token=example\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"https://overlay.test/#/chat?secret=example\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"//user:example@127.0.0.1:9/\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://127.0.0.1:8080/live_12345678_abcdefABCDEF\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://localhost:3000/o?x=live_12345678_abcdefABCDEF\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://localhost:3000/o?x=Basic%20dXNlcjpzZWNyZXQ=\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://localhost:3000/o?x=Bearer%20tok123\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"http://localhost:3000/o?x=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"css\":\"body{background:url(https://127.0.0.1/bg?token=example)}\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"text\",\"id\":\"note\",\"text\":\"https://a.b/?token=example now\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"text\",\"id\":\"note\",\"text\":\"see https://a.b/?title=foo,bar&access_token=example\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"srt\",\"id\":\"cam\",\"url\":\"srt://127.0.0.1:9000?streamid=secret\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"srt\",\"id\":\"cam\",\"url\":\"srt://127.0.0.1:9000?pbkeylen=16\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"srt\",\"id\":\"cam\",\"passphrase\":\"example\"}]}}",
+        "{\"patch\":{\"sources\":[{\"kind\":\"rtmp\",\"id\":\"cam\",\"url\":\"rtsp://cam:example@127.0.0.1:554/live\"}]}}",
+        "{\"patch\":{\"transition_presets\":{\"green-key\":{\"kind\":\"fade\",\"token\":\"example\"}}}}",
+    ] {
+        assert remote_call_denied("plan", patch).is_some()
+        assert remote_call_denied("apply", patch).is_some()
+    }
+    for rtmp_extra in [
+        "{\"patch\":{\"stream\":{\"server\":\"rtmps://live.twitch.tv/app/\u{73}ecret_stream_key\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"rtmps://host/v2/pub\"}}}",
+        "{\"patch\":{\"stream\":{\"server\":\"rtmp://host/live/_definst_\"}}}",
+    ] {
+        let msg = remote_call_denied("plan", rtmp_extra) ?? ""
+        assert msg.contains("extra path after the app name")
+    }
+    assert remote_call_denied("import_obs", "{\"collection\":\"{\\\"stream\\\":{\\\"password\\\":\\\"example\\\"}}\"}").is_some()
 }

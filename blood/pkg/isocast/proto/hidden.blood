@@ -1,7 +1,7 @@
 namespace isocast.proto
 
 @derive(std.Eq)
-pub struct HiddenApp { pub id: str, pub name: str = "" }
+pub struct HiddenApp { pub id: str, pub name: str = "", pub verified: bool = false, pub floor: bool = false }
 
 pub fn hidden_label(app: HiddenApp) -> str {
     if app.name.is_empty() { app.id.clone() } else { app.name.clone() }
@@ -62,6 +62,61 @@ pub fn executable_stem(name: str) -> str {
 
 pub fn is_path_id(id: str) -> bool {
     id.contains("\\") || id.contains("/") || ends_with_exe(id.trim())
+}
+
+/// Whether a window or application selector `query` explicitly names the exact
+/// owner `owner_id` (exact bundle id, or exact executable path, file name or
+/// stem for path ids). Never matches partial substrings, child bundles or
+/// editable display labels.
+pub fn selector_names_owner_id(query: str, owner_id: str, windows_os: bool) -> bool {
+    let q = query.trim()
+    let id = owner_id.trim()
+    if q.is_empty() || id.is_empty() || q.contains("\u{0}") || is_raw_window_handle(q) { return false }
+    if std.text.eq_ignore_ascii_case(id, q) { return true }
+    if windows_os || is_path_id(id) {
+        let h_norm = std.text.lower(id.replace("\\", "/"))
+        let q_norm = std.text.lower(q.replace("\\", "/"))
+        if !h_norm.is_empty() && h_norm == q_norm { return true }
+        let fname = executable_file_name(id)
+        let fname_low = std.text.lower(fname)
+        let stem_low = std.text.lower(executable_stem(fname))
+        if !fname_low.is_empty() && fname_low == q_norm { return true }
+        if !stem_low.is_empty() && stem_low == std.text.lower(q) { return true }
+    }
+    false
+}
+
+/// Whether `query` explicitly names `app` using exact capture-matching rules
+/// without trusting unverified editable display labels.
+pub fn selector_names_verified(query: str, app: HiddenApp, windows_os: bool) -> bool {
+    if selector_names_owner_id(query, app.id, windows_os) { return true }
+    let q = query.trim()
+    if q.is_empty() || q.contains("\u{0}") || is_raw_window_handle(q) { return false }
+    app.verified && !app.name.is_empty() && std.text.lower(app.name.trim()) == std.text.lower(q)
+}
+
+/// Whether a prior window or application selector `prev` was already allowed
+/// to capture the exact same hidden owner that `next_q` targets. Partial
+/// substrings, child-to-parent pivots and unverified editable labels never
+/// grandfather a retarget.
+pub fn prior_selector_grandfathers(
+    prev: std.json.Value,
+    next_q: str,
+    entry: HiddenApp,
+    all: Vec<HiddenApp>,
+    windows_os: bool,
+) -> bool {
+    let kind = text(prev, "kind", "")
+    if kind != "window" && kind != "application" { return false }
+    if !get(prev, "device").is_null() { return false }
+    let prev_q = text(prev, "app", "").trim()
+    if prev_q.is_empty() || prev_q.contains("\u{0}") || is_raw_window_handle(prev_q) { return false }
+    let nq = next_q.trim()
+    if bundle_belongs(entry.id, nq) && !std.text.eq_ignore_ascii_case(entry.id.trim(), nq) {
+        return selector_names_owner_id(prev_q, nq, windows_os) ||
+            (all.any { e => hidden_app_is(e, nq) && selector_names_verified(prev_q, e, windows_os) })
+    }
+    all.any { e => hidden_app_is(e, entry.id) && selector_names_verified(prev_q, e, windows_os) }
 }
 
 /// Whether a window or application selector `query` matches a hidden app at
@@ -143,19 +198,43 @@ priv fn raw_source(raw: std.json.Value, id: str) -> Option<std.json.Value> {
 
 priv fn selector_changed(before: Option<std.json.Value>, after: std.json.Value) -> bool {
     let .Some(was) = before else { return true }
-    let kind = text(after, "kind", "")
-    if text(was, "kind", "") != kind { return true }
-    text(was, "app", "") != text(after, "app", "") ||
-        text(was, "title", "") != text(after, "title", "") ||
-        text(was, "display", "") != text(after, "display", "") ||
-        text(was, "device", "") != text(after, "device", "")
+    text(was, "kind", "") != text(after, "kind", "") ||
+        text(was, "app", "") != text(after, "app", "") ||
+        !get(was, "device").is_null() ||
+        !get(after, "device").is_null()
 }
 
-priv fn row_captures_id(row: std.json.Value, id: str, apps: Vec<HiddenApp>) -> bool {
-    let kind = text(row, "kind", "")
-    if kind != "window" && kind != "application" { return false }
-    let app_q = text(row, "app", "")
-    apps.any { entry => hidden_app_is(entry, id) && selector_captures_hidden(app_q, entry) }
+/// Allowed non-empty display labels for an already-hidden app id, taken from
+/// the live floor (`floor: true` entries, before OS enrichment) so removing a
+/// display source does not clear the floor's label constraints. Falls back to
+/// `before`'s display rows when callers construct `InstallLimits` directly.
+priv fn floor_labels_for(all: Vec<HiddenApp>, before: Setup, app_id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let has_floor = false
+    for e in all {
+        if e.floor && hidden_app_is(e, app_id) {
+            has_floor = true
+            let label = e.name.trim()
+            if !label.is_empty() && !(out.any { prev => std.text.eq_ignore_ascii_case(prev, label) }) {
+                out.push(label)
+            }
+        }
+    }
+    if !has_floor {
+        for src in items(get(before.raw, "sources")) {
+            if text(src, "kind", "") != "display" { continue }
+            for app in items(get(src, "hidden_apps")) {
+                if flag(app, "remove", false) { continue }
+                if std.text.eq_ignore_ascii_case(text(app, "id", "").trim(), app_id) {
+                    let label = text(app, "name", "").trim()
+                    if !label.is_empty() && !(out.any { prev => std.text.eq_ignore_ascii_case(prev, label) }) {
+                        out.push(label)
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn check_hidden_sources(caller: Caller, before: Setup, after: Setup) fails { RpcError } {
@@ -183,9 +262,22 @@ pub fn check_hidden_sources(caller: Caller, before: Setup, after: Setup) fails {
         if kind == "display" {
             let hidden = items(get(row, "hidden_apps"))
             for name in floor_ids {
-                if !(hidden.any { app =>
-                    std.text.eq_ignore_ascii_case(text(app, "id", ""), name) && !flag(app, "remove", false)
-                }) { fail denied("sources.$id.hidden_apps: $name stays hidden; use unhide_app") }
+                let kept = false
+                let allowed_labels = if person { [] } else { floor_labels_for(all, before, name) }
+                for app in hidden {
+                    if flag(app, "remove", false) { continue }
+                    if !std.text.eq_ignore_ascii_case(text(app, "id", "").trim(), name) { continue }
+                    kept = true
+                    if !person {
+                        let label = text(app, "name", "").trim()
+                        // Refuse only a new, non-empty label not already on the live floor.
+                        if !label.is_empty() &&
+                            !(allowed_labels.any { prev => std.text.eq_ignore_ascii_case(prev, label) }) {
+                            fail denied("sources.$id.hidden_apps: $name stays hidden; use unhide_app")
+                        }
+                    }
+                }
+                if !kept { fail denied("sources.$id.hidden_apps: $name stays hidden; use unhide_app") }
             }
             continue
         }
@@ -202,7 +294,7 @@ pub fn check_hidden_sources(caller: Caller, before: Setup, after: Setup) fails {
         if !selector_changed(was, row) { continue }
         for entry in all {
             if !selector_captures_hidden(query, entry) { continue }
-            if was is .Some(prev) && row_captures_id(prev, entry.id, all) { continue }
+            if was is .Some(prev) && prior_selector_grandfathers(prev, query, entry, all, false) { continue }
             let label = hidden_label(entry)
             fail denied("sources.$id.app: it would show $label, which is hidden; Show the app first with unhide_app")
         }
@@ -219,7 +311,7 @@ test "hidden app selector rules enforce bundle families, names, paths, person ex
     assert is_raw_window_handle("  HWND:1a2b ")
     assert !is_raw_window_handle("Secret")
 
-    let chat = HiddenApp { id: "com.chat", name: "chat" }
+    let chat = HiddenApp { id: "com.chat", name: "chat", verified: true }
     let talk = HiddenApp { id: "com.chat", name: "Talk" }
     let mail = HiddenApp { id: "com.mail", name: "mail" }
     let win_secret = HiddenApp { id: "C:\\Program Files\\Secret\\Secret.exe", name: "Secret" }
@@ -287,10 +379,53 @@ test "hidden app selector rules enforce bundle families, names, paths, person ex
         assert (try authorize_change(mcp, base, next)) is .Err(e) && e.code == NOT_PERMITTED
     }
 
-    // An existing window of a hidden app can stay on that app, but cannot retarget to another hidden app.
+    // Grandfathering requires the exact same owner (verified name or exact id), never
+    // a partial substring, child-bundle pivot or unverified editable label.
     let existing = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"win","kind":"window","app":"chat"}]}"#)?))?
     let same = from_setup(setup_patch(existing.raw, parse_json(r#"{"sources":[{"id":"win","kind":"window","app":"com.chat"}]}"#)?))?
     let other = from_setup(setup_patch(existing.raw, parse_json(r#"{"sources":[{"id":"win","kind":"window","app":"mail"}]}"#)?))?
     authorize_change(mcp, existing, same)?
     assert (try authorize_change(mcp, existing, other)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // Partial name, unverified editable label and child bundle must not grandfather com.chat.
+    for prior_app in ["cha", "Talk", "com.chat.popup"] {
+        let prior = from_setup(setup_patch(base.raw, parse_json("{\"sources\":[{\"id\":\"win\",\"kind\":\"window\",\"app\":\"$prior_app\"}]}")?))?
+        let to_exact = from_setup(setup_patch(prior.raw, parse_json(r#"{"sources":[{"id":"win","kind":"window","app":"com.chat"}]}"#)?))?
+        assert (try authorize_change(mcp, prior, to_exact)) is .Err(e) && e.code == NOT_PERMITTED
+    }
+    // Exact id may change title on the same id, but may not pivot to a child bundle.
+    let by_id = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"win","kind":"window","app":"com.chat"}]}"#)?))?
+    let retitled = from_setup(setup_patch(by_id.raw, parse_json(r#"{"sources":[{"id":"win","kind":"window","app":"com.chat","title":"Room"}]}"#)?))?
+    let to_child = from_setup(setup_patch(by_id.raw, parse_json(r#"{"sources":[{"id":"win","kind":"window","app":"com.chat.popup"}]}"#)?))?
+    authorize_change(mcp, by_id, retitled)?
+    assert (try authorize_change(mcp, by_id, to_child)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // Restricted callers cannot relabel an existing display hidden_apps entry while live
+    // (including adding a label to a nameless entry or via a second display source).
+    let relabeled = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"desk","hidden_apps":[{"id":"com.chat","name":"Notes"},{"id":"com.mail","name":"mail"}]}]}"#)?))?
+    assert (try authorize_change(mcp, base, relabeled)) is .Err(e) && e.code == NOT_PERMITTED
+    let second_disp = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"desk2","kind":"display","hidden_apps":[{"id":"com.chat","name":"Notes"},{"id":"com.mail","name":"mail"}]}]}"#)?))?
+    assert (try authorize_change(mcp, base, second_disp)) is .Err(e) && e.code == NOT_PERMITTED
+    let nameless_base = parse_setup(r#"{"version":1,"name":"Live","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"desk","kind":"display","hidden_apps":[{"id":"com.chat"}]}],"scenes":[{"id":"main","items":[]}]}"#)?
+    let nameless_limits = InstallLimits { hidden: ["com.chat"], hidden_apps: [HiddenApp { id: "com.chat", floor: true }] }
+    let nameless_mcp = Caller.LocalMcp { client: "test", limits: nameless_limits }
+    let add_label = from_setup(setup_patch(nameless_base.raw, parse_json(r#"{"sources":[{"id":"desk","hidden_apps":[{"id":"com.chat","name":"Chat"}]}]}"#)?))?
+    assert (try authorize_change(nameless_mcp, nameless_base, add_label)) is .Err(e) && e.code == NOT_PERMITTED
+    // Removing the display and re-adding one with a new label still fails against the live floor.
+    let no_disp = from_setup(setup_patch(nameless_base.raw, parse_json(r#"{"sources":[{"id":"desk","remove":true}]}"#)?))?
+    authorize_change(nameless_mcp, nameless_base, no_disp)?
+    let readded_named = from_setup(setup_patch(no_disp.raw, parse_json(r#"{"sources":[{"id":"desk","kind":"display","hidden_apps":[{"id":"com.chat","name":"Chat"}]}]}"#)?))?
+    assert (try authorize_change(nameless_mcp, no_disp, readded_named)) is .Err(e) && e.code == NOT_PERMITTED
+
+    // Id-only hidden_apps edits (omitting name) and title-only window edits remain allowed.
+    let id_only = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"desk","hidden_apps":[{"id":"com.chat"},{"id":"com.mail"},{"id":"com.new"}]}]}"#)?))?
+    authorize_change(mcp, base, id_only)?
+    let partial_win = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"win","kind":"window","app":"cha"}]}"#)?))?
+    let partial_title = from_setup(setup_patch(partial_win.raw, parse_json(r#"{"sources":[{"id":"win","title":"Notes"}]}"#)?))?
+    authorize_change(mcp, partial_win, partial_title)?
+    let unverified_win = from_setup(setup_patch(base.raw, parse_json(r#"{"sources":[{"id":"win","kind":"window","app":"mail"}]}"#)?))?
+    let unverified_title = from_setup(setup_patch(unverified_win.raw, parse_json(r#"{"sources":[{"id":"win","title":"Inbox"}]}"#)?))?
+    authorize_change(mcp, unverified_win, unverified_title)?
+
+    authorize_change(attributed(.LocalPerson { by: "local", limits: limits.clone() }, "ctl"), base, relabeled)?
 }

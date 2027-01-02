@@ -34,7 +34,8 @@ priv fn pump_report(mut s: Server, bus: Outbound) {
 priv fn finish_report(mut s: Server, reply: ReportReply) {
     let state = std.mem.replace(mut s.submission, Submission {})
     if state.client != 0 {
-        queue(mut s, state.client, isocast.proto.success(state.id, with_submission(state.result, reply)))
+        let params = isocast.proto.object([("submit", isocast.proto.value(true))])
+        queue_deferred_result(mut s, state.client, state.id, "bug_report", params, with_submission(state.result, reply))
     }
 }
 
@@ -139,6 +140,10 @@ priv fn is_apple_edge(s: str, idx: u64) -> bool {
     (b >= 'a' && b <= 'z') || b == '-'
 }
 
+priv fn is_b64_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '+' || b == '/' || b == '='
+}
+
 priv fn has_stream_key_path(link: str) -> bool {
     let s = link.ascii_lower_str()
     for seg in ["/live/", "/x/", "/app/"] {
@@ -154,6 +159,35 @@ priv fn has_stream_key_path(link: str) -> bool {
 priv fn is_report_sensitive_key(key: str) -> bool {
     redact.is_sensitive_key(key) ||
         (key is "bearer" | "authentication" | "apikey" | "accesstoken" | "refreshtoken" | "clientsecret" | "streamkey")
+}
+
+priv fn is_json_escape_at(s: str, pos: u64) -> bool {
+    let n = s.len()
+    let k = pos
+    while k < n && s.byte(k) == '\\' { k += 1 }
+    if k == pos || k >= n { return false }
+    let c = s.byte(k)
+    if c is '"' | '\'' | 'n' | 'r' | 't' | 'b' | 'f' { return true }
+    if c == 'u' && k + 5 <= n {
+        if hex_nibble(s.byte(k + 1)) is .Some(h0) && hex_nibble(s.byte(k + 2)) is .Some(h1)
+            && hex_nibble(s.byte(k + 3)) is .Some(h2) && hex_nibble(s.byte(k + 4)) is .Some(h3) {
+            let cp = ((h0.to_u32() << 12) | (h1.to_u32() << 8) | (h2.to_u32() << 4) | h3.to_u32())
+            return cp <= 0x20 || cp == 0x7f
+        }
+    }
+    false
+}
+
+priv fn is_scan_single_quote_close(s: str, q: u64, opened: bool) -> bool {
+    let n = s.len()
+    let j = q + 1
+    while j < n && (s.byte(j) is ',' | '.' | ';' | ':' | ')' | ']' | '}' | '>') { j += 1 }
+    if j >= n { return true }
+    let c = s.byte(j)
+    if c <= 32 || c == 127 || c == '"' || c == '<' { return true }
+    if c == '\'' { return j > q + 1 && opened }
+    if c == '\\' { return is_json_escape_at(s, j) }
+    false
 }
 
 priv fn report_unsafe(text: str) -> Option<str> {
@@ -186,6 +220,17 @@ priv fn report_unsafe(text: str) -> Option<str> {
                 return .Some("a Twitch stream key")
             }
         }
+        if i + 95 <= text.len() && text.matches_at(i + 32, ":MI") &&
+            (i == 0 || !std.text.is_ascii_hexdigit(text.byte(i - 1))) {
+            let hex_ok = for j in 0..32 {
+                if !std.text.is_ascii_hexdigit(text.byte(i + j)) { break false }
+            } else { true }
+            if hex_ok {
+                let k = i + 35
+                while k < text.len() && is_b64_char(text.byte(k)) { k += 1 }
+                if k >= i + 95 { return .Some("a remote pairing invitation") }
+            }
+        }
         if i+19 <= s.len() && s.byte(i+4) == '-' && s.byte(i+9) == '-' && s.byte(i+14) == '-' &&
             (i == 0 || !is_apple_edge(s, i-1)) && (i+19 == s.len() || !is_apple_edge(s, i+19)) {
             let apple = for j in 0..19 {
@@ -206,17 +251,39 @@ priv fn report_unsafe(text: str) -> Option<str> {
         if pos == start { pos += 1; continue }
         let key = s[start..pos].clone()
         if s.matches_at(pos, "://") && (key is "http" | "https" | "rtmp" | "rtmps" | "ws" | "wss" | "rtsp" | "rtsps" | "srt") {
+            let opened = start > 0 && s.byte(start - 1) == '\''
             let at = pos+3
-            while at < s.len() && s.byte(at) > 32 && !(s.byte(at) is '"' | '\'' | '<' | '>' | '\\') { at += 1 }
+            while at < s.len() {
+                let c = s.byte(at)
+                if c <= 32 || c == 127 || (c is '"' | '<' | '>') { break }
+                if c == '\'' && is_scan_single_quote_close(s, at, opened) { break }
+                if c == '\\' {
+                    if is_json_escape_at(s, at) { break }
+                    while at < s.len() && s.byte(at) == '\\' { at += 1 }
+                    continue
+                }
+                at += 1
+            }
             let link = s[pos+3..at].clone()
             if (key == "rtmp" || key == "rtmps") && has_stream_key_path(link) {
                 return .Some("a stream URL with a key")
             }
-            if link.contains("@") || link.contains("?") || link.contains("#") {
+            let slash = link.find("/") ?? link.len()
+            let bslash = link.find("\\") ?? link.len()
+            let sep = std.num.min(slash, bslash)
+            let authority = link[0..sep].clone()
+            if authority.contains("@") || authority.contains("?") || authority.contains("#") || authority.contains("'") ||
+                link.contains("@") || link.contains("?") || link.contains("#") {
                 return .Some("a URL with a user name, query or fragment")
             }
-            if (try link.split_once("/")) is .Ok(p) && !p.after.is_empty() && p.after != "[redacted]" {
+            if bslash < link.len() {
                 return .Some("a URL with a path (capability URLs must be redacted)")
+            }
+            if slash < link.len() {
+                let path = link[(slash + 1)..link.len()].clone()
+                if !path.is_empty() && path != "[redacted]" {
+                    return .Some("a URL with a path (capability URLs must be redacted)")
+                }
             }
             pos = at
             continue
@@ -242,6 +309,9 @@ priv fn report_unsafe(text: str) -> Option<str> {
 
 priv fn report_request(target: WebTarget, job: ReportUpload, install: str, boundary: str) -> Vec<u8> fails { Fault } {
     if job.zip.len() > REPORT_ZIP_LIMIT { fail fault("report zip exceeds 50 MiB") }
+    if !verify_report_archive(job.zip, job.issue, job.report) {
+        fail fault("report zip does not match the verified report files; nothing was uploaded")
+    }
     let title = report_title(job.issue, job.version)
     let version = truncate_chars(job.version, 64)
     let mac = truncate_chars(job.os, 200)
@@ -359,8 +429,28 @@ test "ISSUE.md supplies the title, redacted links pass, long-line links cut befo
     let only_url = "https://a-very-long-subdomain-name-that-crosses-the-eighty-character-limit.example.org/[redacted]"
     assert report_title_line(only_url, "0.0.19") == "Bug report from Isocast 0.0.19"
     assert report_unsafe(md).is_none()
-    assert report_unsafe("retry after 30s, token: [redacted]").is_none()
+    for clean in [
+        "see 'https://example.org/[redacted]' and 'https://example.org/'",
+        "When I load 'https://example.com/[redacted]', the page is blank",
+        "'https://example.com/[redacted]'.",
+        "('https://example.com/[redacted]')",
+        "'https://example.com', then restart",
+        "{'url': 'https://example.com/[redacted]', 'n': 1}",
+        "{\"outer\":\"{\\\"url\\\":\\\"https://example.com/[redacted]\\\\\\\"}\"}",
+        "{\"msg\":\"https://example.com/[redacted]\\u001b[0m\"}",
+        "{\"msg\":\"https://example.com\\fnext\"}",
+        "retry after 30s, token: [redacted]",
+    ] {
+        assert report_unsafe(clean).is_none()
+    }
     assert report_unsafe("a token is still-visible").is_some()
     assert report_unsafe("https://example.org/link?key=private").is_some()
+    assert report_unsafe("https://O'Brien:secret@127.0.0.1/a") == .Some("a URL with a user name, query or fragment")
+    assert report_unsafe("https://O''Brien:secret@127.0.0.1/a") == .Some("a URL with a user name, query or fragment")
+    assert report_unsafe("https://O','Brien:secret@127.0.0.1/a") == .Some("a URL with a user name, query or fragment")
+    assert report_unsafe("'https://O',x:secret@127.0.0.1/a'") == .Some("a URL with a user name, query or fragment")
+    assert report_unsafe("https://127.0.0.1/[redacted]'secret").is_some()
+    assert report_unsafe("https://127.0.0.1\\secret").is_some()
+    assert report_unsafe("0123456789abcdef0123456789abcdef:MIHQ${"A".repeat(64)}") == .Some("a remote pairing invitation")
     let tail = "ijkl-mnop"; assert report_unsafe("abcd-efgh-$tail") == .Some("an Apple app-specific password")
 }

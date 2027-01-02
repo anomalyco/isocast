@@ -228,11 +228,16 @@ priv fn read_chat(mut room: Room, caller: isocast.proto.Caller, req: isocast.pro
         include_parts: isocast.proto.flag(p, "include_parts", isocast.proto.flag(p, "parts", false)),
         after: isocast.proto.number(p, "after", 0), limit: isocast.proto.number(p, "limit", 100) }
     if query.limit == 0 || query.limit > 1000 { fail isocast.proto.invalid("limit: expected 1..1000") }
+    let seen_twitch = false
+    let seen_youtube = false
+    let seen_kick = false
     for site in isocast.proto.strings(isocast.proto.get(p, "sites")) {
-        query.sites.push(match site {
-            "twitch" => chat.Site.Twitch, "youtube" => chat.Site.YouTube, "kick" => chat.Site.Kick,
+        match site {
+            "twitch" => if !seen_twitch { seen_twitch = true; query.sites.push(chat.Site.Twitch) },
+            "youtube" => if !seen_youtube { seen_youtube = true; query.sites.push(chat.Site.YouTube) },
+            "kick" => if !seen_kick { seen_kick = true; query.sites.push(chat.Site.Kick) },
             _ => fail isocast.proto.invalid("sites: expected twitch, youtube or kick"),
-        })
+        }
     }
     room.activity = Host.wall()
     let latest = isocast.proto.get(p, "after").is_null()
@@ -468,7 +473,87 @@ priv fn pump_chat(mut s: Server, bus: Outbound) needs { Host } {
         let w = s.room.waiters[i]
         if w.until > now && (if w.latest { s.room.log.last == 0 } else { s.room.log.next == w.query.after }) { i += 1; continue }
         let row = s.room.waiters.try_remove(i) ?? break
-        let reply = isocast.proto.success(row.id, page_json(s.room, row.query, row.latest))
-        queue(mut s, row.client, reply)
+        match deferred_authorize(s, row.client, "chat_read", .Null, false) {
+            .Dead => {},
+            .Denied(err) => queue(mut s, row.client, finalize_reply_error(s, true, row.id, err)),
+            .Allowed { restricted } => {
+                let page = page_json(s.room, row.query, row.latest)
+                queue(mut s, row.client, finalize_reply_result(restricted, row.id, page))
+            },
+        }
+    }
+}
+
+test "read_chat collapses duplicate site filters and waited replies redact URLs and recheck authority" {
+    provide { Host.Disabled } {
+        let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"color"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}]}"#)?
+        defer s.key.wipe()
+        let db = isocast.remote.TrustStore.new()
+        db.enable("127.0.0.1", false)?
+        let (pin, acc) = deferred_pair_peer(mut db, b"room-peer", "Pad", .Operator)?
+        s.remote.db = db
+        let c = Client { fd: 20, remote: true, restricted: true, remote_id: pin.hex(), access: .Some(acc),
+            line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(16384)? }
+        s.clients.push(move c)
+        s.room.links.push(ChatLink { site: "youtube", channel: "https://127.0.0.1:9/?access_token=YTSECRET" })
+        s.room.links.push(ChatLink { site: "kick", channel: "https://127.0.0.1:9/?token=KICKSECRET" })
+        s.room.log.next = 1000
+        s.room.log.dropped = 1000
+
+        // Repeated site filters collapse to one entry while still rejecting unknown values.
+        let many: Vec<std.json.Value> = []
+        for _ in 0..128 { many.push(isocast.proto.string("kick")) }
+        let req = isocast.proto.Request {
+            client_id: 20, id: isocast.proto.value(1u64), method: "chat_read",
+            params: isocast.proto.object([("sites", isocast.proto.array(many.clone())), ("after", isocast.proto.value(1000u64)), ("wait_seconds", isocast.proto.value(1.0f64))]),
+        }
+        let caller = isocast.proto.Caller.RemotePeer { id: pin.hex(), name: "Pad" }
+        assert read_chat(mut s.room, caller, req)?.is_null()
+        assert s.room.waiters.len() == 1 && s.room.waiters[0].query.sites.len() == 1 && s.room.waiters[0].query.sites[0] == .Kick
+        many.push(isocast.proto.string("bogus"))
+        let bad = isocast.proto.Request { client_id: 20, id: isocast.proto.value(2u64), method: "chat_read",
+            params: isocast.proto.object([("sites", isocast.proto.array(many))]) }
+        assert (try read_chat(mut s.room, caller, bad)).is_err()
+
+        // Timeout delivery redacts site URLs even when no new message arrived.
+        s.room.waiters[0].until = 0
+        let bus = outbound()
+        defer free_outbound(move bus)
+        pump_chat(mut s, bus)
+        let timed_out = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        assert !timed_out.is_empty() && !timed_out.contains("YTSECRET") && !timed_out.contains("KICKSECRET") && timed_out.contains("[redacted]")
+        s.clients[0].out.consume(s.clients[0].out.len())?
+
+        // Waited message delivery redacts both entry text URLs and site URLs.
+        let wait_req = isocast.proto.Request {
+            client_id: 20, id: isocast.proto.value(3u64), method: "chat_read",
+            params: isocast.proto.object([("after", isocast.proto.value(s.room.log.next)), ("wait_seconds", isocast.proto.value(5.0f64))]),
+        }
+        assert read_chat(mut s.room, caller, wait_req)?.is_null()
+        record_chat(mut s.room.log, .Chat(chat.Message {
+            id: "m1", site: .Twitch, channel: "someone",
+            author: chat.Author { id: "u1", display_name: "Test" },
+            text: "https://127.0.0.1:9/?access_token=MSGSECRET",
+        }), 2, false)
+        pump_chat(mut s, bus)
+        let delivered = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        assert delivered.contains("\"id\":3") && !delivered.contains("MSGSECRET") && !delivered.contains("YTSECRET") && delivered.contains("[redacted]")
+        s.clients[0].out.consume(s.clients[0].out.len())?
+
+        // If the role drops to Viewer before delivery, the waited read fails with -32002.
+        let wait_req2 = isocast.proto.Request {
+            client_id: 20, id: isocast.proto.value(4u64), method: "chat_read",
+            params: isocast.proto.object([("after", isocast.proto.value(s.room.log.next)), ("wait_seconds", isocast.proto.value(5.0f64))]),
+        }
+        assert read_chat(mut s.room, caller, wait_req2)?.is_null()
+        s.remote.db.set_role(pin, .Viewer)?
+        record_chat(mut s.room.log, .Chat(chat.Message {
+            id: "m2", site: .Twitch, channel: "someone",
+            author: chat.Author { id: "u1", display_name: "Test" },
+            text: "POST-CHANGE",
+        }), 3, false)
+        pump_chat(mut s, bus)
+        let denied = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        assert denied.contains("\"id\":4") && denied.contains("-32002") && !denied.contains("POST-CHANGE")
     }
 }

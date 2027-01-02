@@ -47,6 +47,7 @@ pub struct Session {
     priv mask: u32 = 0
     priv failed_password: bool = false
     priv pending: Pending = Pending {}
+    priv write_pic_epoch: Option<u64> = .None
 }
 
 pub fn authentication(password: str, salt: str, challenge: str) -> str {
@@ -99,13 +100,25 @@ pub fn Session.throttle(mut s: Session) -> Action { s.end(4009, "Too many failed
 pub fn Session.wipe(mut s: Session) { std.text.zeroize(mut s.expected) }
 pub fn Session.identified(s: Session) -> bool { s.state == .Ready }
 pub fn Session.subscriptions(s: Session) -> u32 { s.mask }
-pub fn Session.request(s: Session) -> Option<view Request> { s.pending.queue.get_view(s.pending.at) }
+pub fn Session.request(s: Session) -> Option<view Request> {
+    if s.pending.halted { return .None }
+    s.pending.queue.get_view(s.pending.at)
+}
+pub fn Session.has_pending(s: Session) -> bool { s.pending.halted || s.request().is_some() }
+pub fn Session.response_budget(s: Session) -> u64 { if !s.identified() { 0 } else { pending_response_budget(s.pending) } }
+pub fn Session.fence_pictures(mut s: Session, epoch: u64) { fence_pending_pictures(mut s.pending, epoch) }
+pub fn Session.take_write_pic_epoch(mut s: Session) -> Option<u64> { s.write_pic_epoch.take() }
+pub fn Session.wants_event(s: Session, intent: u32, event_type: str) -> bool {
+    s.identified() && intent != 0 && (intent & (intent - 1)) == 0 && event_type.len != 0 &&
+        (s.mask & intent) != 0 && !(event_type == "InputVolumeMeters" && intent != INPUT_VOLUME_METERS)
+}
 
 priv fn Session.end(mut s: Session, code: u16, reason: str) -> Action {
     s.state = .Closed
     s.mask = 0
     s.wipe()
     s.pending = Pending {}
+    s.write_pic_epoch = .None
     let bytes: Vec<u8> = []
     if code < 1000 {
         let label = match code { 403 => "Forbidden", 408 => "Request Timeout", 431 => "Request Header Fields Too Large", _ => "Bad Request" }
@@ -158,7 +171,8 @@ priv fn Session.message(mut s: Session, text: str) -> Action fails { Error } {
         1 | 3 => s.identify(d)?
         6 | 8 => {
             s.pending = pending(d, op == 8)?
-            advance(mut s.pending, .None)?
+            s.write_pic_epoch = .None
+            advance(mut s.pending, .None, 0, mut s.write_pic_epoch)?
         }
         _ => fail Error { code: 4006 }
     }
@@ -181,6 +195,7 @@ priv fn Session.input(mut s: Session, bytes: [u8], now_ms: u64, mut used: u64) -
         }
         return .More
     }
+    if s.pending.halted { return advance(mut s.pending, .None, 0, mut s.write_pic_epoch)? }
     if s.request().is_some() { return .Dispatch }
     let .Some(msg) = s.frames.read(bytes, mut used)? else { return .More }
     if s.state == .Ready {
@@ -221,23 +236,37 @@ pub fn Session.read(mut s: Session, bytes: [u8], now_ms: u64, mut consumed: u64)
 }
 
 pub fn Session.respond(mut s: Session, reply: Reply) -> Action {
+    s.respond_within(reply, 0)
+}
+
+pub fn Session.respond_within(mut s: Session, reply: Reply, max_frame_bytes: u64) -> Action {
     if s.state == .Closed { return .Closed }
-    if s.request().is_none() { return .More }
-    advance(mut s.pending, .Some(reply)) catch { Error { code } => s.end(code, "") }
+    if s.pending.queue.get_view(s.pending.at).is_none() { return .More }
+    s.write_pic_epoch = .None
+    advance(mut s.pending, .Some(reply), max_frame_bytes, mut s.write_pic_epoch) catch { Error { code } => s.end(code, "") }
+}
+
+pub fn event_frame(intent: u32, event_type: str, data_json: str) -> Vec<u8> fails { Error } {
+    if intent == 0 || (intent & (intent - 1)) != 0 || event_type.len == 0 { fail Error { code: 4005 } }
+    let has_data = data_json.len != 0 && data_json != "null"
+    let est = 56u64 + std.json.str_encoded_len(event_type) + (if has_data { 13u64 + data_json.len } else { 0u64 })
+    if est > MAX_EVENT_BYTES { fail Error { code: 1009 } }
+    if has_data && !valid_object(data_json) { fail Error { code: 4004 } }
+    let out = "{\"op\":5,\"d\":{\"eventType\":${std.json.encode(event_type)},\"eventIntent\":$intent"
+    if has_data {
+        out.push(",\"eventData\":")
+        out.push(data_json)
+    }
+    out.push("}}")
+    if out.len > MAX_EVENT_BYTES { fail Error { code: 1009 } }
+    text_frame(out)
 }
 
 pub fn Session.emit_event(s: Session, intent: u32, event_type: str, data_json: str) -> Option<Vec<u8>> fails { Error } {
     if !s.identified() { fail Error { code: 4007 } }
     if intent == 0 || (intent & (intent - 1)) != 0 || event_type.len == 0 { fail Error { code: 4005 } }
-    if (s.mask & intent) == 0 || (event_type == "InputVolumeMeters" && intent != INPUT_VOLUME_METERS) { return .None }
-    let out = "{\"op\":5,\"d\":{\"eventType\":${std.json.encode(event_type)},\"eventIntent\":$intent"
-    if data_json.len != 0 && data_json != "null" {
-        if !valid_object(data_json) { fail Error { code: 4004 } }
-        out.push(",\"eventData\":")
-        out.push(data_json)
-    }
-    out.push("}}")
-    .Some(text_frame(out))
+    if !s.wants_event(intent, event_type) { return .None }
+    .Some(event_frame(intent, event_type, data_json)?)
 }
 
 priv const IDENTIFY: str = "{\"op\":1,\"d\":{\"rpcVersion\":1}}"
@@ -421,4 +450,15 @@ test "fuzz JSON Identify and authenticated requests" (seed: u64, mut t: std.Tape
     let action = send(mut s, bytes.to_str()?)?
     assert action is .Close { .. } | .Dispatch | .Write(_)
     assert !s.identified() || s.expected.len == 0
+}
+
+test "events enforce MAX_EVENT_BYTES before framing and support shared event_frame" {
+    let s = ready()?
+    assert s.wants_event(SCENES, "SceneCreated")
+    assert !s.wants_event(INPUT_VOLUME_METERS, "InputVolumeMeters")
+    let big = "{\"a\":\"${"z".repeat(MAX_EVENT_BYTES)}\"}"
+    assert (try event_frame(SCENES, "SceneCreated", big)) is .Err(Error { code: 1009 })
+    assert (try s.emit_event(SCENES, "SceneCreated", big)) is .Err(Error { code: 1009 })
+    let ok = event_frame(SCENES, "SceneCreated", "{\"ok\":true}")?
+    assert wire_text(ok.view_of())?.contains("\"eventType\":\"SceneCreated\"")
 }
