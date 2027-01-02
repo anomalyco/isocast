@@ -408,12 +408,22 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     let encs = Vec.new_linear<Encoder>()
     defer close_outputs(move encs)
     let route = Router { program: setup.recording.enabled, hub: codec.hub.Hub.with_keyframe_interval(fps+fps/2), audio: Set.new() }
-    let log = ""
-    let views = open_outputs(setup, rate, cfg.require_hw, b, cfg, mut route, mut encs, mut log)?
-    if isocast.proto.flag(isocast.proto.get(setup.raw, "developer"), "enabled", false) {
-        // The first disk message precedes any take. Keep file I/O off the media thread.
-        b.encoder_log.with { mut text => text = log.clone() }
-        let _ = b.disk.try_send(.EncoderLog)
+    let init_d = b.desired.with { mut v => v.clone() }
+    let full_mode = initial_full_mode(init_d)
+    // Idle SNAP_ONLY workers only render PNG snapshots; defer opening video
+    // encoders until promotion to full_mode so canvases below an encoder's
+    // minimum dimensions can still snapshot.
+    let outputs_open = false
+    let views: Vec<View> = []
+    if full_mode {
+        let log = ""
+        views = open_outputs(setup, rate, cfg.require_hw, b, cfg, mut route, mut encs, mut log)?
+        outputs_open = true
+        if isocast.proto.flag(isocast.proto.get(setup.raw, "developer"), "enabled", false) {
+            // The first disk message precedes any take. Keep file I/O off the media thread.
+            b.encoder_log.with { mut text => text = log.clone() }
+            let _ = b.disk.try_send(.EncoderLog)
+        }
     }
     defer Host.clips_close()
     defer Host.vst_close(6)
@@ -426,8 +436,6 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
     defer { b.pic_stop.store(true, .Release); close_pictures(mut pic_bank) }
     let text_bank = TextBank {}
     defer { b.text_stop.store(true, .Release); close_texts(mut text_bank) }
-    let init_d = b.desired.with { mut v => v.clone() }
-    let full_mode = initial_full_mode(init_d)
     let saved_pages: Vec<PageSpec> = []
     let clips = open_clips(setup, cfg, mut images, sides, b.halt)?
     if full_mode {
@@ -727,6 +735,35 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
             for i in 16u64..wanted.len() { input_notice(b, wanted[i].id, 7) }
             if !screen.doc.is_null() { release_screens(mut screen) }
         }
+        if full_mode && !outputs_open {
+            let open_log = ""
+            views = open_outputs(setup, rate, cfg.require_hw, b, cfg, mut route, mut encs, mut open_log)?
+            outputs_open = true
+            timing.info.sessions = route.hub.sessions()
+            if isocast.proto.flag(isocast.proto.get(setup.raw, "developer"), "enabled", false) {
+                b.encoder_log.with { mut text => text = open_log.clone() }
+                let _ = b.disk.try_send(.EncoderLog)
+            }
+            let promoted_iso_ch: Vec<(str, u8)> = []
+            if audio && (views.any { v => !v.source.is_empty() }) {
+                for id in isocast.control.iso_inputs(setup) {
+                    if mix.isos.len() >= 13 { fail fault("recording.iso.audio: at most 13 independent tracks") }
+                    let ch = iso_channel_count(setup, id, cfg.os)
+                    let session = audio_session_channels(recording_audio_kbps(setup, cfg.os, ch), ch) ?? fail fault("ISO AAC encoder unavailable")
+                    aac.push_linear(move session)
+                    promoted_iso_ch.push((id.clone(), ch))
+                    mix.isos.push(IsoAudio { id: id.clone(), channels: ch, frame: mix.frame.clone(), block: audiograph.Block.silence() })
+                }
+            }
+            b.iso_channels.with { mut slot => slot = promoted_iso_ch }
+            let warm_targets: Vec<compositor.OutputSpec> = []
+            for enc in mut encs { warm_targets.push(target(mut enc)?) }
+            let warm_blank = compositor.Scene.new(setup.canvas.width, setup.canvas.height, 1)
+            warm_blank.layers.push(compositor.Layer.solid(1, compositor.Rgba.black(), compositor.Rect.full(setup.canvas.width, setup.canvas.height), 1))
+            render(b, mut warnings, mut gpu, caps, warm_blank, warm_targets, mut encs, step, true, 0)?
+            drain_video(b, mut route, mut encs, true)?
+            returns(b, mut route)
+        }
         report_images(b, mut images)
         report_pictures(b, mut pic_bank)
         report_texts(b, mut text_bank)
@@ -969,6 +1006,9 @@ pub fn run_media(b: Bridge, cfg: Settings, original: isocast.proto.Setup, versio
         let outputs: Vec<compositor.OutputSpec> = []
         let extra: Vec<compositor.OutputSpec> = []
         for i in 0..d.monitors.len() {
+            // open_outputs must run before any monitor encoder is subscribed so
+            // program keeps session 1 and views stays aligned with encs.
+            if !outputs_open { break }
             let watch = d.monitors[i]
             if watch.viewers == 0 { continue }
             let changed_spec = monitor_open[i] && (monitor_spec[i].width != watch.width || monitor_spec[i].height != watch.height ||

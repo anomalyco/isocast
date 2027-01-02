@@ -42,6 +42,11 @@ priv struct StingerCue {
     len: u64 = 0,
 }
 
+priv struct StingerProbeReq {
+    seq: u64,
+    path: str,
+}
+
 priv enum WipeReply {
     WipeOk { slot: u64, seq: u64, width: u32, height: u32, still_id: u64 },
     WipeErr { slot: u64, seq: u64 },
@@ -650,8 +655,23 @@ priv fn stream_skip(
     true
 }
 
+// Runs slow sequential stinger probes on their own worker so multi-hundred-MB
+// scans cannot delay or starve WipeImage decodes on picture_worker.
+priv fn stinger_probe_worker(b: Bridge) needs { Host } {
+    while !worker_stopping(b) {
+        let .Ok(req) = (try b.probe_reqs.recv()) else { break }
+        if worker_stopping(b) { break }
+        let dur_ms = probe_stinger_host(req.path, b.halt, b.pic_stop)
+        if worker_stopping(b) { break }
+        let val = match dur_ms { .Some(ms) => ms.to_i64(), .None => -1i64 }
+        b.stinger_meta.with { mut map => map.insert(req.path.clone(), val) }
+        b.stinger_rev.fetch_add(1u64, .Release)
+        let _ = b.wipe_done.try_send(.StingerProbed { seq: req.seq, path: req.path, duration_ms: dur_ms })
+    }
+}
+
 // Atomic no-follow sequential container duration probe using Host.picture_open.
-// Runs exclusively off the control and RT media threads on picture_worker.
+// Runs exclusively off the control and RT media threads on stinger_probe_worker.
 priv fn probe_stinger_host(path: str, halt: Atomic<bool>, stop: Atomic<bool>) -> Option<u64> needs { Host } {
     if path.is_empty() { return .None }
     let file_len = 0u64
@@ -1086,7 +1106,7 @@ priv fn poll_all_transition_stingers(mut st: TransitionState) needs { Host, Surf
 priv fn queue_stinger_probe(mut st: TransitionState, b: Bridge, path: str) {
     if path.is_empty() || st.probed_local.contains(path) || st.probe_inflight.contains(path) { return }
     st.req_seq += 1
-    if b.pic_reqs.try_send(.ProbeStinger { seq: st.req_seq, path: path.clone() }).is_ok() {
+    if b.probe_reqs.try_send(StingerProbeReq { seq: st.req_seq, path: path.clone() }).is_ok() {
         st.probe_inflight.push(path.clone())
     }
 }
