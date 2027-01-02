@@ -2,6 +2,7 @@ namespace redact
 
 priv const MASK: str = "[redacted]"
 priv const IMAGE: str = "[image omitted]"
+priv const MAX_SECRET_LEN: u64 = 65536
 
 pub struct Redactor {
     priv seeds: Vec<str>,
@@ -12,7 +13,7 @@ pub fn Redactor.new() -> Redactor { Redactor { seeds: Vec.with_capacity<str>(256
 
 /// No eviction: a failed registration leaves all existing coverage intact.
 pub fn Redactor.register(mut r: Redactor, secret: str) -> bool {
-    if secret.len() < 4 || secret.len() > 4096 || secret == MASK { return false }
+    if secret.len() < 4 || secret.len() > MAX_SECRET_LEN || secret == MASK { return false }
     if r.seeds.contains(secret) { return true }
     for slot in mut r.seeds {
         if slot.is_empty() {
@@ -62,14 +63,119 @@ pub fn is_sensitive_key(name: str) -> bool {
     }
 }
 
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn decode_percent_ascii(raw: str) -> str {
+    if !raw.contains("%") { return raw.clone() }
+    let out = std.text.with_capacity(raw.len())
+    let i = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '%' && i + 2 < n {
+            if hex_val(raw.byte(i + 1)) is .Some(hi) && hex_val(raw.byte(i + 2)) is .Some(lo) {
+                let c = (hi << 4) | lo
+                if c >= 32 && c < 127 {
+                    std.text.push_byte(mut out, c)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let width = if b < 224 { 2u64 } else if b < 240 { 3u64 } else { 4u64 }
+            if i + width > n { break }
+            out.push(raw[i..(i + width)])
+            i += width
+        }
+    }
+    out
+}
+
+priv fn is_url_sensitive_key(raw: str) -> bool {
+    if raw.len() < 2 || raw.len() > 384 { return false }
+    let decoded = if raw.contains("%") { decode_percent_ascii(raw).trim() } else { raw.trim() }
+    if decoded.len() < 2 || decoded.len() > 128 { return false }
+    let key = std.text.ascii_lower_str(decoded)
+    match key {
+        "key" | "sdp" | "token" | "password" | "passwd" | "passphrase" | "secret"
+        | "authorization" | "cookie" | "credential" | "streamid"
+        | "apikey" | "accesstoken" | "refreshtoken" | "clientsecret" | "streamkey"
+        | "privatekey" | "authtoken" | "sessiontoken" | "bearertoken" | "oauthtoken"
+        | "crashreporterkey" | "ice-pwd" | "ice_pwd" | "auth" | "sig" | "signature"
+        | "oauth" | "bearer" | "jwt" | "session" | "sessionid" | "sid" | "pass" | "pwd" | "pw"
+        | "pin" | "cred" | "creds" | "credentials" | "cookies" | "hmac" | "idtoken"
+        | "access_code" | "auth_code" | "oauth_code" => return true,
+        _ => {},
+    }
+    let n = key.len()
+    let has_sep = false
+    for i in 0..n {
+        let b = key.byte(i)
+        if b == '_' || b == '-' || b == '.' || b == '+' || b == ' ' { has_sep = true; break }
+    }
+    if !has_sep { return false }
+    let start = 0u64
+    let last_start = 0u64
+    for i in 0..(n + 1) {
+        let sep = i == n || key.byte(i) == '_' || key.byte(i) == '-' || key.byte(i) == '.' || key.byte(i) == '+' || key.byte(i) == ' '
+        if !sep { continue }
+        last_start = start
+        if key[start..i] is "token" | "secret" | "password" | "passwd" | "passphrase" | "auth" | "oauth"
+            | "bearer" | "jwt" | "credential" | "credentials" | "cookie" | "cookies"
+            | "signature" | "sig" | "hmac" | "streamid" | "apikey" | "sessionid" {
+            return true
+        }
+        start = i + 1
+    }
+    key[last_start..n] is "key" | "sdp" | "pass" | "pwd" | "pw" | "sid" | "cred" | "creds" | "pin" | "authorization"
+}
+
+priv fn looks_like_secret_val(raw: str) -> bool {
+    if raw.len() < 7 { return false }
+    let val = if raw.contains("%") { decode_percent_ascii(raw) } else { raw.clone() }
+    if val.len() < 7 { return false }
+    let b0 = val.byte(0)
+    if b0 == 'l' && val.len() >= 16 && val.starts_with("live_") { return true }
+    if (b0 == 'b' || b0 == 'B') && std.text.ascii_lower_str(val[0..7].clone()) == "bearer " { return true }
+    if b0 == 'e' && val.len() >= 20 && val.starts_with("eyJ") {
+        let dots = 0u64
+        for i in 0..val.len() {
+            if val.byte(i) == '.' { dots += 1 }
+        }
+        if dots >= 2 { return true }
+    }
+    false
+}
+
 // Mark ranges on the original UTF-8 bytes. Independent matches can overlap:
 // neither a short seed nor an URL replacement can split another match.
 priv fn hide(mut marks: Vec<u8>, start: u64, end: u64, tag: u8) {
     for i in start..end { marks[i] = tag }
 }
 
+priv fn in_mask_span(s: str, start: u64, end: u64) -> bool {
+    if end <= start || end - start > MASK.len() || s.len() < MASK.len() { return false }
+    let lo = if end >= MASK.len() { end - MASK.len() } else { 0u64 }
+    let hi = std.num.min(start, s.len() - MASK.len())
+    let k = lo
+    while k <= hi {
+        if k <= start && k + MASK.len() >= end && s.matches_at(k, MASK) { return true }
+        k += 1
+    }
+    false
+}
+
 /// Prefix links allow even overlapping repeated-byte secrets in linear time.
-priv fn exact(mut marks: Vec<u8>, s: str, needle: str, tag: u8) {
+priv fn exact_impl(mut marks: Vec<u8>, s: str, needle: str, tag: u8, skip_mask: bool) {
     if needle.is_empty() || needle.len() > s.len() { return }
     let link = Vec.filled<u64>(needle.len(), 0)
     let j = 0u64
@@ -85,8 +191,11 @@ priv fn exact(mut marks: Vec<u8>, s: str, needle: str, tag: u8) {
         if s.byte(i) == needle.byte(j) { j += 1 }
         if j == needle.len() {
             let next = i + 1
-            if tag != 3 || next == s.len() || stop(s.byte(next)) || s.byte(next) == '/' || s.byte(next) == '\\' {
-                hide(mut marks, std.num.max(covered, next - j), next, tag)
+            let start = next - j
+            let home_ok = tag != 3 || next == s.len() || stop(s.byte(next)) || s.byte(next) == '/' || s.byte(next) == '\\'
+            let mask_ok = !skip_mask || !in_mask_span(s, start, next)
+            if home_ok && mask_ok {
+                hide(mut marks, std.num.max(covered, start), next, tag)
                 covered = next
             }
             j = link[j - 1]
@@ -94,33 +203,174 @@ priv fn exact(mut marks: Vec<u8>, s: str, needle: str, tag: u8) {
     }
 }
 
+priv fn exact(mut marks: Vec<u8>, s: str, needle: str, tag: u8) {
+    exact_impl(mut marks, s, needle, tag, false)
+}
+
+priv fn exact_seed(mut marks: Vec<u8>, s: str, needle: str) {
+    if needle.len() < 4 || needle == MASK { return }
+    exact_impl(mut marks, s, needle, 1, MASK.contains(needle))
+}
+
 priv fn stop(b: u8) -> bool {
     b <= 32 || b == '"' || b == '\'' || b == '<' || b == '>' || b == ',' || b == '}'
 }
 
-priv fn url(mut marks: Vec<u8>, s: str, start: u64, stream: bool) -> u64 {
+priv fn is_json_escape_boundary(s: str, pos: u64) -> bool {
+    let n = s.len()
+    let k = pos
+    while k < n && s.byte(k) == '\\' { k += 1 }
+    if k == pos || k >= n { return false }
+    let c = s.byte(k)
+    if c is '"' | '\'' | 'n' | 'r' | 't' | 'b' | 'f' { return true }
+    if c == 'u' && k + 5 <= n {
+        if hex_val(s.byte(k + 1)) is .Some(h0) && hex_val(s.byte(k + 2)) is .Some(h1)
+            && hex_val(s.byte(k + 3)) is .Some(h2) && hex_val(s.byte(k + 4)) is .Some(h3) {
+            let cp = ((h0.to_u32() << 12) | (h1.to_u32() << 8) | (h2.to_u32() << 4) | h3.to_u32())
+            return cp <= 0x20 || cp == 0x7f
+        }
+    }
+    false
+}
+
+priv fn is_quote_close(s: str, q: u64, quote: u8, open: u8) -> bool {
+    let n = s.len()
+    let j = q + 1
+    while j < n && (s.byte(j) is ',' | '.' | ';' | ':' | ')' | ']' | '}' | '>') { j += 1 }
+    if j >= n { return true }
+    let c = s.byte(j)
+    if c <= 32 || c == 127 || c == '<' { return true }
+    if c == '"' { return j > q + 1 && open == '"' }
+    if c == '\'' { return j > q + 1 && quote == '\'' && open == '\'' }
+    if c == '\\' { return is_json_escape_boundary(s, j) }
+    false
+}
+
+priv fn mark_param_list(mut marks: Vec<u8>, s: str, start: u64, end: u64) {
+    let i = start
+    while i < end {
+        let seg_start = i
+        while i < end && s.byte(i) != '&' { i += 1 }
+        let seg_end = i
+        let eq = seg_start
+        while eq < seg_end && s.byte(eq) != '=' { eq += 1 }
+        if eq < seg_end {
+            let v_start = eq + 1
+            if v_start < seg_end {
+                let klen = eq - seg_start
+                let vlen = seg_end - v_start
+                let is_mask = vlen == MASK.len() && s.matches_at(v_start, MASK)
+                let sensitive = !is_mask && (
+                    (klen >= 2 && is_url_sensitive_key(s[seg_start..eq].clone()))
+                    || (vlen >= 7 && looks_like_secret_val(s[v_start..seg_end].clone()))
+                )
+                if sensitive {
+                    hide(mut marks, v_start, seg_end, 1)
+                } else if vlen >= 4 && s[v_start..seg_end].contains(";") {
+                    let sub = v_start
+                    while sub < seg_end {
+                        let part_start = sub
+                        while sub < seg_end && s.byte(sub) != ';' { sub += 1 }
+                        let sub_eq = part_start
+                        while sub_eq < sub && s.byte(sub_eq) != '=' { sub_eq += 1 }
+                        if sub_eq < sub && sub_eq + 1 < sub {
+                            let sklen = sub_eq - part_start
+                            let svlen = sub - (sub_eq + 1)
+                            let smask = svlen == MASK.len() && s.matches_at(sub_eq + 1, MASK)
+                            if !smask && (
+                                (sklen >= 2 && is_url_sensitive_key(s[part_start..sub_eq].clone()))
+                                || (svlen >= 7 && looks_like_secret_val(s[(sub_eq + 1)..sub].clone()))
+                            ) {
+                                hide(mut marks, sub_eq + 1, seg_end, 1)
+                                break
+                            }
+                        }
+                        if sub < seg_end { sub += 1 }
+                    }
+                }
+            }
+        } else if seg_end - seg_start >= 7 {
+            let seg = s[seg_start..seg_end].clone()
+            if seg != MASK && looks_like_secret_val(seg) {
+                hide(mut marks, seg_start, seg_end, 1)
+            }
+        }
+        if i < end { i += 1 }
+    }
+}
+
+// Mark URL userinfo, streaming publish paths, and parser-aligned query/fragment
+// parameters, then return at the end of the authority (or stream publish path)
+// so patterns() still inspects the rest of the URL for nested URLs, live_ keys,
+// and inline assignments.
+priv fn url(mut marks: Vec<u8>, s: str, scheme_start: u64, start: u64, stream: bool, special: bool, is_srt: bool) -> (u64, u64) {
+    let n = s.len()
+    let open = if scheme_start > 0 && (s.byte(scheme_start - 1) is '"' | '\'') {
+        s.byte(scheme_start - 1)
+    } else { 0u8 }
+    let url_end = start
+    while url_end < n {
+        let b = s.byte(url_end)
+        if b <= 32 || b == 127 || b == '<' || b == '>' { break }
+        if b == '"' && is_quote_close(s, url_end, '"', open) { break }
+        if b == '\'' && open == '\'' && is_quote_close(s, url_end, '\'', open) { break }
+        if b == '\\' {
+            if is_json_escape_boundary(s, url_end) { break }
+            while url_end < n && s.byte(url_end) == '\\' { url_end += 1 }
+            continue
+        }
+        url_end += 1
+    }
     let i = start
     let credentials = start
-    while i < s.len() {
+    while i < url_end {
         let b = s.byte(i)
-        if stop(b) || b == '/' || b == '?' || b == '#' { break }
+        if b == '/' || (special && b == '\\') || b == '?' || (!is_srt && b == '#') { break }
         if b == '@' { credentials = i }
         i += 1
     }
-    hide(mut marks, start, credentials, 1)
-    if !stream || i == s.len() || s.byte(i) != '/' { return i }
-    i += 1
-    let path = i
-    let key = i
-    while i < s.len() {
-        let b = s.byte(i)
-        if stop(b) || b == '?' || b == '#' { break }
-        if b == '/' && key == path { key = i + 1 }
+    if credentials > start { hide(mut marks, start, credentials, 1) }
+    let resume_at = i
+    if stream && i < url_end && s.byte(i) == '/' {
         i += 1
+        let path = i
+        let key = i
+        while i < url_end {
+            let b = s.byte(i)
+            if b == '?' || b == '#' { break }
+            if b == '/' && key == path { key = i + 1 }
+            i += 1
+        }
+        if !(key == path && (s[path..i] == "live" || s[path..i] == "app")) {
+            hide(mut marks, key, i, 1)
+        }
     }
-    if key == path && (s[path..i] == "live" || s[path..i] == "app") { return i }
-    hide(mut marks, key, i, 1)
-    i
+    let q_pos = url_end
+    let h_pos = url_end
+    let k = resume_at
+    while k < url_end {
+        let b = s.byte(k)
+        if !is_srt && b == '#' { h_pos = k; break }
+        if b == '?' && q_pos == url_end { q_pos = k }
+        k += 1
+    }
+    if q_pos < h_pos {
+        mark_param_list(mut marks, s, q_pos + 1, h_pos)
+    }
+    if !is_srt && h_pos < url_end {
+        let f_start = h_pos + 1
+        let fq = f_start
+        while fq < url_end && s.byte(fq) != '?' { fq += 1 }
+        if fq < url_end {
+            if s[f_start..fq].contains("=") { mark_param_list(mut marks, s, f_start, fq) }
+            mark_param_list(mut marks, s, fq + 1, url_end)
+        } else if s[f_start..url_end].contains("=") {
+            mark_param_list(mut marks, s, f_start, url_end)
+        } else if f_start < url_end && looks_like_secret_val(s[f_start..url_end].clone()) {
+            hide(mut marks, f_start, url_end, 1)
+        }
+    }
+    (resume_at, url_end)
 }
 
 priv fn spaces(s: str, start: u64) -> u64 {
@@ -164,8 +414,14 @@ priv fn field(mut marks: Vec<u8>, s: str, key: str, end: u64) -> u64 {
     i
 }
 
+priv fn is_base64_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '+' || b == '/' || b == '='
+}
+
 priv fn patterns(mut marks: Vec<u8>, s: str) {
     let i = 0u64
+    let span = 0u64
+    let nested = 0u64
     while i < s.len() {
         let first = i
         while i < s.len() {
@@ -177,16 +433,38 @@ priv fn patterns(mut marks: Vec<u8>, s: str) {
             i += 1
             continue
         }
+        if i - first == 32 && s.matches_at(i, ":MI") {
+            let all_hex = for k in first..i {
+                if !std.text.is_ascii_hexdigit(s.byte(k)) { break false }
+            } else { true }
+            if all_hex {
+                let end = i + 3
+                while end < s.len() && is_base64_byte(s.byte(end)) { end += 1 }
+                if end >= i + 63 {
+                    hide(mut marks, first, end, 1)
+                    i = end
+                    continue
+                }
+            }
+        }
         if i - first >= 16 && s.matches_at(first, "live_") {
             hide(mut marks, first, i, 1)
         }
         if i - first > 128 { continue }
         let key = std.text.ascii_lower_str(s[first..i].clone())
         if s.matches_at(i, "://") {
-            match key {
-                "rtmp" | "rtmps" => { i = url(mut marks, s, i + 3, true) },
-                "rtsp" | "rtsps" | "srt" | "http" | "https" => { i = url(mut marks, s, i + 3, false) },
-                _ => {},
+            let stream = key is "rtmp" | "rtmps"
+            let special = key is "http" | "https" | "ws" | "wss"
+            if stream || special || (key is "srt" | "rtsp" | "rtsps") {
+                nested = if first < span { nested + 1 } else { 0 }
+                if nested > 1 {
+                    hide(mut marks, first, span, 1)
+                    i = span
+                    continue
+                }
+                let (next, end) = url(mut marks, s, first, i + 3, stream, special, key == "srt")
+                i = next
+                span = std.num.max(span, end)
             }
             continue
         }
@@ -227,12 +505,7 @@ priv fn pem(mut marks: Vec<u8>, s: str, mut terminator: str) {
     }
 }
 
-priv fn plain(r: Redactor, s: str, mut terminator: str) -> str {
-    let marks = Vec.filled<u8>(s.len(), 0)
-    if r.home_dir is .Some(home) { exact(mut marks, s, home, 3) }
-    patterns(mut marks, s)
-    pem(mut marks, s, mut terminator)
-    for seed in r.seeds { exact(mut marks, s, seed, 1) }
+priv fn emit_marks(s: str, marks: Vec<u8>) -> str {
     let out = std.text.with_capacity(s.len())
     let i = 0u64
     while i < s.len() {
@@ -247,6 +520,83 @@ priv fn plain(r: Redactor, s: str, mut terminator: str) -> str {
         }
     }
     out
+}
+
+priv fn plain(r: Redactor, s: str, mut terminator: str) -> str {
+    let marks = Vec.filled<u8>(s.len(), 0)
+    if r.home_dir is .Some(home) { exact(mut marks, s, home, 3) }
+    patterns(mut marks, s)
+    pem(mut marks, s, mut terminator)
+    for seed in r.seeds { exact_seed(mut marks, s, seed) }
+    emit_marks(s, marks)
+}
+
+/// Scrub plain text in one pass against all provided exact and case-insensitive
+/// secrets without batch splitting or pre-splitting around "[redacted]".
+pub fn scrub_with_seeds(s: str, seeds: [str], ci_seeds: [str]) -> str {
+    let marks = Vec.filled<u8>(s.len(), 0)
+    let term = ""
+    patterns(mut marks, s)
+    pem(mut marks, s, mut term)
+    for seed in seeds { exact_seed(mut marks, s, seed) }
+    if !ci_seeds.is_empty() {
+        let lower = std.text.ascii_lower_str(s)
+        for seed in ci_seeds {
+            if seed.len() < 4 { continue }
+            let low = std.text.ascii_lower_str(seed)
+            defer std.text.zeroize(mut low)
+            exact_seed(mut marks, lower, low)
+        }
+    }
+    emit_marks(s, marks)
+}
+
+priv fn write_clean_seeds(n: std.json.DocNode, mut w: std.json.Writer, context: bool, seeds: [str], ci_seeds: [str]) fails { std.json.Bad } {
+    if n.is_object() {
+        let kind = (n.get("type") ?? n).as_str() ?? ""
+        let auth = context || kind == "auth" || kind == "stream" || n.get("server").is_some() || n.get("service").is_some()
+        w.begin_object()
+        let it = n.fields()
+        while it.next(n) is .Some(f) {
+            let name = f.key_str()
+            let key = std.text.ascii_lower_str(name)
+            w.key(scrub_with_seeds(name, seeds, ci_seeds))
+            if key.ends_with("_base64") {
+                w.str(IMAGE)
+            } else if is_sensitive_key(key) && (key != "key" || auth) {
+                w.str(MASK)
+            } else {
+                write_clean_seeds(f.value, mut w, auth || key.contains("stream") || key.contains("auth"), seeds, ci_seeds)?
+            }
+        }
+        w.end_object()
+    } else if n.is_array() {
+        w.begin_array()
+        let it = n.elems()
+        while it.next(n) is .Some(elem) { write_clean_seeds(elem, mut w, context, seeds, ci_seeds)? }
+        w.end_array()
+    } else if n.as_str() is .Some(text) {
+        w.str(scrub_with_seeds(text, seeds, ci_seeds))
+    } else {
+        let raw = std.text.from_utf8_slice(n.raw_bytes()) ?? "null"
+        if (!seeds.is_empty() || !ci_seeds.is_empty()) && scrub_with_seeds(raw, seeds, ci_seeds) != raw { w.str(MASK) }
+        else { w.raw(raw)? }
+    }
+}
+
+/// Scrub a valid JSON document against arbitrarily many exact and
+/// case-insensitive secrets without a 256-slot cap.
+pub fn scrub_json_with_seeds(text: str, seeds: [str], ci_seeds: [str]) -> Option<str> {
+    let trimmed = text.trim_start_view()
+    if !trimmed.starts_with("{") && !trimmed.starts_with("[") { return .None }
+    let parsed = try std.json.Doc.parse(text)
+    if parsed is .Ok(doc) {
+        let w = std.json.Writer.new()
+        let result = try write_clean_seeds(doc.root(), mut w, false, seeds, ci_seeds)
+        if result.is_ok() { return .Some(w.finish()) }
+        return .Some(MASK)
+    }
+    .None
 }
 
 pub fn scrub_line(mut stream: StreamScrubber, line: str) -> str {
@@ -312,13 +662,32 @@ pub fn scrub(text: str) -> str { Redactor.new().scrub(text) }
 pub fn scrub_json_line(line: str) -> str { scrub(line) }
 
 test "URL userinfo, publishing paths, and query fields" {
-    for scheme in ["rtmp", "rtmps", "rtsp", "rtsps", "srt", "http", "https"] {
+    for scheme in ["rtmp", "rtmps", "rtsp", "rtsps", "srt", "http", "https", "ws", "wss"] {
         let out = scrub("$scheme://someone:private@example.org/live?latency=90&passphrase=hide")
         assert out == "$scheme://[redacted]@example.org/live?latency=90&passphrase=[redacted]"
     }
     assert scrub("RTMPS://host/app/the-key/extra?foo=1") == "RTMPS://host/app/[redacted]?foo=1"
     assert scrub("rtmp://host/private") == "rtmp://host/[redacted]"
     assert scrub("srt://h?streamid=#!::secret&n=2") == "srt://h?streamid=[redacted]&n=2"
+    assert scrub("srt://127.0.0.1:9011?streamid=part;secret") == "srt://127.0.0.1:9011?streamid=[redacted]"
+    assert scrub("srt://127.0.0.1:9011?streamid=part'secret") == "srt://127.0.0.1:9011?streamid=[redacted]"
+    assert scrub("http://127.0.0.1:9/overlay?title=O'Brien&access_token=secret")
+        == "http://127.0.0.1:9/overlay?title=O'Brien&access_token=[redacted]"
+    assert scrub("http://127.0.0.1:9/overlay?access_token=part;secret")
+        == "http://127.0.0.1:9/overlay?access_token=[redacted]"
+    assert scrub("https://O'Brien:secret@127.0.0.1/a") == "https://[redacted]@127.0.0.1/a"
+    assert scrub("see 'https://O'Brien:secret@127.0.0.1/a' done") == "see 'https://[redacted]@127.0.0.1/a' done"
+    for nested in [
+        "https://h/login?next=https://user:SECRET@x/",
+        "https://h/cb?next=/x?token=SECRET",
+        "https://h/?a=1,token=SECRET",
+        "https://h/v1/token=SECRET",
+        "https://h/a;password=SECRET",
+        "https://h/#/cb/token=SECRET",
+        "https://h/p/live_123456_SECRETVALUE",
+    ] {
+        assert !scrub(nested).contains("SECRET")
+    }
     for key in ["key", "token", "access_token", "refresh_token", "secret", "password", "passphrase",
                 "sig", "signature", "api_key", "auth", "stream_key", "streamid", "clientSecret"] {
         assert scrub("https://h/a?$key=abc%2B&n=2") == "https://h/a?$key=[redacted]&n=2"
@@ -358,7 +727,7 @@ test "bounded exact registration wipes removed slots and covers overlaps" {
     let r = Redactor.new()
     r.home_dir = .Some("/home/example")
     assert r.scrub("/home/example2/file") == "/home/example2/file"
-    assert !r.register("123") && !r.register("a".repeat(4097))
+    assert !r.register("123") && !r.register("a".repeat(65537))
     assert r.register("abcd") && r.register("bcdef") && r.register("abcdef")
     assert r.scrub("/home/example/é abcdef") == "~/é [redacted]"
     assert r.remove("abcd") && r.seeds[0].is_empty() && r.scrub("abcd") == "abcd"
@@ -378,6 +747,12 @@ test "64 KiB overlapping prefixes and incomplete markers" {
     assert bounded_scan(r, "a".repeat(65536)) == MASK
     let line = "-----BEGIN -----".repeat(4096)
     assert line.len() == 65536 && bounded_scan(r, line) == line
+    let nested_urls = "https://a?b=1&".repeat(4681)
+    assert bounded_scan(r, nested_urls).contains(MASK)
+    let slashes = "https://a${"\\".repeat(65000)}x"
+    assert bounded_scan(r, slashes) == slashes
+    let srts = "srt://a/".repeat(8192)
+    assert bounded_scan(r, srts).contains(MASK)
 }
 
 test "scrub fuzz" (seed: u64, mut t: std.Tape) {
@@ -389,4 +764,23 @@ test "scrub fuzz" (seed: u64, mut t: std.Tape) {
     assert !r.scrub("$line never-visible").contains("never-visible")
     let json = "[${std.json.encode(line)}]"
     let _ = std.json.Doc.parse(r.scrub(json))?
+}
+
+test "64 KiB secrets, mask-containing secrets, case-insensitive seeds, and large JSON seed lists scrub in one pass" {
+    let r = Redactor.new()
+    let long_pw = "Y".repeat(65536)
+    assert r.register(long_pw)
+    assert r.scrub("err $long_pw ok") == "err [redacted] ok"
+    assert r.remove(long_pw)
+    let marker = "canary-[redacted]-example"
+    assert r.register(marker) && r.register("redacted")
+    assert r.scrub("keep [redacted], raw redacted, and $marker") == "keep [redacted], raw [redacted], and [redacted]"
+    r.clear()
+    let ci_out = scrub_with_seeds("code AbCdEf0123456789aBcDeF0123456789 and $marker", [marker], ["abcdef0123456789abcdef0123456789"])
+    assert ci_out == "code [redacted] and [redacted]"
+    let many: Vec<str> = []
+    for i in 0..260 { many.push("seed-value-$i") }
+    let j = "{\"pass\\u0077ord\":\"hide\",\"msg\":\"seed-value-259\"}"
+    let jout = scrub_json_with_seeds(j, many, []) ?? ""
+    assert !jout.contains("hide") && !jout.contains("seed-value-259")
 }

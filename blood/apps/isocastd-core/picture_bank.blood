@@ -653,6 +653,14 @@ priv struct WantedPicture {
 priv fn wanted_pictures(setup: isocast.proto.Setup, cfg: Settings) -> Vec<WantedPicture> {
     let used = picture_inputs(setup)
     let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let slide_ids: Vec<str> = []
+    for row in rows {
+        if isocast.proto.text(row, "kind", "") != "slideshow" { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if used.contains(id) { slide_ids.push(id) }
+    }
+    let slide_policies = isocast.proto.slideshow_display_policies(setup, slide_ids.view_of())
+    let slide_pos = 0u64
     let out: Vec<WantedPicture> = []
     for row in rows {
         let kind = isocast.proto.text(row, "kind", "")
@@ -679,7 +687,13 @@ priv fn wanted_pictures(setup: isocast.proto.Setup, cfg: Settings) -> Vec<Wanted
             spec.files = move resolved
             let rw = spec.width ?? 0u32
             let rh = spec.height ?? 0u32
-            let (disp_w, disp_h, force_single_fade) = isocast.proto.slideshow_display_policy(setup, id)
+            let (disp_w, disp_h, force_single_fade) = if slide_pos < slide_policies.len() {
+                let p = slide_policies[slide_pos]
+                slide_pos += 1
+                p
+            } else {
+                isocast.proto.slideshow_display_policy(setup, id)
+            }
             out.push(WantedPicture {
                 id, key, is_slideshow: true, path: "", req_w: rw, req_h: rh,
                 disp_w, disp_h, force_single_fade, slide: move spec,
@@ -843,12 +857,12 @@ priv fn source_directly_shown(setup: isocast.proto.Setup, d: Demand, id: str) ->
     if !setup.canvases.is_empty() && (web_scene(setup, d.vertical, id, 0) ||
         (d.vertical_preview is .Some(i) && web_scene(setup, i, id, 0))) { return true }
     for w in d.monitors {
-        if w.viewers > 0 && !w.program && web_scene(setup, w.scene, id, 0) { return true }
+        if w.viewers > 0 && monitor_scene_index(setup, w) is .Some(i) && web_scene(setup, i, id, 0) { return true }
     }
     for feed in d.feeds {
         if feed.owner == 0 || !(feed.mode is .Live) { continue }
-        if feed.source is .Some(i) && i < setup.sources.len() && setup.sources[i].id == id { return true }
-        if feed.scene is .Some(i) && web_scene(setup, i, id, 0) { return true }
+        if feed_source_index(setup, feed) is .Some(i) && setup.sources[i].id == id { return true }
+        if feed_scene_index(setup, feed) is .Some(i) && web_scene(setup, i, id, 0) { return true }
         if feed.multiview != 0 {
             for si in 0..setup.scenes.len() {
                 if web_scene(setup, si, id, 0) { return true }
@@ -1125,4 +1139,72 @@ test "gif_frame_index, exact blend, display policy, late slide hold, and mask_sc
         assert slot.busy
         std.sync.Channel.release(move reqs)
     }
+}
+
+test "wanted_pictures batches slideshow display policies on dense DAGs and display_items bounds cyclic/DAG walks" {
+    let scenes: Vec<std.json.Value> = [
+        isocast.proto.object([("id", isocast.proto.string("main")), ("items", isocast.proto.array([
+            isocast.proto.object([("source", isocast.proto.string("s1")), ("rect", isocast.proto.object([("width", isocast.proto.value(200u64)), ("height", isocast.proto.value(100u64))]))]),
+            isocast.proto.object([("source", isocast.proto.string("s2")), ("style", isocast.proto.object([("border", isocast.proto.object([("width", isocast.proto.value(2u64)), ("color", isocast.proto.string("#ffffff"))]))]))]),
+        ]))]),
+    ]
+    for lv in 0..7u64 {
+        let refs: Vec<std.json.Value> = []
+        for _ in 0..8u64 {
+            refs.push(isocast.proto.object([("scene", isocast.proto.string("nest${lv + 1}")), ("visible", isocast.proto.value(false)),
+                ("rect", isocast.proto.object([("x", isocast.proto.value(0u64)), ("y", isocast.proto.value(0u64)), ("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64))]))]))
+        }
+        scenes.push(isocast.proto.object([("id", isocast.proto.string("nest$lv")), ("items", isocast.proto.array(refs))]))
+    }
+    scenes.push(isocast.proto.object([("id", isocast.proto.string("nest7")), ("items", isocast.proto.array([
+        isocast.proto.object([("source", isocast.proto.string("s1")), ("visible", isocast.proto.value(false)),
+            ("rect", isocast.proto.object([("width", isocast.proto.value(480u64)), ("height", isocast.proto.value(270u64))]))]),
+    ]))]))
+    let doc = isocast.proto.object([
+        ("version", isocast.proto.value(1u64)), ("name", isocast.proto.string("pb-dag")),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(30u64))])),
+        ("recording", isocast.proto.object([("folder", isocast.proto.string("out")), ("program", isocast.proto.object([("encoder", isocast.proto.object([("codec", isocast.proto.string("h264"))]))]))])),
+        ("sources", isocast.proto.array([
+            isocast.proto.object([("id", isocast.proto.string("s1")), ("kind", isocast.proto.string("slideshow")), ("files", isocast.proto.array([isocast.proto.string("/tmp/a.png")]))]),
+            isocast.proto.object([("id", isocast.proto.string("s2")), ("kind", isocast.proto.string("slideshow")), ("files", isocast.proto.array([isocast.proto.string("/tmp/b.png")]))]),
+        ])),
+        ("scenes", isocast.proto.array(scenes)),
+    ])
+    let setup = isocast.proto.from_setup(doc)?
+    let wanted = wanted_pictures(setup, Settings { os: "linux", home: "/tmp", obs_folder: "", ring_transport: "", ring_service: "", service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "", stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "", cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false })
+    assert wanted.len() == 2
+    assert wanted[0].id == "s1" && wanted[0].disp_w == 480 && wanted[0].disp_h == 270 && !wanted[0].force_single_fade
+    assert wanted[1].id == "s2" && wanted[1].disp_w == 320 && wanted[1].disp_h == 180 && wanted[1].force_single_fade
+
+    // Verify display_items terminates quickly on a visible 7-level x 8-wide DAG and a self-cycle.
+    let vis_scenes: Vec<std.json.Value> = []
+    for lv in 0..7u64 {
+        let refs: Vec<std.json.Value> = []
+        for _ in 0..8u64 {
+            refs.push(isocast.proto.object([("scene", isocast.proto.string("v${lv + 1}")), ("visible", isocast.proto.value(true)),
+                ("rect", isocast.proto.object([("x", isocast.proto.value(0u64)), ("y", isocast.proto.value(0u64)), ("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64))]))]))
+        }
+        vis_scenes.push(isocast.proto.object([("id", isocast.proto.string("v$lv")), ("items", isocast.proto.array(refs))]))
+    }
+    vis_scenes.push(isocast.proto.object([("id", isocast.proto.string("v7")), ("items", isocast.proto.array([]))]))
+    vis_scenes.push(isocast.proto.object([("id", isocast.proto.string("cyc")), ("items", isocast.proto.array([
+        isocast.proto.object([("scene", isocast.proto.string("cyc")), ("visible", isocast.proto.value(true)),
+            ("rect", isocast.proto.object([("x", isocast.proto.value(0u64)), ("y", isocast.proto.value(0u64)), ("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64))]))]),
+    ]))]))
+    let vis_setup = isocast.proto.from_setup(isocast.proto.object([
+        ("version", isocast.proto.value(1u64)), ("name", isocast.proto.string("zoom-dag")),
+        ("canvas", isocast.proto.object([("width", isocast.proto.value(320u64)), ("height", isocast.proto.value(180u64)), ("fps", isocast.proto.value(30u64))])),
+        ("recording", isocast.proto.object([("folder", isocast.proto.string("out")), ("program", isocast.proto.object([("encoder", isocast.proto.object([("codec", isocast.proto.string("h264"))]))]))])),
+        ("sources", isocast.proto.array([])),
+        ("scenes", isocast.proto.array(vis_scenes)),
+    ]))?
+    let standin = StandIn {}
+    let comp_scene = compositor.Scene.new(320, 180, 1)
+    let rect = compositor.Rect.full(320, 180)
+    let raw_scenes = isocast.proto.items(isocast.proto.get(vis_setup.raw, "scenes"))
+    display_items(mut standin, mut comp_scene, Demand { scene: 0 }, vis_setup,
+        isocast.proto.get(raw_scenes[0], "items"), rect, 1.0, 1.0, "", 0, false)
+    display_items(mut standin, mut comp_scene, Demand { scene: 8 }, vis_setup,
+        isocast.proto.get(raw_scenes[8], "items"), rect, 1.0, 1.0, "", 0, false)
+    assert comp_scene.layers.is_empty()
 }

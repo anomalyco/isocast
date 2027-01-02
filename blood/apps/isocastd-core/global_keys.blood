@@ -22,6 +22,7 @@ priv struct HotkeyHold {
     id: str,
     source: str,
     mute: bool,
+    local: bool = true,
 }
 
 priv struct HotkeyShot {
@@ -38,6 +39,7 @@ priv struct HotkeyShot {
 
 priv struct HotkeysWaiter {
     client: u64,
+    owner: str = "",
     req_id_json: str,
     generation: u64,
     has_version: bool = false,
@@ -468,6 +470,9 @@ priv fn held_sources_list(s: Server) -> Vec<(str, bool)> {
         if !(s.ctl.setup.sources.any { src => src.id == h.source && sound_kind(src.kind) }) {
             continue
         }
+        if s.ctl.cover.on && !h.local && isocast.proto.cover_uses_source(s.ctl.setup, h.source) {
+            continue
+        }
         if (result.find_index { r => r.0 == h.source }) is .Some(idx) {
             if h.mute { result[idx] = (result[idx].0.clone(), true) }
         } else {
@@ -488,10 +493,12 @@ priv fn held_sources_json(s: Server) -> std.json.Value {
 }
 
 priv fn held_mute_for(s: Server, source_id: str) -> Option<bool> {
+    let block_remote = s.ctl.cover.on && isocast.proto.cover_uses_source(s.ctl.setup, source_id)
     let found = false
     let mute = false
     for h in s.hotkeys.holds {
         if h.source != source_id { continue }
+        if block_remote && !h.local { continue }
         found = true
         if h.mute { mute = true }
     }
@@ -529,7 +536,7 @@ priv fn apply_hotkey_holds(mut s: Server) {
         let src = s.ctl.setup.sources[i]
         if !sound_kind(src.kind) { continue }
         if k >= s.demand.sounds.len() { break }
-        if held_mute_for(s, src.id) is .Some(muted) {
+        if held_mute_for(s, src.id) is .Some(muted) && sound_matches(s.demand.sounds[k], src.id) {
             let item = if i < raw.len() { raw[i].clone() } else { std.json.Value.Null }
             let enabled = isocast.proto.flag(item, "enabled", true)
             let gain = std.f64.pow(10.0, std.num.clamp(src.gain_db, -120.0, 24.0) / 20.0).to_f32()
@@ -577,9 +584,7 @@ priv fn hotkeys_client_disconnected(mut s: Server, fd: u64) needs { Host } {
 priv fn emit_hotkey_event(mut s: Server, kind: str, data: std.json.Value) {
     let out = isocast.control.Outcome { reply: .Immediate("") }
     isocast.control.emit(s.ctl, mut out, kind, data)
-    for ev in out.events {
-        for peer in ev.clients { queue(mut s, peer, ev.json) }
-    }
+    queue_events(mut s, out.events)
 }
 
 priv fn emit_hotkey_warning(mut s: Server, message: str) {
@@ -669,7 +674,6 @@ priv fn hotkeys_reply_json(s: Server) -> std.json.Value {
 }
 
 priv fn reply_hotkeys_waiter(mut s: Server, waiter: HotkeysWaiter) {
-    if !(s.clients.any { c => c.fd == waiter.client && !c.drop }) { return }
     let req_id = std.json.Value.parse(waiter.req_id_json) ?? .Null
     let value = hotkeys_reply_json(s)
     if waiter.has_version {
@@ -679,7 +683,7 @@ priv fn reply_hotkeys_waiter(mut s: Server, waiter: HotkeysWaiter) {
         ])
         value = isocast.proto.merge_patch(value, patch)
     }
-    queue(mut s, waiter.client, isocast.proto.success(req_id, value))
+    queue_deferred_result(mut s, waiter.client, req_id, "hotkeys_set", .Null, value)
 }
 
 priv fn flush_hotkeys_waiters(mut s: Server, generation: u64) {
@@ -914,9 +918,13 @@ priv fn execute_hotkey_hold(
         if !(s.ctl.setup.sources.any { src => src.id == source_id && sound_kind(src.kind) }) {
             fail isocast.proto.invalid("args.source: unknown/non-audio '$source_id'; valid audio sources: ${std.text.join(valid_audio, ", ")}")
         }
+        let is_local = caller is .LocalPerson { .. }
+        if s.ctl.cover.on && !is_local && isocast.proto.cover_uses_source(s.ctl.setup, source_id) {
+            fail isocast.proto.denied("cover: cannot change what Cover shows or plays while Cover is on; uncover or make the change locally")
+        }
         let mute = action == "audio.push_to_mute"
         s.hotkeys.holds.retain { h => h.id != hold_id }
-        s.hotkeys.holds.push(HotkeyHold { id: hold_id.clone(), source: source_id, mute })
+        s.hotkeys.holds.push(HotkeyHold { id: hold_id.clone(), source: source_id, mute, local: is_local })
         sync_hotkey_audio(mut s)
     } else {
         // Always let a held push-key release, even after shutdown started or a
@@ -1225,7 +1233,7 @@ priv fn dispatch_focused_hotkey(
                     let scrubbed = isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) }
                     let formatted = format_hotkey_error(binding_id, scrubbed.message)
                     emit_hotkey_fired(mut s, binding_id, action, .Focused, "release", .Some(formatted))
-                    if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, scrubbed)) }
+                    if !req.notification { queue(mut s, id, finalize_reply_error(s, is_client_restricted(s, id), req.id, scrubbed)) }
                     return
                 },
                 .Done { .. } => emit_hotkey_fired(mut s, binding_id, action, .Focused, "release", .None),
@@ -1268,7 +1276,7 @@ priv fn dispatch_focused_hotkey(
             let scrubbed = isocast.proto.RpcError { code: err.code, message: scrub(s, err.message) }
             let formatted = format_hotkey_error(binding_id, scrubbed.message)
             emit_hotkey_fired(mut s, binding_id, action, .Focused, "press", .Some(formatted))
-            if !req.notification { queue(mut s, id, isocast.proto.failure(req.id, scrubbed)) }
+            if !req.notification { queue(mut s, id, finalize_reply_error(s, is_client_restricted(s, id), req.id, scrubbed)) }
             return
         },
         .Done { replied } => {
@@ -1776,6 +1784,63 @@ test "global edges, overflow, Cover priority, push-to-talk/push-to-mute, and dis
         shutdown_hotkeys(mut s)
         assert s.hotkeys.holds.is_empty() && s.demand.sounds[0].gain == 0.0f32
         assert sim.with_mutex { mut st => st.shutdowns } == 1
+    }
+}
+
+test "restricted push holds cannot alter Cover audio and holds stay bound to source identity" {
+    let sim = std.sync.Shared.new_mutex(SimHostState {})
+    defer std.sync.Shared.release_mutex(move sim)
+    provide { std.sys.MemFs, mediaio.Sim, SimHost(move sim.share()), Surfaces.Disabled, compositor.Compositor.Sim(compositor.SimOptions.default()), typeset.Typeset.Sim, reactor.Reactor.Disabled, ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        std.sys.Fs.make_dir_all("/book")?
+        std.sys.Fs.make_dir_all("/takes")?
+        let s = hotkeys_test_server(r##"{
+            "version": 1, "name": "CoverHold",
+            "canvas": {"width": 320, "height": 180, "fps": 20},
+            "sources": [
+                {"id": "blue", "kind": "color", "color": "#2030ee"},
+                {"id": "music", "kind": "media", "files": ["/tmp/m.wav"], "audio": {"muted": false}}
+            ],
+            "scenes": [
+                {"id": "live", "items": [{"source": "blue"}]},
+                {"id": "safe", "items": [{"source": "blue"}, {"source": "music"}]}
+            ],
+            "active_scene": "live",
+            "cover": {"scene": "safe"},
+            "recording": {"folder": "/takes", "program": {"audio": ["music"], "encoder": {"codec": "h264"}}}
+        }"##)?
+        sound_controls(mut s.demand, s.ctl, [])
+        let _ = rpc_call(mut s, mut io, 10, "hotkeys_set", isocast.proto.parse_json(r#"{
+            "bindings": {
+                "ptm": {"keys": "f15", "action": "audio.push_to_mute", "args": {"source": "music"}}
+            }
+        }"#)?)?
+        let manifest = isocast.library.PluginManifest.parse(r#"{"id":"deck","name":"Deck","version":"1.0.0","api":1,"permissions":{"methods":["hotkeys_input","apply"]}}"#)
+            ?? fail fault("manifest")
+        s.extensions.push(Extension { listener: 77, enabled: true, manifest, recordings: "", filters: [], root: "", roots: [], pid: 0, retry_at: 0 })
+        s.clients.push(Client { fd: 20, scope: 77, line: ipc.LineCodec.new(65536) ?? fail fault("c"), out: ipc.Outbox.new(65536) ?? fail fault("o") })
+
+        // Pre-Cover plugin hold on Cover audio is suspended once Cover turns on.
+        let p_down = rpc_call(mut s, mut io, 20, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f15","phase":"press"}"#)?)?
+        assert isocast.proto.flag(isocast.proto.get(p_down, "result"), "queued", false) && s.demand.sounds[0].gain == 0.0f32
+        let _ = rpc_call(mut s, mut io, 10, "cover", isocast.proto.parse_json(r#"{"on":true}"#)?)?
+        assert s.ctl.cover.on && s.demand.sounds[0].gain > 0.5f32
+        let _ = rpc_call(mut s, mut io, 20, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f15","phase":"release"}"#)?)?
+
+        // While Cover is on, a restricted plugin hold press on a Cover source is refused.
+        let denied = rpc_call(mut s, mut io, 20, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f15","phase":"press"}"#)?)?
+        assert isocast.proto.get(denied, "error").is_object() && s.demand.sounds[0].gain > 0.5f32
+
+        // Local person push-to-mute on the Cover source remains permitted.
+        let local_down = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f15","phase":"press"}"#)?)?
+        assert isocast.proto.flag(isocast.proto.get(local_down, "result"), "queued", false) && s.demand.sounds[0].gain == 0.0f32
+
+        // A stale/mismatched Sound slot is never mutated by apply_hotkey_holds.
+        bind_sound(mut s.demand.sounds[0], "other", s.demand.sounds[0].graph_gen)
+        s.demand.sounds[0].gain = 0.5f32
+        apply_hotkey_holds(mut s)
+        assert s.demand.sounds[0].gain == 0.5f32
     }
 }
 

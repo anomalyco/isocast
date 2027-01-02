@@ -1,0 +1,554 @@
+namespace isocastd_core
+
+// Central deferred-reply authorization, shared-view redaction and role-reduction
+// cleanup. Immediate and deferred replies pass through the same redaction and
+// error-scrubbing helpers, and deferred replies recheck live connection
+// authority before executing side effects or delivering data.
+
+priv enum DeferredCheck {
+    Dead,
+    Denied(isocast.proto.RpcError),
+    Allowed { restricted: bool },
+}
+
+priv fn role_rank(role: isocast.remote.Role) -> u8 {
+    match role { .Viewer => 0, .Operator => 1, .Admin => 2 }
+}
+
+priv fn is_client_restricted(s: Server, client: u64) -> bool {
+    if (client & WS_RPC_BIT) != 0 { return true }
+    client_is_restricted(s, client)
+}
+
+priv fn finalize_reply_result(restricted: bool, id: std.json.Value, value: std.json.Value) -> str {
+    let out = if restricted { redact_shared_value(value) } else { value.clone() }
+    isocast.proto.success(id, out)
+}
+
+priv fn finalize_reply_error(s: Server, restricted: bool, id: std.json.Value, err: isocast.proto.RpcError) -> str {
+    let msg = scrub(s, err.message)
+    let clean = if restricted && msg.contains("://") { redact_text_urls(msg) } else { msg }
+    isocast.proto.failure(id, isocast.proto.RpcError { code: err.code, message: clean })
+}
+
+priv fn finalize_reply_json(s: Server, restricted: bool, raw: str) -> str {
+    if raw.is_empty() { return "" }
+    let has_err = raw.contains("\"error\"")
+    let has_url = restricted && raw.contains("://")
+    if !has_err && !has_url { return raw.clone() }
+    let msg = std.json.Value.parse(raw) ?? return (if has_url { redact_text_urls(scrub(s, raw)) } else { scrub(s, raw) })
+    let req_id = isocast.proto.get(msg, "id")
+    let error = isocast.proto.get(msg, "error")
+    if isocast.proto.get(error, "code").as_i64() is .Some(code) {
+        let err = isocast.proto.RpcError { code, message: isocast.proto.text(error, "message", "request failed") }
+        return finalize_reply_error(s, restricted, req_id, err)
+    }
+    let result = isocast.proto.get(msg, "result")
+    if has_url && !result.is_null() {
+        return isocast.proto.success(req_id, redact_shared_value(result))
+    }
+    raw.clone()
+}
+
+priv fn deferred_authorize(
+    s: Server, client: u64, method: str, params: std.json.Value, raw_frame_source: bool,
+) -> DeferredCheck {
+    if client == 0 { return .Dead }
+    if (client & WS_RPC_BIT) != 0 {
+        let ws_fd = client & (~WS_RPC_BIT)
+        let .Some(i) = (s.ws.clients.find_index { c => c.fd == ws_fd && !c.drop }) else { return .Dead }
+        if method == "account_sync" || method.starts_with("whip_") || method == "whep_offer" || method == "whep_close" {
+            return .Denied(isocast.proto.denied("$method: requires a local viewer"))
+        }
+        let caller = isocast.proto.Caller.ObsWebsocket { id: s.ws.clients[i].peer.text() }
+        if isocast.proto.authorize(caller, method, params) is .Err(e) { return .Denied(e) }
+        return .Allowed { restricted: true }
+    }
+    let .Some(peer) = (s.clients.find_index { c => c.fd == client && !c.drop }) else { return .Dead }
+    if s.clients[peer].remote {
+        if method == "account_sync" || method.starts_with("whip_") {
+            return .Denied(isocast.proto.denied("remote: method not permitted"))
+        }
+        let .Some(access) = s.clients[peer].access else { return .Denied(isocast.proto.denied("remote: method not permitted")) }
+        let pin = isocast.remote.Fingerprint.parse(s.clients[peer].remote_id) ?? return .Denied(isocast.proto.denied("remote: method not permitted"))
+        let .Some(device) = s.remote.db.get(pin) else { return .Denied(isocast.proto.denied("remote: method not permitted")) }
+        let caller = isocast.proto.Caller.RemotePeer {
+            id: pin.hex(), name: device.label.clone(),
+            can_apply: access.may_call(s.remote.db, "apply", .MethodOnly),
+        }
+        let req = isocast.proto.Request { method: method.clone(), params: params.clone(), client_id: client }
+        if authorize_client_method(s, peer, 0, caller, req) is .Some(err) { return .Denied(err) }
+        if method == "frame" && raw_frame_source && remote_viewer(s, peer) {
+            return .Denied(isocast.proto.denied("frame: view-only callers may not fetch raw source pictures"))
+        }
+        return .Allowed { restricted: true }
+    }
+    let scope = s.clients[peer].scope
+    if scope != 0 {
+        if method == "account_sync" || method.starts_with("whip_") || method == "whep_offer" || method == "whep_close" {
+            return .Denied(isocast.proto.denied("$method: local viewer required"))
+        }
+        let .Some(k) = (s.extensions.find_index { ext => ext.listener == scope && ext.enabled }) else {
+            return .Denied(isocast.proto.denied("$method: plugin not enabled"))
+        }
+        let ext = s.extensions[k]
+        let caller = isocast.proto.Caller.Plugin {
+            id: ext.manifest.id.clone(),
+            scopes: ext.manifest.permissions.methods.clone(),
+            limits: isocast.proto.InstallLimits { data_read: ext.manifest.permissions.data_read.clone() },
+        }
+        let req = isocast.proto.Request { method: method.clone(), params: params.clone(), client_id: client }
+        if authorize_client_method(s, peer, scope, caller, req) is .Some(err) { return .Denied(err) }
+        return .Allowed { restricted: true }
+    }
+    let restricted = s.clients[peer].restricted
+    if restricted && (method == "account_sync" || method.starts_with("whip_")) {
+        return .Denied(isocast.proto.denied("$method: requires a local person"))
+    }
+    let caller = if restricted {
+        isocast.proto.Caller.LocalMcp { client: "mcp" }
+    } else {
+        isocast.proto.Caller.LocalPerson { by: "local" }
+    }
+    let req = isocast.proto.Request { method: method.clone(), params: params.clone(), client_id: client }
+    if authorize_client_method(s, peer, 0, caller, req) is .Some(err) { return .Denied(err) }
+    .Allowed { restricted }
+}
+
+priv fn queue_deferred_result(
+    mut s: Server, client: u64, req_id: std.json.Value, method: str,
+    params: std.json.Value, value: std.json.Value,
+) {
+    match deferred_authorize(s, client, method, params, false) {
+        .Dead => {},
+        .Denied(err) => queue(mut s, client, finalize_reply_error(s, true, req_id, err)),
+        .Allowed { restricted } => queue(mut s, client, finalize_reply_result(restricted, req_id, value)),
+    }
+}
+
+priv fn queue_deferred_json(
+    mut s: Server, client: u64, method: str, params: std.json.Value, raw: str,
+) {
+    if raw.is_empty() { return }
+    match deferred_authorize(s, client, method, params, false) {
+        .Dead => {},
+        .Denied(err) => {
+            let msg = std.json.Value.parse(raw) ?? .Null
+            queue(mut s, client, finalize_reply_error(s, true, isocast.proto.get(msg, "id"), err))
+        },
+        .Allowed { restricted } => queue(mut s, client, finalize_reply_json(s, restricted, raw)),
+    }
+}
+
+priv fn queue_deferred_error(
+    mut s: Server, client: u64, req_id: std.json.Value, method: str,
+    params: std.json.Value, err: isocast.proto.RpcError,
+) {
+    match deferred_authorize(s, client, method, params, false) {
+        .Dead => {},
+        .Denied(denied) => queue(mut s, client, finalize_reply_error(s, true, req_id, denied)),
+        .Allowed { restricted } => queue(mut s, client, finalize_reply_error(s, restricted, req_id, err)),
+    }
+}
+
+priv fn deferred_respond_method(json: str) -> str {
+    let msg = std.json.Value.parse(json) ?? return "stop"
+    let result = isocast.proto.get(msg, "result")
+    if isocast.proto.get(result, "destinations").is_array() { "stream_stop" } else { "stop" }
+}
+
+priv fn deferred_start_params(has_setup: bool) -> std.json.Value {
+    if has_setup { isocast.proto.object([("setup", isocast.proto.object([]))]) } else { .Null }
+}
+
+priv fn deferred_showing_params(job: Showing) -> std.json.Value {
+    if job.method == "cover" { isocast.proto.object([("on", isocast.proto.value(job.on))]) } else { .Null }
+}
+
+priv fn bytes_have_scheme(bytes: [u8]) -> bool {
+    if bytes.len() < 3 { return false }
+    let limit = bytes.len() - 2
+    for i in 0..limit {
+        if bytes[i] == ':' && bytes[i + 1] == '/' && bytes[i + 2] == '/' { return true }
+    }
+    false
+}
+
+priv fn redact_snapshot_outbox(s: Server, move out: ipc.Outbox) -> Option<ipc.Outbox> {
+    if !bytes_have_scheme(out.peek()) { return .Some(move out) }
+    let bytes = Vec.with_capacity_u8(out.len())
+    while !out.is_empty() {
+        let span = out.peek()
+        let n = span.len()
+        bytes.push_bytes(span)
+        out.consume(n) ?? break
+    }
+    let end = if !bytes.is_empty() && bytes[bytes.len() - 1] == 10 { bytes.len() - 1 } else { bytes.len() }
+    let text = std.text.from_utf8_slice(bytes[0..end]) ?? return .None
+    let filtered = finalize_reply_json(s, true, text)
+    if filtered.len() >= SNAP_REPLY_LIMIT { return .None }
+    let extra = if filtered.len() + 1 >= 262144 { 262144u64 } else { 0u64 }
+    let rebuilt = ipc.Outbox.new((filtered.len() + 1 + extra).to_u32()) ?? return .None
+    rebuilt.try_push(filtered) ?? return .None
+    rebuilt.try_push("\n") ?? return .None
+    .Some(move rebuilt)
+}
+
+priv fn pump_replay_saves(mut s: Server) needs { Host, std.sys.Fs, mediaio.Storage } {
+    if s.replay_saves.is_empty() { return }
+    let pending = std.mem.replace(mut s.replay_saves, [])
+    for req in pending {
+        let id = req.client_id
+        let restricted = match deferred_authorize(s, id, req.method, req.params, false) {
+            .Dead => continue,
+            .Denied(err) => {
+                if !req.notification { queue(mut s, id, finalize_reply_error(s, true, req.id, err)) }
+                continue
+            },
+            .Allowed { restricted } => restricted,
+        }
+        match try replay_rpc(mut s, req.method, req.params) {
+            .Ok(v) => {
+                if req.method == "replay_save" { ws_observe_replay_saved(mut s, v) }
+                if !req.notification { queue(mut s, id, finalize_reply_result(restricted, req.id, v)) }
+            },
+            .Err(e) => {
+                if !req.notification { queue(mut s, id, finalize_reply_error(s, restricted, req.id, e)) }
+            },
+        }
+    }
+}
+
+priv fn drop_client_pending_work(mut s: Server, fd: u64) needs { Host } {
+    for j in 0..s.demand.feeds.len() {
+        if s.demand.feeds[j].owner != fd { continue }
+        s.demand.feeds[j] = Feed {}
+        s.shared[j] = ""
+        s.demand.watching -= 1
+        if !live_output(s) && !s.pinned && !retained(s) { s.demand.running = false }
+    }
+    if s.dns.pending is .Some(call) && call.fd == fd { s.dns.pending = .None }
+    if fd == s.submission.client { s.submission.client = 0 }
+    if s.pick is .Some(req) && req.client_id == fd { cancel_pick(mut s) }
+    if fd == s.frames_peer {
+        let key = s.frames_id
+        s.frames_peer = 0
+        leave_monitor(mut s, key)
+    }
+    s.room.waiters = [r.clone() for r in s.room.waiters if r.client != fd]
+    let had_snaps = !s.snap_queue.is_empty()
+    s.snap_queue = [j.clone() for j in s.snap_queue if j.client != fd]
+    if had_snaps { sync_snap_demand(mut s) }
+    s.showing = [r.clone() for r in s.showing if r.peer != fd]
+    s.inv.waiters = [w.clone() for w in s.inv.waiters if w.client != fd]
+    s.replay_saves = [req.clone() for req in s.replay_saves if req.client_id != fd]
+    s.offers = [req.clone() for req in s.offers if req.client_id != fd]
+    if s.starting is .Some(reply) && reply.0 == fd {
+        s.starting = .None
+        s.starting_split = false
+        s.starting_setup = false
+    }
+    if s.splitting is .Some(cut) && cut.0 == fd { s.splitting = .None }
+    if s.net.start_wait.take() is .Some(w) {
+        if w.client == fd { w.client = 0 }
+        s.net.start_wait = .Some(w)
+    }
+    if s.net.stop_wait.take() is .Some(w) {
+        if w.client == fd { w.client = 0 }
+        s.net.stop_wait = .Some(w)
+    }
+    for v in mut s.net.viewers {
+        if v.fd == fd { v.pending = .None; v.closing = true }
+    }
+    hotkeys_client_disconnected(mut s, fd)
+    let _ = isocast.control.handle_signal(mut s.ctl, .ClientClosed(fd), ticks(), Host.wall())
+}
+
+// On role reduction, revocation or listener shutdown, immediately drop the
+// identity's connections, unsent outbox data, deferred input and pending work.
+priv fn drop_remote_identity(mut s: Server, remote_id: str) needs { Host } {
+    let fds: Vec<u64> = []
+    for c in mut s.clients {
+        if !c.remote || c.remote_id != remote_id { continue }
+        c.drop = true
+        c.readable = false
+        c.deferred.clear()
+        c.out.consume(c.out.len()) ?? ()
+        c.frame_epoch = 0
+        c.frame_started = false
+        fds.push(c.fd)
+    }
+    for fd in fds { drop_client_pending_work(mut s, fd) }
+    let owner = "remote:$remote_id"
+    s.room.waiters = [r.clone() for r in s.room.waiters if r.owner != owner]
+    s.hotkeys.waiters.retain { w => w.owner != owner }
+    s.hotkeys.shots.retain { sh => !(sh.caller is .RemotePeer { id, .. } && id == remote_id) }
+    let had_snaps = !s.snap_queue.is_empty()
+    s.snap_queue = [j.clone() for j in s.snap_queue if j.peer_key != owner]
+    if had_snaps { sync_snap_demand(mut s) }
+    if s.dns.pending is .Some(call) && call.peer == remote_id { s.dns.pending = .None }
+}
+
+priv fn drop_all_remote_identities(mut s: Server) needs { Host } {
+    let ids: Vec<str> = []
+    let fds: Vec<u64> = []
+    for c in mut s.clients {
+        if !c.remote { continue }
+        c.drop = true
+        c.readable = false
+        c.deferred.clear()
+        c.out.consume(c.out.len()) ?? ()
+        c.frame_epoch = 0
+        c.frame_started = false
+        fds.push(c.fd)
+        if !c.remote_id.is_empty() && !ids.contains(c.remote_id) { ids.push(c.remote_id.clone()) }
+    }
+    for fd in fds { drop_client_pending_work(mut s, fd) }
+    for id in ids { drop_remote_identity(mut s, id) }
+}
+
+priv fn deferred_test_server(setup_json: str) -> Server fails { isocast.proto.RpcError } {
+    let setup = isocast.proto.parse_setup(setup_json)?
+    let ctl = isocast.control.Controller.new(setup)
+    let book = Book { dir: "", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+    Server {
+        local: 0, book,
+        cfg: Settings {
+            os: "linux", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false,
+        },
+        ctl, key: secrets.Secret.new(""),
+    }
+}
+
+priv fn deferred_pair_peer(mut db: isocast.remote.TrustStore, seed: [u8], name: str, role: isocast.remote.Role)
+    -> (isocast.remote.Fingerprint, isocast.remote.Connection) fails { isocast.remote.Error } {
+    let pin = isocast.remote.Fingerprint.from_bytes(std.crypto.sha256(seed))
+    let pairing = isocast.remote.Pairing.new()
+    defer pairing.close()
+    pairing.begin([7u8; 16], pin, name, role, 1, 120)?
+    db.pair(mut pairing, pin, [7u8; 16], 2)?
+    let hello = isocast.remote.Hello.new(PRODUCT, "dev")?
+    let access = db.accept(pin, hello, isocast.remote.ALPN, hello.to_frame())?
+    (pin, access)
+}
+
+test "role reduction drops pending work, buffered replies and connections while other peers stay open" {
+    provide { Host.Disabled } {
+        let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"color"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}]}"#)?
+        defer s.key.wipe()
+        let db = isocast.remote.TrustStore.new()
+        db.enable("127.0.0.1", false)?
+        let (pin_a, acc_a) = deferred_pair_peer(mut db, b"peer-a", "Pad", .Operator)?
+        let (pin_b, acc_b) = deferred_pair_peer(mut db, b"peer-b", "Desk", .Operator)?
+        s.remote.db = db
+
+        let ca = Client { fd: 10, remote: true, restricted: true, remote_id: pin_a.hex(), access: .Some(acc_a),
+            line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(4096)?, deferred: b"pending-line\n".to_vec(), readable: true }
+        ca.out.try_push("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n")?
+        let cb = Client { fd: 11, remote: true, restricted: true, remote_id: pin_b.hex(), access: .Some(acc_b),
+            line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(4096)? }
+        cb.out.try_push("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{}}\n")?
+        s.clients.push(move ca)
+        s.clients.push(move cb)
+
+        s.room.waiters.push(Reader { client: 10, id: isocast.proto.value(90u64), query: chat.Query {}, until: 999999, latest: false, remote: true, owner: "remote:${pin_a.hex()}" })
+        s.room.waiters.push(Reader { client: 11, id: isocast.proto.value(91u64), query: chat.Query {}, until: 999999, latest: false, remote: true, owner: "remote:${pin_b.hex()}" })
+        s.snap_queue.push(SnapJob { client: 10, peer: 1, req_id_json: "92", remote: true, peer_key: "remote:${pin_a.hex()}",
+            caller: .RemotePeer { id: pin_a.hex(), name: "Pad" }, cover_epoch: 0, target: "bars",
+            request: SnapRequest { key: 1, epoch: 0, covered: false, version: 0, cover_sig: "", scene: "", source: "bars", canvas: "", program: false, jpeg: true, width: 320, after: 0, until: 999999, settle: 999999 } })
+        s.inv.waiters.push(InventoryWaiter { client: 10, req_id_json: "93" })
+        s.showing.push(Showing { peer: 10, epoch: 0, on: true, when: 0, text: "{}", method: "cover" })
+        s.starting = .Some((10, "{}"))
+        s.splitting = .Some((10, "{}"))
+        s.net.start_wait = .Some(StreamWait { client: 10, req_id_json: "94", canvas: "main", ids: ["main"], deadline: 999 })
+        s.net.stop_wait = .Some(StreamWait { client: 10, req_id_json: "95", canvas: "main", ids: ["main"], deadline: 999 })
+        s.replay_saves.push(isocast.proto.Request { client_id: 10, id: isocast.proto.value(96u64), method: "replay_save" })
+        s.ctl.watchers.push(isocast.control.Watcher { client: 10, kinds: [], except: [] })
+
+        assert role_rank(.Viewer) < role_rank(.Operator) && role_rank(.Operator) < role_rank(.Admin)
+        drop_remote_identity(mut s, pin_a.hex())
+
+        assert s.clients[0].drop && s.clients[0].out.is_empty() && s.clients[0].deferred.is_empty() && !s.clients[0].readable
+        assert !s.clients[1].drop && !s.clients[1].out.is_empty()
+        assert s.room.waiters.len() == 1 && s.room.waiters[0].client == 11
+        assert s.snap_queue.is_empty() && s.inv.waiters.is_empty() && s.showing.is_empty()
+        assert s.starting.is_none() && s.splitting.is_none()
+        assert s.net.start_wait is .Some(sw) && sw.client == 0
+        assert s.net.stop_wait is .Some(ew) && ew.client == 0
+        assert s.replay_saves.is_empty() && s.ctl.watchers.is_empty()
+        // Dropped clients refuse further queued replies.
+        queue(mut s, 10, "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}")
+        assert s.clients[0].out.is_empty()
+    }
+}
+
+test "deferred replies recheck live authority and redact shared URLs uniformly" {
+    provide { Host.Disabled } {
+        let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"color"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}]}"#)?
+        defer s.key.wipe()
+        let db = isocast.remote.TrustStore.new()
+        db.enable("127.0.0.1", false)?
+        let (pin, acc) = deferred_pair_peer(mut db, b"peer-auth", "Pad", .Operator)?
+        s.remote.db = db
+
+        let c_local = Client { fd: 1, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(8192)? }
+        let c_mcp = Client { fd: 2, restricted: true, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(8192)? }
+        let c_remote = Client { fd: 3, remote: true, restricted: true, remote_id: pin.hex(), access: .Some(acc),
+            line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(8192)? }
+        s.clients.push(move c_local)
+        s.clients.push(move c_mcp)
+        s.clients.push(move c_remote)
+
+        // Restricted deferred replies redact credential URLs identically to immediate replies,
+        // while local-person replies stay unredacted.
+        let payload = isocast.proto.object([
+            ("server", isocast.proto.string("srt://127.0.0.1:9000?streamid=secret123")),
+            ("sites", isocast.proto.array([isocast.proto.object([("channel", isocast.proto.string("https://127.0.0.1:9/?access_token=TOK"))])])),
+        ])
+        queue_deferred_result(mut s, 1, isocast.proto.value(1u64), "chat_read", .Null, payload)
+        queue_deferred_result(mut s, 2, isocast.proto.value(2u64), "chat_read", .Null, payload)
+        queue_deferred_result(mut s, 3, isocast.proto.value(3u64), "chat_read", .Null, payload)
+        let out1 = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        let out2 = std.text.from_utf8_slice(s.clients[1].out.peek()) ?? ""
+        let out3 = std.text.from_utf8_slice(s.clients[2].out.peek()) ?? ""
+        assert out1.contains("secret123") && out1.contains("TOK")
+        assert !out2.contains("secret123") && !out2.contains("TOK") && out2.contains("[redacted]")
+        assert !out3.contains("secret123") && !out3.contains("TOK") && out3.contains("[redacted]")
+
+        // Raw source frame and chat_read are allowed for Operator, then refused with -32002
+        // as soon as the stored role is downgraded to Viewer.
+        assert deferred_authorize(s, 3, "chat_read", .Null, false) is .Allowed { restricted: true }
+        assert deferred_authorize(s, 3, "frame", .Null, true) is .Allowed { restricted: true }
+        assert deferred_authorize(s, 3, "stream_stop", .Null, false) is .Allowed { restricted: true }
+        s.remote.db.set_role(pin, .Viewer)?
+        assert deferred_authorize(s, 3, "chat_read", .Null, false) is .Denied(e1) && e1.code == isocast.proto.NOT_PERMITTED
+        assert deferred_authorize(s, 3, "frame", .Null, true) is .Denied(e2) && e2.code == isocast.proto.NOT_PERMITTED
+        assert deferred_authorize(s, 3, "frame", .Null, false) is .Allowed { restricted: true }
+        assert deferred_authorize(s, 3, "stream_stop", .Null, false) is .Denied(e3) && e3.code == isocast.proto.NOT_PERMITTED
+        assert deferred_authorize(s, 3, "replay_save", .Null, false) is .Denied(e4) && e4.code == isocast.proto.NOT_PERMITTED
+        assert deferred_authorize(s, 3, "snapshot", .Null, false) is .Denied(e5) && e5.code == isocast.proto.NOT_PERMITTED
+
+        // Deferred JSON redacts stream_stop server URLs for MCP and refuses demoted Viewer.
+        let stream_reply = isocast.proto.success(isocast.proto.value(5u64),
+            isocast.proto.object([("destinations", isocast.proto.array([])), ("server", isocast.proto.string("https://example.test/?access_token=S1"))]))
+        assert deferred_respond_method(stream_reply) == "stream_stop"
+        s.clients[1].out.consume(s.clients[1].out.len())?
+        s.clients[2].out.consume(s.clients[2].out.len())?
+        queue_deferred_json(mut s, 2, "stream_stop", .Null, stream_reply)
+        queue_deferred_json(mut s, 3, "stream_stop", .Null, stream_reply)
+        let mcp_stream = std.text.from_utf8_slice(s.clients[1].out.peek()) ?? ""
+        let viewer_stream = std.text.from_utf8_slice(s.clients[2].out.peek()) ?? ""
+        assert !mcp_stream.contains("S1") && mcp_stream.contains("[redacted]")
+        assert viewer_stream.contains("-32002") && !viewer_stream.contains("S1")
+    }
+}
+test "plugin hide_app waiting on draw succeeds on confirm_draw and undrawn and refuses after grant loss or disable" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim } {
+        let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"desk","kind":"display","hidden_apps":[{"id":"com.example.chat"}]}],"scenes":[{"id":"main","items":[{"source":"desk"}]}]}"#)?
+        defer s.key.wipe()
+        s.cfg.setup = "/setup.json"
+        s.demand.running = true
+        s.extensions.push(Extension {
+            manifest: isocast.library.PluginManifest {
+                id: "hider", name: "Hider", version: "1.0.0", api: 1,
+                permissions: isocast.library.Permissions { methods: ["hide_app"] },
+            },
+            recordings: "", filters: [], enabled: true, listener: 77,
+        })
+        let c_plug = Client { fd: 30, scope: 77, restricted: true,
+            line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(8192)? }
+        s.clients.push(move c_plug)
+
+        // handle_method stores the dispatched method ("hide_app") rather than "apply".
+        let out = isocast.control.Outcome {
+            reply: .Immediate(isocast.proto.success(isocast.proto.value(10u64), isocast.proto.object([("hidden", isocast.proto.value(true))]))),
+            effects: [.SaveSetupAtomic { json: isocast.proto.setup_json(s.ctl.setup), revision: 1 }],
+        }
+        handle_method(mut s, 30, "hide_app", out)?
+        assert s.showing.len() == 1 && s.showing[0].method == "hide_app"
+
+        // confirm_draw succeeds for a plugin granted only hide_app.
+        confirm_draw(mut s, s.demand.epoch, s.demand.covered, true)
+        let confirmed = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        assert confirmed.contains("\"id\":10") && confirmed.contains("\"shown_after_ms\"") && !confirmed.contains("-32002")
+        s.clients[0].out.consume(s.clients[0].out.len())?
+
+        // undrawn also succeeds for a plugin granted only hide_app.
+        await_draw(mut s, 30, isocast.proto.success(isocast.proto.value(11u64), isocast.proto.object([("hidden", isocast.proto.value(true))])), "hide_app")
+        undrawn(mut s, false)
+        let not_drawn = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        assert not_drawn.contains("\"id\":11") && not_drawn.contains("\"warnings\"") && !not_drawn.contains("-32002")
+        s.clients[0].out.consume(s.clients[0].out.len())?
+
+        // Revoking the hide_app grant before confirm_draw refuses the reply with -32002.
+        await_draw(mut s, 30, isocast.proto.success(isocast.proto.value(12u64), isocast.proto.object([("hidden", isocast.proto.value(true))])), "hide_app")
+        s.extensions[0].manifest.permissions.methods.clear()
+        confirm_draw(mut s, s.demand.epoch, s.demand.covered, true)
+        let no_grant = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        assert no_grant.contains("\"id\":12") && no_grant.contains("-32002")
+        s.clients[0].out.consume(s.clients[0].out.len())?
+
+        // Disabling the plugin before undrawn refuses the reply with -32002.
+        s.extensions[0].manifest.permissions.methods.push("hide_app")
+        await_draw(mut s, 30, isocast.proto.success(isocast.proto.value(13u64), isocast.proto.object([("hidden", isocast.proto.value(true))])), "hide_app")
+        s.extensions[0].enabled = false
+        undrawn(mut s, false)
+        let disabled = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        assert disabled.contains("\"id\":13") && disabled.contains("-32002")
+    }
+}
+
+test "disconnecting a stream waiter keeps show clock and warning bookkeeping without replying" {
+    provide { Host.Disabled } {
+        let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"color"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}]}"#)?
+        defer s.key.wipe()
+        s.ctl.show = .Some(isocast.control.Show { id: "s1", started_at: "2027-01-01T00:00:00Z", name: "Show" })
+        s.portrait_offset = 12.5
+        let c = Client { fd: 40, line: ipc.LineCodec.new(1024)?, out: ipc.Outbox.new(4096)? }
+        s.clients.push(move c)
+        let vert = Publish {
+            id: "vert1", canvas: "vertical", track: 1,
+            spec: isocast.proto.Stream { service: "twitch", server: "rtmps://host.example/live", ..s.ctl.setup.stream.clone() },
+            key: secrets.Secret.new(""), vod: false, state: "offline",
+            stats: isocast.control.StreamStats { frames_sent: 42 },
+            start: 1, stop: true, done: true,
+        }
+        let main = Publish {
+            id: "main1", canvas: "main", track: 0,
+            spec: isocast.proto.Stream { service: "twitch", server: "rtmps://host.example/live", ..s.ctl.setup.stream.clone() },
+            key: secrets.Secret.new(""), vod: false, state: "failed",
+            start: 1, done: true,
+        }
+        s.net.routes.push(move vert)
+        s.net.routes.push(move main)
+        defer clear_network(mut s.net)
+        s.net.stop_wait = .Some(StreamWait { client: 40, req_id_json: "1", canvas: "vertical", ids: ["vert1"], deadline: 0 })
+        s.net.start_wait = .Some(StreamWait { client: 40, req_id_json: "2", canvas: "main", ids: ["main1"], deadline: 0 })
+
+        drop_client_pending_work(mut s, 40)
+        assert s.net.stop_wait is .Some(sw) && sw.client == 0
+        assert s.net.start_wait is .Some(aw) && aw.client == 0
+
+        finish_stop_wait(mut s, true)
+        finish_start_wait(mut s, true)
+        assert s.clients[0].out.is_empty()
+        let .Some(show) = s.ctl.show else { assert false; return }
+        assert show.clocks.len() == 1 && isocast.proto.text(show.clocks[0], "id", "") == "vertical:vert1"
+        assert isocast.proto.number(show.clocks[0], "frames_sent", 0) == 42
+        assert show.warnings.len() == 1 && isocast.proto.text(show.warnings[0], "message", "") == "main1: failed to connect"
+
+        // OBS WebSocket disconnect also clears replay saves and snapshots while keeping stream waits with client 0.
+        let ws_id = ws_rpc_id(50)
+        s.net.stop_wait = .Some(StreamWait { client: ws_id, req_id_json: "3", canvas: "vertical", ids: ["vert1"], deadline: 0 })
+        s.replay_saves.push(isocast.proto.Request { client_id: ws_id, id: isocast.proto.value(4u64), method: "replay_save" })
+        s.snap_queue.push(SnapJob { client: ws_id, peer: 0, req_id_json: "5", remote: true, peer_key: "ws:1",
+            caller: .ObsWebsocket { id: "1" }, cover_epoch: 0, target: "program",
+            request: SnapRequest { key: 9, epoch: 0, covered: false, version: 0, cover_sig: "", scene: "main", source: "", canvas: "", program: true, jpeg: true, width: 320, after: 0, until: 999999, settle: 999999 } })
+        ws_bridge_closed(mut s, 50)
+        assert s.replay_saves.is_empty() && s.snap_queue.is_empty()
+        assert s.net.stop_wait is .Some(w2) && w2.client == 0
+    }
+}
