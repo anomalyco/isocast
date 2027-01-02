@@ -3448,3 +3448,302 @@ void iso_svg_close(int64_t handle) {
     }
     pthread_mutex_unlock(&svg_proc_lock);
 }
+
+// --- Out-of-process `--machine-calibration-worker` child runner (Linux) ---
+// Single-purpose killable helper: minimal env (no secrets), PR_SET_PDEATHSIG(SIGKILL)
+// plus stdin kept open as a parent-death pipe, 28 s self-exit watchdog, 29 s parent
+// kill+reap deadline. Stays within GLIBC_2.34.
+
+enum {
+    CAL_PROC_SLOTS = 2,
+    CAL_MAX_INPUT = 16384u,
+    CAL_WALL_MS = 29000ULL,
+    CAL_CHILD_MS = 28000ULL,
+};
+
+typedef struct {
+    bool in_use;
+    uint32_t gen;
+    pid_t pid;
+    int in_fd;
+    int out_fd;
+    uint8_t *in_buf;
+    size_t in_len;
+    size_t in_off;
+    uint64_t deadline_ns;
+} CalProcSlot;
+
+static pthread_mutex_t cal_proc_lock = PTHREAD_MUTEX_INITIALIZER;
+static CalProcSlot cal_procs[CAL_PROC_SLOTS];
+static uint32_t cal_next_gen = 1;
+static pthread_once_t cal_guard_once = PTHREAD_ONCE_INIT;
+static pid_t cal_orig_ppid = 0;
+
+static void *cal_watchdog_thread(void *arg) {
+    (void)arg;
+    uint64_t deadline = svg_mono_ns() + CAL_CHILD_MS * 1000000ULL;
+    for (;;) {
+        if (svg_mono_ns() >= deadline) _exit(2);
+        if (cal_orig_ppid > 1 && getppid() != cal_orig_ppid) _exit(2);
+        struct pollfd pfd;
+        pfd.fd = STDIN_FILENO;
+        pfd.events = 0;
+        pfd.revents = 0;
+        int r = poll(&pfd, 1, 200);
+        if (r > 0 && (pfd.revents & (POLLHUP | POLLERR | POLLNVAL))) _exit(2);
+    }
+    return NULL;
+}
+
+static void cal_guard_start(void) {
+    (void)setpriority(PRIO_PROCESS, 0, 10);
+    cal_orig_ppid = getppid();
+    pthread_t th;
+    if (pthread_create(&th, NULL, cal_watchdog_thread, NULL) == 0) {
+        (void)pthread_detach(th);
+    } else {
+        (void)alarm(28);
+    }
+}
+
+void iso_cal_child_guard(void) {
+    (void)pthread_once(&cal_guard_once, cal_guard_start);
+}
+
+bool iso_pid_dead(uint32_t pid) {
+    if (pid == 0 || pid > 0x7fffffffu) return false;
+    return kill((pid_t)pid, 0) != 0 && errno == ESRCH;
+}
+
+static void cal_slot_kill_reap(CalProcSlot *s) {
+    if (s->in_fd >= 0) { close(s->in_fd); s->in_fd = -1; }
+    if (s->out_fd >= 0) { close(s->out_fd); s->out_fd = -1; }
+    if (s->in_buf) { free(s->in_buf); s->in_buf = NULL; }
+    s->in_len = 0;
+    s->in_off = 0;
+    if (s->pid > 0) {
+        (void)kill(s->pid, SIGKILL);
+        int st = 0;
+        while (waitpid(s->pid, &st, 0) < 0 && errno == EINTR) {}
+        s->pid = 0;
+    }
+}
+
+static CalProcSlot *cal_lookup_locked(int64_t handle) {
+    if (handle <= 0) return NULL;
+    int idx = (int)(handle & 0xff);
+    uint32_t gen = (uint32_t)((uint64_t)handle >> 8);
+    if (idx < 0 || idx >= CAL_PROC_SLOTS || gen == 0) return NULL;
+    CalProcSlot *s = &cal_procs[idx];
+    return (s->in_use && s->gen == gen) ? s : NULL;
+}
+
+int64_t iso_cal_spawn(const uint8_t *exe, size_t exe_len, const uint8_t *data, size_t data_len) {
+    if (!exe || exe_len == 0 || exe_len >= PATH_MAX || !data || data_len == 0 || data_len > CAL_MAX_INPUT) {
+        return -1;
+    }
+    char exe_c[PATH_MAX];
+    memcpy(exe_c, exe, exe_len);
+    exe_c[exe_len] = '\0';
+    if (memchr(exe_c, '\0', exe_len) != NULL) return -1;
+
+    uint8_t *buf = (uint8_t *)malloc(8u + data_len);
+    if (!buf) return -1;
+    buf[0] = 'I'; buf[1] = 'C'; buf[2] = 'A'; buf[3] = 'L';
+    uint32_t dlen = (uint32_t)data_len;
+    buf[4] = (uint8_t)(dlen & 0xffu);
+    buf[5] = (uint8_t)((dlen >> 8) & 0xffu);
+    buf[6] = (uint8_t)((dlen >> 16) & 0xffu);
+    buf[7] = (uint8_t)((dlen >> 24) & 0xffu);
+    memcpy(buf + 8, data, data_len);
+
+    int in_p[2] = { -1, -1 };
+    int out_p[2] = { -1, -1 };
+    if (pipe2(in_p, O_CLOEXEC) != 0 || pipe2(out_p, O_CLOEXEC) != 0) {
+        free(buf);
+        if (in_p[0] >= 0) close(in_p[0]);
+        if (in_p[1] >= 0) close(in_p[1]);
+        if (out_p[0] >= 0) close(out_p[0]);
+        if (out_p[1] >= 0) close(out_p[1]);
+        return -1;
+    }
+
+    static const char *const allow[] = {
+        "LD_LIBRARY_PATH", "ISOCAST_VIDEO_ENCODER", "BLOOD_OPENH264_PATH", "ISOCAST_OPENH264",
+        "VK_DRIVER_FILES", "VK_ICD_FILENAMES", "LIBVA_DRIVER_NAME", "LIBVA_DRIVERS_PATH",
+        "XDG_RUNTIME_DIR", "TMPDIR",
+    };
+    enum { CAL_ENV_MAX = 10 };
+    char env_store[CAL_ENV_MAX][4096];
+    char *envp[CAL_ENV_MAX + 1];
+    memset(envp, 0, sizeof envp);
+    size_t nenv = 0;
+    for (size_t i = 0; i < CAL_ENV_MAX; ++i) {
+        const char *v = getenv(allow[i]);
+        if (!v || !v[0]) continue;
+        size_t kl = strlen(allow[i]), vl = strlen(v);
+        if (kl + 1 + vl + 1 <= sizeof env_store[nenv]) {
+            memcpy(env_store[nenv], allow[i], kl);
+            env_store[nenv][kl] = '=';
+            memcpy(env_store[nenv] + kl + 1, v, vl + 1);
+            envp[nenv] = env_store[nenv];
+            nenv++;
+        }
+    }
+
+    long open_max = sysconf(_SC_OPEN_MAX);
+    int max_fd = (open_max > 3 && open_max <= 4096) ? (int)open_max : 4096;
+    pid_t parent_pid = getpid();
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(buf);
+        close(in_p[0]); close(in_p[1]); close(out_p[0]); close(out_p[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        (void)prctl(PR_SET_PDEATHSIG, SIGKILL);
+        if (getppid() != parent_pid) _exit(2);
+        if (dup2(in_p[0], STDIN_FILENO) < 0 || dup2(out_p[1], STDOUT_FILENO) < 0) _exit(127);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn < 0 || dup2(dn, STDERR_FILENO) < 0) _exit(127);
+#ifdef __NR_close_range
+        if (syscall(__NR_close_range, 3u, ~0u, 0u) != 0)
+#endif
+        {
+            for (int fd = 3; fd < max_fd; ++fd) close(fd);
+        }
+        char *argv[] = { exe_c, (char *)"--machine-calibration-worker", NULL };
+        execve(exe_c, argv, envp);
+        _exit(127);
+    }
+
+    close(in_p[0]);
+    close(out_p[1]);
+    (void)fcntl(in_p[1], F_SETFL, O_NONBLOCK);
+    (void)fcntl(out_p[0], F_SETFL, O_NONBLOCK);
+
+    size_t total = 8u + data_len;
+    size_t off = 0;
+    struct pollfd wf = { in_p[1], POLLOUT, 0 };
+    if (poll(&wf, 1, 0) > 0 && (wf.revents & POLLOUT) && !(wf.revents & (POLLERR | POLLHUP))) {
+        ssize_t nw = write(in_p[1], buf, total);
+        if (nw > 0) off = (size_t)nw;
+    }
+    if (off >= total) { free(buf); buf = NULL; total = 0; off = 0; }
+
+    int64_t handle = -1;
+    pthread_mutex_lock(&cal_proc_lock);
+    for (int i = 0; i < CAL_PROC_SLOTS; ++i) {
+        if (!cal_procs[i].in_use) {
+            uint32_t gen = cal_next_gen++;
+            if (cal_next_gen == 0 || cal_next_gen > 0x007fffffu) cal_next_gen = 1;
+            cal_procs[i].in_use = true;
+            cal_procs[i].gen = gen;
+            cal_procs[i].pid = pid;
+            cal_procs[i].in_fd = in_p[1];
+            cal_procs[i].out_fd = out_p[0];
+            cal_procs[i].in_buf = buf;
+            cal_procs[i].in_len = total;
+            cal_procs[i].in_off = off;
+            cal_procs[i].deadline_ns = svg_mono_ns() + CAL_WALL_MS * 1000000ULL;
+            handle = ((int64_t)gen << 8) | (int64_t)i;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&cal_proc_lock);
+    if (handle < 0) {
+        free(buf);
+        close(in_p[1]);
+        close(out_p[0]);
+        (void)kill(pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    }
+    return handle;
+}
+
+int64_t iso_cal_poll(int64_t handle, uint8_t *dst, size_t cap) {
+    if (!dst || cap == 0) return -2;
+    pthread_mutex_lock(&cal_proc_lock);
+    CalProcSlot *s = cal_lookup_locked(handle);
+    if (!s || s->pid <= 0) { pthread_mutex_unlock(&cal_proc_lock); return -2; }
+    if (svg_mono_ns() >= s->deadline_ns) {
+        cal_slot_kill_reap(s);
+        pthread_mutex_unlock(&cal_proc_lock);
+        return -3;
+    }
+    if (s->in_fd >= 0 && s->in_buf && s->in_off < s->in_len) {
+        struct pollfd wf = { s->in_fd, POLLOUT, 0 };
+        if (poll(&wf, 1, 0) > 0) {
+            if (wf.revents & (POLLERR | POLLHUP)) {
+                free(s->in_buf); s->in_buf = NULL; s->in_len = 0; s->in_off = 0;
+            } else if (wf.revents & POLLOUT) {
+                ssize_t nw = write(s->in_fd, s->in_buf + s->in_off, s->in_len - s->in_off);
+                if (nw > 0) {
+                    s->in_off += (size_t)nw;
+                    if (s->in_off >= s->in_len) {
+                        // Keep in_fd open as the parent-liveness pipe.
+                        free(s->in_buf); s->in_buf = NULL; s->in_len = 0; s->in_off = 0;
+                    }
+                } else if (nw < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    cal_slot_kill_reap(s);
+                    pthread_mutex_unlock(&cal_proc_lock);
+                    return -2;
+                }
+            }
+        }
+    }
+    if (s->out_fd >= 0) {
+        struct pollfd rf = { s->out_fd, POLLIN, 0 };
+        int prc = poll(&rf, 1, 0);
+        if (prc < 0 && errno != EINTR) {
+            cal_slot_kill_reap(s);
+            pthread_mutex_unlock(&cal_proc_lock);
+            return -2;
+        }
+        if (prc > 0 && (rf.revents & (POLLIN | POLLHUP | POLLERR))) {
+            ssize_t nr = read(s->out_fd, dst, cap);
+            if (nr > 0) {
+                pthread_mutex_unlock(&cal_proc_lock);
+                return (int64_t)nr;
+            }
+            if (nr == 0) {
+                close(s->out_fd);
+                s->out_fd = -1;
+            } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                cal_slot_kill_reap(s);
+                pthread_mutex_unlock(&cal_proc_lock);
+                return -2;
+            }
+        }
+    }
+    if (s->out_fd < 0) {
+        int st = 0;
+        pid_t w = waitpid(s->pid, &st, WNOHANG);
+        if (w == 0) { pthread_mutex_unlock(&cal_proc_lock); return 0; }
+        if (w < 0 && errno == EINTR) { pthread_mutex_unlock(&cal_proc_lock); return 0; }
+        if (w < 0) {
+            cal_slot_kill_reap(s);
+            pthread_mutex_unlock(&cal_proc_lock);
+            return -2;
+        }
+        s->pid = 0;
+        if (s->in_fd >= 0) { close(s->in_fd); s->in_fd = -1; }
+        if (s->in_buf) { free(s->in_buf); s->in_buf = NULL; s->in_len = 0; s->in_off = 0; }
+        int64_t res = (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? -1 : -2;
+        pthread_mutex_unlock(&cal_proc_lock);
+        return res;
+    }
+    pthread_mutex_unlock(&cal_proc_lock);
+    return 0;
+}
+
+void iso_cal_close(int64_t handle) {
+    pthread_mutex_lock(&cal_proc_lock);
+    CalProcSlot *s = cal_lookup_locked(handle);
+    if (s) {
+        cal_slot_kill_reap(s);
+        s->in_use = false;
+    }
+    pthread_mutex_unlock(&cal_proc_lock);
+}

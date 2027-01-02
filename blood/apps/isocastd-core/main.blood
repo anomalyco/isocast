@@ -12,8 +12,8 @@ priv fn micros() -> u64 needs { Host } {
 priv struct Vst2Spec { kind: str, path: str, sha256: str }
 
 pub struct Settings {
-    hwtest: str = "",
-    setup_dir: str = "", cover: str = "", probe: bool = false, stamp: str = "", executable: str = "", fonts_dir: str = "",
+    hwtest: str = "", isolated: bool = false, bootstrap_log: str = "",
+    setup_dir: str = "", cover: str = "", probe: bool = false, stamp: str = "", executable: str = "", fonts_dir: str = "", account_home: str = "",
     obs_folder: str, home: str, os: str, ring_transport: str, ring_service: str,
     service: str, initial_wasm: u64 = 0, vst2_approved: Vec<str> = [], vst2_filters: Vec<Vst2Spec> = [], plugins: str, file_keys: bool,
     report_to: str, twitch: str, youtube: str, kick: str,
@@ -46,7 +46,7 @@ priv fn settings(platform: Platform) -> Settings needs { std.sys.Env } fails { F
     Settings { home: home.clone(), obs_folder: std.sys.Env.var_non_empty("ISOCAST_OBS_FOLDER") ?? obs, service: platform.service.clone(), os: platform.os.clone(), vst2_approved,
         setup_dir: std.path.parent_in(std.path.host_flavor(), paths.source) ?? "",
         cover: paths.cover.clone(),
-        stamp: platform.stamp.clone(), executable: platform.executable.clone(),
+        stamp: platform.stamp.clone(), executable: platform.executable.clone(), account_home: platform.account_home.clone(),
         fonts_dir: std.sys.Env.var_non_empty("ISOCAST_FONTS") ?? "",
         ring_service: platform.ring_service.clone(), ring_transport: platform.ring_transport.clone(),
         stalled: std.sys.Env.var("ISOCAST_TEST_ISO_TIMEOUT") ?? "", no_picture: (std.sys.Env.var("ISOCAST_TEST_ISO_NO_PICTURE") ?? "") == "1",
@@ -54,7 +54,10 @@ priv fn settings(platform: Platform) -> Settings needs { std.sys.Env } fails { F
         plugins: paths.plugins.clone(), file_keys: (std.sys.Env.var_non_empty("ISOCAST_SECRET_STORE") ?? "") == "file",
         report_to: std.sys.Env.var("ISOCAST_REPORT_ENDPOINT") ?? "", twitch: std.sys.Env.var("ISOCAST_TEST_TWITCH_CHAT") ?? "", youtube: std.sys.Env.var("ISOCAST_TEST_YOUTUBE_CHAT") ?? "",
         kick: std.sys.Env.var("ISOCAST_TEST_KICK_CHAT") ?? "", socket: platform.socket.clone(), setup: paths.setup.clone(), cache: paths.cache.clone(),
-        hwtest: std.sys.Env.var("ISOCAST_HWTEST") ?? "", log: paths.log.clone(),
+        hwtest: std.sys.Env.var("ISOCAST_HWTEST") ?? "",
+        isolated: std.sys.Env.var_non_empty("ISOCAST_SOCKET").is_some() || std.sys.Env.var_non_empty("ISOCAST_LOG_DIR").is_some(),
+        bootstrap_log: sibling_in(path_flavor(platform.os), paths.lock, "log") ?? "",
+        log: paths.log.clone(),
         meter: platform.meter.clone(), require_hw: platform.require_hw, shader: platform.shader.clone(),
         hold: std.sys.Env.var("ISOCAST_DEBUG_PICTURE_HOLD") ?? "",
         inject: std.sys.Env.var("ISOCAST_TEST_PATTERN_FAIL_AFTER") ?? "",
@@ -139,7 +142,7 @@ priv fn load_startup_setup(paths: Paths, mut cfg: Settings) -> isocast.proto.Set
     }
 }
 
-priv fn initial(path: str) -> isocast.proto.Setup needs { std.sys.Fs } fails { Fault } {
+priv fn initial_raw(path: str) -> isocast.proto.Setup needs { std.sys.Fs } fails { Fault } {
     let data = if std.sys.Fs.exists(path) ?? false {
         std.sys.Fs.read_text(path) ?? fail fault("ISOCAST_SETUP: cannot read $path")
     } else {
@@ -149,7 +152,12 @@ priv fn initial(path: str) -> isocast.proto.Setup needs { std.sys.Fs } fails { F
         let parsed = toml.parse(data) ?? fail fault("ISOCAST_SETUP: expected JSON or TOML in $path")
         isocast.proto.parse_json(toml.encode_json(parsed, false)) ?? fail fault("ISOCAST_SETUP: invalid setup in $path")
     }
-    isocast.proto.from_setup(isocast.proto.saved_setup(doc)) ?? fail fault("ISOCAST_SETUP: invalid setup in $path")
+    isocast.proto.from_setup(isocast.proto.saved_setup_raw(doc)) ?? fail fault("ISOCAST_SETUP: invalid setup in $path")
+}
+
+priv fn initial(path: str) -> isocast.proto.Setup needs { std.sys.Fs } fails { Fault } {
+    let raw = initial_raw(path)?.raw
+    isocast.proto.from_setup(isocast.proto.normalize_setup_keys(raw)) ?? fail fault("ISOCAST_SETUP: invalid setup in $path")
 }
 
 pub fn run(platform: Platform) -> u8
@@ -175,6 +183,9 @@ pub fn run(platform: Platform) -> u8
             if arg == "--native-log-relay" {
                 relay() catch { err => { std.sys.Stdio.eprintln("isocastd: ${redact.scrub(err.message)}"); return 1 } }
                 return 0
+            }
+            if arg == "--machine-calibration-worker" {
+                return calibration_worker_child(platform)
             }
             if arg == "--preflight-permissions" {
                 let raw = Host.os_rpc("preflight_permissions", "{}")

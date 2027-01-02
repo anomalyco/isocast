@@ -95,20 +95,27 @@ priv fn leaves_root(path: str, target: str, roots: [str]) -> bool {
 }
 
 priv fn selected_file(path: str, cfg: Settings, roots: [str], image: bool) -> Option<str> needs { std.sys.Fs } {
-    if !path.starts_with("/") || isocast.library.is_within(path, [cfg.plugins.clone()]) { return .None }
+    if !path.starts_with("/") { return .None }
+    // Skip every spelling of the plugins folder (configured, ~-expanded,
+    // /private-prefixed, canonical, and case-folded on macOS/Windows) so a
+    // later local edit can never resolve a symlink planted inside it.
+    let pidx = plugins_base_index(cfg)
+    if plugin_location_owner_in(pidx, cfg.home, cfg.os, path).is_some() { return .None }
     let target = std.sys.Fs.resolve(path) ?? return .None
+    if plugin_location_owner_in(pidx, cfg.home, cfg.os, target).is_some() { return .None }
     if target == path { return .Some(target) }
     if leaves_root(path, target, roots) { return .None }
-    // An alias before a shared folder can hide its lexical prefix. Check
-    // the parents too, so another link inside cannot lead a file out.
+    // An alias before a shared or plugins folder can hide its lexical prefix.
+    // Check the parents too, so another link inside cannot lead a file out.
     let _ = image
-    if !roots.is_empty() {
+    if !roots.is_empty() || !pidx.bases.is_empty() {
         let dir = path.clone()
         while dir != "/" {
             let parent = std.path.parent_in(std.path.host_flavor(), dir) ?? return .None
             if parent == dir || parent.is_empty() { return .None }
             let resolved = std.sys.Fs.resolve(parent) ?? return .None
-            if leaves_root(resolved, target, roots) { return .None }
+            if plugin_location_owner_in(pidx, cfg.home, cfg.os, resolved).is_some() { return .None }
+            if !roots.is_empty() && leaves_root(resolved, target, roots) { return .None }
             dir = parent
         }
     }
@@ -262,11 +269,18 @@ priv fn stored_clips(s: Server, doc: std.json.Value, path: str) -> (std.json.Val
     (selected_clips_flags(.Null, doc, s.cfg, s.book.roots.get(), media, images, filters, transitions, texts, true), true)
 }
 
-priv fn collection_doc(s: Server, caller: isocast.proto.Caller, path: str) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+/// Returns `(raw_unnormalized, normalized)` for a stored collection so
+/// restricted callers are authorized against both forms.
+priv fn collection_doc_pair(s: Server, caller: isocast.proto.Caller, path: str) -> (std.json.Value, std.json.Value) needs { std.sys.Fs } fails { Fault } {
+    if !(caller is .LocalPerson { .. }) {
+        let raw = initial_raw(path)?.raw
+        let norm = isocast.proto.normalize_setup_keys(raw)
+        return (raw, norm)
+    }
     let doc = initial(path)?.raw
-    if s.cfg.os == "windows" || !(caller is .LocalPerson { .. }) { return doc }
+    if s.cfg.os == "windows" { return (doc.clone(), doc) }
     let (selected, _) = stored_clips(s, doc, path)?
-    selected
+    (selected.clone(), selected)
 }
 
 priv fn load_clips(mut s: Server, saved: bool, path: str) needs { std.sys.Fs, mediaio.Storage } fails { Fault } {
@@ -283,15 +297,22 @@ priv fn load_clips(mut s: Server, saved: bool, path: str) needs { std.sys.Fs, me
 }
 
 priv fn allowed_media(s: Server, caller: isocast.proto.Caller, path: str) -> bool needs { std.sys.Fs } {
+    if caller is .Plugin { .. } {
+        let ext = live_plugin(s, caller) ?? return false
+        // picture_path and media_path expand ~/ to cfg.home, but native readers
+        // open with O_NOFOLLOW_ANY / component O_NOFOLLOW and do not rewrite a
+        // symlinked plugins-folder prefix (such as /tmp). Require the expanded
+        // path itself to be canonical and symlink-free so every accepted media
+        // path can actually be opened. (Browser pages pass spec.resolved via
+        // plugin_local_page_spec and still accept configured/alias prefixes.)
+        let expanded = expand_tilde_for(s.cfg.home, s.cfg.os, path)
+        if !std.path.is_abs_in(std.path.host_flavor(), expanded) || isocast.library.has_traversal(expanded) { return false }
+        let .Some(valid) = validated_bound_path(expanded, s.cfg.os, true) else { return false }
+        if !((std.sys.Fs.lstat(valid) ?? return false).kind is .File) { return false }
+        return plugin_allows_read_fs(s, ext, valid)
+    }
     if !std.path.is_abs_in(std.path.host_flavor(), path) || isocast.library.has_traversal(path) { return false }
-    if caller is .Plugin { id, .. } {
-        let i = s.extensions.find_index { ext => ext.enabled && ext.manifest.id == id } ?? return false
-        let ext = s.extensions[i]
-        let base = "${s.cfg.plugins}/$id"
-        let roots: Vec<str> = ["$base/code", "$base/data"]
-        if !ext.recordings.is_empty() && !ext.root.is_empty() { roots.push(ext.root.clone()) }
-        if !isocast.library.is_within(path, roots) { return false }
-    } else if !s.book.roots.allows(path) { return false }
+    if !s.book.roots.allows(path) { return false }
     // No component may indirectly name another file. The native reader
     // repeats this constraint atomically when it opens the descriptor.
     let resolved = std.sys.Fs.resolve(path) ?? return false
@@ -313,8 +334,10 @@ priv fn collect_limits(s: Server, caller: isocast.proto.Caller, before: std.json
         // Direct edits go through validate_browser. A stored or imported
         // document needs the equivalent check here, before activation.
         if check_pages {
-            let _ = browser_page(row, s.book.roots, s.cfg, !(caller is .LocalPerson { .. }), caller is .Plugin { .. })
-                ?? fail isocast.proto.denied("sources: invalid browser location")
+            let _ = browser_page_for(s, caller, row) catch { e => {
+                if e.code == isocast.proto.NOT_PERMITTED { fail e }
+                fail isocast.proto.denied("sources: invalid browser location")
+            } }
             if isocast.proto.flag(row, "own", false) { fail isocast.proto.denied("browser: trusted pages require a local person") }
         }
         limits.pages.push(row.clone())
@@ -385,7 +408,7 @@ priv fn restore_request_redacted(s: Server, mut req: isocast.proto.Request) fail
     }
     let patch = isocast.proto.get(req.params, "patch")
     if patch.is_object() {
-        let next = restore_redacted_value(s.ctl.setup.raw, patch, "patch", "")?
+        let next = restore_redacted_patch(s.ctl.setup.raw, patch, "patch", "")?
         if next != patch { req.params = assigned(req.params, "patch", next) }
     }
 }
@@ -446,7 +469,17 @@ priv fn prepare_install_with(s: Server, caller: isocast.proto.Caller, mut req: i
         if change && full.is_null() == patch.is_null() { fail isocast.proto.invalid("params: supply exactly one of setup or patch") }
         let kept_hk = false
         doc = if full.is_null() {
+            let rev_v = isocast.proto.get(req.params, "revision")
+            let rev_ok = rev_v.is_null() || rev_v.as_u64() == .Some(s.ctl.revision)
+            if rev_ok {
+                let miss = isocast.proto.missing_removals_limit(s.ctl.setup.raw, patch, 1)
+                if !miss.is_empty() { fail isocast.proto.invalid(miss[0].message) }
+            }
             let patched = isocast.proto.setup_patch(doc, patch)
+            if rev_ok {
+                let key_errs = isocast.proto.check_unique_keys_doc(patched)
+                if !key_errs.is_empty() { fail isocast.proto.invalid(key_errs[0].message) }
+            }
             if patch.get_view("hotkeys") is .Some(v) && v.is_null() {
                 assigned(patched, "hotkeys", isocast.proto.object([]))
             } else { patched }
@@ -542,7 +575,8 @@ priv fn visibility(mut s: Server, mut out: isocast.control.Outcome, caller: isoc
     for src in s.ctl.setup.sources {
         if src.kind != "display" || (!key.is_empty() && key != src.id) { continue }
         if s.cfg.os != "macos" && s.cfg.screen_script.is_empty() && screen_used(s.ctl.setup, src) && s.demand.running { fail isocast.proto.invalid("source: stop screen capture before changing hidden apps") }
-        let apps = isocast.proto.items(src.hidden_apps)
+        let old_apps = isocast.proto.items(src.hidden_apps)
+        let apps = old_apps.clone()
         if hide {
             if (apps.find_index { app => std.text.eq_ignore_ascii_case(isocast.proto.text(app, "id", ""), id) && !isocast.proto.flag(app, "remove", false) }) is .Some(i) {
                 if !resolved_name.is_empty() && isocast.proto.text(apps[i], "name", "").is_empty() {
@@ -561,7 +595,7 @@ priv fn visibility(mut s: Server, mut out: isocast.control.Outcome, caller: isoc
             apps = [app.clone() for app in apps if !(std.text.eq_ignore_ascii_case(isocast.proto.text(app, "id", ""), id) ||
                 (!isocast.proto.text(app, "name", "").is_empty() && std.text.eq_ignore_ascii_case(isocast.proto.text(app, "name", ""), id)))]
         }
-        rows.push(isocast.proto.object([("id", isocast.proto.string(src.id)), ("hidden_apps", isocast.proto.array(apps))]))
+        rows.push(isocast.proto.object([("id", isocast.proto.string(src.id)), ("hidden_apps", isocast.proto.replace_list_patch(old_apps, apps))]))
         changed.push(isocast.proto.object([("source", isocast.proto.string(src.id)), ("hidden_apps", isocast.proto.array(apps))]))
     }
     if rows.is_empty() { fail isocast.proto.invalid(if hide { "source: expected a screen" } else { "app: isn't hidden" }) }

@@ -2,10 +2,10 @@ namespace isocast_browser
 
 // The first line may contain credentials. Keep it out of argv and diagnostics.
 priv const PAGE_LIMIT: u64 = 2097152
-priv const HELP: str = "Usage: isocast-browser --width W --height H --fps N [--audio] [--own]\nW,H: 1..8192; N: 1..240. --own enables messages for a trusted local page.\nstdin: page url|file HEX_LOCATION HEX_CSS, then reload, unload, load or quit.\nAlso accepts refresh, resize W H, pause and resume. EOF stops the helper.\nstdout: isocast-browser-protocol records. --version prints the version.\n"
+priv const HELP: str = "Usage: isocast-browser --width W --height H --fps N [--audio] [--own] [--plugin] [--no-network]\nW,H: 1..8192; N: 1..240. --own enables messages for a trusted local page.\n--plugin confines a local page to HEX_ROOT (never with --own); --no-network blocks all network access.\nstdin: page url|file HEX_LOCATION HEX_CSS (or page pfile HEX_ROOT HEX_LOCATION HEX_CSS), then reload, unload, load or quit.\nAlso accepts refresh, resize W H, pause and resume. EOF stops the helper.\nstdout: isocast-browser-protocol records. --version prints the version.\n"
 
 priv extern service Host {
-    fn open(w: u32, h: u32, fps: u32, audio: bool, own: bool, file: bool, location: [u8], css: [u8]) -> bool = "isobr_open"
+    fn open(w: u32, h: u32, fps: u32, audio: bool, own: bool, plugin: bool, no_network: bool, file: bool, root: [u8], location: [u8], css: [u8]) -> bool = "isobr_open"
     fn read(mut chunk: [u8]) -> i32 = "isobr_read"
     fn control(command: u32, w: u32, h: u32) = "isobr_control"
     fn close() -> u8 = "isobr_close"
@@ -19,6 +19,8 @@ priv struct Config {
     fps: u32 = 0
     audio: bool = false
     own: bool = false
+    plugin: bool = false
+    no_network: bool = false
 }
 
 priv fn number(s: str, limit: u64) -> u32 {
@@ -34,6 +36,8 @@ priv fn options(args: [str]) -> Option<Config> {
         i += 1
         if flag == "--audio" { c.audio = true; continue }
         if flag == "--own" { c.own = true; continue }
+        if flag == "--plugin" { c.plugin = true; continue }
+        if flag == "--no-network" { c.no_network = true; continue }
         if i == args.len() { return .None }
         let n = number(args[i], if flag == "--fps" { 240 } else { 8192 })
         if n == 0 { return .None }
@@ -46,17 +50,30 @@ priv fn options(args: [str]) -> Option<Config> {
         i += 1
     }
     if c.w == 0 || c.h == 0 || c.fps == 0 { return .None }
+    if c.own && (c.plugin || c.no_network) { return .None }
     .Some(c)
 }
 
 priv struct Page {
     file: bool
+    root: Vec<u8> = []
     location: Vec<u8>
     css: Vec<u8>
 }
 
 priv fn page(line: str) -> Option<Page> {
     // Keep the last space: an empty CSS field is still required.
+    if line.starts_with("page pfile ") {
+        let rest = line[11..].clone()
+        let first = std.text.split_once(rest, " ") ?? return .None
+        let second = std.text.split_once(first.after, " ") ?? return .None
+        let root = std.enc.hex_decode_vec(first.before) ?? return .None
+        let location = std.enc.hex_decode_vec(second.before) ?? return .None
+        let css = std.enc.hex_decode_vec(second.after) ?? return .None
+        if root.is_empty() || root.contains(0) || location.is_empty() || location.contains(0) { return .None }
+        if (try std.bytes.validate_utf8(css)).is_err() { return .None }
+        return .Some(Page { file: true, root, location, css })
+    }
     let file = line.starts_with("page file ")
     let fields = if file { line[10..].clone() } else { line.strip_prefix("page url ") ?? return .None }
     let pair = std.text.split_once(fields, " ") ?? return .None
@@ -125,7 +142,11 @@ priv fn serve(c: Config) needs { Host } {
             let s = line.to_str_range(0, last) ?? { Host.reject("expected UTF-8 on stdin"); return }
             if !opened {
                 let .Some(p) = page(s) else { Host.reject("expected page url|file HEX_LOCATION HEX_CSS"); return }
-                if !Host.open(c.w, c.h, c.fps, c.audio, c.own, p.file, p.location, p.css) { return }
+                if c.plugin != !p.root.is_empty() || (c.plugin && !p.file) || (c.no_network && !p.file) {
+                    Host.reject("plugin page mode requires page pfile with a root folder")
+                    return
+                }
+                if !Host.open(c.w, c.h, c.fps, c.audio, c.own, c.plugin, c.no_network, p.file, p.root, p.location, p.css) { return }
                 opened = true
                 line = std.bytes.Bytes.with_capacity(256)
             } else {
@@ -187,4 +208,16 @@ test "controls and bounded resize" {
     for bad in ["resize 0 1", "resize 1 8193", "resize 2", "resize 2 2 2", "unknown"] {
         assert command(bad).op == 0
     }
+}
+
+test "plugin and no-network flags and pfile framing fail closed" {
+    let .Some(pc) = options(["--width", "320", "--height", "180", "--fps", "30", "--plugin", "--no-network"]) else { assert false; return }
+    assert pc.plugin && pc.no_network && !pc.own
+    assert options(["--width", "320", "--height", "180", "--fps", "30", "--plugin", "--own"]).is_none()
+    assert options(["--width", "320", "--height", "180", "--fps", "30", "--no-network", "--own"]).is_none()
+    let .Some(pf) = page("page pfile 2f70 2f702f612e68746d6c ") else { assert false; return }
+    assert pf.file && pf.root == std.bytes.of_str("/p") && pf.location == std.bytes.of_str("/p/a.html") && pf.css.is_empty()
+    assert page("page pfile  2f702f61 ").is_none()
+    assert page("page pfile 2f00 2f702f61 ").is_none()
+    assert page("page pfile 2f70 2f702f61").is_none()
 }

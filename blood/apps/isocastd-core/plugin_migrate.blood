@@ -139,6 +139,7 @@ priv fn remove_file_if_present(path: str) needs { std.sys.Fs } {
 // install.toml, plugin/, compiled/, pid and shared data/ untouched.
 priv fn erase_blood_only(dir: str) needs { Host, std.sys.Fs } {
     let _ = remove_dir_if_real("$dir/.code.staging")
+    let _ = remove_dir_if_real("$dir/.code.prev")
     let _ = remove_dir_if_real("$dir/code")
     remove_file_if_present("$dir/socket")
 }
@@ -370,9 +371,19 @@ priv fn parse_rust_install_toml(dir: str, id: str) -> RustPluginRecord needs { s
 // Verify that every permission requested by `ext` was explicitly granted in
 // Rust's install.toml (equal or narrower, never wider) and supported by Blood.
 priv fn check_rust_grant_covers(ext: Extension, rec: RustPluginRecord) fails { Fault } {
-    if !rec.vst2_sha256.is_empty() { fail fault("native VST2 plugins cannot be carried over") }
-    if !rec.network.is_empty() { fail fault("uses permissions.network, which this engine does not support") }
-    if !rec.files.is_empty() { fail fault("uses permissions.files, which this engine does not support") }
+    if !rec.vst2_sha256.is_empty() || !ext.vst2_sha256.is_empty() {
+        fail fault("native VST2 plugins cannot be carried over")
+    }
+    for origin in ext.manifest.permissions.network {
+        if !rec.network.contains(origin) || isocast.library.valid_network_origin(origin).is_some() {
+            fail fault("manifest requests network origin \"$origin\", which was not granted before")
+        }
+    }
+    for file in ext.manifest.permissions.files {
+        if !rec.files.contains(file) || isocast.library.valid_plugin_file(file).is_some() {
+            fail fault("manifest requests file \"$file\", which was not granted before")
+        }
+    }
     for method in ext.manifest.permissions.methods {
         if !rec.methods.contains(method) || !isocast.library.may_call(rec.methods, method) {
             fail fault("manifest requests method \"$method\", which was not granted before")
@@ -468,77 +479,80 @@ priv fn carry_over_rust_plugin(mut s: Server, mut io: reactor.Loop, base: str, i
         return
     } }
     let display_path = if rec.linked && !rec.source.is_empty() { rec.source.clone() } else { "$dir/plugin" }
-    if rec.linked {
-        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, display_path, true, rec.raw_granted,
-            "linked plugins are not supported"))
-        return
-    }
     if !rec.vst2_sha256.is_empty() {
-        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, display_path, false, rec.raw_granted,
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, display_path, rec.linked, rec.raw_granted,
             "native VST2 plugins cannot be carried over"))
         return
     }
-    if !rec.network.is_empty() {
-        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, display_path, false, rec.raw_granted,
-            "uses permissions.network, which this engine does not support"))
-        return
-    }
-    if !rec.files.is_empty() {
-        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, display_path, false, rec.raw_granted,
-            "uses permissions.files, which this engine does not support"))
-        return
-    }
     if s.extensions.len() >= 128 {
-        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, display_path, false, rec.raw_granted,
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, display_path, rec.linked, rec.raw_granted,
             "plugin limit of 128 reached"))
         return
     }
-    let src = "$dir/plugin"
+    let src = if rec.linked {
+        resolve_linked_source(s, rec.source, id) catch { err => {
+            s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, display_path, true, rec.raw_granted, err.message))
+            return
+        } }
+    } else { "$dir/plugin" }
     if !wasm_dir(src) {
-        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, src, false, rec.raw_granted,
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, src, rec.linked, rec.raw_granted,
             "installed plugin files folder is missing or not a directory"))
         return
     }
     let asked = manifest_at(src) catch { err => {
-        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, src, false, rec.raw_granted, err.message))
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, 0, src, rec.linked, rec.raw_granted, err.message))
         return
     } }
     let api = asked.manifest.api
     if asked.manifest.id != id {
-        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, api, src, false, rec.raw_granted,
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, api, src, rec.linked, rec.raw_granted,
             "manifest id \"${asked.manifest.id}\" does not match folder \"$id\""))
         return
     }
     if !(std.os.target() is .MacOs) && asked.manifest.process.is_some() {
-        s.plugin_issues.push(rust_issue(id, asked.manifest.name, asked.manifest.version, api, src, false, rec.raw_granted,
+        s.plugin_issues.push(rust_issue(id, asked.manifest.name, asked.manifest.version, api, src, rec.linked, rec.raw_granted,
             "process plugins are not supported on this platform"))
         return
     }
     if (try check_rust_grant_covers(asked, rec)) is .Err(err) {
-        s.plugin_issues.push(rust_issue(id, asked.manifest.name, asked.manifest.version, api, src, false, rec.raw_granted, err.message))
+        s.plugin_issues.push(rust_issue(id, asked.manifest.name, asked.manifest.version, api, src, rec.linked, rec.raw_granted, err.message))
         return
     }
     if (try ensure_data_dir(dir)) is .Err(err) {
-        s.plugin_issues.push(rust_issue(id, asked.manifest.name, asked.manifest.version, api, src, false, rec.raw_granted, err.message))
+        s.plugin_issues.push(rust_issue(id, asked.manifest.name, asked.manifest.version, api, src, rec.linked, rec.raw_granted, err.message))
         return
     }
-    let staged = stage_plugin_code(src, dir, id, asked, true, deadline_ns) catch { err => {
-        s.plugin_issues.push(rust_issue(id, asked.manifest.name, asked.manifest.version, api, src, false, rec.raw_granted, err.message))
-        return
-    } }
-    let ext = staged.0
-    let staging = staged.1
-    if (try check_rust_grant_covers(ext, rec)) is .Err(err) {
-        let _ = remove_dir_if_real(staging)
-        s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, src, false, rec.raw_granted, err.message))
-        return
+    let ext = asked.clone()
+    if rec.linked {
+        if (try validate_wasm_filters(src, ext, true, deadline_ns)) is .Err(err) {
+            s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, src, true, rec.raw_granted, err.message))
+            return
+        }
+        let _ = remove_dir_if_real("$dir/code")
+        ext.linked = true
+        ext.source = src.clone()
+    } else {
+        let staged = stage_plugin_code(src, dir, id, asked, true, deadline_ns) catch { err => {
+            s.plugin_issues.push(rust_issue(id, asked.manifest.name, asked.manifest.version, api, src, false, rec.raw_granted, err.message))
+            return
+        } }
+        ext = staged.0
+        let staging = staged.1
+        if (try check_rust_grant_covers(ext, rec)) is .Err(err) {
+            let _ = remove_dir_if_real(staging)
+            s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, src, false, rec.raw_granted, err.message))
+            return
+        }
+        if (try promote_staged_code(dir, staging)) is .Err(err) {
+            let _ = remove_dir_if_real(staging)
+            s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, src, false, rec.raw_granted, err.message))
+            return
+        }
     }
-    if (try promote_staged_code(dir, staging)) is .Err(err) {
-        let _ = remove_dir_if_real(staging)
-        s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, src, false, rec.raw_granted, err.message))
-        return
-    }
+    ext.file_bindings = bind_plugin_files(s, id, ext.manifest.permissions.files, .None)
     ext.enabled = rec.enabled
+    ext.disabled_reason = rec.disabled_reason.clone()
     ext.rust_sha256 = rust_fp
     ext.grant_gen = next_grant_epoch(mut s)
     let idx = s.extensions.len()
@@ -549,7 +563,7 @@ priv fn carry_over_rust_plugin(mut s: Server, mut io: reactor.Loop, base: str, i
             erase_blood_only(dir)
             let cname = if dropped is .Ok(d) { d.manifest.name } else { rec.name.clone() }
             let cver = if dropped is .Ok(d) { d.manifest.version } else { rec.version.clone() }
-            s.plugin_issues.push(rust_issue(id, cname, cver, api, src, false, rec.raw_granted, err.message))
+            s.plugin_issues.push(rust_issue(id, cname, cver, api, src, rec.linked, rec.raw_granted, err.message))
             return
         }
     }
@@ -557,7 +571,7 @@ priv fn carry_over_rust_plugin(mut s: Server, mut io: reactor.Loop, base: str, i
         revoke(mut s, mut io, idx)
         let _ = s.extensions.try_remove(idx)
         erase_blood_only(dir)
-        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, api, src, false, rec.raw_granted, err.message))
+        s.plugin_issues.push(rust_issue(id, rec.name, rec.version, api, src, rec.linked, rec.raw_granted, err.message))
     }
 }
 
@@ -584,17 +598,9 @@ priv fn font_folders_for(os: str, home: str) -> Vec<str> {
 }
 
 priv fn plugin_file_roots(s: Server, ext: Extension) -> Vec<str> needs { std.sys.Fs } {
-    let roots: Vec<str> = []
-    let id = ext.manifest.id
-    if !s.cfg.plugins.is_empty() && !id.is_empty() && (try isocast.library.validate_plugin_id(id)).is_ok() {
-        if (try std.sys.Fs.resolve("${s.cfg.plugins}/$id")) is .Ok(parent) {
-            for sub in ["code", "data"] {
-                let child = "$parent/$sub"
-                if (std.sys.Fs.lstat(child) ?? continue).kind is .Dir {
-                    if !roots.contains(child) { roots.push(child) }
-                }
-            }
-        }
+    let roots = plugin_own_roots_fs(s, ext)
+    for f in plugin_granted_files(s, ext) {
+        if !roots.contains(f) { roots.push(f.clone()) }
     }
     if !ext.recordings.is_empty() {
         for r in all_recording_roots(s) {
@@ -613,7 +619,7 @@ priv fn plugin_file_roots(s: Server, ext: Extension) -> Vec<str> needs { std.sys
 
 priv fn plugin_issue_reinstall_hint(issue: PluginIssue) -> str {
     if issue.linked {
-        "reinstall as a private copy with `isocast plugin add FOLDER --allow`"
+        "reinstall with `isocast plugin add FOLDER --link --allow` (or omit --link for a copy)"
     } else {
         "reinstall with `isocast plugin add FOLDER --allow`"
     }
@@ -633,6 +639,7 @@ priv fn plugin_issue_info(base: str, issue: PluginIssue) -> std.json.Value {
         ("state", isocast.proto.string("failed")),
         ("reason", isocast.proto.string(reason)),
         ("path", isocast.proto.string(path)),
+        ("kinds", isocast.proto.array([])),
         ("linked", isocast.proto.value(issue.linked)),
         ("granted", safe_plugin_grant(issue.granted)),
         ("log", isocast.proto.string("$dir/log")),
@@ -943,6 +950,7 @@ priv layer PluginTestHost: Host needs { std.sys.Fs } {
         std.sys.Fs.remove_tree(p) ?? ()
     }
     fn plugin_alive(_child: u32) -> bool { true }
+    fn plugin_exit(_child: u32) -> i32 { 0 }
     fn plugin_launch(_json: [u8]) -> u32 { 7777 }
     fn plugin_stop(_pid: u32) { () }
     fn publish(_source: [u8], _dest: [u8]) -> bool { false }
@@ -972,6 +980,11 @@ priv layer PluginTestHost: Host needs { std.sys.Fs } {
     fn svg_spawn(_exe: [u8], _req_w: u32, _req_h: u32, _data: [u8]) -> i64 { -1 }
     fn svg_poll(_handle: i64, mut _dst: [u8]) -> i64 { -2 }
     fn svg_close(_handle: i64) { () }
+    fn cal_spawn(_exe: [u8], _data: [u8]) -> i64 { -1 }
+    fn cal_poll(_handle: i64, mut _dst: [u8]) -> i64 { -2 }
+    fn cal_close(_handle: i64) { () }
+    fn cal_child_guard() { () }
+    fn pid_dead(_pid: u32) -> bool { false }
     fn timer() -> i32 { -1 }
     fn timer_close(_fd: i32) { () }
     fn wait(_fd: i32, _due: u64) -> bool { false }
@@ -1127,11 +1140,11 @@ test "Rust plugins carry over with exact grants and enabled state, reject wider 
             std.sys.Fs.write("$base/badwasm/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"badwasm\"\nname = \"Bad Wasm\"\nversion = \"0.1.0\"\napi = 1\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"bad.wasm\"\n"))?
             std.sys.Fs.write("$base/badwasm/plugin/bad.wasm", b"not-a-valid-wasm-component".to_vec())?
 
-            // 6. Unsupported network permission (must NOT carry over)
+            // 6. Tampered manifest requesting wider network origin than install.toml granted (must NOT carry over)
             std.sys.Fs.create_dir_mode("$base/netplug", 0o700)?
             std.sys.Fs.create_dir_mode("$base/netplug/plugin", 0o700)?
             std.sys.Fs.write("$base/netplug/install.toml", std.bytes.of_str("name = \"Net\"\nversion = \"0.1.0\"\nsource = \"/src/net\"\nenabled = true\n[granted]\nnetwork = [\"https://example.com\"]\n"))?
-            std.sys.Fs.write("$base/netplug/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"netplug\"\nname = \"Net\"\nversion = \"0.1.0\"\napi = 1\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
+            std.sys.Fs.write("$base/netplug/plugin/isocast-plugin.toml", std.bytes.of_str("id = \"netplug\"\nname = \"Net\"\nversion = \"0.1.0\"\napi = 1\n[permissions]\nnetwork = [\"https://example.com\", \"https://evil.example\"]\n[[audio_filters]]\nid = \"fx\"\ncomponent = \"fx.wasm\"\n"))?
             std.sys.Fs.write("$base/netplug/plugin/fx.wasm", good_wasm)?
 
             // 7. Unscoped legacy data_get grant (must NOT carry over)
@@ -1251,7 +1264,8 @@ test "Rust plugins carry over with exact grants and enabled state, reject wider 
 
             // Removing a carried-over plugin removes Blood's code/ and writes a tombstone,
             // leaving Rust's install.toml, plugin/, and data/ intact, and does NOT resurrect on restart!
-            let _ = plugin_rpc(mut s, mut io, "plugin_remove", isocast.proto.object([("id", isocast.proto.string("gain"))]))?
+            assert (try plugin_rpc(mut s, mut io, "plugin_remove", isocast.proto.object([("id", isocast.proto.string("gain"))]))) is .Err(eg) && eg.code == isocast.proto.WRONG_STATE
+            let _ = plugin_rpc(mut s, mut io, "plugin_remove", isocast.proto.object([("id", isocast.proto.string("gain")), ("force", isocast.proto.value(true))]))?
             assert (std.sys.Fs.read_text("$base/gain/install.toml")?) == gain_install
             assert std.sys.Fs.exists("$base/gain/plugin/gain.wasm")?
             assert (std.sys.Fs.read_text("$base/gain/data/keep.txt")?) == "rust-data"

@@ -8,6 +8,9 @@ priv struct Extension {
     failures: Vec<u64> = [], retry_at: u64 = 0, began: u64 = 0, check_at: u64 = 0,
     enabled: bool = true, listener: u64 = 0, pid: u32 = 0, root: str = "", project: str = "",
     roots: Vec<str> = [], grant_gen: u64 = 1, rust_sha256: str = "",
+    linked: bool = false, source: str = "", file_bindings: Vec<RootBinding> = [],
+    restarts: u32 = 0, last_exit: str = "", last_exit_at: u64 = 0,
+    disabled_reason: str = "",
 }
 
 priv fn valid_sha256(s: str) -> bool {
@@ -467,20 +470,13 @@ priv fn manifest_at(code: str) -> Extension needs { std.sys.Fs } fails { isocast
         strip_fields.push((sec.clone(), .Null))
     }
     let strip_perms: Vec<(str, std.json.Value)> = [("recordings", .Null), ("vst2_sha256", .Null)]
-    for pk in ["network", "files"] {
-        let pv = isocast.proto.get(permissions, pk)
-        if pv.is_null() { continue }
-        if !pv.is_array() || pv.len() > 0 {
-            fail isocast.proto.invalid("permissions.$pk: not supported by this engine")
-        }
-        strip_perms.push((pk.clone(), .Null))
-    }
     strip_fields.push(("permissions", isocast.proto.object(strip_perms)))
     let base = isocast.proto.merge_patch(v, isocast.proto.object(strip_fields))
     let manifest = isocast.library.PluginManifest.parse(base.encode()) catch { err => fail library_error(err) }
     if !vst2_sha256.is_empty() {
         let ok = manifest.process.is_none() && access.is_empty() &&
-            manifest.permissions.methods.is_empty() && manifest.permissions.data_read.is_empty() &&
+            manifest.permissions.methods.is_empty() && manifest.permissions.network.is_empty() &&
+            manifest.permissions.files.is_empty() && manifest.permissions.data_read.is_empty() &&
             manifest.permissions.data_write.is_empty() && filters.len() == 1
         if ok {
             let f = filters[0]
@@ -507,100 +503,103 @@ priv fn manifest_at(code: str) -> Extension needs { std.sys.Fs } fails { isocast
 }
 
 priv fn grant_for(ext: Extension) -> std.json.Value {
-    let fields: Vec<(str, std.json.Value)> = [("methods", isocast.proto.value(ext.manifest.permissions.methods))]
-    if !ext.recordings.is_empty() { fields.push(("recordings", isocast.proto.string(ext.recordings))) }
-    if !ext.manifest.permissions.data_read.is_empty() { fields.push(("data_read", isocast.proto.value(ext.manifest.permissions.data_read))) }
-    if !ext.manifest.permissions.data_write.is_empty() { fields.push(("data_write", isocast.proto.value(ext.manifest.permissions.data_write))) }
-    if !ext.vst2_sha256.is_empty() { fields.push(("vst2_sha256", isocast.proto.string(ext.vst2_sha256))) }
+    let p = perms_of_ext(ext)
+    let fields: Vec<(str, std.json.Value)> = [("methods", isocast.proto.value(p.methods))]
+    if !p.network.is_empty() { fields.push(("network", isocast.proto.value(p.network))) }
+    if !p.data_read.is_empty() { fields.push(("data_read", isocast.proto.value(p.data_read))) }
+    if !p.data_write.is_empty() { fields.push(("data_write", isocast.proto.value(p.data_write))) }
+    if !p.files.is_empty() { fields.push(("files", isocast.proto.value(p.files))) }
+    if !p.recordings.is_empty() { fields.push(("recordings", isocast.proto.string(p.recordings))) }
+    if !p.vst2_sha256.is_empty() { fields.push(("vst2_sha256", isocast.proto.string(p.vst2_sha256))) }
     isocast.proto.object(fields)
 }
 
-priv fn same_string_set(a: Vec<str>, b: Vec<str>) -> bool {
-    if a.len() != b.len() { return false }
-    let seen: Vec<str> = []
-    for item in a {
-        if seen.contains(item) || !b.contains(item) { return false }
-        seen.push(item.clone())
-    }
-    true
-}
-
 priv fn check_grant(ext: Extension, grant: std.json.Value) fails { isocast.proto.RpcError } {
-    let denied = isocast.proto.denied("grant: expected exactly the permissions requested by ${ext.manifest.id}")
-    if !grant.is_object() { fail denied }
-    if grant is .Object { keys, .. } {
-        for i in 0..keys.len() {
-            let k = keys.get(i)
-            if k == "network" || k == "files" {
-                let pv = isocast.proto.get(grant, k)
-                if !pv.is_array() || pv.len() > 0 { fail denied }
-            } else if k != "methods" && k != "recordings" && k != "data_read" && k != "data_write" && k != "vst2_sha256" { fail denied }
-        }
-    }
-    let methods = isocast.proto.get(grant, "methods")
-    let granted = isocast.proto.strings(methods)
-    if !methods.is_null() && (!methods.is_array() || methods.len() != granted.len()) { fail denied }
-    let requested = ext.manifest.permissions.methods
-    let vst2_val = isocast.proto.get(grant, "vst2_sha256")
-    if !vst2_val.is_null() && !vst2_val.is_str() { fail denied }
-    if granted.len() != requested.len() || isocast.proto.text(grant, "recordings", "") != ext.recordings ||
-        isocast.proto.text(grant, "vst2_sha256", "") != ext.vst2_sha256 { fail denied }
-    for method in requested {
-        if !isocast.library.may_call(granted, method) { fail denied }
-    }
-    let read_val = isocast.proto.get(grant, "data_read")
-    let granted_read = isocast.proto.strings(read_val)
-    if !read_val.is_null() && (!read_val.is_array() || read_val.len() != granted_read.len()) { fail denied }
-    let write_val = isocast.proto.get(grant, "data_write")
-    let granted_write = isocast.proto.strings(write_val)
-    if !write_val.is_null() && (!write_val.is_array() || write_val.len() != granted_write.len()) { fail denied }
-    if !same_string_set(granted_read, ext.manifest.permissions.data_read) { fail denied }
-    if !same_string_set(granted_write, ext.manifest.permissions.data_write) { fail denied }
-    // Reject unscoped legacy data grants until reapproved with explicit prefixes.
-    if granted.contains("data_get") && granted_read.is_empty() { fail denied }
-    if (granted.contains("data_set") || granted.contains("data_delete")) && granted_write.is_empty() { fail denied }
-    for p in granted_read { if !isocast.library.valid_data_prefix(p) { fail denied } }
-    for p in granted_write { if !isocast.library.valid_data_prefix(p) { fail denied } }
+    check_plugin_grant(ext, grant, .None)?
 }
 
-priv fn plugin_info(base: str, ext: Extension) -> std.json.Value {
+priv fn plugin_info(base: str, ext: Extension, now_ms: u64) -> std.json.Value {
     let m = ext.manifest
     let dir = "$base/${m.id}"
-    let state = if !ext.enabled { "disabled" } else if ext.retry_at != 0 { "failed" } else { "ok" }
-    let row = isocast.proto.object([("id", isocast.proto.string(m.id)), ("name", isocast.proto.string(m.name)),
-        ("description", isocast.proto.string(m.description)), ("version", isocast.proto.string(m.version)),
-        ("api", isocast.proto.value(m.api)), ("state", isocast.proto.string(state)), ("path", isocast.proto.string("$dir/code")),
-        ("linked", isocast.proto.value(false)), ("granted", grant_for(ext)), ("log", isocast.proto.string("$dir/log"))])
-    let kinds: Vec<std.json.Value> = []
-    for f in ext.filters {
-        let fid = isocast.proto.text(f, "id", "")
-        if !fid.is_empty() {
-            kinds.push(isocast.proto.object([
-                ("kind", isocast.proto.string("${m.id}/$fid")),
-                ("what", isocast.proto.string("audio_filter")),
-            ]))
-        }
-    }
-    if !kinds.is_empty() {
-        row = isocast.proto.merge_patch(row, isocast.proto.object([("kinds", isocast.proto.array(kinds))]))
+    let state = plugin_state_label(ext)
+    let fields: Vec<(str, std.json.Value)> = [
+        ("id", isocast.proto.string(m.id)),
+        ("name", isocast.proto.string(m.name)),
+        ("description", isocast.proto.string(m.description)),
+        ("version", isocast.proto.string(m.version)),
+        ("api", isocast.proto.value(m.api)),
+        ("state", isocast.proto.string(state)),
+        ("path", isocast.proto.string(plugin_code_dir(base, ext))),
+        ("linked", isocast.proto.value(ext.linked)),
+        ("granted", grant_for(ext)),
+        ("log", isocast.proto.string("$dir/log")),
+    ]
+    let kinds = plugin_kinds_json(ext)
+    if kinds.len() > 0 { fields.push(("kinds", kinds)) }
+    if !ext.enabled {
+        let why = if !ext.disabled_reason.is_empty() { ext.disabled_reason.clone() }
+            else { "turned off (`isocast plugin enable` turns it on)" }
+        fields.push(("reason", isocast.proto.string(why)))
     }
     if m.process is .Some(proc) {
-        let process = isocast.proto.object([("command", isocast.proto.value(proc.command)), ("sandboxed", isocast.proto.value(true)),
-            ("pid", isocast.proto.value(ext.pid)), ("state", isocast.proto.string(if ext.pid > 0 { "running" } else { "stopped" }))])
-        row = isocast.proto.merge_patch(row, isocast.proto.object([("process", process)]))
+        let pstate = if ext.pid > 0 { "running" } else if ext.enabled && ext.retry_at != 0 { "restarting" } else { "stopped" }
+        let pf: Vec<(str, std.json.Value)> = [
+            ("state", isocast.proto.string(pstate)),
+            ("command", isocast.proto.value(proc.command)),
+            ("restarts", isocast.proto.value(ext.restarts)),
+            ("sandboxed", isocast.proto.value(true)),
+            ("socket", isocast.proto.string("$dir/socket")),
+            ("log", isocast.proto.string("$dir/log")),
+        ]
+        if ext.pid > 0 { pf.push(("pid", isocast.proto.value(ext.pid))) }
+        if !ext.last_exit.is_empty() {
+            let secs = now_ms.saturating_sub(ext.last_exit_at) / 1000
+            pf.push(("last_exit", isocast.proto.string("${ext.last_exit} ($secs s ago)")))
+        }
+        fields.push(("process", isocast.proto.object(pf)))
     }
-    row
+    isocast.proto.object(fields)
 }
 
 priv fn revoke(mut s: Server, mut io: reactor.Loop, index: u64) needs { Host, reactor.Reactor } {
     s.extensions[index].retry_at = 0
+    let id = s.extensions[index].manifest.id.clone()
     let handle = s.extensions[index].listener
-    if handle == 0 { return }
-    for peer in mut s.clients { if peer.scope == handle { peer.drop = true } }
-    Host.plugin_stop(s.extensions[index].pid)
-    s.extensions[index].pid = 0
-    reactor.Reactor.close_handle(mut io, handle) ?? ()
-    s.extensions[index].listener = 0
+    let pid = s.extensions[index].pid
+    if handle != 0 {
+        let fds: Vec<u64> = []
+        for peer in mut s.clients {
+            if peer.scope != handle { continue }
+            // Sentinel non-zero scope prevents matching a reused listener handle
+            // while never falling through to the local-caller (scope == 0) path.
+            peer.scope = std.u64.MAX
+            peer.drop = true
+            peer.readable = false
+            peer.deferred.clear()
+            peer.out.consume(peer.out.len()) ?? ()
+            peer.frame_epoch = 0
+            peer.frame_started = false
+            fds.push(peer.fd)
+        }
+        for fd in fds { drop_client_pending_work(mut s, fd) }
+    }
+    let owner = "plugin:$id"
+    s.room.waiters = [r.clone() for r in s.room.waiters if r.owner != owner]
+    s.hotkeys.waiters.retain { w => w.owner != owner }
+    let had_snaps = !s.snap_queue.is_empty()
+    s.snap_queue = [j.clone() for j in s.snap_queue if j.peer_key != owner && !(j.caller is .Plugin { id: pid_s, .. } && pid_s == id)]
+    if had_snaps { sync_snap_demand(mut s) }
+    if s.dns.pending is .Some(call) && ((handle != 0 && call.scope == handle) || call.plugin_id == id) {
+        s.dns.pending = .None
+    }
+    if pid != 0 {
+        Host.plugin_stop(pid)
+        s.extensions[index].pid = 0
+    }
+    if handle != 0 {
+        reactor.Reactor.close_handle(mut io, handle) ?? ()
+        s.extensions[index].listener = 0
+    }
 }
 
 priv fn plugin_secrets(s: Server) -> Vec<str> {
@@ -632,11 +631,27 @@ priv fn launch_plugin(mut s: Server, mut io: reactor.Loop, index: u64) needs { H
         else if !roots.is_empty() { roots[0].clone() }
         else { "" }
     let project = if item.recordings == "write" { validated_project_path(s, roots) } else { "" }
+    let code = if item.linked {
+        validated_linked_source(s, item.source, item.manifest.id) ??
+            fail isocast.proto.denied("plugin: linked folder is missing, moved, or became a symlink")
+    } else {
+        let canon_dir = std.sys.Fs.resolve(dir) ?? fail isocast.proto.invalid("plugin: install folder unavailable")
+        validated_bound_path("$canon_dir/code", s.cfg.os, false) ??
+            fail isocast.proto.invalid("plugin: code folder is missing or is a symlink")
+    }
+    let protected = plugin_protected_paths(s)
+    let granted_files = [f.clone() for f in plugin_granted_files(s, item)
+        if !item.recordings.is_empty() || !path_in_recording_roots(s, f, roots)]
+    let has_network = !item.manifest.permissions.network.is_empty()
     let seeds = plugin_secrets(s)
-    let spec = isocast.proto.object([("dir", isocast.proto.string(dir)), ("command", isocast.proto.value(proc.command)),
+    let spec = isocast.proto.object([("dir", isocast.proto.string(dir)), ("code", isocast.proto.string(code)),
+        ("command", isocast.proto.value(proc.command)),
         ("root", isocast.proto.string(root)), ("roots", isocast.proto.value(roots)),
         ("project", isocast.proto.string(project)),
         ("recordings", isocast.proto.string(item.recordings)),
+        ("network", isocast.proto.value(has_network)),
+        ("files", isocast.proto.value(granted_files)),
+        ("protected", isocast.proto.value(protected)),
         ("secrets", isocast.proto.value(seeds))])
     for i in 0..seeds.len() { std.text.zeroize(mut seeds[i]) }
     let payload = spec.encode()
@@ -672,21 +687,59 @@ priv fn refresh_plugins(mut s: Server, mut io: reactor.Loop) needs { Host, react
         let same_project = item.recordings != "write" || item.project == valid_proj
         if same_roots && same_project { continue }
         revoke(mut s, mut io, i)
-        if (try launch_plugin(mut s, mut io, i)).is_err() {
+        let reload_err = ""
+        let reloaded_changed = false
+        if s.extensions[i].linked {
+            match try reload_linked_plugin(mut s, i, false) {
+                .Err(e) => reload_err = e.message.clone(),
+                .Ok(ch) => reloaded_changed = ch,
+            }
+        }
+        if !reload_err.is_empty() || (try launch_plugin(mut s, mut io, i)).is_err() {
             s.extensions[i].enabled = false
+            if !reload_err.is_empty() { s.extensions[i].disabled_reason = reload_err }
             s.extensions[i].grant_gen = next_grant_epoch(mut s)
             cancel_cues_for_plugin(mut s, s.extensions[i].manifest.id, "plugin disabled")
-            refresh_binding_views(mut s)
+            refresh_plugin_views(mut s)
+            save_plugin(s.cfg.plugins, s.extensions[i]) ?? ()
+        } else if s.extensions[i].linked {
+            s.extensions[i].grant_gen = next_grant_epoch(mut s)
+            if reloaded_changed {
+                cancel_cues_for_plugin(mut s, s.extensions[i].manifest.id, "plugin reloaded")
+                canvas_sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
+                save_plugin(s.cfg.plugins, s.extensions[i]) ?? ()
+                sync_missing_filter_warnings(mut s)
+            }
+            refresh_plugin_views(mut s)
         }
     }
     s.plan.roots_dirty = false
 }
 
-priv fn save_plugin(base: str, ext: Extension) needs { mediaio.Storage } fails { isocast.proto.RpcError } {
-    let fields: Vec<(str, std.json.Value)> = [("grant", grant_for(ext)), ("enabled", isocast.proto.value(ext.enabled))]
+priv fn encode_plugin_record(ext: Extension) -> str fails { isocast.proto.RpcError } {
+    let fields: Vec<(str, std.json.Value)> = [
+        ("name", isocast.proto.string(ext.manifest.name)),
+        ("version", isocast.proto.string(ext.manifest.version)),
+        ("grant", grant_for(ext)),
+        ("enabled", isocast.proto.value(ext.enabled)),
+    ]
+    if ext.linked {
+        fields.push(("linked", isocast.proto.value(true)))
+        fields.push(("source", isocast.proto.string(ext.source)))
+    }
+    if !ext.file_bindings.is_empty() { fields.push(("file_bindings", encode_file_bindings(ext.file_bindings))) }
+    if !ext.disabled_reason.is_empty() { fields.push(("disabled_reason", isocast.proto.string(ext.disabled_reason))) }
     if !ext.rust_sha256.is_empty() { fields.push(("rust_install_sha256", isocast.proto.string(ext.rust_sha256))) }
-    let record = isocast.proto.object(fields)
-    atomic("$base/${ext.manifest.id}/record.json", record.encode()) ?? fail isocast.proto.invalid("plugin: cannot save grants")
+    let encoded = isocast.proto.object(fields).encode()
+    if encoded.len() > PLUGIN_RECORD_LIMIT {
+        fail isocast.proto.invalid("plugin: record.json exceeds $PLUGIN_RECORD_LIMIT bytes")
+    }
+    encoded
+}
+
+priv fn save_plugin(base: str, ext: Extension) needs { mediaio.Storage } fails { isocast.proto.RpcError } {
+    let encoded = encode_plugin_record(ext)?
+    atomic("$base/${ext.manifest.id}/record.json", encoded) ?? fail isocast.proto.invalid("plugin: cannot save grants")
 }
 
 // A process that exits without an explicit stop loses its listener
@@ -699,11 +752,52 @@ priv fn supervise(mut s: Server, mut io: reactor.Loop) needs { Host, reactor.Rea
             if now < s.extensions[i].check_at { continue }
             s.extensions[i].check_at = now+250
             if Host.plugin_alive(s.extensions[i].pid) { continue }
+            let exit_code = Host.plugin_exit(s.extensions[i].pid)
+            s.extensions[i].last_exit = format_plugin_exit(exit_code)
+            s.extensions[i].last_exit_at = now
             revoke(mut s, mut io, i)
         } else if s.extensions[i].retry_at != 0 && now >= s.extensions[i].retry_at {
+            let linked_changed = false
+            if s.extensions[i].linked {
+                match try reload_linked_plugin(mut s, i, false) {
+                    .Err(err) => {
+                        s.extensions[i].enabled = false
+                        s.extensions[i].retry_at = 0
+                        s.extensions[i].disabled_reason = err.message.clone()
+                        s.extensions[i].grant_gen = next_grant_epoch(mut s)
+                        cancel_cues_for_plugin(mut s, s.extensions[i].manifest.id, "plugin disabled: linked manifest changed")
+                        refresh_plugin_views(mut s)
+                        save_plugin(s.cfg.plugins, s.extensions[i]) ?? ()
+                        let ext = s.extensions[i]
+                        emit_plugin_changed(mut s, ext.manifest.id, "disabled", plugin_state_label(ext), plugin_process_state(ext))
+                        diag_emit(mut s, "warn", "plugin", "plugin disabled", isocast.proto.object([
+                            ("id", isocast.proto.string(ext.manifest.id)),
+                            ("state", isocast.proto.string("disabled")),
+                            ("reason", isocast.proto.string(ext.disabled_reason)),
+                        ]))
+                        continue
+                    },
+                    .Ok(ch) => {
+                        linked_changed = ch
+                        s.extensions[i].grant_gen = next_grant_epoch(mut s)
+                        if linked_changed {
+                            cancel_cues_for_plugin(mut s, s.extensions[i].manifest.id, "plugin reloaded")
+                            canvas_sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
+                            save_plugin(s.cfg.plugins, s.extensions[i]) ?? ()
+                            sync_missing_filter_warnings(mut s)
+                        }
+                        refresh_plugin_views(mut s)
+                    },
+                }
+            }
             if (try launch_plugin(mut s, mut io, i)).is_ok() {
+                s.extensions[i].restarts = s.extensions[i].restarts.saturating_add(1)
                 let ext = s.extensions[i]
                 emit_plugin_changed(mut s, ext.manifest.id, "restarted", plugin_state_label(ext), plugin_process_state(ext))
+                diag_emit(mut s, "info", "plugin", "plugin restarted", isocast.proto.object([
+                    ("id", isocast.proto.string(ext.manifest.id)),
+                    ("restarts", isocast.proto.value(ext.restarts)),
+                ]))
                 continue
             }
             s.extensions[i].began = now
@@ -714,16 +808,29 @@ priv fn supervise(mut s: Server, mut io: reactor.Loop) needs { Host, reactor.Rea
         if failures.len() >= 5 {
             s.extensions[i].enabled = false
             s.extensions[i].retry_at = 0
+            let tail = if s.extensions[i].last_exit.is_empty() { "" } else { " (last: ${s.extensions[i].last_exit})" }
+            s.extensions[i].disabled_reason = "turned off after crashing 5 times in 5 minutes$tail"
             s.extensions[i].grant_gen = next_grant_epoch(mut s)
             cancel_cues_for_plugin(mut s, s.extensions[i].manifest.id, "plugin disabled after repeated crashes")
-            refresh_binding_views(mut s)
+            refresh_plugin_views(mut s)
             save_plugin(s.cfg.plugins, s.extensions[i]) ?? ()
             let ext = s.extensions[i]
             emit_plugin_changed(mut s, ext.manifest.id, "disabled", plugin_state_label(ext), plugin_process_state(ext))
+            diag_emit(mut s, "error", "plugin", "plugin disabled after repeated crashes", isocast.proto.object([
+                ("id", isocast.proto.string(ext.manifest.id)),
+                ("state", isocast.proto.string("disabled")),
+                ("last_exit", isocast.proto.string(ext.last_exit)),
+            ]))
         } else {
-            s.extensions[i].retry_at = s.extensions[i].began+(1000u64 << (failures.len()-1))
+            let delay = std.num.min(60000u64, 1000u64 << (failures.len()-1))
+            s.extensions[i].retry_at = now.saturating_add(delay)
             let ext = s.extensions[i]
             emit_plugin_changed(mut s, ext.manifest.id, "crashed", plugin_state_label(ext), plugin_process_state(ext))
+            diag_emit(mut s, "warn", "plugin", "plugin exited; scheduling restart", isocast.proto.object([
+                ("id", isocast.proto.string(ext.manifest.id)),
+                ("last_exit", isocast.proto.string(ext.last_exit)),
+                ("retry_ms", isocast.proto.value(delay)),
+            ]))
         }
     }
 }
@@ -775,7 +882,7 @@ priv fn restore_plugins(mut s: Server, mut io: reactor.Loop) needs { Host, react
         let dir = "$base/$id"
         let has_install = (try std.sys.Fs.lstat("$dir/install.toml")).is_ok()
         if (try std.sys.Fs.lstat("$dir/record.json")).is_ok() {
-            let raw = wasm_file("$dir/record.json", 65536) catch { Fault { message } => {
+            let raw = wasm_file("$dir/record.json", PLUGIN_RECORD_LIMIT) catch { Fault { message } => {
                 s.plugin_issues.push(rust_issue(id, id, "", 0, "$dir/code", false, isocast.proto.object([]),
                     "plugin record.json: $message"))
                 continue
@@ -803,27 +910,50 @@ priv fn restore_plugins(mut s: Server, mut io: reactor.Loop) needs { Host, react
                 }
             }
             if isocast.proto.flag(record, "removed", false) { continue }
-            let ext = manifest_at("$dir/code") catch { err => {
-                s.plugin_issues.push(rust_issue(id, id, "", 0, "$dir/code", false, isocast.proto.get(record, "grant"), err.message))
+            let linked = isocast.proto.flag(record, "linked", false)
+            let rec_name = isocast.proto.text(record, "name", id)
+            let rec_ver = isocast.proto.text(record, "version", "")
+            let rec_src = isocast.proto.text(record, "source", "")
+            let rec_grant = isocast.proto.get(record, "grant")
+            let code = if linked {
+                validated_linked_source(s, rec_src, id) ?? {
+                    s.plugin_issues.push(rust_issue(id, rec_name, rec_ver, 0, rec_src, true, rec_grant,
+                        "linked plugin folder is missing, moved, or became a symlink; add it again"))
+                    continue
+                }
+            } else { "$dir/code" }
+            let ext = manifest_at(code) catch { err => {
+                s.plugin_issues.push(rust_issue(id, rec_name, rec_ver, 0, code, linked, rec_grant, err.message))
                 continue
             } }
             if id != ext.manifest.id {
-                s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, "$dir/code", false,
-                    isocast.proto.get(record, "grant"), "manifest id does not match plugin folder \"$id\""))
+                s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, code, linked,
+                    rec_grant, "manifest id does not match plugin folder \"$id\""))
                 continue
             }
-            if (try check_grant(ext, isocast.proto.get(record, "grant"))) is .Err(err) {
-                s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, "$dir/code", false,
-                    isocast.proto.get(record, "grant"), err.message))
+            if linked && !ext.vst2_sha256.is_empty() {
+                s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, code, true,
+                    rec_grant, "native VST2 effects must be installed as copies; omit --link"))
                 continue
             }
-            if (try validate_wasm_filters("$dir/code", ext, true, startup_deadline)) is .Err(err) {
-                s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, "$dir/code", false,
+            let grant_ok = if linked { try check_grant_covers_json(ext, rec_grant) } else { try check_grant(ext, rec_grant) }
+            if grant_ok is .Err(err) {
+                s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, code, linked,
+                    rec_grant, err.message))
+                continue
+            }
+            if (try validate_wasm_filters(code, ext, true, startup_deadline)) is .Err(err) {
+                s.plugin_issues.push(rust_issue(id, ext.manifest.name, ext.manifest.version, ext.manifest.api, code, linked,
                     grant_for(ext), err.message))
                 continue
             }
             if s.extensions.len() >= 128 { break }
+            ext.linked = linked
+            ext.source = if linked { code.clone() } else { "" }
+            let saved_bindings = decode_file_bindings(isocast.proto.get(record, "file_bindings"))
+            ext.file_bindings = bind_plugin_files(s, id, ext.manifest.permissions.files, .Some(saved_bindings))
             ext.enabled = isocast.proto.flag(record, "enabled", false)
+            ext.disabled_reason = isocast.proto.text(record, "disabled_reason", "")
             if ext.enabled && !ext.vst2_sha256.is_empty() {
                 if (try check_vst2_approved(s, ext)).is_err() || (try verify_vst2_image("$dir/code", ext.vst2_sha256)).is_err() {
                     ext.enabled = false
@@ -837,7 +967,7 @@ priv fn restore_plugins(mut s: Server, mut io: reactor.Loop) needs { Host, react
             carry_over_rust_plugin(mut s, mut io, base, id, startup_deadline)
         }
     }
-    refresh_binding_views(mut s)
+    refresh_plugin_views(mut s)
     seed_missing_filter_warnings(mut s)
 }
 
@@ -850,101 +980,29 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
         for issue in s.plugin_issues { if !ids.contains(issue.id) { ids.push(issue.id.clone()) } }
         ids.sort()
         let rows: Vec<std.json.Value> = []
+        let now_ms = Host.wall()
         for pid in ids {
             if (s.extensions.find_index { item => item.manifest.id == pid }) is .Some(ei) {
-                rows.push(plugin_info(base, s.extensions[ei]))
+                rows.push(plugin_info(base, s.extensions[ei], now_ms))
             } else if (s.plugin_issues.find_index { it => it.id == pid }) is .Some(ii) {
                 rows.push(plugin_issue_info(base, s.plugin_issues[ii]))
             }
         }
         return isocast.proto.object([("folder", isocast.proto.string(base)), ("plugins", isocast.proto.array(rows))])
     }
+    if name == "plugin_add" {
+        return plugin_add_rpc(mut s, mut io, p)?
+    }
     let index = s.extensions.len()
     let action = "added"
-    if name == "plugin_add" {
-        let path = isocast.proto.text(p, "path", "")
-        if !std.path.is_abs_in(std.path.host_flavor(), path) || path.contains("\u{0}") || isocast.proto.flag(p, "link", false) {
-            fail isocast.proto.invalid("path: expected an absolute plugin directory for a private copy")
-        }
-        if index >= 128 { fail isocast.proto.invalid("plugins: limit is 128") }
-        let asked = manifest_at(path)?
-        let id = asked.manifest.id
-        if (s.extensions.any { ext => ext.manifest.id == id }) { fail isocast.proto.invalid("id: already installed") }
-        check_grant(asked, isocast.proto.get(p, "grant"))?
-        check_vst2_approved(s, asked)?
-        let dir = "$base/$id"
-        std.sys.Fs.make_dir_all(base) ?? fail isocast.proto.invalid("plugins: cannot create directory")
-        let created_dir = false
-        let existing_dir = (try std.sys.Fs.lstat(dir)).is_ok()
-        let prior_record: Option<Vec<u8>> = .None
-        if existing_dir {
-            if !ensure_private_dir(dir) {
-                fail isocast.proto.invalid("plugins: existing folder for \"$id\" is not a private directory")
-            }
-            if (try std.sys.Fs.lstat("$dir/record.json")) is .Ok(rec_st) {
-                if !(rec_st.kind is .File) {
-                    fail isocast.proto.invalid("plugins: existing record.json for \"$id\" is not a regular file")
-                }
-                if (try wasm_file("$dir/record.json", 65536)) is .Ok(prev) {
-                    prior_record = .Some(prev)
-                }
-            }
-            action = "reinstalled"
-        } else {
-            if !make_private_dir(dir) { fail isocast.proto.invalid("plugins: cannot create new private directory") }
-            created_dir = true
-        }
-        let keep = false
-        defer {
-            if !keep {
-                if created_dir { erase_code(base, id) }
-                else { erase_blood_only(dir) }
-            }
-        }
-        let (ext, staging) = stage_plugin_code(path, dir, id, asked, false, 0)?
-        let staged_kept = false
-        defer { if !staged_kept { let _ = remove_dir_if_real(staging) } }
-        check_grant(ext, isocast.proto.get(p, "grant"))?
-        check_vst2_approved(s, ext)?
-        verify_vst2_image(staging, ext.vst2_sha256)?
-        ensure_data_dir(dir)?
-        promote_staged_code(dir, staging)?
-        staged_kept = true
-        let is_vst2 = !ext.vst2_sha256.is_empty()
-        ext.rust_sha256 = rust_install_fingerprint(dir)
-        ext.grant_gen = next_grant_epoch(mut s)
-        s.extensions.push(ext)
-        if (try launch_plugin(mut s, mut io, index)) is .Err(err) {
-            let _ = s.extensions.pop() ?? fail isocast.proto.invalid("plugin: registry changed")
-            fail err.clone()
-        }
-        if (try save_plugin(base, s.extensions[index])) is .Err(err) {
-            revoke(mut s, mut io, index)
-            let _ = s.extensions.try_remove(index)
-            if !created_dir {
-                if prior_record is .Some(prev) {
-                    mediaio.Storage.write_atomic("$dir/record.json", prev, 0o600) ?? ()
-                } else {
-                    remove_file_if_present("$dir/record.json")
-                }
-            }
-            fail err.clone()
-        }
-        keep = true
-        s.plugin_issues.retain { it => it.id != id }
-        canvas_sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
-        if is_vst2 { s.demand.version += 1 }
-        refresh_binding_views(mut s)
-        apply_hotkey_holds(mut s)
-        sync_missing_filter_warnings(mut s)
-        let added_ext = s.extensions[index]
-        emit_plugin_changed(mut s, added_ext.manifest.id, action, plugin_state_label(added_ext), plugin_process_state(added_ext))
-    } else {
+    {
         let id = isocast.proto.text(p, "id", "")
         if (s.extensions.find_index { ext => ext.manifest.id == id }) is .Some(found) {
             index = found
         } else if (s.plugin_issues.find_index { it => it.id == id }) is .Some(ii) {
             if name == "plugin_remove" {
+                let notes = plugin_remove_guard(s, id, isocast.proto.flag(p, "force", false))?
+                let info = plugin_issue_info(base, s.plugin_issues[ii])
                 let _ = s.plugin_issues.try_remove(ii)
                 let dir = "$base/$id"
                 if has_rust_plugin_files(dir) {
@@ -954,10 +1012,10 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
                 } else {
                     erase_code(base, id)
                 }
-                refresh_binding_views(mut s)
+                refresh_plugin_views(mut s)
                 sync_missing_filter_warnings(mut s)
                 emit_plugin_changed(mut s, id, "removed", "failed", .None)
-                return isocast.proto.object([("id", isocast.proto.string(id)), ("removed", isocast.proto.value(true))])
+                return plugin_remove_reply(id, info, notes)
             }
             let issue = s.plugin_issues[ii]
             fail isocast.proto.invalid("id: plugin \"$id\" could not be carried over (${issue.reason}); ${plugin_issue_reinstall_hint(issue)}")
@@ -965,10 +1023,12 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
             fail isocast.proto.invalid("id: plugin not installed")
         }
         if name == "plugin_remove" {
+            let notes = plugin_remove_guard(s, id, isocast.proto.flag(p, "force", false))?
             let was_vst2 = !s.extensions[index].vst2_sha256.is_empty()
             let had_proc = s.extensions[index].manifest.process.is_some()
             let prev_state = plugin_state_label(s.extensions[index])
             revoke(mut s, mut io, index)
+            let info = plugin_info(base, s.extensions[index], Host.wall())
             let _ = s.extensions.try_remove(index) ?? fail isocast.proto.invalid("id: plugin not installed")
             let _ = next_grant_epoch(mut s)
             cancel_cues_for_plugin(mut s, id, "plugin removed")
@@ -982,18 +1042,65 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
             }
             canvas_sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
             if was_vst2 { s.demand.version += 1 }
-            refresh_binding_views(mut s)
+            refresh_plugin_views(mut s)
             apply_hotkey_holds(mut s)
             sync_missing_filter_warnings(mut s)
             emit_plugin_changed(mut s, id, "removed", prev_state, if had_proc { .Some("stopped") } else { .None })
-            return isocast.proto.object([("id", isocast.proto.string(id)), ("removed", isocast.proto.value(true))])
+            return plugin_remove_reply(id, info, notes)
         }
         if name == "plugin_grant" {
             action = "updated"
             check_grant(s.extensions[index], isocast.proto.get(p, "grant"))?
+            let req_files = s.extensions[index].manifest.permissions.files.clone()
+            let next_bindings = bind_plugin_files(s, id, req_files, .None)
+            let bindings_changed = next_bindings != s.extensions[index].file_bindings
+            let preview = s.extensions[index].clone()
+            preview.file_bindings = next_bindings.clone()
+            let _ = encode_plugin_record(preview)?
+            let was_running = s.extensions[index].pid != 0
+            let prev_bindings = s.extensions[index].file_bindings.clone()
+            if bindings_changed && was_running {
+                revoke(mut s, mut io, index)
+            }
+            s.extensions[index].file_bindings = next_bindings
             s.extensions[index].grant_gen = next_grant_epoch(mut s)
             cancel_cues_for_plugin(mut s, id, "plugin grants changed")
-            refresh_binding_views(mut s)
+            if bindings_changed && was_running {
+                let reload_err: Option<isocast.proto.RpcError> = if s.extensions[index].linked {
+                    match try reload_linked_plugin(mut s, index, false) {
+                        .Err(e) => .Some(e),
+                        .Ok(_) => .None,
+                    }
+                } else { .None }
+                let launch_err: Option<isocast.proto.RpcError> = if reload_err.is_some() { reload_err }
+                    else {
+                        match try launch_plugin(mut s, mut io, index) {
+                            .Err(e) => .Some(e),
+                            .Ok(_) => .None,
+                        }
+                    }
+                if launch_err is .Some(err) {
+                    s.extensions[index].enabled = false
+                    s.extensions[index].disabled_reason = err.message.clone()
+                    s.extensions[index].grant_gen = next_grant_epoch(mut s)
+                    refresh_plugin_views(mut s)
+                    save_plugin(base, s.extensions[index]) ?? ()
+                    fail err
+                }
+            }
+            if (try save_plugin(base, s.extensions[index])) is .Err(err) {
+                if bindings_changed {
+                    revoke(mut s, mut io, index)
+                    s.extensions[index].file_bindings = prev_bindings
+                    s.extensions[index].enabled = false
+                    s.extensions[index].disabled_reason = "could not save updated grants"
+                    s.extensions[index].grant_gen = next_grant_epoch(mut s)
+                }
+                refresh_plugin_views(mut s)
+                fail err
+            }
+            refresh_plugin_views(mut s)
+            return isocast.proto.object([("action", isocast.proto.string(action)), ("plugin", plugin_info(base, s.extensions[index], Host.wall()))])
         } else {
             let enabled = match name {
                 "plugin_enable" => true, "plugin_disable" => false,
@@ -1002,6 +1109,9 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
             }
             action = if enabled { "enabled" } else { "disabled" }
             if enabled != s.extensions[index].enabled {
+                if enabled && s.extensions[index].linked {
+                    let _ = reload_linked_plugin(mut s, index, false)?
+                }
                 if enabled && !s.extensions[index].vst2_sha256.is_empty() {
                     check_vst2_approved(s, s.extensions[index])?
                     verify_vst2_image("$base/$id/code", s.extensions[index].vst2_sha256)?
@@ -1010,10 +1120,16 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
                 if !enabled {
                     revoke(mut s, mut io, index)
                     cancel_cues_for_plugin(mut s, id, "plugin disabled")
+                    s.extensions[index].disabled_reason = ""
                 }
                 s.extensions[index].enabled = enabled
                 if enabled {
+                    revoke(mut s, mut io, index)
                     s.extensions[index].failures.clear()
+                    s.extensions[index].restarts = 0
+                    s.extensions[index].last_exit = ""
+                    s.extensions[index].last_exit_at = 0
+                    s.extensions[index].disabled_reason = ""
                     if (try launch_plugin(mut s, mut io, index)) is .Err(e) {
                         s.extensions[index].enabled = false
                         fail e.clone()
@@ -1021,7 +1137,7 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
                 }
                 canvas_sound_controls(mut s.demand, s.ctl, wasm_specs(s.ctl.setup, s.extensions))
                 if !s.extensions[index].vst2_sha256.is_empty() { s.demand.version += 1 }
-                refresh_binding_views(mut s)
+                refresh_plugin_views(mut s)
                 apply_hotkey_holds(mut s)
                 sync_missing_filter_warnings(mut s)
                 let changed_ext = s.extensions[index]
@@ -1030,7 +1146,7 @@ priv fn plugin_rpc(mut s: Server, mut io: reactor.Loop, name: str, p: std.json.V
         }
         save_plugin(base, s.extensions[index])?
     }
-    isocast.proto.object([("action", isocast.proto.string(action)), ("plugin", plugin_info(base, s.extensions[index]))])
+    isocast.proto.object([("action", isocast.proto.string(action)), ("plugin", plugin_info(base, s.extensions[index], Host.wall()))])
 }
 
 priv fn methods() -> Vec<str> {
@@ -1261,18 +1377,18 @@ test "rebound remembered recording roots grant nothing while removable and symli
 test "plugin_info emits audio_filter kinds in Rust shape and omits empty kinds" {
     let manifest = isocast.library.PluginManifest { id: "gain-p", name: "Gain", version: "1.0.0", api: 1 }
     let plain_ext = Extension { manifest: manifest.clone(), recordings: "", filters: [] }
-    assert isocast.proto.get(plugin_info("/p", plain_ext), "kinds").is_null()
+    assert isocast.proto.get(plugin_info("/p", plain_ext, 0), "kinds").is_null()
     let wasm_ext = Extension {
         manifest: manifest.clone(), recordings: "",
         filters: [isocast.proto.object([("id", isocast.proto.string("trim"))])],
     }
-    let wk = isocast.proto.items(isocast.proto.get(plugin_info("/p", wasm_ext), "kinds"))
+    let wk = isocast.proto.items(isocast.proto.get(plugin_info("/p", wasm_ext, 0), "kinds"))
     assert wk.len() == 1 && isocast.proto.text(wk[0], "kind", "") == "gain-p/trim" && isocast.proto.text(wk[0], "what", "") == "audio_filter"
     let vst2_ext = Extension {
         manifest, recordings: "", vst2_sha256: "aa",
         filters: [isocast.proto.object([("id", isocast.proto.string("fx"))])],
     }
-    let vi = plugin_info("/p", vst2_ext)
+    let vi = plugin_info("/p", vst2_ext, 0)
     let vk = isocast.proto.items(isocast.proto.get(vi, "kinds"))
     assert vk.len() == 1 && isocast.proto.text(vk[0], "kind", "") == "gain-p/fx" && isocast.proto.text(vk[0], "what", "") == "audio_filter"
     assert isocast.proto.text(isocast.proto.get(vi, "granted"), "vst2_sha256", "") == "aa"

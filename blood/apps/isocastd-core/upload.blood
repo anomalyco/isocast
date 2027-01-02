@@ -25,12 +25,11 @@ priv fn stream_busy(s: Server) -> bool {
 
 priv fn output_busy(s: Server) -> bool {
     stream_busy(s) || s.ctl.session.is_some() || s.starting.is_some() ||
-        s.demand.replaying || s.demand.camera_out.generation != 0
+        replay_active(s) || s.demand.camera_out.generation != 0
 }
 
 priv fn optimize_holding_media(s: Server) -> bool {
-    (s.upload.pending is .Some(call) && call.diagnostic && !upload_interrupted(s, call)) ||
-        (s.calibration.start != 0 && !output_busy(s))
+    s.upload.pending is .Some(call) && call.diagnostic && !upload_interrupted(s, call)
 }
 
 priv fn speed_result(service: str, server: str, fps: u32, measured: Option<isocast.advisor.UploadSample>, reason: str) -> std.json.Value {
@@ -58,15 +57,26 @@ priv fn advisor_call(s: Server, req: isocast.proto.Request) -> UploadCall fails 
 }
 
 priv fn defer_diagnostic(mut s: Server, req: isocast.proto.Request, setup: isocast.proto.Setup, folder: str, speed: std.json.Value)
-    needs { Host } fails { isocast.proto.RpcError } {
-    if output_busy(s) || s.calibration.start != 0 { fail wrong_state("optimize: wait for an idle engine") }
+    needs { Host, std.sys.Fs } fails { isocast.proto.RpcError } {
+    if output_busy(s) { fail wrong_state("optimize: wait for an idle engine") }
+    cancel_calibration(mut s, if req.method == "tune" { "Calibration deferred for tune" } else { "Calibration deferred for an output or tune" })
     let call = advisor_call(s, req)?
+    let info = cached_machine_info(mut s)
+    let live_sizes: Vec<(str, u32, u32)> = []
+    if isocast.proto.get(req.params, "setup").is_null() {
+        for (id, dims) in s.source_sizes.entries_cloned() { live_sizes.push((id.clone(), dims.0, dims.1)) }
+    }
+    let dev_json = if s.ctl.snapshot.devices.is_object() { s.ctl.snapshot.devices.encode() } else { "" }
     s.upload.serial += 1
     call.diagnostic = true
     call.speed = speed.clone()
-    call.connect_by = micros()+30000000
+    call.connect_by = micros()+TUNE_OUTER_TIMEOUT_US
     call.finish_by = call.connect_by
-    call.job = .Some(.Optimize { serial: s.upload.serial, folder: folder.clone(), setup: isocast.proto.setup_json(setup) })
+    call.job = .Some(.Optimize {
+        serial: s.upload.serial, folder: folder.clone(), setup: isocast.proto.setup_json(setup),
+        devices_json: dev_json, live_sizes, machine_key: machine_key_of(s.cfg.os, info),
+        memory_path: tune_memory_path(s.cfg),
+    })
     s.upload.pending = .Some(call)
 }
 
@@ -117,7 +127,7 @@ priv fn speed_request(mut s: Server, caller: isocast.proto.Caller, req: isocast.
 
 priv fn cancel_upload(bus: UploadBus) {
     bus.active.store(0, .SeqCst)
-    bus.probe.halt.store(true, .Release)
+    bus.probe.halt.store(true, .SeqCst)
 }
 
 priv fn stop_uploads(mut calls: UploadCalls, bus: UploadBus) {
@@ -157,9 +167,6 @@ priv fn pump_upload(mut s: Server, mut io: reactor.Loop, bus: UploadBus, timeout
         if reply.serial == s.upload.serial { answer = .Some(reply) }
     }
     let .Some(call) = s.upload.pending.take() else {
-        if s.calibration.start != 0 && s.upload.media_active && !output_busy(s) {
-            return if timeout < 0 || timeout > 5 { 5i32 } else { timeout }
-        }
         if s.demand.running && !s.upload.media_active {
             if s.upload.encoding { return if timeout < 0 || timeout > 10 { 10i32 } else { timeout } }
             if was_encoding { return 0i32 }
@@ -169,32 +176,38 @@ priv fn pump_upload(mut s: Server, mut io: reactor.Loop, bus: UploadBus, timeout
     let connected = upload_client(s, call)
     let now = micros()
     let serial = s.upload.serial
+    let stopped_msg = if call.diagnostic { "the encoder benchmark was stopped" } else { "the upload test was stopped" }
+    let timeout_msg = if call.diagnostic { "the encoder benchmark timed out" } else { "the upload test timed out" }
     let error: Option<isocast.proto.RpcError> = .None
-    if !connected || upload_interrupted(s, call) { error = .Some(wrong_state("the upload test was stopped")) }
+    if !connected || upload_interrupted(s, call) { error = .Some(wrong_state(stopped_msg)) }
     else if call.revision != s.ctl.revision { error = .Some(isocast.proto.conflict(call.revision, s.ctl.revision)) }
     else if call.version != s.demand.version { error = .Some(wrong_state("the live setup changed; test again")) }
-    else if call.job.is_none() && bus.active.load(.Acquire) != serial { error = .Some(wrong_state("the upload test was stopped")) }
+    else if call.job.is_none() && bus.active.load(.Acquire) != serial { error = .Some(wrong_state(stopped_msg)) }
     else if answer.is_none() {
         // Also enforce the connect deadline here: the platform resolver may
         // be blocked. The worker rechecks the generation before connecting.
         let deadline = if bus.started.load(.Acquire) == serial { call.finish_by } else { call.connect_by }
-        if now >= deadline { error = .Some(speed_failed("the upload test timed out")) }
+        if now >= deadline { error = .Some(speed_failed(timeout_msg)) }
         else {
             // An idle preview holds surface and software-encoder banks. Wait
             // for active() to exit before starting the encoder diagnostic.
             if !call.diagnostic || !s.upload.media_active {
                 if call.job.take() is .Some(job) {
-                    bus.active.store(serial, .Release)
+                    bus.active.store(serial, .SeqCst)
                     if bus.jobs.try_send(move job) is .Err(e) {
+                        bus.active.store(0, .SeqCst)
                         match e {
-                            .Closed { item } | .Full { item } => discard_job(move item),
+                            .Full { item } => { call.job = .Some(item) },
+                            .Closed { item } => {
+                                discard_job(move item)
+                                error = .Some(wrong_state("speed_test: upload worker busy; retry shortly"))
+                            },
                         }
-                        error = .Some(wrong_state("speed_test: upload worker busy; retry shortly"))
                     }
                 }
             }
             if error.is_none() {
-                let wait = if call.diagnostic && s.upload.media_active { 5i32 } else { ((deadline-now+999)/1000).to_i32() }
+                let wait = if call.job.is_some() || (call.diagnostic && s.upload.media_active) { 5i32 } else { ((deadline-now+999)/1000).to_i32() }
                 s.upload.pending = .Some(call)
                 return if timeout < 0 { wait } else { std.num.min(timeout, wait) }
             }
@@ -207,14 +220,18 @@ priv fn pump_upload(mut s: Server, mut io: reactor.Loop, bus: UploadBus, timeout
     if error.is_none() && answer is .Some(reply) {
         match reply.answer {
             .Measured(sample) => { advice_note_upload(mut s, sample.kbps); s.upload.result = speed_result(call.service, call.server, call.fps, .Some(sample), "") },
-            .Transport(message) => { error = .Some(speed_failed("the upload test to ${call.server} failed: $message")) },
+            .Transport(message) => {
+                let safe_srv = isocast.proto.strip_pasted_stream_key(call.service, call.server)
+                error = .Some(speed_failed("the upload test to $safe_srv failed: ${redact.scrub(message)}"))
+            },
             .Tested(sample) => { s.upload.result = call.speed; s.upload.diagnostic = .Some(sample) },
             .Refused(e) => { error = .Some(e.clone()) },
         }
         if error.is_none() {
             // Recheck live authority, folder access and apply effects on each
             // continuation. No client-controlled parameter can inject a result.
-            defer { s.upload.result = .Null; s.upload.diagnostic = .None }
+            diag_prepare_resume(mut s, call.req.client_id, call.req)
+            defer { s.upload.result = .Null; s.upload.diagnostic = .None; s.diag.resume_us = 0 }
             rpc(mut s, mut io, call.req.client_id, isocast.proto.request_json(call.req))?
             return 0
         }

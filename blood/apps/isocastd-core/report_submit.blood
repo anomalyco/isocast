@@ -5,7 +5,7 @@ priv const REPORT_ZIP_LIMIT: u64 = 50*1024*1024
 
 // Only bytes the caller has already been able to preview enter this queue.
 // There is no pathname to reopen between writing and sending the archive.
-priv struct ReportUpload { endpoint: str, issue: str, report: str, zip: Vec<u8>, version: str, os: str }
+priv struct ReportUpload { endpoint: str, issue: str, files: Vec<(str, str)>, zip: Vec<u8>, version: str, os: str }
 priv struct ReportReply { error: str = "", issue: str = "", id: str = "", deduplicated: bool = false }
 priv struct Submission {
     active: bool = false, client: u64 = 0, id: std.json.Value = .Null, result: std.json.Value = .Null,
@@ -23,7 +23,55 @@ priv fn with_submission(result: std.json.Value, reply: ReportReply) -> std.json.
     isocast.proto.merge_patch(result, patch)
 }
 
-priv fn pump_report(mut s: Server, bus: Outbound) {
+priv fn finish_report_collect(mut s: Server, done: ReportCollectDone) needs { Host } {
+    let state = std.mem.replace(mut s.report_job, ReportCollectState {})
+    let params = isocast.proto.object([("submit", isocast.proto.value(state.submit))])
+    if !done.error.is_empty() {
+        if state.client != 0 {
+            queue_deferred_error(mut s, state.client, state.id, "bug_report", params, isocast.proto.invalid(done.error))
+        }
+        return
+    }
+    if done.preview {
+        let saved = try save_report_preview(mut s, Host.wall(), done.strict, done.owner, done.version, done.os, done.files, done.redaction)
+        if state.client != 0 {
+            match saved {
+                .Ok(pid) => queue_deferred_result(mut s, state.client, state.id, "bug_report", params,
+                    report_result_json(.Some(pid), "", done.issue, done.files.view_of(), done.redaction)),
+                .Err(err) => queue_deferred_error(mut s, state.client, state.id, "bug_report", params, err),
+            }
+        }
+        return
+    }
+    let result = report_result_json(.None, done.archive, done.issue, done.files.view_of(), done.redaction)
+    if done.submit {
+        if s.submission.active {
+            if state.client != 0 {
+                queue_deferred_result(mut s, state.client, state.id, "bug_report", params,
+                    with_submission(result, ReportReply { error: "report uploader busy" }))
+            }
+            return
+        }
+        let job = ReportUpload { endpoint: s.cfg.report_to.clone(), issue: done.issue.clone(), files: done.files.clone(), zip: done.zip.clone(), version: done.version.clone(), os: done.os.clone() }
+        s.submission = Submission { active: true, client: state.client, id: state.id, result, pending: .Some(job) }
+        return
+    }
+    if state.client != 0 {
+        queue_deferred_result(mut s, state.client, state.id, "bug_report", params, result)
+    }
+}
+
+priv fn pump_report(mut s: Server, bus: Outbound, logs: LogBus) needs { Host } {
+    if s.report_job.active {
+        if s.report_job.pending.take() is .Some(job) {
+            job.log_target_seq = logs.sent_seq.load(.Acquire)
+            if bus.collect_jobs.try_send(job).is_err() {
+                finish_report_collect(mut s, ReportCollectDone { error: "bug_report: collector busy" })
+            }
+        } else if bus.collect_done.try_recv() is .Ok(done) {
+            finish_report_collect(mut s, done)
+        }
+    }
     if !s.submission.active { return }
     if s.submission.pending.take() is .Some(upload) {
         if bus.uploads.try_send(upload).is_ok() { return }
@@ -158,7 +206,7 @@ priv fn has_stream_key_path(link: str) -> bool {
 
 priv fn is_report_sensitive_key(key: str) -> bool {
     redact.is_sensitive_key(key) ||
-        (key is "bearer" | "authentication" | "apikey" | "accesstoken" | "refreshtoken" | "clientsecret" | "streamkey")
+        (key is "bearer" | "authentication" | "apikey" | "accesstoken" | "refreshtoken" | "clientsecret" | "streamkey" | "device_code" | "user_code")
 }
 
 priv fn is_json_escape_at(s: str, pos: u64) -> bool {
@@ -309,7 +357,8 @@ priv fn report_unsafe(text: str) -> Option<str> {
 
 priv fn report_request(target: WebTarget, job: ReportUpload, install: str, boundary: str) -> Vec<u8> fails { Fault } {
     if job.zip.len() > REPORT_ZIP_LIMIT { fail fault("report zip exceeds 50 MiB") }
-    if !verify_report_archive(job.zip, job.issue, job.report) {
+    let has_issue = job.files.any { row => row.0 == "ISSUE.md" && row.1 == job.issue }
+    if !has_issue || !verify_report_archive(job.zip, job.files.view_of()) {
         fail fault("report zip does not match the verified report files; nothing was uploaded")
     }
     let title = report_title(job.issue, job.version)
@@ -320,7 +369,10 @@ priv fn report_request(target: WebTarget, job: ReportUpload, install: str, bound
     if report_unsafe(job.issue) is .Some(rule) { fail fault("fields.issue contains $rule; nothing was uploaded") }
     if report_unsafe(version) is .Some(rule) { fail fault("fields.version contains $rule; nothing was uploaded") }
     if report_unsafe(mac) is .Some(rule) { fail fault("fields.mac contains $rule; nothing was uploaded") }
-    if report_unsafe(job.report) is .Some(rule) { fail fault("report.json contains $rule; nothing was uploaded") }
+    for row in job.files {
+        if !safe_zip_path(row.0) || report_unsafe(row.0).is_some() { fail fault("report archive entry name is unsafe; nothing was uploaded") }
+        if report_unsafe(row.1) is .Some(rule) { fail fault("${row.0} contains $rule; nothing was uploaded") }
+    }
     let fields = isocast.proto.object([("schema", isocast.proto.value(1u64)),
         ("title", isocast.proto.string(title)), ("issue", isocast.proto.string(job.issue)),
         ("version", isocast.proto.string(version)), ("mac", isocast.proto.string(mac))]).encode()

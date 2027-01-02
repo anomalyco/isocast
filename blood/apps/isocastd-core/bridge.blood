@@ -11,7 +11,7 @@ priv struct Demand {
     camera_out: CameraFeed = CameraFeed {},
     monitors: [Monitor; 6] = [Monitor {}; 6], watching: u32 = 0, remote: u32 = 0, version: u64 = 0, edge: i64 = 0, running: bool = false, record: bool = false, paused: bool = false, broadcast: bool = false,
     portrait: bool = false, portrait_live: bool = false, live: bool = false, covered: bool = false, cover_mute: bool = true, debug: bool = false, epoch: u64 = 1,
-    take: u64 = 1, session: u64 = 0, limit: u64 = 0, split_at: i64 = 0, preview: Option<u64> = .None, vertical_preview: Option<u64> = .None, scene: u64 = 0, vertical: u64 = 0, sounds: [Sound; 32] = [Sound {}; 32], vod: bool = false, replaying: bool = false,
+    take: u64 = 1, session: u64 = 0, limit: u64 = 0, split_at: i64 = 0, preview: Option<u64> = .None, vertical_preview: Option<u64> = .None, scene: u64 = 0, vertical: u64 = 0, sounds: [Sound; 32] = [Sound {}; 32], vod: bool = false, replaying: bool = false, replay_mask: u16 = 0, replay_gen: [u32; 9] = [0u32; 9], stream_tracks: u64 = 0,
     feeds: [Feed; 4] = [Feed {}, Feed {}, Feed {}, Feed {}], revision: u64 = 0, cover_time: f64 = 0.0, zoom: u64 = 0, zoom_edges: [u64; 64] = [0; 64], data_version: u64 = 0, values: [u8; 4096] = [0; 4096], data_len: u64 = 0,
     moving: bool = false, ease: layout.Easing = .Linear, stagger: i64 = 0, freeze_before: bool = false, wipe: bool = false,
     changed: i64 = 0, duration_ticks: i64 = 0, steps: u64 = 0, slide: bool = false,
@@ -116,11 +116,18 @@ pub struct Bridge {
     iso_channels: std.sync.Mutex<Vec<(str, u8)>>,
     parity: std.sync.Mutex<MediaParity>,
     parity_rev: Atomic<u64>,
+    replay_shifts: std.sync.Mutex<[(u32, i64); 9]>,
+    replay_failed: Atomic<u16>,
+    replay_fail_latch: Atomic<u16>,
+    stream_failed: Atomic<u64>,
+    stream_fail_latch: Atomic<u64>,
     queued: Atomic<u64>, manifest: std.sync.Mutex<Option<ManifestUpdate>>,
     telemetry: std.sync.Mutex<Telemetry>,
     overflow: std.sync.Mutex<Vec<Notice>>,
     overflow_count: Atomic<u64>,
     probe: std.sync.Channel<Probe>,
+    probe_cmd: std.sync.Mutex<Option<ProbeCmd>>,
+    probe_out: std.sync.Mutex<Option<ProbeOut>>,
     frames: std.sync.Channel<SharedLine>, voices: std.sync.Channel<VoicePacket>, slots: std.sync.Channel<Deadline>, ready: std.sync.Channel<u32>,
     desired: std.sync.Mutex<Demand>, setup: std.sync.Mutex<Publication>,
     disk: std.sync.Channel<Write>, wire: std.sync.Channel<Sample>, notes: std.sync.Channel<Notice>,
@@ -144,9 +151,9 @@ pub struct Bridge {
 priv fn bridge(wake: reactor.Waker, cover_frames: std.sync.Shared<std.sync.Mutex<CoverFrames>>) -> Bridge fails { Fault } {
     let written = frame.TokenRing.new(512) ?? fail fault("writer ring")
     let sent = frame.TokenRing.new(512) ?? fail fault("network ring")
-    Bridge { wasm: wasm_bus(), encoder_log: std.sync.Mutex.new(""), iso_channels: std.sync.Mutex.new<Vec<(str, u8)>>([]), parity: std.sync.Mutex.new(MediaParity {}), parity_rev: Atomic.new(0u64), cover_frames: cover_frames.share(), queued: Atomic.new(0u64), manifest: std.sync.Mutex.new<Option<ManifestUpdate>>(.None),
+    Bridge { wasm: wasm_bus(), encoder_log: std.sync.Mutex.new(""), iso_channels: std.sync.Mutex.new<Vec<(str, u8)>>([]), parity: std.sync.Mutex.new(MediaParity {}), parity_rev: Atomic.new(0u64), replay_shifts: std.sync.Mutex.new([(0u32, 0i64); 9]), replay_failed: Atomic.new(0u16), replay_fail_latch: Atomic.new(0u16), stream_failed: Atomic.new(0u64), stream_fail_latch: Atomic.new(0u64), cover_frames: cover_frames.share(), queued: Atomic.new(0u64), manifest: std.sync.Mutex.new<Option<ManifestUpdate>>(.None),
         telemetry: std.sync.Mutex.new(Telemetry {}), overflow: std.sync.Mutex.new<Vec<Notice>>([]), overflow_count: Atomic.new(0u64),
-        probe: std.sync.Channel.new<Probe>(1), frames: std.sync.Channel.new<SharedLine>(32), voices: std.sync.Channel.new<VoicePacket>(16),
+        probe: std.sync.Channel.new<Probe>(1), probe_cmd: std.sync.Mutex.new<Option<ProbeCmd>>(.None), probe_out: std.sync.Mutex.new<Option<ProbeOut>>(.None), frames: std.sync.Channel.new<SharedLine>(32), voices: std.sync.Channel.new<VoicePacket>(16),
         slots: std.sync.Channel.new<Deadline>(64), ready: std.sync.Channel.new<u32>(1),
         desired: std.sync.Mutex.new(Demand {}), setup: std.sync.Mutex.new(Publication {}), disk: std.sync.Channel.new<Write>(512),
         wire: std.sync.Channel.new<Sample>(WIRE_CAP), notes: std.sync.Channel.new<Notice>(128),
@@ -167,17 +174,20 @@ priv fn bridge(wake: reactor.Waker, cover_frames: std.sync.Shared<std.sync.Mutex
 }
 
 priv fn release_bridge(move b: Bridge) {
-    let Bridge { wasm, encoder_log, iso_channels, parity, manifest, telemetry, overflow, desired, setup, frames, voices, disk, wire, notes, pic_reqs, pic_done, probe_reqs, wipe_done, source_sizes, pic_sizes, stinger_meta, mutes, text_reqs, text_done, data_store, app_watch, slots, ready, probe, cover_frames, paint, .. } = move b
+    let Bridge { wasm, encoder_log, iso_channels, parity, replay_shifts, manifest, telemetry, overflow, desired, setup, frames, voices, disk, wire, notes, pic_reqs, pic_done, probe_reqs, wipe_done, source_sizes, pic_sizes, stinger_meta, mutes, text_reqs, text_done, data_store, app_watch, slots, ready, probe, probe_cmd, probe_out, cover_frames, paint, .. } = move b
     free_wasm(move wasm)
     free_paint(move paint)
     std.sync.Shared.release_mutex(move cover_frames)
     let _ = std.sync.Mutex.into_inner(move encoder_log)
     let _ = std.sync.Mutex.into_inner(move iso_channels)
     let _ = std.sync.Mutex.into_inner(move parity)
+    let _ = std.sync.Mutex.into_inner(move replay_shifts)
     let _ = std.sync.Mutex.into_inner(move manifest)
     let _ = std.sync.Mutex.into_inner(move telemetry)
     let _ = std.sync.Mutex.into_inner(move overflow)
     std.sync.Channel.release(move probe)
+    let _ = std.sync.Mutex.into_inner(move probe_cmd)
+    let _ = std.sync.Mutex.into_inner(move probe_out)
     std.sync.Channel.release(move frames)
     std.sync.Channel.release(move voices)
     std.sync.Channel.release(move slots)

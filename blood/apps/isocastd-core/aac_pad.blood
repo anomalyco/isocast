@@ -1,0 +1,159 @@
+/// Cumulative byte-budget AAC fill-element padding for Windows live streams.
+/// Matches crates/isocast-platform-windows/src/aac.rs (`Padding` and
+/// `fill_prefix`): Microsoft's MF AAC encoder is not constant-bitrate on
+/// simple audio (e.g. a 1 kHz tone at ~106 kb/s for a 160 kb/s target).
+/// Counts native 1024-sample / 48 kHz packets rather than elapsed time so a
+/// parked encoder never banks credit; recordings and replay stay unpadded.
+namespace isocastd_core
+
+// 1024 * kbps * 1000 / (48000 * 8) reduces exactly to (8 * kbps) / 3 bytes/AU.
+priv const AAC_PAD_NUM_FACTOR: u64 = 8
+priv const AAC_PAD_DEN: u64 = 3
+priv const AAC_PAD_MIN_BYTES: u64 = 7
+priv const AAC_PAD_MAX_BYTES: u64 = 2167 // 7 + 8 * 270
+
+@derive(Copy)
+priv struct AacPadding {
+    kbps: u32 = 0,
+    packets: u64 = 0,
+    emitted: u64 = 0,
+}
+
+priv fn push_fill_bits(mut out: Vec<u8>, mut acc: u32, mut held: u32, value: u32, bits: u32) {
+    acc = (acc << bits) | value
+    held += bits
+    while held >= 8 {
+        out.push(((acc >> (held - 8)) & 0xffu32).to_u8())
+        held -= 8
+    }
+    acc = acc & ((1u32 << held) - 1u32)
+}
+
+/// Exactly `bytes` (7..=2167) of eight ISO/IEC 14496-3 fill elements to
+/// precede the first element of a raw_data_block. Each is a 3-bit ID_FIL
+/// (0b110), a 4-bit count (15 adds an 8-bit esc_count, cnt = 14 + esc_count),
+/// and `cnt` bytes of extension_payload: EXT_FILL (0) + zero nibble, then 0xA5.
+/// Eight elements are 56 header bits, keeping the following block byte-aligned.
+priv fn aac_fill_prefix(bytes: u64) -> Option<Vec<u8>> {
+    if bytes < AAC_PAD_MIN_BYTES || bytes > AAC_PAD_MAX_BYTES { return .None }
+    let left = bytes - AAC_PAD_MIN_BYTES
+    let out = Vec.with_capacity<u8>(bytes)
+    let acc = 0u32
+    let held = 0u32
+    for _ in 0u32..8 {
+        // A count costs its payload bytes, plus the escape byte from 15 up;
+        // 15 bytes in one element is unrepresentable, so leave one over.
+        let used = std.num.min(left, 270u64)
+        if used == 15 { used = 14 }
+        left -= used
+        let count = (if used >= 16 { used - 1 } else { used }).to_u32()
+        push_fill_bits(mut out, mut acc, mut held, 6u32, 3u32)
+        if count >= 15 {
+            push_fill_bits(mut out, mut acc, mut held, 15u32, 4u32)
+            push_fill_bits(mut out, mut acc, mut held, count - 14u32, 8u32)
+        } else {
+            push_fill_bits(mut out, mut acc, mut held, count, 4u32)
+        }
+        if count > 0 {
+            push_fill_bits(mut out, mut acc, mut held, 0u32, 8u32)
+            for _ in 1u32..count {
+                push_fill_bits(mut out, mut acc, mut held, 0xa5u32, 8u32)
+            }
+        }
+    }
+    if left != 0 || held != 0 || out.len() != bytes { return .None }
+    .Some(out)
+}
+
+priv fn aac_pad(mut p: AacPadding, kbps: u32, move packet: Vec<u8>) -> Vec<u8> {
+    if kbps == 0 || packet.is_empty() { return move packet }
+    if p.kbps != kbps {
+        p.kbps = kbps
+        p.packets = 0
+        p.emitted = 0
+    }
+    let num = kbps.to_u64().saturating_mul(AAC_PAD_NUM_FACTOR)
+    let frame = (num + AAC_PAD_DEN - 1) / AAC_PAD_DEN
+    if p.packets == std.u64.MAX { return move packet }
+    p.packets += 1
+    let q = p.packets / AAC_PAD_DEN
+    let r = p.packets % AAC_PAD_DEN
+    if num != 0 && q > std.u64.MAX / num { return move packet }
+    let budget = (q * num).saturating_add((r * num) / AAC_PAD_DEN)
+    let size = packet.len()
+    let wanted = budget.saturating_sub(p.emitted).saturating_sub(size)
+    if wanted >= AAC_PAD_MIN_BYTES && wanted <= frame + AAC_PAD_MIN_BYTES {
+        if aac_fill_prefix(wanted) is .Some(prefix) {
+            let out = Vec.with_capacity<u8>(wanted + size)
+            out.push_bytes(prefix)
+            out.push_bytes(packet)
+            p.emitted = p.emitted.saturating_add(size + wanted)
+            return out
+        }
+    }
+    p.emitted = p.emitted.saturating_add(size)
+    move packet
+}
+
+priv fn read_fill_bits(buf: [u8], mut bit: u64, n: u32) -> u32 {
+    let v = 0u32
+    for _ in 0u32..n {
+        let b = buf[bit / 8]
+        let shift = (7u64 - (bit % 8)).to_u8()
+        v = (v << 1) | (((b >> shift) & 1u8).to_u32())
+        bit += 1
+    }
+    v
+}
+
+test "AAC fill_prefix emits eight byte-aligned ISO/IEC 14496-3 ID_FIL elements and hits nominal CBR" {
+    assert aac_fill_prefix(0).is_none()
+    assert aac_fill_prefix(6).is_none()
+    assert aac_fill_prefix(2168).is_none()
+    for n in [7u64, 8, 21, 22, 23, 276, 277, 278, 426, 512, 2167] {
+        let .Some(buf) = aac_fill_prefix(n) else { assert false; return }
+        assert buf.len() == n
+        let bit = 0u64
+        for _ in 0u32..8 {
+            assert read_fill_bits(buf, mut bit, 3) == 6u32
+            let cnt = read_fill_bits(buf, mut bit, 4)
+            if cnt == 15 { cnt = 14 + read_fill_bits(buf, mut bit, 8) }
+            if cnt > 0 {
+                assert read_fill_bits(buf, mut bit, 8) == 0u32
+                for _ in 1u32..cnt {
+                    assert read_fill_bits(buf, mut bit, 8) == 0xa5u32
+                }
+            }
+        }
+        assert bit == n * 8
+    }
+
+    // 47 packets at 160 kb/s (48 kHz, 1024 samples): floor(47 * 1280 / 3) = 20053 bytes (160.424 kb/s).
+    let pad = AacPadding {}
+    let total = 0u64
+    for i in 0u64..47 {
+        let raw = Vec.filled(280, (i & 0xff).to_u8())
+        let out = aac_pad(mut pad, 160, move raw)
+        assert out.len() >= 280
+        assert out[out.len() - 1] == (i & 0xff).to_u8()
+        assert out[out.len() - 280] == (i & 0xff).to_u8()
+        total += out.len()
+    }
+    assert total == 20053
+
+    // Oversized packet is never truncated; later packet pays back the debt.
+    let p2 = AacPadding {}
+    let big = aac_pad(mut p2, 192, Vec.filled(600, 0x11u8)) // frame = 512, +88 over
+    assert big.len() == 600
+    let small = aac_pad(mut p2, 192, Vec.filled(200, 0x22u8)) // budget 1024 - 600 = 424
+    assert small.len() == 424
+
+    // Shortfall < 7 carries over to the next packet; kbps change resets budget.
+    let p3 = AacPadding {}
+    let near = aac_pad(mut p3, 192, Vec.filled(508, 0x33u8)) // shortfall 4 < 7
+    assert near.len() == 508
+    let next = aac_pad(mut p3, 192, Vec.filled(508, 0x44u8)) // shortfall 8 >= 7 -> 516
+    assert next.len() == 516
+    let reset = aac_pad(mut p3, 96, Vec.filled(100, 0x55u8)) // frame = 256
+    assert reset.len() == 256
+}

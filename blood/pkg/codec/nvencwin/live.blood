@@ -1,0 +1,708 @@
+/// Direct Windows D3D11/NVENC 13.0 H.264 and HEVC (Main / Main10) encoder.
+/// Reserves packet bank 0x4e56 (matching Linux codec.nvenc). Packet leases
+/// survive close. Keep submitted surfaces immutable until released_surface
+/// returns them. All bitstream parsing and quality-to-QP policy stay in Blood.
+namespace codec.nvencwin
+
+pub const PACKET_BANK: u16 = 0x4e56
+pub const NATIVE_IN_FLIGHT: u32 = 4
+pub const PENDING_READY_LIMIT: u32 = 8
+
+// >64 bytes: intentionally omits @derive(Copy) to avoid large_copy_struct lint.
+@repr(C)
+priv struct Settings {
+    width: u32, height: u32, num: u32, den: u32,
+    bitrate: u32, max_bitrate: u32, constant_bitrate: u32, keyframe_interval: u32,
+    codec: u32, input_depth: u32, output_depth: u32,
+    qp_i: u32, qp_p: u32, qp_b: u32,
+    input_format: u32, preset: u32, profile: u32,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct Output {
+    token: u64 = 0, length: u64 = 0, pts: i64 = 0, dts: i64 = 0, duration: i64 = 0,
+    epoch: u64 = 0, kind: u32 = 0, track: u32 = 0, codec: u32 = 0, bit_depth: u32 = 0,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct RawAdapter {
+    luid: u64 = 0, driver: u64 = 0,
+    vendor: u32 = 0, device: u32 = 0, subsys: u32 = 0, revision: u32 = 0,
+    has_dll: u32 = 0, flags: u32 = 0,
+}
+
+pub struct AdapterInfo {
+    pub luid: u64,
+    pub driver: u64,
+    pub vendor: u32,
+    pub device: u32,
+    pub subsys: u32,
+    pub revision: u32,
+    pub driver_valid: bool,
+    pub removed: bool,
+    pub key: str,
+    pub name: str,
+}
+
+@derive(std.Eq, Copy)
+pub struct ProbeResult {
+    pub h264: bool,
+    pub hevc: bool,
+    pub hevc10: bool,
+    pub dynamic_bitrate: bool,
+    pub bgra8: bool,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub transient: bool,
+}
+
+pub struct OpenError {
+    pub error: codec.Error,
+    pub status: i32,
+    pub transient: bool,
+    pub retained: bool,
+    pub device_removed: bool,
+    pub detail: str,
+}
+
+pub shareable extern service Sys {
+    priv fn has_driver() -> bool = "blood_nvencwin_has_driver"
+    priv fn sessions() -> u32 = "blood_nvencwin_sessions"
+    priv fn adapter(mut out: RawAdapter, mut name: [u8], mut name_len: u32) -> i32 = "blood_nvencwin_adapter"
+    priv fn probe(mut info: RawAdapter, mut name: [u8], mut name_len: u32, mut max_w: u32, mut max_h: u32, mut transient: u32) -> u32 = "blood_nvencwin_probe"
+    priv fn open(cfg: Settings, mut id: u64, mut status: i32, mut flags: u32, mut err: [u8]) -> i32 = "blood_nvencwin_open"
+    priv fn headers(id: u64, mut dst: [u8]) -> u64 = "blood_nvencwin_headers"
+    priv fn submit(id: u64, bits: u64, pts: i64, duration: i64, epoch: u64, track: u32, force: bool) -> i32 = "blood_nvencwin_submit"
+    priv fn poll(id: u64, mut out: Output) -> i32 = "blood_nvencwin_poll"
+    priv fn completed(id: u64) -> u64 = "blood_nvencwin_completed"
+    priv fn wait(id: u64, ms: u32) -> bool = "blood_nvencwin_wait"
+    priv fn control(id: u64, op: u32, value: u32) -> i32 = "blood_nvencwin_control"
+    priv fn status(id: u64) -> i32 = "blood_nvencwin_status"
+    priv fn info(id: u64) -> u32 = "blood_nvencwin_info"
+    priv fn read(bits: u64, mut dst: [u8]) -> u64 = "blood_nvencwin_read"
+    priv fn replace(bits: u64, src: [u8]) -> bool = "blood_nvencwin_replace"
+    priv fn release(bits: u64) = "blood_nvencwin_release"
+    priv fn close(id: u64) = "blood_nvencwin_close"
+}
+
+pub service Scope { priv fn issuer() -> codec.VideoSession.Issuer }
+
+pub layer Sessions: Scope {
+    let origin: codec.VideoSession.Issuer = codec.VideoSession.Issuer.next()
+    fn issuer() -> codec.VideoSession.Issuer { origin }
+}
+
+pub layer Live = { Sessions, Encoder }
+
+priv fn map_rc(rc: i32) -> codec.Error {
+    match rc {
+        -1 => .InvalidConfig,
+        -2 => .InvalidSession,
+        -3 => .Backpressure,
+        -5 => .Disabled,
+        -6 => .StaleEpoch,
+        -7 => .Overflow,
+        _ => .Fault,
+    }
+}
+
+priv fn check(rc: i32) fails { codec.Error } {
+    if rc != 0 { fail map_rc(rc) }
+}
+
+priv fn handle(s: codec.VideoSession) -> u64 needs { Scope } fails { codec.Error } {
+    let .Some((slot, gen)) = s.parts(Scope.issuer()) else { fail .InvalidSession }
+    (gen.to_u64() << 32) | slot.to_u64()
+}
+
+/// Fast System32 existence check; never loads the DLL or creates a D3D11 device.
+pub fn has_driver() -> bool needs { Sys } { Sys.has_driver() }
+
+/// Count of live native NVENC sessions (including any quarantined after a failed close).
+pub fn active_sessions() -> u32 needs { Sys } { Sys.sessions() }
+
+/// True for NVENCSTATUS codes that may clear on a later attempt (device loss,
+/// OOM, lock/encoder busy, or driver session cap).
+pub fn is_transient_status(status: i32) -> bool {
+    status == 5 || status == 10 || status == 13 || status == 18 || status == 21
+}
+
+/// True for NVENCSTATUS device/session invalidation codes.
+pub fn needs_restart(status: i32) -> bool {
+    status == 3 || status == 4 || status == 5 || status == 20
+}
+
+/// Format the adapter/driver identity key matching Rust's `budget_identity`:
+/// `{vendor:04x}:{device:04x}:{subsys:08x}:{revision:02x}:{driver:016x}`.
+pub fn format_adapter_key(vendor: u32, device: u32, subsys: u32, revision: u32, driver: u64) -> str {
+    let out = ""
+    std.text.push_hex_u64(mut out, vendor.to_u64(), 4)
+    out.push(":")
+    std.text.push_hex_u64(mut out, device.to_u64(), 4)
+    out.push(":")
+    std.text.push_hex_u64(mut out, subsys.to_u64(), 8)
+    out.push(":")
+    std.text.push_hex_u64(mut out, revision.to_u64(), 2)
+    out.push(":")
+    std.text.push_hex_u64(mut out, driver, 16)
+    out
+}
+
+/// Query the shared D3D11 adapter's PCI IDs, UMD version and name.
+/// Returns `.None` without creating a D3D11 device when nvEncodeAPI64.dll is absent.
+pub fn adapter_info() -> Option<AdapterInfo> needs { Sys } {
+    let raw = RawAdapter {}
+    let buf = [0u8; 256]
+    let n = 0u32
+    if Sys.adapter(mut raw, mut buf, mut n) != 0 { return .None }
+    let len = std.num.min(n.to_u64(), buf.len())
+    let name = std.text.from_utf8_slice(buf[0..len]) ?? ""
+    let driver_valid = (raw.flags & 2u32) != 0
+    let removed = (raw.flags & 1u32) != 0
+    let key = if driver_valid {
+        format_adapter_key(raw.vendor, raw.device, raw.subsys, raw.revision, raw.driver)
+    } else { "" }
+    .Some(AdapterInfo {
+        luid: raw.luid, driver: raw.driver,
+        vendor: raw.vendor, device: raw.device, subsys: raw.subsys, revision: raw.revision,
+        driver_valid, removed, key, name,
+    })
+}
+
+/// Run one live NVENC capability probe and return the active adapter identity
+/// from the same D3D11 device pin. Callers should run this only while idle.
+pub fn probe_with_adapter() -> (Option<AdapterInfo>, ProbeResult) needs { Sys } {
+    let raw = RawAdapter {}
+    let buf = [0u8; 256]
+    let n = 0u32
+    let w = 0u32
+    let h = 0u32
+    let tr = 0u32
+    let mask = Sys.probe(mut raw, mut buf, mut n, mut w, mut h, mut tr)
+    let info: Option<AdapterInfo> = if raw.vendor != 0 {
+        let len = std.num.min(n.to_u64(), buf.len())
+        let name = std.text.from_utf8_slice(buf[0..len]) ?? ""
+        let driver_valid = (raw.flags & 2u32) != 0
+        let removed = (raw.flags & 1u32) != 0
+        let key = if driver_valid {
+            format_adapter_key(raw.vendor, raw.device, raw.subsys, raw.revision, raw.driver)
+        } else { "" }
+        .Some(AdapterInfo {
+            luid: raw.luid, driver: raw.driver,
+            vendor: raw.vendor, device: raw.device, subsys: raw.subsys, revision: raw.revision,
+            driver_valid, removed, key, name,
+        })
+    } else { .None }
+    let res = ProbeResult {
+        h264: (mask & 1u32) != 0,
+        hevc: (mask & 2u32) != 0,
+        hevc10: (mask & 4u32) != 0,
+        dynamic_bitrate: (mask & 8u32) != 0,
+        bgra8: (mask & 16u32) != 0,
+        max_width: w,
+        max_height: h,
+        transient: tr != 0,
+    }
+    (info, res)
+}
+
+/// Run one live NVENC capability probe. Callers should run this only while idle.
+pub fn probe_once() -> ProbeResult needs { Sys } {
+    let (_, res) = probe_with_adapter()
+    res
+}
+
+pub fn ProbeResult.to_capabilities(p: ProbeResult) -> codec.Capabilities {
+    let video: Vec<codec.VideoCodec> = []
+    if p.h264 { video.push(.H264) }
+    if p.hevc || p.hevc10 { video.push(.Hevc) }
+    let zero_copy: Vec<frame.PixelFormat> = []
+    if p.h264 || p.hevc { zero_copy.push(.Nv12) }
+    if p.hevc10 { zero_copy.push(.P010) }
+    if p.bgra8 { zero_copy.push(.Bgra8) }
+    codec.Capabilities {
+        video, audio: [], engine: .H26x,
+        max_width: p.max_width, max_height: p.max_height, max_fps: 240,
+        max_sessions: if p.h264 || p.hevc || p.hevc10 { 32 } else { 0 },
+        ten_bit: p.hevc10, yuv422: false, yuv444: false, alpha: false,
+        b_frames: false, dynamic_bitrate: p.dynamic_bitrate, zero_copy,
+    }
+}
+
+/// Interpolate Rust's native Windows recording quality ladder (1..=100 -> QP 51..=14)
+/// so numeric qualities stay monotonic and agree with named presets:
+/// low=30->30, medium=50->26, high=70->22, very_high=85->18, incredible=100->14.
+pub fn recording_qp(quality: u32) -> u32 fails { codec.Error } {
+    if quality < 1 || quality > 100 { fail .InvalidConfig }
+    let knots: [(u32, u32); 6] = [(1, 51), (30, 30), (50, 26), (70, 22), (85, 18), (100, 14)]
+    for i in 0u64..5 {
+        let (low, worst) = knots[i]
+        let (high, best) = knots[i + 1]
+        if quality <= high {
+            let span = high - low
+            return worst - ((quality - low) * (worst - best) + span / 2) / span
+        }
+    }
+    14
+}
+
+pub fn owns(s: codec.VideoSession) -> bool needs { Scope } {
+    s.parts(Scope.issuer()).is_some()
+}
+
+pub fn session_key(s: codec.VideoSession) -> Option<(u32, u32)> needs { Scope } {
+    s.parts(Scope.issuer())
+}
+
+pub fn preset_of(s: codec.VideoSession) -> Option<u32> needs { Sys, Scope } {
+    let id = handle(s) ?? return .None
+    let p = Sys.info(id) & 0xffu32
+    if p >= 1 && p <= 7 { .Some(p) } else { .None }
+}
+
+pub fn qp_of(s: codec.VideoSession) -> Option<u32> needs { Sys, Scope } {
+    let id = handle(s) ?? return .None
+    let bits = Sys.info(id)
+    if (bits & (1u32 << 8)) != 0 { .Some((bits >> 16) & 0xffu32) } else { .None }
+}
+
+pub fn released_surface(s: codec.VideoSession) -> Option<frame.Token> needs { Sys, Scope } {
+    let bits = Sys.completed(handle(s) ?? std.u64.MAX)
+    if bits == 0 { return .None }
+    .Some(frame.Token.from_bits(bits))
+}
+
+pub fn wait_surface(s: codec.VideoSession, ms: u32) -> bool needs { Sys, Scope } {
+    Sys.wait(handle(s) ?? std.u64.MAX, ms)
+}
+
+pub fn last_status(s: codec.VideoSession) -> i32 needs { Sys, Scope } {
+    Sys.status(handle(s) ?? std.u64.MAX)
+}
+
+pub fn packet_len(token: frame.Token) -> u64 needs { Sys } {
+    let empty: Vec<u8> = []
+    Sys.read(token.bits(), mut empty)
+}
+
+pub fn read_packet(token: frame.Token, mut dst: [u8]) -> u64 needs { Sys } {
+    if dst.len() == 0 { return 0 }
+    Sys.read(token.bits(), mut dst)
+}
+
+pub fn release_packet(token: frame.Token) needs { Sys } { Sys.release(token.bits()) }
+
+priv fn cstr_text(buf: [u8]) -> str {
+    let end = 0u64
+    while end < buf.len() && buf[end] != 0 { end += 1 }
+    std.text.from_utf8_slice(buf[0..end]) ?? "NVENC error"
+}
+
+priv fn rbsp_bit(rbsp: [u8], pos: u64) -> Option<u8> {
+    let byte = pos / 8
+    if byte >= rbsp.len() { return .None }
+    let shift = 7u64 - (pos % 8)
+    .Some((rbsp[byte] >> shift.to_u8()) & 1u8)
+}
+
+priv fn skip_ue(rbsp: [u8], mut pos: u64) -> bool {
+    let zeros = 0u64
+    loop {
+        let .Some(b) = rbsp_bit(rbsp, pos) else { return false }
+        pos += 1
+        if b == 1 { break }
+        zeros += 1
+        if zeros > 31 { return false }
+    }
+    if pos + zeros > rbsp.len() * 8 { return false }
+    pos += zeros
+    true
+}
+
+/// Read H.264 PPS `entropy_coding_mode_flag` (true = CABAC, false = CAVLC).
+priv fn pps_is_cabac(nal: [u8]) -> Option<bool> {
+    if nal.len() < 2 { return .None }
+    let rbsp: Vec<u8> = []
+    let zeros = 0u32
+    for i in 1u64..nal.len() {
+        let b = nal[i]
+        if zeros >= 2 && b == 3 {
+            zeros = 0
+            continue
+        }
+        rbsp.push(b)
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+        if rbsp.len() >= 16 { break }
+    }
+    let pos = 0u64
+    if !skip_ue(rbsp, mut pos) || !skip_ue(rbsp, mut pos) { return .None }
+    let .Some(flag) = rbsp_bit(rbsp, pos) else { return .None }
+    .Some(flag == 1)
+}
+
+priv fn avc_header(data: [u8], constrained_baseline: bool) -> Vec<u8> fails { h264.Error } {
+    let it = h264.annexb(data)
+    let sps: Vec<u8> = []
+    let pps: Vec<u8> = []
+    while it.next()? is .Some(nal) {
+        let h = h264.Header.parse(nal)?
+        if h.kind == .Sps {
+            if constrained_baseline {
+                if nal.len() < 3 || nal[1] != 66 || (nal[2] & 0x40) == 0 { fail .Malformed }
+            }
+            sps = nal.to_vec()
+        } else if h.kind == .Pps {
+            if constrained_baseline {
+                let .Some(cabac) = pps_is_cabac(nal) else { fail .Malformed }
+                if cabac { fail .Malformed }
+            }
+            pps = nal.to_vec()
+        }
+    }
+    h264.Avcc.from_parameter_sets(move sps, move pps)?.build()?
+}
+
+priv fn check_hevc_profile(space: u32, profile: u32, chroma: u32, luma_bits: u32, chroma_bits: u32, depth: u8)
+    fails { hevc.Error } {
+    let want = depth.to_u32()
+    if (want != 8 && want != 10) || space != 0 || chroma != 1 ||
+       luma_bits != want || chroma_bits != want ||
+       (profile != 1 && profile != 2) || (profile == 1 && want != 8) {
+        fail .Malformed
+    }
+}
+
+priv fn push_unique_nal(mut list: Vec<Vec<u8>>, nal: [u8]) {
+    let owned = nal.to_vec()
+    if !list.contains(owned) { list.push(move owned) }
+}
+
+priv fn hevc_header(data: [u8], depth: u8) -> Vec<u8> fails { hevc.Error } {
+    let it = hevc.annexb(data)
+    let vps: Vec<Vec<u8>> = []
+    let sps: Vec<Vec<u8>> = []
+    let pps: Vec<Vec<u8>> = []
+    while it.next()? is .Some(nal) {
+        let h = hevc.Header.parse(nal)?
+        if h.nal_unit_type == 32 { push_unique_nal(mut vps, nal) }
+        else if h.nal_unit_type == 33 { push_unique_nal(mut sps, nal) }
+        else if h.nal_unit_type == 34 { push_unique_nal(mut pps, nal) }
+    }
+    if vps.is_empty() || sps.is_empty() || pps.is_empty() { fail .Malformed }
+    let parsed = hevc.Sps.parse(sps[0])?
+    for u in sps {
+        let s = hevc.Sps.parse(u)?
+        check_hevc_profile(s.general_profile_space, s.profile_idc,
+            s.chroma_format_idc, s.bit_depth_luma, s.bit_depth_chroma, depth)?
+    }
+    let arrays: Vec<hevc.NalArray> = [
+        hevc.NalArray { kind: 32, units: move vps },
+        hevc.NalArray { kind: 33, units: move sps },
+        hevc.NalArray { kind: 34, units: move pps },
+    ]
+    hevc.Hvcc.from_sps(parsed, move arrays)?.build()?
+}
+
+priv fn convert(p: Output, data: [u8]) -> Vec<u8> fails { codec.Error } {
+    if p.codec == 1 {
+        if p.kind == 3 { return avc_header(data, false) catch { _ => fail .Fault } }
+        return h264.annexb_to_avcc(data, h264.Options { strip_aud: true, filter_param_sets: true }) catch { _ => fail .Fault }
+    }
+    if p.kind == 3 {
+        let depth = if p.bit_depth == 10 { 10u8 } else { 8u8 }
+        return hevc_header(data, depth) catch { _ => fail .Fault }
+    }
+    hevc.annexb_to_hvcc(data, hevc.Options { strip_aud: true, filter_param_sets: true }) catch { _ => fail .Fault }
+}
+
+priv fn receive(id: u64) -> Option<frame.PacketDesc> needs { Sys } fails { codec.Error } {
+    let p = Output {}
+    let rc = Sys.poll(id, mut p)
+    if rc != 1 { check(rc)?; return .None }
+    let raw = Vec.filled(p.length, 0u8)
+    if Sys.read(p.token, mut raw) != p.length { Sys.release(p.token); fail .Fault }
+    let bytes = convert(p, raw) catch { e => { Sys.release(p.token); fail e } }
+    if !Sys.replace(p.token, bytes) { Sys.release(p.token); fail .Fault }
+    let kind: frame.PacketDesc.Kind = match p.kind { 0 => .Key, 1 => .Inter, _ => .Config }
+    .Some(frame.PacketDesc { token: frame.Token.from_bits(p.token), len: bytes.len(),
+        pts: p.pts, dts: p.dts, duration: p.duration, epoch: p.epoch, kind, track: p.track })
+}
+
+priv fn bad_open(error: codec.Error, detail: str) -> OpenError {
+    OpenError { error, status: 0, transient: false, retained: false, device_removed: false, detail: detail.clone() }
+}
+
+priv fn build_settings(c: codec.VideoConfig, preset: u32) -> Result<(Settings, bool, u8), OpenError> {
+    if (try c.validate()).is_err() { return .Err(bad_open(.InvalidConfig, "invalid video configuration")) }
+    if preset < 1 || preset > 7 { return .Err(bad_open(.InvalidConfig, "video.preset: NVENC valid presets are P1..=P7 (1..=7)")) }
+    let codec_id = match c.codec {
+        .H264 => 0u32,
+        .Hevc => 1u32,
+        _ => return .Err(bad_open(.Disabled, "encoder.codec: NVENC supports h264 and hevc")),
+    }
+    if c.width > 8192 || c.height > 8192 || ((c.width | c.height) & 1u32) != 0 {
+        return .Err(bad_open(.InvalidConfig, "video.size: 4:2:0 requires positive even width and height up to 8192"))
+    }
+    let num = c.rate.num()
+    let den = c.rate.den()
+    if num == 0 || den == 0 || num > 0xffff_ffff || den > 0xffff_ffff || num < den || num > den.saturating_mul(240) {
+        return .Err(bad_open(.InvalidConfig, "video.fps: valid range is 1..=240"))
+    }
+    if c.b_frames != 0 || c.color != frame.ColorInfo.bt709() {
+        return .Err(bad_open(.InvalidConfig, "NVENC requires zero B-frames and limited-range BT.709"))
+    }
+    let (input_format, depth) = match c.format {
+        .Bgra8 => (0u32, 8u8),
+        .Nv12 => (2u32, 8u8),
+        .P010 => {
+            if codec_id != 1 { return .Err(bad_open(.InvalidConfig, "video.input: P010 requires HEVC Main10")) }
+            (3u32, 10u8)
+        },
+        _ => return .Err(bad_open(.InvalidConfig, "video.input: unsupported pixel format for NVENC")),
+    }
+    let profile = if codec_id == 0 {
+        if c.profile == 0 || c.profile == 100 { 0u32 }
+        else if c.profile == 66 { 1u32 }
+        else { return .Err(bad_open(.InvalidConfig, "video.profile: NVENC H.264 supports high (100) or constrained_baseline (66)")) }
+    } else {
+        let want = if depth == 10 { 2u32 } else { 1u32 }
+        if c.profile != 0 && c.profile != want {
+            return .Err(bad_open(.InvalidConfig, "video.profile: HEVC profile does not match bit depth"))
+        }
+        0u32
+    }
+    let no_qp = 0xffff_ffffu32
+    let (bps, peak_bps, cbr, qi, qp, qb) = match c.control {
+        .Cbr { kbps } => {
+            if kbps == 0 || kbps > 4_294_967 { return .Err(bad_open(.InvalidConfig, "video.bitrate_kbps: out of 32-bit bps range")) }
+            (kbps * 1000, kbps * 1000, 1u32, no_qp, no_qp, no_qp)
+        },
+        .Vbr { target_kbps, max_kbps } => {
+            if target_kbps == 0 || target_kbps > 4_294_967 || max_kbps > 4_294_967 || target_kbps > max_kbps {
+                return .Err(bad_open(.InvalidConfig, "video.bitrate_kbps: out of 32-bit bps range"))
+            }
+            (target_kbps * 1000, max_kbps * 1000, 0u32, no_qp, no_qp, no_qp)
+        },
+        .Quality { q } => {
+            let mapped = recording_qp(q.to_u32()) catch { _ =>
+                return .Err(bad_open(.InvalidConfig, "encoder.quality: valid numeric range is 1..=100"))
+            }
+            (0u32, 0u32, 0u32, mapped, mapped, mapped)
+        },
+        .Cqp { qp_i, qp_p, qp_b } => {
+            if qp_i > 51 || qp_p > 51 || qp_b > 51 {
+                return .Err(bad_open(.InvalidConfig, "video.quantizer: NVENC valid range is 0..=51"))
+            }
+            (0u32, 0u32, 0u32, qp_i.to_u32(), qp_p.to_u32(), qp_b.to_u32())
+        },
+        _ => return .Err(bad_open(.InvalidConfig, "encoder.rate_control: NVENC supports quality, cqp, cbr or vbr")),
+    }
+    let s = Settings {
+        width: c.width, height: c.height, num: num.to_u32(), den: den.to_u32(),
+        bitrate: bps, max_bitrate: peak_bps, constant_bitrate: cbr, keyframe_interval: c.keyint,
+        codec: codec_id, input_depth: depth.to_u32(), output_depth: depth.to_u32(),
+        qp_i: qi, qp_p: qp, qp_b: qb, input_format, preset, profile,
+    }
+    .Ok((s, codec_id == 0 && profile == 1, depth))
+}
+
+/// Open a direct NVENC session at explicit preset P1..=P7 (single-pass
+/// low-latency tuning, spatial AQ8, no B-frames/lookahead/temporal AQ).
+/// Validates the emitted SPS/PPS/VPS (including Constrained Baseline and HEVC
+/// bit depth) before returning.
+pub fn open_detailed(c: codec.VideoConfig, preset: u32) -> Result<codec.VideoSession, OpenError>
+    needs { Sys, Scope } {
+    let (cfg, baseline, depth) = match build_settings(c, preset) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    let id = 0u64
+    let status = 0i32
+    let flags = 0u32
+    let err_buf = [0u8; 512]
+    let rc = Sys.open(cfg, mut id, mut status, mut flags, mut err_buf)
+    if rc != 0 {
+        let detail = cstr_text(err_buf)
+        let lower = std.text.ascii_lower_str(detail)
+        let device_removed = (flags & 4u32) != 0 || status == 5 ||
+            lower.contains("0x887a0005") || lower.contains("0x887a0006") || lower.contains("0x887a0007")
+        let transient = (flags & 1u32) != 0 || is_transient_status(status) || device_removed ||
+            lower.contains("out of memory") || lower.contains("0x8007000e")
+        return .Err(OpenError {
+            error: map_rc(rc), status, transient, retained: (flags & 2u32) != 0, device_removed,
+            detail: "encoder.nvenc: $detail",
+        })
+    }
+    let empty: Vec<u8> = []
+    let hlen = Sys.headers(id, mut empty)
+    if hlen == 0 || hlen > 4096 {
+        let before = Sys.sessions()
+        Sys.close(id)
+        return .Err(OpenError {
+            error: .Fault, status: 0, transient: false, retained: Sys.sessions() >= before && before > 0, device_removed: false,
+            detail: "encoder.nvenc: invalid decoder configuration size",
+        })
+    }
+    let hdr = Vec.filled(hlen, 0u8)
+    let valid = Sys.headers(id, mut hdr) == hlen && (if c.codec == .H264 {
+        (try avc_header(hdr, baseline)).is_ok()
+    } else {
+        (try hevc_header(hdr, depth)).is_ok()
+    })
+    if !valid {
+        let before = Sys.sessions()
+        Sys.close(id)
+        let msg = if baseline {
+            "video.profile: constrained_baseline was requested, but NVENC did not emit profile_idc 66 with constraint_set1 and CAVLC"
+        } else {
+            "encoder.nvenc: invalid or mismatched decoder configuration"
+        }
+        return .Err(OpenError {
+            error: .Fault, status: 0, transient: false, retained: Sys.sessions() >= before && before > 0, device_removed: false,
+            detail: msg,
+        })
+    }
+    .Ok(codec.VideoSession.mint(Scope.issuer(), (id & 0xffff_ffff).to_u32(), (id >> 32).to_u32()))
+}
+
+pub fn open_with_preset(c: codec.VideoConfig, preset: u32) -> codec.VideoSession
+    needs { Sys, Scope } fails { codec.Error } {
+    match open_detailed(c, preset) {
+        .Ok(s) => move s,
+        .Err(e) => fail e.error,
+    }
+}
+
+priv fn expected_format(info: u32) -> frame.PixelFormat {
+    match (info >> 24) & 0x0fu32 {
+        0 => .Bgra8,
+        3 => .P010,
+        _ => .Nv12,
+    }
+}
+
+pub layer Encoder: codec.VideoEncoder needs { Sys, Scope } {
+    fn capabilities() -> codec.Capabilities fails { codec.Error } {
+        let p = probe_once()
+        let caps = p.to_capabilities()
+        if caps.video.is_empty() { fail .Disabled }
+        caps
+    }
+    fn open(c: codec.VideoConfig) -> codec.VideoSession fails { codec.Error } {
+        let preset = match c.preset { .Speed => 1u32, .Balanced => 5u32, .Quality => 5u32 }
+        open_with_preset(c, preset)?
+    }
+    fn submit(mut s: codec.VideoSession, surface: frame.SurfaceDesc, options: codec.SubmitOptions) fails { codec.Error } {
+        let id = handle(s)?
+        let want = expected_format(Sys.info(id))
+        if surface.format != want || surface.color != frame.ColorInfo.bt709() { fail .InvalidConfig }
+        check(Sys.submit(id, surface.token.bits(), surface.pts, surface.duration,
+                         surface.epoch, options.track, options.force_keyframe || surface.flags.discontinuity))?
+    }
+    fn poll(mut s: codec.VideoSession) -> Option<frame.PacketDesc> fails { codec.Error } {
+        receive(handle(s)?)?
+    }
+    fn release_packet(token: frame.Token) { Sys.release(token.bits()) }
+    fn request_keyframe(mut s: codec.VideoSession) fails { codec.Error } {
+        check(Sys.control(handle(s)?, 0, 0))?
+    }
+    fn set_bitrate(mut s: codec.VideoSession, kbps: u32) fails { codec.Error } {
+        check(Sys.control(handle(s)?, 1, kbps))?
+    }
+    fn set_gpu_load_hint(mut s: codec.VideoSession, hint: codec.GpuLoadHint) fails { codec.Error } {
+        check(Sys.control(handle(s)?, 2, if hint == .Constrained { 1u32 } else { 0u32 }))?
+    }
+    fn flush(mut s: codec.VideoSession) fails { codec.Error } {
+        check(Sys.control(handle(s)?, 3, 0))?
+    }
+    fn close(move s: codec.VideoSession) {
+        match s.into_parts(Scope.issuer()) {
+            .Ok((slot, gen)) => Sys.close((gen.to_u64() << 32) | slot.to_u64()),
+            .Err(foreign) => foreign.abandon(),
+        }
+    }
+}
+
+test "recording_qp matches Rust knot ladder, monotonicity and bounds" {
+    assert (try recording_qp(0)) is .Err(.InvalidConfig)
+    assert (try recording_qp(101)) is .Err(.InvalidConfig)
+    assert recording_qp(1)? == 51
+    assert recording_qp(30)? == 30
+    assert recording_qp(50)? == 26
+    assert recording_qp(70)? == 22
+    assert recording_qp(85)? == 18
+    assert recording_qp(100)? == 14
+    // Midpoint rounding: (40-30)*4 + 10 = 50, /20 = 2 => 30-2 = 28.
+    assert recording_qp(40)? == 28
+    assert recording_qp(60)? == 24
+    let prev = 52u32
+    for q in 1u32..101 {
+        let qp = recording_qp(q)?
+        assert qp <= prev && qp >= 14 && qp <= 51
+        prev = qp
+    }
+    assert format_adapter_key(0x10de, 0x2f04, 0x1234abcd, 0xa1, 0x00200000000f1234) ==
+        "10de:2f04:1234abcd:a1:00200000000f1234"
+    assert is_transient_status(5) && is_transient_status(10) && is_transient_status(13)
+    assert is_transient_status(18) && is_transient_status(21) && !is_transient_status(8)
+    assert needs_restart(3) && needs_restart(4) && needs_restart(5) && needs_restart(20) && !needs_restart(0)
+}
+
+test "PPS CABAC check and Constrained Baseline SPS validation" {
+    // NAL header 0x68 (PPS), pps_id=0 (1), sps_id=0 (1), entropy=0 (0) => 0b1100_0000 = 0xc0.
+    assert pps_is_cabac([0x68u8, 0xc0u8]) == .Some(false)
+    // pps_id=0 (1), sps_id=0 (1), entropy=1 (1) => 0b1110_0000 = 0xe0.
+    assert pps_is_cabac([0x68u8, 0xe0u8]) == .Some(true)
+    assert pps_is_cabac([0x68u8]).is_none()
+    // Complete 16x16 Annex B SPS (Baseline 66 / High 100) + CAVLC vs CABAC PPS.
+    let cb_ok: [u8; 16] = [0, 0, 0, 1, 0x67, 66, 0x40, 0x1e, 0xfb, 0xc8, 0, 0, 0, 1, 0x68, 0xc0]
+    let cb_cabac: [u8; 16] = [0, 0, 0, 1, 0x67, 66, 0x40, 0x1e, 0xfb, 0xc8, 0, 0, 0, 1, 0x68, 0xe0]
+    let cb_noflag: [u8; 16] = [0, 0, 0, 1, 0x67, 66, 0x00, 0x1e, 0xfb, 0xc8, 0, 0, 0, 1, 0x68, 0xc0]
+    let high_sps: [u8; 17] = [0, 0, 0, 1, 0x67, 100, 0x00, 0x1e, 0xac, 0xf7, 0x90, 0, 0, 0, 1, 0x68, 0xc0]
+    assert (try avc_header(cb_ok, true)).is_ok()
+    assert (try avc_header(cb_cabac, true)).is_err()
+    assert (try avc_header(cb_noflag, true)).is_err()
+    assert (try avc_header(high_sps, true)).is_err()
+    assert (try avc_header(high_sps, false)).is_ok()
+}
+
+priv fn expect_open_err(c: codec.VideoConfig, preset: u32, want: codec.Error) -> bool
+    needs { Sys, Scope, codec.VideoEncoder } {
+    match open_detailed(c, preset) {
+        .Ok(s) => { codec.VideoEncoder.close(move s); false },
+        .Err(e) => e.error == want,
+    }
+}
+
+test "discovery and invalid configs are safe without NVIDIA driver" {
+    provide { Sys, Live } {
+        assert active_sessions() == 0
+        let rate = mediatime.Rate.new(60, 1)?
+        let odd = codec.VideoConfig.h264(641, 360, rate)
+        assert expect_open_err(odd, 5, .InvalidConfig)
+        let ok_cfg = codec.VideoConfig.h264(640, 360, rate)
+        assert expect_open_err(ok_cfg, 0, .InvalidConfig)
+        assert expect_open_err(ok_cfg, 8, .InvalidConfig)
+        let bad_fps = codec.VideoConfig.h264(640, 360, mediatime.Rate.new(241, 1)?)
+        assert expect_open_err(bad_fps, 5, .InvalidConfig)
+        let bad_p010 = ok_cfg.clone()
+        bad_p010.format = .P010
+        assert expect_open_err(bad_p010, 5, .InvalidConfig)
+        let av1_cfg = ok_cfg.clone()
+        av1_cfg.codec = .Av1
+        assert expect_open_err(av1_cfg, 5, .Disabled)
+        let bad_q = ok_cfg.clone()
+        bad_q.control = .Quality { q: 0 }
+        assert expect_open_err(bad_q, 5, .InvalidConfig)
+        if !has_driver() {
+            assert adapter_info().is_none()
+            let p = probe_once()
+            assert !p.h264 && !p.hevc && !p.hevc10 && !p.transient
+            assert (try codec.VideoEncoder.capabilities()) is .Err(.Disabled)
+            assert expect_open_err(ok_cfg, 5, .Disabled)
+            assert active_sessions() == 0
+        }
+    }
+}
