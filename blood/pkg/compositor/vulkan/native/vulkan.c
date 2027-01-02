@@ -111,7 +111,8 @@ _Static_assert(sizeof(Draw) == 124 && sizeof(Draw) <= 128 && sizeof(Pack) == 52 
     F(CreateImage) F(DestroyImage) F(GetImageMemoryRequirements) F(BindImageMemory) \
     F(CreateImageView) F(DestroyImageView) F(CreateSampler) F(DestroySampler) \
     F(CreateBuffer) F(DestroyBuffer) F(GetBufferMemoryRequirements) F(BindBufferMemory) \
-    F(AllocateMemory) F(FreeMemory) F(MapMemory) F(UnmapMemory) F(CreateShaderModule) F(DestroyShaderModule) \
+    F(AllocateMemory) F(FreeMemory) F(MapMemory) F(UnmapMemory) F(InvalidateMappedMemoryRanges) \
+    F(CreateShaderModule) F(DestroyShaderModule) \
     F(CreatePipelineCache) F(DestroyPipelineCache) F(GetPipelineCacheData) F(CreatePipelineLayout) \
     F(DestroyPipelineLayout) F(CreateGraphicsPipelines) F(CreateComputePipelines) F(DestroyPipeline) \
     F(CreateDescriptorSetLayout) F(DestroyDescriptorSetLayout) F(CreateDescriptorPool) \
@@ -154,6 +155,7 @@ typedef struct {
     VkDeviceMemory memory;
     VkDeviceSize size;
     void *host;
+    bool noncoherent;
 } Buffer;
 
 typedef struct {
@@ -624,7 +626,10 @@ static void buffer_drop(Engine *e, Buffer *b) {
  * importer must use identical buffer creation parameters, allocation size
  * and memory type. Both choose the first compatible device-local type.
  * PRIME instead supplies its own memory-type mask via fd properties. */
-static int buffer_make(Engine *e, Buffer *b, uint64_t size, VkExternalMemoryHandleTypeFlagBits type, int fd, bool host) {
+enum { MEM_GPU, MEM_HOST, MEM_READBACK };
+
+static int buffer_make(Engine *e, Buffer *b, uint64_t size, VkExternalMemoryHandleTypeFlagBits type, int fd, unsigned mode) {
+    bool host = mode != MEM_GPU;
     if (!size || size > e->props.limits.maxStorageBufferRange) return FORMAT;
     VkExternalMemoryBufferCreateInfo external = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
         .handleTypes = type };
@@ -643,6 +648,13 @@ static int buffer_make(Engine *e, Buffer *b, uint64_t size, VkExternalMemoryHand
     VkMemoryPropertyFlags flags = !host ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT :
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     uint32_t index = memory_type(e, mask, host ? flags | VK_MEMORY_PROPERTY_HOST_CACHED_BIT : flags);
+    /* Non-LLC Intel iGPUs on i915 (MTL/ARL) expose cached memory only without
+     * HOST_COHERENT; prefer it for output readback over write-combining reads. */
+    bool noncoherent = false;
+    if (mode == MEM_READBACK && index == UINT32_MAX) {
+        index = memory_type(e, mask, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        noncoherent = index != UINT32_MAX;
+    }
     if (host && index == UINT32_MAX) index = memory_type(e, mask, flags);
     if (index == UINT32_MAX && type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT)
         index = memory_type(e, mask, 0);
@@ -666,6 +678,7 @@ static int buffer_make(Engine *e, Buffer *b, uint64_t size, VkExternalMemoryHand
         return FAULT;
     }
     b->size = alloc.allocationSize;
+    b->noncoherent = noncoherent;
     if (vkBindBufferMemory(e->device, b->buffer, b->memory, 0)) return FAULT;
     if (host && vkMapMemory(e->device, b->memory, 0, VK_WHOLE_SIZE, 0, &b->host)) return FAULT;
     return 0;
@@ -736,7 +749,7 @@ static int export_surface(Engine *e, uint64_t token, uint32_t w, uint32_t h, uin
     uint32_t planes = format >= NV12 ? 2 : 1;
     uint64_t bytes = (uint64_t)pitch * (h + (planes == 2 ? h / 2 : 0));
     Buffer b = {0};
-    int rc = buffer_make(e, &b, (bytes + 65535) & ~UINT64_C(65535), type, -1, false);
+    int rc = buffer_make(e, &b, (bytes + 65535) & ~UINT64_C(65535), type, -1, MEM_GPU);
     if (!rc) {
         VkMemoryGetFdInfoKHR query = { .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
             .memory = b.memory, .handleType = type };
@@ -780,7 +793,16 @@ static Buffer *transfer_buffer(Surface *s, unsigned i) {
 /* Registry-created slots are already mapped. Imported memfds may be
  * unsealed: use positioned I/O so a producer truncating one cannot SIGBUS
  * the renderer. Only active pixel bytes, never padding, cross this boundary. */
-static int transfer_rows(Surface *s) {
+static int transfer_rows(Engine *e, Surface *s) {
+    if (s->output) {
+        for (unsigned j = 0; j < 2 && s->planes[j].buffer; ++j) {
+            Buffer *tb = s->staging[j].buffer ? &s->staging[j] : &s->planes[j];
+            if (!tb->noncoherent) continue;
+            VkMappedMemoryRange range = { .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+                .memory = tb->memory, .offset = 0, .size = VK_WHOLE_SIZE };
+            if (vkInvalidateMappedMemoryRanges(e->device, 1, &range)) return FAULT;
+        }
+    }
     const BloodDmaSurface *v = s->lease;
     const BloodDmaImport *im = &v->image;
     uint32_t row = im->width * (im->fourcc == BLOOD_DRM_NV12 ? 1 : im->fourcc == BLOOD_DRM_P010 ? 2 :
@@ -933,24 +955,25 @@ static int acquire(Engine *e, Frame *f, uint64_t token, uint32_t w, uint32_t h, 
         int rc;
         if (memfd) {
             bool discrete = e->props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
-            rc = buffer_make(e, &s->planes[i], v->sizes[i], 0, -1, !discrete);
-            if (!rc && discrete) rc = buffer_make(e, &s->staging[i], v->sizes[i], 0, -1, true);
+            unsigned host_mode = output ? MEM_READBACK : MEM_HOST;
+            rc = buffer_make(e, &s->planes[i], v->sizes[i], 0, -1, discrete ? MEM_GPU : host_mode);
+            if (!rc && discrete) rc = buffer_make(e, &s->staging[i], v->sizes[i], 0, -1, host_mode);
         } else {
             if (p.opaque_size ? !e->stats.opaque : !e->stats.dma) return FORMAT;
             rc = buffer_make(e, &s->planes[i], v->sizes[i], p.opaque_size ?
-                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, p.fd, false);
+                VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT : VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, p.fd, MEM_GPU);
         }
         if (rc) return rc;
     }
     *out = s;
-    return s->software && !output ? transfer_rows(s) : 0;
+    return s->software && !output ? transfer_rows(e, s) : 0;
 }
 
 static int release_surfaces(Engine *e, Frame *f, bool publish) {
     int rc = 0;
     for (unsigned i = 0; i < f->count; ++i) {
         Surface *s = &f->surfaces[i];
-        if (publish && s->output && s->software && transfer_rows(s)) rc = FAULT;
+        if (publish && s->output && s->software && transfer_rows(e, s)) rc = FAULT;
         if (s->owned) --s->owned->users;
         else if (s->cached) {
             --s->cached->users;
@@ -1132,7 +1155,7 @@ static int open_page(Engine *e, Frame *f, DrawPage **link) {
             .maxSets = PAGE_DRAWS + OUTPUTS, .poolSizeCount = 2, .pPoolSizes = sizes };
         *link = calloc(1, sizeof(DrawPage));
         if (!*link) return FAULT;
-        if (buffer_make(e, &(*link)->effects, PAGE_DRAWS * sizeof(LayerEffects), 0, -1, true) ||
+        if (buffer_make(e, &(*link)->effects, PAGE_DRAWS * sizeof(LayerEffects), 0, -1, MEM_HOST) ||
             vkCreateDescriptorPool(e->device, &info, NULL, &(*link)->pool)) {
             free_pages(e, link);
             return FAULT;
@@ -1150,7 +1173,7 @@ static int init_frames(Engine *e) {
     if (vkCreateCommandPool(e->device, &commands, NULL, &e->commands)) return FAULT;
     VkSamplerCreateInfo sampler = { .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
     if (vkCreateSampler(e->device, &sampler, NULL, &e->sampler)) return FAULT;
-    if (buffer_make(e, &e->dummy, 4, 0, -1, true)) return FAULT;
+    if (buffer_make(e, &e->dummy, 4, 0, -1, MEM_HOST)) return FAULT;
     memset(e->dummy.host, 0, 4);
     VkCommandBufferAllocateInfo cmd = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = e->commands, .commandBufferCount = 1, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY };
