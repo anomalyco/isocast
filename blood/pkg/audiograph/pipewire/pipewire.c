@@ -82,7 +82,7 @@ bool blood_pw_realtime(uint32_t period, uint32_t computation, uint32_t constrain
     return p.sched_priority >= 0 && !pthread_setschedparam(pthread_self(), policy, &p);
 }
 
-typedef struct { int64_t pts; float pcm[2*Q]; } Block;
+typedef struct { int64_t pts; uint64_t gen; float pcm[2*Q]; } Block;
 typedef struct {
     _Atomic uint32_t head, tail;
     Block cells[DEPTH];
@@ -104,8 +104,16 @@ static bool pop(Ring *r, Block *b) {
     return true;
 }
 
+static void drop_older(Ring *r, uint64_t fg) {
+    uint32_t start = atomic_load_explicit(&r->head, memory_order_relaxed);
+    uint32_t tail = atomic_load_explicit(&r->tail, memory_order_acquire);
+    uint32_t n = start;
+    while (n != tail && r->cells[n % DEPTH].gen < fg) ++n;
+    if (n != start) atomic_store_explicit(&r->head, n, memory_order_release);
+}
+
 typedef struct {
-    uint32_t channels, rate, transport, input, preferred, hfp;
+    uint32_t channels, rate, transport, input, preferred, hfp, blocked;
     char uid[512], name[512], model[256], manufacturer[256];
 } Device;
 
@@ -123,6 +131,8 @@ typedef struct {
  * identify our own monitoring even when PIDs are absent or namespaced. */
 static pthread_once_t instance_once = PTHREAD_ONCE_INIT;
 static char instance_tag[96];
+/* Number of open (or opening) local playback streams in this process. */
+static _Atomic uint32_t active_outputs;
 
 static void init_instance_tag(void) {
     struct timespec wall = {0}, mono = {0};
@@ -156,8 +166,8 @@ typedef struct Endpoint Endpoint;
 
 typedef struct {
     uint32_t id, client_id, pid, proxy_id, n_input_ports;
-    bool is_sink, is_virtual, informed, has_instance, own_instance, n_input_known, listening;
-    char name[256], serial[64], link_group[128], group[128];
+    bool is_sink, is_app, is_virtual, informed, has_instance, own_instance, n_input_known, listening;
+    char name[512], serial[64], link_group[128], group[128];
     struct pw_proxy *proxy;
     struct spa_hook hook;
     Endpoint *owner;
@@ -200,10 +210,9 @@ enum {
     DG_MAX_CLIENTS = 1024,
     DG_MAX_PORTS = 4096,
     DG_MAX_ROUTES = 4096,
+    DG_MAX_CAP_ROUTES = 64,
     DG_MAX_LINKS = 512,
     DG_MAX_RETIRED = 8192,
-    DG_WALK_VISITED = 128,
-    DG_WALK_STACK = 256,
     DG_LINK_WARN_AFTER = 5,
 };
 static const uint64_t DG_UNLINK_HOLD_NS = 500000000ULL; /* 500 ms bound (< 2 s read watchdog) */
@@ -213,11 +222,13 @@ typedef struct {
     DgClient **clients; size_t n_clients, cap_clients;
     DgPort *ports; size_t n_ports, cap_ports;
     DgRoute *routes; size_t n_routes, cap_routes;
+    DgRoute in_cap[DG_MAX_CAP_ROUTES]; size_t n_in_cap;
     DgOwnedLink **owned; size_t n_owned, cap_owned;
     DgLinkFail *fails; size_t n_fails, cap_fails;
     uint32_t *retired; size_t n_retired, cap_retired;
     struct spa_source *retry_timer;
-    bool in_reconcile, started, graph_ready, unsupported_sink, overflow, unlink_hold;
+    bool in_reconcile, started, graph_ready, unsupported_sink, overflow, in_cap_overflow, unlink_hold;
+    bool app_was_own, app_was_pending, pending_lost;
     int unlink_seq;
     uint64_t unlink_deadline_ns;
     uint32_t metadata_id;
@@ -232,7 +243,7 @@ struct Endpoint {
     struct pw_stream *stream;
     struct spa_hook core_hook, registry_hook, metadata_hook, stream_hook;
     bool started, synced, scan_done, streaming, paused, filtered_ready, metadata_listening;
-    bool want_ports, want_defaults, want_app_id, filtered_desktop;
+    bool want_ports, want_defaults, want_app_id, check_app_upstream, filtered_desktop, filtered_app, counted_output;
     DesktopGraph *dg;
     int seq;
     Device *rows;
@@ -244,13 +255,15 @@ struct Endpoint {
     size_t port_len, port_cap;
     size_t count, cap;
     char target[512];
+    char target_serial[64];
     const char *kind;
     uint32_t target_id;
+    uint8_t target_rank;
     bool input, stereo;
     uint32_t first, second, channels, target_channels;
     bool have_target_pos;
     uint32_t target_pos[SPA_AUDIO_MAX_CHANNELS];
-    _Atomic bool broken, dg_safe;
+    _Atomic bool broken, dg_safe, dg_pending;
     _Atomic uint32_t warnings;
     _Atomic uint64_t flush_gen;
     _Atomic uint64_t xruns, frames;
@@ -351,6 +364,7 @@ static void transfer(Endpoint *e, Plane left, Plane right, uint32_t n, int64_t p
                     bp = e->last_block_pts < INT64_MAX ? e->last_block_pts + 1 : INT64_MAX;
                 }
                 e->partial.pts = bp;
+                e->partial.gen = e->rt_flush_gen;
                 e->last_block_pts = bp;
                 e->have_block_pts = true;
             }
@@ -450,10 +464,12 @@ static void process(void *data) {
         batch[seen] = b;
     }
     if (!seen) { xrun(e); return; }
-    if (e->filtered_desktop) {
+    if (e->filtered_desktop || e->filtered_app) {
         uint64_t fg = atomic_load_explicit(&e->flush_gen, memory_order_acquire);
         if (fg != e->rt_flush_gen) { e->offset = 0; e->rt_flush_gen = fg; }
-        if (!atomic_load_explicit(&e->dg_safe, memory_order_acquire)) {
+        bool allow_capture = atomic_load_explicit(&e->dg_safe, memory_order_acquire) ||
+            (e->filtered_app && atomic_load_explicit(&e->dg_pending, memory_order_acquire));
+        if (!allow_capture) {
             e->offset = 0;
             for (unsigned i = 0; i < seen; ++i) {
                 if (pw.stream_queue_buffer(e->stream, batch[i]) < 0) xrun(e);
@@ -511,7 +527,7 @@ static void state(void *data, enum pw_stream_state old, enum pw_stream_state cur
         (current == PW_STREAM_STATE_UNCONNECTED && old != PW_STREAM_STATE_UNCONNECTED)) {
         signal_error(e);
     } else {
-        if (e->filtered_desktop && (e->streaming || e->paused)) dg_reconcile(e);
+        if ((e->filtered_desktop || e->filtered_app) && (e->streaming || e->paused)) dg_reconcile(e);
         pw.thread_loop_signal(e->loop, false);
     }
 }
@@ -519,7 +535,7 @@ static void state(void *data, enum pw_stream_state old, enum pw_stream_state cur
 static void core_error(void *data, uint32_t id, int seq, int res, const char *message) {
     (void)seq; (void)message;
     Endpoint *e = data;
-    if (e->filtered_desktop) {
+    if (e->filtered_desktop || e->want_app_id) {
         /* Benign removal race on vanished globals/proxies (matches Rust fatal_capture_error). */
         if (res == -ENOENT) return;
         if (id != PW_ID_CORE && dg_is_proxy(e->dg, id)) return;
@@ -533,7 +549,7 @@ static void done(void *data, uint32_t id, int seq) {
         e->synced = true;
         pw.thread_loop_signal(e->loop, false);
     }
-    if (id == PW_ID_CORE && e->filtered_desktop && e->dg && e->dg->unlink_hold && e->dg->unlink_seq == seq) {
+    if (id == PW_ID_CORE && (e->filtered_desktop || e->filtered_app) && e->dg && e->dg->unlink_hold && e->dg->unlink_seq == seq) {
         e->dg->unlink_hold = false;
         /* Drop any block pushed concurrently as dg_safe flipped to false. */
         atomic_fetch_add_explicit(&e->flush_gen, 1, memory_order_acq_rel);
@@ -762,10 +778,15 @@ static bool dg_is_proxy(const DesktopGraph *dg, uint32_t proxy_id) {
     return false;
 }
 
-static DgNode *dg_find_node(const DesktopGraph *dg, uint32_t id) {
+static size_t dg_find_node_idx(const DesktopGraph *dg, uint32_t id) {
     for (size_t i = 0; i < dg->n_nodes; ++i)
-        if (dg->nodes[i]->id == id) return dg->nodes[i];
-    return NULL;
+        if (dg->nodes[i]->id == id) return i;
+    return SIZE_MAX;
+}
+
+static DgNode *dg_find_node(const DesktopGraph *dg, uint32_t id) {
+    size_t i = dg_find_node_idx(dg, id);
+    return i == SIZE_MAX ? NULL : dg->nodes[i];
 }
 
 static DgClient *dg_find_client(const DesktopGraph *dg, uint32_t id) {
@@ -787,79 +808,168 @@ static bool dg_node_is_own(const DgNode *n, const DgClient *c, uint32_t self_pid
     return pid != 0 && pid == self_pid;
 }
 
-/* Full Node/Client identity check for app: enumeration and open (fail closed). */
-static bool dg_app_node_allowed(const DesktopGraph *dg, uint32_t node_id, uint32_t self_pid) {
-    if (!dg || dg->overflow) return false;
+enum { DG_APP_EXTERNAL = 0, DG_APP_OWN = 1, DG_APP_UNKNOWN = 2 };
+
+/* Direct Node/Client identity check for app: enumeration and open. Unrelated
+ * graph overflow does not reject a node whose own node and client are known. */
+static int dg_app_direct_status(const DesktopGraph *dg, uint32_t node_id, uint32_t self_pid) {
+    if (!dg) return DG_APP_UNKNOWN;
     const DgNode *n = dg_find_node(dg, node_id);
-    if (!n || !n->informed) return false;
+    if (!n || !n->informed) return DG_APP_UNKNOWN;
     const DgClient *c = (n->client_id != PW_ID_ANY) ? dg_find_client(dg, n->client_id) : NULL;
-    if (n->client_id != PW_ID_ANY && (!c || !c->informed)) return false;
-    return !dg_node_is_own(n, c, self_pid);
+    if (n->client_id != PW_ID_ANY && (!c || !c->informed)) return DG_APP_UNKNOWN;
+    return dg_node_is_own(n, c, self_pid) ? DG_APP_OWN : DG_APP_EXTERNAL;
 }
 
-static void dg_push_unique(uint32_t *stack, size_t *sp, const uint32_t *visited, size_t n_vis,
-                           uint32_t id, bool *pending) {
-    for (size_t i = 0; i < n_vis; ++i)
-        if (visited[i] == id) return;
-    for (size_t i = 0; i < *sp; ++i)
-        if (stack[i] == id) return;
-    if (*sp >= DG_WALK_STACK) { *pending = true; return; }
-    stack[(*sp)++] = id;
+static bool dg_app_direct_allowed(const DesktopGraph *dg, uint32_t node_id, uint32_t self_pid) {
+    return dg_app_direct_status(dg, node_id, self_pid) == DG_APP_EXTERNAL;
 }
 
-/* Walk routes AND paired loopback/filter-chain nodes (node.link-group and
- * virtual node.group) upstream from `start`. Missing nodes, uninformed nodes
- * or clients, registry overflow, and walk-bound truncation all return
- * `pending = true` (unknown, never external). */
-static void dg_upstream_ownership(const DesktopGraph *dg, uint32_t start, uint32_t self_pid,
-                                  bool *out_own, bool *out_pending) {
-    if (!dg || dg->overflow) { *out_own = false; *out_pending = true; return; }
-    uint32_t visited[DG_WALK_VISITED];
-    uint32_t stack[DG_WALK_STACK];
-    size_t n_vis = 0, sp = 0;
+static bool dg_node_is_leaf(const DgNode *n) {
+    return n && n->informed && n->n_input_known && n->n_input_ports == 0 &&
+           !n->link_group[0] && !(n->is_virtual && n->group[0]);
+}
+
+/* Explicit node.link-group takes precedence so independent filter chains that
+ * share a scheduling node.group are not conflated. Without node.link-group,
+ * fall back to virtual node.group only within the same client and process. */
+static bool dg_nodes_paired(const DgNode *n, const DgNode *m) {
+    if (n->link_group[0] || m->link_group[0]) {
+        return n->link_group[0] && m->link_group[0] && !strcmp(n->link_group, m->link_group);
+    }
+    if (!n->is_virtual || !m->is_virtual || !n->group[0] || strcmp(n->group, m->group)) {
+        return false;
+    }
+    if (n->client_id != m->client_id) return false;
+    if (n->pid && m->pid && n->pid != m->pid) return false;
+    return true;
+}
+
+/* Walk routes and paired loopback/filter-chain nodes upstream from `start`
+ * using indexed visited state sized to DG_MAX_NODES. Missing nodes, uninformed
+ * nodes/clients on the walked branch, and registry overflow return
+ * `pending = true`. When `strict_uninformed` is false, unrelated uninformed
+ * nodes that are neither linked into the branch nor paired with it are ignored. */
+static void dg_upstream_ownership_ex(const DesktopGraph *dg, uint32_t start, uint32_t self_pid,
+                                     bool strict_uninformed, bool *out_own, bool *out_pending) {
+    if (!dg || dg->overflow || dg->n_nodes > DG_MAX_NODES) {
+        *out_own = false; *out_pending = true; return;
+    }
+    size_t start_idx = dg_find_node_idx(dg, start);
+    if (start_idx == SIZE_MAX) {
+        *out_own = false; *out_pending = true; return;
+    }
+    uint8_t seen[DG_MAX_NODES] = {0};
+    uint16_t stack[DG_MAX_NODES];
+    size_t sp = 0;
     bool pending = false;
-    stack[sp++] = start;
+    seen[start_idx] = 1;
+    stack[sp++] = (uint16_t)start_idx;
     while (sp > 0) {
-        uint32_t id = stack[--sp];
-        bool seen = false;
-        for (size_t i = 0; i < n_vis; ++i) {
-            if (visited[i] == id) { seen = true; break; }
-        }
-        if (seen) continue;
-        if (n_vis >= DG_WALK_VISITED) { pending = true; continue; }
-        visited[n_vis++] = id;
-        const DgNode *n = dg_find_node(dg, id);
-        if (!n) {
+        const DgNode *n = dg->nodes[stack[--sp]];
+        const DgClient *c = (n->client_id != PW_ID_ANY) ? dg_find_client(dg, n->client_id) : NULL;
+        if (!n->informed || (n->client_id != PW_ID_ANY && (!c || !c->informed))) {
             pending = true;
-        } else {
-            const DgClient *c = (n->client_id != PW_ID_ANY) ? dg_find_client(dg, n->client_id) : NULL;
-            if (!n->informed || (n->client_id != PW_ID_ANY && (!c || !c->informed))) {
-                pending = true;
-            } else if (dg_node_is_own(n, c, self_pid)) {
-                *out_own = true;
-                *out_pending = false;
-                return;
-            }
-            /* Follow split loopback/filter-chain/remap-sink halves. */
-            if (n->informed && (n->link_group[0] || (n->is_virtual && n->group[0]))) {
-                for (size_t i = 0; i < dg->n_nodes; ++i) {
-                    const DgNode *m = dg->nodes[i];
-                    if (m->id == n->id) continue;
-                    if (!m->informed) { pending = true; continue; }
-                    bool same_lg = n->link_group[0] && !strcmp(m->link_group, n->link_group);
-                    bool same_vg = n->is_virtual && n->group[0] && m->is_virtual && !strcmp(m->group, n->group);
-                    if (same_lg || same_vg) {
-                        dg_push_unique(stack, &sp, visited, n_vis, m->id, &pending);
-                    }
+        } else if (dg_node_is_own(n, c, self_pid)) {
+            *out_own = true;
+            *out_pending = false;
+            return;
+        }
+        if (n->informed && (n->link_group[0] || (n->is_virtual && n->group[0]))) {
+            for (size_t i = 0; i < dg->n_nodes; ++i) {
+                if (seen[i]) continue;
+                const DgNode *m = dg->nodes[i];
+                if (!m->informed && !dg_nodes_paired(n, m)) {
+                    if (strict_uninformed) pending = true;
+                    continue;
+                }
+                if (dg_nodes_paired(n, m)) {
+                    seen[i] = 1;
+                    stack[sp++] = (uint16_t)i;
                 }
             }
         }
         for (size_t i = 0; i < dg->n_routes; ++i) {
-            if (dg->routes[i].in_node != id) continue;
-            dg_push_unique(stack, &sp, visited, n_vis, dg->routes[i].out_node, &pending);
+            if (dg->routes[i].in_node != n->id) continue;
+            size_t idx = dg_find_node_idx(dg, dg->routes[i].out_node);
+            if (idx == SIZE_MAX) {
+                pending = true;
+            } else if (!seen[idx]) {
+                seen[idx] = 1;
+                stack[sp++] = (uint16_t)idx;
+            }
         }
     }
     *out_own = false;
+    *out_pending = pending;
+}
+
+static void dg_upstream_ownership(const DesktopGraph *dg, uint32_t start, uint32_t self_pid,
+                                  bool *out_own, bool *out_pending) {
+    dg_upstream_ownership_ex(dg, start, self_pid, true, out_own, out_pending);
+}
+
+static bool dg_check_overflow_cap_routes(const DesktopGraph *dg, const DgRoute *list, size_t count,
+                                         uint32_t target_id, uint32_t cap_id, uint32_t self_pid,
+                                         bool *out_own, bool *out_pending, bool *out_overflow) {
+    for (size_t i = 0; i < count; ++i) {
+        const DgRoute *r = &list[i];
+        if (r->in_node != cap_id || r->out_node == target_id) continue;
+        int st = dg_app_direct_status(dg, r->out_node, self_pid);
+        if (st == DG_APP_OWN) { *out_own = true; return false; }
+        if (st != DG_APP_EXTERNAL || !dg_node_is_leaf(dg_find_node(dg, r->out_node))) {
+            *out_pending = true;
+            *out_overflow = true;
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Check the selected app target and every node currently linked into the
+ * capture stream while local playback is open. Direct leaf apps (zero input
+ * ports, no virtual group) cannot receive upstream monitor audio, so unrelated
+ * registry overflow does not silence them while links into cap_id remain
+ * completely tracked and safe. */
+static void dg_app_capture_ownership(const DesktopGraph *dg, uint32_t target_id, uint32_t cap_id,
+                                     uint32_t self_pid, bool *out_own, bool *out_pending, bool *out_overflow) {
+    *out_own = false;
+    *out_pending = false;
+    *out_overflow = false;
+    if (!dg) { *out_pending = true; *out_overflow = true; return; }
+    if (target_id == PW_ID_ANY) { *out_pending = true; return; }
+    if (dg->overflow) {
+        if (dg->in_cap_overflow) { *out_pending = true; *out_overflow = true; return; }
+        int st = dg_app_direct_status(dg, target_id, self_pid);
+        if (st == DG_APP_OWN) { *out_own = true; return; }
+        if (st != DG_APP_EXTERNAL || !dg_node_is_leaf(dg_find_node(dg, target_id))) {
+            *out_pending = true;
+            *out_overflow = true;
+            return;
+        }
+        if (cap_id != PW_ID_ANY && cap_id != 0) {
+            if (!dg_check_overflow_cap_routes(dg, dg->routes, dg->n_routes, target_id, cap_id, self_pid,
+                                              out_own, out_pending, out_overflow)) return;
+            if (!dg_check_overflow_cap_routes(dg, dg->in_cap, dg->n_in_cap, target_id, cap_id, self_pid,
+                                              out_own, out_pending, out_overflow)) return;
+        } else if (dg->n_in_cap > 0) {
+            *out_pending = true;
+        }
+        return;
+    }
+    bool own = false, pending = false;
+    dg_upstream_ownership_ex(dg, target_id, self_pid, false, &own, &pending);
+    if (!own && cap_id != PW_ID_ANY && cap_id != 0) {
+        for (size_t i = 0; i < dg->n_routes; ++i) {
+            const DgRoute *r = &dg->routes[i];
+            if (r->in_node != cap_id || r->out_node == target_id) continue;
+            bool r_own = false, r_pend = false;
+            dg_upstream_ownership_ex(dg, r->out_node, self_pid, false, &r_own, &r_pend);
+            if (r_own) { own = true; pending = false; break; }
+            if (r_pend) pending = true;
+        }
+    }
+    *out_own = own;
     *out_pending = pending;
 }
 
@@ -931,7 +1041,7 @@ static void dg_destroy(DesktopGraph *dg, struct pw_thread_loop *loop) {
 static void dg_timer_cb(void *data, uint64_t expirations) {
     (void)expirations;
     Endpoint *e = data;
-    if (e && e->filtered_desktop) dg_reconcile(e);
+    if (e && (e->filtered_desktop || e->filtered_app)) dg_reconcile(e);
 }
 
 static void dg_schedule_retry_ms(Endpoint *e, uint64_t delay_ms) {
@@ -1049,7 +1159,111 @@ static void dg_invalidate(Endpoint *e, uint32_t warn_mask) {
     atomic_store_explicit(&e->warnings, warn_mask, memory_order_relaxed);
 }
 
+static void dg_reconcile_app(Endpoint *e) {
+    DesktopGraph *dg = e->dg;
+    if (!e->filtered_app || !dg || dg->in_reconcile || !e->stream || !e->core || atomic_load(&e->broken)) return;
+    dg->in_reconcile = true;
+
+    uint64_t now_ns = mono_ns();
+    if (dg->unlink_hold && now_ns >= dg->unlink_deadline_ns) {
+        dg->unlink_hold = false;
+        atomic_fetch_add_explicit(&e->flush_gen, 1, memory_order_acq_rel);
+    }
+
+    uint32_t cap_id = pw.stream_get_node_id(e->stream);
+    if (cap_id != PW_ID_ANY && cap_id != 0 && dg->n_in_cap > 0) {
+        size_t ck = 0;
+        for (size_t i = 0; i < dg->n_in_cap; ++i)
+            if (dg->in_cap[i].in_node == cap_id) dg->in_cap[ck++] = dg->in_cap[i];
+        dg->n_in_cap = ck;
+    }
+
+    bool playback_open = atomic_load_explicit(&active_outputs, memory_order_acquire) > 0;
+    if (playback_open) {
+        uint32_t self_pid = (uint32_t)getpid();
+        bool own = false, pending = false, overflow = false;
+        dg_app_capture_ownership(dg, e->target_id, cap_id, self_pid, &own, &pending, &overflow);
+        if (overflow || own) {
+            /* Clear dg_pending and dg_safe before advancing flush_gen so process()
+             * either stops or stamps a racing block with the revoked generation. */
+            atomic_store_explicit(&e->dg_pending, false, memory_order_release);
+            atomic_store_explicit(&e->dg_safe, false, memory_order_release);
+            atomic_fetch_add_explicit(&e->flush_gen, 1, memory_order_acq_rel);
+            dg->app_was_own = true;
+            dg->app_was_pending = false;
+            dg->pending_lost = false;
+            dg->unlink_hold = false;
+            uint32_t warn_mask = overflow ? PW_WARN_GRAPH_OVERFLOW : 0;
+            if (!overflow) {
+                const DgNode *tn = (e->target_id != PW_ID_ANY) ? dg_find_node(dg, e->target_id) : NULL;
+                const DgClient *tc = (tn && tn->client_id != PW_ID_ANY) ? dg_find_client(dg, tn->client_id) : NULL;
+                if (!tn || !dg_node_is_own(tn, tc, self_pid)) warn_mask = PW_WARN_SKIPPED_FILTER;
+            }
+            atomic_store_explicit(&e->warnings, warn_mask, memory_order_relaxed);
+            dg->in_reconcile = false;
+            return;
+        }
+        if (pending) {
+            if (dg->pending_lost) {
+                dg->pending_lost = false;
+                dg->app_was_own = true;
+                atomic_store_explicit(&e->dg_pending, false, memory_order_release);
+                atomic_store_explicit(&e->dg_safe, false, memory_order_release);
+                atomic_fetch_add_explicit(&e->flush_gen, 1, memory_order_acq_rel);
+            } else if (!dg->app_was_own && !dg->unlink_hold) {
+                /* Keep enqueueing into the bounded ring while holding delivery
+                 * back until the uninformed node on this branch is classified. */
+                atomic_store_explicit(&e->dg_pending, true, memory_order_release);
+                atomic_store_explicit(&e->dg_safe, false, memory_order_release);
+                dg->app_was_pending = true;
+            } else {
+                atomic_store_explicit(&e->dg_pending, false, memory_order_release);
+                atomic_store_explicit(&e->dg_safe, false, memory_order_release);
+            }
+            dg->in_reconcile = false;
+            return;
+        }
+    }
+
+    if (dg->app_was_pending) {
+        dg->app_was_pending = false;
+        if (dg->pending_lost || !playback_open) dg->app_was_own = true;
+        dg->pending_lost = false;
+    }
+
+    if (dg->app_was_own) {
+        /* Hold delivery and discard revoked blocks until the server confirms
+         * the graph change after an own-upstream or lost-pending branch clears. */
+        dg->app_was_own = false;
+        atomic_store_explicit(&e->dg_pending, false, memory_order_release);
+        atomic_store_explicit(&e->dg_safe, false, memory_order_release);
+        atomic_fetch_add_explicit(&e->flush_gen, 1, memory_order_acq_rel);
+        int seq = pw_core_sync(e->core, PW_ID_CORE, 0);
+        if (seq >= 0) {
+            dg->unlink_hold = true;
+            dg->unlink_seq = seq;
+            dg->unlink_deadline_ns = now_ns + DG_UNLINK_HOLD_NS;
+        }
+    }
+    if (dg->unlink_hold) {
+        uint64_t delay_ms = dg->unlink_deadline_ns > now_ns
+            ? (dg->unlink_deadline_ns - now_ns + 999999ULL) / 1000000ULL : 1u;
+        dg_schedule_retry_ms(e, delay_ms);
+    }
+
+    atomic_store_explicit(&e->warnings, 0, memory_order_relaxed);
+    if (!dg->unlink_hold) {
+        atomic_store_explicit(&e->dg_safe, true, memory_order_release);
+        atomic_store_explicit(&e->dg_pending, false, memory_order_release);
+    } else {
+        atomic_store_explicit(&e->dg_pending, false, memory_order_release);
+        atomic_store_explicit(&e->dg_safe, false, memory_order_release);
+    }
+    dg->in_reconcile = false;
+}
+
 static void dg_reconcile(Endpoint *e) {
+    if (e->filtered_app) { dg_reconcile_app(e); return; }
     DesktopGraph *dg = e->dg;
     if (!e->filtered_desktop || !dg || dg->in_reconcile || !e->stream || !e->core || atomic_load(&e->broken)) return;
     uint32_t cap_id = pw.stream_get_node_id(e->stream);
@@ -1355,6 +1569,7 @@ static void dg_apply_node_props(DgNode *n, const struct spa_dict *props) {
     if (virt && !strcmp(virt, "true")) n->is_virtual = true;
     const char *cls = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
     if (cls && !strcmp(cls, "Audio/Sink")) n->is_sink = true;
+    if (cls && !strcmp(cls, "Stream/Output/Audio")) n->is_app = true;
 }
 
 static void dg_node_info(void *data, const struct pw_node_info *info) {
@@ -1364,7 +1579,7 @@ static void dg_node_info(void *data, const struct pw_node_info *info) {
     n->n_input_known = true;
     if (info->props) dg_apply_node_props(n, info->props);
     n->informed = true;
-    if (n->owner->filtered_desktop) dg_reconcile(n->owner);
+    if (n->owner->filtered_desktop || n->owner->filtered_app) dg_reconcile(n->owner);
 }
 
 static const struct pw_node_events dg_node_events = {
@@ -1384,7 +1599,7 @@ static void dg_client_info(void *data, const struct pw_client_info *info) {
         if (pid) c->pid = pid;
     }
     c->informed = true;
-    if (c->owner->filtered_desktop) dg_reconcile(c->owner);
+    if (c->owner->filtered_desktop || c->owner->filtered_app) dg_reconcile(c->owner);
 }
 
 static const struct pw_client_events dg_client_events = {
@@ -1394,7 +1609,7 @@ static const struct pw_client_events dg_client_events = {
 static void dg_mark_overflow(Endpoint *e) {
     if (!e->dg) return;
     e->dg->overflow = true;
-    if (e->filtered_desktop) dg_reconcile(e);
+    if (e->filtered_desktop || e->filtered_app) dg_reconcile(e);
 }
 
 static void dg_add_client(Endpoint *e, uint32_t id, const struct spa_dict *props) {
@@ -1427,13 +1642,33 @@ static void dg_add_client(Endpoint *e, uint32_t id, const struct spa_dict *props
     dg->clients[dg->n_clients++] = c;
 }
 
-static void dg_add_node(Endpoint *e, uint32_t id, const struct spa_dict *props) {
+static bool dg_evict_non_app(DesktopGraph *dg) {
+    for (size_t i = 0; i < dg->n_nodes; ++i) {
+        DgNode *m = dg->nodes[i];
+        if (m->is_app) continue;
+        if (m->proxy) {
+            dg_retire_proxy(dg, m->proxy_id);
+            if (m->listening) spa_hook_remove(&m->hook);
+            pw.proxy_destroy(m->proxy);
+        }
+        free(m);
+        dg->nodes[i] = dg->nodes[--dg->n_nodes];
+        return true;
+    }
+    return false;
+}
+
+static void dg_add_node_ex(Endpoint *e, uint32_t id, const struct spa_dict *props, bool app_prio, bool allow_extra) {
     DesktopGraph *dg = e->dg;
     if (!dg || dg_find_node(dg, id)) return;
-    if (dg->n_nodes >= DG_MAX_NODES) { dg_mark_overflow(e); return; }
+    size_t limit = allow_extra ? (size_t)DG_MAX_NODES + 1 : (size_t)DG_MAX_NODES;
+    if (dg->n_nodes >= DG_MAX_NODES) {
+        dg_mark_overflow(e);
+        if (!(app_prio && dg_evict_non_app(dg)) && dg->n_nodes >= limit) return;
+    }
     if (dg->n_nodes == dg->cap_nodes) {
         size_t ncap = dg->cap_nodes ? dg->cap_nodes * 2 : 32;
-        if (ncap > DG_MAX_NODES) ncap = DG_MAX_NODES;
+        if (ncap > limit) ncap = limit;
         DgNode **next = realloc(dg->nodes, ncap * sizeof(*next));
         if (!next) { dg_mark_overflow(e); return; }
         dg->nodes = next;
@@ -1454,6 +1689,42 @@ static void dg_add_node(Endpoint *e, uint32_t id, const struct spa_dict *props) 
     dg->nodes[dg->n_nodes++] = n;
 }
 
+static void dg_add_node(Endpoint *e, uint32_t id, const struct spa_dict *props) {
+    dg_add_node_ex(e, id, props, false, false);
+}
+
+/* Record a link into dg->routes; on overflow, still retain links entering an
+ * active app capture stream (including before its node id is assigned). */
+static void dg_record_link(Endpoint *e, bool track_cap, uint32_t cap_id, DgRoute r) {
+    DesktopGraph *dg = e->dg;
+    if (!dg) return;
+    bool stored = false;
+    if (dg->n_routes < DG_MAX_ROUTES) {
+        if (dg->n_routes == dg->cap_routes) {
+            size_t ncap = dg->cap_routes ? dg->cap_routes * 2 : 64;
+            if (ncap > DG_MAX_ROUTES) ncap = DG_MAX_ROUTES;
+            DgRoute *next = realloc(dg->routes, ncap * sizeof(*next));
+            if (next) { dg->routes = next; dg->cap_routes = ncap; }
+        }
+        if (dg->n_routes < dg->cap_routes) {
+            dg->routes[dg->n_routes++] = r;
+            stored = true;
+        }
+    }
+    if (stored) {
+        dg_reconcile(e);
+        return;
+    }
+    if (track_cap) {
+        bool cap_known = cap_id != PW_ID_ANY && cap_id != 0;
+        if (!cap_known || r.in_node == cap_id) {
+            if (dg->n_in_cap < DG_MAX_CAP_ROUTES) dg->in_cap[dg->n_in_cap++] = r;
+            else dg->in_cap_overflow = true;
+        }
+    }
+    dg_mark_overflow(e);
+}
+
 static void dg_global(Endpoint *e, uint32_t id, const char *type, const struct spa_dict *props) {
     DesktopGraph *dg = e->dg;
     if (!dg) return;
@@ -1462,12 +1733,14 @@ static void dg_global(Endpoint *e, uint32_t id, const char *type, const struct s
         return;
     }
     if (!strcmp(type, PW_TYPE_INTERFACE_Node)) {
-        dg_add_node(e, id, props);
+        const char *cls = props ? spa_dict_lookup(props, PW_KEY_MEDIA_CLASS) : NULL;
+        bool is_app = cls && !strcmp(cls, "Stream/Output/Audio");
+        dg_add_node_ex(e, id, props, !e->filtered_desktop && is_app, false);
         dg_reconcile(e);
         return;
     }
     if (!strcmp(type, PW_TYPE_INTERFACE_Port)) {
-        if (!props || !is_audio_dsp(spa_dict_lookup(props, PW_KEY_FORMAT_DSP))) return;
+        if (!e->filtered_desktop || !props || !is_audio_dsp(spa_dict_lookup(props, PW_KEY_FORMAT_DSP))) return;
         uint32_t nid = number(spa_dict_lookup(props, PW_KEY_NODE_ID), 0, UINT32_MAX);
         const char *dir = spa_dict_lookup(props, PW_KEY_PORT_DIRECTION);
         if (!nid || !dir) return;
@@ -1498,17 +1771,9 @@ static void dg_global(Endpoint *e, uint32_t id, const char *type, const struct s
         uint32_t in_n = number(spa_dict_lookup(props, PW_KEY_LINK_INPUT_NODE), 0, UINT32_MAX);
         uint32_t ip = number(spa_dict_lookup(props, PW_KEY_LINK_INPUT_PORT), 0, UINT32_MAX);
         if (!on || !op || !in_n || !ip) return;
-        if (dg->n_routes >= DG_MAX_ROUTES) { dg_mark_overflow(e); return; }
-        if (dg->n_routes == dg->cap_routes) {
-            size_t ncap = dg->cap_routes ? dg->cap_routes * 2 : 64;
-            if (ncap > DG_MAX_ROUTES) ncap = DG_MAX_ROUTES;
-            DgRoute *next = realloc(dg->routes, ncap * sizeof(*next));
-            if (!next) { dg_mark_overflow(e); return; }
-            dg->routes = next;
-            dg->cap_routes = ncap;
-        }
-        dg->routes[dg->n_routes++] = (DgRoute){ .id = id, .out_node = on, .out_port = op, .in_node = in_n, .in_port = ip };
-        dg_reconcile(e);
+        bool track_cap = e->filtered_app && e->stream != NULL;
+        uint32_t cap_id = track_cap ? pw.stream_get_node_id(e->stream) : PW_ID_ANY;
+        dg_record_link(e, track_cap, cap_id, (DgRoute){ .id = id, .out_node = on, .out_port = op, .in_node = in_n, .in_port = ip });
     }
 }
 
@@ -1523,9 +1788,12 @@ static void dg_removed(Endpoint *e, uint32_t id) {
         dg->metadata_id = 0;
         changed = true;
     }
+    bool watch_pending = e->filtered_app && dg->app_was_pending;
+    uint32_t self_pid = watch_pending ? (uint32_t)getpid() : 0;
     for (size_t i = 0; i < dg->n_nodes; ++i) {
         if (dg->nodes[i]->id == id) {
             DgNode *n = dg->nodes[i];
+            if (watch_pending && !n->informed) dg->pending_lost = true;
             if (n->proxy) {
                 dg_retire_proxy(dg, n->proxy_id);
                 if (n->listening) spa_hook_remove(&n->hook);
@@ -1540,6 +1808,7 @@ static void dg_removed(Endpoint *e, uint32_t id) {
     for (size_t i = 0; i < dg->n_clients; ++i) {
         if (dg->clients[i]->id == id) {
             DgClient *c = dg->clients[i];
+            if (watch_pending && !c->informed) dg->pending_lost = true;
             if (c->proxy) {
                 dg_retire_proxy(dg, c->proxy_id);
                 if (c->listening) spa_hook_remove(&c->hook);
@@ -1560,12 +1829,26 @@ static void dg_removed(Endpoint *e, uint32_t id) {
     }
     for (size_t i = 0; i < dg->n_routes; ++i) {
         if (dg->routes[i].id == id) {
+            if (watch_pending) {
+                bool ro = false, rp = false;
+                dg_upstream_ownership_ex(dg, dg->routes[i].out_node, self_pid, false, &ro, &rp);
+                if (ro || rp) dg->pending_lost = true;
+            }
             dg->routes[i] = dg->routes[--dg->n_routes];
             changed = true;
             break;
         }
     }
-    if (changed && e->filtered_desktop) dg_reconcile(e);
+    for (size_t i = 0; i < dg->n_in_cap; ++i) {
+        if (dg->in_cap[i].id == id) {
+            if (watch_pending && dg_app_direct_status(dg, dg->in_cap[i].out_node, self_pid) != DG_APP_EXTERNAL)
+                dg->pending_lost = true;
+            dg->in_cap[i] = dg->in_cap[--dg->n_in_cap];
+            changed = true;
+            break;
+        }
+    }
+    if (changed && (e->filtered_desktop || e->filtered_app)) dg_reconcile(e);
 }
 
 static void filter_own_app_rows(Endpoint *e) {
@@ -1573,13 +1856,26 @@ static void filter_own_app_rows(Endpoint *e) {
     uint32_t self_pid = (uint32_t)getpid();
     size_t keep = 0;
     for (size_t i = 0; i < e->count; ++i) {
-        if (e->row_kinds[i] == RK_APP && !dg_app_node_allowed(e->dg, e->row_nodes[i], self_pid)) continue;
+        uint32_t blocked = 0;
+        if (e->row_kinds[i] == RK_APP) {
+            int st = dg_app_direct_status(e->dg, e->row_nodes[i], self_pid);
+            if (st == DG_APP_OWN) continue;
+            if (st == DG_APP_UNKNOWN) {
+                if (!e->check_app_upstream) continue;
+                blocked = 1;
+            } else if (e->check_app_upstream) {
+                bool own = false, pending = false, overflow = false;
+                dg_app_capture_ownership(e->dg, e->row_nodes[i], PW_ID_ANY, self_pid, &own, &pending, &overflow);
+                if (own || pending || overflow) blocked = 1;
+            }
+        }
         if (keep != i) {
             e->rows[keep] = e->rows[i];
             e->row_nodes[keep] = e->row_nodes[i];
             e->row_kinds[keep] = e->row_kinds[i];
             if (e->row_names) memcpy(e->row_names + keep * 512, e->row_names + i * 512, 512);
         }
+        e->rows[keep].blocked = blocked;
         ++keep;
     }
     e->count = keep;
@@ -1626,12 +1922,28 @@ static const struct pw_metadata_events metadata_events = {
 static void describe(Endpoint *e, uint32_t id, const struct spa_dict *props, const char *kind) {
     const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
     const char *serial = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL);
-    const char *key = serial && *serial ? serial : name;
-    if (!key || !*key || strlen(key) + strlen(kind) >= sizeof(e->target)) return;
+    /* Match Rust pipewire_audio: sources, sinks and monitors use the stable
+     * node.name across restarts; app streams keep object.serial to stay unique.
+     * Fall back to object.serial when name plus the longest routing prefix
+     * (desktop-exclude-own: for monitor:) would not fit in Endpoint.target. */
+    bool is_app = !strcmp(kind, "app:");
+    size_t prefix_len = !strcmp(kind, "monitor:") ? (sizeof("desktop-exclude-own:") - 1) : strlen(kind);
+    bool name_fits = name && *name && strlen(name) + prefix_len < sizeof(e->target);
+    const char *key = (!is_app && name_fits) ? name : (serial && *serial ? serial : name);
+    if (!key || !*key || strlen(key) + prefix_len >= sizeof(e->target)) return;
     if (e->kind) {
-        if (!strcmp(e->kind, kind) && (!strcmp(e->target, key) || (name && !strcmp(e->target, name)))) {
-            e->target_id = id;
-            e->target_channels = number(spa_dict_lookup(props, PW_KEY_AUDIO_CHANNELS), 0, SPA_AUDIO_MAX_CHANNELS);
+        if (!strcmp(e->kind, kind)) {
+            uint8_t rank = 0;
+            if (!strcmp(e->target, key)) rank = 2;
+            else if ((name && !strcmp(e->target, name)) || (serial && !strcmp(e->target, serial))) rank = 1;
+            if (rank > e->target_rank) {
+                e->target_rank = rank;
+                e->target_id = id;
+                e->target_channels = number(spa_dict_lookup(props, PW_KEY_AUDIO_CHANNELS), 0, SPA_AUDIO_MAX_CHANNELS);
+                e->target_serial[0] = '\0';
+                if (serial && *serial && strlen(serial) < sizeof(e->target_serial))
+                    memcpy(e->target_serial, serial, strlen(serial) + 1);
+            }
         }
         return;
     }
@@ -1686,7 +1998,9 @@ static void global(void *data, uint32_t id, uint32_t permissions, const char *ty
         dg_global(e, id, type, props);
         return;
     }
-    if (e->want_app_id && !e->scan_done && !strcmp(type, PW_TYPE_INTERFACE_Client)) {
+    if (e->filtered_app || (e->check_app_upstream && !e->scan_done)) {
+        dg_global(e, id, type, props);
+    } else if (e->want_app_id && !e->scan_done && !strcmp(type, PW_TYPE_INTERFACE_Client)) {
         dg_add_client(e, id, props);
         return;
     }
@@ -1726,14 +2040,17 @@ static void global(void *data, uint32_t id, uint32_t permissions, const char *ty
         describe(e, id, props, "sink:");
         describe(e, id, props, "monitor:");
     } else if (!strcmp(cls, "Stream/Output/Audio")) {
-        if (e->want_app_id) dg_add_node(e, id, props);
+        if (e->want_app_id && !e->filtered_app && !e->check_app_upstream) dg_add_node(e, id, props);
         describe(e, id, props, "app:");
+        if (e->filtered_app && e->target_id == id && e->dg && !dg_find_node(e->dg, id))
+            dg_add_node_ex(e, id, props, true, true);
     }
 }
 
 static void removed(void *data, uint32_t id) {
     Endpoint *e = data;
     if (e->filtered_desktop) { dg_removed(e, id); return; }
+    if (e->filtered_app || (e->want_app_id && !e->scan_done)) dg_removed(e, id);
     if (e->kind && id == e->target_id) signal_error(e);
 }
 
@@ -1761,6 +2078,26 @@ static bool sync_roundtrip(Endpoint *e) {
     if (e->seq < 0) return false;
     return await_state(e, &e->synced);
 }
+
+/* Flush initial info events for bound nodes and clients while local playback
+ * is open, retrying briefly when a new global arrives mid-roundtrip. */
+static bool dg_sync_informed(Endpoint *e) {
+    for (int i = 0; i < 3; ++i) {
+        if (!sync_roundtrip(e)) return false;
+        if (!e->dg) return true;
+        bool pending = false;
+        for (size_t k = 0; k < e->dg->n_nodes; ++k) {
+            if (e->dg->overflow && !e->dg->nodes[k]->is_app) continue;
+            if (!e->dg->nodes[k]->informed) { pending = true; break; }
+        }
+        for (size_t k = 0; !pending && k < e->dg->n_clients; ++k)
+            if (!e->dg->clients[k]->informed) { pending = true; break; }
+        if (!pending) return true;
+    }
+    return true;
+}
+
+static void notify_app_endpoints(void);
 
 static bool connect_graph(Endpoint *e) {
     pthread_once(&once, load);
@@ -1796,6 +2133,12 @@ static void destroy(Endpoint *e) {
     if (e->core) pw.core_disconnect(e->core);
     if (e->context) pw.context_destroy(e->context);
     if (e->loop) pw.thread_loop_destroy(e->loop);
+    if (e->counted_output) {
+        e->counted_output = false;
+        if (atomic_fetch_sub_explicit(&active_outputs, 1, memory_order_acq_rel) == 1) {
+            notify_app_endpoints();
+        }
+    }
     free(e->row_nodes);
     free(e->row_kinds);
     free(e->row_names);
@@ -1812,6 +2155,7 @@ uint64_t blood_pw_list(Device *rows, size_t capacity) {
         e->want_ports = true;
         e->want_defaults = true;
         e->want_app_id = true;
+        e->check_app_upstream = atomic_load_explicit(&active_outputs, memory_order_acquire) > 0;
         e->dg = calloc(1, sizeof(*e->dg));
         e->row_nodes = calloc(e->cap, sizeof(*e->row_nodes));
         e->row_kinds = calloc(e->cap, sizeof(*e->row_kinds));
@@ -1825,7 +2169,7 @@ uint64_t blood_pw_list(Device *rows, size_t capacity) {
          * object and app Node/Client binds); second flushes initial info events. */
         if (await_state(e, &e->synced)) {
             bool need_sync = e->metadata_listening || (e->dg && (e->dg->n_nodes > 0 || e->dg->n_clients > 0));
-            if (!need_sync || sync_roundtrip(e)) {
+            if (!need_sync || (e->check_app_upstream ? dg_sync_informed(e) : sync_roundtrip(e))) {
                 e->scan_done = true;
                 apply_port_counts(e);
                 filter_own_app_rows(e);
@@ -1858,6 +2202,7 @@ static bool route(Endpoint *e, const uint8_t *uid, size_t n) {
         if (n <= len || memcmp(kinds[i], uid, len)) continue;
         if (e->input != (i != 3)) return false;
         e->kind = kinds[i];
+        if (i == 2) e->filtered_app = true;
         memcpy(e->target, uid+len, n-len);
         return true;
     }
@@ -1867,8 +2212,13 @@ static bool route(Endpoint *e, const uint8_t *uid, size_t n) {
 static bool link_stream(Endpoint *e) {
     if (!await_state(e, &e->synced)) return false;
     if (!e->filtered_desktop && e->kind && e->target_id == PW_ID_ANY) return false;
-    if (!e->filtered_desktop && e->kind && !strcmp(e->kind, "app:")) {
-        if (!sync_roundtrip(e) || !dg_app_node_allowed(e->dg, e->target_id, (uint32_t)getpid())) return false;
+    if (e->filtered_app) {
+        bool check_up = atomic_load_explicit(&active_outputs, memory_order_acquire) > 0;
+        if (!(check_up ? dg_sync_informed(e) : sync_roundtrip(e))) return false;
+        if (!dg_app_direct_allowed(e->dg, e->target_id, (uint32_t)getpid())) return false;
+        if (!check_up && atomic_load_explicit(&active_outputs, memory_order_acquire) == 0) {
+            atomic_store_explicit(&e->dg_safe, true, memory_order_release);
+        }
     }
     if (e->filtered_desktop && (!e->stereo || e->first != 0 || e->second != 1)) return false;
     e->scan_done = true;
@@ -1896,7 +2246,7 @@ static bool link_stream(Endpoint *e) {
             pw.properties_free(props);
             return false;
         }
-    } else if (e->kind && (pw.properties_set(props, PW_KEY_TARGET_OBJECT, e->target) < 0 ||
+    } else if (e->kind && (pw.properties_set(props, PW_KEY_TARGET_OBJECT, e->target_serial[0] ? e->target_serial : e->target) < 0 ||
                     pw.properties_set(props, "node.dont-fallback", "true") < 0 ||
                     (dont_remix && pw.properties_set(props, "stream.dont-remix", "true") < 0) ||
                     (!strcmp(e->kind, "monitor:") &&
@@ -1927,6 +2277,18 @@ static bool link_stream(Endpoint *e) {
         if (e->dg) e->dg->started = true;
         return true;
     }
+    if (e->filtered_app) {
+        /* Clear any pre-stream retired IDs so the stream's own proxy ID can never match. */
+        if (e->dg) e->dg->n_retired = 0;
+        if (!await_state(e, &e->streaming)) return false;
+        if (atomic_load_explicit(&active_outputs, memory_order_acquire) > 0) {
+            if (!dg_sync_informed(e)) return false;
+            dg_reconcile_app(e);
+        }
+        if (atomic_load(&e->broken)) return false;
+        if (e->dg) e->dg->started = true;
+        return true;
+    }
     return await_state(e, &e->streaming);
 }
 
@@ -1937,6 +2299,20 @@ static pthread_mutex_t control = PTHREAD_MUTEX_INITIALIZER;
 static Endpoint *lookup(uint64_t h) {
     uint32_t i = (uint32_t)h;
     return i < SLOTS && slots[i].gen == h >> 32 ? slots[i].endpoint : NULL;
+}
+
+/* Lock order: control -> endpoint->loop. Callbacks on endpoint->loop never
+ * acquire control. */
+static void notify_app_endpoints(void) {
+    pthread_mutex_lock(&control);
+    for (uint32_t i = 0; i < SLOTS; ++i) {
+        Endpoint *a = slots[i].endpoint;
+        if (!a || !a->filtered_app || !a->started) continue;
+        pw.thread_loop_lock(a->loop);
+        dg_reconcile_app(a);
+        pw.thread_loop_unlock(a->loop);
+    }
+    pthread_mutex_unlock(&control);
 }
 
 uint64_t blood_pw_open(const uint8_t *uid, size_t n, uint32_t first, uint32_t second, bool stereo, bool input) {
@@ -1951,15 +2327,22 @@ uint64_t blood_pw_open(const uint8_t *uid, size_t n, uint32_t first, uint32_t se
     e->channels = max_ch + 1;
     if (!route(e, uid, n)) { destroy(e); return 0; }
     e->want_ports = e->input && e->kind && !strcmp(e->kind, "source:");
-    atomic_init(&e->dg_safe, !e->filtered_desktop);
+    atomic_init(&e->dg_safe, !e->filtered_desktop && !e->filtered_app);
+    atomic_init(&e->dg_pending, false);
     if (e->filtered_desktop) {
         e->want_defaults = true;
         e->dg = calloc(1, sizeof(*e->dg));
         if (!e->dg) { destroy(e); return 0; }
-    } else if (e->input && e->kind && !strcmp(e->kind, "app:")) {
+    } else if (e->filtered_app) {
         e->want_app_id = true;
         e->dg = calloc(1, sizeof(*e->dg));
         if (!e->dg) { destroy(e); return 0; }
+    } else if (!e->input) {
+        /* Arm open app captures before the playback stream connects to PipeWire. */
+        e->counted_output = true;
+        if (atomic_fetch_add_explicit(&active_outputs, 1, memory_order_acq_rel) == 0) {
+            notify_app_endpoints();
+        }
     }
     if (!connect_graph(e)) { destroy(e); return 0; }
     pw.thread_loop_lock(e->loop);
@@ -1973,6 +2356,11 @@ uint64_t blood_pw_open(const uint8_t *uid, size_t n, uint32_t first, uint32_t se
             slots[i].endpoint = e;
             h = (uint64_t)++slots[i].gen << 32 | i;
             break;
+        }
+        if (h && e->filtered_app && atomic_load_explicit(&active_outputs, memory_order_acquire) > 0) {
+            pw.thread_loop_lock(e->loop);
+            dg_reconcile_app(e);
+            pw.thread_loop_unlock(e->loop);
         }
         pthread_mutex_unlock(&control);
     }
@@ -1988,6 +2376,26 @@ void blood_pw_close(uint64_t h) {
     if (e) destroy(e);
 }
 
+static int pop_gated(Endpoint *e, Block *b) {
+    if (!e->filtered_desktop && !e->filtered_app) return (int)pop(&e->ring, b);
+    bool safe = atomic_load_explicit(&e->dg_safe, memory_order_acquire);
+    uint64_t fg = atomic_load_explicit(&e->flush_gen, memory_order_acquire);
+    if (!safe) {
+        if (e->filtered_desktop) {
+            while (pop(&e->ring, b)) {}
+        } else {
+            drop_older(&e->ring, fg);
+        }
+        e->read_flush_gen = fg;
+        return 0;
+    }
+    e->read_flush_gen = fg;
+    while (pop(&e->ring, b)) {
+        if (b->gen >= fg) return 1;
+    }
+    return 0;
+}
+
 int32_t blood_pw_read(uint64_t h, float *dst, size_t n, int64_t *pts) {
     if (n != 2*Q || !dst || !pts) return STALE;
     if (pthread_mutex_trylock(&control)) return 0;
@@ -1999,17 +2407,7 @@ int32_t blood_pw_read(uint64_t h, float *dst, size_t n, int64_t *pts) {
     } else if (atomic_load(&e->broken)) {
         rc = DEVICE;
     } else {
-        bool held = false;
-        if (e->filtered_desktop) {
-            uint64_t fg = atomic_load_explicit(&e->flush_gen, memory_order_acquire);
-            bool safe = atomic_load_explicit(&e->dg_safe, memory_order_acquire);
-            if (fg != e->read_flush_gen || !safe) {
-                while (pop(&e->ring, &b)) {}
-                e->read_flush_gen = fg;
-                held = !safe;
-            }
-        }
-        rc = held ? 0 : (int)pop(&e->ring, &b);
+        rc = pop_gated(e, &b);
     }
     pthread_mutex_unlock(&control);
     if (rc == 1) { memcpy(dst, b.pcm, sizeof(b.pcm)); *pts = b.pts; }
@@ -2144,6 +2542,40 @@ static bool check_port_policy(void) {
         rows[1].channels != 4 || rows[1].preferred != 1 ||
         rows[2].channels != 6 || rows[2].preferred != 1 ||
         rows[3].channels != 6 || rows[3].preferred != 1) return false;
+    /* Long monitor: node.name (492+ B) falls back to object.serial so
+     * desktop-exclude-own:<key> fits Endpoint.target; 300 B stays as node.name. */
+    {
+        char long_name[500], mid_name[301];
+        memset(long_name, 'a', 495); long_name[495] = '\0';
+        memset(mid_name, 'b', 300); mid_name[300] = '\0';
+        Device out_rows[2] = {0};
+        Endpoint le = { .rows = out_rows, .cap = 2 };
+        struct spa_dict_item it_long[2] = { { PW_KEY_NODE_NAME, long_name }, { PW_KEY_OBJECT_SERIAL, "77" } };
+        struct spa_dict_item it_mid[2] = { { PW_KEY_NODE_NAME, mid_name }, { PW_KEY_OBJECT_SERIAL, "78" } };
+        struct spa_dict d_long = { 0, 2, it_long }, d_mid = { 0, 2, it_mid };
+        describe(&le, 10, &d_long, "monitor:");
+        describe(&le, 11, &d_mid, "monitor:");
+        if (le.count != 2 || strcmp(out_rows[0].uid, "monitor:77") != 0) return false;
+        if (strncmp(out_rows[1].uid, "monitor:", 8) != 0 || strcmp(out_rows[1].uid + 8, mid_name) != 0) return false;
+        if (sizeof(((DgNode *)0)->name) < 512) return false;
+    }
+    /* Match precedence: exact key (node.name) beats object.serial fallback,
+     * first match wins on ties, and matched object.serial is recorded. */
+    {
+        Endpoint me = { .input = true, .kind = "source:", .target_id = PW_ID_ANY };
+        strcpy(me.target, "42");
+        struct spa_dict_item i1[2] = { { PW_KEY_NODE_NAME, "other" }, { PW_KEY_OBJECT_SERIAL, "42" } };
+        struct spa_dict_item i2[2] = { { PW_KEY_NODE_NAME, "42" }, { PW_KEY_OBJECT_SERIAL, "101" } };
+        struct spa_dict_item i3[2] = { { PW_KEY_NODE_NAME, "42" }, { PW_KEY_OBJECT_SERIAL, "102" } };
+        struct spa_dict_item i4[2] = { { PW_KEY_NODE_NAME, "later" }, { PW_KEY_OBJECT_SERIAL, "42" } };
+        struct spa_dict d1 = { 0, 2, i1 }, d2 = { 0, 2, i2 }, d3 = { 0, 2, i3 }, d4 = { 0, 2, i4 };
+        describe(&me, 1, &d1, "source:");
+        if (me.target_id != 1 || me.target_rank != 1) return false;
+        describe(&me, 2, &d2, "source:");
+        describe(&me, 3, &d3, "source:");
+        describe(&me, 4, &d4, "source:");
+        if (me.target_id != 2 || me.target_rank != 2 || strcmp(me.target_serial, "101") != 0) return false;
+    }
     return true;
 }
 
@@ -2314,10 +2746,197 @@ static bool check_desktop_graph_policy(void) {
     dg_upstream_ownership(&dg_lb, 999, 42, &own, &pend); if (own || !pend) return false;
     dg_lb.overflow = true;
     dg_upstream_ownership(&dg_lb, 21, 42, &own, &pend); if (own || !pend) return false;
-    /* Full-identity app: guard rejects own, uninformed, missing, and overflow. */
-    if (dg_app_node_allowed(&dg, 1, 42) || dg_app_node_allowed(&dg, 3, 42) ||
-        dg_app_node_allowed(&dg, 6, 42) || dg_app_node_allowed(&dg, 999, 42)) return false;
-    if (!dg_app_node_allowed(&dg, 2, 42) || !dg_app_node_allowed(&dg, 5, 42)) return false;
+    /* Direct app: guard rejects own, uninformed, and missing, without failing
+     * an informed external node on unrelated graph overflow. */
+    if (dg_app_direct_allowed(&dg, 1, 42) || dg_app_direct_allowed(&dg, 3, 42) ||
+        dg_app_direct_allowed(&dg, 6, 42) || dg_app_direct_allowed(&dg, 999, 42)) return false;
+    if (!dg_app_direct_allowed(&dg, 2, 42) || !dg_app_direct_allowed(&dg, 5, 42)) return false;
+    dg.overflow = true;
+    if (!dg_app_direct_allowed(&dg, 5, 42)) return false;
+    dg.overflow = false;
+
+    /* Upstream app: guard rejects own-fed filters and paired branches; overflow
+     * blocks grouped/non-leaf targets while keeping zero-input leaf apps open. */
+    bool ovf = false;
+    dg_app_capture_ownership(&dg_lb, 21, PW_ID_ANY, 42, &own, &pend, &ovf);
+    if (own || !pend || !ovf) return false;
+    dg_lb.overflow = false;
+    dg_app_capture_ownership(&dg_lb, 21, PW_ID_ANY, 42, &own, &pend, &ovf); if (!own || ovf) return false;
+    dg_app_capture_ownership(&dg_lb, 23, PW_ID_ANY, 42, &own, &pend, &ovf); if (!own || ovf) return false;
+    dg_app_capture_ownership(&dg, 4, PW_ID_ANY, 42, &own, &pend, &ovf); if (!own || ovf) return false;
+    DgNode n_leaf = { .id = 29, .client_id = PW_ID_ANY, .informed = true, .n_input_known = true, .n_input_ports = 0, .pid = 88 };
+    DgNode *ovf_nodes[] = { &n_leaf, &n_lb_out };
+    DesktopGraph dg_ovf = { .nodes = ovf_nodes, .n_nodes = 2, .overflow = true };
+    dg_app_capture_ownership(&dg_ovf, 29, PW_ID_ANY, 42, &own, &pend, &ovf);
+    if (own || pend || ovf) return false;
+    dg_app_capture_ownership(&dg_ovf, 21, PW_ID_ANY, 42, &own, &pend, &ovf);
+    if (own || !pend || !ovf) return false;
+
+    /* External-only paired filter chain stays allowed; unrelated uninformed node
+     * does not mark it pending, while an uninformed node linked into it does. */
+    DgNode n_ext_fc_in = { .id = 30, .client_id = PW_ID_ANY, .informed = true, .is_virtual = true, .pid = 77, .link_group = "ext-fc" };
+    DgNode n_ext_fc_out = { .id = 31, .client_id = PW_ID_ANY, .informed = true, .is_virtual = true, .pid = 77, .link_group = "ext-fc" };
+    DgNode n_cap = { .id = 32, .client_id = PW_ID_ANY, .informed = true, .pid = 42 };
+    DgNode n_new = { .id = 33, .client_id = PW_ID_ANY, .informed = false };
+    DgNode *fc_nodes[] = { &n_ext, &n_own_inst, &n_ext_fc_in, &n_ext_fc_out, &n_cap, &n_new };
+    DgRoute fc_routes[] = {
+        { .id = 250, .out_node = 5, .out_port = 1, .in_node = 30, .in_port = 1 },
+        { .id = 251, .out_node = 31, .out_port = 1, .in_node = 32, .in_port = 1 },
+        { .id = 252, .out_node = 1, .out_port = 1, .in_node = 32, .in_port = 2 },
+    };
+    DesktopGraph dg_fc = { .nodes = fc_nodes, .n_nodes = 6, .clients = clients, .n_clients = 1, .routes = fc_routes, .n_routes = 2 };
+    dg_app_capture_ownership(&dg_fc, 31, 32, 42, &own, &pend, &ovf); if (own || pend || ovf) return false;
+    dg_upstream_ownership(&dg_fc, 31, 42, &own, &pend); if (own || !pend) return false;
+    /* Extra own link directly into the capture stream is rejected. */
+    dg_fc.n_routes = 3;
+    dg_app_capture_ownership(&dg_fc, 31, 32, 42, &own, &pend, &ovf); if (!own || pend) return false;
+    /* Uninformed node linked into the captured branch is pending. */
+    fc_routes[2] = (DgRoute){ .id = 253, .out_node = 33, .out_port = 1, .in_node = 30, .in_port = 2 };
+    dg_app_capture_ownership(&dg_fc, 31, 32, 42, &own, &pend, &ovf); if (own || !pend) return false;
+    /* Own monitoring routed into the filter chain's input half blocks it, not the direct external app. */
+    fc_routes[2] = (DgRoute){ .id = 254, .out_node = 1, .out_port = 1, .in_node = 30, .in_port = 2 };
+    dg_app_capture_ownership(&dg_fc, 31, 32, 42, &own, &pend, &ovf); if (!own) return false;
+    dg_app_capture_ownership(&dg_fc, 5, PW_ID_ANY, 42, &own, &pend, &ovf); if (own || pend) return false;
+
+    /* filter_own_app_rows drops direct own rows and marks indirect own rows blocked
+     * (keeping them selectable internally) only when check_app_upstream is true. */
+    Device frows[3] = { {.channels = 2}, {.channels = 2}, {.channels = 2} };
+    uint32_t fnodes[3] = { 1, 31, 5 };
+    uint8_t fkinds[3] = { RK_APP, RK_APP, RK_APP };
+    Endpoint fl = { .dg = &dg_fc, .rows = frows, .row_nodes = fnodes, .row_kinds = fkinds, .count = 3, .cap = 3, .check_app_upstream = true };
+    filter_own_app_rows(&fl);
+    if (fl.count != 2 || fnodes[0] != 31 || frows[0].blocked != 1 || fnodes[1] != 5 || frows[1].blocked != 0) return false;
+    fl.check_app_upstream = false;
+    filter_own_app_rows(&fl);
+    if (fl.count != 2 || frows[0].blocked != 0 || frows[1].blocked != 0) return false;
+
+    /* Distinct node.link-group values do not merge through a shared node.group. */
+    DgNode a_in = { .id = 40, .client_id = 10, .informed = true, .is_virtual = true, .pid = 77, .link_group = "loopback-a", .group = "sched-1" };
+    DgNode a_out = { .id = 41, .client_id = 10, .informed = true, .is_virtual = true, .pid = 77, .link_group = "loopback-a", .group = "sched-1" };
+    DgNode b_in = { .id = 42, .client_id = 10, .informed = true, .is_virtual = true, .pid = 77, .link_group = "loopback-b", .group = "sched-1" };
+    DgNode b_out = { .id = 43, .client_id = 10, .informed = true, .is_virtual = true, .pid = 77, .link_group = "loopback-b", .group = "sched-1" };
+    DgNode v_c1 = { .id = 44, .client_id = 10, .informed = true, .is_virtual = true, .pid = 77, .group = "sched-2" };
+    DgNode v_c2 = { .id = 45, .client_id = 11, .informed = true, .is_virtual = true, .pid = 78, .group = "sched-2" };
+    DgClient c11 = { .id = 11, .informed = true, .pid = 78 };
+    DgClient *sg_clients[] = { &c_uninf, &c11 };
+    DgNode *sg_nodes[] = { &n_ext, &n_own_inst, &a_in, &a_out, &b_in, &b_out, &v_c1, &v_c2 };
+    DgRoute sg_routes[] = {
+        { .id = 260, .out_node = 5, .out_port = 1, .in_node = 40, .in_port = 1 },
+        { .id = 261, .out_node = 1, .out_port = 1, .in_node = 42, .in_port = 1 },
+        { .id = 262, .out_node = 1, .out_port = 1, .in_node = 44, .in_port = 1 },
+    };
+    DesktopGraph dg_sg = { .nodes = sg_nodes, .n_nodes = 8, .clients = sg_clients, .n_clients = 2, .routes = sg_routes, .n_routes = 3 };
+    dg_app_capture_ownership(&dg_sg, 41, PW_ID_ANY, 42, &own, &pend, &ovf); if (own || pend) return false;
+    dg_app_capture_ownership(&dg_sg, 43, PW_ID_ANY, 42, &own, &pend, &ovf); if (!own) return false;
+    dg_app_capture_ownership(&dg_sg, 45, PW_ID_ANY, 42, &own, &pend, &ovf); if (own || pend) return false;
+
+    /* Large external graph (2-half remap + 200 distinct upstream nodes) does not truncate. */
+    enum { BIG_N = 203 };
+    DgNode *big_store = calloc(BIG_N, sizeof(*big_store));
+    DgNode **big_ptrs = calloc(BIG_N, sizeof(*big_ptrs));
+    DgRoute *big_routes = calloc(BIG_N, sizeof(*big_routes));
+    if (!big_store || !big_ptrs || !big_routes) { free(big_store); free(big_ptrs); free(big_routes); return false; }
+    for (uint32_t i = 0; i < BIG_N; ++i) {
+        big_store[i] = (DgNode){ .id = 500 + i, .client_id = PW_ID_ANY, .informed = true, .pid = 88 };
+        big_ptrs[i] = &big_store[i];
+    }
+    big_store[0].is_virtual = big_store[1].is_virtual = true;
+    strcpy(big_store[0].link_group, "big-rm");
+    strcpy(big_store[1].link_group, "big-rm");
+    for (uint32_t i = 0; i < 200; ++i) {
+        big_routes[i] = (DgRoute){ .id = 700 + i, .out_node = 502 + i, .out_port = 1,
+                                   .in_node = i == 0 ? 500 : 501 + i, .in_port = 1 };
+    }
+    DesktopGraph dg_big = { .nodes = big_ptrs, .n_nodes = 202, .routes = big_routes, .n_routes = 200 };
+    dg_app_capture_ownership(&dg_big, 501, PW_ID_ANY, 42, &own, &pend, &ovf);
+    bool big_ok = !own && !pend && !ovf;
+    big_store[202].has_instance = true; big_store[202].own_instance = true;
+    big_routes[200] = (DgRoute){ .id = 901, .out_node = 702, .out_port = 1, .in_node = 701, .in_port = 1 };
+    dg_big.n_nodes = 203; dg_big.n_routes = 201;
+    dg_app_capture_ownership(&dg_big, 501, PW_ID_ANY, 42, &own, &pend, &ovf);
+    big_ok = big_ok && own && !pend && !ovf;
+    free(big_store); free(big_ptrs); free(big_routes);
+    if (!big_ok) return false;
+
+    /* Ring generation gating: preserves onset and quarantined blocks, drops only revoked ones. */
+    Endpoint ge = { .input = true, .filtered_app = true };
+    atomic_init(&ge.dg_safe, true);
+    Block gb0 = { .pts = 10, .gen = 0 }, gb1 = { .pts = 20, .gen = 0 }, gb2 = { .pts = 30, .gen = 1 }, gout = {0};
+    if (!push(&ge.ring, &gb0) || pop_gated(&ge, &gout) != 1 || gout.pts != 10) return false;
+    if (!push(&ge.ring, &gb1)) return false;
+    atomic_store(&ge.dg_safe, false); /* pending quarantine: flush_gen unchanged */
+    if (pop_gated(&ge, &gout) != 0) return false;
+    atomic_store(&ge.dg_safe, true);
+    if (pop_gated(&ge, &gout) != 1 || gout.pts != 20) return false;
+    if (!push(&ge.ring, &gb0)) return false;
+    atomic_store(&ge.dg_safe, false);
+    atomic_store(&ge.flush_gen, 1);
+    atomic_store(&ge.dg_safe, true);
+    if (!push(&ge.ring, &gb2)) return false;
+    if (pop_gated(&ge, &gout) != 1 || gout.pts != 30 || pop_gated(&ge, &gout) != 0) return false;
+    /* Pending read after a generation advance drops only gen < fg, keeping current-gen blocks. */
+    Block stale = { .pts = 40, .gen = 1 }, cur1 = { .pts = 50, .gen = 2 }, cur2 = { .pts = 60, .gen = 2 };
+    if (!push(&ge.ring, &stale) || !push(&ge.ring, &cur1) || !push(&ge.ring, &cur2)) return false;
+    atomic_store(&ge.flush_gen, 2);
+    atomic_store(&ge.dg_safe, false); /* read_flush_gen is still 1 */
+    if (pop_gated(&ge, &gout) != 0) return false;
+    atomic_store(&ge.dg_safe, true);
+    if (pop_gated(&ge, &gout) != 1 || gout.pts != 50) return false;
+    if (pop_gated(&ge, &gout) != 1 || gout.pts != 60 || pop_gated(&ge, &gout) != 0) return false;
+
+    /* Unchecked app rows stay retained internally as blocked=1 when checking upstream. */
+    Device urows[2] = { {.channels = 2}, {.channels = 2} };
+    uint32_t unodes[2] = { 9001, 5 }; /* 9001 absent from dg_fc */
+    uint8_t ukinds[2] = { RK_APP, RK_APP };
+    Endpoint ul = { .dg = &dg_fc, .rows = urows, .row_nodes = unodes, .row_kinds = ukinds, .count = 2, .cap = 2, .check_app_upstream = true };
+    filter_own_app_rows(&ul);
+    if (ul.count != 2 || unodes[0] != 9001 || urows[0].blocked != 1 || unodes[1] != 5 || urows[1].blocked != 0) return false;
+    /* Evicting a non-app node makes room for app identity bindings at the node cap. */
+    DgNode *ev_non = calloc(1, sizeof(*ev_non));
+    DgNode *ev_app = calloc(1, sizeof(*ev_app));
+    if (!ev_non || !ev_app) { free(ev_non); free(ev_app); return false; }
+    ev_non->id = 800; ev_non->is_app = false;
+    ev_app->id = 801; ev_app->is_app = true;
+    DgNode *ev_arr[2] = { ev_app, ev_non };
+    DesktopGraph dg_ev = { .nodes = ev_arr, .n_nodes = 2, .cap_nodes = 2 };
+    if (!dg_evict_non_app(&dg_ev) || dg_ev.n_nodes != 1 || dg_ev.nodes[0]->id != 801) { free(ev_app); return false; }
+    if (dg_evict_non_app(&dg_ev)) { free(ev_app); return false; }
+    free(ev_app);
+
+    /* Route overflow still tracks links entering the live capture stream (including pre-id). */
+    DgRoute *full_routes = calloc(DG_MAX_ROUTES, sizeof(*full_routes));
+    if (!full_routes) return false;
+    for (uint32_t i = 0; i < DG_MAX_ROUTES; ++i)
+        full_routes[i] = (DgRoute){ .id = 10000 + i, .out_node = 29, .out_port = 1, .in_node = 900, .in_port = 1 };
+    DgNode *ro_nodes[] = { &n_leaf, &n_own_inst, &n_lb_out };
+    DesktopGraph dg_ro = { .nodes = ro_nodes, .n_nodes = 3, .routes = full_routes, .n_routes = DG_MAX_ROUTES, .cap_routes = DG_MAX_ROUTES };
+    Endpoint re = { .input = true, .filtered_app = true, .dg = &dg_ro, .target_id = 29 };
+    /* Unrelated 4097th link overflows general table, leaving direct leaf safe. */
+    dg_record_link(&re, true, 32, (DgRoute){ .id = 20000, .out_node = 29, .out_port = 1, .in_node = 901, .in_port = 1 });
+    dg_app_capture_ownership(&dg_ro, 29, 32, 42, &own, &pend, &ovf);
+    bool ro_ok = dg_ro.overflow && !own && !pend && !ovf && dg_ro.n_in_cap == 0;
+    /* 4098th link from own monitor into cap_id (even before cap_id is known) is retained and blocks. */
+    dg_record_link(&re, true, PW_ID_ANY, (DgRoute){ .id = 20001, .out_node = 1, .out_port = 1, .in_node = 32, .in_port = 1 });
+    dg_app_capture_ownership(&dg_ro, 29, 32, 42, &own, &pend, &ovf);
+    ro_ok = ro_ok && own;
+    /* Removing that link restores leaf safety; overflowing in_cap fails closed with overflow=true. */
+    dg_removed(&re, 20001);
+    dg_app_capture_ownership(&dg_ro, 29, 32, 42, &own, &pend, &ovf);
+    ro_ok = ro_ok && !own && !pend && !ovf;
+    for (uint32_t i = 0; i <= DG_MAX_CAP_ROUTES; ++i)
+        dg_record_link(&re, true, 32, (DgRoute){ .id = 21000 + i, .out_node = 29, .out_port = 1, .in_node = 32, .in_port = 1 });
+    dg_app_capture_ownership(&dg_ro, 29, 32, 42, &own, &pend, &ovf);
+    ro_ok = ro_ok && !own && pend && ovf;
+    free(full_routes);
+    if (!ro_ok) return false;
+
+    /* Losing an unresolved pending route marks pending_lost so quarantined audio is revoked. */
+    DgRoute pl_routes[1] = { { .id = 30000, .out_node = 33, .out_port = 1, .in_node = 30, .in_port = 1 } };
+    DesktopGraph dg_pl = { .nodes = fc_nodes, .n_nodes = 6, .clients = clients, .n_clients = 1, .routes = pl_routes, .n_routes = 1, .app_was_pending = true };
+    Endpoint ple = { .input = true, .filtered_app = true, .dg = &dg_pl, .target_id = 31 };
+    dg_removed(&ple, 30000);
+    if (!dg_pl.pending_lost) return false;
+
     /* 300 duplicate external edges + 1 own edge must not drop the own edge. */
     DgRoute many[301];
     for (uint32_t i = 0; i < 300; ++i) many[i] = (DgRoute){ .id = 300 + i, .out_node = 5, .out_port = 1, .in_node = 4, .in_port = 1 };
@@ -2334,6 +2953,10 @@ static bool check_desktop_graph_policy(void) {
     const char *u = "desktop-exclude-own:";
     if (!route(&ei, (const uint8_t *)u, strlen(u)) || !ei.filtered_desktop || ei.target[0] != '\0') return false;
     if (route(&eo, (const uint8_t *)u, strlen(u))) return false;
+    Endpoint ai = { .input = true }, ao = { .input = false };
+    const char *au = "app:88";
+    if (!route(&ai, (const uint8_t *)au, strlen(au)) || !ai.filtered_app || ai.filtered_desktop || strcmp(ai.target, "88")) return false;
+    if (route(&ao, (const uint8_t *)au, strlen(au))) return false;
     return true;
 }
 

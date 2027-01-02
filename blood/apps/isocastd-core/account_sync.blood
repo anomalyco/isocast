@@ -47,7 +47,23 @@ priv fn next_account_step(mut s: Server, cfg: ProviderSettings, tokens: platform
     match s.accounts.op {
         "stream_setup" => next_stream_setup(mut s, cfg, tokens.access_token, reply)?,
         "categories" => next_categories(mut s.accounts, cfg, tokens.access_token, reply)?,
-        _ => next_sync(mut s.accounts, cfg, tokens, reply)?,
+        _ => {
+            let sel = s.accounts.selected
+            let was_stage = s.accounts.stage.clone()
+            let step = try next_sync(mut s.accounts, cfg, tokens, reply)
+            let confirmed = if step.is_ok() && cfg.site == "youtube" && s.accounts.client != 0 &&
+                (was_stage is "broadcasts" | "broadcast_select") && s.accounts.stage != "broadcast_select" &&
+                isocast.proto.text(s.accounts.change, "title", "").is_empty() &&
+                isocast.proto.text(s.accounts.change, "category_id", isocast.proto.text(s.accounts.change, "game_id", "")).is_empty() {
+                isocast.proto.text(s.accounts.change, "broadcast_id", "").trim().clone()
+            } else { "" }
+            let durable = reconcile_provider_bindings(mut s, sel, confirmed)
+            step?
+            if !durable {
+                if s.accounts.job.take() is .Some(job) { job.request.zeroize() }
+                fail wrong_state("account: could not persist stream key binding update; retry sync")
+            }
+        },
     }
 }
 
@@ -70,9 +86,41 @@ priv fn clear_broadcast(mut p: ProviderSettings) {
     p.has_viewers = false
 }
 
-priv fn store_broadcast(mut p: ProviderSettings, b: platform.youtube.Broadcast) {
+priv fn broadcast_has_content_details(body: [u8], id: str) -> bool {
+    let text = std.text.from_utf8_slice(body) ?? return false
+    let root = std.json.Value.parse(text) ?? return false
+    let items = isocast.proto.get(root, "items")
+    if items.is_array() {
+        for row in isocast.proto.items(items) {
+            if isocast.proto.text(row, "id", "") == id {
+                return row.get_view("contentDetails").is_some()
+            }
+        }
+        return false
+    }
+    root.is_object() && isocast.proto.text(root, "id", "") == id && root.get_view("contentDetails").is_some()
+}
+
+// Update the currently selected broadcast's bound stream from an authoritative
+// broadcast response (including empty/unbound); ignore partial responses that
+// omitted contentDetails.
+priv fn observe_selected_broadcast(mut p: ProviderSettings, rows: [platform.youtube.Broadcast], body: [u8]) -> bool {
+    if p.broadcast_id.is_empty() { return false }
+    for b in rows {
+        if b.id != p.broadcast_id { continue }
+        if !broadcast_has_content_details(body, b.id) { return false }
+        if p.bound_stream_id == b.bound_stream_id { return false }
+        p.bound_stream_id = b.bound_stream_id.clone()
+        return true
+    }
+    false
+}
+
+priv fn store_broadcast(mut p: ProviderSettings, b: platform.youtube.Broadcast, has_details: bool) {
+    if p.broadcast_id != b.id || has_details {
+        p.bound_stream_id = b.bound_stream_id.clone()
+    }
     p.broadcast_id = b.id.clone()
-    p.bound_stream_id = b.bound_stream_id.clone()
     p.chat_channel = b.live_chat_id.clone()
     p.info.title = b.title.clone()
     p.info.is_live = b.status == "live"
@@ -102,6 +150,10 @@ priv fn store_kick_channel(mut p: ProviderSettings, ch: platform.kick.Channel) {
     p.chat_channel = ch.slug.clone()
     p.synced = true
     if p.identity.take() is .Some(who) {
+        if !ch.broadcaster_user_id.is_empty() && who.id != ch.broadcaster_user_id {
+            who.id = ch.broadcaster_user_id.clone()
+            who.display_name = ch.slug.clone()
+        }
         who.login = ch.slug.clone()
         p.identity = .Some(who)
     } else {
@@ -240,6 +292,9 @@ priv fn next_sync(mut a: Accounts, cfg: ProviderSettings, tokens: platform.Token
         let found = rows.len() == 1 && rows[0].id == want_id
         let picked: Option<platform.youtube.Broadcast> = if has_explicit {
             if !found {
+                if rows.is_empty() && want_id == a.providers[sel].broadcast_id {
+                    a.providers[sel].bound_stream_id = ""
+                }
                 fail wrong_state("broadcast_id: selected YouTube broadcast was not found; select another broadcast")
             }
             .Some(rows[0].clone())
@@ -249,11 +304,13 @@ priv fn next_sync(mut a: Accounts, cfg: ProviderSettings, tokens: platform.Token
             // Cached broadcast is gone, complete, or revoked: release it and pick again.
             pick_broadcast(a.providers[sel].broadcasts.view_of(), "")
         }
+        a.providers[sel].synced = true
         let .Some(b) = picked else {
             clear_broadcast(mut a.providers[sel])
             return
         }
-        store_broadcast(mut a.providers[sel], b)
+        let has_details = !found || b.id != want_id || broadcast_has_content_details(reply.body, b.id)
+        store_broadcast(mut a.providers[sel], b, has_details)
         let r = platform.youtube.get_video(token, b.id) ?? fail bad
         defer r.wipe()
         return sync_request(mut a, cfg, "video", token, r.method, r.url, r.body)?
@@ -261,12 +318,13 @@ priv fn next_sync(mut a: Accounts, cfg: ProviderSettings, tokens: platform.Token
     if a.stage == "broadcasts" {
         let rows = platform.youtube.parse_broadcasts(reply.status, reply.body) ?? fail bad
         a.providers[sel].broadcasts = rows.clone()
-        a.providers[sel].synced = true
+        let _ = observe_selected_broadcast(mut a.providers[sel], rows.view_of(), reply.body)
         if !want_id.is_empty() && !(rows.any { r => r.id == want_id }) {
             let r = platform.youtube.get_broadcast(token, want_id) ?? fail isocast.proto.invalid("broadcast_id: invalid YouTube broadcast ID")
             defer r.wipe()
             return sync_request(mut a, cfg, "broadcast_select", token, r.method, r.url, r.body)?
         }
+        a.providers[sel].synced = true
         let picked = pick_broadcast(rows.view_of(), want_id)
         if !has_explicit && picked is .Some(cur) && broadcast_ended(cur.status) {
             picked = pick_broadcast(rows.view_of(), "")
@@ -275,7 +333,7 @@ priv fn next_sync(mut a: Accounts, cfg: ProviderSettings, tokens: platform.Token
             clear_broadcast(mut a.providers[sel])
             return
         }
-        store_broadcast(mut a.providers[sel], b)
+        store_broadcast(mut a.providers[sel], b, broadcast_has_content_details(reply.body, b.id))
         let r = platform.youtube.get_video(token, b.id) ?? fail bad
         defer r.wipe()
         return sync_request(mut a, cfg, "video", token, r.method, r.url, r.body)?
@@ -302,7 +360,14 @@ priv fn next_sync(mut a: Accounts, cfg: ProviderSettings, tokens: platform.Token
     }
     if a.stage == "broadcast" {
         let rows = platform.youtube.parse_broadcasts(reply.status, reply.body) ?? fail bad
-        if rows.len() != 1 || rows[0].id != want_id { fail bad }
+        if rows.len() != 1 || rows[0].id != want_id {
+            if rows.is_empty() && want_id == a.providers[sel].broadcast_id {
+                a.providers[sel].bound_stream_id = ""
+            }
+            fail bad
+        }
+        let _ = observe_selected_broadcast(mut a.providers[sel], rows.view_of(), reply.body)
+        a.picked_stream = if broadcast_has_content_details(reply.body, rows[0].id) { rows[0].bound_stream_id.clone() } else { "" }
         rows[0].title = title.clone()
         let r = platform.youtube.update_broadcast(token, rows[0]) ?? fail isocast.proto.invalid("title: invalid YouTube broadcast title")
         defer r.wipe()
@@ -311,6 +376,11 @@ priv fn next_sync(mut a: Accounts, cfg: ProviderSettings, tokens: platform.Token
     if a.stage == "updated" {
         let row = platform.youtube.parse_broadcast(reply.status, reply.body) ?? fail bad
         if row.id != want_id || row.title != title { fail bad }
+        if broadcast_has_content_details(reply.body, row.id) {
+            a.providers[sel].bound_stream_id = row.bound_stream_id.clone()
+        } else if a.providers[sel].broadcast_id != row.id {
+            a.providers[sel].bound_stream_id = a.picked_stream.clone()
+        }
         a.providers[sel].broadcast_id = row.id.clone()
         a.providers[sel].info.title = row.title.clone()
         for k in 0..a.providers[sel].broadcasts.len() {
@@ -333,6 +403,9 @@ priv fn next_sync(mut a: Accounts, cfg: ProviderSettings, tokens: platform.Token
     if a.stage == "video_updated" {
         let vm = platform.youtube.parse_video_update(reply.status, reply.body) ?? fail bad
         if vm.id != want_id || vm.category_id != category { fail bad }
+        if a.providers[sel].broadcast_id != vm.id {
+            a.providers[sel].bound_stream_id = ""
+        }
         a.providers[sel].broadcast_id = vm.id.clone()
         a.providers[sel].info.title = vm.title.clone()
         a.providers[sel].info.category_id = vm.category_id.clone()
@@ -476,10 +549,16 @@ priv fn valid_dest_id(id: str) -> bool {
     true
 }
 
-priv fn apply_stream_setup(mut s: Server, cfg: ProviderSettings, server: str, key: secrets.Secret, ingests: Vec<platform.IngestEndpoint>)
+priv fn apply_stream_setup(mut s: Server, cfg: ProviderSettings, server: str, key: secrets.Secret,
+    ingests: Vec<platform.IngestEndpoint>, broadcast_id: str, bound_stream_id: str)
     needs { Host, std.sys.Fs, mediaio.Storage, secrets.Secrets } fails { isocast.proto.RpcError } {
     if !(deferred_authorize(s, s.accounts.client, "account_stream_setup", .Null, false) is .Allowed { restricted: false }) {
         fail isocast.proto.denied("account_stream_setup: local person required")
+    }
+    let sel = s.accounts.selected
+    let account_id = if s.accounts.providers[sel].identity is .Some(who) { who.id.clone() } else { "" }
+    if account_id.is_empty() {
+        fail wrong_state("account_stream_setup: provider did not return an account identity")
     }
     if !isocast.control.valid_key(key.expose()) {
         fail wrong_state("account_stream_setup: provider returned an invalid stream key")
@@ -542,7 +621,19 @@ priv fn apply_stream_setup(mut s: Server, cfg: ProviderSettings, server: str, ke
         defer prev.wipe()
         pin_credential(mut s.pins, account, prev.expose())
     }
-    if !persist_secret(s, account, key, false) {
+    let binding = KeyBinding {
+        backend: key_binding_backend(s),
+        slot: key_binding_slot(s, account),
+        account: account.clone(),
+        canvas: canvas.clone(),
+        destination: dest.clone(),
+        provider: cfg.site.clone(),
+        grant_key: cfg.key.clone(),
+        account_id,
+        broadcast_id: if cfg.site == "youtube" { broadcast_id.clone() } else { "" },
+        bound_stream_id: if cfg.site == "youtube" { bound_stream_id.clone() } else { "" },
+    }
+    if !persist_fetched_stream_key(mut s, binding, key) {
         fail wrong_state("account_stream_setup: could not save stream key; ${store_hint(s)}")
     }
     pin_credential(mut s.pins, account, key.expose())
@@ -551,8 +642,16 @@ priv fn apply_stream_setup(mut s: Server, cfg: ProviderSettings, server: str, ke
     let out = isocast.control.Outcome { reply: .Immediate("") }
     let _ = isocast.control.apply_document(mut s.ctl, mut out, caller, doc, false)?
     handle_for(mut s, 0, "account_stream_setup", out, true, false) ?? fail wrong_state("account_stream_setup: could not save setup")
-    sync_key(mut s)
-    s.accounts.providers[s.accounts.selected].ingests = ingests.clone()
+    if cfg.site == "youtube" {
+        s.accounts.providers[sel].broadcast_id = broadcast_id.clone()
+        s.accounts.providers[sel].bound_stream_id = if broadcast_id.is_empty() { "" } else { bound_stream_id.clone() }
+    }
+    let durable = reconcile_provider_bindings(mut s, sel, "")
+    invalidate_stream_keys(mut s)
+    if !durable {
+        fail wrong_state("account_stream_setup: could not persist stream key binding update; retry")
+    }
+    s.accounts.providers[sel].ingests = ingests.clone()
     s.accounts.result = isocast.proto.object([
         ("configured", isocast.proto.value(true)),
         ("provider", isocast.proto.string(cfg.site)),
@@ -582,6 +681,9 @@ priv fn next_stream_setup(mut s: Server, cfg: ProviderSettings, token: secrets.S
             id = who.id.clone()
             s.accounts.providers[sel].chat_channel = who.login.clone()
             s.accounts.providers[sel].identity = .Some(who)
+            if !reconcile_provider_bindings(mut s, sel, "") {
+                fail wrong_state("account_stream_setup: could not persist stream key binding update; retry")
+            }
         } else if s.accounts.stage == "ingests" {
             let rows = platform.twitch.parse_ingests(reply.status, reply.body) ?? fail bad
             let (chosen, safe) = choose_ingest("twitch", rows.view_of(), wanted, "rtmps://ingest.global-contribute.live-video.net/app", mocked, false)?
@@ -595,9 +697,9 @@ priv fn next_stream_setup(mut s: Server, cfg: ProviderSettings, token: secrets.S
             defer key.wipe()
             let server = s.accounts.picked_server.clone()
             let list = s.accounts.providers[sel].ingests.clone()
-            return apply_stream_setup(mut s, cfg, server, key, list)?
+            return apply_stream_setup(mut s, cfg, server, key, list, "", "")?
         }
-        if id.is_empty() {
+        if id.is_empty() || s.accounts.providers[sel].identity.is_none() {
             let r = platform.twitch.get_users(auth) ?? fail bad
             defer r.wipe()
             return sync_request(mut s.accounts, cfg, "identity", token, r.method, r.url, r.body)?
@@ -610,11 +712,14 @@ priv fn next_stream_setup(mut s: Server, cfg: ProviderSettings, token: secrets.S
         if s.accounts.stage == "channel" {
             if (try platform.kick.parse_channels(reply.status, reply.body)) is .Ok(rows) && !rows.is_empty() {
                 store_kick_channel(mut s.accounts.providers[sel], rows[0])
+                if !reconcile_provider_bindings(mut s, sel, "") {
+                    fail wrong_state("account_stream_setup: could not persist stream key binding update; retry")
+                }
             }
             let ingest = platform.kick.parse_ingest(reply.status, reply.body) ?? fail wrong_state("account_stream_setup: Kick did not return a stream URL and key")
             defer ingest.wipe()
             let (chosen, safe) = choose_ingest("kick", [ingest.endpoint.clone()], wanted, "", mocked, false)?
-            return apply_stream_setup(mut s, cfg, chosen, ingest.stream_key, safe)?
+            return apply_stream_setup(mut s, cfg, chosen, ingest.stream_key, safe, "", "")?
         }
         let r = platform.kick.get_channels(token, [], []) ?? fail bad
         defer r.wipe()
@@ -622,17 +727,38 @@ priv fn next_stream_setup(mut s: Server, cfg: ProviderSettings, token: secrets.S
     }
     // YouTube: resolve a selected broadcast and its bound stream by exact ID.
     // Never silently substitute a different broadcast or an unrelated stream key.
+    if s.accounts.stage == "identity" {
+        let who = platform.youtube.parse_my_channel(reply.status, reply.body) ?? fail bad
+        s.accounts.providers[sel].identity = .Some(who)
+        if !reconcile_provider_bindings(mut s, sel, "") {
+            fail wrong_state("account_stream_setup: could not persist stream key binding update; retry")
+        }
+    }
+    if s.accounts.providers[sel].identity.is_none() {
+        let r = platform.youtube.get_my_channel(token) ?? fail bad
+        defer r.wipe()
+        return sync_request(mut s.accounts, cfg, "identity", token, r.method, r.url, r.body)?
+    }
     let explicit_b = isocast.proto.text(s.accounts.change, "broadcast_id", "").trim().clone()
     let selected_b = if !explicit_b.is_empty() { explicit_b } else { s.accounts.providers[sel].broadcast_id.clone() }
     if s.accounts.stage == "broadcast_one" {
         let rows = platform.youtube.parse_broadcasts(reply.status, reply.body) ?? fail bad
         if rows.len() != 1 || rows[0].id != selected_b {
+            if rows.is_empty() && !selected_b.is_empty() && s.accounts.providers[sel].broadcast_id == selected_b {
+                s.accounts.providers[sel].bound_stream_id = ""
+                let _ = reconcile_provider_bindings(mut s, sel, "")
+            }
             fail wrong_state("account_stream_setup: selected YouTube broadcast was not found")
+        }
+        if observe_selected_broadcast(mut s.accounts.providers[sel], rows.view_of(), reply.body) &&
+            !reconcile_provider_bindings(mut s, sel, "") {
+            fail wrong_state("account_stream_setup: could not persist stream key binding update; retry")
         }
         let b = rows[0]
         if b.bound_stream_id.is_empty() {
             fail wrong_state("account_stream_setup: selected YouTube broadcast has no bound stream; bind a stream in YouTube Studio first")
         }
+        s.accounts.picked_broadcast = b.id.clone()
         s.accounts.picked_stream = b.bound_stream_id.clone()
         let r = platform.youtube.get_stream(token, b.bound_stream_id) ?? fail bad
         defer r.wipe()
@@ -648,24 +774,24 @@ priv fn next_stream_setup(mut s: Server, cfg: ProviderSettings, token: secrets.S
         let .Some(key) = rows[0].stream_key else {
             fail wrong_state("account_stream_setup: bound YouTube stream has no stream key")
         }
+        let target_b = if !s.accounts.picked_broadcast.is_empty() { s.accounts.picked_broadcast.clone() } else { selected_b }
         let (chosen, safe) = choose_ingest("youtube", rows[0].ingests.view_of(), wanted, "rtmps://a.rtmps.youtube.com/live2", mocked, allow_backup)?
-        apply_stream_setup(mut s, cfg, chosen, key, safe)?
-        if !selected_b.is_empty() {
-            s.accounts.providers[sel].broadcast_id = selected_b
-            s.accounts.providers[sel].bound_stream_id = bound
-        }
+        apply_stream_setup(mut s, cfg, chosen, key, safe, target_b, bound)?
         return
     }
     if s.accounts.stage == "broadcasts" {
         let rows = platform.youtube.parse_broadcasts(reply.status, reply.body) ?? fail bad
         s.accounts.providers[sel].broadcasts = rows.clone()
+        if observe_selected_broadcast(mut s.accounts.providers[sel], rows.view_of(), reply.body) &&
+            !reconcile_provider_bindings(mut s, sel, "") {
+            fail wrong_state("account_stream_setup: could not persist stream key binding update; retry")
+        }
         if pick_broadcast(rows.view_of(), "") is .Some(b) {
             if b.bound_stream_id.is_empty() {
                 fail wrong_state("account_stream_setup: YouTube broadcast has no bound stream; bind a stream in YouTube Studio first")
             }
+            s.accounts.picked_broadcast = b.id.clone()
             s.accounts.picked_stream = b.bound_stream_id.clone()
-            s.accounts.providers[sel].broadcast_id = b.id.clone()
-            s.accounts.providers[sel].bound_stream_id = b.bound_stream_id.clone()
             s.accounts.providers[sel].chat_channel = b.live_chat_id.clone()
             let r = platform.youtube.get_stream(token, b.bound_stream_id) ?? fail bad
             defer r.wipe()
@@ -693,7 +819,7 @@ priv fn next_stream_setup(mut s: Server, cfg: ProviderSettings, token: secrets.S
         let k = keyed[0]
         let .Some(key) = rows[k].stream_key else { fail bad }
         let (chosen, safe) = choose_ingest("youtube", rows[k].ingests.view_of(), wanted, "rtmps://a.rtmps.youtube.com/live2", mocked, allow_backup)?
-        return apply_stream_setup(mut s, cfg, chosen, key, safe)?
+        return apply_stream_setup(mut s, cfg, chosen, key, safe, "", rows[k].id.clone())?
     }
     if !selected_b.is_empty() {
         let r = platform.youtube.get_broadcast(token, selected_b) ?? fail isocast.proto.invalid("broadcast_id: invalid YouTube broadcast ID")

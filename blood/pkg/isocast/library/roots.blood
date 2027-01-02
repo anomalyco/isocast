@@ -57,15 +57,17 @@ pub fn validate_local_path(raw: str, windows: bool) -> str fails { Error } {
     normalize_path(raw)?
 }
 
-/// Lexical checks only. The caller must resolve symlinks in both paths and roots first.
-pub fn normalize_path(raw: str) -> str fails { Error } {
+priv fn normalize_path_case(raw: str, fold_windows: bool) -> str fails { Error } {
     if raw.is_empty() || raw.len() > 32768 || has_control(raw) { fail .Invalid("path") }
     if is_unc_or_device_prefix(raw) { fail .Invalid("path: UNC and device paths are not allowed") }
     let windows = is_drive_qualified(raw)
     if !windows && (!raw.starts_with("/") || raw.starts_with("//") || raw.contains("\\")) {
         fail .Invalid("path: expected an absolute local path")
     }
-    let path = if windows { std.text.ascii_lower_str(raw.replace("\\", "/")) } else { raw.clone() }
+    let path = if windows {
+        let slashed = raw.replace("\\", "/")
+        if fold_windows { std.text.ascii_lower_str(slashed) } else { slashed }
+    } else { raw.clone() }
     let start = if windows { 3u64 } else { 1u64 }
     let out = path[0..start].clone()
     let tail = path[start..path.len()].clone()
@@ -80,11 +82,20 @@ pub fn normalize_path(raw: str) -> str fails { Error } {
     out
 }
 
+/// Lexical checks only. The caller must resolve symlinks in both paths and roots first.
+pub fn normalize_path(raw: str) -> str fails { Error } {
+    normalize_path_case(raw, true)?
+}
+
 pub fn has_traversal(raw: str) -> bool { (try normalize_path(raw)) is .Err(_) }
 
+priv fn inside(path: str, root: str) -> bool {
+    path.len() > root.len() && path.starts_with(root) &&
+        (root.ends_with("/") || path.byte(root.len()) == '/')
+}
+
 priv fn under(path: str, root: str) -> bool {
-    path == root || (path.len() > root.len() && path.starts_with(root) &&
-        (root.ends_with("/") || path.byte(root.len()) == '/'))
+    path == root || inside(path, root)
 }
 
 pub fn is_within(resolved_path: str, roots: Vec<str>) -> bool {
@@ -95,24 +106,48 @@ pub fn is_within(resolved_path: str, roots: Vec<str>) -> bool {
     false
 }
 
-pub struct Roots { priv folders: Vec<str> = [] }
+/// True only when resolved_path is strictly inside one of roots, never equal to a root itself.
+pub fn is_inside(resolved_path: str, roots: Vec<str>) -> bool {
+    let .Ok(path) = try normalize_path(resolved_path) else { return false }
+    for raw in roots {
+        if (try normalize_path(raw)) is .Ok(root) && inside(path, root) { return true }
+    }
+    false
+}
+
+pub struct Roots { priv folders: Vec<str> = [], priv canonical: Vec<str> = [] }
 pub fn Roots.new() -> Roots { Roots {} }
 pub fn Roots.get(r: Roots) -> [str] { r.folders.view_of() }
+/// Case-preserving normalized grant spellings for filesystem probes.
+pub fn Roots.fs_paths(r: Roots) -> [str] { r.canonical.view_of() }
 
 /// Validate the entire replacement before changing the policy. Empty denies all.
 pub fn Roots.set(mut r: Roots, folders: Vec<str>) fails { Error } {
     if folders.len() > 256 { fail .Full("folders") }
     let next: Vec<str> = []
+    let next_canon: Vec<str> = []
     for raw in folders {
         let path = normalize_path(raw)?
-        if !next.contains(path) { next.push(path) }
+        let exact = normalize_path_case(raw, false)?
+        if !next.contains(path) {
+            next.push(path)
+            next_canon.push(exact)
+        }
     }
     r.folders = next
+    r.canonical = next_canon
 }
 
 pub fn Roots.allows(r: Roots, resolved_path: str) -> bool {
     let .Ok(path) = try normalize_path(resolved_path) else { return false }
     for root in r.folders { if under(path, root) { return true } }
+    false
+}
+
+/// True only when resolved_path is strictly inside a granted folder, never the folder itself.
+pub fn Roots.allows_file(r: Roots, resolved_path: str) -> bool {
+    let .Ok(path) = try normalize_path(resolved_path) else { return false }
+    for root in r.folders { if inside(path, root) { return true } }
     false
 }
 
@@ -161,18 +196,27 @@ pub fn filter_entries(entries: Vec<FileEntry>, extensions: Vec<str>, folders_onl
 test "roots enforce component boundaries on resolved absolute paths" {
     let r = Roots.new()
     assert !r.allows("/Users/a/rec")
-    r.set(["/Users/a/rec//", "/Users/a/./rec", "C:\\Clips\\"])?
+    r.set(["/Users/a/rec//", "/Users/a/./rec", "C:\\Clips\\", "c:/CLIPS"])?
     assert r.get().len() == 2
+    assert r.get()[1] == "c:/clips" && r.fs_paths()[1] == "C:/Clips"
+    assert r.fs_paths()[0] == "/Users/a/rec"
     assert r.allows("/Users/a/rec") && r.allows("/Users/a/rec/dir/file")
+    assert !r.allows_file("/Users/a/rec") && r.allows_file("/Users/a/rec/dir/file")
+    assert !r.allows_file("C:\\Clips") && r.allows_file("c:/CLIPS/1.mp4")
     assert !r.allows("/Users/a/rec2") && !r.allows("/Users/A/rec")
     assert !is_within("/Users/a/rec2/take", ["/Users/a/rec"])
+    assert !is_inside("/Users/a/rec", ["/Users/a/rec"]) && is_inside("/Users/a/rec/take", ["/Users/a/rec"])
+    assert !is_inside("/Users/a/rec ", ["/Users/a/rec "]) && !is_inside("/Users/a/rec", ["/Users/a/rec "])
+    assert is_inside("/Users/a/rec /x", ["/Users/a/rec "]) && !is_inside("/Users/a/rec/x", ["/Users/a/rec "])
     assert r.allows("c:/CLIPS/1.mp4") && !r.allows("C:/clips-old")
     assert is_within("C:\\Videos", ["C:\\"]) && !is_within("D:/", ["C:/"])
+    assert is_inside("C:\\Videos", ["C:\\"]) && !is_inside("C:\\", ["C:\\"])
     assert is_within("/clip", ["/"]) && !is_within("c:/clip", ["/"])
+    assert is_inside("/clip", ["/"]) && !is_inside("/", ["/"])
     assert (try r.set(["/tmp", "/../"])) is .Err(_)
-    assert r.get().len() == 2 && !r.allows("/tmp")
+    assert r.get().len() == 2 && r.fs_paths().len() == 2 && r.fs_paths()[1] == "C:/Clips" && !r.allows("/tmp")
     r.set([])?
-    assert !r.allows("C:/clips")
+    assert r.fs_paths().is_empty() && !r.allows("C:/clips")
 }
 
 test "roots reject traversal, UNC, drive-relative and device paths" {

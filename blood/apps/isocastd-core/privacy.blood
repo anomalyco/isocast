@@ -1,7 +1,7 @@
 namespace isocastd_core
 
 priv fn live_output(s: Server) -> bool {
-    s.pinned || s.ctl.session.is_some() || s.demand.broadcast || s.demand.portrait || s.demand.replaying || s.demand.watching != 0
+    s.pinned || s.ctl.session.is_some() || s.demand.broadcast || s.demand.portrait || replay_active(s) || s.demand.watching != 0
 }
 
 priv fn screen_used(setup: isocast.proto.Setup, src: isocast.proto.Source) -> bool {
@@ -20,9 +20,11 @@ priv fn screen_used(setup: isocast.proto.Setup, src: isocast.proto.Source) -> bo
         }
     }
     if !setup.canvases.is_empty() {
+        let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
         for scene in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
             for canvas in setup.canvases {
-                for item in isocast.proto.items(isocast.proto.get(isocast.proto.get(scene, canvas.id), "items")) {
+                let .Some((lay, _)) = isocast.proto.scene_canvas_layout_slot(scene, canvas.id, canvas_ids.view_of()) else { continue }
+                for item in isocast.proto.items(isocast.proto.get(lay, "items")) {
                     if isocast.proto.flag(item, "visible", true) && isocast.proto.text(item, "source", "") == src.id { return true }
                 }
             }
@@ -131,119 +133,244 @@ priv fn selected_clips(before: std.json.Value, doc: std.json.Value, cfg: Setting
     selected_clips_flags(before, doc, cfg, roots, media, true, true, true, true, true)
 }
 
+priv fn resolve_image_cached(raw: str, cfg: Settings, roots: [str], mut cache: std.BTreeMap<str, str>)
+    -> str needs { std.sys.Fs } {
+    if cache.get_cloned(raw) is .Some(hit) { return hit }
+    let resolved = if selected_file(image_path(raw, cfg), cfg, roots, true) is .Some(target) &&
+        target != raw && !image_path(target, cfg).is_empty() &&
+        ((try std.sys.Fs.lstat(target)) is .Ok(st) && (st.kind is .File)) { target } else { "" }
+    let _ = cache.insert(raw.clone(), resolved.clone())
+    resolved
+}
+
+priv fn resolve_picture_cached(raw: str, cfg: Settings, roots: [str], image: bool,
+    mut cache: std.BTreeMap<str, str>) -> str needs { std.sys.Fs } {
+    if cache.get_cloned(raw) is .Some(hit) { return hit }
+    let expanded = picture_path(raw, cfg)
+    let resolved = if !expanded.is_empty() &&
+        selected_file(expanded, cfg, roots, image) is .Some(target) &&
+        target != raw && !picture_path(target, cfg).is_empty() &&
+        ((try std.sys.Fs.lstat(target)) is .Ok(st) && (st.kind is .File)) { target } else { "" }
+    let _ = cache.insert(raw.clone(), resolved.clone())
+    resolved
+}
+
+priv fn resolve_media_cached(raw: str, cfg: Settings, roots: [str], mut cache: std.BTreeMap<str, str>)
+    -> str needs { std.sys.Fs } {
+    if cache.get_cloned(raw) is .Some(hit) { return hit }
+    let expanded = media_path(raw, cfg)
+    let resolved = if selected_file(expanded, cfg, roots, false) is .Some(target) &&
+        target != raw && !media_path(target, cfg).is_empty() &&
+        ((try std.sys.Fs.lstat(target)) is .Ok(st) && (st.kind is .File)) { target } else { "" }
+    let _ = cache.insert(raw.clone(), resolved.clone())
+    resolved
+}
+
+priv fn same_doc_field(a: std.json.Value, b: std.json.Value, field: str) -> bool {
+    match (a.get_view(field), b.get_view(field)) {
+        (.Some(av), .Some(bv)) => av == bv,
+        (.None, .None) => true,
+        (.Some(av), .None) => av.is_null(),
+        (.None, .Some(bv)) => bv.is_null(),
+    }
+}
+
+priv fn index_rows_by_id(doc: std.json.Value, field: str) -> std.BTreeMap<str, u64> {
+    let idx = std.BTreeMap.new<str, u64>()
+    if doc.get_view(field) is .Some(list) && list is .List { items: rows } {
+        for i in 0..rows.len() {
+            let id = isocast.proto.text(rows.get(i), "id", "")
+            if !id.is_empty() && !idx.contains(id) { let _ = idx.insert(id, i) }
+        }
+    }
+    idx
+}
+
+priv fn collect_known_source_paths(before: std.json.Value, media: bool, resolve_images: bool, resolve_texts: bool,
+    mut known: std.BTreeSet<str>, mut images: std.BTreeSet<str>) {
+    let .Some(list) = before.get_view("sources") else { return }
+    let .List { items: rows } = list else { return }
+    for i in 0..rows.len() {
+        let row = rows.get(i)
+        let kind = isocast.proto.text(row, "kind", "")
+        if resolve_images && kind == "image" { let _ = images.insert(isocast.proto.text(row, "path", "")) }
+        if resolve_texts && kind == "text" {
+            let tf = isocast.proto.text(row, "file", "")
+            if !tf.is_empty() { let _ = images.insert(tf) }
+        }
+        if resolve_images && kind == "slideshow" {
+            if row.get_view("files") is .Some(fs) && fs is .List { items: frows } {
+                for j in 0..frows.len() {
+                    if frows.get(j).as_str() is .Some(path) { let _ = images.insert(path) }
+                }
+            }
+        }
+        if media && kind == "media" {
+            if row.get_view("files") is .Some(fs) && fs is .List { items: frows } {
+                for j in 0..frows.len() {
+                    if frows.get(j).as_str() is .Some(path) { let _ = known.insert(path) }
+                }
+            }
+        }
+    }
+}
+
+priv fn resolve_file_list(row: std.json.Value, known: std.BTreeSet<str>, cfg: Settings, roots: [str],
+    is_image: bool, mut cache: std.BTreeMap<str, str>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let .Some(fs) = row.get_view("files") else { return .None }
+    let .List { items: frows } = fs else { return .None }
+    let files: Vec<std.json.Value> = []
+    let resolved = false
+    for i in 0..frows.len() {
+        let item = frows.get(i)
+        let target = if item.as_str() is .Some(raw) && !known.contains(raw) {
+            if is_image { resolve_image_cached(raw, cfg, roots, mut cache) }
+            else { resolve_media_cached(raw, cfg, roots, mut cache) }
+        } else { "" }
+        if !target.is_empty() {
+            if !resolved {
+                for j in 0..i { files.push(frows.get(j).clone()) }
+                resolved = true
+            }
+            files.push(isocast.proto.string(target))
+        } else if resolved {
+            files.push(item.clone())
+        }
+    }
+    if resolved { .Some(isocast.proto.array(files)) } else { .None }
+}
+
 priv fn selected_clips_flags(before: std.json.Value, doc: std.json.Value, cfg: Settings, roots: [str],
     media: bool, resolve_images: bool, resolve_filters: bool, resolve_transitions: bool,
     resolve_texts: bool, resolve_inline_images: bool) -> std.json.Value needs { std.sys.Fs } {
     if cfg.os != "macos" && cfg.os != "linux" { return doc.clone() }
-    let known: Vec<str> = []
-    let images: Vec<str> = []
-    for row in isocast.proto.items(isocast.proto.get(before, "sources")) {
-        let kind = isocast.proto.text(row, "kind", "")
-        if resolve_images && kind == "image" { images.push(isocast.proto.text(row, "path", "")) }
-        if resolve_texts && kind == "text" {
-            let tf = isocast.proto.text(row, "file", "")
-            if !tf.is_empty() { images.push(tf) }
-        }
-        if resolve_images && kind == "slideshow" {
-            for path in isocast.proto.strings(isocast.proto.get(row, "files")) { images.push(path.clone()) }
-        }
-        if media && kind == "media" {
-            for path in isocast.proto.strings(isocast.proto.get(row, "files")) { known.push(path.clone()) }
-        }
-    }
-    let before_sources = isocast.proto.items(isocast.proto.get(before, "sources"))
-    let sources = isocast.proto.items(isocast.proto.get(doc, "sources"))
+    let known = std.BTreeSet.new<str>()
+    let images = std.BTreeSet.new<str>()
+    let known_built = false
+    let img_cache = std.BTreeMap.new<str, str>()
+    let media_cache = std.BTreeMap.new<str, str>()
+    let filter_cache = std.BTreeMap.new<str, str>()
+    let before_src_idx = index_rows_by_id(before, "sources")
+    let sources: Vec<std.json.Value> = []
     let changed = false
-    for row in mut sources {
-        let rid = isocast.proto.text(row, "id", "")
-        let prev_row = std.json.Value.Null
-        if !rid.is_empty() {
-            for pr in before_sources {
-                if isocast.proto.text(pr, "id", "") == rid { prev_row = pr.clone(); break }
-            }
-        }
-        if resolve_filters {
-            let (frow, fchanged) = selected_filter_files(prev_row, row, cfg, roots)
-            if fchanged { row = frow; changed = true }
-        }
-        let kind = isocast.proto.text(row, "kind", "")
-        if resolve_images && kind == "image" {
-            let raw = isocast.proto.text(row, "path", "")
-            if images.contains(raw) { continue }
-            let target = selected_file(image_path(raw, cfg), cfg, roots, true) ?? continue
-            if target == raw || image_path(target, cfg).is_empty() || !((std.sys.Fs.lstat(target) ?? continue).kind is .File) { continue }
-            row = assigned(row, "path", isocast.proto.string(target))
-            changed = true
-            continue
-        }
-        if resolve_texts && kind == "text" {
-            let raw = isocast.proto.text(row, "file", "")
-            if raw.is_empty() || images.contains(raw) { continue }
-            let target = selected_file(image_path(raw, cfg), cfg, roots, true) ?? continue
-            if target == raw || image_path(target, cfg).is_empty() || !((std.sys.Fs.lstat(target) ?? continue).kind is .File) { continue }
-            row = assigned(row, "file", isocast.proto.string(target))
-            changed = true
-            continue
-        }
-        if resolve_images && kind == "slideshow" {
-            let files = isocast.proto.items(isocast.proto.get(row, "files"))
-            let resolved = false
-            for file in mut files {
-                let raw = file.as_str() ?? continue
-                if images.contains(raw) { continue }
-                let target = selected_file(image_path(raw, cfg), cfg, roots, true) ?? continue
-                if target == raw || image_path(target, cfg).is_empty() || !((std.sys.Fs.lstat(target) ?? continue).kind is .File) { continue }
-                file = isocast.proto.string(target)
-                resolved = true
-            }
-            if resolved { row = assigned(row, "files", isocast.proto.array(files)); changed = true }
-            continue
-        }
-        if !media || kind != "media" { continue }
-        let files = isocast.proto.items(isocast.proto.get(row, "files"))
-        let resolved = false
-        for file in mut files {
-            let path = file.as_str() ?? continue
-            if known.contains(path) { continue }
-            let expanded = media_path(path, cfg)
-            let target = selected_file(expanded, cfg, roots, false) ?? continue
-            if target != path && !media_path(target, cfg).is_empty() && ((std.sys.Fs.lstat(target) ?? continue).kind is .File) {
-                file = isocast.proto.string(target)
-                resolved = true
-            }
-        }
-        if resolved { row = assigned(row, "files", isocast.proto.array(files)); changed = true }
-    }
-    let out = if changed { assigned(doc, "sources", isocast.proto.array(sources)) } else { doc.clone() }
-    if resolve_filters {
-        let before_scenes = isocast.proto.items(isocast.proto.get(before, "scenes"))
-        let scenes = isocast.proto.items(isocast.proto.get(out, "scenes"))
-        let sc_changed = false
-        for srow in mut scenes {
-            let sid = isocast.proto.text(srow, "id", "")
-            let prev_s = std.json.Value.Null
-            if !sid.is_empty() {
-                for ps in before_scenes {
-                    if isocast.proto.text(ps, "id", "") == sid { prev_s = ps.clone(); break }
+    if doc.get_view("sources") is .Some(dsrc) && dsrc is .List { items: drows } {
+        for i in 0..drows.len() {
+            let orig = drows.get(i)
+            let rid = isocast.proto.text(orig, "id", "")
+            let prev_idx: Option<u64> = if !rid.is_empty() { before_src_idx.get_cloned(rid) } else { .None }
+            let same_prev = prev_idx is .Some(bi) &&
+                before.get_view("sources") is .Some(bsrc) && bsrc is .List { items: brows } &&
+                brows.get(bi) == orig
+            let row = std.json.Value.Null
+            let row_changed = false
+            if !same_prev {
+                if resolve_filters {
+                    let fopt = if prev_idx is .Some(bi) &&
+                        before.get_view("sources") is .Some(bsrc) && bsrc is .List { items: brows } {
+                        selected_filter_files(brows.get(bi), orig, cfg, roots, mut filter_cache)
+                    } else {
+                        selected_filter_files(.Null, orig, cfg, roots, mut filter_cache)
+                    }
+                    if fopt is .Some(frow) {
+                        row = frow
+                        row_changed = true
+                    }
+                }
+                let kind = isocast.proto.text(orig, "kind", "")
+                let needs_known = (resolve_images && (kind == "image" || kind == "slideshow")) ||
+                    (resolve_texts && kind == "text") || (media && kind == "media")
+                if needs_known && !known_built {
+                    collect_known_source_paths(before, media, resolve_images, resolve_texts, mut known, mut images)
+                    known_built = true
+                }
+                if resolve_images && kind == "image" {
+                    let raw = isocast.proto.text(orig, "path", "")
+                    if !images.contains(raw) {
+                        let target = resolve_image_cached(raw, cfg, roots, mut img_cache)
+                        if !target.is_empty() {
+                            row = assigned(if row_changed { row } else { orig }, "path", isocast.proto.string(target))
+                            row_changed = true
+                        }
+                    }
+                } else if resolve_texts && kind == "text" {
+                    let raw = isocast.proto.text(orig, "file", "")
+                    if !raw.is_empty() && !images.contains(raw) {
+                        let target = resolve_image_cached(raw, cfg, roots, mut img_cache)
+                        if !target.is_empty() {
+                            row = assigned(if row_changed { row } else { orig }, "file", isocast.proto.string(target))
+                            row_changed = true
+                        }
+                    }
+                } else if resolve_images && kind == "slideshow" {
+                    if resolve_file_list(orig, images, cfg, roots, true, mut img_cache) is .Some(next_files) {
+                        row = assigned(if row_changed { row } else { orig }, "files", next_files)
+                        row_changed = true
+                    }
+                } else if media && kind == "media" {
+                    if resolve_file_list(orig, known, cfg, roots, false, mut media_cache) is .Some(next_files) {
+                        row = assigned(if row_changed { row } else { orig }, "files", next_files)
+                        row_changed = true
+                    }
                 }
             }
-            let (frow, fchanged) = selected_filter_files(prev_s, srow, cfg, roots)
-            if fchanged { srow = frow; sc_changed = true }
+            if row_changed {
+                if !changed {
+                    for j in 0..i { sources.push(drows.get(j).clone()) }
+                    changed = true
+                }
+                sources.push(row)
+            } else if changed {
+                sources.push(orig.clone())
+            }
+        }
+    }
+    let out = if changed { assigned(doc, "sources", isocast.proto.array(sources)) } else { doc.clone() }
+    if resolve_filters && out.get_view("scenes") is .Some(dsc) && dsc is .List { items: drows } {
+        let before_sc_idx = index_rows_by_id(before, "scenes")
+        let scenes: Vec<std.json.Value> = []
+        let sc_changed = false
+        for i in 0..drows.len() {
+            let srow = drows.get(i)
+            let sid = isocast.proto.text(srow, "id", "")
+            let fopt = if !sid.is_empty() && before_sc_idx.get_cloned(sid) is .Some(bi) &&
+                before.get_view("scenes") is .Some(bsc) && bsc is .List { items: brows } {
+                selected_filter_files(brows.get(bi), srow, cfg, roots, mut filter_cache)
+            } else {
+                selected_filter_files(.Null, srow, cfg, roots, mut filter_cache)
+            }
+            if fopt is .Some(frow) {
+                if !sc_changed {
+                    for j in 0..i { scenes.push(drows.get(j).clone()) }
+                    sc_changed = true
+                }
+                scenes.push(frow)
+            } else if sc_changed {
+                scenes.push(srow.clone())
+            }
         }
         if sc_changed { out = assigned(out, "scenes", isocast.proto.array(scenes)) }
     }
     if resolve_transitions { out = resolve_doc_transitions(before, out, cfg, roots) }
-    if resolve_texts {
-        let known_content: Vec<str> = []
-        collect_known_text_files(isocast.proto.get(before, "scenes"), 0, mut known_content)
-        let (next_scenes, sc_changed) = resolve_text_content_files(isocast.proto.get(out, "scenes"), known_content, cfg, roots, 0)
-        if sc_changed { out = assigned(out, "scenes", next_scenes) }
+    let pic_cache = std.BTreeMap.new<str, str>()
+    if resolve_texts && !same_doc_field(before, out, "scenes") {
+        let known_content = std.BTreeSet.new<str>()
+        if before.get_view("scenes") is .Some(bsc) {
+            collect_known_text_files(bsc, 0, mut known_content)
+        }
+        if out.get_view("scenes") is .Some(osc) &&
+            resolve_text_content_files(osc, known_content, cfg, roots, 0, mut pic_cache) is .Some(next_scenes) {
+            out = assigned(out, "scenes", next_scenes)
+        }
     }
-    if resolve_inline_images {
-        let known_imgs: Vec<str> = []
-        collect_known_image_content_files(isocast.proto.get(before, "scenes"), 0, mut known_imgs)
-        let (next_scenes, sc_changed) = resolve_image_content_files(isocast.proto.get(out, "scenes"), known_imgs, cfg, roots, 0)
-        if sc_changed { out = assigned(out, "scenes", next_scenes) }
+    if resolve_inline_images && !same_doc_field(before, out, "scenes") {
+        let known_imgs = std.BTreeSet.new<str>()
+        if before.get_view("scenes") is .Some(bsc) {
+            collect_known_image_content_files(bsc, 0, mut known_imgs)
+        }
+        if out.get_view("scenes") is .Some(osc) &&
+            resolve_image_content_files(osc, known_imgs, cfg, roots, 0, mut pic_cache) is .Some(next_scenes) {
+            out = assigned(out, "scenes", next_scenes)
+        }
     }
     out
 }
@@ -312,7 +439,7 @@ priv fn allowed_media(s: Server, caller: isocast.proto.Caller, path: str) -> boo
         return plugin_allows_read_fs(s, ext, valid)
     }
     if !std.path.is_abs_in(std.path.host_flavor(), path) || isocast.library.has_traversal(path) { return false }
-    if !s.book.roots.allows(path) { return false }
+    if !live_root_allows_file(s.book.roots.fs_paths(), s.cfg.os, path) { return false }
     // No component may indirectly name another file. The native reader
     // repeats this constraint atomically when it opens the descriptor.
     let resolved = std.sys.Fs.resolve(path) ?? return false
@@ -322,25 +449,37 @@ priv fn allowed_media(s: Server, caller: isocast.proto.Caller, path: str) -> boo
 priv fn collect_limits(s: Server, caller: isocast.proto.Caller, before: std.json.Value, doc: std.json.Value,
     check_pages: bool, mut limits: isocast.proto.InstallLimits) needs { std.sys.Fs } fails { isocast.proto.RpcError } {
     limits.approved_hotkey_effects = s.hotkey_effects.clone()
+    let checked = std.BTreeSet.new<str>()
     for (field, path) in isocast.proto.added_media_with_approved(before, doc, s.hotkey_effects.view_of())? {
+        if checked.contains(path) { continue }
         if !allowed_media(s, caller, path) {
             fail isocast.proto.denied("$field: expected a regular file in an approved folder")
         }
+        let _ = checked.insert(path.clone())
         limits.files.push(path.clone())
     }
-    let prior = isocast.proto.items(isocast.proto.get(before, "sources"))
-    for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
-        if isocast.proto.text(row, "kind", "") != "browser" || isocast.proto.same_browser(prior, row) { continue }
-        // Direct edits go through validate_browser. A stored or imported
-        // document needs the equivalent check here, before activation.
-        if check_pages {
-            let _ = browser_page_for(s, caller, row) catch { e => {
-                if e.code == isocast.proto.NOT_PERMITTED { fail e }
-                fail isocast.proto.denied("sources: invalid browser location")
-            } }
-            if isocast.proto.flag(row, "own", false) { fail isocast.proto.denied("browser: trusted pages require a local person") }
+    if doc.get_view("sources") is .Some(dsrc) && dsrc is .List { items: drows } {
+        let prior: Vec<std.json.Value> = []
+        let prior_loaded = false
+        for i in 0..drows.len() {
+            let row = drows.get(i)
+            if isocast.proto.text(row, "kind", "") != "browser" { continue }
+            if !prior_loaded {
+                prior = isocast.proto.items(isocast.proto.get(before, "sources"))
+                prior_loaded = true
+            }
+            if isocast.proto.same_browser(prior, row) { continue }
+            // Direct edits go through validate_browser. A stored or imported
+            // document needs the equivalent check here, before activation.
+            if check_pages {
+                let _ = browser_page_for(s, caller, row) catch { e => {
+                    if e.code == isocast.proto.NOT_PERMITTED { fail e }
+                    fail isocast.proto.denied("sources: invalid browser location")
+                } }
+                if isocast.proto.flag(row, "own", false) { fail isocast.proto.denied("browser: trusted pages require a local person") }
+            }
+            limits.pages.push(row.clone())
         }
-        limits.pages.push(row.clone())
     }
     collect_hotkey_limits(s, caller, isocast.proto.get(before, "hotkeys"), isocast.proto.get(doc, "hotkeys"), mut limits)?
 }
@@ -404,11 +543,15 @@ priv fn restore_request_redacted(s: Server, mut req: isocast.proto.Request) fail
     let full = isocast.proto.get(req.params, "setup")
     if full.is_object() {
         let next = restore_redacted_value(s.ctl.setup.raw, full, "setup", "")?
+        check_browser_css_target(s.ctl.setup.raw, next)?
         if next != full { req.params = assigned(req.params, "setup", next) }
     }
     let patch = isocast.proto.get(req.params, "patch")
     if patch.is_object() {
         let next = restore_redacted_patch(s.ctl.setup.raw, patch, "patch", "")?
+        if next.get_view("sources").is_some() {
+            check_browser_css_target(s.ctl.setup.raw, isocast.proto.setup_patch(s.ctl.setup.raw, next))?
+        }
         if next != patch { req.params = assigned(req.params, "patch", next) }
     }
 }
@@ -505,16 +648,27 @@ priv fn prepare_install_with(s: Server, caller: isocast.proto.Caller, mut req: i
         if caller is .LocalPerson { .. } {
             check_stable_hotkeys(isocast.proto.get(s.ctl.setup.raw, "hotkeys"), isocast.proto.get(doc, "hotkeys"))?
         }
-        let next = if caller is .LocalPerson { .. } { onboard_expand_folder(local_clips(s.ctl.setup.raw, doc, s.cfg, s.book.roots.get()), s.cfg) } else { doc.clone() }
-        if !limits.hidden.is_empty() || !limits.hidden_apps.is_empty() {
-            check_live_window_selectors(s.cfg.os, caller, s.ctl.setup.raw, next, limits.hidden_apps, windows)?
-            next = preserve_hidden_for(s, with_limits(caller, limits.clone()), next, !patch.is_null(), mut notes)?
+        let has_hidden = !limits.hidden.is_empty() || !limits.hidden_apps.is_empty()
+        let rewritten = false
+        let next = if caller is .LocalPerson { .. } {
+            let n = onboard_expand_folder(local_clips(s.ctl.setup.raw, doc, s.cfg, s.book.roots.get()), s.cfg)
+            rewritten = n != doc
+            n
+        } else { std.json.Value.Null }
+        let use_next = caller is .LocalPerson { .. }
+        if has_hidden {
+            let cur = if use_next { next } else { doc }
+            check_live_window_selectors(s.cfg.os, caller, s.ctl.setup.raw, cur, limits.hidden_apps, windows)?
+            next = preserve_hidden_for(s, with_limits(caller, limits.clone()), cur, !patch.is_null(), mut notes)?
+            use_next = true
+            rewritten = next != doc
         }
-        if next != doc || kept_hk {
+        let eff = if use_next { next } else { doc }
+        if rewritten || kept_hk {
             let params = isocast.proto.merge_patch(req.params, isocast.proto.object([("patch", .Null), ("setup", .Null)]))
-            req.params = assigned_keeping_hotkeys(params, "setup", next)
+            req.params = assigned_keeping_hotkeys(params, "setup", eff)
         }
-        if !(caller is .LocalPerson { .. }) { collect_limits(s, caller, s.ctl.setup.raw, next, false, mut limits)? }
+        if !(caller is .LocalPerson { .. }) { collect_limits(s, caller, s.ctl.setup.raw, eff, false, mut limits)? }
     }
     // The reducer needs a disk baseline only for outputs missing from the live setup.
     if !(caller is .LocalPerson { .. }) {
@@ -773,5 +927,133 @@ test "local media selection resolves symlinks once without leaving approved root
         assert isocast.proto.strings(isocast.proto.get(rows[0], "files")) == ["$outside/clip.mkv"]
         assert isocast.proto.strings(isocast.proto.get(rows[1], "files")) == ["$shared/in.mkv"]
         assert isocast.proto.strings(isocast.proto.get(rows[2], "files")) == ["$shared/escape-link.mkv"]
+    }
+}
+
+@target(os: "linux")
+test "shared folder grants require a live directory and media paths preserve whitespace" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.with_prefix("isocast-roots")?
+        defer d.close()?
+        let base = std.sys.Fs.resolve(d.path())?
+        let shared = "$base/shared"
+        let outside = "$base/outside"
+        let spaced_root = "$base/item.png "
+        let sibling = "$base/item.png"
+        std.sys.Fs.make_dir_all(shared)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.Fs.make_dir_all(spaced_root)?
+        std.sys.write_text(sibling, "outside")?
+        std.sys.write_text("$shared/ok.png", "ok")?
+        std.sys.write_text("$shared/ok.png ", "spaced")?
+        std.sys.write_text("$shared/page.html", "<p>ok</p>")?
+        std.sys.write_text("$outside/secret.png", "no")?
+
+        let cfg = Settings { os: "linux", home: base.clone(), setup_dir: shared.clone(), obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "$base/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+
+        // Media path helpers keep non-blank paths exact while expanding ordinary local forms.
+        assert picture_path("   ", cfg).is_empty()
+        assert picture_path("$shared/ok.png ", cfg) == "$shared/ok.png "
+        assert picture_path("~/shared/ok.png", cfg) == "$base/shared/ok.png"
+        assert picture_path("ok.png", cfg) == "$shared/ok.png"
+        assert picture_path(" ok.png", cfg) == "$shared/ ok.png"
+        assert filter_asset_path("$shared/ok.png ", cfg, false).is_empty()
+        assert filter_asset_path("$shared/ok.png", cfg, false) == "$shared/ok.png"
+        assert transition_path("$shared/ok.png ", cfg, false).is_empty()
+        assert media_path("$shared/ok.png ", cfg) == "$shared/ok.png "
+        let empty_home = Settings { home: "", ..cfg.clone() }
+        assert picture_path("~/ok.png", empty_home).is_empty()
+
+        let asset = FilterAssetRef {
+            lut: false, path: "$shared/ok.png", raw_paths: ["$shared/ok.png"],
+            token: frame.Token.new(1, 0, 1), width: 4, height: 4,
+            lut_size: 0, lut_cols: 0, domain_min: [0.0; 3], domain_max: [1.0; 3],
+        }
+        let clips: Vec<Clip> = [Clip { image: false, bank_pic: true, id: "", restart: false, audio: false, sound_only: false, filter_asset: .Some(asset.clone()) }]
+        assert find_filter_asset_in_clips(clips.view_of(), false, "$shared/ok.png").is_some()
+        assert find_filter_asset_in_clips(clips.view_of(), false, "$shared/ok.png ").is_none()
+        let spaced_filter = isocast.proto.parse_json("[{\"kind\":\"image_mask\",\"path\":\"$shared/ok.png \"}]")?
+        assert !filters_match_asset(spaced_filter, "image_mask", asset)
+
+        let book = Book { dir: base.clone(), log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        book.roots.set([shared.clone(), spaced_root.clone()])?
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"t","canvas":{"width":320,"height":180,"fps":30},"sources":[],"scenes":[]}"#)?
+        let s = Server { local: 1, book, cfg: cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "c" }
+
+        assert allowed_media(s, mcp, "$shared/ok.png")
+        assert allowed_media(s, mcp, "$shared/ok.png ")
+        let liveness = std.BTreeMap.new<str, bool>()
+        assert cached_root_allows(s.book.roots.fs_paths(), "linux", "$shared/ok.png", true, mut liveness)
+        assert liveness.len() == 1 && liveness.get_cloned(shared) == .Some(true)
+        assert !cached_root_allows(s.book.roots.fs_paths(), "linux", shared, true, mut liveness)
+        assert cached_root_allows(s.book.roots.fs_paths(), "linux", shared, false, mut liveness)
+        assert !allowed_media(s, mcp, sibling)
+        assert !allowed_media(s, mcp, spaced_root)
+        let ok_page = isocast.proto.parse_json("{\"id\":\"p\",\"kind\":\"browser\",\"file\":\"$shared/page.html\",\"width\":320,\"height\":180,\"fps\":20}")?
+        assert (try browser_page(ok_page, s.book.roots, cfg, true, false)).is_ok()
+
+        // Replacing a granted directory with a regular file invalidates the grant.
+        std.sys.Fs.rename(spaced_root, "$base/former-dir")?
+        std.sys.write_text(spaced_root, "regular")?
+        assert !allowed_media(s, mcp, spaced_root)
+        assert !allowed_media(s, mcp, sibling)
+        let root_page = isocast.proto.parse_json("{\"id\":\"p\",\"kind\":\"browser\",\"file\":\"$spaced_root\",\"width\":320,\"height\":180,\"fps\":20}")?
+        assert (try browser_page(root_page, s.book.roots, cfg, true, false)).is_err()
+        let roots_vec: Vec<str> = [r.clone() for r in s.book.roots.get()]
+        assert (try authorize_input_path(s, spaced_root, roots_vec, "path", "denied")).is_err()
+        assert (try authorize_output_dir(s, spaced_root, roots_vec, "path", false)).is_err()
+
+        // Replacing a granted directory with a symlink also invalidates the grant.
+        std.sys.Fs.rename(shared, "$base/shared-orig")?
+        std.sys.Fs.symlink(outside, shared)?
+        assert !allowed_media(s, mcp, "$shared/secret.png")
+        assert (try authorize_input_path(s, shared, roots_vec, "path", "denied")).is_err()
+        assert (try authorize_output_dir(s, shared, roots_vec, "path", false)).is_err()
+    }
+}
+
+@target(os: "linux")
+test "local selection rewrites repeated links, skips prior paths, and collect_limits deduplicates" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let d = std.r#test.TempDir.with_prefix("isocast-priv-dedup")?
+        defer d.close()?
+        let base = std.sys.Fs.resolve(d.path())?
+        let shared = "$base/shared"
+        std.sys.Fs.make_dir_all(shared)?
+        std.sys.write_text("$shared/one.png", "1")?
+        std.sys.write_text("$shared/two.png", "2")?
+        std.sys.Fs.symlink("$shared/one.png", "$shared/link.png")?
+        let cfg = Settings { os: "linux", home: base.clone(), obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "$base/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let roots: Vec<str> = [shared.clone()]
+        let doc = isocast.proto.parse_json(
+            "{\"sources\":[{\"id\":\"s\",\"kind\":\"slideshow\",\"files\":[\"$shared/link.png\",\"$shared/link.png\",\"$shared/two.png\"]}]}"
+        )?
+        let first = local_clips(.Null, doc, cfg, roots.view_of())
+        let frows = isocast.proto.items(isocast.proto.get(first, "sources"))
+        assert isocast.proto.strings(isocast.proto.get(frows[0], "files")) == ["$shared/one.png", "$shared/one.png", "$shared/two.png"]
+        // A path already in `before` is not resolved again on a later edit.
+        let kept = local_clips(doc, doc, cfg, roots.view_of())
+        let krows = isocast.proto.items(isocast.proto.get(kept, "sources"))
+        assert isocast.proto.strings(isocast.proto.get(krows[0], "files")) == ["$shared/link.png", "$shared/link.png", "$shared/two.png"]
+        // collect_limits records each approved path once and still rejects unapproved entries.
+        let s = hotkeys_test_server("{}")?
+        let _ = s.book.roots.set([shared.clone()])?
+        let mcp = isocast.proto.Caller.LocalMcp { client: "mcp" }
+        let limits = isocast.proto.InstallLimits {}
+        collect_limits(s, mcp, .Null, first, false, mut limits)?
+        assert limits.files == ["$shared/one.png", "$shared/two.png"]
+        let bad_limits = isocast.proto.InstallLimits {}
+        let bad = isocast.proto.parse_json(
+            "{\"sources\":[{\"id\":\"s\",\"kind\":\"slideshow\",\"files\":[\"$shared/one.png\",\"$shared/one.png\",\"$base/nope.png\"]}]}"
+        )?
+        assert (try collect_limits(s, mcp, .Null, bad, false, mut bad_limits)) is .Err(e) &&
+            e.code == isocast.proto.NOT_PERMITTED && e.message.starts_with("sources[0].files:")
     }
 }

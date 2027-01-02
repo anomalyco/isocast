@@ -1,0 +1,301 @@
+namespace isocastd_core
+
+// Portable `status.live.monitor` (MonitorStatus) snapshot and serialization,
+// matching crates/isocast-protocol/src/api.rs::MonitorStatus and
+// crates/isocast-engine/src/record/monitor.rs.
+
+priv const MONITOR_PUBLISH_INTERVAL_TICKS: u64 = mediatime.TICKS_PER_SEC / 20 // 50 ms
+
+@derive(std.Eq)
+priv struct MonitorSnap {
+    active: bool = false,
+    epoch: u64 = 0,
+    version: u64 = 0,
+    device: str = "",
+    output: str = "",
+    error: str = "",
+    peak_l: f32 = 0.0,
+    peak_r: f32 = 0.0,
+    rms_l: f32 = 0.0,
+    rms_r: f32 = 0.0,
+    frames: u64 = 0,
+    underruns: u64 = 0,
+    buffered_ms: f64 = 0.0,
+    silent: bool = false,
+}
+
+priv struct MonitorPub {
+    last_at: u64 = 0,
+    last_active: bool = false,
+    last_epoch: u64 = 0,
+    last_version: u64 = 0,
+    last_device: str = "",
+    last_output: str = "",
+    last_error: str = "",
+}
+
+/// Matches Rust monitor.rs: ISOCAST_MONITOR_SILENT is enabled when set,
+/// non-empty, and not "0".
+priv fn parse_monitor_silent(raw: Option<str>) -> bool {
+    raw is .Some(v) && !v.is_empty() && v != "0"
+}
+
+/// On Windows, a captured application exiting or restarting (state 3) is a
+/// lifecycle event that records silence, not an audio dropout (matching
+/// crates/isocast-platform-windows/src/audio/application.rs).
+priv fn is_win_app_exit(s: Server, id: str, state: u32) -> bool {
+    s.cfg.os == "windows" && state == 3 &&
+        (s.ctl.setup.sources.any { src => src.id == id && app_kind(src.kind) })
+}
+
+priv fn clear_monitor_levels(mut snap: MonitorSnap) {
+    snap.peak_l = 0.0
+    snap.peak_r = 0.0
+    snap.rms_l = 0.0
+    snap.rms_r = 0.0
+    snap.buffered_ms = 0.0
+}
+
+priv fn clear_output_meters(mut ports: Vec<Endpoint>) {
+    for p in mut ports {
+        if p.spec.kind == "output" { p.output.meter = MeterAcc {} }
+    }
+}
+
+priv fn monitor_output_name(devices: Vec<audiograph.Device>, uid: str) -> str {
+    for d in devices {
+        if d.input { continue }
+        if !uid.is_empty() && d.uid == uid {
+            return if d.name.is_empty() { d.uid.clone() } else { d.name.clone() }
+        }
+    }
+    if uid.is_empty() {
+        for d in devices {
+            if !d.input && d.is_default {
+                return if d.name.is_empty() { d.uid.clone() } else { d.name.clone() }
+            }
+        }
+        return "default"
+    }
+    uid.clone()
+}
+
+priv fn monitor_select_error(query: str, devices: Vec<audiograph.Device>, devices_ok: bool) -> str {
+    let has_output = devices.any { d => !d.input }
+    if !devices_ok || !has_output {
+        return "audio.monitoring_device: no output device; connect or enable a sound output"
+    }
+    if query.is_empty() || std.text.eq_ignore_ascii_case(query, "default") {
+        return "audio.monitoring_device: no output device selected as the default"
+    }
+    "audio.monitoring_device: no output device matches \"$query\""
+}
+
+priv fn monitor_open_error(e: audiograph.Error) -> str {
+    match e {
+        .InvalidConfig => "audio.monitoring_device: unsupported output channel layout or sample rate",
+        .Disabled => "audio.monitoring_device: output device is disabled or unavailable",
+        .Capacity => "audio.monitoring_device: output stream limit reached",
+        _ => "audio.monitoring_device: could not open output device",
+    }
+}
+
+priv fn monitored_source_ids(setup: isocast.proto.Setup) -> Vec<str> {
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let out: Vec<str> = []
+    for i in 0..setup.sources.len() {
+        if i >= rows.len() { break }
+        let src = setup.sources[i]
+        let row = rows[i]
+        if !sound_kind(src.kind) || !isocast.proto.flag(row, "enabled", true) { continue }
+        let mode = isocast.proto.text(isocast.proto.get(row, "audio"), "monitor", "off")
+        if mode == "monitor_only" || mode == "monitor_and_output" {
+            out.push(src.id.clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn publish_monitor_parity(b: Bridge, mut ports: Vec<Endpoint>,
+    d: Demand, monitor_hold: u64, silent: bool, now: u64, mut pub_state: MonitorPub)
+    needs { audiograph.AudioIo, reactor.Reactor } {
+    let idx: Option<u64> = .None
+    for i in 0..ports.len() {
+        if !ports[i].spec.id.is_empty() && ports[i].spec.kind == "output" {
+            idx = .Some(i)
+            break
+        }
+    }
+    let active = false
+    let has_stream = false
+    let state_changed = false
+    if idx is .Some(i) {
+        let p = ports[i]
+        if p.output.attempted || p.stream.is_some() || !p.output.error.is_empty() {
+            active = true
+            has_stream = p.stream.is_some()
+            let dev_changed = if p.spec.query.is_empty() { pub_state.last_device != "default" }
+                else { pub_state.last_device != p.spec.query }
+            let out_changed = if has_stream { pub_state.last_output != p.output.name }
+                else { !pub_state.last_output.is_empty() }
+            let err_changed = if has_stream { !pub_state.last_error.is_empty() }
+                else { pub_state.last_error != p.output.error }
+            state_changed = !pub_state.last_active ||
+                d.epoch != pub_state.last_epoch ||
+                d.version != pub_state.last_version ||
+                dev_changed || out_changed || err_changed
+        }
+    }
+    if !active { state_changed = pub_state.last_active }
+    let due = has_stream && now.saturating_sub(pub_state.last_at) >= MONITOR_PUBLISH_INTERVAL_TICKS
+    if !state_changed && !due { return }
+    let snap = MonitorSnap {}
+    if active && idx is .Some(i) {
+        let p = ports[i]
+        snap.active = true
+        snap.epoch = d.epoch
+        snap.version = d.version
+        snap.device = if p.spec.query.is_empty() { "default" } else { p.spec.query.clone() }
+        snap.silent = silent
+        if p.stream is .Some(st) {
+            snap.output = p.output.name.clone()
+            if (try audiograph.AudioIo.stats(st)) is .Ok(info) {
+                snap.frames = info.frames
+                snap.underruns = info.xruns
+            }
+            if !d.covered {
+                let lvl = meter_acc_peek(p.output.meter)
+                snap.peak_l = lvl.peak_l
+                snap.peak_r = lvl.peak_r
+                snap.rms_l = lvl.rms_l
+                snap.rms_r = lvl.rms_r
+                snap.buffered_ms = monitor_hold.to_f64() * 1000.0 / 48000.0
+            }
+        } else if !p.output.error.is_empty() {
+            snap.error = p.output.error.clone()
+        }
+    }
+    if idx is .Some(i) {
+        ports[i].output.meter = MeterAcc {}
+    }
+    pub_state.last_at = now
+    pub_state.last_active = snap.active
+    pub_state.last_epoch = snap.epoch
+    pub_state.last_version = snap.version
+    pub_state.last_device = snap.device.clone()
+    pub_state.last_output = snap.output.clone()
+    pub_state.last_error = snap.error.clone()
+    b.parity.with { mut mp => mp.monitor = snap }
+    bump_parity_rev(b)
+    reactor.Reactor.signal(b.wake) ?? ()
+}
+
+priv fn build_monitor_status(s: Server) -> Option<std.json.Value> {
+    let snap = s.parity.media.monitor
+    if !snap.active { return .None }
+    let sources = monitored_source_ids(s.ctl.setup)
+    if sources.is_empty() { return .None }
+    // Never expose pre-Cover, covered, stale-epoch, or pre-edit/pre-mute levels.
+    let hide = s.ctl.cover.on || s.demand.covered ||
+        snap.epoch != s.demand.epoch || snap.version != s.demand.version
+    let peak_l = if hide { MIN_METER_DB } else { db(snap.peak_l) }
+    let peak_r = if hide { MIN_METER_DB } else { db(snap.peak_r) }
+    let rms_l = if hide { MIN_METER_DB } else { db(snap.rms_l) }
+    let rms_r = if hide { MIN_METER_DB } else { db(snap.rms_r) }
+    let buffered = if hide { 0.0 } else { snap.buffered_ms }
+    let device = if !snap.device.is_empty() { snap.device.clone() }
+        else { isocast.proto.text(isocast.proto.get(s.ctl.setup.raw, "audio"), "monitoring_device", "default") }
+    let out = std.json.object()
+    out.push("device", isocast.proto.string(device))
+    if !snap.output.is_empty() { out.push("output", isocast.proto.string(snap.output)) }
+    if !snap.error.is_empty() { out.push("error", isocast.proto.string(snap.error)) }
+    out.push("sources", isocast.proto.value(sources))
+    out.push("peak_db", isocast.proto.array([isocast.proto.value(peak_l), isocast.proto.value(peak_r)]))
+    out.push("rms_db", isocast.proto.array([isocast.proto.value(rms_l), isocast.proto.value(rms_r)]))
+    out.push("frames", isocast.proto.value(snap.frames))
+    out.push("underruns", isocast.proto.value(snap.underruns))
+    out.push("buffered_ms", isocast.proto.value(buffered))
+    if snap.silent { out.push("silent", isocast.proto.value(true)) }
+    .Some(out.finish())
+}
+
+test "monitor status matches Rust shape, parses ISOCAST_MONITOR_SILENT, and hides levels under Cover" {
+    assert !parse_monitor_silent(.None)
+    assert !parse_monitor_silent(.Some(""))
+    assert !parse_monitor_silent(.Some("0"))
+    assert parse_monitor_silent(.Some("1"))
+    assert parse_monitor_silent(.Some("true"))
+
+    assert monitor_select_error("default", [], true).contains("no output device")
+    let spk = audiograph.Device { uid: "spk-1", name: "Studio Speakers", input: false, channels: 2,
+        sample_rate: 48000, is_default: false, transport: 0, is_bluetooth_hfp: false }
+    assert monitor_select_error("default", [spk.clone()], true).contains("no output device")
+    assert monitor_select_error("Headphones", [spk.clone()], true).contains("no output device")
+    assert monitor_output_name([spk], "spk-1") == "Studio Speakers"
+
+    provide { Host.Disabled, std.sys.MemFs } {
+        let s = hotkeys_test_server(r##"{"version":1,"name":"M","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"z","kind":"tone","audio":{"monitor":"monitor_and_output"}},{"id":"a","kind":"microphone","audio":{"monitor":"monitor_only"}},{"id":"off","kind":"tone","enabled":false,"audio":{"monitor":"monitor_only"}}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"},"audio":["z"]}}}"##)?
+        s.demand.epoch = 5
+        // Absent before the output has been attempted.
+        assert build_monitor_status(s).is_none()
+
+        // Active open snapshot with silent=false omits `error` and `silent`, sorts `sources`.
+        s.demand.version = 3
+        s.parity.media.monitor = MonitorSnap {
+            active: true, epoch: 5, version: 3, device: "default", output: "Studio Speakers",
+            peak_l: 0.5, peak_r: 0.25, rms_l: 0.35, rms_r: 0.17,
+            frames: 48000, underruns: 2, buffered_ms: 64.0, silent: false,
+        }
+        let .Some(v) = build_monitor_status(s) else { assert false; return }
+        assert isocast.proto.text(v, "device", "") == "default"
+        assert isocast.proto.text(v, "output", "") == "Studio Speakers"
+        assert isocast.proto.get(v, "error").is_null()
+        assert isocast.proto.get(v, "silent").is_null()
+        assert isocast.proto.strings(isocast.proto.get(v, "sources")) == ["a", "z"]
+        assert isocast.proto.number(v, "frames", 0) == 48000
+        assert isocast.proto.number(v, "underruns", 0) == 2
+        let pk = isocast.proto.items(isocast.proto.get(v, "peak_db"))
+        assert (pk[0].as_f64() ?? -120.0) > -7.0 && (pk[1].as_f64() ?? -120.0) > -13.0
+
+        // silent=true is serialized when set.
+        s.parity.media.monitor.silent = true
+        let .Some(vs) = build_monitor_status(s) else { assert false; return }
+        assert isocast.proto.flag(vs, "silent", false)
+
+        // Cover on (even before engine clears the snapshot) forces -120 dBFS and 0 buffered_ms.
+        s.ctl.cover.on = true
+        let .Some(vc) = build_monitor_status(s) else { assert false; return }
+        let cpk = isocast.proto.items(isocast.proto.get(vc, "peak_db"))
+        let crms = isocast.proto.items(isocast.proto.get(vc, "rms_db"))
+        assert cpk[0].as_f64() == .Some(-120.0) && cpk[1].as_f64() == .Some(-120.0)
+        assert crms[0].as_f64() == .Some(-120.0) && crms[1].as_f64() == .Some(-120.0)
+        assert isocast.proto.get(vc, "buffered_ms").as_f64() == .Some(0.0)
+
+        // Cover off with a bumped epoch still hides stale pre-Cover levels until a fresh sample arrives.
+        s.ctl.cover.on = false
+        s.demand.epoch = 6
+        let .Some(ve) = build_monitor_status(s) else { assert false; return }
+        let epk = isocast.proto.items(isocast.proto.get(ve, "peak_db"))
+        assert epk[0].as_f64() == .Some(-120.0) && epk[1].as_f64() == .Some(-120.0)
+
+        // A setup-version bump (e.g. mute/unmonitor without an epoch bump) hides stale levels.
+        s.parity.media.monitor.epoch = 6
+        s.demand.version = 4
+        let .Some(vv) = build_monitor_status(s) else { assert false; return }
+        let vpk = isocast.proto.items(isocast.proto.get(vv, "peak_db"))
+        let vrms = isocast.proto.items(isocast.proto.get(vv, "rms_db"))
+        assert vpk[0].as_f64() == .Some(-120.0) && vpk[1].as_f64() == .Some(-120.0)
+        assert vrms[0].as_f64() == .Some(-120.0) && vrms[1].as_f64() == .Some(-120.0)
+        assert isocast.proto.get(vv, "buffered_ms").as_f64() == .Some(0.0)
+
+        // Error snapshot omits `output` and includes `error`.
+        s.parity.media.monitor = MonitorSnap {
+            active: true, epoch: 6, version: 4, device: "default",
+            error: "audio.monitoring_device: no output device; connect or enable a sound output",
+        }
+        let .Some(verr) = build_monitor_status(s) else { assert false; return }
+        assert isocast.proto.get(verr, "output").is_null()
+        assert isocast.proto.text(verr, "error", "").contains("no output device")
+    }
+}

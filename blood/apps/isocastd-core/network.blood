@@ -41,21 +41,15 @@ priv fn client_tls_with_ca(host: str, anchor: Option<str>) -> tlsx.ClientConfig
     move cfg
 }
 
-priv fn dial(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, setup: isocast.proto.Setup, header: [u8], key: secrets.Secret, vod: bool)
-    -> Uplink needs { Host, reactor.Reactor, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, tlsx.Tls } fails { Fault } {
-    connect_publish(mut loop_io, mut tls, setup.stream, setup.canvas.fps, header, key, vod)?
+priv fn dial(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, setup: isocast.proto.Setup, header: [u8], key: secrets.Secret, vod: bool, address: str)
+    -> Uplink needs { Host, reactor.Reactor, std.sys.Env, std.sys.Fs, std.sys.TlsRoots, tlsx.Tls } fails { Fault } {
+    connect_publish(mut loop_io, mut tls, setup.stream, setup.canvas.fps, header, key, vod, address)?
 }
 
-priv fn connect_publish(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, st: isocast.proto.Stream, fps: u32, header: [u8], key: secrets.Secret, vod: bool)
-    -> Uplink needs { Host, reactor.Reactor, std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.TlsRoots, tlsx.Tls } fails { Fault } {
+priv fn connect_publish(mut loop_io: reactor.Loop, mut tls: Vec<tlsx.Conn>, st: isocast.proto.Stream, fps: u32, header: [u8], key: secrets.Secret, vod: bool, address: str)
+    -> Uplink needs { Host, reactor.Reactor, std.sys.Env, std.sys.Fs, std.sys.TlsRoots, tlsx.Tls } fails { Fault } {
     let .Some(endpoint) = rtmp.parse_url(st.server) else { fail fault("invalid RTMP server") }
     let host = endpoint.host.clone()
-    let address = host.clone()
-    if (try reactor.Addr.ip(host, endpoint.port)).is_err() {
-        let ips = std.sys.Dns.resolve(host) ?? fail fault("stream host lookup failed")
-        if ips.is_empty() { fail fault("stream host has no addresses") }
-        address = ips[0].clone()
-    }
     let options = reactor.SocketOptions { tcp_nodelay: true, notsent_lowat_bytes: 16384, send_buf: 131072 }
     let fd = reactor.Reactor.connect_tcp(mut loop_io, address, endpoint.port, options) ?? fail fault("stream connect")
     errdefer { reactor.Reactor.close_handle(mut loop_io, fd) ?? () }
@@ -373,6 +367,7 @@ priv struct Publish {
     refusals: u64 = 0, short_lived: u64 = 0, outage_started: u64 = 0, live_at: u64 = 0, last_error: str = "",
     stop: bool = false, done: bool = false, audio_failed: bool = false, idr: u64 = 0,
     abort: bool = false, reason_code: str = "", stop_id: str = "",
+    dns: PublishDnsWait = PublishDnsWait {},
 }
 priv struct StreamWait {
     client: u64, req_id_json: str, canvas: str, ids: Vec<str>, deadline: u64,
@@ -384,6 +379,8 @@ priv struct Network {
     sampled: u64 = 0, cpu_time: Option<u64> = .None, cpu: Option<f64> = .None, volume: str = "",
     viewers: Vec<ViewerLink> = [],
     whips: u64 = 0, free: Option<u64> = .None, recording_kbps: f64 = 0.0, pipeline_failed: bool = false,
+    dns_seq: u64 = 0, dns_inflight: u64 = 0,
+    main_dns: PublishDnsWait = PublishDnsWait {}, portrait_dns: PublishDnsWait = PublishDnsWait {},
 }
 
 priv fn clear_network(mut n: Network) {
@@ -615,7 +612,7 @@ priv fn publish_rpc(mut s: Server, caller: isocast.proto.Caller, req: isocast.pr
     let start = req.method == "stream_start"
     isocast.proto.authorize(caller, req.method, req.params)?
     isocast.proto.check_params(if start { isocast.proto.Method.StreamStart } else { isocast.proto.Method.StreamStop }, req.params)?
-    if s.ctl.shutdown_requested || s.ctl.stream_state is .Stopping { fail wrong_state("stream: stopping") }
+    if start && (s.ctl.shutdown_requested || s.ctl.stream_state is .Stopping) { fail wrong_state("stream: stopping") }
     let requested = isocast.proto.get(req.params, "only")
     let only = isocast.proto.strings(requested)
     if !requested.is_null() && (!requested.is_array() || requested.len() != only.len()) {
@@ -630,6 +627,12 @@ priv fn publish_rpc(mut s: Server, caller: isocast.proto.Caller, req: isocast.pr
     let canvas = isocast.proto.text(req.params, "canvas", "main")
     check_id(canvas, "canvas")?
     let out = isocast.control.Outcome { reply: .Immediate("") }
+    if !start && s.ctl.stream_state is .Stopping {
+        if !req.notification {
+            out.reply = .Immediate(isocast.proto.success(req.id, publish_result(s)))
+        }
+        return out
+    }
     let control = req.clone()
     control.params = .Null
     if start {
@@ -689,6 +692,8 @@ priv fn publish_rpc(mut s: Server, caller: isocast.proto.Caller, req: isocast.pr
         if d.canvas == canvas && (only.is_empty() || only.contains(d.id)) {
             d.stop = true
             d.state = "stopping"
+            d.dns = PublishDnsWait {}
+            d.connected_by = 0
             stopping_ids.push(d.id.clone())
         }
     }
@@ -762,7 +767,7 @@ priv fn finish_start_wait(mut s: Server, force: bool) needs { Host } {
 
 priv fn protocol_timeout(s: Server, old: i32) -> i32 {
     let limit = if s.net.listener.is_some() || (s.net.routes.any { d => d.srt_out.is_some() }) { 2i32 }
-        else if !s.net.routes.is_empty() || s.net.whips > 0 { 10i32 } else { return old }
+        else if !s.net.routes.is_empty() || s.net.whips > 0 || s.net.main_dns.serial != 0 || s.net.portrait_dns.serial != 0 { 10i32 } else { return old }
     if old < 0 { limit } else { std.num.min(old, limit) }
 }
 
@@ -923,20 +928,62 @@ priv fn finish_publish(mut io: reactor.Loop, mut u: Uplink, mut tls: Vec<tlsx.Co
     true
 }
 
-priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publish, header: [u8], fps: u32, windows: bool, peer_active: bool)
-    -> u64 needs { srt.Associations, Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } {
-    let now = Host.wall()
+priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publish, header: [u8], fps: u32, windows: bool, peer_active: bool,
+    mut dns_seq: u64, mut dns_inflight: u64, pub_dns: PublishDnsBus)
+    -> u64 needs { srt.Associations, Host, reactor.Reactor, tlsx.Tls, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } {
+    pump_publish_at(mut io, mut tls, mut d, header, fps, windows, peer_active, mut dns_seq, mut dns_inflight, pub_dns, Host.wall(), micros())
+}
+
+priv fn pump_publish_at(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publish, header: [u8], fps: u32, windows: bool, peer_active: bool,
+    mut dns_seq: u64, mut dns_inflight: u64, pub_dns: PublishDnsBus, now: u64, now_us: u64)
+    -> u64 needs { srt.Associations, Host, reactor.Reactor, tlsx.Tls, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } {
     if d.done { return std.u64.MAX }
     if d.srt_out.is_some() || d.spec.server.starts_with("srt://") {
+        publish_dns_cancel_wait(mut d.dns, pub_dns)
         pump_srt_output(mut io, mut d, header, now)
         return std.u64.MAX
     }
     if d.up.is_none() {
-        if d.stop { retry_route(mut d, now); return std.u64.MAX }
-        if now < d.retry || header.is_empty() { return std.u64.MAX }
+        if d.stop {
+            publish_dns_cancel_wait(mut d.dns, pub_dns)
+            retry_route(mut d, now)
+            return std.u64.MAX
+        }
+        if now < d.retry || header.is_empty() {
+            publish_dns_cancel_wait(mut d.dns, pub_dns)
+            d.connected_by = 0
+            return std.u64.MAX
+        }
         d.retry = 0
         d.retry_at_us = 0
-        let u = match try connect_publish(mut io, mut tls, d.spec, fps, header, d.key, d.vod) {
+        let server = d.spec.server.clone()
+        // Measure the 10s connect budget from when the attempt starts so DNS
+        // and TCP/RTMP setup share one deadline.
+        if d.connected_by == 0 || (d.dns.serial != 0 && d.dns.server != server) {
+            d.connected_by = now.saturating_add(PUBLISH_CONNECT_TIMEOUT_MS)
+        }
+        let address = match publish_dns_step(mut d.dns, mut dns_seq, mut dns_inflight, pub_dns, server, now_us) {
+            .Pending => {
+                if now >= d.connected_by {
+                    publish_dns_cancel_wait(mut d.dns, pub_dns)
+                    d.reason_code = if d.stats.frames_sent > 0 { "disconnected" } else { "connect_failed" }
+                    retry_route_with(mut d, now, false, false, "stream host lookup timed out", peer_active)
+                }
+                return std.u64.MAX
+            },
+            .Ready(ip) => ip,
+            .Failed(msg) => {
+                d.reason_code = if d.stats.frames_sent > 0 { "disconnected" } else { "connect_failed" }
+                retry_route_with(mut d, now, false, false, msg, peer_active)
+                return std.u64.MAX
+            },
+        }
+        if now >= d.connected_by {
+            d.reason_code = if d.stats.frames_sent > 0 { "disconnected" } else { "timeout" }
+            retry_route_with(mut d, now, false, false, "timed out connecting to the server", peer_active)
+            return std.u64.MAX
+        }
+        let u = match try connect_publish(mut io, mut tls, d.spec, fps, header, d.key, d.vod, address) {
             .Ok(link) => link,
             .Err(e) => {
                 d.reason_code = if d.stats.frames_sent > 0 { "disconnected" } else { "connect_failed" }
@@ -944,7 +991,6 @@ priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publi
                 return std.u64.MAX
             },
         }
-        d.connected_by = now+10000
         u.stats = d.stats.clone()
         u.prior_bytes = d.stats.bytes_sent
         d.up = .Some(u)
@@ -1003,8 +1049,8 @@ priv fn pump_publish(mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, mut d: Publi
     std.u64.MAX
 }
 
-priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
-    needs { srt.Associations, Host, reactor.Reactor, tlsx.Tls, std.sys.Dns, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, mediaio.Storage } fails { Fault } {
+priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, pub_dns: PublishDnsBus)
+    needs { srt.Associations, Host, reactor.Reactor, tlsx.Tls, std.sys.TlsRoots, std.sys.Env, std.sys.Fs, mediaio.Storage } fails { Fault } {
     fence_routes(mut s.net, s.demand.epoch)
     let fps = s.ctl.setup.canvas.fps
     let complete = true
@@ -1019,11 +1065,17 @@ priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
         let was_live = s.net.routes[i].live
         let was_state = s.net.routes[i].state.clone()
         let was_done = s.net.routes[i].done
+        let was_dns_serial = s.net.routes[i].dns.serial
+        let was_err = s.net.routes[i].last_error.clone()
         let track = s.net.routes[i].track
         let peer_active = route_peer_active(s.net.routes.view_of(), i)
+        let dns_seq = s.net.dns_seq
+        let dns_inflight = s.net.dns_inflight
         let slot = if track < s.net.headers.len() {
-            pump_publish(mut io, mut tls, mut s.net.routes[i], s.net.headers[track], fps, s.cfg.os == "windows", peer_active)
-        } else { pump_publish(mut io, mut tls, mut s.net.routes[i], [], fps, s.cfg.os == "windows", peer_active) }
+            pump_publish(mut io, mut tls, mut s.net.routes[i], s.net.headers[track], fps, s.cfg.os == "windows", peer_active, mut dns_seq, mut dns_inflight, pub_dns)
+        } else { pump_publish(mut io, mut tls, mut s.net.routes[i], [], fps, s.cfg.os == "windows", peer_active, mut dns_seq, mut dns_inflight, pub_dns) }
+        s.net.dns_seq = dns_seq
+        s.net.dns_inflight = dns_inflight
         if slot != std.u64.MAX { remove_tls(mut s.net, mut tls, slot) }
         if s.net.routes[i].rate.changed {
             rate_changed = true
@@ -1033,6 +1085,10 @@ priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
             s.net.routes[i].stop_id = next_stop_id(mut s, "stream")
         }
         let d = s.net.routes[i]
+        let dns_err = d.last_error.starts_with("stream host ") || d.last_error == "invalid RTMP server"
+        if dns_err && ((was_dns_serial != 0 && d.dns.serial == 0 && d.up.is_none()) || (d.last_error == "invalid RTMP server" && was_err != d.last_error)) {
+            publish_dns_log_failure(mut s, d.canvas, d.id, d.last_error)
+        }
         if !was_live && d.live { show_route_live(mut s, d, now_wall) }
         if was_state != "reconnecting" && d.state == "reconnecting" { show_route_reconnecting(mut s, d, now_wall) }
         if !was_done && d.done { show_route_ended(mut s, d, now_wall) }
@@ -1056,6 +1112,7 @@ priv fn multistream(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>
     s.demand.portrait_live = portrait && live
     s.demand.stream_tracks = active_stream_tracks(s.net.routes.view_of())
     finish_start_wait(mut s, complete)
+    publish_dns_sync_active(s.net, pub_dns)
     let (r_complete, r_active, r_live, r_reconn) = sync_multistream_demand(mut s)
     complete = r_complete
     active = r_active
