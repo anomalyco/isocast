@@ -61,8 +61,9 @@ priv struct IngressPicture {
     epoch: u64 = 0, armed: bool = false,
 }
 
-priv fn irl_packet(au: mpegts.AccessUnit, epoch: u64) needs { Host } {
+priv fn irl_packet(au: mpegts.AccessUnit, epoch: u64, own_audio: bool) needs { Host } {
     let codec = match au.codec { .H264 => 1u32, .Hevc => 2u32, .Aac => 3u32, _ => return }
+    if codec == 3 && !own_audio { return }
     if au.discontinuity && codec != 3 { let _ = Host.decode(0, 0, 0, [], 0) }
     let _ = Host.decode(codec, 0, au.pts_90k ?? -1, au.data, epoch)
 }
@@ -171,49 +172,135 @@ priv fn poll_ingress(mut rows: Vec<IngressPicture>, d: Demand, origin: i64, due:
 // Source documents are persisted as JSON. Never accept a passphrase there.
 // An operator can attach a separately managed listener by omitting the URL.
 priv fn source_endpoint(raw: str) -> srt.Url fails { Fault } {
-    let bad = fault("sources.srt.url: expected plaintext loopback SRT, caller or listener, latency 0..4000 ms")
+    let bad = fault("sources.srt.url: expected plaintext SRT with an IPv4 or IPv6 address, caller or listener, latency 0..4000 ms")
     let url = srt.parse_url(raw) ?? fail bad
     errdefer url.wipe()
-    if url.host != "127.0.0.1" || url.mode == .Rendezvous || url.latency > 4000 ||
+    if !isocast.proto.ingest_ip_allowed(url.host, url.mode == .Listener) || url.mode == .Rendezvous || url.latency > 4000 ||
         !url.passphrase().is_empty() || url.pbkeylen != 0 { fail bad }
     url
 }
 
+priv fn srt_source_bonding(setup: isocast.proto.Setup, id: str) -> str {
+    if id.is_empty() { return "none" }
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "id", "") == id && isocast.proto.text(row, "kind", "") == "srt" {
+            let b = isocast.proto.text(row, "bonding", "none")
+            return if b is "backup" | "broadcast" { b } else { "none" }
+        }
+    }
+    "none"
+}
+
+priv fn srt_source_encrypted(setup: isocast.proto.Setup, id: str) -> bool {
+    if id.is_empty() { return false }
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "id", "") == id && isocast.proto.text(row, "kind", "") == "srt" {
+            return isocast.proto.flag(row, "encrypted", false)
+        }
+    }
+    false
+}
+
 // Reconcile the automatic socket before publishing a new worker mapping.
 // An operator-owned socket is never silently reassigned to another ID.
-priv fn sync_listener(mut s: Server, mut io: reactor.Loop) -> bool needs { srt.Associations, Host, reactor.Reactor } {
+priv fn sync_listener(mut s: Server, mut io: reactor.Loop) -> bool
+    needs { srt.Associations, Host, reactor.Reactor, std.sys.Fs, secrets.Secrets } {
     if !(s.cfg.os is "macos" | "linux" | "windows") { return true }
     let next = s.ingress.bindings[0]
-    if s.net.listener is .Some(r) {
-        if r.binding == next { return true }
-        if !s.auto_srt { return next.source_id.is_empty() }
+    let wanted_bond = srt_source_bonding(s.ctl.setup, next.source_id)
+    let wanted_strat = srt_parse_bonding(wanted_bond) ?? .None
+    let wanted_enc = srt_source_encrypted(s.ctl.setup, next.source_id)
+    let own = ingest_source_own_audio(s.ctl.setup, next.source_id)
+    if s.net.listener.is_some() {
+        let same = false
+        let need_stop = false
+        if s.net.listener.take() is .Some(r) {
+            if r.binding == next && (!s.auto_srt || (r.key_gen == s.ingest_x.srt_key_gen && r.pipe.bonded == wanted_strat.is_some() && (!wanted_enc || r.pipe.cipher.is_some()))) {
+                r.own_audio = own
+                if s.auto_srt && wanted_strat is .Some(pol) && r.pipe.bond.take() is .Some(b) {
+                    b.set_policy(pol)
+                    r.pipe.bond = .Some(b)
+                }
+                same = true
+            } else if s.auto_srt {
+                need_stop = true
+            }
+            s.net.listener = .Some(r)
+        }
+        if same { return true }
+        if !need_stop { return next.source_id.is_empty() }
         let _ = srt_rpc(mut s, mut io, "srt", stop_listener()) ?? return false
     }
-    if next.url.is_empty() { return true }
-    let endpoint = source_endpoint(next.url) ?? return false
-    endpoint.wipe()
-    let params = isocast.proto.object([("url", isocast.proto.string(next.url))])
-    let _ = srt_rpc(mut s, mut io, "srt", params) ?? return false
-    s.auto_srt = true
-    true
+    if next.url.is_empty() { s.ingest_x.srt_error = ""; return true }
+    let endpoint = source_endpoint(next.url) catch { e => { s.ingest_x.srt_error = e.message.clone(); return false } }
+    defer endpoint.wipe()
+    if endpoint.mode != .Listener && wanted_strat.is_some() {
+        s.ingest_x.srt_error = "bonding: use mode=listener"
+        return false
+    }
+    match try ingest_load_srt_key(mut s, next.source_id) {
+        .Ok(.Some((sz, sec))) => {
+            defer sec.wipe()
+            if (try endpoint.credential(sec.expose(), sz.to_u64())).is_err() {
+                s.ingest_x.srt_error = "srt: invalid stored passphrase"
+                return false
+            }
+        },
+        .Ok(.None) => {
+            if wanted_enc {
+                // Hold the socket closed without halting a running preview engine;
+                // srt_key_set bumps demand.version to reconcile once stored.
+                s.ingest_x.srt_error = "srt: passphrase required for encrypted source ${next.source_id}"
+                return true
+            }
+        },
+        .Err(e) => {
+            s.ingest_x.srt_error = e.message.clone()
+            return false
+        },
+    }
+    match try srt_open_bonded(mut io, endpoint.clone(), wanted_strat, false) {
+        .Ok(pipe) => {
+            s.net.listener = .Some(SrtInput { pipe, binding: next.clone(), own_audio: own, key_gen: s.ingest_x.srt_key_gen })
+            s.auto_srt = true
+            s.ingest_x.srt_error = ""
+            true
+        },
+        .Err(e) => {
+            s.ingest_x.srt_error = e.message.clone()
+            false
+        },
+    }
 }
 
 priv fn ingress_failed(mut s: Server, mut io: reactor.Loop)
     needs { Host, reactor.Reactor, std.sys.Fs, mediaio.Storage } fails { Fault } {
     s.auto_srt = false
-    message(mut s, failure("sources.srt.url: cannot open loopback socket; check the URL and active listener", false))?
+    let why = if s.ingest_x.srt_error.is_empty() {
+        "sources.srt.url: cannot open SRT socket; check the URL and active listener"
+    } else {
+        "sources.srt.url: ${s.ingest_x.srt_error}"
+    }
+    message(mut s, failure(why, false))?
     notify(mut s, .EngineStopped)?
     flush_clients(mut s, mut io)
 }
 
 priv fn stop_listener() -> std.json.Value { isocast.proto.object([("enabled", isocast.proto.value(false))]) }
 
-test "source listeners admit only plaintext loopback URLs" {
-    let good = source_endpoint("srt://127.0.0.1:9123?mode=listener&latency=120")?
-    defer good.wipe()
-    assert good.port == 9123 && good.mode == .Listener && good.latency == 120
-    for url in ["", "srt://0.0.0.0:9123", "srt://127.0.0.1:9123?mode=rendezvous",
-        "srt://127.0.0.1:9123?mode=listener&latency=4001", "srt://127.0.0.1:9123?pbkeylen=16"] {
+test "source listeners admit plaintext IP-literal SRT URLs and reject wildcards for callers" {
+    for ok_url in ["srt://127.0.0.1:9123?mode=listener&latency=120",
+        "srt://0.0.0.0:9123?mode=listener&latency=250",
+        "srt://192.168.1.20:9123?mode=listener",
+        "srt://[::1]:9123?mode=caller"] {
+        let good = source_endpoint(ok_url)?
+        defer good.wipe()
+        assert good.port == 9123
+    }
+    for url in ["", "srt://0.0.0.0:9123", "srt://example.com:9123?mode=listener",
+        "srt://224.0.0.1:9123?mode=listener", "srt://127.0.0.1:9123?mode=rendezvous",
+        "srt://127.0.0.1:9123?mode=listener&latency=4001", "srt://127.0.0.1:9123?pbkeylen=16",
+        "srt://127.0.0.1:9123?mode=listener&passphrase=abcdefghij"] {
         assert (try source_endpoint(url)).is_err()
     }
 }

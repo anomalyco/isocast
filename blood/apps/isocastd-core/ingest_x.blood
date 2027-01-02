@@ -1,14 +1,702 @@
 namespace isocastd_core
 
 // Methods this feature answers, separated by ", ".
-priv const INGEST_METHODS: str = ""
-priv struct IngestX { note: str = "" }
+priv const INGEST_METHODS: str = "ingest_status, whip_listen_enable, whip_listen_disable, whip_listen_token, srt_key_set, srt_key_clear"
 
-priv fn ingest_rpc(mut _s: Server, mut _io: reactor.Loop, mut _out: isocast.control.Outcome, _caller: isocast.proto.Caller, req: isocast.proto.Request)
-    -> std.json.Value fails { isocast.proto.RpcError } {
-    fail unavailable("${req.method}: unavailable")
+priv struct IngestX {
+    links: Vec<IngestLinkReport> = [],
+    runners: Vec<IngestFailoverRunner> = [],
+    last_scene: str = "",
+    was_covered: bool = false,
+    cover_started_ms: u64 = 0,
+    cover_paused_ms: u64 = 0,
+    cover_grace_until: u64 = 0,
+    rules_version: u64 = std.u64.MAX,
+    last_sample_ms: u64 = 0,
+    srt_key_gen: u64 = 1,
+    srt_error: str = "",
+    http: WhipHttp = WhipHttp {},
 }
-priv fn ingest_pump(mut _s: Server, mut _io: reactor.Loop) { () }
+
+priv fn ingest_srt_account(source: str) -> str { "isocast-srt-in:$source" }
+
+/// Parse a packed SRT ingest credential ("<pbkeylen>:<passphrase>").
+/// Fails closed on any malformed prefix, length, or control byte.
+priv fn ingest_parse_srt_key(bytes: [u8]) -> (u8, secrets.Secret) fails { Fault } {
+    if bytes.len() < 13 || bytes[2] != ':' { fail fault("malformed SRT passphrase") }
+    let size = if bytes[0] == '1' && bytes[1] == '6' { 16u8 }
+        else if bytes[0] == '2' && bytes[1] == '4' { 24u8 }
+        else if bytes[0] == '3' && bytes[1] == '2' { 32u8 }
+        else { fail fault("malformed SRT key length") }
+    let pass = bytes[3..]
+    if pass.len() < 10 || pass.len() > 79 { fail fault("malformed SRT passphrase length") }
+    for ch in pass {
+        if ch < 32 || ch == 127 { fail fault("malformed SRT passphrase") }
+    }
+    (size, secrets.Secret.new(pass))
+}
+
+/// Read a stored SRT ingest passphrase ("<pbkeylen>:<passphrase>").
+/// Returns `.None` only when the store succeeds and reports no entry; store
+/// read errors and malformed entries fail so callers never fall back to plaintext.
+priv fn ingest_load_srt_key(mut s: Server, source: str) -> Option<(u8, secrets.Secret)>
+    needs { std.sys.Fs, secrets.Secrets } fails { Fault } {
+    if source.is_empty() { return .None }
+    let account = ingest_srt_account(source)
+    let found = stored(s, account) catch {
+        _ => fail fault("srt: cannot read stored passphrase for $source; check the credential store"),
+    }
+    let .Some(raw) = found else { return .None }
+    defer raw.wipe()
+    let (size, sec) = ingest_parse_srt_key(raw.expose()) catch {
+        _ => fail fault("srt: stored passphrase for $source is malformed"),
+    }
+    pin_credential(mut s.pins, account, sec.expose())
+    .Some((size, sec))
+}
+
+priv fn ingest_has_srt_source(setup: isocast.proto.Setup, id: str) -> bool {
+    if id.is_empty() { return false }
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "id", "") == id && isocast.proto.text(row, "kind", "") == "srt" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ingest_collect_srt_ids(doc: std.json.Value, mut ids: Vec<str>) {
+    for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "srt" { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if !id.is_empty() && !ids.contains(id) { ids.push(id) }
+    }
+}
+
+/// Seed bug-report redaction with the raw (and packed) SRT ingest passphrase
+/// of every SRT source in the live setup and every saved collection. Fails
+/// closed via `mark_incomplete` if any collection or credential cannot be read
+/// or parsed.
+priv fn ingest_collect_report_secrets(s: Server, mut rs: ReportSecrets)
+    needs { std.sys.Fs, secrets.Secrets } {
+    let hint = store_hint(s)
+    let ids: Vec<str> = []
+    ingest_collect_srt_ids(s.ctl.setup.raw, mut ids)
+    for entry in s.book.lib.list(.Collection) {
+        let label = if entry.name.is_empty() { entry.id.clone() } else { "${entry.name} (${entry.id})" }
+        let cpath = "${s.book.dir}/collections/${entry.id}.toml"
+        let present = match try exists(cpath) {
+            .Ok(v) => v,
+            .Err(_) => { mark_incomplete(mut rs, "saved collection '$label' could not be checked"); continue },
+        }
+        if !present { continue }
+        let loaded: Option<str> = try std.sys.Fs.read_text(cpath)
+        let .Some(text) = loaded else {
+            mark_incomplete(mut rs, "saved collection '$label' could not be read")
+            continue
+        }
+        if text.is_empty() { continue }
+        let parsed_doc: Option<std.json.Value> = if (try std.json.Value.parse(text)) is .Ok(v) {
+            .Some(v)
+        } else if (try toml.parse(text)) is .Ok(tv) {
+            if (try std.json.Value.parse(toml.encode_json(tv, false))) is .Ok(v) { .Some(v) } else { .None }
+        } else { .None }
+        if parsed_doc is .Some(doc) {
+            ingest_collect_srt_ids(doc, mut ids)
+        } else {
+            mark_incomplete(mut rs, "saved collection '$label' could not be parsed")
+        }
+    }
+    for id in ids {
+        let account = ingest_srt_account(id)
+        match try stored(s, account) {
+            .Ok(.None) => {},
+            .Ok(.Some(raw)) => {
+                defer raw.wipe()
+                push_report_seed(mut rs, raw.expose())
+                match try ingest_parse_srt_key(raw.expose()) {
+                    .Ok((_, pass)) => {
+                        defer pass.wipe()
+                        push_report_seed(mut rs, pass.expose())
+                    },
+                    .Err(_) => mark_incomplete(mut rs, "SRT ingest credential for '$id' could not be parsed; $hint"),
+                }
+            },
+            .Err(_) => mark_incomplete(mut rs, "SRT ingest credential for '$id' could not be read; $hint"),
+        }
+    }
+}
+
+priv fn ingest_srt_source_id(setup: isocast.proto.Setup, requested: str) -> str {
+    if !requested.is_empty() { return requested.clone() }
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "kind", "") == "srt" {
+            let id = isocast.proto.text(row, "id", "")
+            if !id.is_empty() { return id }
+        }
+    }
+    "phone"
+}
+
+priv fn ingest_srt_key_rpc(mut s: Server, clear: bool, p: std.json.Value) -> std.json.Value
+    needs { std.sys.Fs, mediaio.Storage, secrets.Secrets } fails { isocast.proto.RpcError } {
+    let req_src = ""
+    let pass = ""
+    defer std.text.zeroize(mut pass)
+    let pbkeylen = 16u64
+    if !p.is_null() {
+        let .Object { keys, values } = p else { fail isocast.proto.invalid("params: expected an object") }
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let v = values.get(i)
+            if v.is_null() { continue }
+            match k {
+                "source" => req_src = v.as_str() ?? fail isocast.proto.invalid("source: expected a source id"),
+                "passphrase" if !clear => pass = v.as_str() ?? fail isocast.proto.invalid("passphrase: expected 10..79 printable bytes"),
+                "pbkeylen" if !clear => pbkeylen = v.as_u64() ?? fail isocast.proto.invalid("pbkeylen: expected 16, 24 or 32"),
+                _ => fail isocast.proto.invalid(if clear { "$k: unknown field; expected source" } else { "$k: unknown field; expected source, passphrase or pbkeylen" }),
+            }
+        }
+    }
+    let source = ingest_srt_source_id(s.ctl.setup, req_src)
+    if !whip_http_valid_source_id(source) {
+        fail isocast.proto.invalid("source: expected 1..64 ASCII letters, digits, '-', '_' or '.'")
+    }
+    let account = ingest_srt_account(source)
+    if clear {
+        if (try ingest_load_srt_key(mut s, source)) is .Ok(.Some((_, prev))) { prev.wipe() }
+        let empty = secrets.Secret.new([])
+        defer empty.wipe()
+        if !persist_secret(s, account, empty, true) {
+            fail wrong_state("srt_key_clear: cannot clear stored passphrase")
+        }
+        s.ingest_x.srt_error = ""
+        s.ingest_x.srt_key_gen += 1
+        s.demand.version += 1
+        return isocast.proto.object([
+            ("source", isocast.proto.string(source)),
+            ("has_passphrase", isocast.proto.value(false)),
+            ("pbkeylen", isocast.proto.value(0u64)),
+        ])
+    }
+    if !ingest_has_srt_source(s.ctl.setup, source) {
+        fail isocast.proto.invalid("source: unknown SRT source $source; add the SRT source before setting a passphrase")
+    }
+    if pbkeylen != 16 && pbkeylen != 24 && pbkeylen != 32 {
+        fail isocast.proto.invalid("pbkeylen: expected 16, 24 or 32")
+    }
+    let probe = srt.parse_url("srt://127.0.0.1:9000?mode=listener") ?? fail wrong_state("srt: unavailable")
+    defer probe.wipe()
+    probe.credential(std.bytes.of_str(pass), pbkeylen) ?? fail isocast.proto.invalid("passphrase: expected 10..79 printable bytes and pbkeylen 16, 24 or 32")
+    for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
+        if isocast.proto.text(row, "id", "") == source && isocast.proto.text(row, "kind", "") == "srt" {
+            let u_raw = isocast.proto.text(row, "url", "")
+            if !u_raw.is_empty() && (try srt.parse_url(u_raw)) is .Ok(u) {
+                defer u.wipe()
+                if u.mode != .Listener { fail isocast.proto.invalid("passphrase: encrypted SRT input requires mode=listener") }
+            }
+        }
+    }
+    if (try ingest_load_srt_key(mut s, source)) is .Ok(.Some((_, prev))) { prev.wipe() }
+    let packed = "$pbkeylen:$pass"
+    defer std.text.zeroize(mut packed)
+    let secret = secrets.Secret.new(std.bytes.of_str(packed))
+    defer secret.wipe()
+    if !persist_secret(s, account, secret, false) {
+        fail wrong_state("srt_key_set: cannot save passphrase")
+    }
+    pin_credential(mut s.pins, account, std.bytes.of_str(pass))
+    s.ingest_x.srt_error = ""
+    s.ingest_x.srt_key_gen += 1
+    s.demand.version += 1
+    isocast.proto.object([
+        ("source", isocast.proto.string(source)),
+        ("has_passphrase", isocast.proto.value(true)),
+        ("pbkeylen", isocast.proto.value(pbkeylen)),
+    ])
+}
+
+/// Real reachable IP literals on this machine: LAN IPv4 first, then LAN IPv6
+/// (excluding link-local), then loopback.
+priv fn ingest_addresses(networks: [(std.sys.IpAddr, u8)]) -> Vec<str> {
+    let out: Vec<str> = []
+    for local in [false, true] {
+        for v6 in [false, true] {
+            for (ip, _) in networks {
+                if ip == .V4(std.sys.Ipv4Addr.UNSPECIFIED) || ip == .V6(std.sys.Ipv6Addr.UNSPECIFIED) { continue }
+                if (ip is .V6(_)) != v6 { continue }
+                if loopback_ip(ip) != local { continue }
+                if ip is .V6(v) && v.octets()[0] == 0xfe && (v.octets()[1] & 0xc0) == 0x80 { continue }
+                if ip is .V4(v) && v.octets()[0] >= 224 { continue }
+                let text = ip.text()
+                if !out.contains(text) { out.push(text) }
+            }
+        }
+    }
+    if !out.contains("127.0.0.1") { out.push("127.0.0.1") }
+    out
+}
+
+/// Whether a network input source suppresses its own incoming audio because
+/// `audio_source` is `"none"` or another source's id.
+priv fn ingest_audio_muted(row: std.json.Value) -> bool {
+    let kind = isocast.proto.text(row, "kind", "")
+    if !(kind is "srt" | "whip" | "rtmp" | "rtsp") { return false }
+    let pick = isocast.proto.text(row, "audio_source", "own")
+    !pick.is_empty() && pick != "own"
+}
+
+priv fn ingest_source_own_audio(setup: isocast.proto.Setup, id: str) -> bool {
+    if id.is_empty() { return true }
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "id", "") == id { return !ingest_audio_muted(row) }
+    }
+    true
+}
+
+/// Whether an active network input source in `program.audio` delegates its audio
+/// to `target_id` while `scene_id` is on air. Cover is enforced by the caller.
+priv fn ingest_audio_delegated(setup: isocast.proto.Setup, program_audio: Vec<str>, scene_id: str, target_id: str) -> bool {
+    if target_id.is_empty() { return false }
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        let kind = isocast.proto.text(row, "kind", "")
+        if !(kind is "srt" | "whip" | "rtmp" | "rtsp") { continue }
+        if !isocast.proto.flag(row, "enabled", true) { continue }
+        let pick = isocast.proto.text(row, "audio_source", "own")
+        if pick != target_id { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if id == target_id || !program_audio.contains(id) { continue }
+        let routing = isocast.proto.get(row, "audio")
+        if isocast.proto.text(routing, "monitor", "off") == "monitor_only" { continue }
+        if isocast.proto.flag(routing, "follow_scene", false) {
+            let shown = setup.scenes.any { sc => sc.id == scene_id && sc.items.any { it => it.visible && it.source == id } }
+            if !shown { continue }
+        }
+        return true
+    }
+    false
+}
+
+priv fn ingest_has_source(setup: isocast.proto.Setup) -> bool {
+    setup.sources.any { src => src.kind is "srt" | "whip" | "rtmp" | "rtsp" }
+}
+
+priv fn ingest_srt_summary(mut s: Server, person: bool) -> std.json.Value
+    needs { Host, std.sys.Fs, secrets.Secrets } {
+    let src_id = ingest_srt_source_id(s.ctl.setup, "")
+    let has_pass = false
+    let key_len = 0u8
+    let key_err = ""
+    if person && ingest_has_srt_source(s.ctl.setup, src_id) {
+        match try ingest_load_srt_key(mut s, src_id) {
+            .Ok(.Some((sz, sec))) => {
+                has_pass = true
+                key_len = sz
+                sec.wipe()
+            },
+            .Ok(.None) => {},
+            .Err(e) => key_err = e.message.clone(),
+        }
+    } else if s.net.listener is .Some(r) {
+        has_pass = r.pipe.cipher.is_some()
+        key_len = r.pipe.url.pbkeylen
+    }
+    let b = std.json.object()
+    b.push("source", isocast.proto.string(src_id))
+    b.push("has_passphrase", isocast.proto.value(has_pass))
+    b.push("pbkeylen", isocast.proto.value(key_len))
+    if !key_err.is_empty() { b.push("key_error", isocast.proto.value(true)) }
+    b.push("aac_decode", isocast.proto.value((Host.decode(10, 0, 0, [], 0) & (1u64 << 3)) != 0))
+    if s.net.listener is .Some(r) {
+        let host = isocast.proto.ingest_bare_host(r.pipe.url.host)
+        b.push("enabled", isocast.proto.value(true))
+        b.push("connected", isocast.proto.value(r.pipe.session.state() == .Connected))
+        b.push("bind", isocast.proto.string(host))
+        b.push("port", isocast.proto.value(r.pipe.url.port))
+        b.push("bonding", isocast.proto.string(srt_bonding_name(r.pipe)))
+        b.push("encrypted", isocast.proto.value(r.pipe.cipher.is_some()))
+        let warn = srt_bind_warning(r.pipe.url, r.pipe.cipher.is_some())
+        if !warn.is_empty() { b.push("bind_warning", isocast.proto.string(warn)) }
+    } else {
+        b.push("enabled", isocast.proto.value(false))
+        b.push("connected", isocast.proto.value(false))
+        b.push("bonding", isocast.proto.string("none"))
+        b.push("encrypted", isocast.proto.value(has_pass || srt_source_encrypted(s.ctl.setup, src_id)))
+    }
+    let err_msg = if !s.ingest_x.srt_error.is_empty() { s.ingest_x.srt_error.clone() } else { key_err }
+    if !err_msg.is_empty() {
+        b.push("error", isocast.proto.string(err_msg))
+    }
+    b.finish()
+}
+
+priv fn ingest_rpc(mut s: Server, mut io: reactor.Loop, mut _out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    -> std.json.Value needs { Host, reactor.Reactor, secrets.Secrets, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let person = (caller is .LocalPerson { .. }) && !client_is_restricted(s, req.client_id)
+    match req.method {
+        "ingest_status" => {
+            if !req.params.is_null() && !req.params.is_object() {
+                fail isocast.proto.invalid("params: expected an object")
+            }
+            if req.params is .Object { keys, .. } && keys.len() > 0 {
+                fail isocast.proto.invalid("params: ingest_status takes no fields")
+            }
+            let now_ms = micros() / 1000
+            ingest_refresh_srt(mut s, now_ms)
+            if s.ingest_x.rules_version != s.demand.version {
+                ingest_sync_failover(mut s.ingest_x, s.ctl.setup)
+                s.ingest_x.rules_version = s.demand.version
+            }
+            let nets = reactor.Reactor.interfaces()
+            if s.ingest_x.http.enabled { s.ingest_x.http.networks = nets.clone() }
+            let addrs = if person { ingest_addresses(nets) } else { [] }
+            isocast.proto.object([
+                ("addresses", isocast.proto.value(addrs)),
+                ("links", ingest_links_json(s.ingest_x, now_ms)),
+                ("failover", ingest_failover_json(s.ingest_x)),
+                ("whip_listener", whip_http_status_json(s.ingest_x.http, now_ms, person)),
+                ("srt", ingest_srt_summary(mut s, person)),
+                ("local_person", isocast.proto.value(person)),
+            ])
+        },
+        "whip_listen_enable" => {
+            if !person { fail isocast.proto.denied("whip_listen_enable: requires a local person") }
+            whip_http_queue_enable(mut s, req)?
+            .Null // Deferred to whip_http_pump on this same reactor turn.
+        },
+        "whip_listen_disable" => {
+            if !person { fail isocast.proto.denied("whip_listen_disable: requires a local person") }
+            if !req.params.is_null() && !req.params.is_object() {
+                fail isocast.proto.invalid("params: expected an object")
+            }
+            if req.params is .Object { keys, .. } && keys.len() > 0 {
+                fail isocast.proto.invalid("params: whip_listen_disable takes no fields")
+            }
+            whip_http_cancel_pending(mut s, "whip_listen_enable: cancelled by whip_listen_disable")
+            whip_http_stop(mut s, mut io)
+            s.ingest_x.http.error = ""
+            whip_http_status_json(s.ingest_x.http, micros() / 1000, true)
+        },
+        "whip_listen_token" => {
+            if !person { fail isocast.proto.denied("whip_listen_token: requires a local person") }
+            whip_http_token_rpc(mut s, req.params)?
+        },
+        "srt_key_set" => {
+            if !person { fail isocast.proto.denied("srt_key_set: requires a local person") }
+            ingest_srt_key_rpc(mut s, false, req.params)?
+        },
+        "srt_key_clear" => {
+            if !person { fail isocast.proto.denied("srt_key_clear: requires a local person") }
+            ingest_srt_key_rpc(mut s, true, req.params)?
+        },
+        _ => fail unavailable("${req.method}: unavailable"),
+    }
+}
+
+priv fn ingest_refresh_srt(mut s: Server, now_ms: u64) needs { Host } {
+    if s.net.listener.take() is .Some(r) {
+        let src_id = if !r.binding.source_id.is_empty() { r.binding.source_id.clone() } else { ingest_srt_source_id(s.ctl.setup, "") }
+        let report = srt_health_report(mut r, src_id, now_ms)
+        ingest_report_link(mut s.ingest_x, report, now_ms)
+        s.net.listener = .Some(r)
+        return
+    }
+    // Keep SRT sources that have no active listener reported as offline.
+    let srt_ids: Vec<str> = []
+    for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
+        if isocast.proto.text(row, "kind", "") == "srt" && isocast.proto.flag(row, "enabled", true) {
+            let id = isocast.proto.text(row, "id", "")
+            if !id.is_empty() {
+                srt_ids.push(id.clone())
+                let bonding = isocast.proto.text(row, "bonding", "none")
+                ingest_report_link(mut s.ingest_x, IngestLinkReport {
+                    source: id, kind: "srt", enabled: false, connected: false,
+                    bonding, error: s.ingest_x.srt_error.clone(),
+                }, now_ms)
+            }
+        }
+    }
+    s.ingest_x.links.retain { l => l.kind != "srt" || srt_ids.contains(l.source) }
+}
+
+priv fn ingest_prune_whip(mut s: Server, now_ms: u64) {
+    let whip_ids: Vec<str> = []
+    for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
+        if isocast.proto.text(row, "kind", "") == "whip" && isocast.proto.flag(row, "enabled", true) {
+            let id = isocast.proto.text(row, "id", "")
+            if !id.is_empty() {
+                whip_ids.push(id.clone())
+                if !(s.ingest_x.links.any { l => l.source == id && l.kind == "whip" }) {
+                    ingest_report_link(mut s.ingest_x, IngestLinkReport {
+                        source: id, kind: "whip", enabled: s.ingest_x.http.enabled, connected: false,
+                    }, now_ms)
+                }
+            }
+        }
+    }
+    s.ingest_x.links.retain { l => l.kind != "whip" || whip_ids.contains(l.source) || l.connected }
+}
+
+priv fn ingest_apply_switch(mut s: Server, sw: IngestSwitch)
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    if s.ctl.cover.on || s.demand.covered || s.ctl.shutdown_requested { return }
+    let req = isocast.proto.Request {
+        method: "switch_scene",
+        params: isocast.proto.object([("scene", isocast.proto.string(sw.to))]),
+        notification: false,
+    }
+    let caller = isocast.proto.Caller.LocalPerson { by: "failover" }
+    let tick = command_tick(mut s, "switch_scene")
+    let now_wall = Host.wall()
+    s.ctl.live_clocks = show_active_clocks_vec(s, now_wall)
+    let command = isocast.control.handle_rpc(mut s.ctl, caller, req, tick, now_wall)
+    s.ctl.live_clocks.clear()
+    let failed = ""
+    if command.reply is .Immediate(text) && !text.is_empty() {
+        let err = isocast.proto.get(std.json.Value.parse(text) ?? .Null, "error")
+        if !err.is_null() { failed = scrub(s, isocast.proto.text(err, "message", "switch failed")) }
+    }
+    if !failed.is_empty() {
+        s.scene_tick = 0
+        if sw.runner_index < s.ingest_x.runners.len() {
+            s.ingest_x.runners[sw.runner_index].auto_scene = sw.prev_auto.clone()
+            s.ingest_x.runners[sw.runner_index].return_to = sw.prev_return.clone()
+            s.ingest_x.runners[sw.runner_index].in_offline = sw.prev_offline
+        }
+        return
+    }
+    if s.ctl.show.is_some() { s.show_dirty = true }
+    handle_method(mut s, 0, "switch_scene", command)?
+    s.scene_tick = 0
+    s.ingest_x.last_scene = s.ctl.scene.clone()
+    let ev = isocast.proto.object([
+        ("source", isocast.proto.string(sw.source)),
+        ("from", isocast.proto.string(sw.from)),
+        ("to", isocast.proto.string(sw.to)),
+        ("reason", isocast.proto.string(sw.reason)),
+        ("restored", isocast.proto.value(sw.restored)),
+    ])
+    let out = isocast.control.Outcome { reply: .Immediate("") }
+    isocast.control.emit(s.ctl, mut out, "failover", ev)
+    handle(mut s, 0, out)?
+}
+
+priv fn ingest_pump(mut s: Server, mut _io: reactor.Loop)
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { Fault } {
+    if s.ctl.shutdown_requested { return }
+    let now_ms = micros() / 1000
+    if s.ingest_x.rules_version != s.demand.version {
+        ingest_sync_failover(mut s.ingest_x, s.ctl.setup)
+        s.ingest_x.rules_version = s.demand.version
+        if s.net.listener.is_some() {
+            let own = ingest_source_own_audio(s.ctl.setup, s.ingress.bindings[0].source_id)
+            if s.net.listener.take() is .Some(r) {
+                r.own_audio = own
+                s.net.listener = .Some(r)
+            }
+        }
+    }
+    if !s.ingest_x.links.is_empty() || s.net.listener.is_some() || ingest_has_source(s.ctl.setup) {
+        if now_ms.saturating_sub(s.ingest_x.last_sample_ms) >= 100 || s.ingest_x.last_sample_ms == 0 {
+            s.ingest_x.last_sample_ms = now_ms
+            ingest_refresh_srt(mut s, now_ms)
+            ingest_prune_whip(mut s, now_ms)
+        }
+    }
+    let covered = s.ctl.cover.on || s.demand.covered
+    if ingest_step_failover(mut s.ingest_x, s.ctl.setup, s.ctl.scene, covered, now_ms) is .Some(sw) {
+        ingest_apply_switch(mut s, sw)?
+    }
+}
+
 // Milliseconds until the next pump is due, or -1.
-priv fn ingest_wait(_s: Server) -> i32 { -1 }
-priv fn ingest_status(_s: Server, mut _out: std.json.ObjectBuilder) { () }
+priv fn ingest_wait(s: Server) -> i32 needs { Host } {
+    if !s.ingest_x.http.pending_enable.is_empty() || !s.ingest_x.http.accepted.is_empty() { return 0 }
+    if !s.ingest_x.http.conns.is_empty() { return 10 }
+    let t = -1i32
+    if !s.ingest_x.runners.is_empty() || s.net.listener.is_some() || s.net.whips > 0 {
+        t = 100
+    }
+    if s.ingest_x.http.token_until_ms != 0 {
+        let now_ms = micros() / 1000
+        let left = std.num.min(60000u64, s.ingest_x.http.token_until_ms.saturating_sub(now_ms)).to_i32()
+        if t < 0 || left < t { t = left }
+    }
+    t
+}
+
+priv fn ingest_status(s: Server, mut out: std.json.ObjectBuilder) needs { Host } {
+    if s.ingest_x.links.is_empty() && s.ingest_x.runners.is_empty() &&
+        !s.ingest_x.http.enabled && !ingest_has_source(s.ctl.setup) {
+        return
+    }
+    let now_ms = micros() / 1000
+    out.push("ingest", isocast.proto.object([
+        ("links", ingest_links_json(s.ingest_x, now_ms)),
+        ("failover", ingest_failover_json(s.ingest_x)),
+        ("whip_listener", whip_http_status_json(s.ingest_x.http, now_ms, false)),
+        ("aac_decode", isocast.proto.value((Host.decode(10, 0, 0, [], 0) & (1u64 << 3)) != 0)),
+    ]))
+}
+
+priv fn ingest_event(mut s: Server, mut io: reactor.Loop, event: reactor.Event, fd: u64) -> bool
+    needs { reactor.Reactor } {
+    whip_http_event(mut s, mut io, event, fd)
+}
+
+priv fn ingest_drop_client(mut s: Server, fd: u64) {
+    let kept: Vec<WhipPendingEnable> = []
+    let jobs = std.mem.take(mut s.ingest_x.http.pending_enable)
+    for job in move jobs {
+        if job.client == fd { job.custom_key.wipe() } else { kept.push(move job) }
+    }
+    s.ingest_x.http.pending_enable = move kept
+}
+
+test "ingest audio delegation and address ordering" {
+    let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"A","sources":[{"id":"phone","kind":"whip","audio_source":"mic","audio":{"follow_scene":true}},{"id":"mic","kind":"mic"}],"scenes":[{"id":"live","items":[{"source":"phone"}]},{"id":"brb","items":[]}]}"#)?
+    let rows = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    assert ingest_audio_muted(rows[0]) && !ingest_audio_muted(rows[1])
+    assert !ingest_source_own_audio(setup, "phone")
+    assert ingest_audio_delegated(setup, ["phone"], "live", "mic")
+    assert !ingest_audio_delegated(setup, ["phone"], "brb", "mic")
+    assert !ingest_audio_delegated(setup, [], "live", "mic")
+
+    let nets: Vec<(std.sys.IpAddr, u8)> = [
+        (std.sys.IpAddr.parse("127.0.0.1")?, 8u8),
+        (std.sys.IpAddr.parse("fe80::1")?, 64u8),
+        (std.sys.IpAddr.parse("10.0.0.5")?, 24u8),
+        (std.sys.IpAddr.parse("fd00::5")?, 64u8),
+    ]
+    let addrs = ingest_addresses(nets)
+    assert addrs == ["10.0.0.5", "fd00::5", "127.0.0.1"]
+}
+
+priv fn ingest_test_server(setup_json: str, file_keys: bool) -> Server fails { isocast.proto.RpcError } {
+    let cfg = Settings { os: "linux", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+        service: "dev.isocast.stream", plugins: "", file_keys, report_to: "", twitch: "", youtube: "", kick: "",
+        stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+        cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+    let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+    let setup = isocast.proto.parse_setup(setup_json)?
+    Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+}
+
+test "SRT ingest key load fails closed on malformed or unreadable store without opening plaintext" {
+    let doc = r#"{"version":1,"name":"IRL","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"phone","kind":"srt","url":"srt://127.0.0.1:9550?mode=listener&latency=120"}],"scenes":[{"id":"live","items":[]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"#
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, srt.Associations.Disabled, secrets.Secrets.Disabled, reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }) } {
+        let io = reactor.Reactor.open(reactor.Config { max_conns: 16 })?
+        defer reactor.Reactor.close(move io)
+
+        // 1. Disabled/unreadable native secret store -> refuses to open plaintext.
+        let s_locked = ingest_test_server(doc, false)?
+        fence_inputs(mut s_locked)
+        assert (try ingest_load_srt_key(mut s_locked, "phone")).is_err()
+        assert !sync_listener(mut s_locked, mut io)
+        assert s_locked.net.listener.is_none() && !s_locked.ingest_x.srt_error.is_empty()
+        let sum_locked = ingest_srt_summary(mut s_locked, true)
+        assert isocast.proto.flag(sum_locked, "key_error", false) && !isocast.proto.text(sum_locked, "error", "").is_empty()
+
+        // 2. File store with absent key -> allowed to open unencrypted.
+        let s_file = ingest_test_server(doc, true)?
+        fence_inputs(mut s_file)
+        assert (try ingest_load_srt_key(mut s_file, "phone")) is .Ok(.None)
+
+        // 2b. File store with absent key and encrypted: true -> socket stays closed.
+        let enc_doc = doc.replace("\"kind\":\"srt\"", "\"kind\":\"srt\",\"encrypted\":true")
+        let s_enc = ingest_test_server(enc_doc, true)?
+        fence_inputs(mut s_enc)
+        assert sync_listener(mut s_enc, mut io)
+        assert s_enc.net.listener.is_none() && s_enc.ingest_x.srt_error.contains("passphrase required")
+        let sum_enc = ingest_srt_summary(mut s_enc, true)
+        assert !isocast.proto.flag(sum_enc, "enabled", true) && isocast.proto.flag(sum_enc, "encrypted", false)
+        assert !isocast.proto.flag(sum_enc, "has_passphrase", true) && !isocast.proto.text(sum_enc, "error", "").is_empty()
+
+        // 3. File store with malformed key -> refuses to open plaintext and surfaces error.
+        std.sys.Fs.make_dir_all("/book/keys")?
+        let kp = file_for(s_file, ingest_srt_account("phone"))
+        std.sys.write_text(kp, "99:not-a-valid-entry")?
+        assert (try ingest_load_srt_key(mut s_file, "phone")).is_err()
+        assert !sync_listener(mut s_file, mut io)
+        assert s_file.net.listener.is_none() && s_file.ingest_x.srt_error.contains("malformed")
+        let sum_bad = ingest_srt_summary(mut s_file, true)
+        assert isocast.proto.flag(sum_bad, "key_error", false)
+    }
+}
+
+test "whip_listen_disable cancels prior queued enables and sticky restriction blocks person-only RPCs" {
+    let doc = r#"{"version":1,"name":"IRL","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"phone","kind":"srt","url":"srt://127.0.0.1:9551?mode=listener"}],"scenes":[{"id":"live","items":[]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"#
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, secrets.Secrets.Memory, reactor.Reactor.Sim(reactor.Faults { capacity: 65536, max_write: 65536 }) } {
+        let io = reactor.Reactor.open(reactor.Config { max_conns: 16 })?
+        defer reactor.Reactor.close(move io)
+        let s = ingest_test_server(doc, false)?
+        let line = ipc.LineCodec.new(4096)?
+        let outbox = ipc.Outbox.new(65536)?
+        s.clients.push(Client { fd: 10, line, out: outbox })
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let person = isocast.proto.Caller.LocalPerson { by: "local" }
+
+        // Queue enable, verify internal whip_http_stop leaves pending_enable alone.
+        let en = isocast.proto.Request { id: isocast.proto.value(1u64), client_id: 10, method: "whip_listen_enable", params: isocast.proto.object([("bind", isocast.proto.string("127.0.0.1")), ("port", isocast.proto.value(18443u64))]) }
+        assert ingest_rpc(mut s, mut io, mut out, person, en)?.is_null()
+        assert s.ingest_x.http.pending_enable.len() == 1
+        whip_http_stop(mut s, mut io)
+        assert s.ingest_x.http.pending_enable.len() == 1
+
+        // Explicit whip_listen_disable drains pending_enable and queues a cancellation error.
+        let dis = isocast.proto.Request { id: isocast.proto.value(2u64), client_id: 10, method: "whip_listen_disable", params: isocast.proto.object([]) }
+        let rep = ingest_rpc(mut s, mut io, mut out, person, dis)?
+        assert !isocast.proto.flag(rep, "enabled", true)
+        assert s.ingest_x.http.pending_enable.is_empty()
+        let queued = std.text.from_utf8_slice(s.clients[0].out.peek()) ?? ""
+        assert queued.contains("cancelled")
+
+        // Sticky restriction: once client.restricted is true, omitting `by` is still denied.
+        s.clients[0].restricted = true
+        for m in ["whip_listen_enable", "whip_listen_disable", "whip_listen_token", "srt_key_set", "srt_key_clear"] {
+            let r = isocast.proto.Request { id: isocast.proto.value(3u64), client_id: 10, method: m.clone(), params: isocast.proto.object([]) }
+            assert (try ingest_rpc(mut s, mut io, mut out, person, r)).is_err()
+        }
+        let st_req = isocast.proto.Request { id: isocast.proto.value(4u64), client_id: 10, method: "ingest_status", params: isocast.proto.object([]) }
+        let st = ingest_rpc(mut s, mut io, mut out, person, st_req)?
+        assert !isocast.proto.flag(st, "local_person", true) && isocast.proto.items(isocast.proto.get(st, "addresses")).is_empty()
+    }
+}
+
+test "srt_key_set requires an existing SRT source and report redaction covers inactive collections" {
+    let active = r#"{"version":1,"name":"Other","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"tone","kind":"tone"}],"scenes":[{"id":"main","items":[]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"#
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, secrets.Secrets.Memory } {
+        let s = ingest_test_server(active, true)?
+        // Reject unknown and non-SRT sources.
+        assert (try ingest_srt_key_rpc(mut s, false, isocast.proto.parse_json(r#"{"source":"ghost","passphrase":"velvet mango 42"}"#)?)).is_err()
+        assert (try ingest_srt_key_rpc(mut s, false, isocast.proto.parse_json(r#"{"source":"tone","passphrase":"velvet mango 42"}"#)?)).is_err()
+
+        // Save an inactive collection with an SRT source and a stored passphrase (empty s.pins, simulating restart).
+        let cid = s.book.lib.import_json(.Collection, r#"{"name":"IRL","scenes":[{"id":"live"}]}"#, false)?
+        std.sys.Fs.make_dir_all("/book/collections")?
+        std.sys.Fs.make_dir_all("/book/keys")?
+        let cpath = "/book/collections/$cid.toml"
+        std.sys.write_text(cpath, "version = 1\nname = \"IRL\"\nsources = [{id = \"fieldcam\", kind = \"srt\", enabled = false}]\n")?
+        let kp = file_for(s, ingest_srt_account("fieldcam"))
+        std.sys.write_text(kp, "16:velvet mango 42")?
+
+        let rs = collect_report_secrets(s)
+        defer wipe_report_secrets(mut rs)
+        assert !rs.incomplete
+        let scrubbed = scrub_with_report_secrets(rs, "The phone rejected velvet mango 42.")
+        assert !scrubbed.contains("velvet mango 42") && scrubbed.contains("[redacted]")
+
+        // Malformed stored credential marks redaction incomplete (fail closed).
+        std.sys.write_text(kp, "bad-format")?
+        let rs_bad = collect_report_secrets(s)
+        defer wipe_report_secrets(mut rs_bad)
+        assert rs_bad.incomplete
+
+        // Unparseable saved collection also marks redaction incomplete.
+        std.sys.write_text(kp, "16:velvet mango 42")?
+        std.sys.write_text(cpath, "not = [valid toml")?
+        let rs_toml = collect_report_secrets(s)
+        defer wipe_report_secrets(mut rs_toml)
+        assert rs_toml.incomplete
+    }
+}

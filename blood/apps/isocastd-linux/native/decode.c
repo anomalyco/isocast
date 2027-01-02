@@ -45,6 +45,11 @@ typedef struct {
     long (*create)(Decoder **);
     void (*destroy)(Decoder *);
     Decoder *decoder;
+    void *opus_lib;
+    void *(*opus_create)(int, int, int *);
+    int (*opus_decode)(void *, const uint8_t *, int, float *, int, int);
+    void (*opus_destroy)(void *);
+    void *opus;
 } Backend;
 
 static bool bind_backend(void *ctx, void *lib) {
@@ -64,14 +69,41 @@ static bool bind_backend(void *ctx, void *lib) {
 }
 
 static unsigned open_backend(Backend *b) {
-    return oh264_load_default_linux(bind_backend, b) ? (1u << 1) : 0;
+    unsigned mask = oh264_load_default_linux(bind_backend, b) ? (1u << 1) : 0;
+    void *olib = dlopen("libopus.so.0", RTLD_NOW | RTLD_LOCAL);
+    if (olib) {
+        b->opus_create = dlsym(olib, "opus_decoder_create");
+        b->opus_decode = dlsym(olib, "opus_decode_float");
+        b->opus_destroy = dlsym(olib, "opus_decoder_destroy");
+        if (b->opus_create && b->opus_decode && b->opus_destroy) {
+            b->opus_lib = olib;
+            mask |= 1u << 8;
+        } else {
+            dlclose(olib);
+        }
+    }
+    return mask;
+}
+
+static void close_opus(Backend *b) {
+    if (b->opus) {
+        b->opus_destroy(b->opus);
+        b->opus = NULL;
+    }
 }
 
 static void close_backend(Backend *b) {
+    close_opus(b);
+    if (b->opus_lib) { dlclose(b->opus_lib); b->opus_lib = NULL; }
     if (b->lib) dlclose(b->lib);
 }
 
-enum { TICKS = 141120000, BANK = 19740, DEPTH = 8, QUEUE = 16, MAX_AU = 4194304 };
+enum {
+    TICKS = 141120000, BANK = 19740, DEPTH = 8, QUEUE = 48,
+    MAX_AU = 4194304, MAX_OPUS = 4096, OPUS_MAX_FRAME = 5760, SAMPLES = 48000 * 3
+};
+
+typedef struct { float l, r; int64_t stamp, arrived_lo, arrived_hi; } Pair;
 
 typedef struct {
     uint8_t *data;
@@ -90,13 +122,14 @@ typedef struct {
 typedef struct {
     pthread_mutex_t lock;
     pthread_cond_t wake;
-    bool enabled, running;
-    uint64_t generation, received, decoded;
-    int64_t origin;
+    bool enabled, running, pcm_arrived_valid;
+    uint64_t generation, received, decoded, decoded_audio;
+    int64_t origin, pcm_arrived_lo, pcm_arrived_hi;
     unsigned ready, head, count, cursor;
     size_t bytes;
     Unit queue[QUEUE];
     Frame frames[DEPTH], shown;
+    Pair *sound;
 } Channel;
 
 #define CHANNEL_INIT { .lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER }
@@ -110,9 +143,10 @@ static void wake(Channel *c) { pthread_cond_signal(&c->wake); }
 typedef struct { uint8_t *p; size_t n; } Set;
 typedef struct {
     Set sets[2];
-    int64_t base, source;
+    int64_t base, source, abase, prev_audio_arrived;
+    uint32_t asource;
     unsigned kind, width, height;
-    bool started;
+    bool started, has_prev_audio;
     Backend backend;
 } Video;
 
@@ -372,7 +406,99 @@ static size_t prefix(const uint8_t *p, size_t n, size_t i) {
 
 // Compact only slices into the AU copy. A parameter change closes the
 // reference chain; start the new decoder with one complete Annex-B key AU.
+static float clean_sample(float x) {
+    return (x == x && x >= -16.0f && x <= 16.0f) ? x : 0.0f;
+}
+
+// Opus RTP uses an independent 48 kHz 32-bit clock (2940 media ticks/sample).
+static void decode_opus(Channel *c, Video *v, Unit u, uint64_t epoch) {
+    Backend *b = &v->backend;
+    if (!b->opus_lib || u.len > MAX_OPUS) return;
+    if (!b->opus) {
+        int err = 0;
+        b->opus = b->opus_create(48000, 2, &err);
+        if (!b->opus) return;
+    }
+    float pcm[OPUS_MAX_FRAME * 2];
+    int frames = b->opus_decode(b->opus, u.data, (int)u.len, pcm, OPUS_MAX_FRAME, 0);
+    if (frames <= 0 || frames > OPUS_MAX_FRAME) return;
+    int64_t at = u.arrived + TICKS / 20;
+    if (u.pts >= 0 && u.pts <= INT64_C(0xffffffff)) {
+        uint32_t ts = (uint32_t)u.pts;
+        int32_t delta = (int32_t)(ts - v->asource);
+        int64_t cand = v->abase + (int64_t)delta * 2940;
+        if (!v->abase || cand < u.arrived - TICKS / 2 || cand > u.arrived + TICKS / 12) {
+            v->asource = ts;
+            v->abase = cand = u.arrived + TICKS / 20;
+        }
+        at = cand;
+    }
+    int64_t a_lo = v->has_prev_audio && v->prev_audio_arrived < u.arrived ? v->prev_audio_arrived : u.arrived;
+    int64_t a_hi = v->has_prev_audio && v->prev_audio_arrived > u.arrived ? v->prev_audio_arrived : u.arrived;
+    v->prev_audio_arrived = u.arrived;
+    v->has_prev_audio = true;
+    lock(c);
+    if (c->enabled && c->generation == epoch) {
+        if (!c->sound) c->sound = calloc(SAMPLES, sizeof(Pair));
+        if (c->sound) {
+            int64_t pos = (at - c->origin) / 2940;
+            for (int j = 0; j < frames; ++j, ++pos) {
+                if (pos >= 0) {
+                    c->sound[pos % SAMPLES] = (Pair){
+                        clean_sample(pcm[2 * j]),
+                        clean_sample(pcm[2 * j + 1]),
+                        pos + 1, a_lo, a_hi
+                    };
+                }
+            }
+            ++c->decoded_audio;
+        }
+    }
+    unlock(c);
+}
+
+void iso_decode_pcm(uint32_t stream, int64_t pos, float *dst, size_t n) {
+    if (stream >= 4 || n != 256 || !dst) return;
+    Channel *c = &channels[stream];
+    lock(c);
+    bool valid = false;
+    int64_t lo = INT64_MAX, hi = INT64_MIN;
+    if (c->enabled && c->sound) {
+        for (int j = 0; j < 128; ++j, ++pos) {
+            if (pos >= 0) {
+                Pair f = c->sound[pos % SAMPLES];
+                if (f.stamp == pos + 1) {
+                    dst[j] = f.l; dst[j + 128] = f.r;
+                    if (f.arrived_lo < lo) lo = f.arrived_lo;
+                    if (f.arrived_hi > hi) hi = f.arrived_hi;
+                    valid = true;
+                }
+            }
+        }
+    }
+    c->pcm_arrived_valid = valid;
+    c->pcm_arrived_lo = valid ? lo : 0;
+    c->pcm_arrived_hi = valid ? hi : 0;
+    unlock(c);
+}
+
+int64_t iso_decode_pcm_arrived(uint32_t stream, uint8_t *out, size_t n) {
+    if (stream >= 4 || !out || n < 16) return -1;
+    Channel *c = &channels[stream];
+    lock(c);
+    bool valid = c->enabled && c->pcm_arrived_valid;
+    uint64_t lo = (uint64_t)c->pcm_arrived_lo, hi = (uint64_t)c->pcm_arrived_hi;
+    unlock(c);
+    if (!valid) return 0;
+    for (unsigned k = 0; k < 8; ++k) {
+        out[7 - k] = (uint8_t)(lo >> (k * 8));
+        out[15 - k] = (uint8_t)(hi >> (k * 8));
+    }
+    return 1;
+}
+
 static void decode_unit(Channel *c, Video *v, Unit u, uint64_t epoch) {
+    if (u.kind == 8) { decode_opus(c, v, u, epoch); return; }
     if (v->kind != u.kind) {
         reset_video(v);
         v->kind = u.kind;
@@ -454,7 +580,12 @@ static void *worker(void *arg) {
                 active = c->generation;
                 unlock(c);
                 reset_video(&v);
+                close_opus(&v.backend);
                 v.base = 0;
+                v.abase = 0;
+                v.asource = 0;
+                v.prev_audio_arrived = 0;
+                v.has_prev_audio = false;
                 lock(c);
                 continue;
             }
@@ -512,6 +643,11 @@ static void fence(Channel *c, unsigned op, int64_t stamp, uint64_t token) {
     memset(c->frames, 0, sizeof c->frames);
     c->cursor = 0;
     c->decoded = 0;
+    c->decoded_audio = 0;
+    if (c->sound) memset(c->sound, 0, (size_t)SAMPLES * sizeof(Pair));
+    c->pcm_arrived_valid = false;
+    c->pcm_arrived_lo = 0;
+    c->pcm_arrived_hi = 0;
     if (c->enabled && !c->running) c->running = launch(c);
     wake(c);
     unlock(c);
@@ -519,19 +655,19 @@ static void fence(Channel *c, unsigned op, int64_t stamp, uint64_t token) {
     for (unsigned i = 0; i <= DEPTH; ++i) release_frame(retired[i]);
 }
 
-// Reset, AVC, HEVC, AAC, acquire, disarm, count, arm. The receive token
-// fences both sides of the copy. Only acquire takes a surface token.
+// Reset, AVC, HEVC, AAC, acquire, disarm, count, arm, Opus, audio count, ready.
+// The receive token fences both sides of the copy. Only acquire takes a surface token.
 uint64_t iso_decode(uint32_t op, uint32_t stream, int64_t stamp, const uint8_t *data,
                     size_t n, uint64_t token) {
-    if (stream >= 4 || op > 7) return 0;
+    if (stream >= 4 || op > 10) return 0;
     Channel *c = &channels[stream];
     if (op == 0 || op == 5 || op == 7) {
         fence(c, op, stamp, token);
         return 0;
     }
-    if (op == 6) {
+    if (op == 6 || op == 9 || op == 10) {
         lock(c);
-        uint64_t count = c->decoded;
+        uint64_t count = op == 6 ? c->decoded : (op == 9 ? c->decoded_audio : (uint64_t)c->ready);
         unlock(c);
         return count;
     }
@@ -539,7 +675,7 @@ uint64_t iso_decode(uint32_t op, uint32_t stream, int64_t stamp, const uint8_t *
         if (token >> 48 != BANK || (uint16_t)(token >> 32) != stream || !(uint32_t)token) return 0;
         return acquire(c, stamp, token);
     }
-    if (op != 1 || !data || !n || n > MAX_AU) return 0;
+    if ((op != 1 && op != 8) || !data || !n || n > (op == 8 ? (size_t)MAX_OPUS : (size_t)MAX_AU)) return 0;
     lock(c);
     uint64_t epoch = c->enabled && c->received == token && (c->ready & (1u << op)) &&
         c->count < QUEUE && n <= MAX_AU - c->bytes ? c->generation : 0;

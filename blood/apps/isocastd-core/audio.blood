@@ -164,13 +164,17 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Ve
         let routing = isocast.proto.get(item, "audio")
         let mode = isocast.proto.text(routing, "monitor", "off")
         let enabled = isocast.proto.flag(item, "enabled", true)
-        let active = enabled && mode != "monitor_only" && names.contains(src.id)
-        let isolated = enabled && iso.contains(src.id)
-        let monitor = enabled && !c.cover.on && (mode == "monitor_only" || mode == "monitor_and_output")
+        let suppressed = ingest_audio_muted(item)
+        let active = enabled && !suppressed && mode != "monitor_only" && names.contains(src.id)
+        let isolated = enabled && !suppressed && iso.contains(src.id)
+        let monitor = enabled && !suppressed && !c.cover.on && (mode == "monitor_only" || mode == "monitor_and_output")
         if isocast.proto.flag(routing, "follow_scene", false) {
             let shown = main_shown.contains(src.id)
             active = active && shown
             monitor = monitor && shown
+        }
+        if enabled && !suppressed && mode != "monitor_only" && !active && ingest_audio_delegated(c.setup, names, selected, src.id) {
+            active = true
         }
         let cover_safe = false
         if src.kind == "media" {
@@ -228,20 +232,25 @@ priv fn retarget_scene_sounds(mut d: Demand, setup: isocast.proto.Setup, scene_i
         let follow_scene = false
         let enabled = true
         let media_restart = true
+        let suppressed = false
         if raw_opt is .Some(raw) && raw.at_view(i) is .Some(item) {
             enabled = isocast.proto.flag(item, "enabled", true)
             media_restart = isocast.proto.flag(item, "restart_on_activate", true)
+            suppressed = ingest_audio_muted(item)
             if item.get_view("audio") is .Some(routing) {
                 mode = isocast.proto.text(routing, "monitor", "off")
                 follow_scene = isocast.proto.flag(routing, "follow_scene", false)
             }
         }
-        let active = enabled && mode != "monitor_only" && names.contains(src.id)
-        let monitor = enabled && (mode == "monitor_only" || mode == "monitor_and_output")
+        let active = enabled && !suppressed && mode != "monitor_only" && names.contains(src.id)
+        let monitor = enabled && !suppressed && (mode == "monitor_only" || mode == "monitor_and_output")
         if follow_scene {
             let shown = main_shown.contains(src.id)
             active = active && shown
             monitor = monitor && shown
+        }
+        if enabled && !suppressed && mode != "monitor_only" && !active && ingest_audio_delegated(setup, names, scene_id, src.id) {
+            active = true
         }
         if src.kind == "media" {
             let placed = placed_set.contains(src.id)
@@ -441,7 +450,7 @@ priv struct Voice {
     name: str = "", id_lo: u64 = 0, id_hi: u64 = 0, live: bool = false, mic: bool = false, last: f32 = 0.0, attack: bool = false,
     clip: Option<u32> = .None, media: bool = false, began: u64 = 0, active: bool = false, restart: bool = false, latched: bool = false,
     prev_clip: Option<u32> = .None, prev_began: u64 = 0, handoff_at: u64 = 0,
-    external: u32 = 33,
+    external: u32 = 36,
 }
 
 priv struct IsoAudio {
@@ -551,9 +560,14 @@ priv fn mixer_with(setup: isocast.proto.Setup, clips: Vec<Clip>, delay: u32, vst
         let src = setup.sources[si]
         let input = audiograph.Input.new(48000, true)
         input.strip.pan = src.pan.to_f32()
-        let external = if src.kind == "browser" { web_slot(setup, src.id) } else if src.kind == "srt" { 32u32 } else { 33u32 }
+        let external = if src.kind == "browser" {
+            let ws = web_slot(setup, src.id); if ws < 32 { ws } else { 36u32 }
+        } else if src.kind == "srt" { 32u32 }
+        else if src.kind == "whip" {
+            let ws = whip_stream(setup, src.id); if ws >= 1 && ws <= 3 { 32u32 + ws } else { 36u32 }
+        } else { 36u32 }
         let (id_lo, id_hi) = sound_id_digest(src.id)
-        let v = Voice { name: src.id.clone(), id_lo, id_hi, live: live_sound(src.kind) || external <= 32, mic: isocast.proto.cover_mic_kind(src.kind), external }
+        let v = Voice { name: src.id.clone(), id_lo, id_hi, live: live_sound(src.kind) || external <= 35, mic: isocast.proto.cover_mic_kind(src.kind), external }
         if src.kind == "media" {
             v.media = true
             if (clips.find_index { row => row.id == src.id && !row.offline && (row.audio || (row.playlist.is_none() && row.sound_only)) }) is .Some(i) {
@@ -730,7 +744,7 @@ priv fn sample_block_handoff(live: bool, external: u32, clip: Option<u32>, media
     let block = audiograph.Block.silence()
     if !running { return block }
     let pos = start.saturating_sub(began).to_i64()-ctl.offset
-    if external <= 32 {
+    if external <= 35 {
         Host.browser_pcm(external, pos, mut block.samples)
     } else if live {
         block = captured(ports, name, pos, false)
@@ -839,7 +853,7 @@ priv fn capture_ready_end(m: Mixer, d: Demand, ports: Vec<Endpoint>, target_end:
     let floor_limit = target_end.saturating_sub(CAPTURE_STALL_LIMIT)
     for j in 0..m.voices.len() {
         let v = m.voices[j]
-        if !v.live || v.external <= 32 || v.comp_latency == 0 { continue }
+        if !v.live || v.external <= 35 || v.comp_latency == 0 { continue }
         let ctl = voice_control(m, d, j)
         if ctl.offset < 0 { continue }
         let active = if local { ctl.monitor } else { ctl.active }
@@ -914,7 +928,7 @@ priv fn source_blocks_until(mut m: Mixer, d: Demand, ports: Vec<Endpoint>, runni
 priv fn source_voice_block(mut m: Mixer, j: u64, d: Demand, ports: Vec<Endpoint>, running: bool, disk: bool, local: bool,
     vod_only: bool, end_limit: Option<u64>) needs { Host } fails { Fault } {
         let ctl = voice_control(m, d, j)
-        let device = m.voices[j].live && m.voices[j].external > 32
+        let device = m.voices[j].live && m.voices[j].external > 35
         let at = m.cursor.to_i64()
         let past = at >= m.floor && at-ctl.offset >= m.floor
         let public = ctl.assigned && running && (ctl.cover_safe || past)
