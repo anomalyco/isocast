@@ -317,6 +317,7 @@ int32_t LEAF(status)(uint64_t id) {
 int32_t LEAF(control)(uint64_t id, uint32_t op, uint32_t value) {
     Session *s = get(id);
     if (!s) return STALE;
+    if (op == 4) { s->failed = true; return put(s, 0); }
     if (s->failed) return put(s, FAULT);
     if (s->eos) return put(s, op == 3 ? 0 : INVALID);
     if (op == 0) { s->force = true; return put(s, 0); }

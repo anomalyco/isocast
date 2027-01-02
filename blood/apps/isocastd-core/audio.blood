@@ -41,8 +41,8 @@ priv fn sound_matches(ctl: Sound, name: str) -> bool {
 priv fn source_input_sig(row: std.json.Value) -> str {
     let skind = isocast.proto.text(row, "kind", "")
     let sfiles = isocast.proto.get(row, "files").encode()
-    let sspeed = isocast.proto.get(row, "speed").encode()
-    let sloop = isocast.proto.get(row, "loop").encode()
+    let sspeed = std.json.Value.from_f64(isocast.proto.get(row, "speed").as_f64() ?? 1.0).encode()
+    let sloop = isocast.proto.value(isocast.proto.flag(row, "loop", false)).encode()
     let srst = isocast.proto.value(isocast.proto.flag(row, "restart_on_activate", true)).encode()
     let sdev = isocast.proto.get(row, "device").encode()
     let sapp = isocast.proto.get(row, "app").encode()
@@ -168,12 +168,10 @@ priv fn sound_controls(mut d: Demand, c: isocast.control.Controller, filters: Ve
         let active = enabled && !suppressed && mode != "monitor_only" && names.contains(src.id)
         let isolated = enabled && !suppressed && iso.contains(src.id)
         let monitor = enabled && !suppressed && !c.cover.on && (mode == "monitor_only" || mode == "monitor_and_output")
-        if isocast.proto.flag(routing, "follow_scene", false) {
-            let shown = main_shown.contains(src.id)
-            active = active && shown
-            monitor = monitor && shown
-        }
-        if !c.cover.on && enabled && !suppressed && mode != "monitor_only" && !active && ingest_audio_delegated(c.setup, names, selected, src.id) {
+        let follows_ok = !isocast.proto.flag(routing, "follow_scene", false) || main_shown.contains(src.id)
+        active = active && follows_ok
+        monitor = monitor && follows_ok
+        if !c.cover.on && enabled && !suppressed && mode != "monitor_only" && follows_ok && !active && ingest_audio_delegated(c.setup, names, selected, src.id) {
             active = true
         }
         let cover_safe = false
@@ -215,6 +213,7 @@ priv fn retarget_scene_sounds(mut d: Demand, setup: isocast.proto.Setup, scene_i
         isocast.proto.strings(aud)
     } else { [] }
     let graph_gen = sound_graph_gen(setup)
+    let mutes = demand_ingest_mutes(d, setup, graph_gen)
     let slots = isocast.proto.audio_slot_indices(setup)
     let has_media = slots.any { si => setup.sources[si].kind == "media" }
     let placed_set = if has_media { media_placed_sources(setup) } else { std.BTreeSet.new<str>() }
@@ -244,12 +243,11 @@ priv fn retarget_scene_sounds(mut d: Demand, setup: isocast.proto.Setup, scene_i
         }
         let active = enabled && !suppressed && mode != "monitor_only" && names.contains(src.id)
         let monitor = enabled && !suppressed && !d.covered && (mode == "monitor_only" || mode == "monitor_and_output")
-        if follow_scene {
-            let shown = main_shown.contains(src.id)
-            active = active && shown
-            monitor = monitor && shown
-        }
-        if !d.covered && enabled && !suppressed && mode != "monitor_only" && !active && ingest_audio_delegated(setup, names, scene_id, src.id) {
+        let follows_ok = !follow_scene || main_shown.contains(src.id)
+        active = active && follows_ok
+        monitor = monitor && follows_ok
+        if !d.covered && enabled && !suppressed && mode != "monitor_only" && follows_ok && !active &&
+            ingest_audio_delegated_with(setup, names, scene_id, src.id, mutes.view_of()) {
             active = true
         }
         if src.kind == "media" {
@@ -3288,4 +3286,27 @@ test "audio.limiter_db clamps combined program and stinger audio" {
     pass.samples[0] = 1.3f32
     limit_program_block(mut m_off, 1, mut pass)
     assert pass.samples[0] == 1.3f32
+
+    // Live remix updates both the post-mix limiter and ceiling when lowered, raised, or cleared.
+    let low_raw = r#"{"version":1,"name":"L","canvas":{"width":320,"height":180,"fps":30},"audio":{"limiter_db":-60.0},"recording":{"folder":"/r"},"sources":[],"scenes":[{"id":"main","items":[]}]}"#
+    let zero_raw = r#"{"version":1,"name":"L","canvas":{"width":320,"height":180,"fps":30},"audio":{"limiter_db":0.0},"recording":{"folder":"/r"},"sources":[],"scenes":[{"id":"main","items":[]}]}"#
+    remix(mut m_off, isocast.proto.parse_setup(low_raw)?, [])?
+    assert m_off.limiter_db == .Some(-60.0f32) && m_off.limiter.is_some()
+    let low_blk = audiograph.Block.silence()
+    low_blk.samples[0] = 0.5f32
+    limit_program_block(mut m_off, 1, mut low_blk)
+    assert low_blk.samples[0] <= 0.0011f32
+    remix(mut m_off, isocast.proto.parse_setup(zero_raw)?, [])?
+    assert m_off.limiter_db == .Some(0.0f32) && m_off.limiter.is_some()
+    let hi_blk = audiograph.Block.silence()
+    hi_blk.samples[0] = 0.5f32
+    hi_blk.samples[1] = 1.3f32
+    limit_program_block(mut m_off, 1, mut hi_blk)
+    assert hi_blk.samples[0] == 0.5f32 && hi_blk.samples[1] <= 1.0f32
+    remix(mut m_off, isocast.proto.parse_setup(off_raw)?, [])?
+    assert m_off.limiter_db.is_none() && m_off.limiter.is_none()
+    let clr_blk = audiograph.Block.silence()
+    clr_blk.samples[0] = 1.3f32
+    limit_program_block(mut m_off, 1, mut clr_blk)
+    assert clr_blk.samples[0] == 1.3f32
 }

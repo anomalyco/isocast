@@ -167,20 +167,39 @@ priv fn letterbox_scene(scene: compositor.Scene, out_w: u32, out_h: u32, max_lay
     // Keep a non-black scene background inside the scaled picture box only.
     let bg_visible = orig_bg.is_finite() && orig_bg.a > 0.0f32 &&
         (orig_bg.r > 0.0f32 || orig_bg.g > 0.0f32 || orig_bg.b > 0.0f32)
-    if bg_visible && out.layers.len() + 1 <= max_layers {
+    let need_x_bars = has_layers && dx > 0.001f32
+    let need_y_bars = has_layers && !need_x_bars && dy > 0.001f32
+    let bar_need = if need_x_bars || need_y_bars { 2u64 } else { 0u64 }
+    if bg_visible && out.layers.len().saturating_add(1).saturating_add(bar_need) <= max_layers {
         out.layers.push(compositor.Layer.solid(0xffff_ff01u64, orig_bg,
             compositor.Rect.new(dx, dy, box_w, box_h), min_z.saturating_sub(1)))
     }
     // Cover the letterbox/pillarbox bars above all scene layers so overflowing
     // items, rotated layers, borders and shadows cannot bleed into the bars.
+    // Fall back to black when required bars cannot fit within the layer limit.
+    if bar_need > 0 && out.layers.len().saturating_add(bar_need) > max_layers {
+        let blank = compositor.Scene.new(out_w, out_h, scene.epoch)
+        blank.time_ns = scene.time_ns
+        blank.strict = scene.strict
+        blank.truncated_layers = std.num.max(1u32, scene.truncated_layers)
+        return blank
+    }
     let bar_z = max_z.saturating_add(1)
     let black = compositor.Rgba.black()
-    if has_layers && dx > 0.001f32 && out.layers.len() + 2 <= max_layers {
-        out.layers.push(compositor.Layer.solid(0xffff_ff02u64, black, compositor.Rect.new(0.0f32, 0.0f32, dx, oh), bar_z))
-        out.layers.push(compositor.Layer.solid(0xffff_ff03u64, black, compositor.Rect.new(ow - dx, 0.0f32, dx, oh), bar_z))
-    } else if has_layers && dy > 0.001f32 && out.layers.len() + 2 <= max_layers {
-        out.layers.push(compositor.Layer.solid(0xffff_ff04u64, black, compositor.Rect.new(0.0f32, 0.0f32, ow, dy), bar_z))
-        out.layers.push(compositor.Layer.solid(0xffff_ff05u64, black, compositor.Rect.new(0.0f32, oh - dy, ow, dy), bar_z))
+    // Under Cover (strict), round bar inner edges to whole output pixels into
+    // the picture so bars stay fully opaque without fractional-edge antialiasing.
+    if need_x_bars {
+        let left_w = if scene.strict { std.num.min(ow, dx.ceil()) } else { dx }
+        let right_x = if scene.strict { std.num.max(0.0f32, std.num.min(ow - dx, dx + box_w).floor()) } else { ow - dx }
+        let right_w = if scene.strict { ow - right_x } else { dx }
+        out.layers.push(compositor.Layer.solid(0xffff_ff02u64, black, compositor.Rect.new(0.0f32, 0.0f32, left_w, oh), bar_z))
+        out.layers.push(compositor.Layer.solid(0xffff_ff03u64, black, compositor.Rect.new(right_x, 0.0f32, right_w, oh), bar_z))
+    } else if need_y_bars {
+        let top_h = if scene.strict { std.num.min(oh, dy.ceil()) } else { dy }
+        let bot_y = if scene.strict { std.num.max(0.0f32, std.num.min(oh - dy, dy + box_h).floor()) } else { oh - dy }
+        let bot_h = if scene.strict { oh - bot_y } else { dy }
+        out.layers.push(compositor.Layer.solid(0xffff_ff04u64, black, compositor.Rect.new(0.0f32, 0.0f32, ow, top_h), bar_z))
+        out.layers.push(compositor.Layer.solid(0xffff_ff05u64, black, compositor.Rect.new(0.0f32, bot_y, ow, bot_h), bar_z))
     }
     out.logical_width = out_w
     out.logical_height = out_h
@@ -345,9 +364,10 @@ priv fn prune_source_sizes(
 ) {
     let keep = std.BTreeMap.new<str, (u32, u32)>()
     let keep_sigs = std.BTreeMap.new<str, str>()
+    if sizes.is_empty() { sigs = keep_sigs; return }
     for src in setup.sources {
-        let .Some(sig) = capture_source_sig(setup, src.id) else { continue }
         let .Some(sz) = sizes.get_cloned(src.id) else { continue }
+        let .Some(sig) = capture_source_sig(setup, src.id) else { continue }
         let same = match sigs.get_cloned(src.id) {
             .Some(prev) => prev == sig,
             .None => false,
@@ -781,6 +801,27 @@ test "native ISO sizing predicts real display and camera sizes and preserves asp
     assert (lb.layers[0].dst_rect.width - 1728.0f32).abs() < 0.01f32 && (lb.layers[0].dst_rect.height - 1080.0f32).abs() < 0.01f32
     assert (lb.layers[0].dst_rect.x - 96.0f32).abs() < 0.01f32 && lb.layers[0].dst_rect.y.abs() < 0.01f32
     assert lb.layers.len() == 4 && lb.layers[1].z < lb.layers[0].z && lb.layers[2].z > lb.layers[0].z && lb.layers[3].z > lb.layers[0].z
+    // When masking bars cannot fit within max_layers, letterbox_scene returns black instead of unmasked layers.
+    let lb_full = letterbox_scene(sc_match, 1920, 1080, 2)
+    assert lb_full.layers.is_empty() && lb_full.truncated_layers >= 1 && lb_full.background.r == 0.0f32 && lb_full.background.a == 1.0f32
+    // Off-canvas item on a 160x90 scene mapped into 720x1280 is covered by top/bottom black bars.
+    let sc_off = compositor.Scene.new(160, 90, 3)
+    sc_off.strict = true
+    sc_off.layers.push(compositor.Layer.solid(1, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), compositor.Rect.new(0.0, -45.0, 160.0, 45.0), 1))
+    let lb_vc = letterbox_scene(sc_off, 720, 1280, 64)
+    assert lb_vc.strict && lb_vc.layers.len() == 3 && lb_vc.layers[1].z > lb_vc.layers[0].z && lb_vc.layers[2].z > lb_vc.layers[0].z
+    // Strict bars round inward to whole pixels (437.5 -> 438, 842.5 -> 842); non-strict stays fractional.
+    assert lb_vc.layers[1].dst_rect.height == 438.0f32 && lb_vc.layers[2].dst_rect.y == 842.0f32 && lb_vc.layers[2].dst_rect.height == 438.0f32
+    let sc_off_loose = sc_off.clone()
+    sc_off_loose.strict = false
+    let lb_vc_loose = letterbox_scene(sc_off_loose, 720, 1280, 64)
+    assert (lb_vc_loose.layers[1].dst_rect.height - 437.5f32).abs() < 0.01f32
+    // X-axis strict bars (90x160 -> 160x90: dx = 54.6875 -> 55, right_x = 105.3125 -> 105).
+    let sc_off_x = compositor.Scene.new(90, 160, 3)
+    sc_off_x.strict = true
+    sc_off_x.layers.push(compositor.Layer.solid(1, compositor.Rgba.new(1.0, 0.0, 0.0, 1.0), compositor.Rect.new(-45.0, 0.0, 45.0, 160.0), 1))
+    let lb_x = letterbox_scene(sc_off_x, 160, 90, 64)
+    assert lb_x.layers[1].dst_rect.width == 55.0f32 && lb_x.layers[2].dst_rect.x == 105.0f32 && lb_x.layers[2].dst_rect.width == 55.0f32
 
     // Oversized displays scale down proportionally to fit H.264 / encoder limits (S8).
     let h264_lim = IsoLimits { max_w: 4096, max_h: 4096, max_mbs: 36864 }
@@ -905,7 +946,9 @@ priv layer StubPassCodecs(st: std.sync.Shared<std.sync.Mutex<AliasBankState>>): 
     fn open_video(config: codec.VideoConfig, _software: bool, _limit: u32) -> codec.VideoSession fails { codec.Error } {
         codec.VideoEncoder.open(config)?
     }
-    fn reopen_video(_prev: codec.VideoSession, config: codec.VideoConfig, _software: bool, _limit: u32) -> codec.VideoSession fails { codec.Error } {
+    fn video_tag(_s: codec.VideoSession) -> u32 { 0 }
+    fn abort_video(move s: codec.VideoSession) { codec.VideoEncoder.close(move s) }
+    fn reopen_video(_tag: u32, config: codec.VideoConfig, _software: bool, _limit: u32) -> codec.VideoSession fails { codec.Error } {
         codec.VideoEncoder.open(config)?
     }
     fn released_surface(_s: codec.VideoSession) -> Option<frame.Token> {

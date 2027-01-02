@@ -178,16 +178,11 @@ priv fn engine_needed_sources(s: Server) -> Vec<str> {
         if sc_trs is .Object { values, .. } {
             for i in 0..values.len() { collect_transition_sources(raw_scenes, values.get(i), mut ids, mut tr_visited) }
         }
+        let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
         for cv in setup.canvases {
-            let sub = isocast.proto.get(sc, cv.id)
-            if sub.is_object() {
+            if isocast.proto.scene_canvas_layout_slot(sc, cv.id, canvas_ids.view_of()) is .Some((sub, _)) {
                 collect_filter_mask_sources(raw_scenes, isocast.proto.get(sub, "filters"), mut ids, mut sc_visited, 0)
                 collect_item_sources(raw_scenes, isocast.proto.get(sub, "items"), mut ids, mut sc_visited, 0)
-            }
-            let sub2 = isocast.proto.get(isocast.proto.get(sc, "canvases"), cv.id)
-            if sub2.is_object() {
-                collect_filter_mask_sources(raw_scenes, isocast.proto.get(sub2, "filters"), mut ids, mut sc_visited, 0)
-                collect_item_sources(raw_scenes, isocast.proto.get(sub2, "items"), mut ids, mut sc_visited, 0)
             }
         }
     }
@@ -821,6 +816,7 @@ priv fn build_diagnostics_status(s: Server) -> std.json.Value needs { Host } {
     if !pw.is_empty() {
         out.push("plugin_warnings", isocast.proto.value(pw))
     }
+    out.push("metadata_pending", isocast.proto.value(metadata_pending_messages(s.pending_manifests)))
     out.finish()
 }
 
@@ -851,6 +847,7 @@ priv fn build_live_levels(s: Server) -> Vec<std.json.Value> {
 priv fn enrich_live_status(s: Server, live: std.json.Value) -> std.json.Value {
     if !live.is_object() { return live.clone() }
     let out = put_field(live, "levels", isocast.proto.array(build_live_levels(s)))
+    if build_monitor_status(s) is .Some(mon) { out = put_field(out, "monitor", mon) }
     if s.ctl.session is .Some(session) {
         let files: Vec<std.json.Value> = []
         for row in isocast.proto.items(isocast.proto.get(out, "files")) {
@@ -932,10 +929,11 @@ priv fn daemon_build_info(cfg: Settings) -> std.json.Value needs { Host } {
 
 priv fn build_status_reply(s: Server, base: std.json.Value) -> std.json.Value needs { Host } {
     let out = std.json.object()
-    let state = isocast.proto.text(base, "state", "idle")
+    let meta_fin = metadata_finalizing(s)
+    let state = if meta_fin { "recording" } else { isocast.proto.text(base, "state", "idle") }
     out.push("state", isocast.proto.string(state))
     if build_windows_gpu(s, false) is .Some(wg) { out.push("windows_gpu", wg) }
-    if isocast.proto.flag(base, "finalizing", false) { out.push("finalizing", isocast.proto.value(true)) }
+    if isocast.proto.flag(base, "finalizing", false) || meta_fin { out.push("finalizing", isocast.proto.value(true)) }
     out.push("governor", build_governor_status(s))
     out.push("machine_profile", build_machine_profile_compact(s, false))
     if load_warning_json(s.parity.load) is .Some(lw) { out.push("load_warning", lw) }
@@ -1057,7 +1055,7 @@ priv fn check_doctor_folder(s: Server, caller: isocast.proto.Caller, raw: str, f
         }
         (plugin_file_roots(s, ext), "$field: outside allowed plugin folders")
     } else {
-        ([r.clone() for r in s.book.roots.get()], "$field: outside shared folders")
+        ([r.clone() for r in s.book.roots.fs_paths()], "$field: outside shared folders")
     }
     let resolved = authorize_input_path(s, raw, allowed, field, deny_msg) catch {
         _ => fail isocast.proto.denied(deny_msg),
@@ -1177,6 +1175,11 @@ priv fn setup_dest_has_key(s: Server, live: bool, canvas_id: str, dest_id: str, 
 
 priv fn build_doctor_reply(mut s: Server, params: std.json.Value, base: std.json.Value) -> std.json.Value
     needs { Host, std.sys.Fs, mediaio.Storage, secrets.Secrets } {
+    build_doctor_reply_for(mut s, .LocalPerson { by: "local" }, params, base)
+}
+
+priv fn build_doctor_reply_for(mut s: Server, caller: isocast.proto.Caller, params: std.json.Value, base: std.json.Value) -> std.json.Value
+    needs { Host, std.sys.Fs, mediaio.Storage, secrets.Secrets } {
     let live = !isocast.proto.get(params, "setup").is_object()
     let setup = if !live {
         isocast.proto.from_setup(isocast.proto.get(params, "setup")) ?? s.ctl.setup.clone()
@@ -1250,6 +1253,7 @@ priv fn build_doctor_reply(mut s: Server, params: std.json.Value, base: std.json
     }
 
     // 4. Sources (synthetic / files / placeholders)
+    let excl_call = ExcludeCallState {}
     let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
     for i in 0..setup.sources.len() {
         let src = setup.sources[i]
@@ -1288,7 +1292,7 @@ priv fn build_doctor_reply(mut s: Server, params: std.json.Value, base: std.json
         } else if src.kind == "application" && s.cfg.os != "macos" {
             checks.push(make_check(CheckEntry { name: "source: ${src.id}", status: "problem", detail: app_unsupported_message(s.cfg.os), fix: "replace with a display or window source" }))
         } else if desktop_kind(src.kind) {
-            if doctor_system_audio_check(s.cfg.os, setup, src.id, raw_row, s.ctl.snapshot.devices) is .Some(chk) {
+            if doctor_system_audio_for(mut s, caller, setup, src.id, raw_row, mut excl_call) is .Some(chk) {
                 checks.push(chk)
             }
         }
@@ -1340,6 +1344,12 @@ priv fn build_doctor_reply(mut s: Server, params: std.json.Value, base: std.json
     // 8. Setup history error
     if !s.book.error.is_empty() {
         checks.push(make_check(CheckEntry { name: "setup history", status: "warning", detail: s.book.error.clone(), fix: "Check free space and write access to the history folder. Isocast retries automatically." }))
+    }
+    for detail in metadata_pending_messages(s.pending_manifests) {
+        checks.push(make_check(CheckEntry {
+            name: "recording metadata publication", status: "problem", detail: detail.clone(),
+            fix: "Close readers or restore folder write permission; keep Isocast running while it retries.",
+        }))
     }
     if !s.remote.db.is_enabled() && !s.remote.upgrade_notice.is_empty() {
         checks.push(make_check(CheckEntry { name: "remote control", status: "warning", detail: s.remote.upgrade_notice.clone(), fix: "Enable remote control on this computer (`isocast remote enable`) and pair remote controllers again." }))
@@ -1513,11 +1523,12 @@ priv fn build_overview_reply(mut s: Server, caller: isocast.proto.Caller) -> std
     if !s.ctl.snapshot.devices.is_object() { refresh_inventory(mut s) }
     let setup = s.ctl.setup
     let running = engine_running(s)
-    let state = match s.ctl.rec_state { .Idle => "idle", .Starting => "starting", .Recording | .Paused | .Stopping => "recording" }
+    let meta_fin = metadata_finalizing(s)
+    let state = if meta_fin { "recording" } else { match s.ctl.rec_state { .Idle => "idle", .Starting => "starting", .Recording | .Paused | .Stopping => "recording" } }
     let out = std.json.object()
     out.push("revision", isocast.proto.value(s.ctl.revision))
     out.push("state", isocast.proto.string(state))
-    if s.ctl.rec_state is .Stopping { out.push("finalizing", isocast.proto.value(true)) }
+    if (s.ctl.rec_state is .Stopping) || meta_fin { out.push("finalizing", isocast.proto.value(true)) }
     out.push("engine_running", isocast.proto.value(running))
     if s.ctl.rec_state is .Paused { out.push("paused", isocast.proto.value(true)) }
     if !s.ctl.scene.is_empty() { out.push("scene", isocast.proto.string(s.ctl.scene)) }

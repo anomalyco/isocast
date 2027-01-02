@@ -295,7 +295,8 @@ priv fn plugin_protected_paths(s: Server) -> Vec<str> needs { std.sys.Fs } {
                 s.cfg.socket.clone(), s.cfg.plugins.clone(), s.cfg.log.clone(),
                 s.cfg.bootstrap_log.clone(), s.cfg.cache.clone(),
                 s.calibration.path.clone(), calibration_failure_path(os, s.calibration.path),
-                machine_profile_path(s.cfg, ""), tune_memory_path(s.cfg)] {
+                machine_profile_path(s.cfg, ""), tune_memory_path(s.cfg),
+                emergency_path(s.cfg)] {
         push_protected_path(mut out, os, raw)
     }
     if s.cfg.isolated && !s.cfg.log.is_empty() {
@@ -492,7 +493,7 @@ priv fn bind_plugin_files(s: Server, id: str, files: Vec<str>, prev: Option<Vec<
         let .Ok(norm) = try isocast.library.validate_local_path(expanded, win) else { continue }
         if is_bare_root(norm, win) { continue }
         if path_traverses_plugin_dir(s, id, norm) { continue }
-        let canon = strip_win_verbatim(os, canonical_root_path(norm))
+        let canon = strip_win_verbatim(os, canonical_root_path(if win { normalize_win_media_path(expanded) } else { norm }))
         let .Ok(canon_norm) = try isocast.library.validate_local_path(canon, win) else { continue }
         if is_bare_root(canon_norm, win) { continue }
         if has_any_symlink_component(canon, os) { continue }
@@ -561,10 +562,39 @@ priv fn plugin_write_roots(s: Server, ext: Extension) -> Vec<str> needs { std.sy
 }
 
 priv fn plugin_allows_read_fs(s: Server, ext: Extension, resolved: str) -> bool needs { std.sys.Fs } {
-    let roots = plugin_file_roots(s, ext)
-    if !isocast.library.is_within(resolved, roots) { return false }
+    let os = s.cfg.os
+    let dir_roots = plugin_own_roots_fs(s, ext)
+    if !ext.recordings.is_empty() {
+        for r in all_recording_roots(s) {
+            if !dir_roots.contains(r) { dir_roots.push(r.clone()) }
+        }
+    }
+    for font_dir in font_folders_for(os, s.cfg.home) {
+        if (try std.sys.Fs.resolve(font_dir)) is .Ok(fr) && !dir_roots.contains(fr) {
+            dir_roots.push(fr)
+        }
+    }
+    let allowed = live_root_allows_file(dir_roots.view_of(), os, resolved)
+    if !allowed {
+        // permissions.files may grant either a directory (must stay a live dir
+        // and strictly contain `resolved`) or an explicit bound regular file
+        // (must match `resolved` exactly, already symlink-checked).
+        for g in plugin_granted_files(s, ext) {
+            let .Ok(st) = try std.sys.Fs.lstat(g) else { continue }
+            if st.kind is .Dir {
+                if isocast.library.is_inside(resolved, [g.clone()]) && live_folder_root(g, os) {
+                    allowed = true
+                    break
+                }
+            } else if st.kind is .File && same_canonical_root(resolved, g, os) {
+                allowed = true
+                break
+            }
+        }
+    }
+    if !allowed { return false }
     if plugin_path_protected_fs(s, ext, resolved) { return false }
-    if ext.recordings.is_empty() && path_in_roots_fs(s.cfg.os, resolved, recording_roots_fs(s)) {
+    if ext.recordings.is_empty() && path_in_roots_fs(os, resolved, recording_roots_fs(s)) {
         return false
     }
     true
@@ -620,7 +650,7 @@ priv fn plugin_local_page_spec(s: Server, ext: Extension, row: std.json.Value, b
     }
     let own_root = ""
     for r in own_roots {
-        if isocast.library.is_within(spec.resolved, [r.clone()]) {
+        if isocast.library.is_inside(spec.resolved, [r.clone()]) && live_folder_root(r, s.cfg.os) {
             own_root = r.clone()
             break
         }

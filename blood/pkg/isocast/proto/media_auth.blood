@@ -49,9 +49,14 @@ pub fn is_transition_hotkey(row: std.json.Value) -> bool {
     action == "transition.set" || action == "transition.take_with"
 }
 
-/// Return the distinct non-empty canvas ids declared in `doc.canvases`.
+/// Return the distinct non-empty extra canvas ids declared in `doc`
+/// (`doc.vertical` and `doc.canvases`), matching `from_setup`.
 pub fn scene_canvas_ids(doc: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
+    if doc.get_view("vertical") is .Some(v) && v.is_object() {
+        let vid = text(v, "id", "vertical")
+        if !vid.is_empty() && !out.contains(vid) { out.push(vid) }
+    }
     let .Some(cs) = doc.get_view("canvases") else { return out }
     if !cs.is_array() { return out }
     for i in 0..cs.len() {
@@ -62,14 +67,64 @@ pub fn scene_canvas_ids(doc: std.json.Value) -> Vec<str> {
     out
 }
 
+/// True when `key` may name a direct extra-canvas layout on a scene object.
+/// Excludes `main`, `vertical`, and every reserved scene field name.
+pub fn is_direct_scene_layout_name(key: str) -> bool {
+    !key.is_empty() && key != "main" && key != "vertical" && !is_reserved_canvas_id(key)
+}
+
 /// True when a direct key on a scene object names a live extra-canvas layout.
-/// Reserved scene fields are excluded; `vertical` and `canvases.<id>` are
-/// handled separately by callers.
+/// Reserved scene fields and `main` are excluded; `vertical` and
+/// `canvases.<id>` are handled separately by callers.
 pub fn is_direct_scene_canvas_key(key: str, canvas_ids: [str]) -> bool {
-    if key is "items" | "vertical" | "canvases" | "transition" | "transition_from" | "filters" {
-        return false
+    is_direct_scene_layout_name(key) && (canvas_ids.any { cid => cid == key })
+}
+
+/// Resolve the explicit extra-canvas layout object for `canvas_id` on scene
+/// `sc`, returning `(layout, in_canvases)`. Direct scene keys are consulted
+/// only for `vertical` and configured non-reserved canvas ids, where an
+/// explicit direct non-object member (such as `null`) shadows
+/// `sc.canvases.<canvas_id>`. Reserved scene fields and unconfigured direct
+/// keys are never selected as direct layouts and do not shadow
+/// `sc.canvases.<canvas_id>`.
+pub fn scene_canvas_layout_slot(sc: std.json.Value, canvas_id: str, canvas_ids: [str]) -> Option<(std.json.Value, bool)> {
+    if canvas_id.is_empty() || canvas_id == "main" || !sc.is_object() { return .None }
+    if canvas_id == "vertical" || is_direct_scene_canvas_key(canvas_id, canvas_ids) {
+        if sc.get_view(canvas_id) is .Some(direct) {
+            return if direct.is_object() { .Some((direct.to_owned(), false)) } else { .None }
+        }
     }
-    canvas_ids.any { cid => cid == key }
+    if sc.get_view("canvases") is .Some(canvases) {
+        if canvases.get_view(canvas_id) is .Some(nested) && nested.is_object() {
+            return .Some((nested.to_owned(), true))
+        }
+    }
+    .None
+}
+
+/// Return every live extra-canvas layout object on scene `sc` (excluding the
+/// main `sc.items` layout): `sc.vertical`, object entries in `sc.canvases`,
+/// and configured non-reserved direct keys whose value is an object with an
+/// `items` array.
+pub fn scene_extra_layouts(sc: std.json.Value, canvas_ids: [str]) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Object { keys, values } = sc else { return out }
+    let n = std.num.min(keys.len(), values.len())
+    for i in 0..n {
+        let k = keys.get(i)
+        let v = values.get(i)
+        if k == "vertical" && v.is_object() {
+            out.push(v.clone())
+        } else if k == "canvases" && v is .Object { values: cvals, .. } {
+            for ci in 0..cvals.len() {
+                let cv = cvals.get(ci)
+                if cv.is_object() { out.push(cv.clone()) }
+            }
+        } else if is_direct_scene_canvas_key(k, canvas_ids) && v.is_object() && get(v, "items").is_array() {
+            out.push(v.clone())
+        }
+    }
+    out
 }
 
 priv fn push_scalar_media(child: std.json.Value, field: str, use_kind: MediaUse,
@@ -374,51 +429,298 @@ priv fn collect_hotkey_row_uses(hk: str, row: std.json.Value, allow_transition_u
     }
 }
 
+priv fn collect_preset_entry(name: str, pr: std.json.Value,
+    mut out: Vec<(str, MediaUse, str)>) fails { RpcError } {
+    if pr.is_null() { return }
+    let pat = "transition_presets.$name"
+    let ptag = "transition_presets/${tag_seg(name)}"
+    if pr.is_object() {
+        collect_transition_obj(pr, pat, ptag, 1, mut out)?
+    } else {
+        collect_inert_field(name, pr, "transition_presets", "transition_presets", 1, mut out)?
+    }
+}
+
 priv fn non_hotkey_media_uses(doc: std.json.Value) -> Vec<(str, MediaUse, str)> fails { RpcError } {
     let out: Vec<(str, MediaUse, str)> = []
-    let sources = get(doc, "sources")
-    if sources is .List { items: rows } {
-        for i in 0..rows.len() {
-            collect_source_row(rows.get(i), "sources[$i]", 1, mut out)?
+    if doc.get_view("sources") is .Some(sources) {
+        if sources is .List { items: rows } {
+            for i in 0..rows.len() {
+                collect_source_row(rows.get(i), "sources[$i]", 1, mut out)?
+            }
+        } else if !sources.is_null() {
+            collect_inert(sources, "sources", "sources", 0, mut out)?
         }
-    } else if !sources.is_null() {
-        collect_inert(sources, "sources", "sources", 0, mut out)?
     }
     let canvas_ids = scene_canvas_ids(doc)
-    let scenes = get(doc, "scenes")
-    if scenes is .List { items: rows } {
-        for i in 0..rows.len() {
-            collect_scene_row(rows.get(i), "scenes[$i]", canvas_ids.view_of(), 1, mut out)?
+    if doc.get_view("scenes") is .Some(scenes) {
+        if scenes is .List { items: rows } {
+            for i in 0..rows.len() {
+                collect_scene_row(rows.get(i), "scenes[$i]", canvas_ids.view_of(), 1, mut out)?
+            }
+        } else if !scenes.is_null() {
+            collect_inert(scenes, "scenes", "scenes", 0, mut out)?
         }
-    } else if !scenes.is_null() {
-        collect_inert(scenes, "scenes", "scenes", 0, mut out)?
     }
-    collect_inert(get(doc, "audio"), "audio", "audio", 0, mut out)?
-    let tr = get(doc, "transition")
-    if tr.is_object() {
-        collect_transition_obj(tr, "transition", "transition", 0, mut out)?
-    } else if !tr.is_null() {
-        collect_inert(tr, "transition", "transition", 0, mut out)?
+    if doc.get_view("audio") is .Some(audio) {
+        collect_inert(audio, "audio", "audio", 0, mut out)?
     }
-    let presets = get(doc, "transition_presets")
-    if presets is .Object { keys, values } {
+    if doc.get_view("transition") is .Some(tr) {
+        if tr.is_object() {
+            collect_transition_obj(tr, "transition", "transition", 0, mut out)?
+        } else if !tr.is_null() {
+            collect_inert(tr, "transition", "transition", 0, mut out)?
+        }
+    }
+    if doc.get_view("transition_presets") is .Some(presets) {
+        if presets is .Object { keys, values } {
+            for i in 0..keys.len() {
+                collect_preset_entry(keys.get(i), values.get(i), mut out)?
+            }
+        } else if !presets.is_null() {
+            collect_inert(presets, "transition_presets", "transition_presets", 0, mut out)?
+        }
+    }
+    if doc.get_view("cover") is .Some(cover) {
+        collect_inert(cover, "cover", "cover", 0, mut out)?
+    }
+    out
+}
+
+// Length-prefixed key so distinct (MediaUse, path) pairs never collide.
+priv fn media_use_key(use_kind: MediaUse, path: str) -> str {
+    match use_kind {
+        .Image => "I:$path",
+        .Slideshow => "S:$path",
+        .Media => "M:$path",
+        .Text => "T:$path",
+        .ImageMask => "K:$path",
+        .Lut => "L:$path",
+        .Stinger => "G:$path",
+        .LumaWipe => "W:$path",
+        .Browser { id } => "B:${id.len()}:$id:$path",
+        .Inert { tag } => "N:${tag.len()}:$tag:$path",
+    }
+}
+
+priv fn same_media_field(a: std.json.Value, b: std.json.Value, field: str) -> bool {
+    match (a.get_view(field), b.get_view(field)) {
+        (.Some(av), .Some(bv)) => av == bv,
+        (.None, .None) => true,
+        (.Some(av), .None) => av.is_null(),
+        (.None, .Some(bv)) => bv.is_null(),
+    }
+}
+
+priv fn same_id_set(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    if a == b { return true }
+    let set = std.BTreeSet.new<str>()
+    for id in a { let _ = set.insert(id.clone()) }
+    for id in b { if !set.contains(id) { return false } }
+    true
+}
+
+/// Maximum object key length in bytes accepted from a restricted caller.
+pub const MAX_RESTRICTED_KEY_BYTES: u64 = 1024
+/// Maximum total expanded field-path bytes accepted before path-building walks
+/// run on behalf of a restricted caller (64 MiB).
+pub const MAX_RESTRICTED_PATH_BYTES: u64 = 67108864
+
+// Single linear, allocation-free pass bounding object key lengths and the total
+// length of expanded field-path and JSON-escaped tag strings (including string
+// list-key and `kind` values embedded into ancestor labels by the walks).
+priv fn count_expanded_paths(v: std.json.Value, prefix_len: u64, depth: u64,
+    check_keys: bool, label: str, mut total: u64) fails { RpcError } {
+    if depth > 128 { fail invalid("$label: settings nested too deeply") }
+    if v is .Object { keys, values } {
+        let extra = 0u64
         for i in 0..keys.len() {
-            let name = keys.get(i)
-            let pr = values.get(i)
-            if pr.is_null() { continue }
-            let pat = "transition_presets.$name"
-            let ptag = "transition_presets/${tag_seg(name)}"
-            if pr.is_object() {
-                collect_transition_obj(pr, pat, ptag, 1, mut out)?
-            } else {
-                collect_inert_field(name, pr, "transition_presets", "transition_presets", 1, mut out)?
+            let k = keys.get(i)
+            if check_keys && k.len() > MAX_RESTRICTED_KEY_BYTES {
+                fail invalid("$label: object key exceeds $MAX_RESTRICTED_KEY_BYTES bytes")
+            }
+            if (k is "id" | "kind" | "source" | "scene" | "canvas_id") && values.get(i) is .Str { value: s } && !s.is_empty() {
+                extra = extra.saturating_add(1).saturating_add(std.json.str_encoded_len(s))
             }
         }
-    } else if !presets.is_null() {
-        collect_inert(presets, "transition_presets", "transition_presets", 0, mut out)?
+        let base = prefix_len.saturating_add(extra)
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            let child_len = base.saturating_add(1).saturating_add(std.json.str_encoded_len(k))
+            total = total.saturating_add(child_len)
+            if total > MAX_RESTRICTED_PATH_BYTES {
+                fail invalid("$label: expanded field paths exceed 64 MiB")
+            }
+            let child = values.get(i)
+            if child.is_object() || child.is_array() {
+                count_expanded_paths(child, child_len, depth + 1, check_keys, label, mut total)?
+            }
+        }
+    } else if v is .List { items: rows } {
+        for i in 0..rows.len() {
+            let child_len = prefix_len.saturating_add(2).saturating_add(decimal_len(i))
+            total = total.saturating_add(child_len)
+            if total > MAX_RESTRICTED_PATH_BYTES {
+                fail invalid("$label: expanded field paths exceed 64 MiB")
+            }
+            let child = rows.get(i)
+            if child.is_object() || child.is_array() {
+                count_expanded_paths(child, child_len, depth + 1, check_keys, label, mut total)?
+            }
+        }
     }
-    collect_inert(get(doc, "cover"), "cover", "cover", 0, mut out)?
+}
+
+/// Refuse object keys longer than 1 KiB or total expanded field-path lengths
+/// above 64 MiB in one linear pass without constructing path strings.
+pub fn check_restricted_json_paths(v: std.json.Value, label: str) fails { RpcError } {
+    let total = 0u64
+    count_expanded_paths(v, label.len(), 0, true, label, mut total)?
+}
+
+priv fn check_named_entry_paths(section: str, key: str, val: std.json.Value,
+    check_keys: bool, mut total: u64) fails { RpcError } {
+    if check_keys && key.len() > MAX_RESTRICTED_KEY_BYTES {
+        fail invalid("$section: object key exceeds $MAX_RESTRICTED_KEY_BYTES bytes")
+    }
+    let prefix = section.len().saturating_add(1).saturating_add(std.json.str_encoded_len(key))
+    total = total.saturating_add(prefix)
+    if total > MAX_RESTRICTED_PATH_BYTES {
+        fail invalid("$section: expanded field paths exceed 64 MiB")
+    }
+    count_expanded_paths(val, prefix, 0, check_keys, section, mut total)?
+}
+
+priv fn object_key_index(v: std.json.Value) -> std.BTreeMap<str, u64> {
+    let idx = std.BTreeMap.new<str, u64>()
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            // Overwrite so duplicate keys keep the last member, matching get/get_view.
+            let _ = idx.insert(keys.get(i).clone(), i)
+        }
+    }
+    idx
+}
+
+priv fn changed_non_hotkey_media_uses(before: std.json.Value, after: std.json.Value, mut budget: u64)
+    -> Vec<(str, MediaUse, str)> fails { RpcError } {
+    let out: Vec<(str, MediaUse, str)> = []
+    if !same_media_field(before, after, "sources") {
+        if after.get_view("sources") is .Some(asrc) {
+            if asrc is .List { items: arows } {
+                if before.get_view("sources") is .Some(bsrc) && bsrc is .List { items: brows } {
+                    let by_id = std.BTreeMap.new<str, u64>()
+                    let indexed = false
+                    for i in 0..arows.len() {
+                        let row = arows.get(i)
+                        if i < brows.len() && brows.get(i) == row { continue }
+                        if !indexed { by_id = index_raw_by_id(bsrc); indexed = true }
+                        let id = text(row, "id", "")
+                        if !id.is_empty() && by_id.get_cloned(id) is .Some(bi) && brows.get(bi) == row { continue }
+                        count_expanded_paths(row, 9u64 + decimal_len(i), 1, true, "sources", mut budget)?
+                        collect_source_row(row, "sources[$i]", 1, mut out)?
+                    }
+                } else {
+                    for i in 0..arows.len() {
+                        let row = arows.get(i)
+                        count_expanded_paths(row, 9u64 + decimal_len(i), 1, true, "sources", mut budget)?
+                        collect_source_row(row, "sources[$i]", 1, mut out)?
+                    }
+                }
+            } else if !asrc.is_null() {
+                count_expanded_paths(asrc, 7u64, 0, true, "sources", mut budget)?
+                collect_inert(asrc, "sources", "sources", 0, mut out)?
+            }
+        }
+    }
+    let after_cids = scene_canvas_ids(after)
+    let same_cids = same_id_set(scene_canvas_ids(before).view_of(), after_cids.view_of())
+    if !(same_cids && same_media_field(before, after, "scenes")) {
+        if after.get_view("scenes") is .Some(asc) {
+            if asc is .List { items: arows } {
+                if same_cids && before.get_view("scenes") is .Some(bsc) && bsc is .List { items: brows } {
+                    let by_id = std.BTreeMap.new<str, u64>()
+                    let indexed = false
+                    for i in 0..arows.len() {
+                        let row = arows.get(i)
+                        if i < brows.len() && brows.get(i) == row { continue }
+                        if !indexed { by_id = index_raw_by_id(bsc); indexed = true }
+                        let id = text(row, "id", "")
+                        if !id.is_empty() && by_id.get_cloned(id) is .Some(bi) && brows.get(bi) == row { continue }
+                        count_expanded_paths(row, 8u64 + decimal_len(i), 1, true, "scenes", mut budget)?
+                        collect_scene_row(row, "scenes[$i]", after_cids.view_of(), 1, mut out)?
+                    }
+                } else {
+                    for i in 0..arows.len() {
+                        let row = arows.get(i)
+                        count_expanded_paths(row, 8u64 + decimal_len(i), 1, true, "scenes", mut budget)?
+                        collect_scene_row(row, "scenes[$i]", after_cids.view_of(), 1, mut out)?
+                    }
+                }
+            } else if !asc.is_null() {
+                count_expanded_paths(asc, 6u64, 0, true, "scenes", mut budget)?
+                collect_inert(asc, "scenes", "scenes", 0, mut out)?
+            }
+        }
+    }
+    if !same_media_field(before, after, "audio") {
+        if after.get_view("audio") is .Some(audio) {
+            count_expanded_paths(audio, 5u64, 0, true, "audio", mut budget)?
+            collect_inert(audio, "audio", "audio", 0, mut out)?
+        }
+    }
+    if !same_media_field(before, after, "transition") {
+        if after.get_view("transition") is .Some(tr) {
+            count_expanded_paths(tr, 10u64, 0, true, "transition", mut budget)?
+            if tr.is_object() {
+                collect_transition_obj(tr, "transition", "transition", 0, mut out)?
+            } else if !tr.is_null() {
+                collect_inert(tr, "transition", "transition", 0, mut out)?
+            }
+        }
+    }
+    if !same_media_field(before, after, "transition_presets") {
+        if after.get_view("transition_presets") is .Some(ap) {
+            if ap is .Object { keys, values } {
+                if before.get_view("transition_presets") is .Some(bp) && bp is .Object { values: bvals, .. } {
+                    let bidx = object_key_index(bp)
+                    for i in 0..keys.len() {
+                        let name = keys.get(i)
+                        let pr = values.get(i)
+                        if pr.is_null() { continue }
+                        if bidx.get_cloned(name) is .Some(bi) && bvals.get(bi) == pr { continue }
+                        check_named_entry_paths("transition_presets", name, pr, true, mut budget)?
+                        collect_preset_entry(name, pr, mut out)?
+                    }
+                } else {
+                    for i in 0..keys.len() {
+                        let name = keys.get(i)
+                        let pr = values.get(i)
+                        if pr.is_null() { continue }
+                        check_named_entry_paths("transition_presets", name, pr, true, mut budget)?
+                        collect_preset_entry(name, pr, mut out)?
+                    }
+                }
+            } else if !ap.is_null() {
+                count_expanded_paths(ap, 18u64, 0, true, "transition_presets", mut budget)?
+                collect_inert(ap, "transition_presets", "transition_presets", 0, mut out)?
+            }
+        }
+    }
+    if !same_media_field(before, after, "cover") {
+        if after.get_view("cover") is .Some(cover) {
+            count_expanded_paths(cover, 5u64, 0, true, "cover", mut budget)?
+            collect_inert(cover, "cover", "cover", 0, mut out)?
+        }
+    }
     out
+}
+
+priv fn is_approved_transition_hotkey_in(row: std.json.Value, approved: std.BTreeSet<str>) -> bool {
+    if !is_transition_hotkey(row) || approved.is_empty() { return false }
+    let key = hotkey_effect_key(text(row, "action", ""), get(row, "args"))
+    approved.contains(key)
 }
 
 /// Collect every media-like file field in `doc` with its field path and its
@@ -441,48 +743,80 @@ pub fn media_uses(doc: std.json.Value) -> Vec<(str, MediaUse, str)> fails { RpcE
 /// fresh authority when added, changed, newly activated, or reused elsewhere.
 pub fn added_media_with_approved(before: std.json.Value, after: std.json.Value, approved: [str]) -> Vec<(str, str)> fails { RpcError } {
     if before == after { return [] }
-    let prior = non_hotkey_media_uses(before)?
-    let before_hk = get(before, "hotkeys")
-    let after_hk = get(after, "hotkeys")
-    let before_active = active_hotkeys(before_hk)
-    let after_active = active_hotkeys(after_hk)
-    if before_hk is .Object { keys, values } {
-        for i in 0..keys.len() {
-            let id = keys.get(i)
-            let row = values.get(i)
-            if before_active.is_object() && before_active.get_view(id).is_some() &&
-                is_approved_transition_hotkey(row, approved) {
-                collect_hotkey_row_uses(id, row, true, mut prior)?
+    let budget = 0u64
+    let candidates = changed_non_hotkey_media_uses(before, after, mut budget)?
+    let hk_changed = !same_media_field(before, after, "hotkeys")
+    if candidates.is_empty() && !hk_changed { return [] }
+    let approved_set = std.BTreeSet.new<str>()
+    for k in approved { let _ = approved_set.insert(k.clone()) }
+    let before_hk = if hk_changed || !approved_set.is_empty() { get(before, "hotkeys") } else { std.json.Value.Null }
+    let before_active = if before_hk.is_object() { active_hotkeys(before_hk) } else { std.json.Value.Null }
+    let before_active_idx = object_key_index(before_active)
+    let hk_candidates: Vec<(str, MediaUse, str, bool)> = []
+    if hk_changed {
+        if after.get_view("hotkeys") is .Some(after_hk) && after_hk is .Object { keys, values } {
+            let after_active = active_hotkeys(after_hk)
+            let before_hk_idx = object_key_index(before_hk)
+            let after_active_idx = object_key_index(after_active)
+            for i in 0..keys.len() {
+                let id = keys.get(i)
+                let row = values.get(i)
+                let unchanged_raw = before_hk is .Object { values: bvals, .. } &&
+                    before_hk_idx.get_cloned(id) is .Some(bi) &&
+                    same_hotkey_row(bvals.get(bi), row)
+                let newly_active = after_active is .Object { values: aavals, .. } &&
+                    after_active_idx.get_cloned(id) is .Some(aai) &&
+                    !(before_active is .Object { values: bavals, .. } &&
+                      before_active_idx.get_cloned(id) is .Some(bai) &&
+                      same_hotkey_row(bavals.get(bai), aavals.get(aai)))
+                if unchanged_raw && !newly_active { continue }
+                check_named_entry_paths("hotkeys", id, row, true, mut budget)?
+                let row_approved = is_approved_transition_hotkey_in(row, approved_set)
+                let row_uses: Vec<(str, MediaUse, str)> = []
+                collect_hotkey_row_uses(id, row, row_approved, mut row_uses)?
+                for (field, use_kind, path) in row_uses {
+                    let reusable = row_approved && (use_kind is .Stinger | .LumaWipe)
+                    hk_candidates.push((field.clone(), use_kind.clone(), path.clone(), reusable))
+                }
+            }
+        }
+    }
+    let need_prior = !candidates.is_empty() || (hk_candidates.any { c => c.3 })
+    let prior = std.BTreeSet.new<str>()
+    if need_prior {
+        let prior_budget = 0u64
+        for section in ["sources", "scenes", "audio", "transition", "transition_presets", "cover"] {
+            if before.get_view(section) is .Some(sv) {
+                count_expanded_paths(sv, section.len(), 0, false, section, mut prior_budget)?
+            }
+        }
+        for (_, use_kind, path) in non_hotkey_media_uses(before)? {
+            let _ = prior.insert(media_use_key(use_kind, path))
+        }
+        if !approved_set.is_empty() && before_hk is .Object { keys, values } {
+            let hk_prior: Vec<(str, MediaUse, str)> = []
+            for i in 0..keys.len() {
+                let id = keys.get(i)
+                let row = values.get(i)
+                if before_active_idx.contains(id) && is_approved_transition_hotkey_in(row, approved_set) {
+                    check_named_entry_paths("hotkeys", id, row, false, mut prior_budget)?
+                    collect_hotkey_row_uses(id, row, true, mut hk_prior)?
+                }
+            }
+            for (_, use_kind, path) in hk_prior {
+                let _ = prior.insert(media_use_key(use_kind, path))
             }
         }
     }
     let out: Vec<(str, str)> = []
-    for (field, use_kind, path) in non_hotkey_media_uses(after)? {
-        if !(prior.any { p => p.2 == path && p.1 == use_kind }) {
+    for (field, use_kind, path) in candidates {
+        if !prior.contains(media_use_key(use_kind, path)) {
             out.push((field.clone(), path.clone()))
         }
     }
-    if after_hk is .Object { keys, values } {
-        for i in 0..keys.len() {
-            let id = keys.get(i)
-            let row = values.get(i)
-            let unchanged_raw = before_hk.is_object() && before_hk.get_view(id).is_some() &&
-                same_hotkey_row(get(before_hk, id), row)
-            let newly_active = after_active.is_object() && after_active.get_view(id).is_some() &&
-                !(before_active.is_object() && before_active.get_view(id).is_some() &&
-                  same_hotkey_row(get(before_active, id), get(after_active, id)))
-            if unchanged_raw && !newly_active { continue }
-            let row_approved = is_approved_transition_hotkey(row, approved)
-            let row_uses: Vec<(str, MediaUse, str)> = []
-            collect_hotkey_row_uses(id, row, row_approved, mut row_uses)?
-            for (field, use_kind, path) in row_uses {
-                if row_approved && (use_kind is .Stinger | .LumaWipe) &&
-                    (prior.any { p => p.2 == path && p.1 == use_kind }) {
-                    continue
-                }
-                out.push((field.clone(), path.clone()))
-            }
-        }
+    for (field, use_kind, path, reusable) in hk_candidates {
+        if reusable && prior.contains(media_use_key(use_kind, path)) { continue }
+        out.push((field.clone(), path.clone()))
     }
     out
 }
@@ -680,11 +1014,26 @@ test "media authorization allows same-kind reuse and rejects cross-kind, browser
 
     // Direct scene canvas key rule: reserved and unconfigured keys are excluded;
     // configured non-reserved keys are live and check shadow removal.
-    let cids: Vec<str> = ["square", "transition", "transition_from", "filters", "canvases", "items", "vertical"]
+    let cids: Vec<str> = ["square", "main", "vertical", "canvases", "arrangements", "items", "layout", "style",
+        "filters", "transition", "transition_from", "transitions", "animations", "id", "name"]
     assert is_direct_scene_canvas_key("square", cids.view_of())
-    for reserved in ["transition", "transition_from", "filters", "canvases", "items", "vertical", "bogus"] {
+    for reserved in ["", "main", "vertical", "canvases", "arrangements", "items", "layout", "style",
+        "filters", "transition", "transition_from", "transitions", "animations", "id", "name", "bogus"] {
         assert !is_direct_scene_canvas_key(reserved, cids.view_of())
     }
+    let vdoc = parse_json(r#"{"vertical":{"id":"tall","width":180,"height":320},"canvases":[{"id":"square"}]}"#)?
+    assert scene_canvas_ids(vdoc) == ["tall", "square"]
+    let slot_sc = parse_json(r#"{"id":"live","items":[],"square":{"items":[]},"wide":null,"transition_from":{"items":[{"source":"x"}]},"layout":{"items":[{"source":"x"}]},"bogus":{"items":[{"source":"x"}]},"canvases":{"items":[{"source":"x"}],"transition_from":{"items":[{"source":"ok"}]},"wide":{"items":[{"source":"shadowed"}]}}}"#)?
+    let slot_cids: Vec<str> = ["square", "wide", "transition_from", "layout", "canvases"]
+    assert scene_canvas_layout_slot(slot_sc, "square", slot_cids.view_of()) is .Some((_, false))
+    assert scene_canvas_layout_slot(slot_sc, "wide", slot_cids.view_of()).is_none()
+    assert scene_canvas_layout_slot(slot_sc, "transition_from", slot_cids.view_of()) is .Some((tf_lay, true)) &&
+        text(items(get(tf_lay, "items"))[0], "source", "") == "ok"
+    assert scene_canvas_layout_slot(slot_sc, "layout", slot_cids.view_of()).is_none()
+    assert scene_canvas_layout_slot(slot_sc, "canvases", slot_cids.view_of()).is_none()
+    assert scene_canvas_layout_slot(slot_sc, "bogus", slot_cids.view_of()).is_none()
+    assert scene_canvas_layout_slot(slot_sc, "main", slot_cids.view_of()).is_none()
+    assert scene_extra_layouts(slot_sc, slot_cids.view_of()).len() == 3
     let direct_before = parse_setup(r#"{"canvases":[{"id":"square","width":180,"height":180,"fps":20},{"id":"transition","width":180,"height":180,"fps":20}],"sources":[{"id":"bg","kind":"color"}],"scenes":[{"id":"live","items":[],"square":{"items":[{"id":"n","source":"bg","content":{"kind":"text","file":"/revoked/sq.txt"}}]},"transition":{"kind":"fade","items":[{"id":"t","source":"bg","content":{"kind":"text","file":"/revoked/tr.txt"}}]},"bogus":{"items":[{"id":"b","source":"bg","content":{"kind":"text","file":"/revoked/bg.txt"}}]}}]}"#)?
     let unshadow_sq = from_setup(setup_patch(direct_before.raw, parse_json(r#"{"scenes":[{"id":"live","square":{"items":[{"id":"n","source":null,"content":{"kind":"text","file":"/revoked/sq.txt"}}]}}]}"#)?))?
     assert (try authorize_change(mcp, direct_before, unshadow_sq)) is .Err(e) && e.code == NOT_PERMITTED
@@ -693,6 +1042,12 @@ test "media authorization allows same-kind reuse and rejects cross-kind, browser
     assert (try authorize_change(mcp, direct_before, promote_tr)) is .Err(e) && e.code == NOT_PERMITTED
     let promote_bg = from_setup(setup_patch(direct_before.raw, parse_json(r#"{"scenes":[{"id":"live","items":[{"id":"x","content":{"kind":"text","file":"/revoked/bg.txt"}}]}]}"#)?))?
     assert (try authorize_change(mcp, direct_before, promote_bg)) is .Err(e) && e.code == NOT_PERMITTED
+    // Declaring a canvas for a previously unconfigured direct key requires current folder authority.
+    let staged_unconf = parse_setup(r#"{"sources":[],"scenes":[{"id":"live","items":[],"unused":{"items":[{"id":"i","content":{"kind":"image","path":"/revoked/u.png"}}]},"unused-t":{"items":[{"id":"t","content":{"kind":"text","file":"/revoked/u.txt"}}]}}]}"#)?
+    let act_img = from_setup(setup_patch(staged_unconf.raw, parse_json(r#"{"canvases":[{"id":"unused","width":180,"height":180,"fps":20}]}"#)?))?
+    assert (try authorize_change(mcp, staged_unconf, act_img)) is .Err(e) && e.code == NOT_PERMITTED
+    let act_txt = from_setup(setup_patch(staged_unconf.raw, parse_json(r#"{"canvases":[{"id":"unused-t","width":180,"height":180,"fps":20}]}"#)?))?
+    assert (try authorize_change(mcp, staged_unconf, act_txt)) is .Err(e) && e.code == NOT_PERMITTED
 
     // transition_media_files contains effective stinger.file and luma_wipe.image entries,
     // including transition hotkeys, and excludes non-transition hotkeys and inert fields.
@@ -744,5 +1099,100 @@ test "media authorization allows same-kind reuse and rejects cross-kind, browser
     ] {
         let cand = from_setup(setup_patch(img_before.raw, parse_json(bad_patch)?))?
         assert (try authorize_change(mcp, img_before, cand)) is .Err(e) && e.code == NOT_PERMITTED
+    }
+}
+
+test "indexed media comparison distinguishes delimited keys, reorders, and canvas changes" {
+    assert media_use_key(.Browser { id: "a:b" }, "c") != media_use_key(.Browser { id: "a" }, "b:c")
+    assert media_use_key(.Inert { tag: "x:1" }, "y") != media_use_key(.Inert { tag: "x" }, "1:y")
+    assert media_use_key(.Image, "/p") != media_use_key(.Slideshow, "/p")
+    assert media_use_key(.Browser { id: "1" }, "/p") != media_use_key(.Inert { tag: "1" }, "/p")
+
+    let before = parse_setup(r#"{
+        "sources":[
+            {"id":"a","kind":"slideshow","files":["/p/1.png","/p/2.png"]},
+            {"id":"b","kind":"image","path":"/p/img.png"}
+        ],
+        "scenes":[
+            {"id":"main","items":[{"id":"i","source":"b"}]},
+            {"id":"back","items":[],"square":{"items":[{"id":"n","content":{"kind":"text","file":"/p/sq.txt"}}]},
+             "meta":{"t0":{"path":"/p/k.txt"},"t1":{"path":"/p/k.txt"}}}
+        ]
+    }"#)?
+    // Reordering unchanged sources and scenes needs no fresh authority.
+    let reordered = parse_setup(r#"{
+        "sources":[
+            {"id":"b","kind":"image","path":"/p/img.png"},
+            {"id":"a","kind":"slideshow","files":["/p/1.png","/p/2.png"]}
+        ],
+        "scenes":[
+            {"id":"back","items":[],"square":{"items":[{"id":"n","content":{"kind":"text","file":"/p/sq.txt"}}]},
+             "meta":{"t0":{"path":"/p/k.txt"},"t1":{"path":"/p/k.txt"}}},
+            {"id":"main","items":[{"id":"i","source":"b","fit":"stretch"}]}
+        ]
+    }"#)?
+    assert added_media(before.raw, reordered.raw)?.is_empty()
+
+    // Adding a canvas id re-evaluates an otherwise unchanged scene's direct layout key.
+    let with_canvas = from_setup(setup_patch(before.raw, parse_json(
+        r#"{"canvases":[{"id":"square","width":180,"height":180,"fps":20}]}"#
+    )?))?
+    let promoted = added_media(before.raw, with_canvas.raw)?
+    assert promoted.len() == 1 && promoted[0].1 == "/p/sq.txt"
+
+    // Editing a scene with distinct inert tags reports only the newly introduced tag.
+    let one_more = from_setup(setup_patch(before.raw, parse_json(
+        r#"{"scenes":[{"id":"back","meta":{"t2":{"path":"/p/k.txt"}}}]}"#
+    )?))?
+    let added = added_media(before.raw, one_more.raw)?
+    assert added.len() == 1 && added[0].1 == "/p/k.txt"
+    let mcp_ok = Caller.LocalMcp { client: "mcp", limits: InstallLimits { files: ["/p/k.txt"] } }
+    authorize_change(mcp_ok, before, one_more)?
+    let mcp_no = Caller.LocalMcp { client: "mcp", limits: InstallLimits { files: ["/p/other.txt"] } }
+    assert (try authorize_change(mcp_no, before, one_more)) is .Err(e) && e.code == NOT_PERMITTED
+}
+
+test "restricted path bounds enforce key and expanded-path limits and object index keeps last duplicate" {
+    // Duplicate object keys keep the last member, matching get/get_view.
+    let dup = object([("k", string("first")), ("other", string("x")), ("k", string("last"))])
+    let idx = object_key_index(dup)
+    assert idx.get_cloned("k") == .Some(2u64)
+    assert idx.get_cloned("other") == .Some(1u64)
+
+    // 1 KiB key is allowed; 1025-byte key is refused.
+    let k_ok = "a".repeat(1024)
+    let k_bad = "a".repeat(1025)
+    check_restricted_json_paths(object([(k_ok.clone(), string("v"))]), "patch")?
+    assert (try check_restricted_json_paths(object([(k_bad.clone(), string("v"))]), "patch")) is .Err(e1) &&
+        e1.code == INVALID_PARAMS
+    let bad_doc = object([("scenes", array([object([("id", string("s")), (k_bad, object([("path", string("/p"))]))])]))])
+    assert (try added_media(.Null, bad_doc)) is .Err(e2) && e2.code == INVALID_PARAMS
+
+    // Nested 1 KiB keys whose expanded leaf paths exceed 64 MiB are refused (repeated and distinct leaves).
+    let rep_files: Vec<std.json.Value> = [string("/shared/p") for _ in 0..4096]
+    let node_rep = object([("files", array(rep_files))])
+    for _ in 0..20 { node_rep = object([(k_ok.clone(), node_rep)]) }
+    assert (try check_restricted_json_paths(node_rep, "patch")) is .Err(e3) && e3.code == INVALID_PARAMS
+
+    let dist_rows: Vec<std.json.Value> = [object([("t$i", object([("path", string("/shared/p"))]))]) for i in 0..2048]
+    let node_dist = array(dist_rows)
+    for _ in 0..20 { node_dist = object([(k_ok.clone(), node_dist)]) }
+    assert (try check_restricted_json_paths(node_dist, "patch")) is .Err(e4) && e4.code == INVALID_PARAMS
+
+    // JSON-escaped key expansion and oversized `id` values count toward the expanded-path cap.
+    let k_esc = "\u{1}".repeat(1024)
+    let esc_files: Vec<std.json.Value> = [string("/shared/p") for _ in 0..4096]
+    let node_esc = object([("files", array(esc_files))])
+    for _ in 0..4 { node_esc = object([(k_esc.clone(), node_esc)]) }
+    assert (try check_restricted_json_paths(node_esc, "patch")) is .Err(e5) && e5.code == INVALID_PARAMS
+
+    let long_id = "b".repeat(32768)
+    let id_files: Vec<std.json.Value> = [string("/shared/p") for _ in 0..4096]
+    let id_doc = object([("scenes", array([object([("id", string(long_id)), ("files", array(id_files))])]))])
+    assert (try added_media(.Null, id_doc)) is .Err(e6) && e6.code == INVALID_PARAMS
+    for kf in ["source", "scene", "canvas_id"] {
+        let kf_files: Vec<std.json.Value> = [string("/shared/p") for _ in 0..4096]
+        let kf_doc = object([("items", array([object([(kf.clone(), string(long_id)), ("files", array(kf_files))])]))])
+        assert (try check_restricted_json_paths(kf_doc, "patch")) is .Err(ek) && ek.code == INVALID_PARAMS
     }
 }

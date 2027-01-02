@@ -3,7 +3,7 @@
 /// (native bind slots 32..63 on bank 19200) for zero per-frame GPU re-upload.
 namespace isocastd_core
 
-priv const MAX_FILTER_ASSET_SLOTS: u64 = 32
+priv const MAX_FILTER_ASSET_SLOTS: u64 = isocast.proto.MAX_FILTER_ASSET_SLOTS
 priv const FILTER_BIND_BASE: u64 = 32
 
 priv struct FilterAssetSlot {
@@ -164,7 +164,7 @@ priv fn reconcile_filter_notices(mut bank: PictureBank) {
             if w.resolved_path.is_empty() {
                 push_picture_warning(mut bank, .Some("$label: image_mask hidden (invalid or unsupported path)"))
             } else if w.over_limit {
-                push_picture_warning(mut bank, .Some("$label: image_mask hidden (all 32 filter asset slots are in use)"))
+                push_picture_warning(mut bank, .Some("$label: image_mask hidden (all $MAX_FILTER_ASSET_SLOTS filter asset slots are in use)"))
             } else if (bank.filter_slots.find_index { s => !s.path.is_empty() && !s.lut && s.path == w.resolved_path }) is .Some(si) {
                 if bank.filter_slots[si].failed {
                     let why = if bank.filter_slots[si].fail_reason.is_empty() { "could not open or decode image_mask" } else { bank.filter_slots[si].fail_reason.clone() }
@@ -176,7 +176,7 @@ priv fn reconcile_filter_notices(mut bank: PictureBank) {
         if w.resolved_path.is_empty() {
             push_picture_warning(mut bank, .Some("$label: LUT skipped (invalid or unsupported LUT path)"))
         } else if w.over_limit {
-            push_picture_warning(mut bank, .Some("$label: LUT skipped (all 32 filter asset slots are in use)"))
+            push_picture_warning(mut bank, .Some("$label: LUT skipped (all $MAX_FILTER_ASSET_SLOTS filter asset slots are in use)"))
         } else if (bank.filter_slots.find_index { s => !s.path.is_empty() && s.lut && s.path == w.resolved_path }) is .Some(si) {
             if bank.filter_slots[si].failed {
                 let why = if bank.filter_slots[si].fail_reason.is_empty() { "could not open or decode LUT" } else { bank.filter_slots[si].fail_reason.clone() }
@@ -194,12 +194,26 @@ priv fn sync_filter_assets(mut bank: PictureBank, b: Bridge, setup: isocast.prot
         for _ in 0..MAX_FILTER_ASSET_SLOTS { bank.filter_slots.push(FilterAssetSlot {}) }
     }
     let used = referenced_source_ids(setup)
+    let cov_sources = std.BTreeSet.new<str>()
+    let cov_scenes = std.BTreeSet.new<str>()
+    let cov_unknown = false
+    if !isocast.proto.text(setup.cover, "scene", "").is_empty() {
+        match isocast.proto.cover_active_dependency_ids(setup) {
+            .Some((scs, srcs, _)) => {
+                for id in scs { let _ = cov_scenes.insert(id.clone()) }
+                for id in srcs { let _ = cov_sources.insert(id.clone()) }
+            },
+            .None => { cov_unknown = true },
+        }
+    }
     let wanted_unique: Vec<(bool, str)> = []
     let wanted_raws: Vec<Vec<str>> = []
+    let wanted_cover: Vec<bool> = []
     let watch: Vec<FilterSourceWatch> = []
     let new_owners: Vec<FilterOwnerPath> = []
     for src in setup.sources {
-        if !used.contains(src.id) { continue }
+        let is_cov = cov_sources.contains(src.id)
+        if !used.contains(src.id) && !is_cov { continue }
         let filters = isocast.proto.items(src.filters)
         for fi in 0..filters.len() {
             let f = filters[fi]
@@ -207,18 +221,20 @@ priv fn sync_filter_assets(mut bank: PictureBank, b: Bridge, setup: isocast.prot
             let kind = isocast.proto.text(f, "kind", "")
             if kind != "image_mask" && kind != "lut" { continue }
             let lut = kind == "lut"
-            let raw_p = isocast.proto.text(f, "path", "").trim()
+            let raw_p = isocast.proto.text(f, "path", "")
             let resolved = filter_asset_path(raw_p, cfg, lut)
             watch.push(FilterSourceWatch { source_id: src.id.clone(), lut, resolved_path: resolved.clone() })
             if !resolved.is_empty() {
                 new_owners.push(FilterOwnerPath { source_id: src.id.clone(), filter_idx: fi, lut, path: resolved.clone() })
                 if (wanted_unique.find_index { u => u.0 == lut && u.1 == resolved }) is .Some(ui) {
                     if !raw_p.is_empty() && !wanted_raws[ui].contains(raw_p) { wanted_raws[ui].push(raw_p) }
+                    if is_cov { wanted_cover[ui] = true }
                 } else {
                     wanted_unique.push((lut, resolved))
                     let rlist: Vec<str> = []
                     if !raw_p.is_empty() { rlist.push(raw_p) }
                     wanted_raws.push(move rlist)
+                    wanted_cover.push(is_cov)
                 }
             }
         }
@@ -226,39 +242,70 @@ priv fn sync_filter_assets(mut bank: PictureBank, b: Bridge, setup: isocast.prot
     for sc in setup.scenes {
         let filters = isocast.proto.items(sc.filters)
         if filters.is_empty() { continue }
+        let is_cov = cov_scenes.contains(sc.id)
         for fi in 0..filters.len() {
             let f = filters[fi]
             if !isocast.proto.flag(f, "enabled", true) { continue }
             let kind = isocast.proto.text(f, "kind", "")
             if kind != "image_mask" && kind != "lut" { continue }
             let lut = kind == "lut"
-            let raw_p = isocast.proto.text(f, "path", "").trim()
+            let raw_p = isocast.proto.text(f, "path", "")
             let resolved = filter_asset_path(raw_p, cfg, lut)
             watch.push(FilterSourceWatch { is_scene: true, source_id: sc.id.clone(), lut, resolved_path: resolved.clone() })
             if !resolved.is_empty() {
                 new_owners.push(FilterOwnerPath { is_scene: true, source_id: sc.id.clone(), filter_idx: fi, lut, path: resolved.clone() })
                 if (wanted_unique.find_index { u => u.0 == lut && u.1 == resolved }) is .Some(ui) {
                     if !raw_p.is_empty() && !wanted_raws[ui].contains(raw_p) { wanted_raws[ui].push(raw_p) }
+                    if is_cov { wanted_cover[ui] = true }
                 } else {
                     wanted_unique.push((lut, resolved))
                     let rlist: Vec<str> = []
                     if !raw_p.is_empty() { rlist.push(raw_p) }
                     wanted_raws.push(move rlist)
+                    wanted_cover.push(is_cov)
                 }
             }
         }
     }
 
-    // Identify LUT replacements where an existing LUT changed path from old_path -> new_path
-    // and old_path is about to retire. Only LUTs keep a previous fallback while decoding;
-    // replacement image_mask paths fail closed until the new image is ready.
+    // Order active Cover-reachable filter assets first on both cold and warm
+    // starts so unrelated placements cannot displace them when the pool is full.
+    let cover_count = 0u64
+    for c in wanted_cover { if c { cover_count += 1 } }
+    if cover_count > 0 {
+        let ord_unique: Vec<(bool, str)> = []
+        let ord_raws: Vec<Vec<str>> = []
+        for pass in 0u32..2 {
+            let want_cov = pass == 0
+            for i in 0..wanted_unique.len() {
+                if wanted_cover[i] == want_cov {
+                    ord_unique.push(wanted_unique[i].clone())
+                    ord_raws.push(wanted_raws[i].clone())
+                }
+            }
+        }
+        wanted_unique = move ord_unique
+        wanted_raws = move ord_raws
+    }
+    let keep_len = if wanted_unique.len() > MAX_FILTER_ASSET_SLOTS && cover_count > 0 {
+        MAX_FILTER_ASSET_SLOTS
+    } else {
+        wanted_unique.len()
+    }
+
+    // Identify LUT replacements where an existing non-Cover LUT changed path
+    // from old_path -> new_path and old_path is about to retire. Cover-needed
+    // LUTs and all image_mask paths never borrow a previous asset as fallback;
+    // they stay unavailable until their own decode succeeds.
     let replace_from: Vec<(bool, str, str)> = []
     for no in new_owners {
+        if cov_unknown || !no.lut { continue }
+        if (wanted_unique[0..cover_count].any { u => u.0 && u.1 == no.path }) { continue }
         for prev in bank.filter_owners {
-            if no.lut && prev.is_scene == no.is_scene && prev.source_id == no.source_id && prev.filter_idx == no.filter_idx &&
-                prev.lut == no.lut && prev.path != no.path &&
-                !wanted_unique.contains((prev.lut, prev.path.clone())) {
-                replace_from.push((no.lut, no.path.clone(), prev.path.clone()))
+            if prev.is_scene == no.is_scene && prev.source_id == no.source_id && prev.filter_idx == no.filter_idx &&
+                prev.lut && prev.path != no.path &&
+                !(wanted_unique[0..keep_len].any { u => u.0 && u.1 == prev.path }) {
+                replace_from.push((true, no.path.clone(), prev.path.clone()))
                 break
             }
         }
@@ -271,7 +318,7 @@ priv fn sync_filter_assets(mut bank: PictureBank, b: Bridge, setup: isocast.prot
         let sp = bank.filter_slots[i].path.clone()
         let sl = bank.filter_slots[i].lut
         if sp.is_empty() { continue }
-        if wanted_unique.contains((sl, sp.clone())) { continue }
+        if (wanted_unique[0..keep_len].any { u => u.0 == sl && u.1 == sp }) { continue }
         if bank.filter_slots[i].ready && bank.filter_slots[i].still_id != 0 {
             for r in replace_from {
                 if r.0 == sl && r.2 == sp && !(stolen.any { st => st.0 == r.0 && st.1 == r.1 }) {
@@ -293,6 +340,16 @@ priv fn sync_filter_assets(mut bank: PictureBank, b: Bridge, setup: isocast.prot
         let raws = wanted_raws[wi].clone()
         if (bank.filter_slots.find_index { s => !s.path.is_empty() && s.lut == lut && s.path == path }) is .Some(ex) {
             bank.filter_slots[ex].raw_paths = move raws
+            if (cov_unknown || wi < cover_count) && bank.filter_slots[ex].fallback_still_id != 0 {
+                drop_filter_fallback(mut bank.filter_slots[ex])
+                if !bank.filter_slots[ex].ready && bank.filter_slots[ex].bound_still_id != 0 {
+                    let dw = 0u32
+                    let dh = 0u32
+                    let _ = Host.still_bind((FILTER_BIND_BASE + ex).to_u32(), 0u64, 0u64, mut dw, mut dh)
+                    bank.filter_slots[ex].bound_still_id = 0
+                    bank.filter_slots[ex].bound_token = frame.Token.new(0, 0, 0)
+                }
+            }
             continue
         }
         let free = bank.filter_slots.find_index { s => s.path.is_empty() }
@@ -311,17 +368,19 @@ priv fn sync_filter_assets(mut bank: PictureBank, b: Bridge, setup: isocast.prot
         bank.filter_slots[idx].in_flight = false
         bank.filter_slots[idx].needs_send = false
         bank.filter_slots[idx].fail_reason = ""
-        for k in 0..stolen.len() {
-            if stolen[k].0 == lut && stolen[k].1 == path && stolen[k].2 != 0 {
-                bank.filter_slots[idx].fallback_still_id = stolen[k].2
-                bank.filter_slots[idx].fallback_width = stolen[k].3
-                bank.filter_slots[idx].fallback_height = stolen[k].4
-                bank.filter_slots[idx].fallback_lut_size = stolen[k].5
-                bank.filter_slots[idx].fallback_lut_cols = stolen[k].6
-                bank.filter_slots[idx].fallback_domain_min = stolen[k].7
-                bank.filter_slots[idx].fallback_domain_max = stolen[k].8
-                stolen[k].2 = 0
-                break
+        if !cov_unknown && wi >= cover_count {
+            for k in 0..stolen.len() {
+                if stolen[k].0 == lut && stolen[k].1 == path && stolen[k].2 != 0 {
+                    bank.filter_slots[idx].fallback_still_id = stolen[k].2
+                    bank.filter_slots[idx].fallback_width = stolen[k].3
+                    bank.filter_slots[idx].fallback_height = stolen[k].4
+                    bank.filter_slots[idx].fallback_lut_size = stolen[k].5
+                    bank.filter_slots[idx].fallback_lut_cols = stolen[k].6
+                    bank.filter_slots[idx].fallback_domain_min = stolen[k].7
+                    bank.filter_slots[idx].fallback_domain_max = stolen[k].8
+                    stolen[k].2 = 0
+                    break
+                }
             }
         }
         try_send_filter_slot(mut bank.filter_slots[idx], idx, b.pic_reqs)
@@ -443,7 +502,7 @@ priv fn advance_filter_assets(mut bank: PictureBank, mut clips: Vec<Clip>, b: Br
             }
         }
         clips.push(Clip {
-            image: false, bank_pic: true, id: "", restart: false, audio: false, sound_only: false,
+            image: false, bank_pic: true, holding_old: use_fallback, id: "", restart: false, audio: false, sound_only: false,
             filter_asset: .Some(asset),
         })
     }
@@ -549,5 +608,193 @@ test "filter_bank keeps fallback during replacement, fails closed on error, and 
         assert bank.filter_slots[idx2].failed && bank.filter_slots[idx2].fallback_still_id == 0
         assert bank.filter_slots[lidx2].failed && bank.filter_slots[lidx2].fallback_still_id == 0
         assert bank.filter_mask_changes.get_cloned("a") == .Some(IMAGE_MASK_HIDDEN)
+    }
+}
+
+test "filter_bank allocates active Cover assets first and never attaches or retains LUT fallbacks for Cover" {
+    provide { Host.Disabled, reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cf = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cf)
+        let b = bridge(io.waker(), cf)?
+        defer release_bridge(move b)
+        let cfg = Settings { os: "linux", home: "/tmp", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+
+        // 1. Cold and warm start priority (plus disabled source_mask branch of 32 LUTs does not starve Cover).
+        let srcs: Vec<std.json.Value> = []
+        let main_items: Vec<std.json.Value> = []
+        for i in 0..MAX_FILTER_ASSET_SLOTS {
+            srcs.push(isocast.proto.object([
+                ("id", isocast.proto.string("u$i")),
+                ("kind", isocast.proto.string("color")),
+                ("filters", isocast.proto.array([isocast.proto.object([
+                    ("kind", isocast.proto.string("image_mask")),
+                    ("path", isocast.proto.string("/tmp/u$i.png")),
+                ])])),
+            ]))
+            main_items.push(isocast.proto.object([("source", isocast.proto.string("u$i")), ("visible", isocast.proto.value(false))]))
+        }
+        srcs.push(isocast.proto.object([
+            ("id", isocast.proto.string("shield")),
+            ("kind", isocast.proto.string("color")),
+            ("filters", isocast.proto.array([
+                isocast.proto.object([("kind", isocast.proto.string("image_mask")), ("path", isocast.proto.string("/tmp/shield.png"))]),
+                isocast.proto.object([("kind", isocast.proto.string("source_mask")), ("enabled", isocast.proto.value(false)), ("mask_scene", isocast.proto.string("main"))]),
+            ])),
+        ]))
+        let main_sc = isocast.proto.object([("id", isocast.proto.string("main")), ("items", isocast.proto.array(main_items))])
+        let safe_sc = isocast.proto.object([
+            ("id", isocast.proto.string("safe")),
+            ("items", isocast.proto.array([isocast.proto.object([("source", isocast.proto.string("shield"))])])),
+            ("filters", isocast.proto.array([isocast.proto.object([
+                ("kind", isocast.proto.string("lut")),
+                ("path", isocast.proto.string("/tmp/cov.cube")),
+            ])])),
+        ])
+        let with_cover = isocast.proto.from_setup(isocast.proto.object([
+            ("canvas", isocast.proto.parse_json(r#"{"width":320,"height":180,"fps":30}"#)?),
+            ("sources", isocast.proto.array(srcs.clone())),
+            ("scenes", isocast.proto.array([main_sc.clone(), safe_sc.clone()])),
+            ("cover", isocast.proto.object([("scene", isocast.proto.string("safe"))])),
+        ]))?
+        let without_cover = isocast.proto.from_setup(isocast.proto.object([
+            ("canvas", isocast.proto.parse_json(r#"{"width":320,"height":180,"fps":30}"#)?),
+            ("sources", isocast.proto.array(srcs)),
+            ("scenes", isocast.proto.array([main_sc, safe_sc])),
+        ]))?
+
+        let cold = PictureBank {}
+        defer close_pictures(mut cold)
+        sync_filter_assets(mut cold, b, with_cover, cfg)
+        assert cold.filter_slots.any { s => !s.lut && s.path == "/tmp/shield.png" }
+        assert cold.filter_slots.any { s => s.lut && s.path == "/tmp/cov.cube" }
+        assert !(cold.filter_watch.any { w => w.source_id == "shield" && w.over_limit })
+
+        let warm = PictureBank {}
+        defer close_pictures(mut warm)
+        sync_filter_assets(mut warm, b, without_cover, cfg)
+        assert !(warm.filter_slots.any { s => !s.lut && s.path == "/tmp/shield.png" })
+        sync_filter_assets(mut warm, b, with_cover, cfg)
+        assert warm.filter_slots.any { s => !s.lut && s.path == "/tmp/shield.png" }
+        assert warm.filter_slots.any { s => s.lut && s.path == "/tmp/cov.cube" }
+
+        // 2. Replacing off-air U's LUT P -> Y while simultaneously selecting safe (using Y) as Cover
+        // must NOT steal P as a fallback for Y (even when P is still referenced beyond keep_len).
+        let ls1: Vec<std.json.Value> = [isocast.proto.parse_json(r#"{"id":"U","kind":"color","filters":[{"kind":"lut","path":"/tmp/p.cube"}]}"#)?]
+        let ls2: Vec<std.json.Value> = [isocast.proto.parse_json(r#"{"id":"U","kind":"color","filters":[{"kind":"lut","path":"/tmp/y.cube"}]}"#)?]
+        let li: Vec<std.json.Value> = [isocast.proto.object([("source", isocast.proto.string("U"))])]
+        for i in 0..(MAX_FILTER_ASSET_SLOTS - 1) {
+            let fsrc = isocast.proto.parse_json("{\"id\":\"f$i\",\"kind\":\"color\",\"filters\":[{\"kind\":\"lut\",\"path\":\"/tmp/f$i.cube\"}]}")?
+            ls1.push(fsrc.clone())
+            ls2.push(fsrc)
+            li.push(isocast.proto.object([("source", isocast.proto.string("f$i"))]))
+        }
+        let cov_lut = isocast.proto.parse_json(r#"{"id":"cov_s","kind":"color","filters":[{"kind":"lut","path":"/tmp/y.cube"}]}"#)?
+        let tail_lut = isocast.proto.parse_json(r#"{"id":"tail","kind":"color","filters":[{"kind":"lut","path":"/tmp/p.cube"}]}"#)?
+        ls1.push(cov_lut.clone())
+        ls2.push(cov_lut)
+        ls1.push(tail_lut.clone())
+        ls2.push(tail_lut)
+        li.push(isocast.proto.object([("source", isocast.proto.string("tail"))]))
+        let lmain = isocast.proto.object([("id", isocast.proto.string("main")), ("items", isocast.proto.array(li))])
+        let lsafe = isocast.proto.object([("id", isocast.proto.string("safe")),
+            ("items", isocast.proto.array([isocast.proto.object([("source", isocast.proto.string("cov_s"))])]))])
+        let lb1 = isocast.proto.from_setup(isocast.proto.object([
+            ("canvas", isocast.proto.parse_json(r#"{"width":320,"height":180,"fps":30}"#)?),
+            ("sources", isocast.proto.array(ls1)),
+            ("scenes", isocast.proto.array([lmain.clone(), lsafe.clone()])),
+        ]))?
+        let lb2 = isocast.proto.from_setup(isocast.proto.object([
+            ("canvas", isocast.proto.parse_json(r#"{"width":320,"height":180,"fps":30}"#)?),
+            ("sources", isocast.proto.array(ls2)),
+            ("scenes", isocast.proto.array([lmain, lsafe])),
+            ("cover", isocast.proto.object([("scene", isocast.proto.string("safe"))])),
+        ]))?
+        let lbank = PictureBank {}
+        defer close_pictures(mut lbank)
+        sync_filter_assets(mut lbank, b, lb1, cfg)
+        let pi = lbank.filter_slots.find_index { s => s.lut && s.path == "/tmp/p.cube" } ?? fail fault("missing P")
+        handle_filter_ok(mut lbank, pi, lbank.filter_slots[pi].seq, 4, 2, 99, 2, 2, [0.0; 3], [1.0; 3], .None)
+        sync_filter_assets(mut lbank, b, lb2, cfg)
+        let yi = lbank.filter_slots.find_index { s => s.lut && s.path == "/tmp/y.cube" } ?? fail fault("missing Y")
+        assert !lbank.filter_slots[yi].ready && lbank.filter_slots[yi].fallback_still_id == 0
+
+        // 3. An already-pending LUT slot carrying a fallback drops and unbinds it when it becomes Cover-needed.
+        let p1 = isocast.proto.parse_setup(r#"{"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"c","kind":"color","filters":[{"kind":"lut","path":"/tmp/old.cube"}]}],
+            "scenes":[{"id":"safe","items":[{"source":"c"}]}]}"#)?
+        let p2 = isocast.proto.parse_setup(r#"{"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"c","kind":"color","filters":[{"kind":"lut","path":"/tmp/new.cube"}]}],
+            "scenes":[{"id":"safe","items":[{"source":"c"}]}]}"#)?
+        let p3 = isocast.proto.parse_setup(r#"{"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[{"id":"c","kind":"color","filters":[{"kind":"lut","path":"/tmp/new.cube"}]}],
+            "scenes":[{"id":"safe","items":[{"source":"c"}]}],
+            "cover":{"scene":"safe"}}"#)?
+        let pbank = PictureBank {}
+        defer close_pictures(mut pbank)
+        sync_filter_assets(mut pbank, b, p1, cfg)
+        let oi = pbank.filter_slots.find_index { s => s.lut && s.path == "/tmp/old.cube" } ?? fail fault("missing old")
+        handle_filter_ok(mut pbank, oi, pbank.filter_slots[oi].seq, 4, 2, 55, 2, 2, [0.0; 3], [1.0; 3], .None)
+        sync_filter_assets(mut pbank, b, p2, cfg)
+        let ni = pbank.filter_slots.find_index { s => s.lut && s.path == "/tmp/new.cube" } ?? fail fault("missing new")
+        assert pbank.filter_slots[ni].fallback_still_id == 55
+        pbank.filter_slots[ni].bound_still_id = 55
+        sync_filter_assets(mut pbank, b, p3, cfg)
+        assert pbank.filter_slots[ni].fallback_still_id == 0 && pbank.filter_slots[ni].bound_still_id == 0
+
+        // 4. An indeterminate Cover dependency walk disables new LUT fallbacks and drops/unbinds pending ones.
+        let huge_masks: Vec<std.json.Value> = []
+        for i in 0..4096u64 {
+            huge_masks.push(isocast.proto.object([
+                ("kind", isocast.proto.string("source_mask")),
+                ("mask_source", isocast.proto.string("unused_$i")),
+            ]))
+        }
+        let u_safe = isocast.proto.object([
+            ("id", isocast.proto.string("safe")),
+            ("items", isocast.proto.parse_json(r#"[{"source":"c"},{"source":"d"}]"#)?),
+            ("legacy_layout", isocast.proto.object([("filters", isocast.proto.array(huge_masks))])),
+        ])
+        let u1 = isocast.proto.parse_setup(r#"{"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[
+                {"id":"c","kind":"color","filters":[{"kind":"lut","path":"/tmp/p.cube"}]},
+                {"id":"d","kind":"color","filters":[{"kind":"lut","path":"/tmp/d1.cube"}]}
+            ],
+            "scenes":[{"id":"safe","items":[{"source":"c"},{"source":"d"}]}]}"#)?
+        let u2 = isocast.proto.parse_setup(r#"{"canvas":{"width":320,"height":180,"fps":30},
+            "sources":[
+                {"id":"c","kind":"color","filters":[{"kind":"lut","path":"/tmp/p.cube"}]},
+                {"id":"d","kind":"color","filters":[{"kind":"lut","path":"/tmp/d2.cube"}]}
+            ],
+            "scenes":[{"id":"safe","items":[{"source":"c"},{"source":"d"}]}]}"#)?
+        let u3 = isocast.proto.from_setup(isocast.proto.object([
+            ("canvas", isocast.proto.parse_json(r#"{"width":320,"height":180,"fps":30}"#)?),
+            ("sources", isocast.proto.parse_json(r#"[
+                {"id":"c","kind":"color","filters":[{"kind":"lut","path":"/tmp/y.cube"}]},
+                {"id":"d","kind":"color","filters":[{"kind":"lut","path":"/tmp/d2.cube"}]}
+            ]"#)?),
+            ("scenes", isocast.proto.array([u_safe])),
+            ("cover", isocast.proto.object([("scene", isocast.proto.string("safe"))])),
+        ]))?
+        assert isocast.proto.cover_active_dependency_ids(u3).is_none()
+        let ubank = PictureBank {}
+        defer close_pictures(mut ubank)
+        sync_filter_assets(mut ubank, b, u1, cfg)
+        let upi = ubank.filter_slots.find_index { s => s.lut && s.path == "/tmp/p.cube" } ?? fail fault("missing u p")
+        let ud1 = ubank.filter_slots.find_index { s => s.lut && s.path == "/tmp/d1.cube" } ?? fail fault("missing u d1")
+        handle_filter_ok(mut ubank, upi, ubank.filter_slots[upi].seq, 4, 2, 71, 2, 2, [0.0; 3], [1.0; 3], .None)
+        handle_filter_ok(mut ubank, ud1, ubank.filter_slots[ud1].seq, 4, 2, 72, 2, 2, [0.0; 3], [1.0; 3], .None)
+        sync_filter_assets(mut ubank, b, u2, cfg)
+        let ud2 = ubank.filter_slots.find_index { s => s.lut && s.path == "/tmp/d2.cube" } ?? fail fault("missing u d2")
+        assert ubank.filter_slots[ud2].fallback_still_id == 72
+        ubank.filter_slots[ud2].bound_still_id = 72
+        sync_filter_assets(mut ubank, b, u3, cfg)
+        let uyi = ubank.filter_slots.find_index { s => s.lut && s.path == "/tmp/y.cube" } ?? fail fault("missing u y")
+        assert ubank.filter_slots[uyi].fallback_still_id == 0
+        assert ubank.filter_slots[ud2].fallback_still_id == 0 && ubank.filter_slots[ud2].bound_still_id == 0
     }
 }

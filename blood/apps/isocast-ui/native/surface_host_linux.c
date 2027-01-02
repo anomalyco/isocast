@@ -37,6 +37,30 @@ extern uint64_t blood_linux_image(uint64_t host, uint64_t image, const uint8_t *
                                   uint64_t rgba_len, uint64_t w, uint64_t h) __attribute__((weak));
 extern uint64_t blood_linux_image_release(uint64_t host, uint64_t image) __attribute__((weak));
 extern void blood_linux_wake_ui(void) __attribute__((weak));
+extern uint64_t blood_ui_now_ns(void) __attribute__((weak));
+
+enum { ISH_TRACE_CAP = 8192, ISH_TRACE_VIDEO = 1, ISH_TRACE_METER = 2, ISH_TRACE_DROPPED = 3 };
+typedef struct { uint64_t tag, t_ns; } IshTraceEv;
+static _Atomic uint32_t g_trace_on = 0;
+static IshTraceEv *g_trace_buf = NULL;
+static uint32_t g_trace_head = 0, g_trace_len = 0, g_trace_dropped = 0;
+
+static uint64_t ish_trace_now_ns(void) {
+    if (blood_ui_now_ns) return blood_ui_now_ns();
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000000uLL + (uint64_t)ts.tv_nsec;
+}
+
+// UI-thread only (called from ish_linux_pump); zero allocation or clock reads when off.
+static inline void ish_trace_push(uint32_t kind, uint32_t slot) {
+    if (__builtin_expect(!atomic_load_explicit(&g_trace_on, memory_order_relaxed), 1)) return;
+    if (!g_trace_buf) return;
+    if (g_trace_len >= ISH_TRACE_CAP) { g_trace_dropped++; return; }
+    uint32_t at = (g_trace_head + g_trace_len) % ISH_TRACE_CAP;
+    g_trace_buf[at] = (IshTraceEv){ ((uint64_t)(kind & 0xffu)) | ((uint64_t)slot << 8), ish_trace_now_ns() };
+    g_trace_len++;
+}
 
 enum {
     SHM_MAGIC = 0x314d4853u,
@@ -231,7 +255,7 @@ static uint64_t ish_meter_seq_locked(void) {
 
 static float clamp_meter_db(float db) {
     if (db < -60.0f) return -60.0f;
-    if (db > 0.0f) return 0.0f;
+    if (db > 36.0f) return 36.0f;
     return db;
 }
 
@@ -301,10 +325,13 @@ static bool ish_meter_active_locked(void) {
     return g_synth || (g_meter_path[0] != '\0' && strcmp(g_meter_path, "/none") != 0);
 }
 
+uint32_t ish_display_hz(void);
+
 static bool ish_sample_meters_locked(double t) {
     if (!ish_meter_active_locked()) return false;
     if (t < g_meter_next) return false;
-    g_meter_next = t + 0.033;
+    uint32_t hz = ish_display_hz();
+    g_meter_next = t + 1.0 / (double)(hz > 0u ? hz : 60u);
     bool changed = false;
     if (g_meter_path[0] && t >= g_meter_check) {
         g_meter_check = t + 0.5;
@@ -974,6 +1001,10 @@ void ish_detach(void) {
     }
     pthread_mutex_unlock(&g_mu);
     if (join) pthread_join(g_worker, NULL);
+    atomic_store_explicit(&g_trace_on, 0u, memory_order_release);
+    free(g_trace_buf);
+    g_trace_buf = NULL;
+    g_trace_head = g_trace_len = g_trace_dropped = 0;
 
     pthread_mutex_lock(&g_mu);
     for (int i = 0; i < FEED_MAX; ++i) {
@@ -1109,6 +1140,44 @@ void ish_sync_end(void) {
 
 uint64_t ish_ticks(void) {
     return atomic_load(&g_ticks);
+}
+
+void ish_trace_enable(uint32_t on) {
+    if (on) {
+        if (!g_trace_buf) g_trace_buf = calloc(ISH_TRACE_CAP, sizeof(IshTraceEv));
+        g_trace_head = g_trace_len = g_trace_dropped = 0;
+        atomic_store_explicit(&g_trace_on, g_trace_buf ? 1u : 0u, memory_order_release);
+    } else {
+        atomic_store_explicit(&g_trace_on, 0u, memory_order_release);
+        free(g_trace_buf);
+        g_trace_buf = NULL;
+        g_trace_head = g_trace_len = g_trace_dropped = 0;
+    }
+}
+
+uint32_t ish_trace_drain(uint64_t *out, size_t out_len) {
+    if (!out || out_len < 2u || !g_trace_buf) return 0u;
+    size_t cap = out_len / 2u;
+    uint32_t n = 0u;
+    while (n < cap && g_trace_len > 0u) {
+        IshTraceEv ev = g_trace_buf[g_trace_head];
+        g_trace_head = (g_trace_head + 1u) % ISH_TRACE_CAP;
+        g_trace_len--;
+        out[n * 2u] = ev.tag;
+        out[n * 2u + 1u] = ev.t_ns;
+        n++;
+    }
+    if (n < cap && g_trace_dropped > 0u) {
+        out[n * 2u] = (uint64_t)ISH_TRACE_DROPPED | ((uint64_t)g_trace_dropped << 8);
+        out[n * 2u + 1u] = ish_trace_now_ns();
+        g_trace_dropped = 0u;
+        n++;
+    }
+    return n;
+}
+
+uint32_t ish_display_hz(void) {
+    return 60u;
 }
 
 uint32_t ish_feed(uint32_t slot, const uint8_t *sock, size_t sock_len,
@@ -1292,6 +1361,7 @@ uint32_t ish_linux_pump(uint32_t *out, size_t out_len) {
                     f->shown_h = h;
                     f->frames_up++;
                     ret |= PUMP_VIDEO;
+                    ish_trace_push(ISH_TRACE_VIDEO, slot);
                 }
             } else if (ok) {
                 undo = true;
@@ -1321,7 +1391,11 @@ uint32_t ish_linux_pump(uint32_t *out, size_t out_len) {
 
     pthread_mutex_lock(&g_mu);
     if (g_video_dirty) { ret |= PUMP_VIDEO; g_video_dirty = false; }
-    if (g_meters_dirty) { ret |= PUMP_METERS; g_meters_dirty = false; }
+    if (g_meters_dirty) {
+        ret |= PUMP_METERS;
+        g_meters_dirty = false;
+        if (g_meters_live) ish_trace_push(ISH_TRACE_METER, 0u);
+    }
     if (g_meters_live) ret |= PUMP_METERS_LIVE;
     pthread_mutex_unlock(&g_mu);
     return ret;

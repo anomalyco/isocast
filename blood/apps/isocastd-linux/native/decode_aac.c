@@ -23,20 +23,160 @@ enum {
     ISO_AAC_RX_CAP = 131072,
     ISO_AAC_MAX_REC = 65544,
     ISO_AAC_MAX_FRAMES = 8192,
+    ISO_AAC_PROV_CAP = 512,
 };
 
 typedef void (*IsoPcmSink)(void *ctx, int64_t sample_at, const float *lr,
-                           size_t frames, uint64_t epoch);
+                           size_t frames, int64_t rx_lo, int64_t rx_hi, uint64_t epoch);
+
+static const unsigned ISO_AAC_RATES[13] = {
+    96000, 88200, 64000, 48000, 44100, 32000, 24000,
+    22050, 16000, 12000, 11025, 8000, 7350,
+};
+
+typedef struct {
+    uint64_t synth_ns, dur_ns;
+    int64_t at, rx_lo, rx_hi;
+    unsigned rate;
+} IsoAacProv;
 
 typedef struct IsoAacDec {
     pid_t pid;
     int fd;
-    bool ready, failed, has_base;
-    int64_t spawn_at, base_ticks;
+    bool ready, failed, has_last_prov, has_last_dec, has_last_out_end;
+    int64_t spawn_at, last_dec_lo, last_dec_hi, last_out_end;
+    uint64_t synth_ticks;
     uint8_t *tx, *rx;
     float *pcm;
     size_t tx_off, tx_len, rx_len;
+    unsigned prov_head, prov_count;
+    IsoAacProv last_prov;
+    IsoAacProv prov[ISO_AAC_PROV_CAP];
 } IsoAacDec;
+
+static void prov_merge(bool *have, int64_t *lo, int64_t *hi, int64_t r_lo, int64_t r_hi) {
+    if (r_lo <= 0 || r_hi < r_lo) {
+        *have = true;
+        *lo = -1;
+        *hi = -1;
+        return;
+    }
+    if (!*have) {
+        *have = true;
+        *lo = r_lo;
+        *hi = r_hi;
+        return;
+    }
+    if (*lo <= 0 || *hi < *lo) return;
+    if (r_lo < *lo) *lo = r_lo;
+    if (r_hi > *hi) *hi = r_hi;
+}
+
+static void prov_push(IsoAacDec *a, uint64_t synth_ns, uint64_t dur_ns,
+                      int64_t at, int64_t rx_lo, int64_t rx_hi, unsigned rate) {
+    if (a->prov_count == ISO_AAC_PROV_CAP) {
+        // Fold the oldest entry into the next oldest so earlier receipts stay tracked.
+        IsoAacProv *first = &a->prov[a->prov_head];
+        unsigned next_i = (a->prov_head + 1u) % ISO_AAC_PROV_CAP;
+        IsoAacProv *second = &a->prov[next_i];
+        bool have = true;
+        prov_merge(&have, &second->rx_lo, &second->rx_hi, first->rx_lo, first->rx_hi);
+        a->prov_head = next_i;
+        --a->prov_count;
+    }
+    unsigned idx = (a->prov_head + a->prov_count) % ISO_AAC_PROV_CAP;
+    a->prov[idx] = (IsoAacProv){ synth_ns, dur_ns, at, rx_lo, rx_hi, rate };
+    ++a->prov_count;
+}
+
+static void prov_drop(IsoAacDec *a, uint64_t synth_ns) {
+    for (unsigned k = 0; k < a->prov_count; ++k) {
+        unsigned idx = (a->prov_head + k) % ISO_AAC_PROV_CAP;
+        if (a->prov[idx].synth_ns != synth_ns) continue;
+        for (unsigned j = k + 1u; j < a->prov_count; ++j) {
+            unsigned dst = (a->prov_head + j - 1u) % ISO_AAC_PROV_CAP;
+            unsigned src = (a->prov_head + j) % ISO_AAC_PROV_CAP;
+            a->prov[dst] = a->prov[src];
+        }
+        --a->prov_count;
+        return;
+    }
+}
+
+// Match an output buffer against the strictly increasing synthetic position
+// assigned on push (spaced by each ADTS frame's exact nominal duration, so
+// dur_ns / 4 matches at most one entry). Unmatched output gets invalid
+// provenance for that output only without dropping pending entries.
+static bool prov_take(IsoAacDec *a, uint64_t out_pts_ns, size_t frames,
+                      int64_t *out_at, int64_t *out_lo, int64_t *out_hi) {
+    *out_lo = -1;
+    *out_hi = -1;
+    unsigned match = a->prov_count;
+    if (out_pts_ns != UINT64_MAX) {
+        for (unsigned k = 0; k < a->prov_count; ++k) {
+            IsoAacProv e = a->prov[(a->prov_head + k) % ISO_AAC_PROV_CAP];
+            uint64_t tol = e.dur_ns / 4u;
+            uint64_t diff = out_pts_ns >= e.synth_ns ? out_pts_ns - e.synth_ns : e.synth_ns - out_pts_ns;
+            if (diff <= tol) { match = k; break; }
+        }
+    }
+    if (match == a->prov_count) {
+        if (a->has_last_out_end) {
+            *out_at = a->last_out_end;
+        } else if (a->prov_count > 0) {
+            *out_at = a->prov[a->prov_head].at;
+        } else {
+            return false;
+        }
+        a->last_out_end = *out_at + (int64_t)frames * 2940;
+        a->has_last_out_end = true;
+        return true;
+    }
+    bool have = false;
+    int64_t lo = -1, hi = -1;
+    // AAC-LC overlap-add mixes the preceding coded frame into this output.
+    if (a->has_last_prov) {
+        prov_merge(&have, &lo, &hi, a->last_prov.rx_lo, a->last_prov.rx_hi);
+    }
+    IsoAacProv chosen = a->prov[a->prov_head];
+    for (unsigned k = 0; k <= match; ++k) {
+        IsoAacProv e = a->prov[a->prov_head];
+        prov_merge(&have, &lo, &hi, e.rx_lo, e.rx_hi);
+        chosen = e;
+        a->last_prov = e;
+        a->has_last_prov = true;
+        a->prov_head = (a->prov_head + 1u) % ISO_AAC_PROV_CAP;
+        --a->prov_count;
+    }
+    // Cache the decoded AU's contributor span (own receipt plus AAC overlap)
+    // before merging audioresample history so the cache stays bounded.
+    int64_t dec_lo = have ? lo : -1;
+    int64_t dec_hi = have ? hi : -1;
+    if (a->has_last_dec) {
+        prov_merge(&have, &lo, &hi, a->last_dec_lo, a->last_dec_hi);
+    }
+    if (chosen.rate != 48000u) {
+        a->last_dec_lo = dec_lo;
+        a->last_dec_hi = dec_hi;
+        a->has_last_dec = true;
+    } else {
+        a->last_dec_lo = 0;
+        a->last_dec_hi = 0;
+        a->has_last_dec = false;
+    }
+    uint64_t out_dur_ns = ((uint64_t)frames * UINT64_C(1000000000)) / 48000u;
+    uint64_t out_end_ns = out_pts_ns <= UINT64_MAX - out_dur_ns ? out_pts_ns + out_dur_ns : UINT64_MAX;
+    for (unsigned k = 0; k < a->prov_count; ++k) {
+        IsoAacProv next = a->prov[(a->prov_head + k) % ISO_AAC_PROV_CAP];
+        if (next.synth_ns >= out_end_ns) break;
+        prov_merge(&have, &lo, &hi, next.rx_lo, next.rx_hi);
+    }
+    *out_at = chosen.at;
+    a->last_out_end = chosen.at + (int64_t)frames * 2940;
+    a->has_last_out_end = true;
+    if (have) { *out_lo = lo; *out_hi = hi; }
+    return true;
+}
 
 static uint32_t dec_u32_le(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -156,7 +296,12 @@ static bool start_helper(IsoAacDec *a, int64_t now) {
     a->pid = pid;
     a->fd = sv[0];
     a->ready = false;
-    a->has_base = false;
+    a->synth_ticks = 0;
+    a->has_last_prov = false;
+    a->has_last_dec = false;
+    a->last_dec_lo = a->last_dec_hi = 0;
+    a->has_last_out_end = false;
+    a->prov_head = a->prov_count = 0;
     a->spawn_at = now;
     a->tx_off = a->tx_len = a->rx_len = 0;
     return true;
@@ -206,15 +351,17 @@ static void pump_inner(IsoAacDec *a, int64_t now, uint64_t epoch, int wait_ms,
                     // Wait for REDY once the GStreamer pipeline is playing.
                 } else if (!memcmp(h, "REDY", 4)) {
                     a->ready = true;
+                } else if (!memcmp(h, "DROP", 4) && len == 8u) {
+                    prov_drop(a, dec_u64_le(body));
                 } else if (!memcmp(h, "AF32", 4) && len >= 8u && ((len - 8u) & 7u) == 0u) {
                     uint64_t pts_ns = dec_u64_le(body);
                     size_t frames = ((size_t)len - 8u) / 8u;
-                    if (frames > 0 && frames <= ISO_AAC_MAX_FRAMES && a->has_base &&
-                        pts_ns <= UINT64_C(1000000000) * 86400u * 365u) {
-                        int64_t sample_at = a->base_ticks +
-                            (int64_t)(((__uint128_t)pts_ns * (uint64_t)ISO_AAC_TICKS) / UINT64_C(1000000000));
-                        memcpy(a->pcm, body + 8, frames * 8u);
-                        sink(ctx, sample_at, a->pcm, frames, epoch);
+                    if (frames > 0 && frames <= ISO_AAC_MAX_FRAMES) {
+                        int64_t sample_at = 0, rx_lo = -1, rx_hi = -1;
+                        if (prov_take(a, pts_ns, frames, &sample_at, &rx_lo, &rx_hi)) {
+                            memcpy(a->pcm, body + 8, frames * 8u);
+                            sink(ctx, sample_at, a->pcm, frames, rx_lo, rx_hi, epoch);
+                        }
                     }
                 } else {
                     a->failed = true;
@@ -260,30 +407,38 @@ void iso_aac_dec_pump(IsoAacDec *a, int64_t now, uint64_t epoch,
 }
 
 void iso_aac_dec_push(IsoAacDec *a, const uint8_t *data, size_t n,
-                      int64_t at, int64_t now, uint64_t epoch,
-                      IsoPcmSink sink, void *ctx) {
+                      int64_t at, int64_t now, int64_t rx_lo, int64_t rx_hi,
+                      uint64_t epoch, IsoPcmSink sink, void *ctx) {
     if (!a || !valid_adts_block(data, n)) return;
-    if (a->has_base && at < a->base_ticks) close_helper(a, true);
     if (!start_helper(a, now)) return;
-    if (!a->has_base) {
-        a->base_ticks = at > (int64_t)ISO_AAC_TICKS ? at - (int64_t)ISO_AAC_TICKS : 0;
-        a->has_base = true;
-    }
-    uint64_t delta = (uint64_t)(at - a->base_ticks);
-    uint64_t pts_ns = (uint64_t)(((__uint128_t)delta * UINT64_C(1000000000)) / (uint64_t)ISO_AAC_TICKS);
-    size_t need = 16u + n;
-    if (a->tx_off > 0 && ISO_AAC_TX_CAP - a->tx_len < need) {
-        memmove(a->tx, a->tx + a->tx_off, a->tx_len - a->tx_off);
-        a->tx_len -= a->tx_off;
-        a->tx_off = 0;
-    }
-    if (ISO_AAC_TX_CAP - a->tx_len >= need) {
+    const uint8_t *p = data;
+    size_t rem = n;
+    while (rem >= 7u) {
+        unsigned ridx = (p[2] >> 2) & 15u;
+        unsigned flen = ((p[3] & 3u) << 11) | ((unsigned)p[4] << 3) | (p[5] >> 5);
+        unsigned rate = ISO_AAC_RATES[ridx];
+        uint64_t frame_ticks = ((uint64_t)1024 * (uint64_t)ISO_AAC_TICKS) / (uint64_t)rate;
+        uint64_t synth_ns = UINT64_C(1000000000) +
+            (uint64_t)(((__uint128_t)a->synth_ticks * UINT64_C(1000000000)) / (uint64_t)ISO_AAC_TICKS);
+        uint64_t dur_ns = ((uint64_t)1024 * UINT64_C(1000000000)) / (uint64_t)rate;
+        size_t need = 16u + (size_t)flen;
+        if (a->tx_off > 0 && ISO_AAC_TX_CAP - a->tx_len < need) {
+            memmove(a->tx, a->tx + a->tx_off, a->tx_len - a->tx_off);
+            a->tx_len -= a->tx_off;
+            a->tx_off = 0;
+        }
+        if (ISO_AAC_TX_CAP - a->tx_len < need) break;
         uint8_t *q = a->tx + a->tx_len;
         memcpy(q, "ADTS", 4);
-        enc_u32_le(q + 4, (uint32_t)(8u + n));
-        enc_u64_le(q + 8, pts_ns);
-        memcpy(q + 16, data, n);
+        enc_u32_le(q + 4, (uint32_t)(8u + flen));
+        enc_u64_le(q + 8, synth_ns);
+        memcpy(q + 16, p, flen);
         a->tx_len += need;
+        prov_push(a, synth_ns, dur_ns, at, rx_lo, rx_hi, rate);
+        a->synth_ticks += frame_ticks;
+        at += (int64_t)frame_ticks;
+        p += flen;
+        rem -= flen;
     }
     pump_inner(a, now, epoch, a->ready ? 2 : 0, sink, ctx);
 }

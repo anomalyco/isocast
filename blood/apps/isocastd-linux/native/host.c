@@ -13,6 +13,7 @@
 #include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <sys/wait.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -1397,4 +1398,47 @@ int64_t iso_coredumpctl_run(
     }
     if (WIFEXITED(st) && WEXITSTATUS(st) == 0) return (int64_t)got;
     return -1;
+}
+
+static atomic_int emergency_wd_state = 0; /* 0 = idle, 1 = armed, 2 = disarmed */
+
+static void *emergency_wd_main(void *arg) {
+    uint32_t ms = (uint32_t)(uintptr_t)arg;
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    uint64_t end_ns = (uint64_t)start.tv_sec * 1000000000ull + (uint64_t)start.tv_nsec + (uint64_t)ms * 1000000ull;
+    for (;;) {
+        if (atomic_load_explicit(&emergency_wd_state, memory_order_acquire) != 1) return NULL;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        uint64_t now_ns = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
+        if (now_ns >= end_ns) break;
+        uint64_t rem = end_ns - now_ns;
+        if (rem > 100000000ull) rem = 100000000ull;
+        struct timespec step = { 0, (long)rem };
+        (void)nanosleep(&step, NULL);
+    }
+    if (atomic_load_explicit(&emergency_wd_state, memory_order_acquire) == 1) {
+        static const char msg[] = "isocastd: emergency finalization timed out; durable fragments retained\n";
+        ssize_t ignored = write(STDERR_FILENO, msg, sizeof msg - 1);
+        (void)ignored;
+        _exit(70);
+    }
+    return NULL;
+}
+
+void iso_emergency_watchdog(uint32_t ms) {
+    if (ms == 0) {
+        atomic_store_explicit(&emergency_wd_state, 2, memory_order_release);
+        return;
+    }
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&emergency_wd_state, &expected, 1,
+                                                 memory_order_acq_rel, memory_order_acquire)) return;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) != 0) return;
+    (void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    (void)pthread_create(&th, &attr, emergency_wd_main, (void *)(uintptr_t)ms);
+    (void)pthread_attr_destroy(&attr);
 }

@@ -43,11 +43,10 @@ priv fn gradient_pass(f: std.json.Value, size: [u32; 2], time: FilterTime) -> co
 }
 
 priv fn find_filter_asset_in_clips(clips: [Clip], lut: bool, raw: str) -> Option<FilterAssetRef> {
-    let key = raw.trim()
-    if key.is_empty() { return .None }
+    if raw.trim().is_empty() { return .None }
     for c in clips {
         if c.filter_asset is .Some(a) && a.lut == lut && a.token.bits() != 0 &&
-            (a.path == key || a.raw_paths.contains(key)) {
+            (a.path == raw || a.raw_paths.contains(raw)) {
             return .Some(a.clone())
         }
     }
@@ -212,7 +211,30 @@ priv fn active_delay_ids(setup: isocast.proto.Setup, scene: compositor.Scene) ->
     active_delay_ids_for(setup, scene, false, 0)
 }
 
+priv fn active_delay_ids_with_cover(setup: isocast.proto.Setup, scene: compositor.Scene,
+    cover_gen: u64, cov_srcs: std.BTreeSet<str>, cov_scs: std.BTreeSet<str>,
+    mut lcache: LayoutCache, version: u64, at_ns: i64) -> Vec<u64> {
+    active_delay_ids_inner(setup, scene, true, cover_gen, cov_srcs, cov_scs, mut lcache, version, at_ns)
+}
+
 priv fn active_delay_ids_for(setup: isocast.proto.Setup, scene: compositor.Scene, covered: bool, cover_gen: u64) -> Vec<u64> {
+    let lc = LayoutCache {}
+    active_delay_ids_cached(setup, scene, covered, cover_gen, mut lc, 0, 0)
+}
+
+priv fn active_delay_ids_cached(setup: isocast.proto.Setup, scene: compositor.Scene, covered: bool, cover_gen: u64,
+    mut lcache: LayoutCache, version: u64, at_ns: i64) -> Vec<u64> {
+    if covered {
+        let (cov_srcs, cov_scs) = cover_reachable_ids(setup)
+        return active_delay_ids_inner(setup, scene, true, cover_gen, cov_srcs, cov_scs, mut lcache, version, at_ns)
+    }
+    let empty = std.BTreeSet.new<str>()
+    active_delay_ids_inner(setup, scene, false, cover_gen, empty, empty, mut lcache, version, at_ns)
+}
+
+priv fn active_delay_ids_inner(setup: isocast.proto.Setup, scene: compositor.Scene, covered: bool,
+    cover_gen: u64, cov_srcs: std.BTreeSet<str>, cov_scs: std.BTreeSet<str>,
+    mut lcache: LayoutCache, version: u64, at_ns: i64) -> Vec<u64> {
     let seen_ids = std.BTreeSet.new<u64>()
     let ids: Vec<u64> = []
     for layer in scene.layers {
@@ -229,7 +251,6 @@ priv fn active_delay_ids_for(setup: isocast.proto.Setup, scene: compositor.Scene
     let src_canvases: Vec<str> = [""]
     if covered {
         // Retain Cover-reachable delay rings first so unrelated private ISOs cannot crowd them out.
-        let (cov_srcs, cov_scs) = cover_reachable_ids(setup)
         let cov_dom: [DelayDomain; 1] = [.Covered]
         for sc in setup.scenes {
             if cov_scs.contains(sc.id) {
@@ -241,7 +262,7 @@ priv fn active_delay_ids_for(setup: isocast.proto.Setup, scene: compositor.Scene
                 collect_chain_delay_ids(src.filters, .Source, src.id, cov_dom, cover_gen, src_canvases.view_of(), mut seen_ids, mut ids)
             }
         }
-        append_temporal_ring_ids_in(setup, cov_srcs, mut ids)
+        append_temporal_ring_ids_in(setup, cov_srcs, mut lcache, version, at_ns, mut ids)
         let priv_dom: [DelayDomain; 1] = [.Private]
         for src in setup.sources {
             collect_chain_delay_ids(src.filters, .Source, src.id, priv_dom, 0, src_canvases.view_of(), mut seen_ids, mut ids)
@@ -254,7 +275,7 @@ priv fn active_delay_ids_for(setup: isocast.proto.Setup, scene: compositor.Scene
         for sc in setup.scenes {
             collect_chain_delay_ids(sc.filters, .Scene, sc.id, live_dom, 0, scene_canvases.view_of(), mut seen_ids, mut ids)
         }
-        append_temporal_ring_ids(setup, mut ids)
+        append_temporal_ring_ids(setup, mut lcache, version, at_ns, mut ids)
     }
     ids
 }
@@ -329,20 +350,6 @@ priv fn apply_mask_source_filters(mut scene: compositor.Scene, start: u64, src: 
     }
 }
 
-priv fn collect_cover_extra_layouts_q(container: std.json.Value,
-    seen_sources: std.BTreeSet<str>, seen_scenes: std.BTreeSet<str>,
-    mut src_queue: Vec<str>, mut sc_queue: Vec<str>, mut visits: u64, max_visits: u64) {
-    if container is .Object { values, .. } {
-        for j in 0..values.len() {
-            let layout = values.get(j)
-            if layout.get_view("items") is .Some(its) && !its.is_null() {
-                collect_cover_items_ids(its, 0, seen_sources, seen_scenes,
-                    mut src_queue, mut sc_queue, mut visits, max_visits)
-            }
-        }
-    }
-}
-
 /// Collect every source and scene ID reachable from `cover.scene` (items, children
 /// up to MAX_LAYOUT_DEPTH, nested scenes, extra canvas layouts, and `source_mask`
 /// refs) via an iterative bounded worklist.
@@ -353,6 +360,7 @@ priv fn cover_reachable_ids(setup: isocast.proto.Setup) -> (std.BTreeSet<str>, s
     if safe.is_empty() { return (seen_sources, seen_scenes) }
     let raw_scenes = setup.raw.get_view("scenes") ?? return (seen_sources, seen_scenes)
     if !raw_scenes.is_array() { return (seen_sources, seen_scenes) }
+    let canvas_ids = isocast.proto.scene_canvas_ids(setup.raw)
     let sc_queue: Vec<str> = [safe]
     let src_queue: Vec<str> = []
     let sc_i = 0u64
@@ -370,11 +378,23 @@ priv fn cover_reachable_ids(setup: isocast.proto.Setup) -> (std.BTreeSet<str>, s
                 collect_cover_items_ids(its, 0, seen_sources, seen_scenes,
                     mut src_queue, mut sc_queue, mut visits, max_visits)
             }
-            collect_cover_extra_layouts_q(row, seen_sources, seen_scenes,
-                mut src_queue, mut sc_queue, mut visits, max_visits)
-            if row.get_view("canvases") is .Some(cs) {
-                collect_cover_extra_layouts_q(cs, seen_sources, seen_scenes,
-                    mut src_queue, mut sc_queue, mut visits, max_visits)
+            if row.get_view("filters") is .Some(flt) && flt.is_array() {
+                for fi in 0..flt.len() {
+                    if visits >= max_visits { break }
+                    let f = flt.at_view(fi) ?? continue
+                    visits += 1
+                    if isocast.proto.text(f, "kind", "") != "source_mask" { continue }
+                    let ms = isocast.proto.text(f, "mask_source", "")
+                    if !ms.is_empty() && !seen_sources.contains(ms) { src_queue.push(ms) }
+                    let msc = isocast.proto.text(f, "mask_scene", "")
+                    if !msc.is_empty() && !seen_scenes.contains(msc) { sc_queue.push(msc) }
+                }
+            }
+            for lay in isocast.proto.scene_extra_layouts(row, canvas_ids.view_of()) {
+                if lay.get_view("items") is .Some(its) && !its.is_null() {
+                    collect_cover_items_ids(its, 0, seen_sources, seen_scenes,
+                        mut src_queue, mut sc_queue, mut visits, max_visits)
+                }
             }
         }
         while src_i < src_queue.len() && visits < max_visits {
@@ -437,8 +457,8 @@ priv fn filters_match_asset(filters: std.json.Value, want_kind: str, a: FilterAs
         let f = filters.at_view(fi) ?? continue
         if !isocast.proto.flag(f, "enabled", true) { continue }
         if isocast.proto.text(f, "kind", "") != want_kind { continue }
-        let raw = isocast.proto.text(f, "path", "").trim()
-        if !raw.is_empty() && (raw == a.path || a.raw_paths.contains(raw)) { return true }
+        let raw = isocast.proto.text(f, "path", "")
+        if !raw.trim().is_empty() && (raw == a.path || a.raw_paths.contains(raw)) { return true }
     }
     false
 }
@@ -464,16 +484,20 @@ priv fn cover_filter_allowed_all(setup: isocast.proto.Setup, cov_sources: std.BT
 
 /// Resolve symlinks on newly selected local-person `image_mask` and `lut` paths
 /// using the exact same `selected_file` + `leaves_root` policy as image sources.
-priv fn selected_filter_files(before_row: std.json.Value, row: std.json.Value, cfg: Settings, roots: [str])
-    -> (std.json.Value, bool) needs { std.sys.Fs } {
-    let raw_filters = isocast.proto.get(row, "filters")
-    if !raw_filters.is_array() { return (row.clone(), false) }
-    let known: Vec<str> = []
-    for f in isocast.proto.items(isocast.proto.get(before_row, "filters")) {
-        let kind = isocast.proto.text(f, "kind", "")
-        if kind == "image_mask" || kind == "lut" {
-            let p = isocast.proto.text(f, "path", "")
-            if !p.is_empty() { known.push(p) }
+priv fn selected_filter_files(before_row: std.json.Value, row: std.json.Value, cfg: Settings, roots: [str],
+    mut cache: std.BTreeMap<str, str>) -> Option<std.json.Value> needs { std.sys.Fs } {
+    let .Some(raw_filters) = row.get_view("filters") else { return .None }
+    if !raw_filters.is_array() { return .None }
+    if before_row.get_view("filters") is .Some(bf) && bf == raw_filters { return .None }
+    let known = std.BTreeSet.new<str>()
+    if before_row.get_view("filters") is .Some(bf) && bf is .List { items: brows } {
+        for i in 0..brows.len() {
+            let f = brows.get(i)
+            let kind = isocast.proto.text(f, "kind", "")
+            if kind == "image_mask" || kind == "lut" {
+                let p = isocast.proto.text(f, "path", "")
+                if !p.is_empty() { let _ = known.insert(p) }
+            }
         }
     }
     let filters = isocast.proto.items(raw_filters)
@@ -484,16 +508,24 @@ priv fn selected_filter_files(before_row: std.json.Value, row: std.json.Value, c
         let raw = isocast.proto.text(f, "path", "")
         if raw.is_empty() || known.contains(raw) { continue }
         let lut = kind == "lut"
-        let expanded = filter_asset_path(raw, cfg, lut)
-        if expanded.is_empty() { continue }
-        let target = selected_file(expanded, cfg, roots, true) ?? continue
-        if target == raw || filter_asset_path(target, cfg, lut).is_empty() ||
-            !((std.sys.Fs.lstat(target) ?? continue).kind is .File) { continue }
+        let ckey = if lut { "L:$raw" } else { "M:$raw" }
+        let target = if cache.get_cloned(ckey) is .Some(hit) {
+            hit
+        } else {
+            let expanded = filter_asset_path(raw, cfg, lut)
+            let resolved = if expanded.is_empty() { "" }
+                else if selected_file(expanded, cfg, roots, true) is .Some(t) &&
+                    t != raw && !filter_asset_path(t, cfg, lut).is_empty() &&
+                    ((try std.sys.Fs.lstat(t)) is .Ok(st) && (st.kind is .File)) { t }
+                else { "" }
+            let _ = cache.insert(ckey, resolved.clone())
+            resolved
+        }
+        if target.is_empty() { continue }
         f = assigned(f, "path", isocast.proto.string(target))
         changed = true
     }
-    if changed { (assigned(row, "filters", isocast.proto.array(filters)), true) }
-    else { (row.clone(), false) }
+    if changed { .Some(assigned(row, "filters", isocast.proto.array(filters))) } else { .None }
 }
 
 priv fn has_filter_files(setup: isocast.proto.Setup) -> bool {
@@ -558,7 +590,7 @@ priv fn load_cue_filter_assets(setup: isocast.proto.Setup, target: SnapTarget, v
             let kind = isocast.proto.text(f, "kind", "")
             if kind != "image_mask" && kind != "lut" { continue }
             let lut = kind == "lut"
-            let raw_p = isocast.proto.text(f, "path", "").trim()
+            let raw_p = isocast.proto.text(f, "path", "")
             let path = filter_asset_path(raw_p, cfg, lut)
             if path.is_empty() || seen.contains((lut, path.clone())) { continue }
             seen.push((lut, path.clone()))
@@ -605,7 +637,7 @@ priv fn load_cue_filter_assets(setup: isocast.proto.Setup, target: SnapTarget, v
                 let kind = isocast.proto.text(f, "kind", "")
                 if kind != "image_mask" && kind != "lut" { continue }
                 let lut = kind == "lut"
-                let raw_p = isocast.proto.text(f, "path", "").trim()
+                let raw_p = isocast.proto.text(f, "path", "")
                 let path = filter_asset_path(raw_p, cfg, lut)
                 if path.is_empty() || seen.contains((lut, path.clone())) { continue }
                 seen.push((lut, path.clone()))

@@ -595,6 +595,16 @@ priv fn voice_dep_mask(m: Mixer, start: u64) -> u32 {
     mask
 }
 
+// Cover disables all public sidechain keys, so a covered public Wasm voice
+// must not wait on an off-air key's paused public capture ring.
+priv fn pub_ready_mask(m: Mixer, covered: bool, j: u64) -> u32 {
+    if covered {
+        if j < std.num.min(m.voices.len(), 32u64) { 1u32 << j.to_u32() } else { 0u32 }
+    } else {
+        voice_dep_mask(m, j)
+    }
+}
+
 @overflow(wrap)
 priv fn wasm_tap_sig(v: Voice, iso: bool) -> u64 {
     let h = 14695981039346656037u64
@@ -822,7 +832,7 @@ priv fn wasm_prepare(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports: Ve
                 }
             }
             if max_next > 0 && min_cur != std.u64.MAX {
-                let _ = step_pub_voice(b, mut pub_feed, j, feed_d, ports, min_cur, max_next, voice_dep_mask(pub_feed, j))?
+                let _ = step_pub_voice(b, mut pub_feed, j, feed_d, ports, min_cur, max_next, pub_ready_mask(pub_feed, feed_d.covered, j))?
             }
         }
     } else if !pub_on {
@@ -2383,4 +2393,39 @@ test "reordering a monitor_only Wasm source into a new slot bumps privacy genera
     wasm_insert(bus, mut feed, 1, 0, d1, 0, 0, mut pcm)
     let staged_n = bus.media.with { mut ms => ms.staged.len() }
     assert staged_n == 0
+}
+
+test "covered public Wasm readiness ignores disabled sidechain key capture" {
+    let raw = r#"{"version":1,"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","audio_filters":[{"kind":"compressor","sidechain_source":"key"},{"kind":"t/echo"}]},{"id":"key","kind":"microphone"},{"id":"blue","kind":"color"}],"scenes":[{"id":"live","items":[]}],"recording":{"program":{"audio":["mic"]},"iso":{"enabled":true,"sources":["blue"],"audio":["key"]}}}"#
+    let setup = isocast.proto.parse_setup(raw)?
+    let m = mixer(setup, [], 0)?
+    let d = Demand { epoch: 1, running: true, record: true, covered: true, cover_mute: false }
+    let ctl = isocast.control.Controller.new(setup)
+    ctl.cover.on = true
+    ctl.cover.mute = false
+    sound_controls(mut d, ctl, [])
+    assert d.sounds[0].active && !d.sounds[1].active && !d.sounds[1].key && d.sounds[1].isolated
+    assert pub_ready_mask(m, false, 0) == 0b11u32
+    assert pub_ready_mask(m, true, 0) == 0b01u32
+    provide { audiograph.AudioIo.Disabled } {
+        let ports: Vec<Endpoint> = []
+        defer close_audio(move ports)
+        let mic_pair = input_pair(48000, 1, 32768, false)?
+        let key_pair = input_pair(48000, 1, 32768, true)?
+        let blk = audiograph.Block { samples: [0.25; 256] }
+        let pos = 0i64
+        while pos < 1024i64 {
+            capture_block(mut mic_pair, audiograph.TimedBlock { pts: pos * 2940, audio: blk.clone() }, 0, 0, false)?
+            capture_block(mut key_pair, audiograph.TimedBlock { pts: pos * 2940, audio: blk.clone() }, 0, 0, true)?
+            pos += 128
+        }
+        assert mic_pair.program.end == 1024 && key_pair.program.end == 0
+        ports.push_linear(Endpoint { spec: SoundPort { id: "mic", kind: "microphone", query: "" }, pcm: .Some(mic_pair), state: 1 })
+        ports.push_linear(Endpoint { spec: SoundPort { id: "key", kind: "microphone", query: "", isolated: true }, pcm: .Some(key_pair), state: 1 })
+        // Uncovered clamps to the key's stalled public ring; covered clamps only to mic itself.
+        assert wasm_capture_ready_end(m, d, ports, 1024, false, pub_ready_mask(m, false, 0)) == 0
+        assert wasm_capture_ready_end(m, d, ports, 1024, false, pub_ready_mask(m, true, 0)) == 1024
+        // Private ISO readiness still tracks the key's isolated ring.
+        assert wasm_capture_ready_end(m, d, ports, 1024, true, 0b10u32) == 1024
+    }
 }

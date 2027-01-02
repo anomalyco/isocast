@@ -44,6 +44,8 @@ priv fn mute_port_rate(ports: Vec<Endpoint>, name: str) -> u32 {
 priv const MUTE_BROWSER_MAX_LAG_SAMPLES: i64 = 12000i64
 priv const MUTE_BROWSER_HISTORY_SAMPLES: i64 = 48000i64 * 12i64
 priv const MUTE_SRT_MARGIN_TICKS: i64 = 141120000i64 / 2i64
+// Covers the 0..4000 ms SRT receive latency buffer plus presentation margin.
+priv const MUTE_SRT_LATENCY_TICKS: i64 = 5i64 * 141120000i64
 priv const MUTE_WEB_LAG_OP: u32 = 7u32
 priv const MUTE_KEEP_TICKS: i64 = 30i64 * 141120000i64
 priv const MUTE_MAX_SPANS: u64 = 256u64
@@ -64,6 +66,7 @@ priv struct MuteSource {
     id_lo: u64 = 0,
     id_hi: u64 = 0,
     muted: bool = false,
+    inherited: bool = false,
     present: bool = true,
     incarnation: u64 = 1,
     removed_at: i64 = 0,
@@ -249,37 +252,46 @@ priv fn insert_closed_mute_span(mut spans: Vec<MuteSpan>, lo_in: i64, hi_in: i64
 
 priv fn reconcile_paired_mute_timeline(mut tl: MuteTimeline, stroke: u64, press: bool, at_ticks: i64, now: i64) {
     if stroke == 0 || at_ticks <= 0 || at_ticks > now { return }
-    let .Some(si) = (tl.strokes.find_index { e => e.stroke == stroke && e.press == press }) else { return }
-    let edge = tl.strokes[si]
-    let _ = tl.strokes.try_remove(si)
-    if at_ticks >= edge.recorded_at { return }
-    let .Some(idx) = (tl.sources.find_index { r => r.id_lo == edge.id_lo && r.id_hi == edge.id_hi && r.incarnation == edge.incarnation }) else { return }
-    let cur = tl.sources[idx].clone()
-    let changed = false
-    if edge.became_muted {
-        changed = insert_closed_mute_span(mut cur.spans, at_ticks, edge.recorded_at)
-    } else {
-        for i in 0..cur.spans.len() {
-            if cur.spans[i].end == .Some(edge.recorded_at) {
-                let start_t = cur.spans[i].start
-                let new_end = std.num.max(at_ticks, std.num.max(start_t, edge.min_close))
-                if new_end < edge.recorded_at {
-                    if new_end <= start_t && start_t > MUTE_START_ALL {
-                        let _ = cur.spans.try_remove(i)
-                    } else {
-                        cur.spans[i] = MuteSpan { start: start_t, end: .Some(new_end) }
+    let matched: Vec<MuteStrokeEdge> = []
+    let kept: Vec<MuteStrokeEdge> = []
+    for e in tl.strokes {
+        if e.stroke == stroke && e.press == press { matched.push(e) }
+        else { kept.push(e) }
+    }
+    if matched.is_empty() { return }
+    tl.strokes = kept
+    let any_changed = false
+    for edge in matched {
+        if at_ticks >= edge.recorded_at { continue }
+        let .Some(idx) = (tl.sources.find_index { r => r.id_lo == edge.id_lo && r.id_hi == edge.id_hi && r.incarnation == edge.incarnation }) else { continue }
+        let cur = tl.sources[idx].clone()
+        let changed = false
+        if edge.became_muted {
+            changed = insert_closed_mute_span(mut cur.spans, at_ticks, edge.recorded_at)
+        } else {
+            for i in 0..cur.spans.len() {
+                if cur.spans[i].end == .Some(edge.recorded_at) {
+                    let start_t = cur.spans[i].start
+                    let new_end = std.num.max(at_ticks, std.num.max(start_t, edge.min_close))
+                    if new_end < edge.recorded_at {
+                        if new_end <= start_t && start_t > MUTE_START_ALL {
+                            let _ = cur.spans.try_remove(i)
+                        } else {
+                            cur.spans[i] = MuteSpan { start: start_t, end: .Some(new_end) }
+                        }
+                        changed = true
                     }
-                    changed = true
+                    break
                 }
-                break
             }
         }
+        if prune_mute_spans(mut cur.spans, now) { changed = true }
+        if changed {
+            tl.sources[idx] = cur
+            any_changed = true
+        }
     }
-    if prune_mute_spans(mut cur.spans, now) { changed = true }
-    if changed {
-        tl.sources[idx] = cur
-        tl.rev += 1
-    }
+    if any_changed { tl.rev += 1 }
 }
 
 priv fn reconcile_paired_mute_edge(mut s: Server, stroke: u64, press: bool, at_ticks: i64) needs { Host } {
@@ -421,6 +433,9 @@ priv fn initial_mute_spans(muted: bool, now: i64) -> Vec<MuteSpan> {
 priv fn record_mute_timeline_at(mut tl: MuteTimeline, setup: isocast.proto.Setup, holds: Vec<(str, bool)>,
     now: i64, edge_tick: i64, edge_source: str, edge_is_mute: bool) {
     let raw = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    let has_ingest = ingest_has_source(setup)
+    let prog = if has_ingest { program_audio_list(setup) } else { [] }
+    let sides = if has_ingest { ingest_sidechain_ids(raw.view_of()) } else { [] }
     let seen: Vec<str> = []
     let priority: Vec<str> = []
     let mixer_slots = isocast.proto.audio_slot_indices(setup)
@@ -445,15 +460,25 @@ priv fn record_mute_timeline_at(mut tl: MuteTimeline, setup: isocast.proto.Setup
             }
         }
         let muted = !enabled || (hold_muted ?? src.muted)
-        let is_target = valid_edge && !edge_source.is_empty() && src.id == edge_source
-        let at = if is_target { edge_tick } else { now }
-        let backdate = is_target && edge_is_mute && edge_tick < now
-        let is_stroke_target = stroke != 0 && !edge_source.is_empty() && src.id == edge_source
+        let inherits_mute = false
+        let deleg_edge = false
+        let mon_mode = isocast.proto.text(isocast.proto.get(item, "audio"), "monitor", "off")
+        if has_ingest && enabled && !isocast.proto.ingest_audio_muted(item) &&
+            mon_mode != "monitor_only" && mon_mode != "monitor_and_output" {
+            let (has_deleg, force_muted, hit_edge) = ingest_delegated_only_mute(
+                raw.view_of(), prog.view_of(), sides.view_of(), holds.view_of(),
+                src.id, edge_source)
+            inherits_mute = has_deleg
+            if force_muted { muted = true }
+            deleg_edge = hit_edge
+        }
+        let edge_hits = !edge_source.is_empty() && (src.id == edge_source || deleg_edge)
         if (tl.sources.find_index { row => row.id == src.id }) is .Some(idx) {
             let cur = tl.sources[idx].clone()
             if !cur.present {
                 cur.present = true
                 cur.muted = muted
+                cur.inherited = muted && inherits_mute
                 cur.incarnation = alloc_mute_incarnation(mut tl)
                 cur.removed_at = 0
                 cur.min_close = if muted { std.num.max(MUTE_START_ALL, now) } else { MUTE_START_ALL }
@@ -462,12 +487,21 @@ priv fn record_mute_timeline_at(mut tl: MuteTimeline, setup: isocast.proto.Setup
             } else {
                 let prev_muted = cur.muted
                 let prev_min_close = cur.min_close
+                // Never backdate an opening on a target whose mute state can
+                // combine its own mute with an inherited delegator mute, so a
+                // delayed release cannot shorten the other reason's interval.
+                let allow_edge = muted || (!inherits_mute && !cur.inherited)
+                let is_target = valid_edge && edge_hits && allow_edge
+                let at = if is_target { edge_tick } else { now }
+                let backdate = is_target && edge_is_mute && edge_tick < now
+                let is_stroke_target = stroke != 0 && edge_hits && allow_edge
                 if set_mute_entry_at(mut cur, muted, at, now, backdate) {
                     changed = true
                 }
                 if is_stroke_target && (muted != prev_muted || (muted && edge_is_mute)) {
                     note_mute_stroke(mut tl, stroke, stroke_press, cur, at, muted, prev_min_close)
                 }
+                cur.inherited = if muted { cur.inherited || inherits_mute } else { false }
             }
             tl.sources[idx] = cur
         } else {
@@ -476,7 +510,7 @@ priv fn record_mute_timeline_at(mut tl: MuteTimeline, setup: isocast.proto.Setup
             let incarnation = alloc_mute_incarnation(mut tl)
             let min_close = if muted { std.num.max(MUTE_START_ALL, now) } else { MUTE_START_ALL }
             let spans = initial_mute_spans(muted, now)
-            tl.sources.push(MuteSource { id: src.id.clone(), id_lo, id_hi, muted, present: true, incarnation, min_close, spans })
+            tl.sources.push(MuteSource { id: src.id.clone(), id_lo, id_hi, muted, inherited: muted && inherits_mute, present: true, incarnation, min_close, spans })
             changed = true
         }
     }
@@ -846,6 +880,8 @@ priv fn mute_record_wasm_offsets(bus: WasmBus, m: Mixer, d: Demand) {
 priv fn mute_wasm_pads(v: Voice) -> (i64, i64) {
     if v.external < 32 {
         (0i64, MUTE_BROWSER_MAX_LAG_SAMPLES * MUTE_SAMPLE_TICKS)
+    } else if v.external == 32 {
+        (MUTE_SRT_MARGIN_TICKS, MUTE_SRT_LATENCY_TICKS)
     } else if v.external < EXT_NONE {
         (MUTE_SRT_MARGIN_TICKS, MUTE_SRT_MARGIN_TICKS)
     } else {
@@ -1067,7 +1103,7 @@ priv fn mute_gate_public_block(g: MuteGate, v: Voice, ctl: Sound, origin: u64, t
         }
         let raw_lo = std.bytes.load_u64_be(buf, 0)
         let raw_hi = std.bytes.load_u64_be(buf, 8)
-        if raw_lo > 9223372036854775807u64 || raw_hi > 9223372036854775807u64 || raw_hi < raw_lo {
+        if raw_lo == 0 || raw_hi == 0 || raw_lo > 9223372036854775807u64 || raw_hi > 9223372036854775807u64 || raw_hi < raw_lo {
             block = audiograph.Block.silence()
             return
         }
