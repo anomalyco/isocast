@@ -152,23 +152,20 @@ priv fn transition_ext_allowed(path: str, os: str, stinger: bool) -> bool {
             low.ends_with(".tga") || low.ends_with(".svg")
     }
     if low.ends_with(".mov") || low.ends_with(".mp4") || low.ends_with(".m4v") { return true }
-    if (os == "linux" || os == "macos") && (low.ends_with(".webm") || low.ends_with(".mkv")) { return true }
+    if (os == "linux" || os == "macos" || os == "windows") && (low.ends_with(".webm") || low.ends_with(".mkv")) { return true }
     false
 }
 
-test "stinger extensions allow WebM and MKV on macOS and Linux only" {
+test "stinger extensions allow WebM and MKV on macOS, Linux and Windows" {
     for os in ["macos", "linux", "windows"] {
         assert transition_ext_allowed("/a/s.mov", os, true)
         assert transition_ext_allowed("/a/s.MP4", os, true)
         assert transition_ext_allowed("/a/s.m4v", os, true)
-    }
-    for os in ["macos", "linux"] {
         assert transition_ext_allowed("/a/s.webm", os, true)
         assert transition_ext_allowed("/a/s.MKV", os, true)
+        assert !transition_ext_allowed("/a/s.avi", os, true)
+        assert !transition_ext_allowed("/a/s.webm", os, false)
     }
-    assert !transition_ext_allowed("/a/s.webm", "windows", true)
-    assert !transition_ext_allowed("/a/s.mkv", "windows", true)
-    assert !transition_ext_allowed("/a/s.webm", "macos", false)
 }
 
 // Pure lexical normalization only: never calls Fs.resolve. Local callers
@@ -928,6 +925,7 @@ priv struct TransitionState {
     // Dedicated stinger video slots (native clip slots 32..39, bank 19160).
     stingers: Vec<TransitionStinger> = [],
     stinger_failed: Vec<str> = [],
+    stinger_warnings: Vec<str> = [],
     // Dedicated wipe image slots (still_bind slots 64..71, bank 19170).
     wipes: Vec<TransitionWipe> = [],
     wipe_waited: i64 = 0,
@@ -1024,6 +1022,7 @@ priv fn release_transitions(mut st: TransitionState) needs { Host, Surfaces } {
     }
     st.stingers.clear()
     st.stinger_failed.clear()
+    st.stinger_warnings.clear()
     for i in 0..st.wipes.len() {
         drop_wipe_slot(mut st.wipes[i], i)
     }
@@ -1210,13 +1209,32 @@ priv fn open_transition_stinger(mut st: TransitionState, path: str, allow_evict:
         st.stingers[slot].idle_at = 0
         st.stingers[slot].path = ""
         st.stingers[slot].has_audio = false
-        if !busy && !st.stinger_failed.contains(path) { st.stinger_failed.push(path.clone()) }
+        if !busy && !st.stinger_failed.contains(path) {
+            record_stinger_clip_error(mut st, clip_slot)
+            st.stinger_failed.push(path.clone())
+        }
         return .None
     }
     st.stingers[slot] = TransitionStinger {
         path: path.clone(), has_audio, open: true, opening: true, tried_audio, waited: false, played: -1, idle_at: 0, bound: .None, last_used: now,
     }
     .Some(slot)
+}
+
+priv fn record_stinger_clip_error(mut st: TransitionState, clip_slot: u32) needs { Host } {
+    if !std.os.windows() || st.stinger_warnings.len() >= 8 { return }
+    let detail = format_win_media_error(Host.os_rpc("clip_error", "$clip_slot"))
+    if !detail.is_empty() { st.stinger_warnings.push("transition.file: $detail") }
+}
+
+priv fn flush_stinger_warnings(mut st: TransitionState, b: Bridge) needs { reactor.Reactor } {
+    while !st.stinger_warnings.is_empty() && b.notes.len() < 64 {
+        let .Some(msg) = st.stinger_warnings.try_remove(0) else { break }
+        let bytes = [0u8; 256]
+        let copied = std.slice.copy_bytes(mut bytes, msg)
+        let len = utf8_prefix_len(bytes, copied, msg.len())
+        if len > 0 { notice(b, .PictureWarning { bytes, len }) }
+    }
 }
 
 priv fn fail_transition_stinger(mut st: TransitionState, idx: u64) needs { Host, Surfaces } {
@@ -1227,6 +1245,9 @@ priv fn fail_transition_stinger(mut st: TransitionState, idx: u64) needs { Host,
         st.stingers[idx].bound = .None
     }
     let clip_slot = TRANSITION_CLIP_BASE + idx.to_u32()
+    if !path.is_empty() && !st.stinger_failed.contains(path) {
+        record_stinger_clip_error(mut st, clip_slot)
+    }
     let _ = Host.clip_open(clip_slot, "", 1.0, false, false)
     st.stingers[idx].open = false
     st.stingers[idx].opening = false
