@@ -13,6 +13,7 @@ priv struct Outbound {
     emotes: Vec<EmotePipe>, emote_done: std.sync.Channel<EmoteReply>,
     emote_dns_jobs: std.sync.Channel<EmoteDnsJob>, emote_dns_done: std.sync.Channel<EmoteDnsReply>,
     emote_dns_active: Atomic<u64>,
+    roots_rev: Atomic<u64> = Atomic.new(0u64),
     loopback_ca: str = "",
 }
 
@@ -515,4 +516,48 @@ priv fn web_exchange_addrs(bus: Outbound, wake: reactor.Waker, target: WebTarget
         reactor.Reactor.set_interest(mut io, fd, if pending { .ReadWrite } else { .Read }) ?? fail bad
     }
     fail bad
+}
+
+test "restricted report collection aborts when shared folder generation changes" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        std.sys.Fs.make_dir_all("/out")?
+        let live = Atomic.new(2u64)
+        let restricted = ReportCollectJob {
+            preview: false, is_person: false, roots_rev: 1,
+            out_dir: "/out", os: "linux", version: "0.0.19",
+            from_preview: true, cached_files: [("ISSUE.md", "# Report\n")],
+        }
+        let stale_done = run_report_collect_with(mut restricted, live)
+        assert stale_done.roots_changed && stale_done.error == REPORT_ROOTS_CHANGED && stale_done.archive.is_empty()
+        assert (try mediaio.Storage.list_dir("/out")).is_err()
+
+        // Local person reports are unaffected by shared folder generation changes.
+        let person = ReportCollectJob {
+            preview: false, is_person: true, roots_rev: 1,
+            out_dir: "/out", os: "linux", version: "0.0.19",
+            from_preview: true, cached_files: [("ISSUE.md", "# Report\n")],
+        }
+        let ok_done = run_report_collect_with(mut person, live)
+        assert !ok_done.roots_changed && ok_done.error.is_empty() && !ok_done.archive.is_empty()
+
+        // finish_report_collect refuses to publish a restricted preview after a generation change.
+        let s = migrated_cover_test_server(
+            r#"{"version":1,"name":"S","canvas":{"width":320,"height":180,"fps":20},"sources":[],"scenes":[],"recording":{"folder":"/recs"}}"#,
+            Paths { os: "linux", dir: "/state", setup: "/state/live.json", cover: "/state/cover.json" },
+        )?
+        s.demand.roots_rev = 2
+        s.report_job = ReportCollectState { active: true, client: 0, is_person: false, roots_rev: 1 }
+        finish_report_collect(mut s, ReportCollectDone {
+            preview: true, owner: "mcp:test", issue: "# Report\n", version: "0.0.19", os: "linux",
+            files: [("ISSUE.md", "# Report\n")],
+        })
+        assert s.previews.is_empty() && !s.report_job.active
+
+        s.report_job = ReportCollectState { active: true, client: 0, is_person: true, roots_rev: 1 }
+        finish_report_collect(mut s, ReportCollectDone {
+            preview: true, owner: "local", issue: "# Report\n", version: "0.0.19", os: "linux",
+            files: [("ISSUE.md", "# Report\n")],
+        })
+        assert s.previews.len() == 1 && !s.report_job.active
+    }
 }

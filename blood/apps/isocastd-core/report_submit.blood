@@ -26,6 +26,12 @@ priv fn with_submission(result: std.json.Value, reply: ReportReply) -> std.json.
 priv fn finish_report_collect(mut s: Server, done: ReportCollectDone) needs { Host } {
     let state = std.mem.replace(mut s.report_job, ReportCollectState {})
     let params = isocast.proto.object([("submit", isocast.proto.value(state.submit))])
+    if done.roots_changed || (!state.is_person && state.roots_rev != s.demand.roots_rev) {
+        if state.client != 0 {
+            queue_deferred_error(mut s, state.client, state.id, "bug_report", params, wrong_state(REPORT_ROOTS_CHANGED))
+        }
+        return
+    }
     if !done.error.is_empty() {
         if state.client != 0 {
             queue_deferred_error(mut s, state.client, state.id, "bug_report", params, isocast.proto.invalid(done.error))
@@ -62,11 +68,18 @@ priv fn finish_report_collect(mut s: Server, done: ReportCollectDone) needs { Ho
 }
 
 priv fn pump_report(mut s: Server, bus: Outbound, logs: LogBus) needs { Host } {
+    bus.roots_rev.store(s.demand.roots_rev, .Release)
     if s.report_job.active {
         if s.report_job.pending.take() is .Some(job) {
-            job.log_target_seq = logs.sent_seq.load(.Acquire)
-            if bus.collect_jobs.try_send(job).is_err() {
-                finish_report_collect(mut s, ReportCollectDone { error: "bug_report: collector busy" })
+            if !job.is_person && job.roots_rev != s.demand.roots_rev {
+                wipe_report_secrets(mut job.secrets)
+                std.mem.volatile_zero(mut job.hmac_key)
+                finish_report_collect(mut s, ReportCollectDone { error: REPORT_ROOTS_CHANGED, roots_changed: true })
+            } else {
+                job.log_target_seq = logs.sent_seq.load(.Acquire)
+                if bus.collect_jobs.try_send(job).is_err() {
+                    finish_report_collect(mut s, ReportCollectDone { error: "bug_report: collector busy" })
+                }
             }
         } else if bus.collect_done.try_recv() is .Ok(done) {
             finish_report_collect(mut s, done)
