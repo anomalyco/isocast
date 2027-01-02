@@ -1080,25 +1080,87 @@ priv fn is_css_field(field: str) -> bool {
     isocast.remote.is_css_field_name(field)
 }
 
-priv fn is_css_diff_path(path: str) -> bool {
-    path == "css" || path.ends_with(".css")
+// Longest typed field name recognized by is_structured_url_field / is_css_field ("authorization_url").
+priv const MAX_TYPED_FIELD_LEN: u64 = 17
+
+// Recover the leaf typed field name from a diff path (such as "sources[web].url"
+// or "stream.server") in O(1) without slicing mid-UTF-8 or matching bracketed IDs.
+priv fn diff_path_field(path: str) -> str {
+    let n = path.len()
+    if n == 0 { return "" }
+    let min = n.saturating_sub(MAX_TYPED_FIELD_LEN + 1)
+    let i = n
+    while i > min {
+        let b = path.byte(i - 1)
+        if b == '.' { break }
+        if !((b >= 'a' && b <= 'z') || b == '_') { return "" }
+        i -= 1
+    }
+    if i > 0 && path.byte(i - 1) != '.' { return "" }
+    let tail = path[i..n]
+    if is_css_field(tail) { return "css" }
+    if is_structured_url_field(tail) { return tail.clone() }
+    ""
 }
 
-priv fn value_has_css_diff_path(keys: buf<str>, values: buf<std.json.Value>) -> bool {
+priv fn doc_str_diff_path_field(p: std.json.DocNode) -> str {
+    if !p.is_str() { return "" }
+    let rb = p.raw_bytes()
+    let len = rb.len()
+    if len < 2 || rb[0] != '"' || rb[len - 1] != '"' { return "" }
+    let end = len - 1
+    // Cover up to 18 characters ('.' plus longest typed field) if every byte is \uXXXX-escaped.
+    let esc_start = if end > 128 { end - 128 } else { 1u64 }
+    if std.bytes.find_byte(rb, esc_start, end, '\\') < end {
+        return if p.as_str() is .Some(s) { diff_path_field(s) } else { "" }
+    }
+    let min = if end > MAX_TYPED_FIELD_LEN + 2 { end - (MAX_TYPED_FIELD_LEN + 1) } else { 1u64 }
+    let i = end
+    while i > min {
+        let b = rb[i - 1]
+        if b == '.' { break }
+        if !((b >= 'a' && b <= 'z') || b == '_') { return "" }
+        i -= 1
+    }
+    if i > 1 && rb[i - 1] != '.' { return "" }
+    let tail = std.text.from_utf8_slice(rb[i..end]) ?? return ""
+    if is_css_field(tail) { return "css" }
+    if is_structured_url_field(tail) { return tail }
+    ""
+}
+
+// Outside genuine engine diff rows (allow_url == false), retain only the
+// additional `.css` sibling-path mask (which still runs the prose URL pass).
+priv fn value_diff_path_field(keys: buf<str>, values: buf<std.json.Value>, allow_url: bool) -> str {
     for i in 0..keys.len() {
-        if keys.get(i) == "path" {
-            return values.get(i).as_str() is .Some(p) && is_css_diff_path(p)
+        if keys.get(i) == "path" && values.get(i).as_str() is .Some(p) {
+            let found = diff_path_field(p)
+            if found == "css" || (allow_url && !found.is_empty()) { return found }
         }
+    }
+    ""
+}
+
+priv fn doc_diff_path_field(node: std.json.DocNode, allow_url: bool) -> str {
+    let it = node.fields()
+    while it.next(node) is .Some(f) {
+        if f.key_str() == "path" {
+            let found = doc_str_diff_path_field(f.value)
+            if found == "css" || (allow_url && !found.is_empty()) { return found }
+        }
+    }
+    ""
+}
+
+priv fn live_css_diff_hint(live: std.json.Value) -> bool {
+    if live is .Object { keys, values } {
+        return value_diff_path_field(keys, values, false) == "css"
     }
     false
 }
 
-priv fn doc_has_css_diff_path(node: std.json.DocNode) -> bool {
-    node.get("path") is .Some(p) && p.as_str() is .Some(s) && is_css_diff_path(s)
-}
-
-priv fn is_css_diff_value_field(k: str, css_diff: bool) -> bool {
-    css_diff && (k is "from" | "to" | "before" | "after")
+priv fn is_diff_value_field(k: str) -> bool {
+    k is "from" | "to" | "before" | "after"
 }
 
 priv fn field_may_have_url(text: str, field: str) -> bool {
@@ -1112,6 +1174,20 @@ priv enum CssCtx {
     SourceItem
     BrowserCss
     Untrusted
+    // Engine-owned diff result containers; never entered from setup or user data.
+    DiffResult
+    DiffApplied
+    DiffArray
+    DiffRow
+    DiffValue
+}
+
+priv fn reply_has_diff_rows(method: str) -> bool {
+    method is "plan" | "apply" | "apply_checked" | "history_diff" | "history_restore" | "history_undo" | "advice_apply" | "optimize" | "init_setup"
+}
+
+priv fn reply_root_ctx(method: str) -> CssCtx {
+    if reply_has_diff_rows(method) { .DiffResult } else { .Normal }
 }
 
 priv fn value_is_browser_source(keys: buf<str>, values: buf<std.json.Value>) -> bool {
@@ -1128,8 +1204,17 @@ priv fn doc_is_browser_source(node: std.json.DocNode) -> bool {
 }
 
 priv fn child_css_ctx(ctx: CssCtx, k: str, is_browser: bool) -> CssCtx {
-    if ctx == .Untrusted { return .Untrusted }
-    if k is "values" | "messages" | "cues" | "markers" | "changes" | "data" { return .Untrusted }
+    match ctx {
+        .Untrusted | .DiffArray | .DiffValue => return .Untrusted,
+        .DiffRow => return if is_diff_value_field(k) { .DiffValue } else { .Untrusted },
+        .DiffApplied => return if k == "changes" { .DiffArray } else { .Untrusted },
+        .DiffResult => {
+            if k is "changes" | "differences" { return .DiffArray }
+            if k == "applied" { return .DiffApplied }
+        },
+        _ => {},
+    }
+    if k is "values" | "messages" | "cues" | "markers" | "changes" | "differences" | "data" { return .Untrusted }
     if ctx == .SourceItem && is_browser && is_css_field(k) { return .BrowserCss }
     if k == "sources" { return .SourcesArray }
     .Normal
@@ -1138,7 +1223,8 @@ priv fn child_css_ctx(ctx: CssCtx, k: str, is_browser: bool) -> CssCtx {
 priv fn elem_css_ctx(ctx: CssCtx) -> CssCtx {
     match ctx {
         .SourcesArray => .SourceItem,
-        .Untrusted => .Untrusted,
+        .DiffArray => .DiffRow,
+        .Untrusted | .DiffApplied | .DiffRow | .DiffValue => .Untrusted,
         _ => .Normal,
     }
 }
@@ -1207,6 +1293,20 @@ priv fn redact_css_shared(text: str, mut budget: RedactBudget) -> str {
     masked
 }
 
+// Diff paths flatten literal dotted keys (such as "notes.url"), so a diff value
+// matched by a structured URL suffix must never be masked more weakly than
+// either structured-URL masking or generic prose masking.
+priv fn redact_diff_url_reply(text: str, mut budget: RedactBudget) -> str {
+    let typed = redact_structured_url_reply(text, 0, mut budget)
+    if typed == "[private]" || typed == "[redacted]" || is_bare_single_url(text.trim()) {
+        return typed
+    }
+    let prose = redact_text_urls_budget(text, 0, mut budget)
+    if prose == text || prose == typed { return typed }
+    if typed == text { return prose }
+    "[private]"
+}
+
 priv fn redact_field_str_ctx(text: str, field: str, ctx: CssCtx, mut budget: RedactBudget) -> str {
     if is_css_field(field) {
         if ctx == .BrowserCss && budget.take_browser_css() {
@@ -1217,6 +1317,7 @@ priv fn redact_field_str_ctx(text: str, field: str, ctx: CssCtx, mut budget: Red
     if !text.contains("://") { return text.clone() }
     if budget.exhausted { return "[private]" }
     if is_structured_url_field(field) {
+        if ctx == .DiffValue { return redact_diff_url_reply(text, mut budget) }
         return redact_structured_url_reply(text, 0, mut budget)
     }
     redact_text_urls_budget(text, 0, mut budget)
@@ -1230,12 +1331,12 @@ priv fn redact_field_str(text: str, field: str) -> str {
 
 priv fn redact_shared_value_in(v: std.json.Value, field: str, ctx: CssCtx, mut budget: RedactBudget) -> std.json.Value {
     if v is .Object { keys, values } {
-        let css_diff = value_has_css_diff_path(keys, values)
+        let diff_field = value_diff_path_field(keys, values, ctx == .DiffRow)
         let is_browser = ctx == .SourceItem && value_is_browser_source(keys, values)
         let result = std.json.object()
         for i in 0..keys.len() {
             let k = keys.get(i)
-            let cf = if is_css_diff_value_field(k, css_diff) { "css" } else { k }
+            let cf = if !diff_field.is_empty() && is_diff_value_field(k) { diff_field } else { k }
             result.push(k, redact_shared_value_in(values.get(i), cf, child_css_ctx(ctx, k, is_browser), mut budget))
         }
         return result.finish()
@@ -1255,9 +1356,13 @@ priv fn redact_shared_value_in(v: std.json.Value, field: str, ctx: CssCtx, mut b
     v.clone()
 }
 
-priv fn redact_shared_value(v: std.json.Value) -> std.json.Value {
+priv fn redact_shared_value_for(method: str, v: std.json.Value) -> std.json.Value {
     let budget = RedactBudget {}
-    redact_shared_value_in(v, "", .Normal, mut budget)
+    redact_shared_value_in(v, "", reply_root_ctx(method), mut budget)
+}
+
+priv fn redact_shared_value(v: std.json.Value) -> std.json.Value {
+    redact_shared_value_for("", v)
 }
 
 priv fn bytes_may_have_scheme(bytes: [u8]) -> bool {
@@ -1266,7 +1371,7 @@ priv fn bytes_may_have_scheme(bytes: [u8]) -> bool {
     if std.bytes.find(bytes, 0, n, b"://") < n { return true }
     if n >= 4 && std.bytes.find(bytes, 0, n, b"css\"") < n { return true }
     if std.bytes.find_byte(bytes, 0, n, '\\') < n {
-        if std.bytes.find(bytes, 0, n, b":\\/") < n || std.bytes.find(bytes, 0, n, b"\\u") < n {
+        if std.bytes.find(bytes, 0, n, b":\\/") < n || std.bytes.find(bytes, 0, n, b":/\\/") < n || std.bytes.find(bytes, 0, n, b"\\u") < n {
             return true
         }
     }
@@ -1296,7 +1401,7 @@ priv fn write_redacted_value_in(v: std.json.Value, field: str, ctx: CssCtx, mut 
             out.push_byte(']')
         },
         .Object { keys, values } => {
-            let css_diff = value_has_css_diff_path(keys, values)
+            let diff_field = value_diff_path_field(keys, values, ctx == .DiffRow)
             let is_browser = ctx == .SourceItem && value_is_browser_source(keys, values)
             out.push_byte('{')
             for i in 0..keys.len() {
@@ -1304,7 +1409,7 @@ priv fn write_redacted_value_in(v: std.json.Value, field: str, ctx: CssCtx, mut 
                 let k = keys.get(i)
                 std.json.push_str(mut out, k)
                 out.push_byte(':')
-                let cf = if is_css_diff_value_field(k, css_diff) { "css" } else { k }
+                let cf = if !diff_field.is_empty() && is_diff_value_field(k) { diff_field } else { k }
                 write_redacted_value_in(values.get(i), cf, child_css_ctx(ctx, k, is_browser), mut budget, mut out)
             }
             out.push_byte('}')
@@ -1324,7 +1429,7 @@ priv fn write_redacted_doc_in(node: std.json.DocNode, field: str, ctx: CssCtx, m
         return
     }
     if node.is_object() {
-        let css_diff = doc_has_css_diff_path(node)
+        let diff_field = doc_diff_path_field(node, ctx == .DiffRow)
         let is_browser = ctx == .SourceItem && doc_is_browser_source(node)
         out.push_byte('{')
         let first = true
@@ -1335,7 +1440,7 @@ priv fn write_redacted_doc_in(node: std.json.DocNode, field: str, ctx: CssCtx, m
             let k = f.key_str()
             std.json.push_str(mut out, k)
             out.push_byte(':')
-            let cf = if is_css_diff_value_field(k, css_diff) { "css" } else { k }
+            let cf = if !diff_field.is_empty() && is_diff_value_field(k) { diff_field } else { k }
             write_redacted_doc_in(f.value, cf, child_css_ctx(ctx, k, is_browser), mut budget, mut out)
         }
         out.push_byte('}')
@@ -1382,13 +1487,17 @@ priv fn write_redacted_doc(node: std.json.DocNode, field: str, mut budget: Redac
     write_redacted_doc_in(node, field, .Normal, mut budget, mut out)
 }
 
-priv fn redact_json_str(raw: str) -> str {
+priv fn redact_json_str_for(method: str, raw: str) -> str {
     if !bytes_may_have_scheme(raw) { return raw.clone() }
     let budget = RedactBudget {}
     let doc = std.json.Doc.parse(raw) ?? return redact_text_urls_budget(raw, 0, mut budget)
     let out = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), 262144u64))
-    write_redacted_doc(doc.root(), "", mut budget, mut out)
+    write_redacted_doc_in(doc.root(), "", reply_root_ctx(method), mut budget, mut out)
     out.into_str() ?? "\"[private]\""
+}
+
+priv fn redact_json_str(raw: str) -> str {
+    redact_json_str_for("", raw)
 }
 
 // Single write-back rule for every field: match array rows by id (or source/scene
@@ -1506,6 +1615,7 @@ priv fn restore_redacted_value_in(live: std.json.Value, incoming: std.json.Value
         let kind_changed = reset_kind && live.is_object()
             && live.get_view("kind") is .Some(okv) && okv.as_str() is .Some(ok)
             && incoming.get_view("kind") is .Some(nkv) && nkv.as_str() is .Some(nk) && ok != nk
+        let css_hint = !kind_changed && live_css_diff_hint(live)
         let out = std.json.object()
         let changed = false
         for i in 0..keys.len() {
@@ -1514,7 +1624,8 @@ priv fn restore_redacted_value_in(live: std.json.Value, incoming: std.json.Value
             let kept = live.is_object() && (!kind_changed || isocast.proto.in_kind_envelope(k)) && live.get_view(k).is_some()
             let cur = if kept { isocast.proto.get(live, k) } else { std.json.Value.Null }
             let child_path = if path.is_empty() { k.clone() } else { "$path.$k" }
-            let next = restore_redacted_value_in(cur, v, child_path, k, reset_kind)?
+            let cf = if css_hint && is_diff_value_field(k) { "css" } else { k }
+            let next = restore_redacted_value_in(cur, v, child_path, cf, reset_kind)?
             if next != v { changed = true }
             out.push(k, next)
         }
@@ -1553,6 +1664,7 @@ priv fn restore_redacted_patch_in(live: std.json.Value, incoming: std.json.Value
         }
         let kind_changed = live.get_view("kind") is .Some(okv) && okv.as_str() is .Some(ok)
             && incoming.get_view("kind") is .Some(nkv) && nkv.as_str() is .Some(nk) && ok != nk
+        let css_hint = !kind_changed && live_css_diff_hint(live)
         let out = std.json.object()
         let changed = false
         for i in 0..keys.len() {
@@ -1560,11 +1672,12 @@ priv fn restore_redacted_patch_in(live: std.json.Value, incoming: std.json.Value
             let v = values.get(i)
             if v.is_null() { out.push(k, v); continue }
             let child_path = if path.is_empty() { k.clone() } else { "$path.$k" }
+            let cf = if css_hint && is_diff_value_field(k) { "css" } else { k }
             let kept = (!kind_changed || isocast.proto.in_kind_envelope(k)) && live.get_view(k).is_some()
             let next = if kept {
-                restore_redacted_patch_in(isocast.proto.get(live, k), v, child_path, k)?
+                restore_redacted_patch_in(isocast.proto.get(live, k), v, child_path, cf)?
             } else {
-                restore_redacted_value_in(.Null, v, child_path, k, false)?
+                restore_redacted_value_in(.Null, v, child_path, cf, false)?
             }
             if next != v { changed = true }
             out.push(k, next)
@@ -2222,11 +2335,13 @@ test "shared view masks relative, scheme-relative, and escaped CSS URL credentia
         assert !redact_event_json(live_json).contains("NETCANARY")
         let reply = finalize_reply_result(true, isocast.proto.value(1u64), live_doc)
         assert !reply.contains("NETCANARY")
-        // Diff rows keyed by path ending in .css are also masked.
+        // Diff rows keyed by path ending in .css are masked both in engine diffs and outside them.
         let diff_json = "{\"changes\":[{\"path\":\"sources[web].css\",\"before\":$enc_raw,\"after\":\"body{}\"}]}"
         assert !redact_event_json(diff_json).contains("NETCANARY")
+        assert !redact_json_str_for("history_diff", diff_json).contains("NETCANARY")
         let diff_doc = isocast.proto.parse_json(diff_json)?
         assert !redact_shared_value(diff_doc).encode().contains("NETCANARY")
+        assert !redact_shared_value_for("history_diff", diff_doc).encode().contains("NETCANARY")
         // Unchanged masked CSS restores to the live value; mutated masked CSS is refused.
         assert restore_redacted_value(live_doc, shared_doc, "setup", "")? == live_doc
         let mutated_enc = std.json.encode("$once /* edit */")
@@ -2381,4 +2496,155 @@ test "shared view masks relative, scheme-relative, and escaped CSS URL credentia
     let live_ok = isocast.proto.parse_json(r#"{"sources":[{"id":"web","kind":"browser","url":"https://a.example/","css":"body{background:url(\"/ok.png\")}"}]}"#)?
     let new_url_ok = isocast.proto.parse_json(r#"{"sources":[{"id":"web","kind":"browser","url":"https://b.example/","css":"body{background:url(\"/ok.png\")}"}]}"#)?
     check_browser_css_target(live_ok, new_url_ok)?
+}
+
+test "diff rows mask every typed field identically to get across value, stream, and doc paths" {
+    let typed = ["url", "server", "uri", "href", "endpoint", "authorization_url", "redirect_uri", "target"]
+    let samples = [
+        "http://127.0.0.1:9/Show 1?access_token=DIFFCANARY",
+        "http://127.0.0.1:9/Show\n3?%61ccess%5F%74oken=DIFFCANARY",
+        "http://127.0.0.1:9/Show 9?session=DIFFCANARY",
+        "http://127.0.0.1:9/Show%202?access_token=DIFFCANARY",
+        "http://user name:DIFFCANARY@127.0.0.1:9/Show 1",
+        "rtmp://127.0.0.1:1935/Show<scene/session=DIFFCANARY",
+        "file:///Users/me/My Overlays/index.html?access_token=DIFFCANARY&theme=dark",
+        "https://example.com/public path?title=hello",
+    ]
+    for f in typed {
+        assert diff_path_field(f) == f
+        assert diff_path_field("sources[web].$f") == f
+        assert diff_path_field("sources[a.b\u{00e9}].$f") == f
+        assert diff_path_field("x$f").is_empty()
+        assert diff_path_field("xx$f").is_empty()
+        assert diff_path_field("sources[a.$f]").is_empty()
+        assert diff_path_field("foo.$f[0]").is_empty()
+        for raw in samples {
+            let get_doc = isocast.proto.object([(f.clone(), isocast.proto.string(raw))])
+            let expected = isocast.proto.text(redact_shared_value(get_doc), f, "")
+            assert !expected.contains("DIFFCANARY")
+            for container in ["changes", "differences"] {
+                let row = isocast.proto.object([
+                    ("path", isocast.proto.string("sources[a.b\u{00e9}].$f")),
+                    ("op", isocast.proto.string("change")),
+                    ("from", isocast.proto.string(raw)),
+                    ("to", isocast.proto.string(raw)),
+                    ("before", isocast.proto.string(raw)),
+                    ("after", isocast.proto.string(raw)),
+                ])
+                let rm = isocast.proto.object([
+                    ("path", isocast.proto.string(f)),
+                    ("op", isocast.proto.string("remove")),
+                    ("from", isocast.proto.string(raw)),
+                    ("to", .Null),
+                ])
+                let wrap = isocast.proto.object([(container.clone(), isocast.proto.array([row, rm]))])
+                let m = if container == "differences" { "optimize" } else { "plan" }
+                let via_val = redact_shared_value_for(m, wrap)
+                let via_res = isocast.proto.get(
+                    isocast.proto.parse_json(finalize_reply_result_for(true, m, isocast.proto.value(1u64), wrap))?,
+                    "result",
+                )
+                let via_doc = isocast.proto.parse_json(redact_json_str_for(m, wrap.encode()))?
+                for out in [via_val, via_res, via_doc] {
+                    let items = isocast.proto.items(isocast.proto.get(out, container))
+                    for k in ["from", "to", "before", "after"] {
+                        assert isocast.proto.text(items[0], k, "") == expected
+                    }
+                    assert isocast.proto.text(items[1], "from", "") == expected
+                    assert isocast.proto.get(items[1], "to").is_null()
+                }
+            }
+        }
+    }
+    // Whole-row and whole-list diffs (including removals) preserve field context and match get.
+    let src_row = isocast.proto.object([
+        ("id", isocast.proto.string("web")),
+        ("kind", isocast.proto.string("browser")),
+        ("url", isocast.proto.string("http://127.0.0.1:9/Show 1?access_token=DIFFCANARY")),
+        ("css", isocast.proto.string("body{background:url(\"/i?access_token=DIFFCANARY\")}")),
+    ])
+    let exp_row = redact_shared_value(src_row)
+    let list_diff = isocast.proto.object([("changes", isocast.proto.array([
+        isocast.proto.object([("path", isocast.proto.string("sources")), ("op", isocast.proto.string("change")),
+            ("from", isocast.proto.array([src_row.clone()])), ("to", isocast.proto.array([]))]),
+        isocast.proto.object([("path", isocast.proto.string("sources[web]")), ("op", isocast.proto.string("remove")),
+            ("before", src_row), ("after", .Null)]),
+    ]))])
+    let ld_val = redact_shared_value_for("apply", list_diff)
+    let ld_res = isocast.proto.get(isocast.proto.parse_json(finalize_reply_result_for(true, "apply_checked", isocast.proto.value(2u64), list_diff))?, "result")
+    let ld_doc = isocast.proto.parse_json(redact_json_str_for("history_diff", list_diff.encode()))?
+    for out in [ld_val, ld_res, ld_doc] {
+        let rows = isocast.proto.items(isocast.proto.get(out, "changes"))
+        assert isocast.proto.items(isocast.proto.get(rows[0], "from"))[0] == exp_row
+        assert isocast.proto.get(rows[1], "before") == exp_row
+    }
+    // JSON-escaped path key/value, escaped second slash in scheme, long path, and UTF-8 suffix.
+    let esc_path = r#"{"changes":[{"\u0070ath":"sources[w].\u0075rl","op":"change","from":"http:/\/127.0.0.1:9/Show 1?access_token=DIFFCANARY","to":"http://127.0.0.1:9/ok"}]}"#
+    let esc_out = redact_json_str_for("plan", esc_path)
+    assert !esc_out.contains("DIFFCANARY") && esc_out.contains("access_token=[redacted]")
+    let dup_path = r#"{"changes":[{"path":"sources[w].name","path":"sources[w].url","from":"http://127.0.0.1:9/Show 1?access_token=DIFFCANARY","to":null}]}"#
+    assert !redact_json_str_for("plan", dup_path).contains("DIFFCANARY")
+    let long_p = "sources[${"a".repeat(512)}].authorization_url"
+    let long_doc = isocast.proto.object([("changes", isocast.proto.array([
+        isocast.proto.object([("path", isocast.proto.string(long_p)), ("from", isocast.proto.string("http://127.0.0.1:9/Show 1?access_token=DIFFCANARY")), ("to", .Null)]),
+    ]))])
+    assert !redact_json_str_for("plan", long_doc.encode()).contains("DIFFCANARY")
+    // optimize and init_setup both return engine diff rows in result.applied.changes.
+    let opt_doc = r#"{"applied":{"changes":[{"path":"sources[screen].url","op":"remove","from":"http://127.0.0.1:9/Show 1?access_token=DIFFCANARY","to":null},{"path":"sources[screen].css","op":"remove","from":"body{background:url('/i?access_token=DIFFCANARY')}","to":null}]}}"#
+    for am in ["optimize", "init_setup"] {
+        assert !redact_json_str_for(am, opt_doc).contains("DIFFCANARY")
+        assert !redact_shared_value_for(am, isocast.proto.parse_json(opt_doc)?).encode().contains("DIFFCANARY")
+    }
+    // Stored diff-shaped .css data stays masked (plus prose URLs) and round-trips unchanged.
+    let css_data_live = isocast.proto.parse_json(r#"{"path":"sources[screen].css","from":"body{background:url('/i?access_token=DIFFCANARY')}"}"#)?
+    let css_data_red = redact_shared_value_for("data_get", css_data_live)
+    assert !css_data_red.encode().contains("DIFFCANARY")
+    assert !redact_event_json(css_data_live.encode()).contains("DIFFCANARY")
+    assert restore_redacted_value(css_data_live, css_data_red, "values.c", "c")? == css_data_live
+    let css_data_mut = isocast.proto.parse_json(r#"{"path":"sources[screen].css","from":"body{background:url(\"[redacted]\")} /* x */"}"#)?
+    assert (try restore_redacted_value(css_data_live, css_data_mut, "values.c", "c")).is_err()
+    let css_prose = isocast.proto.parse_json(r#"{"path":"x.css","from":"file:///notes https://user:DIFFCANARY@127.0.0.1/"}"#)?
+    assert !redact_shared_value_for("data_get", css_prose).encode().contains("DIFFCANARY")
+    assert !redact_event_json(css_prose.encode()).contains("DIFFCANARY")
+    // User data (data_get values, nested setup.changes, and objects inside diff from/to)
+    // never triggers diff-row typing, so sibling `path` cannot weaken masking or break write-back.
+    let user_two = isocast.proto.parse_json(r#"{"values":{"path":"x.url","from":"file:///notes https://user:DIFFCANARY@127.0.0.1/","changes":[{"path":"x.url","from":"file:///notes https://user:DIFFCANARY@127.0.0.1/"}]}}"#)?
+    assert !redact_shared_value_for("data_get", user_two).encode().contains("DIFFCANARY")
+    assert !redact_json_str_for("data_get", user_two.encode()).contains("DIFFCANARY")
+    assert !finalize_reply_result_for(true, "data_get", isocast.proto.value(3u64), user_two).contains("DIFFCANARY")
+    let user_wb_live = isocast.proto.parse_json(r#"{"path":"x.url","from":"http://127.0.0.1:9/Show 1?access_token=DIFFCANARY"}"#)?
+    let user_wb_get = isocast.proto.get(isocast.proto.get(redact_shared_value_for("data_get", isocast.proto.object([("values", isocast.proto.object([("k", user_wb_live.clone())]))])), "values"), "k")
+    assert restore_redacted_value(user_wb_live, user_wb_get, "values.k", "k")? == user_wb_live
+    let setup_fake = isocast.proto.parse_json(r#"{"setup":{"changes":[{"path":"x.url","from":"file:///notes https://user:DIFFCANARY@127.0.0.1/"}]},"changes":[{"path":"extra","op":"remove","from":{"path":"x.url","from":"file:///notes https://user:DIFFCANARY@127.0.0.1/"},"to":null}]}"#)?
+    assert !redact_shared_value_for("plan", setup_fake).encode().contains("DIFFCANARY")
+    assert !redact_json_str_for("plan", setup_fake.encode()).contains("DIFFCANARY")
+    // Literal dotted keys in genuine diffs get both typed and generic prose masking (never weaker than either).
+    for mixed_raw in [
+        "file:///notes https://user:DIFFCANARY@127.0.0.1/",
+        "file:///notes?token=DIFFCANARY https://user:DIFFCANARY2@127.0.0.1/",
+        "custom://x https://user:DIFFCANARY@127.0.0.1/",
+        "http://127.0.0.1:9/a https://user:DIFFCANARY@127.0.0.1/b",
+        "http://127.0.0.1:9/a\nhttps://user:DIFFCANARY@127.0.0.1/b",
+        "http://user:DIFFCANARY@127.0.0.1:9/Show 1?access_token=DIFFCANARY2",
+        "http://127.0.0.1:9/Show?token=DIFFCANARY 2?session=DIFFCANARY2",
+    ] {
+        let dotted = isocast.proto.object([("changes", isocast.proto.array([
+            isocast.proto.object([("path", isocast.proto.string("notes.url")), ("op", isocast.proto.string("remove")),
+                ("from", isocast.proto.string(mixed_raw)), ("to", .Null)]),
+        ]))])
+        let dv = redact_shared_value_for("plan", dotted).encode()
+        let dr = finalize_reply_result_for(true, "plan", isocast.proto.value(4u64), dotted)
+        let dd = redact_json_str_for("plan", dotted.encode())
+        for s in [dv, dr, dd] {
+            assert !s.contains("DIFFCANARY")
+        }
+    }
+    assert diff_path_field("sources[w].\u{00e9}").is_empty()
+    assert diff_path_field("").is_empty()
+    // Placeholder round-trip still restores space and newline URLs unchanged and rejects edits.
+    let live = isocast.proto.parse_json(r#"{"sources":[{"id":"v","kind":"browser","url":"http://127.0.0.1:9/Show 1?access_token=DIFFCANARY"},{"id":"r","kind":"browser","url":"http://127.0.0.1:9/Show\n3?%61ccess%5F%74oken=DIFFCANARY"}]}"#)?
+    let shared = redact_shared_value(live)
+    assert restore_redacted_value(live, shared, "setup", "")? == live
+    let bad = isocast.proto.parse_json(r#"{"sources":[{"id":"v","kind":"browser","url":"http://127.0.0.1:9/Show 2?access_token=[redacted]"}]}"#)?
+    assert (try restore_redacted_patch(live, bad, "patch", "")).is_err()
 }
