@@ -1236,3 +1236,21 @@ void ish_proc_stop_all(void) {
     }
     ReleaseSRWLockExclusive(&g_proc_lock);
 }
+
+int32_t ish_desktop_tz_offset(int64_t unix_sec) {
+    if (unix_sec < 0 || unix_sec > 253402300799LL) return 0;
+    uint64_t ticks = ((uint64_t)unix_sec + 11644473600ULL) * 10000000ULL;
+    FILETIME uft, lft;
+    uft.dwLowDateTime = (DWORD)(ticks & 0xffffffffULL);
+    uft.dwHighDateTime = (DWORD)(ticks >> 32);
+    SYSTEMTIME ust, lst;
+    if (!FileTimeToSystemTime(&uft, &ust)) return 0;
+    if (!SystemTimeToTzSpecificLocalTime(NULL, &ust, &lst)) return 0;
+    if (!SystemTimeToFileTime(&lst, &lft)) return 0;
+    uint64_t lticks = ((uint64_t)lft.dwHighDateTime << 32) | lft.dwLowDateTime;
+    int64_t diff = (lticks >= ticks)
+        ? (int64_t)((lticks - ticks) / 10000000ULL)
+        : -(int64_t)((ticks - lticks) / 10000000ULL);
+    if (diff < -86400 || diff > 86400) return 0;
+    return (int32_t)diff;
+}

@@ -1,0 +1,1194 @@
+/// State and wiring for alerts, cues, external-edit notices, scene ordering
+/// and dock controls.
+namespace isocast_ui
+
+@derive(Copy, Eq, Show) pub enum BoardPage { AddCue, Marker }
+@derive(Copy, Eq, Show) pub enum BoardStopKind { Failed, Permission, NoFrames, Black, Frozen }
+
+@derive(Eq)
+pub struct BoardAudioAlert {
+    pub kind: str,
+    pub source: str,
+    pub since: str,
+}
+
+@derive(Eq)
+pub struct BoardEnded {
+    pub id: str,
+    pub text: str,
+}
+
+@derive(Eq)
+pub struct BoardLetGo {
+    pub source: str,
+    pub kind: BoardStopKind,
+}
+
+@derive(Eq)
+pub struct BoardStreamSeen {
+    pub canvas: str,
+    pub id: str,
+    pub state: str,
+}
+
+@derive(Eq)
+pub struct BoardOffer {
+    pub text: str,
+    /// Version id before the burst; empty when only History can be offered.
+    pub before: str = "",
+    /// Newest version id seen in the burst, passed as `expected` on restore.
+    pub expected: str = "",
+    pub revision: u64 = 0,
+    pub said: str = "",
+    pub until_ms: u64 = 0,
+}
+
+@derive(Eq)
+pub struct BoardCueDraft {
+    pub when: str = "after",
+    pub countdown: str = "",
+    pub minutes: str = "5",
+    pub time: str = "20:00",
+    pub scene: str = "",
+    pub busy: bool = false,
+    pub error: str = "",
+}
+
+@derive(Eq)
+pub struct BoardCountdownLink {
+    pub source: str,
+    pub cue_id: str,
+}
+
+pub struct BoardState {
+    pub page: BoardPage = .AddCue,
+    // Audio alerts (from `audio_alert` events and `status.audio_alerts`).
+    pub audio_alerts: Vec<BoardAudioAlert> = [],
+    pub dismissed_alerts: Vec<str> = [],
+    pub alert_from: u64 = 0,
+    pub alert_seq: u64 = 0,
+    // Running source statuses and dismissed stopped-source banners.
+    pub running: Vec<std.json.Value> = [],
+    pub let_go: Vec<BoardLetGo> = [],
+    // Outputs that ended without being asked, plus `video_recovery` tracking.
+    pub ended: Vec<BoardEnded> = [],
+    pub ended_session: str = "",
+    pub ended_seen: Vec<u64> = [],
+    pub asked_stop: bool = false,
+    pub stop_session: str = "",
+    // Stream destination states across every canvas, and reconnect tracking.
+    pub streams: Vec<BoardStreamSeen> = [],
+    pub was_rec: bool = false,
+    pub was_stream: bool = false,
+    pub check_lost: bool = false,
+    // `status.notices`, `status.warnings` and source warnings, plus dismissals.
+    pub notices: Vec<str> = [],
+    pub warnings: Vec<str> = [],
+    pub dismissed_notes: Vec<str> = [],
+    /// A `warning` event held longer than a 4 s toast, dismissible in the status bar.
+    pub warn_text: str = "",
+    pub warn_until: u64 = 0,
+    pub last_cue_warn: str = "",
+    // External-edit notices (matching history/notice.rs).
+    pub own_versions: Vec<str> = [],
+    pub own_name: str = "",
+    pub heard_ids: Vec<str> = [],
+    pub heard_first: u64 = 0,
+    pub heard_due: u64 = 0,
+    pub heard_asking: bool = false,
+    pub offer: Option<BoardOffer> = .None,
+    pub undo_said: str = "",
+    // Cues and named markers.
+    pub cue_draft: BoardCueDraft = BoardCueDraft {},
+    pub cue_set_id: u64 = 0,
+    pub cue_used: Vec<str> = [],
+    pub countdown_cues: Vec<BoardCountdownLink> = [],
+    pub saw_live_cues: bool = false,
+    pub marker_text: str = "",
+    pub marker_err: str = "",
+    pub marker_busy: bool = false,
+    // Scene drag-to-reorder.
+    pub scene_drag: str = "",
+    pub scene_drop: Option<u64> = .None,
+    /// True while `m.revision` has moved past the setup stored in `m.raw`.
+    pub raw_stale: bool = false,
+    /// Cached local UTC offset (seconds east of UTC), refreshed once a minute.
+    pub tz_offset_sec: i32 = 0,
+    pub tz_at_min: u64 = 0,
+}
+
+pub enum BoardMsg {
+    Open(str),
+    // Alerts and notices.
+    DismissAlert(str),
+    DismissEnded(str),
+    DismissLost { source: str, kind: BoardStopKind },
+    DismissNote(str),
+    DismissWarn,
+    Unmute(str),
+    PollHeard,
+    OfferUndo,
+    OfferDismiss,
+    // Cues and markers.
+    OpenCue(str),
+    CueMinutes(str),
+    CueTime(str),
+    SubmitCue,
+    OpenMarker,
+    MarkerText(str),
+    SubmitMarker,
+    // Scenes.
+    SceneStep { id: str, up: bool },
+    SceneGo(str),
+    SceneAskDrop(str),
+    SceneDrag { id: str, at: u64 },
+    SceneDrop { id: str, at: u64 },
+    SceneDragCancel,
+    // Palette helpers.
+    TransitionPreset(str),
+    OpenSetting { page: Page, find: str },
+}
+
+priv fn board_update(mut m: Model, mut out: Vec<Cmd>, move msg: BoardMsg) {
+    match move msg {
+        .Open(x) => {
+            if x == "marker" { board_open_marker(mut m) } else { board_open_cue(mut m, x) }
+        }
+        .DismissAlert(key) => {
+            if !m.boardx.dismissed_alerts.contains(key) { m.boardx.dismissed_alerts.push(key) }
+        }
+        .DismissEnded(id) => {
+            m.boardx.ended = [r.clone() for r in m.boardx.ended if r.id != id]
+        }
+        .DismissLost { source, kind } => {
+            let item = BoardLetGo { source, kind }
+            if !m.boardx.let_go.contains(item) { m.boardx.let_go.push(item) }
+        }
+        .DismissNote(text) => {
+            if !m.boardx.dismissed_notes.contains(text) { m.boardx.dismissed_notes.push(text) }
+        }
+        .DismissWarn => { m.boardx.warn_text = ""; m.boardx.warn_until = 0 }
+        .Unmute(id) => board_unmute(mut m, mut out, id),
+        .PollHeard => board_poll_heard(mut m, mut out),
+        .OfferUndo => board_offer_undo(mut m, mut out),
+        .OfferDismiss => {
+            m.boardx.offer = .None
+            if m.boardx.heard_due == 0 && !m.boardx.heard_asking { m.boardx.heard_ids.clear() }
+        }
+        .OpenCue(scene) => board_open_cue(mut m, scene),
+        .CueMinutes(s) => { m.boardx.cue_draft.minutes = s; m.boardx.cue_draft.error = "" }
+        .CueTime(s) => { m.boardx.cue_draft.time = s; m.boardx.cue_draft.error = "" }
+        .SubmitCue => board_submit_cue(mut m, mut out),
+        .OpenMarker => board_open_marker(mut m),
+        .MarkerText(s) => { m.boardx.marker_text = s; m.boardx.marker_err = "" }
+        .SubmitMarker => board_send_marker(mut m, mut out, true),
+        .SceneStep { id, up } => board_step_scene(mut m, mut out, id, up),
+        .SceneGo(id) => board_go_scene(mut m, mut out, id),
+        .SceneAskDrop(id) => board_ask_drop_scene(mut m, id),
+        .SceneDrag { id, at } => {
+            if m.ready() { m.boardx.scene_drag = id; m.boardx.scene_drop = .Some(at) }
+        }
+        .SceneDrop { id, at } => {
+            let had = m.boardx.scene_drop.is_some()
+            m.boardx.scene_drag = ""
+            m.boardx.scene_drop = .None
+            if had { board_move_scene(mut m, mut out, id, at, false) }
+        }
+        .SceneDragCancel => { m.boardx.scene_drag = ""; m.boardx.scene_drop = .None }
+        .TransitionPreset(name) => board_apply_preset(mut m, mut out, name),
+        .OpenSetting { page, find } => board_open_setting(mut m, mut out, page, find),
+    }
+}
+
+priv fn board_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    match m.boardx.page {
+        .AddCue => board_cue_sheet(m, mut v, p),
+        .Marker => board_marker_sheet(m, mut v, p),
+    }
+}
+
+/// Resets connection-scoped state on a fresh link while keeping track of outputs
+/// that were running before the link dropped.
+pub fn board_relink(mut m: Model) {
+    m.boardx.check_lost = m.boardx.was_rec || m.boardx.was_stream
+    m.boardx.audio_alerts.clear()
+    m.boardx.running.clear()
+    m.boardx.streams.clear()
+    m.boardx.alert_from = 0
+    m.boardx.heard_asking = false
+    m.boardx.heard_due = 0
+    m.boardx.heard_first = 0
+    m.boardx.heard_ids.clear()
+    m.boardx.raw_stale = true
+    m.boardx.cue_draft.busy = false
+    m.boardx.cue_set_id = 0
+    m.boardx.saw_live_cues = false
+    m.boardx.marker_busy = false
+    m.boardx.asked_stop = false
+    m.boardx.stop_session = ""
+    m.boardx.scene_drag = ""
+    m.boardx.scene_drop = .None
+    m.cues_held = false
+}
+
+/// Runs on every `.Clock` tick (and after closing a sheet).
+pub fn board_clock(mut m: Model, mut out: Vec<Cmd>) {
+    if m.boardx.warn_until > 0 && m.now_ms >= m.boardx.warn_until {
+        m.boardx.warn_text = ""
+        m.boardx.warn_until = 0
+    }
+    if m.boardx.offer is .Some(o) && o.until_ms > 0 && m.now_ms >= o.until_ms {
+        m.boardx.offer = .None
+        if m.boardx.heard_due == 0 && !m.boardx.heard_asking { m.boardx.heard_ids.clear() }
+    }
+    board_poll_heard(mut m, mut out)
+}
+
+/// Sees every reply first. Return true only for calls this feature owns.
+priv fn board_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, method: str, v: std.json.Value) -> bool {
+    let err = isocast.proto.get(v, "error")
+    let result = isocast.proto.get(v, "result")
+    if method == "board_history" {
+        m.boardx.heard_asking = false
+        if err.is_null() && !(m.sheet is .History) {
+            board_announce(mut m, isocast.proto.items(isocast.proto.get(result, "versions")))
+        }
+        return true
+    }
+    if method == "cue_set" && id == m.boardx.cue_set_id {
+        board_cue_set_reply(mut m, err, result)
+        return true
+    }
+    if method == "marker" {
+        board_marker_reply(mut m, err, result)
+        return true
+    }
+    if method == "request_stop" && !err.is_null() {
+        let code = isocast.proto.get(err, "code").as_i64() ?? 0
+        if code == isocast.proto.METHOD_NOT_FOUND {
+            let params = if m.boardx.stop_session.is_empty() { no_params() } else { jo([("session", js(m.boardx.stop_session))]) }
+            call(mut m, mut out, "stop", params)
+            return true
+        }
+        m.boardx.asked_stop = false
+        return false
+    }
+    if method == "cue_cancel" && !err.is_null() {
+        let code = isocast.proto.get(err, "code").as_i64() ?? 0
+        if code != isocast.proto.METHOD_NOT_FOUND { ask(mut m, mut out, "cue_list") }
+        return false
+    }
+    if method == "cue_hold" && !err.is_null() {
+        let code = isocast.proto.get(err, "code").as_i64() ?? 0
+        if code != isocast.proto.METHOD_NOT_FOUND {
+            let why = isocast.proto.text(err, "message", "failed").replace("cue_hold: ", "")
+            m.problem = "Couldn't change the cues: $why"
+            ask(mut m, mut out, "cue_list")
+            return true
+        }
+        return false
+    }
+    if method == "stream_stop" && !err.is_null() {
+        let why = isocast.proto.text(err, "message", "")
+        if why.contains("stream: stopping") || why.contains("no active stream") {
+            ask(mut m, mut out, "status")
+            return true
+        }
+        return false
+    }
+    if method == "stop" {
+        if !err.is_null() {
+            m.boardx.asked_stop = false
+        } else {
+            let errs = isocast.proto.strings(isocast.proto.get(result, "errors"))
+            if !errs.is_empty() {
+                m.problem = "Recording finished with errors: ${std.text.join(errs, "; ")}"
+                if m.leaving_app is .Stopping { m.leaving_app = .Asking }
+            }
+        }
+        return false
+    }
+    if method == "status" && err.is_null() {
+        board_status_reply(mut m, mut out, id, result)
+        return false
+    }
+    if method == "history_restore" && !err.is_null() {
+        m.boardx.undo_said = ""
+        return false
+    }
+    if err.is_null() && (edits_setup(method) || method == "history_checkpoint") {
+        let ver = isocast.proto.text(result, "version", "")
+        if !ver.is_empty() { board_note_own(mut m, ver) }
+    }
+    false
+}
+
+/// Sees every event first. Return true only for events this feature owns.
+priv fn board_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) -> bool {
+    let kind = isocast.proto.text(p, "type", "")
+    match kind {
+        "audio_alert" => {
+            board_on_audio_alert(mut m, p)
+            return true
+        }
+        "source_changed" => {
+            let st = isocast.proto.get(p, "status")
+            if st.is_object() { board_on_source_changed(mut m, st) }
+            return false
+        }
+        "engine_changed" => {
+            if !isocast.proto.flag(p, "running", true) {
+                m.boardx.running.clear()
+                board_tidy(mut m)
+            }
+            return false
+        }
+        "started" => {
+            m.boardx.asked_stop = false
+            m.boardx.was_rec = true
+            board_began(mut m, BOARD_RECORDING)
+            return false
+        }
+        "stopped" => {
+            board_on_stopped(mut m, p)
+            return false
+        }
+        "stream" => {
+            board_on_stream_event(mut m, p)
+            return false
+        }
+        "status" => {
+            let live = isocast.proto.get(p, "live")
+            if live.is_object() {
+                let sess = isocast.proto.text(p, "session", isocast.proto.text(m.status_raw, "session", ""))
+                board_sync_outputs(mut m, live, sess)
+            }
+            return false
+        }
+        "warning" => {
+            board_on_warning(mut m, isocast.proto.text(p, "message", ""))
+            return false
+        }
+        "encoder_overload" => {
+            let ov = isocast.proto.get(p, "overload")
+            let why = isocast.proto.text(ov, "reason", isocast.proto.text(p, "reason", "Encoder overloaded"))
+            if !why.is_empty() { m.problem = why }
+            return false
+        }
+        "setup_changed" => {
+            let ver = isocast.proto.text(p, "version", "")
+            let by = isocast.proto.text(p, "by", "")
+            if !ver.is_empty() { board_heard_change(mut m, ver, by) }
+            if !m.cues.is_empty() && !(m.cues.all { c => c.local }) { ask(mut m, mut out, "cue_list") }
+            return false
+        }
+        "library_changed" => {
+            if m.can("library") { wonder(mut m, mut out, "library", no_params()) }
+            return false
+        }
+        "cues_changed" => {
+            ask(mut m, mut out, "cue_list")
+            return false
+        }
+        "cue_fired" => {
+            board_on_cue_fired(mut m, mut out, p)
+            return false
+        }
+        "cue_skipped" => {
+            board_on_cue_skipped(mut m, mut out, p)
+            return false
+        }
+        _ => false
+    }
+}
+
+priv fn board_hello(mut m: Model, mut out: Vec<Cmd>) {
+    if m.can("library") { wonder(mut m, mut out, "library", no_params()) }
+}
+
+priv fn board_timers(m: Model, mut out: Vec<(str, i64, Msg)>) {
+    if m.boardx.heard_due > 0 && !m.boardx.heard_asking && m.mode is .Live && m.connected && m.history_api && m.sheet is .None && m.leaving_app is .None && !m.hidden {
+        out.push(("board-heard", 200, .BoardX(.PollHeard)))
+    }
+    if m.mode is .Live && !m.cues_held && !m.hidden && (m.cues.any { c => c.due_ms > 0 }) {
+        out.push(("board-cues", 1000, .Clock))
+    }
+    if m.boardx.warn_until > 0 || (m.boardx.offer is .Some(o) && o.until_ms > 0) {
+        out.push(("board-notes", 1000, .Clock))
+    }
+}
+
+/// Fields and pop-ups addressed "boardx:...".
+priv fn board_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) {
+    if rest.starts_with("scene/") {
+        board_scene_put(mut m, mut out, rest[6..rest.len()].clone(), plain(value))
+        return
+    }
+    match rest {
+        "cue-when" => {
+            let w = plain(value)
+            m.boardx.cue_draft.when = if w is "countdown" | "at" { w } else { "after" }
+            m.boardx.cue_draft.error = ""
+        }
+        "cue-countdown" => {
+            m.boardx.cue_draft.countdown = plain(value)
+            m.boardx.cue_draft.error = ""
+        }
+        "cue-scene" => {
+            m.boardx.cue_draft.scene = plain(value)
+            m.boardx.cue_draft.error = ""
+        }
+        "cue-minutes" => {
+            m.boardx.cue_draft.minutes = plain(value)
+            m.boardx.cue_draft.error = ""
+        }
+        "cue-time" => {
+            m.boardx.cue_draft.time = plain(value)
+            m.boardx.cue_draft.error = ""
+        }
+        "marker" => {
+            m.boardx.marker_text = plain(value)
+            m.boardx.marker_err = ""
+        }
+        _ => {}
+    }
+}
+
+priv fn board_choices(m: Model, rest: str) -> Vec<Choice> {
+    if rest.starts_with("scene/") {
+        return board_scene_choices(m, rest[6..rest.len()].clone())
+    }
+    let out: Vec<Choice> = []
+    match rest {
+        "cue-when" => {
+            let counts = board_countdowns(m)
+            let now = m.boardx.cue_draft.when
+            if !counts.is_empty() {
+                out.push(Choice { label: "When a countdown ends", value: js("countdown"), on: now == "countdown" })
+            }
+            out.push(Choice { label: "In some minutes", value: js("after"), on: now == "after" })
+            out.push(Choice { label: "At a time", value: js("at"), on: now == "at" })
+        }
+        "cue-countdown" => {
+            for (id, name) in board_countdowns(m) {
+                out.push(Choice { label: name.clone(), value: js(id), on: id == m.boardx.cue_draft.countdown })
+            }
+        }
+        "cue-scene" => {
+            for s in m.scenes {
+                out.push(Choice { label: s.name.clone(), value: js(s.id), on: s.id == m.boardx.cue_draft.scene })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Height reserved between the desk and the status bar for alerts and the
+/// persistent cue strip (when the Cues dock is not currently visible).
+pub fn board_strips_h(m: Model, tall: f32) -> f32 {
+    board_alerts_h(m) + board_cue_strip_h(m, tall)
+}
+
+/// Draws the alert strip and (when Cues is hidden) the cue strip, keeping clear
+/// of the right-hand inspector.
+pub fn board_strips(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, tall: f32, h: f32) {
+    if h <= 0.0 { return }
+    v.col("board-strips", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: h } }) { mut v =>
+        board_alert_strip(m, mut v, p, wide)
+        board_cue_strip(m, mut v, p, wide, tall)
+    }
+}
+
+/// Snapshot scenarios for visual and layout-lint verification.
+priv fn board_screens(mut out: Vec<(str, Model)>) {
+    // 1. Alert strip (ended output + talking-while-muted with Unmute + lost source) and mixer mark.
+    let alerts = live_model()
+    alerts.cues = []
+    alerts.now_ms = 1767294000000u64
+    alerts.rec = .Recording
+    alerts.rec_since_ms = alerts.now_ms - 42000
+    if (alerts.channels.find_index { c => c.id == "mic" }) is .Some(i) { alerts.channels[i].muted = true }
+    alerts.raw = isocast.proto.setup_patch(alerts.raw, jo([("sources", ja([jo([("id", js("mic")), ("audio", jo([("muted", jn(true))]))])]))]))
+    alerts.boardx.ended = [BoardEnded { id: "stream:vertical:main", text: "Your Vertical stream ended at 19:00: connection dropped" }]
+    alerts.boardx.audio_alerts = [
+        BoardAudioAlert { kind: "talking_while_muted", source: "mic", since: "1" },
+        BoardAudioAlert { kind: "dead_mic", source: "desktop", since: "2" },
+    ]
+    out.push(("board-alerts", alerts.clone()))
+    alerts.desk.daylight = true
+    out.push(("board-alerts-daylight", move alerts))
+
+    // 2. Cue strip in Classic (Cues dock hidden behind Chat) with live cues.
+    let strip = live_model()
+    strip.now_ms = 10000
+    strip.cues = [
+        CueRow { id: "c1", label: "Switch to \u{201c}Camera\u{201d}", note: "when the countdown ends", state: "waiting" },
+        CueRow { id: "c2", label: "Switch to \u{201c}Be right back\u{201d}", note: "if \u{201c}Live\u{201d} is on air \u{00b7} cli", due_ms: 55000, left_ms: 45000, state: "scheduled" },
+    ]
+    out.push(("board-cue-strip", move strip))
+
+    // 3. Held empty cue queue strip.
+    let held = live_model()
+    held.cues = []
+    held.cues_held = true
+    out.push(("board-cues-held", move held))
+
+    // 4. Live Cues dock (Stream layout) + compact replay stop + narrow End stream? prompt.
+    let dock = live_model()
+    let _ = update(mut dock, .Desk(.Open(1)))
+    dock.now_ms = 10000
+    dock.stream = .Live
+    dock.live_since_ms = 1000
+    dock.replay_running = true
+    dock.cues = [
+        CueRow { id: "c1", label: "Switch to \u{201c}Camera\u{201d}", due_ms: 52000, left_ms: 42000, state: "scheduled" },
+        CueRow { id: "c2", label: "Switch to \u{201c}Ending\u{201d}", problem: "\u{201c}Ending\u{201d} was removed; the cue will be skipped", due_ms: 190000, left_ms: 180000, state: "scheduled" },
+    ]
+    dock.desk.ask = .EndLive
+    dock.desk.place = .Pane
+    out.push(("board-cues-dock", move dock))
+
+    // 5. Add Cue sheet (with and without error).
+    let add = live_model()
+    add.cues = []
+    add.caps = ["cue_set", "cue_list", "remote_pair_cancel"]
+    let _ = update(mut add, .BoardX(.OpenCue("camera")))
+    out.push(("board-add-cue", add.clone()))
+    add.boardx.cue_draft.minutes = "1500"
+    add.boardx.cue_draft.error = "Enter minutes, up to 1440."
+    out.push(("board-add-cue-error", move add))
+
+    // 6. Named marker sheet while recording.
+    let mark = live_model()
+    mark.cues = []
+    mark.rec = .Recording
+    let _ = update(mut mark, .BoardX(.OpenMarker))
+    mark.boardx.marker_text = "Demo starts"
+    out.push(("board-marker", move mark))
+
+    // 7. External-edit notice in status bar + scene drag drop line.
+    let ext = live_model()
+    ext.cues = []
+    ext.boardx.offer = .Some(BoardOffer { text: "An agent \u{00b7} Moved Camera in Live", before: "v1", expected: "v2", revision: 2, said: "Change undone" })
+    ext.boardx.scene_drag = "camera"
+    ext.boardx.scene_drop = .Some(1)
+    out.push(("board-notice-drag", move ext))
+
+    // 8. Palette showing settings/alias search.
+    let pal = live_model()
+    pal.cues = []
+    let _ = update(mut pal, .Desk(.Palette))
+    let _ = update(mut pal, .Desk(.Query("transition")))
+    out.push(("board-palette", move pal))
+}
+
+// Inline tests for alerts, multi-canvas stop, controls, cues, scenes and shortcuts.
+
+test "board alerts: audio alerts respect stale status, dismissals, re-raise, unmute and mixer marks" {
+    let m = live_model()
+    m.cues = []
+    m.rec = .Recording
+    m.next_id = 10
+    if (m.channels.find_index { c => c.id == "mic" }) is .Some(i) { m.channels[i].muted = true }
+    // An in-flight status asked before the event must not wipe the event.
+    m.pending.push(Pending { id: 9, method: "status" })
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"audio_alert","kind":"talking_while_muted","source":"mic","state":"raised","at":"2027-01-01T12:00:00Z"}}"#))
+    assert m.boardx.audio_alerts.len() == 1
+    assert board_mixer_mark(m, "mic") == .Some(("You're talking", "Talking"))
+    let _ = update(mut m, .Reply(r#"{"id":9,"result":{"state":"recording"}}"#))
+    assert m.boardx.audio_alerts.len() == 1
+    let lines = board_alert_lines(m)
+    assert lines.len() == 1 && lines[0].text.contains("You're talking") && lines[0].unmute == "mic"
+    // Dismissing survives a newer Blood-shaped status that omits `since`.
+    let _ = update(mut m, .BoardX(lines[0].dismiss.clone()))
+    assert board_alert_lines(m).is_empty()
+    m.pending.push(Pending { id: 10, method: "status" })
+    m.next_id = 11
+    let _ = update(mut m, .Reply(r#"{"id":10,"result":{"state":"recording","audio_alerts":[{"kind":"talking_while_muted","source":"mic"}]}}"#))
+    assert board_alert_lines(m).is_empty()
+    // Clearing and re-raising shows it again.
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"audio_alert","kind":"talking_while_muted","source":"mic","state":"cleared"}}"#))
+    assert m.boardx.audio_alerts.is_empty() && m.boardx.dismissed_alerts.is_empty()
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"audio_alert","kind":"talking_while_muted","source":"mic","state":"raised","since":"2027-01-01T12:05:00Z"}}"#))
+    assert board_alert_lines(m).len() == 1
+    // Unmute sends an apply only while muted.
+    let un = update(mut m, .BoardX(.Unmute("mic")))
+    assert call_of(un, "apply") && !board_source_muted(m, "mic")
+    assert update(mut m, .BoardX(.Unmute("mic"))).is_empty()
+    // silent_program wording tracks recording vs on air; vst3_bypassed is shown.
+    m.boardx.audio_alerts = [BoardAudioAlert { kind: "silent_program", source: "program", since: "a" }, BoardAudioAlert { kind: "vst3_bypassed", source: "program", since: "b" }]
+    assert board_alert_lines(m)[0].text == "The recording has no sound"
+    assert board_alert_lines(m)[1].text == "A VST3 audio plugin was bypassed"
+    assert board_mixer_mark(m, "program").is_none()
+    m.stream = .Live
+    assert board_alert_lines(m)[0].text == "Viewers hear nothing"
+    // Offline hides live audio alerts and mixer marks.
+    m.connected = false
+    assert board_alert_lines(m).is_empty() && board_mixer_mark(m, "mic").is_none()
+}
+
+test "board alerts: ended outputs, video_recovery, audio_stops, lost sources, notices and warnings" {
+    let m = live_model()
+    m.cues = []
+    m.now_ms = 1767294000000u64
+    // Recording sorts before streams; streams sort newest first; capped at 3.
+    board_ended(mut m, "stream:main:1", "Stream 1", "")
+    board_ended(mut m, "stream:main:2", "Stream 2", "")
+    board_ended(mut m, BOARD_RECORDING, "Your recording", "disk full")
+    board_ended(mut m, "stream:main:3", "Stream 3", "")
+    let top = board_alert_lines(m)
+    assert top.len() == 3 && top[0].text.starts_with("Your recording ended") && top[1].text.starts_with("Stream 3") && top[2].text.starts_with("Stream 2")
+    m.boardx.ended.clear()
+
+    // video_recovery output incident persists across repeated status polls in the same session.
+    let rec_st = isocast.proto.parse_json(r#"{"state":"recording","session":"s1","live":{"elapsed_seconds":5,"files":[{"source":"program"}],"video_recovery":{"incidents":[{"incident_id":7,"scope":"output","owner_id":"program","state":"ended_early","reason":"encoder fault"}]}}}"#)?
+    apply_status(mut m, rec_st)
+    apply_status(mut m, rec_st)
+    assert m.boardx.ended.len() == 1 && m.boardx.ended[0].text.contains("Program file ended") && m.boardx.ended[0].text.contains("encoder fault")
+    // Dismissing does not re-add the same incident_id in the same session.
+    let _ = update(mut m, .BoardX(.DismissEnded("recording:file:program")))
+    apply_status(mut m, rec_st)
+    assert m.boardx.ended.is_empty()
+
+    // Lost/holding source: frozen -> dismissed -> failed re-surfaces.
+    let frozen = isocast.proto.parse_json(r#"{"state":"recording","session":"s1","live":{"files":[{"source":"program"}]},"engine":{"sources":[{"source":"display","state":"running","warning":"still holding the last picture (1)"}]}}"#)?
+    apply_status(mut m, frozen)
+    m.status_raw = frozen
+    let lost = board_alert_lines(m)
+    assert lost.len() == 1 && lost[0].text.contains("is frozen until a hidden app can be left out")
+    let _ = update(mut m, .BoardX(lost[0].dismiss.clone()))
+    assert board_alert_lines(m).is_empty()
+    let failed = isocast.proto.parse_json(r#"{"state":"recording","session":"s1","live":{"files":[{"source":"program"}]},"engine":{"sources":[{"source":"display","state":"failed","error":"Device unavailable or disconnected. Retrying."}]}}"#)?
+    apply_status(mut m, failed)
+    m.status_raw = failed
+    let again = board_alert_lines(m)
+    assert again.len() == 1 && again[0].text.contains("is disconnected") && !again[0].text.contains("Trying again")
+
+    // status.notices, status.warnings, and warning/encoder_overload events.
+    let nw = isocast.proto.parse_json(r#"{"state":"idle","notices":["Remote access was turned off"],"warnings":["Plugin foo needs reinstall"]}"#)?
+    apply_status(mut m, nw)
+    m.status_raw = nw
+    let rows = board_alert_lines(m)
+    assert rows.len() == 2 && rows[0].text == "Plugin foo needs reinstall" && rows[1].text == "Remote access was turned off"
+    let _ = update(mut m, .BoardX(.DismissNote("Plugin foo needs reinstall")))
+    assert board_alert_lines(m).len() == 1
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"warning","message":"Excluded audio IS going into the VOD"}}"#))
+    assert m.boardx.warn_text == "Excluded audio IS going into the VOD"
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"encoder_overload","overload":{"reason":"GPU overloaded"}}}"#))
+    assert m.problem == "GPU overloaded"
+
+    // stopped event with audio_stops and by_itself.
+    m.problem = ""
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"stopped","by_itself":true,"report":{"folder":"/r/s1","errors":[],"files":[{"take":2,"audio_stops":[{"source":"mic","time_seconds":0.0,"reason":"it stopped before this take began"},{"source":"mic","time_seconds":12.5,"reason":"device lost"}]}]}}}"#))
+    assert m.boardx.ended.any { r => r.id == BOARD_RECORDING }
+    assert m.problem.contains("take 2 at 12.5 s: device lost") && !m.problem.contains("before this take")
+
+    // Stream live -> failed records ended banner; reconnect reports lost outputs.
+    m.boardx.ended.clear()
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"stream","stream":{"id":"main","canvas":"vertical","state":"live"}}}"#))
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"stream","stream":{"id":"main","canvas":"vertical","state":"failed","last_error":"reset"}}}"#))
+    assert m.boardx.ended.len() == 1 && m.boardx.ended[0].text.contains("Your Vertical stream ended") && m.boardx.ended[0].text.contains("reset")
+    m.boardx.ended.clear()
+    m.boardx.was_rec = true
+    m.boardx.was_stream = true
+    let _ = start_live(mut m)
+    apply_status(mut m, isocast.proto.parse_json(r#"{"state":"idle"}"#)?)
+    assert m.boardx.ended.len() == 2
+}
+
+test "board external-edit notice coalesces bursts, ignores own edits, and offers Undo or History" {
+    let m = live_model()
+    m.history_api = true
+    m.now_ms = 1000
+    // Own edit version from apply reply is ignored.
+    m.pending.push(Pending { id: 1, method: "apply" })
+    m.next_id = 2
+    let _ = update(mut m, .Reply(r#"{"id":1,"result":{"revision":2,"version":"v2"}}"#))
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"setup_changed","revision":2,"version":"v2"}}"#))
+    assert m.boardx.heard_due == 0
+    // External burst of 2 edits waits for quiet and for a modal sheet to close.
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"setup_changed","revision":3,"version":"v3"}}"#))
+    m.now_ms = 1300
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"setup_changed","revision":4,"version":"v4"}}"#))
+    m.sheet = .Templates
+    m.now_ms = 2100
+    assert update(mut m, .BoardX(.PollHeard)).is_empty()
+    let closed = update(mut m, .Close)
+    assert call_of(closed, "history_list") && m.boardx.heard_asking
+    let hid = m.pending[m.pending.len() - 1].id
+    let _ = update(mut m, .Reply("{\"id\":$hid,\"result\":{\"versions\":[{\"id\":\"v4\",\"revision\":4,\"by\":\"cli\",\"origin\":\"local\",\"message\":\"Mute\"},{\"id\":\"v3\",\"revision\":3,\"by\":\"mcp\",\"origin\":\"local\",\"message\":\"Move\"},{\"id\":\"v2\",\"revision\":2,\"by\":\"app\",\"origin\":\"local\",\"message\":\"Mine\"}]}}"))
+    let .Some(o) = m.boardx.offer.clone() else { assert false; return }
+    assert o.text == "An agent and command line made 2 changes" && o.before == "v2" && o.expected == "v4"
+    let undo = update(mut m, .BoardX(.OfferUndo))
+    let p = params_of(undo, "history_restore")
+    assert isocast.proto.text(p, "version", "") == "v2" && isocast.proto.text(p, "expected", "") == "v4"
+    let rid = m.pending[m.pending.len() - 1].id
+    let _ = update(mut m, .Reply("{\"id\":$rid,\"result\":{\"revision\":5,\"version\":\"v5\"}}"))
+    assert m.note == "Changes undone"
+}
+
+test "board multi-canvas stop ends every active canvas and waits before quitting" {
+    let m = live_model()
+    // Only vertical live: must stop vertical, not main.
+    let v_only = isocast.proto.parse_json(r#"{"state":"idle","streams":[{"id":"main","state":"offline"}],"canvases":[{"id":"vertical","streams":[{"id":"main","canvas":"vertical","state":"live"}]}]}"#)?
+    apply_status(mut m, v_only)
+    m.status_raw = v_only
+    let one = update(mut m, .EndStream)
+    assert one.len() == 1 && isocast.proto.text(params_of(one, "stream_stop"), "canvas", "") == "vertical"
+
+    // Recording + main + vertical + wide on QuitStop.
+    let q = live_model()
+    q.caps = ["request_stop", "stop", "stream_stop"]
+    let all = isocast.proto.parse_json(r#"{"state":"recording","session":"rec-9","streams":[{"id":"main","state":"live"}],"canvases":[{"id":"vertical","streams":[{"id":"main","state":"reconnecting"}]},{"id":"wide","streams":[{"id":"main","state":"connecting"}]}]}"#)?
+    apply_status(mut q, all)
+    q.status_raw = all
+    let _ = update(mut q, .QuitAsk)
+    let cmds = update(mut q, .QuitStop)
+    let stopped: Vec<str> = []
+    for c in cmds {
+        if c is .Call { method, params, .. } && method == "stream_stop" {
+            stopped.push(isocast.proto.text(params, "canvas", ""))
+        }
+    }
+    assert call_of(cmds, "stop") && isocast.proto.text(params_of(cmds, "stop"), "session", "") == "rec-9"
+    assert stopped == ["main", "vertical", "wide"]
+    // A stop returning errors keeps the window open and asks again.
+    let sid = q.pending[0].id
+    let _ = update(mut q, .Reply("{\"id\":$sid,\"result\":{\"errors\":[\"truncated iso\"]}}"))
+    assert q.leaving_app is .Asking && q.problem.contains("truncated iso")
+
+    // Normal StopRecord uses request_stop when supported and falls back on -32601.
+    let r = live_model()
+    r.caps = ["request_stop"]
+    r.rec = .Recording
+    r.status_raw = jo([("session", js("rec-2"))])
+    let req = update(mut r, .StopRecord)
+    assert call_of(req, "request_stop") && isocast.proto.text(params_of(req, "request_stop"), "session", "") == "rec-2"
+    let rid = r.pending[0].id
+    let fb = update(mut r, .Reply("{\"id\":$rid,\"error\":{\"code\":-32601,\"message\":\"unknown\"}}"))
+    assert call_of(fb, "stop") && isocast.proto.text(params_of(fb, "stop"), "session", "") == "rec-2"
+
+    // Rust-style vertical_streams without canvases is also stopped.
+    let vs = live_model()
+    let vs_st = isocast.proto.parse_json(r#"{"state":"idle","vertical_streams":[{"id":"main","state":"live"}]}"#)?
+    apply_status(mut vs, vs_st)
+    assert vs.on_air() && isocast.proto.text(params_of(update(mut vs, .EndStream), "stream_stop"), "canvas", "") == "vertical"
+}
+
+test "board cues, named markers, and error pass-through for wizard and obs_discover" {
+    let m = live_model()
+    m.caps = ["cue_set", "cue_list", "cue_hold", "cue_cancel", "remote_pair_cancel", "obs_discover"]
+    m.cues = []
+    // Both Blood and Rust engines offer "At a time".
+    let _ = update(mut m, .BoardX(.OpenCue("camera")))
+    assert m.sheet is .BoardX && m.boardx.cue_draft.scene == "camera"
+    assert board_choices(m, "cue-when").any { c => c.value == js("at") }
+    m.caps = ["cue_set", "cue_list"]
+    assert board_choices(m, "cue-when").any { c => c.value == js("at") }
+    // Validation and submission.
+    let _ = update(mut m, .BoardX(.CueMinutes("1500")))
+    assert update(mut m, .BoardX(.SubmitCue)).is_empty() && !m.boardx.cue_draft.error.is_empty()
+    let _ = update(mut m, .BoardX(.CueMinutes("0,5")))
+    let sent = update(mut m, .BoardX(.SubmitCue))
+    let p = params_of(sent, "cue_set")
+    let row = isocast.proto.items(isocast.proto.get(p, "cues"))[0]
+    assert isocast.proto.number(isocast.proto.get(row, "when"), "after_seconds", 0) == 30
+    assert isocast.proto.text(isocast.proto.get(row, "do"), "action", "") == "scene.switch"
+    assert isocast.proto.text(isocast.proto.get(isocast.proto.get(row, "do"), "args"), "scene", "") == "camera"
+    let cid = m.boardx.cue_set_id
+    // Refusal stays in the sheet with path stripped.
+    let _ = update(mut m, .Reply("{\"id\":$cid,\"error\":{\"code\":-32602,\"message\":\"cues[0].do.args.scene: unknown scene\"}}"))
+    assert m.sheet is .BoardX && !m.boardx.cue_draft.busy && m.boardx.cue_draft.error == "Unknown scene"
+    let _ = update(mut m, .BoardX(.SubmitCue))
+    let cid2 = m.boardx.cue_set_id
+    let _ = update(mut m, .Reply("{\"id\":$cid2,\"result\":{\"held\":true,\"cues\":[{\"id\":\"app-camera\",\"words\":\"In 30 seconds, switch to \\\"Camera\\\"\",\"state\":\"scheduled\",\"seconds_left\":30}]}}"))
+    assert m.sheet is .None && m.cues.len() == 1 && m.cues_held && !m.cues[0].local
+    // Empty held queue still shows strip and releases.
+    m.cues = []
+    assert board_cue_strip_h(m, 800.0) > 0.0
+    assert isocast.proto.flag(params_of(update(mut m, .CueHold), "cue_hold"), "on", true) == false
+    // Marker disabled when idle, named when recording.
+    assert !board_can_mark(m) && update(mut m, .Marker).is_empty()
+    let _ = update(mut m, .BoardX(.OpenMarker))
+    assert m.sheet is .None
+    m.rec = .Recording
+    let _ = update(mut m, .BoardX(.OpenMarker))
+    assert m.sheet is .BoardX && m.boardx.page is .Marker
+    let _ = update(mut m, .BoardX(.MarkerText("  Intro  ")))
+    let mk = update(mut m, .BoardX(.SubmitMarker))
+    assert isocast.proto.text(params_of(mk, "marker"), "label", "") == "Intro"
+    let mid = m.pending[m.pending.len() - 1].id
+    let _ = update(mut m, .Reply("{\"id\":$mid,\"result\":{\"label\":\"Intro\",\"take\":1,\"time_seconds\":4.2}}"))
+    assert m.sheet is .None && m.markers == 1 && m.boardx.marker_text.is_empty() && m.note.contains("Intro") && m.note.contains("Take 1 at 4.2 s")
+
+    // obs_discover and wizard errors are never swallowed.
+    let w = fresh()
+    w.pending.clear()
+    let _ = update(mut w, .Wiz(.How(.Obs)))
+    let oid = w.pending[w.pending.len() - 1].id
+    let _ = update(mut w, .Reply("{\"id\":$oid,\"error\":{\"code\":-32001,\"message\":\"obs_discover: outside shared folders\"}}"))
+    assert w.told("obs_discover").is_null() && w.wiz.failed == "outside shared folders"
+    for method in ["request_permissions", "open_permission_settings", "screen_pick", "devices", "permissions"] {
+        w.wiz.failed = ""
+        w.pending.push(Pending { id: 99, method: method.clone() })
+        let _ = update(mut w, .Reply("{\"id\":99,\"error\":{\"code\":-32000,\"message\":\"denied here\"}}"))
+        assert w.wiz.failed == "denied here"
+    }
+    let s = live_model()
+    learn(mut s, "obs_discover", .Null)
+    let _ = update(mut s, .Settings)
+    s.pending.push(Pending { id: 77, method: "obs_discover" })
+    let _ = update(mut s, .Reply("{\"id\":77,\"error\":{\"code\":-32001,\"message\":\"outside shared folders\"}}"))
+    assert s.told("obs_discover").is_null() && s.set.failed == "outside shared folders"
+}
+
+test "board scenes, Studio Mode clear_preview, modal shortcut gate, scene keys and palette" {
+    provide { std.sys.Host } {
+        // Studio Mode sends preview on enter, clear_preview on leave, and nothing while previewing in palette.
+        let m = live_model()
+        m.cues = []
+        let enter = update(mut m, .Studio)
+        assert m.studio && call_of(enter, "preview")
+        m.pending.clear()
+        let leave = update(mut m, .Studio)
+        assert !m.studio && m.preview.is_empty() && call_of(leave, "clear_preview")
+        m.pending.clear()
+        let _ = update(mut m, .Desk(.Palette))
+        let step = update(mut m, .Desk(.Step(2)))
+        assert m.studio && !call_of(step, "preview")
+        let esc = update(mut m, .Desk(.Escape))
+        assert !m.studio && !call_of(esc, "clear_preview")
+
+        // Scene reorder sends full setup apply and preserves extra fields.
+        let first_id = m.scenes[0].id.clone()
+        let second_id = m.scenes[1].id.clone()
+        let mv = update(mut m, .BoardX(.SceneStep { id: second_id.clone(), up: true }))
+        let ap = params_of(mv, "apply")
+        assert isocast.proto.get(ap, "setup").is_object() && isocast.proto.get(ap, "patch").is_null()
+        assert isocast.proto.text(ap, "by", "") == "app"
+        assert m.scenes[0].id == second_id && m.scenes[1].id == first_id
+
+        // K1: shortcuts behind dirty Settings do not fire or wipe edits.
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+        let k = live_model()
+        k.cues = []
+        k.desk.room = ui.Size { w: 1100.0, h: 680.0 }
+        let _ = update(mut k, .Settings)
+        let _ = update(mut k, .Form(.Put { to: "set:recording/program/encoder/codec", value: js("h264") }))
+        assert k.set.dirty
+        let prog = k.program.clone()
+        settle(mut w, k, mut sh)
+        let cmd = ui.Mods { cmd: true }
+        let scmd = ui.Mods { cmd: true, shift: true }
+        press(mut w, mut k, mut sh, [
+            ui.Input.Key { key: .Char { ch: 44u32 }, mods: cmd },
+            ui.Input.Key { key: .Char { ch: 114u32 }, mods: cmd },
+            ui.Input.Key { key: .Char { ch: 107u32 }, mods: cmd },
+            ui.Input.Key { key: .Char { ch: 101u32 }, mods: cmd },
+            ui.Input.Key { key: .Char { ch: 49u32 }, mods: cmd },
+            ui.Input.Key { key: .Char { ch: 110u32 }, mods: scmd },
+            ui.Input.Key { key: .Char { ch: 97u32 }, mods: scmd },
+        ])
+        assert k.sheet is .Settings && k.set.dirty && k.rec is .Idle && !k.desk.palette && !k.desk.edit && k.program == prog
+        // Direct messages also preserve dirty Settings.
+        let _ = update(mut k, .Settings)
+        let _ = update(mut k, .Wiz(.Open))
+        let _ = update(mut k, .Ed(.Kind("mic")))
+        let _ = update(mut k, .Ed(.Page(.Audio)))
+        assert k.sheet is .Settings && k.set.dirty && k.set.page is .Audio
+
+        // K2: Cmd+Shift+A, Cmd+Shift+N, Cmd+Y on the desk.
+        let d = demo()
+        d.cues = []
+        d.desk.room = ui.Size { w: 1100.0, h: 680.0 }
+        let w2 = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+        let sh2 = ui.FakeShell {}
+        settle(mut w2, d, mut sh2)
+        press(mut w2, mut d, mut sh2, [ui.Input.Key { key: .Char { ch: 97u32 }, mods: scmd }])
+        assert d.sheet is .AddSource
+        let _ = update(mut d, .Close)
+        redraw(mut w2, d, mut sh2)
+        press(mut w2, mut d, mut sh2, [ui.Input.Key { key: .Char { ch: 110u32 }, mods: scmd }])
+        assert d.ed.naming == "+"
+        let _ = update(mut d, .Ed(.Unname))
+        let _ = update(mut d, .BoardX(.SceneStep { id: "live", up: true }))
+        assert d.scenes[0].id == "live"
+        let _ = update(mut d, .Undo)
+        assert d.scenes[1].id == "live"
+        redraw(mut w2, d, mut sh2)
+        press(mut w2, mut d, mut sh2, [ui.Input.Key { key: .Char { ch: 121u32 }, mods: cmd }])
+        assert d.scenes[0].id == "live"
+
+        // Scene row click, focus keys (Alt+Down, End, Home, F2, Cmd+D, Delete) and drag-to-reorder.
+        let _ = update(mut d, .Desk(.Open(1)))
+        let w3 = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+        let sh3 = ui.FakeShell {}
+        settle(mut w3, d, mut sh3)
+        let list = dock_id(d, .Scenes).child("list")
+        assert click(mut w3, mut d, mut sh3, list.index(0))
+        assert w3.focused() == list.index(0)
+        press(mut w3, mut d, mut sh3, [ui.Input.Key { key: .Down, mods: ui.Mods { opt: true } }])
+        assert d.scenes[1].id == "live"
+        press(mut w3, mut d, mut sh3, [ui.Input.Key { key: .End }])
+        assert d.program == d.scenes[d.scenes.len() - 1].id
+        press(mut w3, mut d, mut sh3, [ui.Input.Key { key: .Home }])
+        assert d.program == d.scenes[0].id
+        let count_before = d.scenes.len()
+        press(mut w3, mut d, mut sh3, [ui.Input.Key { key: .Char { ch: 100u32 }, mods: cmd }])
+        assert d.scenes.len() == count_before + 1
+        // Second click right away is a double-click rename; pause first for a single click.
+        press(mut w3, mut d, mut sh3, [ui.Input.Tick { now_ns: 2000000000u64 }])
+        assert click(mut w3, mut d, mut sh3, list.index(0))
+        assert d.ed.naming.is_empty()
+        press(mut w3, mut d, mut sh3, [ui.Input.Key { key: .Delete }])
+        assert d.ed.ask == "scene:${d.scenes[0].id}"
+        let _ = update(mut d, .Ed(.Ask("")))
+        redraw(mut w3, d, mut sh3)
+        press(mut w3, mut d, mut sh3, [ui.Input.Tick { now_ns: 4000000000u64 }])
+        assert click(mut w3, mut d, mut sh3, list.index(0))
+        press(mut w3, mut d, mut sh3, [ui.Input.Key { key: .F { n: 2u8 } }])
+        assert d.ed.naming == d.scenes[0].id
+        // Deleting the on-air scene while recording is refused with a clear message.
+        let _ = update(mut d, .Ed(.Unname))
+        d.rec = .Recording
+        let _ = update(mut d, .BoardX(.SceneAskDrop(d.program.clone())))
+        assert d.ed.ask.is_empty() && d.problem.contains("is on air")
+        d.rec = .Idle
+        d.problem = ""
+        let _ = update(mut d, .Ed(.Unname))
+        redraw(mut w3, d, mut sh3)
+        // Dragging row 2 to row 0 reorders without switching program.
+        let stay = d.program.clone()
+        let dragged = d.scenes[2].id.clone()
+        let .Some(r2) = w3.rect_of(list.index(2)) else { assert false; return }
+        let .Some(r0) = w3.rect_of(list.index(0)) else { assert false; return }
+        press(mut w3, mut d, mut sh3, [
+            ui.Input.Down { x: r2.x + 20.0, y: r2.y + r2.h / 2.0 },
+            ui.Input.Move { x: r0.x + 20.0, y: r0.y + 1.0 },
+        ])
+        assert d.boardx.scene_drop == .Some(0u64) && d.program == stay
+        press(mut w3, mut d, mut sh3, [ui.Input.Up { x: r0.x + 20.0, y: r0.y + 1.0 }])
+        assert d.boardx.scene_drop.is_none() && d.scenes[0].id == dragged && d.program == stay
+
+        // Live Cues dock has no dead Fire button; compact Controls has replay stop.
+        let lv = live_model()
+        let _ = update(mut lv, .Desk(.Open(1)))
+        lv.replay_running = true
+        lv.cues = [CueRow { id: "c1", label: "Switch to Camera", due_ms: 50000, left_ms: 49000, state: "scheduled" }]
+        let w4 = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+        let sh4 = ui.FakeShell {}
+        settle(mut w4, lv, mut sh4)
+        assert w4.rect_of(dock_id(lv, .Cues).child("list").index(0).child("fire")).is_none()
+        assert w4.rect_of(dock_id(lv, .Controls).child("buttons").child("modes").child("replays").child("stop")).is_some()
+        assert findings(w4) == 0
+
+        // Palette extras & synonyms.
+        lv.raw = merge(lv.raw, jo([("transition_presets", jo([("Slow Fade", jo([("kind", js("fade")), ("duration_ms", jn(900u64))]))]))]))
+        lv.caps = ["virtual_camera_status", "library", "websocket_status"]
+        learn(mut lv, "virtual_camera_status", jo([("state", js("stopped")), ("unavailable_reason", js("no v4l2loopback"))]))
+        learn(mut lv, "library", jo([("profiles", ja([jo([("id", js("p1")), ("name", js("Gaming")), ("current", jn(false))])])), ("collections", ja([jo([("id", js("c1")), ("name", js("Main")), ("current", jn(true))])]))]))
+        assert commands(lv, "output folder").any { c => c.title == "Show recordings" }
+        assert commands(lv, "timer").any { c => c.title == "Add cue\u{2026}" }
+        assert commands(lv, "pause cues").any { c => c.title == "Hold cues" }
+        assert commands(lv, "profile gaming").any { c => c.title == "Switch to profile Gaming" }
+        assert commands(lv, "slow fade").any { c => c.title == "Set transition to Slow Fade" }
+        assert commands(lv, "virtual webcam").any { c => c.title == "Virtual camera setup\u{2026}" }
+        assert commands(lv, "cbr").any { c => c.title == "Rate control" }
+        assert commands(lv, "stream deck").any { c => c.title == "OBS WebSocket" }
+        assert commands(lv, "preferences").any { c => c.title == "Settings\u{2026}" }
+        assert commands(lv, "brb").any { c => c.title == "Switch scene: Be right back" }
+        // D1 narrow confirmation labels.
+        assert board_short_ask(.EndLive) == "End stream?" && board_short_ask(.Stop) == "Stop recording?" && board_short_ask(.Live) == "Go live?"
+        // Every board screen and preset layout fits at the 1100x680 minimum window size.
+        let bs: Vec<(str, Model)> = []
+        board_screens(mut bs)
+        for a in [Ask.Stop, Ask.Live] {
+            let qm = live_model()
+            let _ = update(mut qm, .Desk(.Open(1)))
+            qm.rec = .Recording
+            qm.desk.ask = a
+            qm.desk.place = .Pane
+            bs.push(("ask-$a", move qm))
+        }
+        for (name, sm) in move bs {
+            let ws = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+            let shs = ui.FakeShell {}
+            settle(mut ws, sm, mut shs)
+            let nf = findings(ws)
+            if nf > 0 { std.sys.Stdio.eprintln("  1100x680 in $name") }
+            assert nf == 0
+        }
+    }
+}
+
+test "board r2: scene reorder pins base revision against concurrent edits (B1)" {
+    // 1. External setup_changed before get replies: refuse reorder, do not send apply.
+    let m = live_model()
+    m.revision = 5
+    m.pending.clear()
+    let _ = update(mut m, .Reply(r#"{"jsonrpc":"2.0","method":"event","params":{"type":"setup_changed","revision":6}}"#))
+    assert m.revision == 6 && m.boardx.raw_stale
+    let out1: Vec<Cmd> = []
+    board_move_scene(mut m, mut out1, m.scenes[0].id.clone(), 2, false)
+    assert !(out1.any { c => c is .Call { method, .. } && method == "apply" })
+    assert m.note == "The setup changed elsewhere. Try again."
+    // Even if pending get is cleared, raw_stale still blocks until apply_setup runs.
+    m.pending.clear()
+    let out1b: Vec<Cmd> = []
+    board_move_scene(mut m, mut out1b, m.scenes[0].id.clone(), 2, false)
+    assert !(out1b.any { c => c is .Call { method, .. } && method == "apply" })
+    assert asked(m, "get")
+    let gid = m.pending[m.pending.len() - 1].id
+    let raw_json = m.raw.encode()
+    let _ = update(mut m, .Reply("{\"id\":$gid,\"result\":{\"revision\":6,\"setup\":$raw_json}}"))
+    assert !m.boardx.raw_stale
+
+    // 2. Queued behind a failing apply: dropped on error, never sent when get returns rev 7.
+    m.pending.clear()
+    m.pending.push(Pending { id: 90, method: "apply" })
+    let out2: Vec<Cmd> = []
+    board_move_scene(mut m, mut out2, m.scenes[0].id.clone(), 2, false)
+    assert m.edits.len() == 1 && m.edits[0].full && m.edits[0].base == 6
+    let err_out = update(mut m, .Reply(r#"{"id":90,"error":{"code":-32000,"message":"revision mismatch"}}"#))
+    assert m.edits.is_empty() && m.boardx.raw_stale && asked(m, "get")
+    assert m.note == "The setup changed elsewhere. Your change wasn't applied; try again."
+    assert !(err_out.any { c => c is .Call { method, .. } && method == "apply" })
+    let gid2 = m.pending[m.pending.len() - 1].id
+    let get_out = update(mut m, .Reply("{\"id\":$gid2,\"result\":{\"revision\":7,\"setup\":$raw_json}}"))
+    assert !(get_out.any { c => c is .Call { method, .. } && method == "apply" })
+    assert !m.boardx.raw_stale
+
+    // 3. Non-apply edits_setup in flight refuses reorder; already-queued full edit is dropped on reply or gap.
+    m.pending.clear()
+    m.pending.push(Pending { id: 91, method: "history_undo" })
+    let out3: Vec<Cmd> = []
+    board_move_scene(mut m, mut out3, m.scenes[0].id.clone(), 2, false)
+    assert m.edits.is_empty() && m.note == "The setup changed elsewhere. Try again."
+    m.edits.push(Edit { patch: m.raw.clone(), message: "Reorder scenes", full: true, base: 7 })
+    let undo_out = update(mut m, .Reply(r#"{"id":91,"result":{"revision":8}}"#))
+    assert m.edits.is_empty() && !(undo_out.any { c => c is .Call { method, .. } && method == "apply" })
+
+    // 4. Own apply succeeding with prev_rev + 1 advances queued full edit's base and sends it.
+    m.boardx.raw_stale = false
+    m.pending.clear()
+    m.revision = 8
+    m.pending.push(Pending { id: 92, method: "apply" })
+    let out4: Vec<Cmd> = []
+    board_move_scene(mut m, mut out4, m.scenes[0].id.clone(), 2, false)
+    assert m.edits.len() == 1 && m.edits[0].base == 8
+    let ok_out = update(mut m, .Reply(r#"{"id":92,"result":{"revision":9}}"#))
+    assert isocast.proto.number(params_of(ok_out, "apply"), "revision", 0) == 9
+    // A revision gap (9 -> 11) drops a queued full edit instead of advancing it.
+    let aid = m.pending[m.pending.len() - 1].id
+    m.edits.push(Edit { patch: m.raw.clone(), message: "Reorder scenes", full: true, base: 9 })
+    let gap_out = update(mut m, .Reply("{\"id\":$aid,\"result\":{\"revision\":11}}"))
+    assert m.edits.is_empty() && !(gap_out.any { c => c is .Call { method, .. } && method == "apply" })
+}
+
+test "board r2: timers, atomic countdown replace, stream_stop race, quit, dirty settings, local time" {
+    let m = live_model()
+    // Local time formatting and default cue time (now + 10 min).
+    let base = (std.time.parse_rfc3339("2027-01-01T01:05:00Z")?.ns / 1000000).to_u64()
+    assert board_local_hhmm(base, -18000i32) == "20:05"
+    assert board_local_hhmm(base, 19800i32) == "06:35"
+    m.now_ms = base
+    m.boardx.tz_offset_sec = -18000i32
+    board_ended(mut m, BOARD_RECORDING, "Your recording", "disk full")
+    assert m.boardx.ended[0].text == "Your recording ended at 20:05: disk full"
+    let _ = update(mut m, .BoardX(.OpenCue("camera")))
+    assert m.boardx.cue_draft.time == "20:15"
+    m.sheet = .None
+
+    // N2: board-heard timer guard and clearing on !history_api / relink.
+    m.history_api = false
+    board_heard_change(mut m, "v1", "cli")
+    assert m.boardx.heard_due == 0
+    m.history_api = true
+    board_heard_change(mut m, "v2", "cli")
+    assert m.boardx.heard_due > 0
+    let ts: Vec<(str, i64, Msg)> = []
+    board_timers(m, mut ts)
+    assert ts.any { t => t.0 == "board-heard" }
+    m.leaving_app = .Asking
+    let ts2: Vec<(str, i64, Msg)> = []
+    board_timers(m, mut ts2)
+    assert !(ts2.any { t => t.0 == "board-heard" })
+    m.leaving_app = .None
+    board_relink(mut m)
+    assert m.boardx.heard_due == 0 && m.boardx.raw_stale
+
+    // N3: atomic replace: true reuses only scene.switch countdown cue; keeps unrelated actions; cleans link on error.
+    m.boardx.raw_stale = false
+    m.cues = [
+        CueRow { id: "cd-unmute", label: "Unmute", countdown: "timer", action: "audio.unmute" },
+        CueRow { id: "cd-switch", label: "Switch", countdown: "timer", action: "scene.switch" },
+    ]
+    m.boardx.cue_draft = BoardCueDraft { when: "countdown", countdown: "timer", scene: "camera" }
+    m.sheet = .BoardX
+    m.boardx.page = .AddCue
+    let sent = update(mut m, .BoardX(.SubmitCue))
+    assert !(sent.any { c => c is .Call { method, .. } && method == "cue_cancel" })
+    let cp = params_of(sent, "cue_set")
+    assert isocast.proto.flag(cp, "replace", false)
+    assert isocast.proto.text(isocast.proto.items(isocast.proto.get(cp, "cues"))[0], "id", "") == "cd-switch"
+    let cid = m.boardx.cue_set_id
+    let _ = update(mut m, .Reply("{\"id\":$cid,\"error\":{\"code\":-32602,\"message\":\"cues[0].when.countdown_ends: choose a countdown in a scene\"}}"))
+    assert m.cues.len() == 2 && m.boardx.countdown_cues.is_empty()
+    // Without a scene.switch cue on the countdown, do not replace the audio.unmute cue.
+    m.cues = [CueRow { id: "cd-unmute", label: "Unmute", countdown: "timer", action: "audio.unmute" }]
+    let sent2 = update(mut m, .BoardX(.SubmitCue))
+    let cp2 = params_of(sent2, "cue_set")
+    assert !isocast.proto.flag(cp2, "replace", true)
+    assert isocast.proto.text(isocast.proto.items(isocast.proto.get(cp2, "cues"))[0], "id", "") != "cd-unmute"
+    let cid2 = m.boardx.cue_set_id
+    let _ = update(mut m, .Reply("{\"id\":$cid2,\"error\":{\"code\":-32602,\"message\":\"bad\"}}"))
+    assert m.boardx.countdown_cues.is_empty()
+    m.sheet = .None
+
+    // N4: stream_start in flight adds main; spurious stopping/no active stream errors are ignored.
+    m.pending.clear()
+    m.boardx.streams = [BoardStreamSeen { canvas: "vertical", id: "main", state: "live" }]
+    m.pending.push(Pending { id: 77, method: "stream_start" })
+    let stop_out: Vec<Cmd> = []
+    board_stop_streams(mut m, mut stop_out)
+    assert stop_out.any { c => c is .Call { method, params, .. } && method == "stream_stop" && isocast.proto.text(params, "canvas", "") == "vertical" }
+    assert stop_out.any { c => c is .Call { method, params, .. } && method == "stream_stop" && isocast.proto.text(params, "canvas", "") == "main" }
+    m.leaving_app = .Stopping
+    m.problem = ""
+    let sid = m.pending[m.pending.len() - 1].id
+    let _ = update(mut m, .Reply("{\"id\":$sid,\"error\":{\"code\":-32000,\"message\":\"stream: stopping\"}}"))
+    assert m.problem.is_empty() && m.leaving_app is .Stopping
+
+    // N6: stop error while Settings is open during QuitStop resets leaving_app to Asking; busy includes Stopping.
+    m.sheet = .Settings
+    m.pending.push(Pending { id: 88, method: "stop" })
+    let _ = update(mut m, .Reply(r#"{"id":88,"error":{"code":-32000,"message":"stop: disk error"}}"#))
+    assert m.leaving_app is .Asking && m.problem.contains("disk error")
+    m.leaving_app = .None
+    m.stream = .Offline
+    m.rec = .Stopping
+    assert m.busy()
+
+    // N7: dirty Settings blocks AddSource, Versions, Takes, Shows, Beam.Show, and library:* switches.
+    m.set.dirty = true
+    m.set.failed = ""
+    let _ = update(mut m, .AddSource)
+    assert m.sheet is .Settings && !m.set.failed.is_empty()
+    m.set.failed = ""
+    let _ = update(mut m, .Ed(.Versions))
+    assert m.sheet is .Settings && !m.set.failed.is_empty()
+    m.set.failed = ""
+    let _ = update(mut m, .Ed(.Takes))
+    assert m.sheet is .Settings && !m.set.failed.is_empty()
+    m.set.failed = ""
+    let _ = update(mut m, .Past(.Shows))
+    assert m.sheet is .Settings && !m.set.failed.is_empty()
+    m.set.failed = ""
+    let _ = update(mut m, .Beam(.Show))
+    assert m.sheet is .Settings && !m.set.failed.is_empty()
+    m.set.failed = ""
+    let lib_out = update(mut m, .Form(.Put { to: "library:collection", value: js("other") }))
+    assert lib_out.is_empty() && !m.set.failed.is_empty()
+}

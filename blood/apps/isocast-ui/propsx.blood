@@ -1,0 +1,1256 @@
+/// State and wiring for scene item identity, source properties, audio filters,
+/// takes actions and the Advanced Audio Properties sheet.
+namespace isocast_ui
+
+pub struct PropsExport {
+    pub take: str,
+    pub format: str,
+    pub app: str,
+    pub label: str,
+    pub ask: bool = false,
+    pub replacing: bool = false,
+}
+
+pub struct PropsVstReq {
+    pub id: u64,
+    pub key: str,
+    pub open: bool,
+}
+
+pub struct PropsState {
+    pub note: str = ""
+    /// Error shown inside the Advanced Audio Properties sheet.
+    pub failed: str = ""
+    /// Optional explicit name and chat site typed in the Add source sheet.
+    pub add_name: str = ""
+    pub add_site: str = "twitch"
+    /// Copied raw scene item for paste reference / paste duplicate.
+    pub clip: Option<std.json.Value> = .None
+    /// Collapsed group item paths in the edited scene.
+    pub collapsed: Vec<str> = []
+    /// Scene item path currently being renamed in place, and its draft text.
+    pub naming: str = ""
+    pub name: str = ""
+    /// Pending text-source mode change waiting for a non-empty file path or data key: `TARGET|MODE`.
+    pub text_mode: str = ""
+    /// True when `m.ed.open` targets a source by id (from the Mixer), ignoring any scene item with the same id.
+    pub open_source: bool = false
+    /// Revision sent on the in-flight `apply` call, so an earlier `setup_changed` does not strand queued snapshots.
+    pub apply_rev: Option<u64> = .None
+    /// True between an idle `setup_changed` advance and the matching `get` landing in `apply_setup`.
+    pub raw_stale: bool = false
+    /// Write-only masked SRT `streamid` draft (never stored in `m.typing`, wiped on send/close/switch).
+    pub srt_sid: Secret = Secret {}
+    /// Pending ISO capacity check (`estimate_capacity { add_iso }`) and the ISO snapshot it was asked against.
+    pub iso_req: u64 = 0
+    pub iso_ask: str = ""
+    pub iso_was_on: bool = false
+    pub iso_was_srcs: Vec<str> = []
+    pub iso_warn_id: str = ""
+    pub iso_warn: str = ""
+    pub iso_warn_allow: bool = false
+    /// VST3 list, editor window and parameter browser state.
+    pub vst_scanning: bool = false
+    pub vst_list_err: str = ""
+    pub vst_params_req: u64 = 0
+    pub vst_err: str = ""
+    pub vst_find: str = ""
+    pub vst_page: u64 = 0
+    pub vst_open: Vec<str> = []
+    pub vst_ed_req: Vec<PropsVstReq> = []
+    /// Takes sheet: pending NLE export (for overwrite confirmation) and project rename.
+    pub export_req: u64 = 0
+    pub export_try: Option<PropsExport> = .None
+    pub proj_id: str = ""
+    pub proj_name: str = ""
+    pub proj_req: u64 = 0
+    /// Last program bus peak level in dBFS reported by `status` (used when native meters draw the bars).
+    pub program_db: Option<f32> = .None
+    /// Draft text for manual `system_audio.exclude` entry.
+    pub exclude_text: str = ""
+}
+
+pub enum PropsMsg {
+    Open(str),
+    Audio,
+    CloseAudio,
+    RefreshDevices,
+    Item { path: str, act: str },
+    Named,
+    Unname,
+    RenameTo { path: str, name: str },
+    ToggleGroup(str),
+    AddExisting(str),
+    AddNested(str),
+    AddGroup,
+    IsoForce(str),
+    IsoDismiss,
+    VstRescan,
+    VstRetry,
+    VstPage(i64),
+    VstEditor { source: str, filter: str, open: bool },
+    ExportReplace,
+    ExportCancel,
+    ProjRename { id: str, name: str },
+    ProjSave,
+    ProjCancel,
+    ExcludeAdd(str),
+    TextModeCancel,
+    OpenSource(str),
+    DropSourceOnly(str),
+    SrtSid(ui.FieldChange),
+    SrtSidSave(str),
+    SrtSidClear(str),
+}
+
+/// Whether the connected engine is the Blood engine (or the demo, which mirrors it).
+priv fn props_is_blood(m: Model) -> bool { m.can("remote_pair_cancel") }
+
+/// Whether `t` is a local filesystem path on POSIX or Windows (drive letter or UNC).
+pub fn props_is_local_path(t: str) -> bool {
+    if t.starts_with("/") || t.starts_with("~") || t.starts_with("\\\\") { return true }
+    if t.len() >= 3 {
+        let b = t.byte(0)
+        let alpha = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+        if alpha && t.byte(1) == 58u8 && (t.byte(2) == 92u8 || t.byte(2) == 47u8) { return true }
+    }
+    false
+}
+
+/// Last path component for both `/` and `\` separators.
+pub fn props_file_name(path: str) -> str {
+    let slash = path.split("/")
+    let tail = slash[slash.len() - 1].clone()
+    let back = tail.split("\\")
+    back[back.len() - 1].clone()
+}
+
+/// Splits `s` at its last `/`, returning `(before, after)`.
+priv fn props_rsplit(s: str) -> (str, str) {
+    let parts = s.split("/")
+    if parts.len() < 2 { return ("", s.clone()) }
+    let last = parts[parts.len() - 1].clone()
+    let head = std.text.join(parts[0..(parts.len() - 1)].to_vec(), "/")
+    (head, last)
+}
+
+/// Splits `s` at its first `sep`, returning `(before, after)`.
+priv fn props_split(s: str, sep: str) -> (str, str) {
+    if (try std.text.split_once(s, sep)) is .Ok(p) { (p.before.clone(), p.after.clone()) } else { (s.clone(), "") }
+}
+
+/// Whether `msg` can reorder, rename or remove scene items, so debounced typing must land first.
+priv fn props_commits_before(msg: Msg) -> bool {
+    msg is .Ed(.Raise | .Lower | .DropSource(_)) | .PropsX(.Item { .. } | .RenameTo { .. } | .DropSourceOnly(_))
+}
+
+/// Whether a pending `Typed` entry belongs to an item in the edited scene and must drop on scene switch.
+priv fn props_scene_typed(to: str) -> bool {
+    to.starts_with("trim:") || to.starts_with("tween:") || to.starts_with("propsx:item/") ||
+        to.starts_with("propsx:item-name/") || to.starts_with("propsx:itxt") || to.starts_with("propsx:iimg/")
+}
+
+/// Whether typing into a `propsx:` field debounces before editing the show.
+/// SRT `streamid` is never typed here; it uses `PropsState.srt_sid` (`Secret`).
+priv fn props_waits(to: str) -> bool {
+    let (kind, rest) = split_to(to)
+    if kind != "propsx" { return false }
+    rest.starts_with("src/") || rest.starts_with("txt/") || rest.starts_with("itxt/") ||
+        rest.starts_with("iimg/") || (rest.starts_with("srt/") && rest.ends_with("/url"))
+}
+
+/// Whether typing into a `propsx:` field stays put until Return or its button sends it.
+priv fn props_stays(to: str) -> bool {
+    to.starts_with("propsx:txt-file/") || to.starts_with("propsx:txt-data/") ||
+        to.starts_with("propsx:itxt-file/") || to.starts_with("propsx:itxt-data/") ||
+        to.starts_with("propsx:item-name/")
+}
+
+/// Whether a `propsx:` color field holds an incomplete hex color while typing.
+priv fn props_half_color(t: Typed) -> bool {
+    if t.number || !t.to.starts_with("propsx:") { return false }
+    let is_col = t.to.ends_with("/color") || t.to.ends_with("|color") || t.to.ends_with("/background") || t.to.ends_with("|background")
+    if !is_col || t.text.trim().is_empty() { return false }
+    read_color(t.text).is_none() && color_digits(t.text) is .Some(d) && d.len() < 8
+}
+
+/// Whether `to` is one side of a paired `width`/`height` field.
+priv fn props_paired_size(to: str) -> bool {
+    to.starts_with("propsx:") && (to.contains("/size/") || to.contains("|size/"))
+}
+
+/// Program bus peak readout for the mixer dock, including when native meters draw the bars.
+pub fn props_bus_db(m: Model, c: Channel) -> str {
+    if !m.native { return fixed1(c.peak_db) }
+    if m.propsx.program_db is .Some(db) { return fixed1(db) }
+    if m.mode is .Demo { return fixed1(c.peak_db) }
+    ""
+}
+
+priv fn props_read_levels(mut m: Model, v: std.json.Value) {
+    let live = isocast.proto.get(v, "live")
+    let list = if isocast.proto.get(live, "levels").is_array() { isocast.proto.get(live, "levels") } else { isocast.proto.get(v, "levels") }
+    if !list.is_array() { return }
+    let found: Option<f32> = .None
+    for row in isocast.proto.items(list) {
+        if isocast.proto.text(row, "source", "") == "program" {
+            if isocast.proto.get(row, "peak_db").as_f64() is .Some(db) && db.is_finite() {
+                found = .Some(std.num.clamp(db, -60.0, 24.0).to_f32())
+            }
+        }
+    }
+    m.propsx.program_db = found
+}
+
+/// Sends a call and returns its RPC id (0 in Demo mode).
+priv fn props_call(mut m: Model, mut out: Vec<Cmd>, method: str, move params: std.json.Value) -> u64 {
+    if !(m.mode is .Live) { return 0 }
+    let id = m.next_id
+    call(mut m, mut out, method, move params)
+    id
+}
+
+/// Opens the Advanced Audio Properties sheet, guarding dirty Settings drafts.
+priv fn props_open_audio(mut m: Model, mut out: Vec<Cmd>) {
+    commit_typing(mut m, mut out)
+    if m.sheet is .Settings {
+        if m.set.dirty { m.set.failed = "Apply or cancel your changes first"; return }
+        leave_settings(mut m)
+    }
+    m.propsx.failed = ""
+    m.pick = .None
+    m.sheet = .PropsX
+}
+
+/// Clears transient inspector state when switching or closing the inspected target.
+priv fn props_reset_inspector(mut m: Model) {
+    m.propsx.srt_sid.wipe()
+    m.propsx.text_mode = ""
+    m.propsx.exclude_text = ""
+    m.propsx.iso_warn_id = ""
+    m.propsx.iso_warn = ""
+    m.propsx.iso_warn_allow = false
+    m.propsx.vst_err = ""
+    m.propsx.vst_find = ""
+    m.propsx.vst_page = 0
+    m.typing = [t.clone() for t in m.typing if !t.to.starts_with("propsx:item-name/")]
+}
+
+/// Opens a source in the inspector by source id, never shadowed by a scene item with the same id.
+priv fn props_open_source(mut m: Model, mut out: Vec<Cmd>, id: str, toggle: bool) {
+    commit_typing(mut m, mut out)
+    if m.sheet is .Settings {
+        if m.set.dirty { m.set.failed = "Apply or cancel your changes first"; return }
+        leave_settings(mut m)
+        m.ed.open = ""
+        m.propsx.open_source = false
+    }
+    if toggle && m.ed.open == id && m.propsx.open_source {
+        m.ed.open = ""
+        m.ed.plugin = ""
+        m.ed.want = ""
+        m.propsx.open_source = false
+        props_reset_inspector(mut m)
+        return
+    }
+    m.ed.plugin = ""
+    m.ed.want = ""
+    m.ed.ask = ""
+    m.ed.failed = ""
+    props_reset_inspector(mut m)
+    m.ed.open = id.clone()
+    m.propsx.open_source = true
+    if id.is_empty() { m.propsx.open_source = false; return }
+    wonder(mut m, mut out, "devices", no_params())
+    if sound_kind(isocast.proto.text(look_up(m.raw, "sources@$id"), "kind", "")) {
+        wonder(mut m, mut out, "vst3_list", no_params())
+        wonder(mut m, mut out, "plugin_list", no_params())
+    }
+}
+
+/// Drops queued edits from the first scene-snapshot edit onward so a remove/reinsert
+/// scene tail is never re-stamped onto a newer or diverged revision.
+priv fn props_drop_snapshot_edits(mut m: Model) -> bool {
+    let .Some(i) = m.edits.find_index { e => e.base_rev.is_some() || props_is_scene_snapshot(e.patch) } else { return false }
+    m.edits.truncate(i)
+    true
+}
+
+/// Keeps queued scene-snapshot edits aligned only with a contiguous, successful `apply`
+/// of our own; drops them on any error, non-`apply` setup edit, or revision jump.
+priv fn props_guard_snapshot_queue(mut m: Model, mut out: Vec<Cmd>, method: str, err: std.json.Value, result: std.json.Value) {
+    let sent = if method == "apply" { m.propsx.apply_rev.take() } else { Option<u64>.None }
+    if m.edits.is_empty() { return }
+    if edits_setup(method) {
+        if !err.is_null() {
+            let _ = props_drop_snapshot_edits(mut m)
+            return
+        }
+        let rev_v = isocast.proto.get(result, "revision")
+        let from = sent ?? m.revision
+        if method == "apply" && rev_v.as_u64() is .Some(new_rev) && (new_rev == from || new_rev == from + 1) && new_rev >= m.revision {
+            for i in 0..m.edits.len() {
+                if m.edits[i].base_rev == .Some(from) { m.edits[i].base_rev = .Some(new_rev) }
+            }
+            return
+        }
+        if props_drop_snapshot_edits(mut m) {
+            m.note = "The show changed elsewhere; repeat your last scene edit"
+            ask(mut m, mut out, "get")
+        }
+        return
+    }
+    if method == "get" && err.is_null() && !editing(m) {
+        let new_rev = isocast.proto.number(result, "revision", m.revision)
+        if new_rev != m.revision && props_drop_snapshot_edits(mut m) {
+            m.note = "The show changed elsewhere; repeat your last scene edit"
+        }
+    }
+}
+
+priv fn props_update(mut m: Model, mut out: Vec<Cmd>, move msg: PropsMsg) {
+    match move msg {
+        .Open(x) => {
+            if x == "audio" { props_open_audio(mut m, mut out) } else { m.propsx.note = x }
+        }
+        .Audio => props_open_audio(mut m, mut out)
+        .CloseAudio => {
+            commit_typing(mut m, mut out)
+            if m.sheet is .PropsX { m.sheet = .None }
+            m.pick = .None
+            m.propsx.failed = ""
+        }
+        .RefreshDevices => {
+            if m.mode is .Live && m.connected && !asked(m, "devices") {
+                wonder(mut m, mut out, "devices", no_params())
+            }
+        }
+        .Item { path, act } => props_run_item_action(mut m, mut out, path, act)
+        .Named => props_finish_rename(mut m, mut out)
+        .Unname => { m.propsx.naming = ""; m.propsx.name = "" }
+        .RenameTo { path, name } => props_rename_item(mut m, mut out, path, name)
+        .ToggleGroup(path) => {
+            if (m.propsx.collapsed.find_index { x => x == path }) is .Some(i) {
+                let _ = m.propsx.collapsed.remove(i) ?? ""
+            } else {
+                m.propsx.collapsed.push(path)
+            }
+            list_sources(mut m)
+        }
+        .AddExisting(id) => props_add_existing(mut m, mut out, id)
+        .AddNested(id) => props_add_nested(mut m, mut out, id)
+        .AddGroup => props_add_group(mut m, mut out)
+        .IsoForce(id) => {
+            m.propsx.iso_warn_id = ""
+            m.propsx.iso_warn = ""
+            m.propsx.iso_warn_allow = false
+            props_set_iso(mut m, mut out, id, true)
+        }
+        .IsoDismiss => {
+            m.propsx.iso_warn_id = ""
+            m.propsx.iso_warn = ""
+            m.propsx.iso_warn_allow = false
+        }
+        .VstRescan => props_vst_rescan(mut m, mut out)
+        .VstRetry => props_vst_retry(mut m, mut out)
+        .VstPage(by) => {
+            let next = m.propsx.vst_page.to_i64() + by
+            m.propsx.vst_page = if next < 0 { 0u64 } else { next.to_u64() }
+        }
+        .VstEditor { source, filter, open } => props_vst_editor(mut m, mut out, source, filter, open)
+        .ExportReplace => props_export_replace(mut m, mut out)
+        .ExportCancel => { m.propsx.export_try = .None; m.ed.failed = "" }
+        .ProjRename { id, name } => {
+            if id.is_empty() { return }
+            m.propsx.proj_id = id
+            m.propsx.proj_name = name
+            m.ed.failed = ""
+        }
+        .ProjSave => props_proj_save(mut m, mut out)
+        .ProjCancel => { m.propsx.proj_id = ""; m.propsx.proj_name = "" }
+        .ExcludeAdd(id) => {
+            let app = m.propsx.exclude_text.trim().clone()
+            if app.is_empty() { return }
+            m.propsx.exclude_text = ""
+            props_exclude_add(mut m, mut out, id, app)
+        }
+        .TextModeCancel => { m.propsx.text_mode = "" }
+        .OpenSource(id) => props_open_source(mut m, mut out, id, true)
+        .DropSourceOnly(id) => props_drop_source_only(mut m, mut out, id)
+        .SrtSid(c) => m.propsx.srt_sid.change(c)
+        .SrtSidSave(id) => props_srt_sid_save(mut m, mut out, id)
+        .SrtSidClear(id) => props_srt_sid_clear(mut m, mut out, id)
+    }
+}
+
+priv fn props_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    props_audio_sheet(m, mut v, p)
+}
+
+/// Sees every reply first. Return true only for calls this feature owns.
+priv fn props_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, method: str, v: std.json.Value) -> bool {
+    let err = isocast.proto.get(v, "error")
+    let result = isocast.proto.get(v, "result")
+    props_guard_snapshot_queue(mut m, mut out, method, err, result)
+    if method == "status" {
+        if err.is_null() { props_read_levels(mut m, result) }
+        return false
+    }
+    if method == "apply" {
+        if !err.is_null() && m.sheet is .PropsX {
+            let why = isocast.proto.text(err, "message", "failed").replace("apply: ", "")
+            m.propsx.failed = why
+        } else if err.is_null() && m.sheet is .PropsX {
+            m.propsx.failed = ""
+        }
+        return false
+    }
+    if method == "estimate_capacity" && m.propsx.iso_req != 0 && id == m.propsx.iso_req {
+        props_iso_reply(mut m, mut out, err, result)
+        return true
+    }
+    if method == "vst3_list" {
+        m.propsx.vst_scanning = false
+        if !err.is_null() {
+            m.propsx.vst_list_err = isocast.proto.text(err, "message", "Couldn't scan VST3 plugins").replace("vst3_list: ", "")
+        } else {
+            m.propsx.vst_list_err = ""
+        }
+        return false
+    }
+    if method == "vst3_params" {
+        return props_vst_params_reply(mut m, id, err, result)
+    }
+    if method == "vst3_set_param" {
+        return props_vst_set_reply(mut m, mut out, err, result)
+    }
+    if method is "vst3_open_editor" | "vst3_close_editor" {
+        return props_vst_editor_reply(mut m, mut out, id, method, err, result)
+    }
+    if method == "take_export_nle" && m.propsx.export_req != 0 && id == m.propsx.export_req {
+        return props_export_reply(mut m, err)
+    }
+    if method == "rename_project" && (m.propsx.proj_req == 0 || id == m.propsx.proj_req) {
+        m.propsx.proj_req = 0
+        if !err.is_null() {
+            m.ed.failed = isocast.proto.text(err, "message", "Couldn't rename").replace("rename_project: ", "")
+        } else {
+            let proj = isocast.proto.get(result, "project")
+            let name = isocast.proto.text(proj, "name", m.propsx.proj_name)
+            m.propsx.proj_id = ""
+            m.propsx.proj_name = ""
+            m.ed.failed = ""
+            m.note = "Renamed to $name"
+            wonder(mut m, mut out, "list_projects", jo([("limit", jn(50u64))]))
+        }
+        return true
+    }
+    false
+}
+
+/// Sees every event first. Return true only for events this feature owns.
+priv fn props_event(mut m: Model, mut out: Vec<Cmd>, p: std.json.Value) -> bool {
+    let kind = isocast.proto.text(p, "type", "")
+    if kind == "status" {
+        props_read_levels(mut m, p)
+        return false
+    }
+    if kind == "project_renamed" && m.sheet is .Takes {
+        wonder(mut m, mut out, "list_projects", jo([("limit", jn(50u64))]))
+        return false
+    }
+    if kind == "setup_changed" && !editing(m) {
+        let rev = isocast.proto.number(p, "revision", m.revision)
+        if rev > m.revision {
+            m.propsx.raw_stale = true
+            if props_drop_snapshot_edits(mut m) {
+                m.note = "The show changed elsewhere; repeat your last scene edit"
+                ask(mut m, mut out, "get")
+            }
+        }
+    }
+    false
+}
+
+priv fn props_hello(mut m: Model, mut _out: Vec<Cmd>) {
+    m.propsx.apply_rev = .None
+    m.propsx.raw_stale = false
+    m.propsx.srt_sid.wipe()
+    m.propsx.iso_req = 0
+    m.propsx.iso_ask = ""
+    m.propsx.vst_scanning = false
+    m.propsx.vst_params_req = 0
+    m.propsx.vst_ed_req.clear()
+    m.propsx.export_req = 0
+    m.propsx.proj_req = 0
+    m.propsx.program_db = .None
+}
+
+priv fn props_timers(_m: Model, mut _out: Vec<(str, i64, Msg)>) { () }
+
+/// Fields and chosen files addressed "propsx:...".
+priv fn props_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) {
+    if rest == "add-name" { m.propsx.add_name = plain(value); m.ed.failed = ""; return }
+    if rest == "add-site" { m.propsx.add_site = plain(value); m.ed.failed = ""; return }
+    if rest == "rename" { m.propsx.name = plain(value); return }
+    if rest == "vst-find" { m.propsx.vst_find = plain(value); m.propsx.vst_page = 0; return }
+    if rest == "proj-name" { m.propsx.proj_name = plain(value); m.ed.failed = ""; return }
+    if rest == "exclude-text" { m.propsx.exclude_text = plain(value); return }
+    let (head, tail) = props_split(rest, "/")
+    match head {
+        "item-menu" => props_run_item_action(mut m, mut out, tail, plain(value))
+        "mix-menu" => props_run_mix_action(mut m, mut out, tail, plain(value))
+        "item" => props_item_field_put(mut m, mut out, tail, value)
+        "item-name" => props_rename_item(mut m, mut out, tail, plain(value))
+        "item-scene" => props_set_nested_scene(mut m, mut out, tail, plain(value))
+        "monitor" => props_monitor_put(mut m, mut out, tail, plain(value))
+        "prog-audio" => {
+            let on = value == jn(true)
+            let _ = edit_now(mut m, mut out, hear(m, tail, on), if on { "Hear ${kind_label(m, tail)}" } else { "Leave out the sound of ${kind_label(m, tail)}" })
+        }
+        "iso-track" => props_toggle_iso_track(mut m, mut out, tail)
+        "iso-src-default" => props_iso_source_default(mut m, mut out, tail, value == jn(true))
+        "iso-src-track" => {
+            let (src, aud) = props_split(tail, "/")
+            if !src.is_empty() && !aud.is_empty() { props_iso_source_track(mut m, mut out, src, aud) }
+        }
+        "vod" => props_vod_put(mut m, mut out, tail, value == jn(true))
+        "in-scene" => props_audio_in_scene(mut m, mut out, tail, value == jn(true))
+        "ch" => props_channel_side_put(mut m, mut out, tail, value)
+        "exclude-add" => {
+            let app = plain(value).trim().clone()
+            if !app.is_empty() { props_exclude_add(mut m, mut out, tail, app) }
+        }
+        "exclude-rm" => {
+            let (id, ix) = props_rsplit(tail)
+            let i = std.num.parse_u64(ix) ?? return
+            props_exclude_remove(mut m, mut out, id, i)
+        }
+        "cam-res" => props_cam_res_put(mut m, mut out, tail, value)
+        "cam-fps" => props_cam_fps_put(mut m, mut out, tail, value)
+        "src" => props_src_put(mut m, mut out, tail, value)
+        "srt" => props_srt_put(mut m, mut out, tail, value)
+        "txt" => props_text_put(mut m, mut out, tail, value, false)
+        "itxt" => props_text_put(mut m, mut out, tail, value, true)
+        "txt-file" => props_text_source_commit(mut m, mut out, tail, "file", plain(value), false)
+        "txt-data" => props_text_source_commit(mut m, mut out, tail, "data", plain(value), false)
+        "itxt-file" => props_text_source_commit(mut m, mut out, tail, "file", plain(value), true)
+        "itxt-data" => props_text_source_commit(mut m, mut out, tail, "data", plain(value), true)
+        "iimg" => props_inline_image_put(mut m, mut out, tail, value)
+        "vst-toggle" => {
+            let id = std.num.parse_u64(tail) ?? return
+            editor_update(mut m, mut out, .Turn { id, value: if value == jn(true) { 1.0f32 } else { 0.0f32 }, commit: true })
+        }
+        _ => {}
+    }
+}
+
+priv fn props_choices(m: Model, rest: str) -> Vec<Choice> {
+    if rest == "add-site" { return props_chat_site_choices(m.propsx.add_site) }
+    let (head, tail) = props_split(rest, "/")
+    match head {
+        "item-menu" => [Choice { label: a.label.clone(), value: js(a.id), grave: a.grave } for a in props_item_actions(m, tail) if a.enabled]
+        "mix-menu" => props_mix_choices(m, tail)
+        "item" => props_item_field_choices(m, tail)
+        "item-scene" => props_nested_scene_choices(m, tail)
+        "monitor" => props_monitor_choices(m, tail)
+        "ch" => props_channel_side_choices(m, tail)
+        "exclude-add" => props_exclude_choices(m, tail)
+        "cam-res" => props_cam_res_choices(m, tail)
+        "cam-fps" => props_cam_fps_choices(m, tail)
+        "src" => props_src_choices(m, tail)
+        "txt" => props_text_choices(m, tail, false)
+        "itxt" => props_text_choices(m, tail, true)
+        _ => []
+    }
+}
+
+// Takes sheet: overwrite-safe NLE export and project rename.
+
+priv fn props_export_label(fmt: str, app: str) -> str {
+    if app == "final_cut" { "Final Cut Pro" }
+    else if app == "premiere" { "Premiere Pro" }
+    else if app == "resolve" { "DaVinci Resolve" }
+    else { fmt.clone() }
+}
+
+priv fn props_export_start(mut m: Model, mut out: Vec<Cmd>, take: str, fmt: str, app: str) {
+    m.ed.failed = ""
+    let label = props_export_label(fmt, app)
+    let params = jo([("take", js(take)), ("format", js(fmt)), ("app", js(app)), ("replace", jn(false))])
+    if m.mode is .Demo {
+        sample_call(mut m, "take_export_nle", params)
+        m.propsx.export_try = .None
+        return
+    }
+    if !m.connected { m.ed.failed = "The engine is offline"; return }
+    m.propsx.export_try = .Some(PropsExport { take: take.clone(), format: fmt.clone(), app: app.clone(), label })
+    m.propsx.export_req = props_call(mut m, mut out, "take_export_nle", params)
+}
+
+priv fn props_export_replace(mut m: Model, mut out: Vec<Cmd>) {
+    let .Some(ex) = m.propsx.export_try.clone() else { return }
+    if !ex.ask { return }
+    m.ed.failed = ""
+    let params = jo([("take", js(ex.take)), ("format", js(ex.format)), ("app", js(ex.app)), ("replace", jn(true))])
+    if m.mode is .Demo {
+        m.propsx.export_try = .None
+        m.note = "Exported ${ex.label}"
+        return
+    }
+    if !m.connected { m.ed.failed = "The engine is offline"; return }
+    m.propsx.export_try = .Some(PropsExport { ask: false, replacing: true, ..ex })
+    m.propsx.export_req = props_call(mut m, mut out, "take_export_nle", params)
+}
+
+priv fn props_export_reply(mut m: Model, err: std.json.Value) -> bool {
+    m.propsx.export_req = 0
+    let was = m.propsx.export_try.clone()
+    if err.is_null() {
+        m.propsx.export_try = .None
+        m.ed.failed = ""
+        return false
+    }
+    let msg = isocast.proto.text(err, "message", "Export failed").replace("take_export_nle: ", "")
+    let low = std.text.ascii_lower_str(msg)
+    if was is .Some(ex) && !ex.replacing && (low.contains("replace") || low.contains("file exists") || low.contains("already exists")) {
+        m.propsx.export_try = .Some(PropsExport { ask: true, ..ex.clone() })
+        m.ed.failed = ""
+        return true
+    }
+    m.propsx.export_try = .None
+    m.ed.failed = msg
+    true
+}
+
+priv fn props_proj_save(mut m: Model, mut out: Vec<Cmd>) {
+    let id = m.propsx.proj_id.clone()
+    let name = m.propsx.proj_name.trim().clone()
+    if id.is_empty() { return }
+    if name.is_empty() { m.ed.failed = "Enter a project name"; return }
+    let old = ""
+    for x in rows_of(m.told("list_projects"), "projects") {
+        if isocast.proto.text(x, "id", "") == id { old = isocast.proto.text(x, "name", "") }
+    }
+    if name == old { m.propsx.proj_id = ""; m.propsx.proj_name = ""; return }
+    if m.mode is .Demo {
+        let told = m.told("list_projects")
+        let rows = [if isocast.proto.text(x, "id", "") == id { merge(x, jo([("name", js(name))])) } else { x.clone() } for x in rows_of(told, "projects")]
+        learn(mut m, "list_projects", merge(told, jo([("projects", ja(rows))])))
+        m.propsx.proj_id = ""
+        m.propsx.proj_name = ""
+        m.ed.failed = ""
+        m.note = "Renamed to $name"
+        return
+    }
+    if !m.connected { m.ed.failed = "The engine is offline"; return }
+    if m.propsx.proj_req != 0 { return }
+    m.propsx.proj_req = props_call(mut m, mut out, "rename_project", jo([("project", js(id)), ("name", js(name))]))
+}
+
+// Snapshot screens for P81.
+
+priv fn props_screens(mut out: Vec<(str, Model)>) {
+    // 1. Advanced Audio Properties (dark and daylight, plus empty).
+    let aa = after([.PropsX(.Audio)])
+    out.push(("props-advanced-audio", aa.clone()))
+    aa.desk.daylight = true
+    out.push(("props-advanced-audio-daylight", move aa))
+    let aa_empty = after([])
+    aa_empty.raw = isocast.proto.setup_patch(aa_empty.raw, jo([
+        ("sources", ja([jo([("id", js("mic")), ("remove", jn(true))]), jo([("id", js("desktop")), ("remove", jn(true))]), jo([("id", js("bed")), ("remove", jn(true))])])),
+        ("recording", jo([("program", jo([("audio", ja([]))]))])),
+    ]))
+    apply_show(mut aa_empty, aa_empty.raw.clone())
+    let _ = update(mut aa_empty, .PropsX(.Audio))
+    out.push(("props-advanced-audio-empty", move aa_empty))
+
+    // 2. Add source: chat, existing, nested scene.
+    out.push(("props-add-chat", after([.AddSource, .Ed(.Kind("chat")), .Form(.Typed { to: "add:text", text: "weeklyshow" }), .Form(.Typed { to: "propsx:add-name", text: "Stream chat" })])))
+    out.push(("props-add-existing", after([.AddSource, .Ed(.Kind("existing"))])))
+    out.push(("props-add-scene", after([.AddSource, .Ed(.Kind("scene"))])))
+
+    // 3. Rich text inspector.
+    let txt = after([.Ed(.Kind("text")), .Form(.Typed { to: "add:text", text: "Starting soon" }), .Ed(.Typed), .Ed(.Open("text")),
+        .Form(.Put { to: "propsx:txt/text/outline/width", value: jn(2i64) }),
+        .Form(.Put { to: "propsx:txt/text/shadow/on", value: jn(true) }),
+        .Form(.Put { to: "propsx:txt/text/background", value: js("#111111cc") })])
+    txt.desk.note_ms = 0
+    out.push(("props-text", move txt))
+
+    // 4. Chat inspector.
+    let ch = after([.Ed(.Kind("chat")), .Form(.Typed { to: "add:text", text: "weeklyshow" }), .Ed(.Typed), .Ed(.Open("chat"))])
+    ch.desk.note_ms = 0
+    out.push(("props-chat", move ch))
+
+    // 5. System audio exclude + SRT inspector.
+    let sys = after([.Ed(.Open("desktop")), .Form(.Put { to: "propsx:exclude-add/desktop", value: js("com.apple.Music") })])
+    out.push(("props-system-audio", move sys))
+
+    let srt_m = after([.Ed(.Kind("srt")), .Form(.Typed { to: "add:text", text: "srt://127.0.0.1:9000?mode=listener&latency=250&streamid=cam1" }), .Ed(.Typed), .Ed(.Open("srt"))])
+    srt_m.desk.note_ms = 0
+    out.push(("props-srt", move srt_m))
+
+    // 6. Mic with 4 channels (non-consecutive pair 1+3), noise suppression, and 60 VST3 params with search/paging.
+    let mic = after([.Ed(.Open("mic"))])
+    let devs = mic.told("devices")
+    let mics = ja([jo([("id", js("mic-1")), ("name", js("Scarlett 4i4")), ("default", jn(true)), ("channels", jn(4u64))])])
+    learn(mut mic, "devices", merge(devs, jo([("microphones", mics)])))
+    let _ = update(mut mic, .Form(.Put { to: "channels:mic", value: ja([jn(1u64), jn(3u64)]) }))
+    let _ = update(mut mic, .Form(.Put { to: "fxadd:mic", value: js("noise_suppression") }))
+    let _ = update(mut mic, .Ed(.Plugin("mic/1")))
+    let params: Vec<std.json.Value> = []
+    for i in 1u64..61 {
+        params.push(jo([("id", jn(i)), ("title", js("Band $i")), ("value", jn(0.5f64)), ("display", js("0.0")), ("units", js("dB")), ("step_count", jn(if i == 2 { 1i64 } else { 0i64 }))]))
+    }
+    learn(mut mic, "vst3_params", jo([("editor_open", jn(true)), ("latency_samples", jn(64u64)), ("params", ja(params))]))
+    mic.propsx.vst_open = ["mic/vst3"]
+    out.push(("props-mic-vst3", move mic))
+
+    // 7. Nested scene, group with child, inline text, repeated source.
+    let tree = after([])
+    let live_items = rows_of(look_up(tree.raw, "scenes@live"), "items")
+    let next_items = live_items.clone()
+    next_items.push(jo([("id", js("camera-2")), ("source", js("camera")), ("rect", rect_of(100.0, 100.0, 640.0, 360.0))]))
+    next_items.push(jo([("scene", js("brb")), ("rect", rect_of(0.0, 0.0, 1280.0, 720.0)), ("fit", js("contain"))]))
+    next_items.push(jo([("id", js("hud")), ("rect", rect_of(40.0, 40.0, 800.0, 200.0)), ("children", ja([
+        jo([("id", js("badge")), ("content", jo([("kind", js("text")), ("text", js("LIVE")), ("size", jn(36u64))])), ("rect", rect_of(0.0, 0.0, 200.0, 60.0))]),
+    ]))]))
+    tree.raw = isocast.proto.setup_patch(tree.raw, props_replace_items_patch(tree, "live", live_items, next_items))
+    apply_show(mut tree, tree.raw.clone())
+    let _ = update(mut tree, .PickSource("hud"))
+    let _ = update(mut tree, .Ed(.Open("hud")))
+    out.push(("props-items-tree", move tree))
+
+    // 8. Takes sheet with rename and overwrite confirmation.
+    let tk = after([.Ed(.Takes)])
+    learn(mut tk, "list_projects", jo([("projects", ja([
+        jo([("id", js("p1")), ("name", js("Weekly Show")), ("folder", js("/Users/Shared/Recordings/2026-12-24 18-02-11 Weekly Show")), ("takes", ja([js("/Users/Shared/Recordings/2026-12-24 18-02-11 Weekly Show/take-1.session.json")]))]),
+        jo([("id", js("p2")), ("name", js("Workshop")), ("folder", js("/Users/Shared/Recordings/2026-12-17 18-00-40 Workshop")), ("takes", ja([js("/Users/Shared/Recordings/2026-12-17 18-00-40 Workshop/take-1.session.json")]))]),
+    ]))]))
+    tk.propsx.export_try = .Some(PropsExport { take: "/Users/Shared/Recordings/2026-12-24 18-02-11 Weekly Show/take-1.session.json", format: "fcpxml", app: "final_cut", label: "Final Cut Pro", ask: true })
+    out.push(("props-takes-confirm", move tk))
+}
+
+test "props: Windows browser paths, corner radius precedence, group_of aliases, UTF-8 slicing and dirty settings guard" {
+    assert props_is_local_path("C:\\path\\overlay.html") && props_is_local_path("d:/a/b.html") && props_is_local_path("\\\\srv\\share\\a.html")
+    assert props_is_local_path("/tmp/a.html") && props_is_local_path("~/a.html") && !props_is_local_path("example.com/a") && !props_is_local_path("https://example.com")
+    assert page_fields("C:\\path\\overlay.html").encode() == "{\"file\":\"C:\\\\path\\\\overlay.html\",\"url\":null}"
+    assert page_name("C:\\path\\overlay.html") == "overlay"
+    assert props_file_name("C:\\Users\\demo\\logo.png") == "logo.png"
+    assert group_of("microphone") == ("microphones", "microphone") && group_of("audio_input") == ("microphones", "microphone")
+    assert group_of("app_audio") == ("audio_apps", "system_audio") && group_of("desktop_audio") == ("", "system_audio")
+    // UTF-8 safety in day_of and account_failed.
+    assert day_of("2026-12-31 caf\u{00e9}\u{00e9}", 0).is_empty()
+    assert day_of("2026-12-31 \u{1f3a7}\u{1f3a7}", 0).is_empty()
+    assert day_of("2026-12-31 09:42 Show", 0) == "2026-12-31, 09:42"
+    let am = demo()
+    am.accounts = [Account { provider: .Twitch }]
+    am.account_at = 0
+    account_failed(mut am, "\u{00e9}chec")
+    assert am.accounts[0].failed == "\u{00e9}chec"
+    account_failed(mut am, "bad token")
+    assert am.accounts[0].failed == "Bad token"
+    // Corner radius reads style.radius ahead of style.corner_radius and clears the shadowed key on write.
+    let m = demo()
+    let was = m.raw.clone()
+    m.raw = isocast.proto.setup_patch(m.raw, nest("scenes@live/items@camera/style", jo([("radius", jn(18u64)), ("corner_radius", jn(4u64))])))
+    let it = props_item_at(m.raw, "live", "camera") ?? .Null
+    assert props_corner_radius(it) == (false, 18.0)
+    let _ = update(mut m, .Form(.Put { to: "propsx:item/radius/camera", value: jn(32i64) }))
+    let it2 = props_item_at(m.raw, "live", "camera") ?? .Null
+    assert isocast.proto.number(isocast.proto.get(it2, "style"), "radius", 0) == 32
+    assert isocast.proto.get(isocast.proto.get(it2, "style"), "corner_radius").is_null() && sound_show(m, was)
+    // Dirty Settings guard in .Ed(.Kind) and .PropsX(.Audio).
+    let s = demo()
+    let _ = update(mut s, .Settings)
+    let _ = update(mut s, .Form(.Put { to: "set:recording/keep_free_gb", value: jn(50u64) }))
+    assert s.set.dirty
+    let _ = update(mut s, .Ed(.Kind("mic")))
+    assert s.sheet is .Settings && s.set.failed.contains("Apply")
+    let _ = update(mut s, .PropsX(.Audio))
+    assert s.sheet is .Settings && s.set.dirty
+}
+
+test "props: deleting audio-only sources cleans routes, source_audio, sidechains and scene placements" {
+    let m = demo()
+    let was = m.raw.clone()
+    let _ = update(mut m, .Form(.Put { to: "fxadd:bed", value: js("compressor") }))
+    let _ = update(mut m, .Form(.Put { to: "fxside:bed/0", value: js("mic") }))
+    let _ = update(mut m, .Form(.Put { to: "propsx:iso-track/mic", value: jn(true) }))
+    let _ = update(mut m, .Form(.Put { to: "propsx:iso-src-track/display/mic", value: jn(true) }))
+    let _ = update(mut m, .Form(.Put { to: "propsx:in-scene/mic", value: jn(true) }))
+    assert props_source_uses(m.raw, "mic") == 1 && sound_show(m, was)
+    let _ = update(mut m, .Ed(.Open("mic")))
+    let _ = update(mut m, .Ed(.DropSource("mic")))
+    assert look_up(m.raw, "sources@mic").is_null() && m.ed.open.is_empty()
+    assert !heard(m, "mic") && !isocast.proto.strings(look_up(m.raw, "recording/iso/audio")).contains("mic")
+    assert !isocast.proto.strings(look_up(m.raw, "recording/iso/source_audio/display")).contains("mic")
+    assert isocast.proto.get(filters_of(m, "bed")[0], "sidechain_source").is_null()
+    assert props_source_uses(m.raw, "mic") == 0 && sound_show(m, was)
+}
+
+test "props: item identity handles repeated sources, nested scenes, groups, inline items and props_item_actions" {
+    let m = demo()
+    let was = m.raw.clone()
+    let scene_order = [s.id.clone() for s in m.scenes]
+    // Repeated source via Existing source.
+    let _ = update(mut m, .PropsX(.AddExisting("camera")))
+    let dup_key = m.source_sel.clone()
+    assert dup_key == "camera-2" && m.find_source("camera").is_some() && m.find_source("camera-2").is_some()
+    // Editing the second placement does not move the first.
+    let _ = update(mut m, .Form(.Put { to: "rect:camera-2/x", value: jn(55i64) }))
+    assert place_of(m, "camera-2").0 == 55.0 && place_of(m, "camera").0 == 3738.0
+    // Visibility & lock work on the second placement independently.
+    let _ = update(mut m, .Visible("camera-2"))
+    assert !m.sources[m.find_source("camera-2") ?? 0].visible && m.sources[m.find_source("camera") ?? 0].visible
+    // Nested scene (and cycle rejection).
+    let _ = update(mut m, .PropsX(.AddNested("live")))
+    assert !m.ed.failed.is_empty()
+    let _ = update(mut m, .PropsX(.AddNested("brb")))
+    assert m.source_sel == "brb" && m.find_source("brb").is_some()
+    assert !props_can_nest(m.raw, "brb", "live")
+    // Empty group via AddGroup satisfies validate.blood (has children: []).
+    let _ = update(mut m, .PropsX(.AddGroup))
+    let eg = m.source_sel.clone()
+    assert m.find_source(eg).is_some() && sound_show(m, was)
+    let _ = update(mut m, .Ed(.DropSource(eg)))
+    // Group, rename, reorder front/back, copy/paste, duplicate, clip, ungroup, remove.
+    let _ = update(mut m, .PropsX(.Item { path: "camera-2", act: "group" }))
+    let grp = m.source_sel.clone()
+    assert grp == "group" && m.find_source("group/camera-2").is_some()
+    let _ = update(mut m, .PropsX(.RenameTo { path: "group", name: "Pip box" }))
+    assert m.source_sel == "pip-box" && m.find_source("pip-box/camera-2").is_some()
+    let _ = update(mut m, .Form(.Put { to: "rect:pip-box/camera-2/x", value: jn(12i64) }))
+    assert place_of(m, "pip-box/camera-2").0 == 12.0
+    let _ = update(mut m, .PropsX(.Item { path: "brb", act: "back" }))
+    assert props_sibling_place(m, "brb") is .Some((0, _))
+    let _ = update(mut m, .PropsX(.Item { path: "brb", act: "front" }))
+    let .Some((at, cnt)) = props_sibling_place(m, "brb") else { assert false; return }
+    assert at + 1 == cnt
+    // Copy & paste reference of nested scene and duplicate of a source.
+    let acts = props_item_actions(m, "brb")
+    assert (acts.any { a => a.id == "copy" && a.enabled }) && (acts.any { a => a.id == "paste" && !a.enabled })
+    let _ = update(mut m, .PropsX(.Item { path: "brb", act: "copy" }))
+    assert (props_item_actions(m, "").any { a => a.id == "paste" && a.enabled })
+    let _ = update(mut m, .PropsX(.Item { path: "", act: "paste" }))
+    let pasted = m.source_sel.clone()
+    assert pasted != "brb" && m.find_source(pasted).is_some()
+    let srcs_before = rows_of(m.raw, "sources").len()
+    let _ = update(mut m, .PropsX(.Item { path: "logo", act: "duplicate" }))
+    assert rows_of(m.raw, "sources").len() == srcs_before + 1
+    // Clip & unclip, then ungroup.
+    let _ = update(mut m, .PropsX(.Item { path: "pip-box", act: "clip" }))
+    assert props_is_clipped(props_item_at(m.raw, "live", "pip-box") ?? .Null)
+    let _ = update(mut m, .PropsX(.Item { path: "pip-box", act: "clip" }))
+    assert !props_is_clipped(props_item_at(m.raw, "live", "pip-box") ?? .Null)
+    let _ = update(mut m, .PropsX(.Item { path: "pip-box", act: "ungroup" }))
+    assert m.find_source("pip-box").is_none() && m.find_source("camera-2").is_some()
+    // Removing the last non-source items actually removes them and keeps scene order.
+    let _ = update(mut m, .Ed(.DropSource(pasted.clone())))
+    let _ = update(mut m, .Ed(.DropSource("brb")))
+    assert m.find_source("brb").is_none() && m.find_source(pasted).is_none()
+    let _ = update(mut m, .Ed(.DropSource("camera-2")))
+    assert m.find_source("camera-2").is_none() && look_up(m.raw, "sources@camera").is_object()
+    assert [s.id.clone() for s in m.scenes] == scene_order && sound_show(m, was)
+}
+
+test "props: media playlist preserved, mic arbitrary pairs, SRT URL options, audio filter reorder, VST3 and takes" {
+    let m = demo()
+    let was = m.raw.clone()
+    // Media file edit preserves files[1..].
+    m.raw = isocast.proto.setup_patch(m.raw, nest("sources@bed/files", ja([js("/a.wav"), js("/b.wav"), js("/c.wav")])))
+    let _ = update(mut m, .Form(.Put { to: "file:bed", value: js("/new.wav") }))
+    assert isocast.proto.strings(look_up(m.raw, "sources@bed/files")) == ["/new.wav", "/b.wav", "/c.wav"]
+    // Arbitrary mic channel pairs (non-consecutive and reversed, never duplicate).
+    let devs = m.told("devices")
+    learn(mut m, "devices", merge(devs, jo([("microphones", ja([jo([("id", js("mic-1")), ("name", js("4i4")), ("default", jn(true)), ("channels", jn(4u64))])]))])))
+    let _ = update(mut m, .Form(.Put { to: "channels:mic", value: ja([jn(1u64), jn(3u64)]) }))
+    assert look_up(m.raw, "sources@mic/channels").encode() == "[1,3]"
+    let _ = update(mut m, .Form(.Put { to: "propsx:ch/mic/0", value: jn(3u64) }))
+    assert look_up(m.raw, "sources@mic/channels").encode() == "[3,1]"
+    let _ = update(mut m, .Form(.Put { to: "propsx:ch/mic/1", value: jn(4u64) }))
+    assert look_up(m.raw, "sources@mic/channels").encode() == "[3,4]"
+    // SRT URL options & passphrase rejection.
+    assert !props_srt_check("srt://127.0.0.1:9000?passphrase=secretphrase").0
+    assert !props_srt_check("srt://0.0.0.0:9000?mode=listener").0
+    let _ = update(mut m, .Ed(.Kind("srt")))
+    let _ = update(mut m, .Form(.Typed { to: "add:text", text: "srt://127.0.0.1:9000" }))
+    let _ = update(mut m, .Ed(.Typed))
+    let _ = update(mut m, .Form(.Put { to: "propsx:srt/srt/mode", value: js("listener") }))
+    let _ = update(mut m, .Form(.Put { to: "propsx:srt/srt/latency", value: jn(5000i64) }))
+    let _ = update(mut m, .Form(.Put { to: "propsx:srt/srt/streamid", value: js("#!::r=live") }))
+    let u = isocast.proto.text(look_up(m.raw, "sources@srt"), "url", "")
+    assert u == "srt://127.0.0.1:9000?mode=listener&latency=4000&streamid=%23%21::r%3Dlive" && sound_show(m, was)
+    // Audio filter reorder + plugin_list WASM/VST2 choices.
+    learn(mut m, "plugin_list", jo([("plugins", ja([
+        jo([("id", js("gain-p")), ("name", js("Gain Wasm")), ("state", js("ok")), ("granted", jo([])), ("kinds", ja([jo([("kind", js("gain-p/trim")), ("what", js("audio_filter"))])]))]),
+        jo([("id", js("old")), ("name", js("Old FX")), ("state", js("ok")), ("granted", jo([("vst2_sha256", js("aa"))])), ("kinds", ja([jo([("kind", js("old/fx")), ("what", js("audio_filter"))])]))]),
+        jo([("id", js("off")), ("name", js("Off")), ("state", js("disabled")), ("granted", jo([])), ("kinds", ja([jo([("kind", js("off/fx")), ("what", js("audio_filter"))])]))]),
+    ]))]))
+    let fx_labels = [c.label.clone() for c in choices(m, "fxadd:mic")]
+    assert fx_labels.contains("Gain Wasm: Trim") && fx_labels.contains("Old FX (VST2)") && !fx_labels.contains("Off: Fx")
+    let _ = update(mut m, .Form(.Put { to: "fxadd:mic", value: js("old/fx") }))
+    assert filters_of(m, "mic")[2].encode() == "{\"kind\":\"old/fx\"}"
+    let _ = update(mut m, .Form(.Put { to: "fx:mic/2/move", value: jn(-2i64) }))
+    assert [filter_key(f) for f in filters_of(m, "mic")] == ["old/fx", "gain", "vst3"] && sound_show(m, was)
+    // Slideshow multi-select (p79 contract) accepts array and single string.
+    let _ = update(mut m, .Ed(.Kind("slideshow")))
+    let _ = update(mut m, .Form(.Typed { to: "add:text", text: "/tmp/1.png" }))
+    let _ = update(mut m, .Ed(.Typed))
+    let _ = update(mut m, .Form(.Put { to: "slides:slideshow/add[]", value: ja([js("/tmp/2.png"), js("/tmp/3.png")]) }))
+    let _ = update(mut m, .Form(.Put { to: "slides:slideshow/add[]", value: js("/tmp/4.png") }))
+    assert isocast.proto.strings(look_up(m.raw, "sources@slideshow/files")).len() == 4
+    // Live VST3 open/close editor, rescan, and NLE export overwrite confirmation + rename_project.
+    let l = live_model()
+    l.caps = ["remote_pair_cancel", "vst3_list", "vst3_params", "vst3_set_param", "vst3_open_editor", "vst3_close_editor", "take_export_nle", "rename_project", "list_projects", "estimate_capacity"]
+    let rs = update(mut l, .PropsX(.VstRescan))
+    assert isocast.proto.flag(params_of(rs, "vst3_list"), "rescan", false) && l.propsx.vst_scanning
+    let op = update(mut l, .PropsX(.VstEditor { source: "mic", filter: "vst3", open: true }))
+    assert call_of(op, "vst3_open_editor")
+    let oid = l.propsx.vst_ed_req[0].id
+    let _ = update(mut l, .Reply("{\"id\":$oid,\"result\":{\"open\":true}}"))
+    assert l.propsx.vst_open.contains("mic/vst3")
+    let cl = update(mut l, .PropsX(.VstEditor { source: "mic", filter: "vst3", open: false }))
+    assert call_of(cl, "vst3_close_editor")
+    let cid = l.propsx.vst_ed_req[0].id
+    let _ = update(mut l, .Reply("{\"id\":$cid,\"result\":{\"open\":false}}"))
+    assert !l.propsx.vst_open.contains("mic/vst3")
+    // Export sends replace: false first, asks on file-exists, then sends replace: true.
+    let ex1 = update(mut l, .Form(.Put { to: "export:/r/take-1.session.json", value: js("fcpxml/final_cut") }))
+    assert !isocast.proto.flag(params_of(ex1, "take_export_nle"), "replace", true)
+    let eid = l.propsx.export_req
+    let _ = update(mut l, .Reply("{\"id\":$eid,\"error\":{\"code\":-32602,\"message\":\"path: file exists; use replace to overwrite\"}}"))
+    assert l.propsx.export_try is .Some(e) && e.ask
+    let ex2 = update(mut l, .PropsX(.ExportReplace))
+    assert isocast.proto.flag(params_of(ex2, "take_export_nle"), "replace", false)
+    // ISO capacity check: refuses silently? No, warns and allows IsoForce.
+    let ic = update(mut l, .Form(.Put { to: "iso:logo", value: jn(true) }))
+    assert isocast.proto.text(params_of(ic, "estimate_capacity"), "add_iso", "") == "logo"
+    let iid = l.propsx.iso_req
+    let _ = update(mut l, .Reply("{\"id\":$iid,\"result\":{\"admission\":{\"source\":\"logo\",\"on\":false,\"description\":\"No spare encoder capacity for logo\"}}}"))
+    assert !props_iso_on(l, "logo", look_up(l.raw, "sources@logo")) && l.propsx.iso_warn_allow
+    let _ = update(mut l, .PropsX(.IsoForce("logo")))
+    assert props_iso_on(l, "logo", look_up(l.raw, "sources@logo"))
+    // Shared ISO audio pinning when materializing recording.iso.audio from null.
+    let a = demo()
+    let _ = update(mut a, .Form(.Put { to: "iso:bed", value: jn(true) }))
+    assert isocast.proto.get(look_up(a.raw, "recording/iso"), "audio").is_null()
+    let _ = update(mut a, .Form(.Put { to: "propsx:iso-track/mic", value: jn(true) }))
+    assert isocast.proto.strings(look_up(a.raw, "recording/iso/audio")) == ["mic"]
+    assert isocast.proto.flag(look_up(a.raw, "sources@bed/audio"), "iso", false)
+    // Monitor choices exist and system_audio stays Off.
+    assert choices(a, "propsx:monitor/mic").len() == 3 && choices(a, "propsx:monitor/desktop").len() == 1
+    // Program bus dB readout when native is true.
+    l.native = true
+    let sid = props_call(mut l, mut [], "status", no_params())
+    let _ = update(mut l, .Reply("{\"id\":$sid,\"result\":{\"live\":{\"levels\":[{\"source\":\"program\",\"peak_db\":-6.2}]}}}"))
+    assert props_bus_db(l, Channel { id: "program", name: "Program" }) == "-6.2"
+}
+
+test "props: every new screen lays out cleanly at the 1100x680 minimum window" {
+    provide { std.sys.Host } {
+        let screens: Vec<(str, Model)> = []
+        props_screens(mut screens)
+        screens.push(("add-source-min", after([.AddSource])))
+        screens.push(("inspector-min", after([.Ed(.Open("camera"))])))
+        screens.push(("inspector-browser-min", after([.Ed(.Open("lower"))])))
+        screens.push(("inspector-media-min", after([.Ed(.Open("bed"))])))
+        let total = 0u64
+        for (name, m) in move screens {
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+            settle(mut w, m, mut sh)
+            let n = findings(w)
+            if n > 0 { std.sys.Stdio.eprintln("  in $name at 1100x680") }
+            total += n
+        }
+        assert total == 0
+    }
+}
+
+test "props r2: snapshot edits never replay on newer revision, and no-op item patch never wipes a scene" {
+    // Blocker 2: no-op key edit on a simple scene returns {} (never items: []).
+    let d = demo()
+    assert props_item_patch(d, "live", "camera", jo([("id", .Null)])).encode() == "{}"
+    assert props_item_patch(d, "live", "camera", jo([("source", js("camera"))])).encode() == "{}"
+    assert props_item_patch(d, "live", "#99", jo([("visible", jn(false))])).encode() == "{}"
+    // Blocker 1: queued scene-snapshot edit is dropped when an earlier apply fails or revision jumps.
+    let m = live_model()
+    m.caps = ["remote_pair_cancel"]
+    m.revision = 10
+    let old_items = rows_of(look_up(m.raw, "scenes@live"), "items")
+    let next_items = old_items.clone()
+    next_items.push(jo([("scene", js("brb")), ("rect", rect_of(0.0, 0.0, 320.0, 180.0))]))
+    m.raw = isocast.proto.setup_patch(m.raw, props_replace_items_patch(m, "live", old_items, next_items))
+    apply_show(mut m, m.raw.clone())
+    // Edit 1 (mute) goes in flight at rev 10; edit 2 (snapshot visibility on nested scene) queues behind it.
+    let c1 = update(mut m, .Mute("mic"))
+    assert call_of(c1, "apply")
+    let id1 = m.pending[m.pending.len() - 1].id
+    let c2 = update(mut m, .Visible("brb"))
+    assert c2.is_empty() && m.edits.len() == 1 && m.edits[0].base_rev == .Some(10u64) && props_is_scene_snapshot(m.edits[0].patch)
+    // Edit 1 fails (concurrent edit moved daemon to rev 11): edit 2 must be dropped, never replayed on get(11).
+    let after_err = update(mut m, .Reply("{\"id\":$id1,\"error\":{\"code\":-32000,\"message\":\"revision mismatch\"}}"))
+    assert m.edits.is_empty() && call_of(after_err, "get")
+    let gid = m.pending[m.pending.len() - 1].id
+    let after_get = update(mut m, .Reply("{\"id\":$gid,\"result\":{\"revision\":11,\"setup\":${d.raw.encode()}}}"))
+    assert !call_of(after_get, "apply") && m.revision == 11 && m.find_source("brb").is_none()
+    // Also verify a contiguous successful apply advances base_rev, while a revision jump drops it.
+    let m2 = live_model()
+    m2.caps = ["remote_pair_cancel"]
+    m2.revision = 10
+    m2.raw = isocast.proto.setup_patch(m2.raw, props_replace_items_patch(m2, "live", old_items, next_items))
+    apply_show(mut m2, m2.raw.clone())
+    let _ = update(mut m2, .Mute("mic"))
+    let a1 = m2.pending[m2.pending.len() - 1].id
+    let _ = update(mut m2, .Visible("brb"))
+    assert m2.edits.len() == 1
+    let sent2 = update(mut m2, .Reply("{\"id\":$a1,\"result\":{\"revision\":11}}"))
+    assert call_of(sent2, "apply") && isocast.proto.number(params_of(sent2, "apply"), "revision", 0) == 11
+    let a2 = m2.pending[m2.pending.len() - 1].id
+    let _ = update(mut m2, .Visible("brb"))
+    let jumped = update(mut m2, .Reply("{\"id\":$a2,\"result\":{\"revision\":15}}"))
+    assert !call_of(jumped, "apply") && m2.edits.is_empty()
+}
+
+test "props r2: anonymous item remapping, rename across Studio switch, #/| ids, and mixer id shadowing" {
+    // (a) Debounced typing commits before reorder, and removing #0 remaps open #1 -> #0.
+    let m = demo()
+    let old = rows_of(look_up(m.raw, "scenes@live"), "items")
+    let anon: Vec<std.json.Value> = [
+        jo([("content", jo([("kind", js("text")), ("text", js("A"))])), ("rect", rect_of(0.0, 0.0, 100.0, 40.0))]),
+        jo([("content", jo([("kind", js("text")), ("text", js("B"))])), ("rect", rect_of(0.0, 40.0, 100.0, 40.0))]),
+        jo([("content", jo([("kind", js("text")), ("text", js("C"))])), ("rect", rect_of(0.0, 80.0, 100.0, 40.0))]),
+    ]
+    m.raw = isocast.proto.setup_patch(m.raw, props_replace_items_patch(m, "live", old, anon))
+    apply_show(mut m, m.raw.clone())
+    let _ = update(mut m, .PickSource("#0"))
+    let _ = update(mut m, .Form(.Typed { to: "propsx:itxt/#0|text", text: "A-new" }))
+    let _ = update(mut m, .Ed(.Raise))
+    assert isocast.proto.text(isocast.proto.get(props_item_at(m.raw, "live", "#1") ?? .Null, "content"), "text", "") == "A-new"
+    assert isocast.proto.text(isocast.proto.get(props_item_at(m.raw, "live", "#0") ?? .Null, "content"), "text", "") == "B"
+    assert m.source_sel == "#1"
+    let _ = update(mut m, .Ed(.Open("#1")))
+    let _ = update(mut m, .Ed(.DropSource("#0")))
+    assert m.ed.open == "#0" && m.source_sel == "#0"
+    assert isocast.proto.text(isocast.proto.get(props_item_at(m.raw, "live", "#0") ?? .Null, "content"), "text", "") == "A-new"
+    // (b) Inline rename commits before .Studio / .Take / .Cut instead of leaking into the next scene.
+    let s = demo()
+    let _ = update(mut s, .Studio)
+    let _ = update(mut s, .Select("brb"))
+    let _ = update(mut s, .PropsX(.AddGroup))
+    let _ = update(mut s, .PropsX(.Item { path: "group", act: "rename" }))
+    let _ = update(mut s, .Form(.Typed { to: "propsx:rename", text: "Preview box" }))
+    let _ = update(mut s, .Studio)
+    assert s.propsx.naming.is_empty() && props_item_at(s.raw, "brb", "preview-box").is_some()
+    // (c) Source id starting with '#' and item id containing '|'.
+    let h = demo()
+    h.raw = isocast.proto.setup_patch(h.raw, jo([
+        ("sources", ja([jo([("id", js("#cam")), ("kind", js("color")), ("color", js("#112233"))])])),
+        ("scenes", ja([jo([("id", js("live")), ("items", ja([]))])])),
+    ]))
+    h.raw = isocast.proto.setup_patch(h.raw, nest("scenes@live/items", ja([jo([("source", js("#cam"))])])))
+    apply_show(mut h, h.raw.clone())
+    assert h.sources.len() == 1 && h.sources[0].id == "#0"
+    let hp = props_item_patch(h, "live", "#0", jo([("visible", jn(false))]))
+    assert hp.encode().contains("\"source\":\"#cam\"") && !hp.encode().contains("\"source\":\"#0\"")
+    let pipe_keys = props_sibling_keys([jo([("id", js("a|b")), ("content", jo([("kind", js("text")), ("text", js("x"))]))])])
+    assert pipe_keys == ["#0"]
+    // (c) Mixer OpenSource / DropSourceOnly is never shadowed by a scene item with id "mic".
+    let x = demo()
+    let xo = rows_of(look_up(x.raw, "scenes@live"), "items")
+    let xn = xo.clone()
+    xn.push(jo([("id", js("mic")), ("rect", rect_of(0.0, 0.0, 100.0, 100.0)), ("children", ja([]))]))
+    x.raw = isocast.proto.setup_patch(x.raw, props_replace_items_patch(x, "live", xo, xn))
+    apply_show(mut x, x.raw.clone())
+    let _ = update(mut x, .Form(.Put { to: "propsx:mix-menu/mic", value: js("remove") }))
+    assert x.ed.open == "mic" && x.propsx.open_source && x.ed.ask == "inspect-src:mic"
+    let _ = update(mut x, .PropsX(.DropSourceOnly("mic")))
+    assert look_up(x.raw, "sources@mic").is_null() && props_item_at(x.raw, "live", "mic").is_some()
+}
+
+test "props r2: SRT streamid is hidden/preserved/remote-guarded, and source deletion cleans extra canvases and masks" {
+    // Blocker 4: display URL strips streamid; Address/Mode/Latency preserve it; remote redacted is refused.
+    let m = demo()
+    let _ = update(mut m, .Ed(.Kind("srt")))
+    let _ = update(mut m, .Form(.Typed { to: "add:text", text: "srt://127.0.0.1:9000?mode=listener&latency=250&streamid=topsecret" }))
+    let _ = update(mut m, .Ed(.Typed))
+    assert m.ed.text.is_empty() || !m.ed.text.contains("topsecret")
+    let raw_u = isocast.proto.text(look_up(m.raw, "sources@srt"), "url", "")
+    assert props_srt_display_url(raw_u) == "srt://127.0.0.1:9000?mode=listener&latency=250"
+    assert props_srt_parts(raw_u) == .Some(("listener", 250u64, true))
+    assert !props_waits("propsx:srt/srt/streamid") && props_waits("propsx:srt/srt/url")
+    let _ = update(mut m, .Form(.Put { to: "propsx:srt/srt/url", value: js("srt://127.0.0.1:9001?mode=caller&latency=300") }))
+    let kept_u = isocast.proto.text(look_up(m.raw, "sources@srt"), "url", "")
+    assert kept_u.contains(":9001") && kept_u.contains("streamid=topsecret")
+    let _ = update(mut m, .PropsX(.SrtSidClear("srt")))
+    assert !isocast.proto.text(look_up(m.raw, "sources@srt"), "url", "").contains("streamid")
+    m.raw = isocast.proto.setup_patch(m.raw, nest("sources@srt/url", js("srt://127.0.0.1:9001?mode=listener&latency=120&streamid=[redacted]")))
+    m.remote_engine = true
+    let _ = update(mut m, .Form(.Put { to: "propsx:srt/srt/latency", value: jn(500i64) }))
+    assert isocast.proto.text(look_up(m.raw, "sources@srt"), "url", "").contains("latency=120") && m.note.contains("engine")
+    // Blocker 5: direct extra-canvas layout (scenes[].square.items) and source_mask references.
+    let c = demo()
+    let was = c.raw.clone()
+    c.raw = isocast.proto.setup_patch(c.raw, jo([
+        ("sources", ja([
+            jo([("id", js("matte")), ("kind", js("color")), ("color", js("#ffffff"))]),
+            jo([("id", js("logo")), ("filters", ja([jo([("kind", js("source_mask")), ("mask_source", js("matte")), ("enabled", jn(false))])]))]),
+        ])),
+        ("scenes", ja([jo([("id", js("live")), ("items", ja([jo([("source", js("matte"))])])), ("square", jo([("items", ja([jo([("source", js("matte"))])]))]))])])),
+    ]))
+    apply_show(mut c, c.raw.clone())
+    assert props_source_uses(c.raw, "matte") == 3
+    // Removing the main-scene placement keeps matte alive for square.items and logo's source_mask.
+    let _ = update(mut c, .Ed(.DropSource("matte")))
+    assert look_up(c.raw, "sources@matte").is_object() && props_source_uses(c.raw, "matte") == 2 && sound_show(c, was)
+    // Direct deletion strips both square.items and logo's source_mask filter.
+    let _ = update(mut c, .PropsX(.DropSourceOnly("matte")))
+    assert look_up(c.raw, "sources@matte").is_null()
+    assert rows_of(look_up(c.raw, "scenes@live/square"), "items").is_empty()
+    assert effects_of(c, "logo").is_empty() && sound_show(c, was)
+    // NB1/NB2/NB3/NB4/NB5/NB8 quick checks.
+    let b = demo()
+    // NB2: hidden audio-only item becomes visible on in-scene = true.
+    b.raw = isocast.proto.setup_patch(b.raw, nest("scenes@live/items", ja([jo([("source", js("mic")), ("visible", jn(false))])])))
+    apply_show(mut b, b.raw.clone())
+    let _ = update(mut b, .Form(.Put { to: "propsx:in-scene/mic", value: jn(true) }))
+    assert isocast.proto.flag(props_item_at(b.raw, "live", "mic") ?? .Null, "visible", false)
+    // NB3: prog-audio off keeps browser control_audio on; control_audio off cleans source_audio & sidechain.
+    let _ = update(mut b, .Form(.Put { to: "propsx:src/lower/control_audio", value: jn(true) }))
+    let _ = update(mut b, .Form(.Put { to: "propsx:prog-audio/lower", value: jn(true) }))
+    let _ = update(mut b, .Form(.Put { to: "propsx:prog-audio/lower", value: jn(false) }))
+    assert !heard(b, "lower") && isocast.proto.flag(look_up(b.raw, "sources@lower"), "control_audio", false)
+    // NB8: clearing a Mixed corner radius keeps the array.
+    b.raw = isocast.proto.setup_patch(b.raw, nest("scenes@live/items@camera/style/radius", ja([jn(8u64), jn(16u64), jn(8u64), jn(16u64)])))
+    let _ = update(mut b, .Form(.Put { to: "propsx:item/radius/camera", value: .Null }))
+    assert isocast.proto.get(isocast.proto.get(props_item_at(b.raw, "live", "camera") ?? .Null, "style"), "radius").is_array()
+    // NB4: locked group refuses clip; group with locked child refuses ungroup & remove.
+    let _ = update(mut b, .PropsX(.Item { path: "camera", act: "group" }))
+    let _ = update(mut b, .Lock("group/camera"))
+    let _ = update(mut b, .PropsX(.Item { path: "group", act: "ungroup" }))
+    assert props_item_at(b.raw, "live", "group").is_some()
+    let _ = update(mut b, .Ed(.DropSource("group")))
+    assert props_item_at(b.raw, "live", "group").is_some()
+    let _ = update(mut b, .Lock("group"))
+    let _ = update(mut b, .PropsX(.Item { path: "group", act: "clip" }))
+    assert !props_is_clipped(props_item_at(b.raw, "live", "group") ?? .Null)
+    // NB5: pasting a group whose child source was deleted is refused.
+    b.propsx.clip = .Some(jo([("id", js("g")), ("rect", rect_of(0.0, 0.0, 10.0, 10.0)), ("children", ja([jo([("source", js("gone"))])]))]))
+    let _ = update(mut b, .PropsX(.Item { path: "", act: "paste" }))
+    assert b.note.contains("removed") && props_item_at(b.raw, "live", "g").is_none()
+    // NB1: stale estimate_capacity reply is ignored when recording.iso changed.
+    let l = live_model()
+    l.caps = ["estimate_capacity"]
+    let _ = update(mut l, .Form(.Put { to: "iso:logo", value: jn(true) }))
+    let rid = l.propsx.iso_req
+    l.raw = isocast.proto.setup_patch(l.raw, nest("recording/iso/sources", ja([])))
+    let _ = update(mut l, .Reply("{\"id\":$rid,\"result\":{\"admission\":{\"on\":true,\"as_is\":true}}}"))
+    assert !props_iso_on(l, "logo", look_up(l.raw, "sources@logo")) && l.note.contains("changed")
+}
+
+test "props r2b: apply_rev survives early setup_changed, raw_stale blocks idle snapshot, open_source and text fit" {
+    // 1. setup_changed(11) arrives before our own apply(10) -> 11 reply: queued snapshot + trailing edit survive.
+    let m = live_model()
+    m.caps = ["remote_pair_cancel"]
+    m.revision = 10
+    let old_items = rows_of(look_up(m.raw, "scenes@live"), "items")
+    let next_items = old_items.clone()
+    next_items.push(jo([("scene", js("brb")), ("rect", rect_of(0.0, 0.0, 320.0, 180.0))]))
+    m.raw = isocast.proto.setup_patch(m.raw, props_replace_items_patch(m, "live", old_items, next_items))
+    apply_show(mut m, m.raw.clone())
+    let c1 = update(mut m, .Mute("mic"))
+    assert call_of(c1, "apply") && m.propsx.apply_rev == .Some(10u64)
+    let id1 = m.pending[m.pending.len() - 1].id
+    let _ = update(mut m, .Visible("brb"))
+    let _ = update(mut m, .Mute("mic"))
+    assert m.edits.len() == 2 && m.edits[0].base_rev == .Some(10u64)
+    let ev = update(mut m, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"setup_changed\",\"revision\":11}}"))
+    assert m.revision == 11 && !m.propsx.raw_stale && m.edits.len() == 2 && call_of(ev, "get")
+    // A snapshot queued after setup_changed(11) while apply(10) is still in flight is also stamped 10.
+    let _ = update(mut m, .Visible("brb"))
+    assert m.edits.len() == 3 && m.edits[2].base_rev == .Some(10u64)
+    // A get reply arriving while editing(m) must not drop the queued snapshot edits.
+    let gid_mid = (m.pending.find { p => p.method == "get" } ?? Pending { id: 0, method: "" }).id
+    let _ = update(mut m, .Reply("{\"id\":$gid_mid,\"result\":{\"revision\":10,\"setup\":${m.raw.encode()}}}"))
+    assert m.edits.len() == 3
+    // Our apply(10) -> 11 reply advances base_rev to 11 and sends edit 2 without dropping edit 3 or 4.
+    let sent2 = update(mut m, .Reply("{\"id\":$id1,\"result\":{\"revision\":11}}"))
+    assert call_of(sent2, "apply") && isocast.proto.number(params_of(sent2, "apply"), "revision", 0) == 11
+    assert m.propsx.apply_rev == .Some(11u64) && m.edits.len() == 2 && m.edits[1].base_rev == .Some(11u64)
+    // If another client already pushed rev 12 before apply(11) -> 12? Test rev 13 before apply(11) -> 12: drop snapshot.
+    let id2 = (m.pending.find { p => p.method == "apply" } ?? Pending { id: 0, method: "" }).id
+    let _ = update(mut m, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"setup_changed\",\"revision\":13}}"))
+    let _ = update(mut m, .Reply("{\"id\":$id2,\"result\":{\"revision\":12}}"))
+    assert m.edits.is_empty() && m.note.contains("changed elsewhere")
+
+    // 2. Idle setup_changed(11) -> get window: raw_stale blocks a snapshot edit until get lands.
+    let w = live_model()
+    w.caps = ["remote_pair_cancel"]
+    w.revision = 10
+    w.raw = isocast.proto.setup_patch(w.raw, props_replace_items_patch(w, "live", old_items, next_items))
+    apply_show(mut w, w.raw.clone())
+    let snap_raw = w.raw.clone()
+    let wev = update(mut w, .Reply("{\"method\":\"event\",\"params\":{\"type\":\"setup_changed\",\"revision\":11}}"))
+    assert w.propsx.raw_stale && w.revision == 11 && call_of(wev, "get")
+    let wgid = (w.pending.find { p => p.method == "get" } ?? Pending { id: 0, method: "" }).id
+    let blocked = update(mut w, .Visible("brb"))
+    assert !call_of(blocked, "apply") && w.edits.is_empty() && w.note.contains("changed elsewhere")
+    assert isocast.proto.flag(props_item_at(w.raw, "live", "brb") ?? .Null, "visible", true)
+    let _ = update(mut w, .Reply("{\"id\":$wgid,\"result\":{\"revision\":11,\"setup\":${snap_raw.encode()}}}"))
+    assert !w.propsx.raw_stale
+    let allowed = update(mut w, .Visible("brb"))
+    assert call_of(allowed, "apply") && isocast.proto.number(params_of(allowed, "apply"), "revision", 0) == 11
+    // Reconnect clears apply_rev and raw_stale.
+    w.propsx.raw_stale = true
+    let dummy: Vec<Cmd> = []
+    props_hello(mut w, mut dummy)
+    assert w.propsx.apply_rev.is_none() && !w.propsx.raw_stale
+
+    // 3. open_source is cleared on colliding inspect, paste, group, and Linux display add.
+    let x = demo()
+    let xo = rows_of(look_up(x.raw, "scenes@live"), "items")
+    let xn = xo.clone()
+    xn.push(jo([("id", js("mic")), ("rect", rect_of(0.0, 0.0, 100.0, 100.0)), ("children", ja([]))]))
+    x.raw = isocast.proto.setup_patch(x.raw, props_replace_items_patch(x, "live", xo, xn))
+    apply_show(mut x, x.raw.clone())
+    let _ = update(mut x, .PropsX(.OpenSource("mic")))
+    assert x.ed.open == "mic" && x.propsx.open_source
+    let _ = update(mut x, .PropsX(.Item { path: "mic", act: "inspect" }))
+    assert x.ed.open == "mic" && !x.propsx.open_source
+    let _ = update(mut x, .PropsX(.OpenSource("mic")))
+    let _ = update(mut x, .PropsX(.Item { path: "camera", act: "duplicate" }))
+    assert !x.propsx.open_source && x.ed.open == x.source_sel
+    let _ = update(mut x, .PropsX(.OpenSource("mic")))
+    let _ = update(mut x, .PropsX(.Item { path: "camera", act: "group" }))
+    assert !x.propsx.open_source && x.ed.open == "group"
+    x.engine_os = "linux"
+    let _ = update(mut x, .PropsX(.OpenSource("mic")))
+    let _ = update(mut x, .Ed(.Kind("display")))
+    let _ = update(mut x, .Form(.Typed { to: "propsx:add-name", text: "Extra Screen" }))
+    let _ = update(mut x, .Ed(.Add { label: "Extra Screen", fields: jo([("display", js("d2"))]) }))
+    assert !x.propsx.open_source && x.ed.open == x.source_sel
+
+    // 4. props_drop refreshes m.sources when a collapsed anonymous group shifts index.
+    let g = demo()
+    let go = rows_of(look_up(g.raw, "scenes@live"), "items")
+    let gn: Vec<std.json.Value> = [
+        jo([("content", jo([("kind", js("text")), ("text", js("A"))])), ("rect", rect_of(0.0, 0.0, 100.0, 40.0))]),
+        jo([("rect", rect_of(0.0, 0.0, 200.0, 200.0)), ("children", ja([jo([("source", js("camera"))])]))]),
+    ]
+    g.raw = isocast.proto.setup_patch(g.raw, props_replace_items_patch(g, "live", go, gn))
+    apply_show(mut g, g.raw.clone())
+    g.propsx.collapsed = ["#1"]
+    list_sources(mut g)
+    assert g.find_source("#1/camera").is_none()
+    let _ = update(mut g, .Ed(.DropSource("#0")))
+    assert g.propsx.collapsed == ["#0"] && g.find_source("#0/camera").is_none()
+
+    // 5. Newly added text source gets fit = "contain" so short text is not stretched.
+    let t = demo()
+    let _ = update(mut t, .Ed(.Kind("text")))
+    let _ = update(mut t, .Form(.Typed { to: "add:text", text: "Hi" }))
+    let _ = update(mut t, .Ed(.Typed))
+    assert isocast.proto.text(props_item_at(t.raw, "live", "text") ?? .Null, "fit", "") == "contain"
+}

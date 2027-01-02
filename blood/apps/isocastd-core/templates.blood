@@ -1,79 +1,595 @@
 namespace isocastd_core
 
+priv fn template_scene_rows(doc: std.json.Value) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    for sc in isocast.proto.items(isocast.proto.get(doc, "scenes")) {
+        let id = isocast.proto.text(sc, "id", "")
+        let name = isocast.proto.text(sc, "name", id)
+        let items: Vec<str> = []
+        for it in isocast.proto.items(isocast.proto.get(sc, "items")) {
+            let iid = isocast.proto.text(it, "id", isocast.proto.text(it, "source", isocast.proto.text(it, "scene", "")))
+            if !iid.is_empty() { items.push(iid) }
+        }
+        let obj = std.json.object()
+        obj.push("id", isocast.proto.string(id))
+        obj.push("name", isocast.proto.string(name))
+        if !items.is_empty() { obj.push("items", isocast.proto.value(items)) }
+        rows.push(obj.finish())
+    }
+    rows
+}
+
+priv fn template_source_rows(doc: std.json.Value, existing_ids: [str]) -> Vec<std.json.Value> {
+    let rows: Vec<std.json.Value> = []
+    for src in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+        let id = isocast.proto.text(src, "id", "")
+        let kind = isocast.proto.text(src, "kind", "")
+        let what = isocast.proto.text(src, "device", isocast.proto.text(src, "text", isocast.proto.text(src, "url", kind)))
+        let obj = std.json.object()
+        obj.push("id", isocast.proto.string(id))
+        obj.push("kind", isocast.proto.string(kind))
+        obj.push("what", isocast.proto.string(what))
+        if (existing_ids.any { e => e == id }) { obj.push("existing", isocast.proto.value(true)) }
+        rows.push(obj.finish())
+    }
+    rows
+}
+
+priv fn rename_filter_refs(filters: std.json.Value, src_map: std.BTreeMap<str, str>, sc_map: std.BTreeMap<str, str>) -> std.json.Value {
+    if !filters.is_array() { return filters.clone() }
+    let out: Vec<std.json.Value> = []
+    for row in isocast.proto.items(filters) {
+        let cur = row.clone()
+        let ms = isocast.proto.text(cur, "mask_source", "")
+        if !ms.is_empty() && src_map.get_cloned(ms) is .Some(mapped) {
+            cur = assigned(cur, "mask_source", isocast.proto.string(mapped))
+        }
+        let msc = isocast.proto.text(cur, "mask_scene", "")
+        if !msc.is_empty() && sc_map.get_cloned(msc) is .Some(mapped) {
+            cur = assigned(cur, "mask_scene", isocast.proto.string(mapped))
+        }
+        let side = isocast.proto.text(cur, "sidechain_source", "")
+        if !side.is_empty() && src_map.get_cloned(side) is .Some(mapped) {
+            cur = assigned(cur, "sidechain_source", isocast.proto.string(mapped))
+        }
+        out.push(cur)
+    }
+    isocast.proto.array(out)
+}
+
+priv fn rename_item_refs(items: std.json.Value, src_map: std.BTreeMap<str, str>, sc_map: std.BTreeMap<str, str>) -> std.json.Value {
+    if !items.is_array() { return items.clone() }
+    let out: Vec<std.json.Value> = []
+    for row in isocast.proto.items(items) {
+        let cur = row.clone()
+        let sid = isocast.proto.text(cur, "source", "")
+        if !sid.is_empty() && src_map.get_cloned(sid) is .Some(mapped) {
+            cur = assigned(cur, "source", isocast.proto.string(mapped))
+        }
+        let scid = isocast.proto.text(cur, "scene", "")
+        if !scid.is_empty() && sc_map.get_cloned(scid) is .Some(mapped) {
+            cur = assigned(cur, "scene", isocast.proto.string(mapped))
+        }
+        let content = isocast.proto.get(cur, "content")
+        if content.is_object() {
+            let next_c = content.clone()
+            let csid = isocast.proto.text(next_c, "source", "")
+            if !csid.is_empty() && src_map.get_cloned(csid) is .Some(mapped) {
+                next_c = assigned(next_c, "source", isocast.proto.string(mapped))
+            }
+            let cscid = isocast.proto.text(next_c, "scene", "")
+            if !cscid.is_empty() && sc_map.get_cloned(cscid) is .Some(mapped) {
+                next_c = assigned(next_c, "scene", isocast.proto.string(mapped))
+            }
+            cur = assigned(cur, "content", next_c)
+        }
+        let flt = isocast.proto.get(cur, "filters")
+        if flt.is_array() {
+            cur = assigned(cur, "filters", rename_filter_refs(flt, src_map, sc_map))
+        }
+        let kids = isocast.proto.get(cur, "children")
+        if kids.is_array() {
+            cur = assigned(cur, "children", rename_item_refs(kids, src_map, sc_map))
+        }
+        out.push(cur)
+    }
+    isocast.proto.array(out)
+}
+
+priv fn unique_merge_id(base: str, taken: [str]) -> str {
+    if !(taken.any { t => t == base }) { return base.clone() }
+    let n = 2u64
+    loop {
+        let cand = "$base-$n"
+        if !(taken.any { t => t == cand }) { break cand }
+        n += 1
+    }
+}
+
+/// Merge template scenes and sources into `live` without replacing or editing
+/// existing scenes or sources; colliding ids get `-2`, `-3`, ... suffixes.
+priv fn merge_template_doc(live: std.json.Value, tpl: std.json.Value)
+    -> (std.json.Value, Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) {
+    let sources = isocast.proto.items(isocast.proto.get(live, "sources"))
+    let live_src_len = sources.len()
+    let scenes = isocast.proto.items(isocast.proto.get(live, "scenes"))
+    let taken_src: Vec<str> = [isocast.proto.text(r, "id", "") for r in sources]
+    let taken_sc: Vec<str> = [isocast.proto.text(r, "id", "") for r in scenes]
+    let src_map = std.BTreeMap.new<str, str>()
+    let sc_map = std.BTreeMap.new<str, str>()
+    let renamed: Vec<std.json.Value> = []
+    let tpl_sources: Vec<std.json.Value> = []
+    for row in isocast.proto.items(isocast.proto.get(tpl, "sources")) {
+        let orig = isocast.proto.text(row, "id", "")
+        if orig.is_empty() { continue }
+        let id = unique_merge_id(orig, taken_src.view_of())
+        taken_src.push(id.clone())
+        let _ = src_map.insert(orig.clone(), id.clone())
+        let next = if id != orig {
+            let label = isocast.proto.text(row, "name", id)
+            renamed.push(isocast.proto.object([
+                ("what", isocast.proto.string("source")),
+                ("from", isocast.proto.string(orig)),
+                ("to", isocast.proto.string(id)),
+                ("name", isocast.proto.string(label)),
+            ]))
+            assigned(row, "id", isocast.proto.string(id))
+        } else { row.clone() }
+        sources.push(next.clone())
+        let kind = isocast.proto.text(next, "kind", "")
+        let what = isocast.proto.text(next, "device", isocast.proto.text(next, "text", kind))
+        tpl_sources.push(isocast.proto.object([
+            ("id", isocast.proto.string(id)),
+            ("kind", isocast.proto.string(kind)),
+            ("what", isocast.proto.string(what)),
+        ]))
+    }
+    let tpl_scene_rows: Vec<std.json.Value> = []
+    for row in isocast.proto.items(isocast.proto.get(tpl, "scenes")) {
+        let orig = isocast.proto.text(row, "id", "")
+        if orig.is_empty() { continue }
+        let id = unique_merge_id(orig, taken_sc.view_of())
+        taken_sc.push(id.clone())
+        let _ = sc_map.insert(orig.clone(), id.clone())
+        if id != orig {
+            let label = isocast.proto.text(row, "name", id)
+            renamed.push(isocast.proto.object([
+                ("what", isocast.proto.string("scene")),
+                ("from", isocast.proto.string(orig)),
+                ("to", isocast.proto.string(id)),
+                ("name", isocast.proto.string(label)),
+            ]))
+        }
+    }
+    // Rewrite filter references on newly appended template sources once both id maps are complete.
+    for si in live_src_len..sources.len() {
+        let cur = sources[si].clone()
+        let flt = isocast.proto.get(cur, "filters")
+        if flt.is_array() { cur = assigned(cur, "filters", rename_filter_refs(flt, src_map, sc_map)) }
+        let aflt = isocast.proto.get(cur, "audio_filters")
+        if aflt.is_array() { cur = assigned(cur, "audio_filters", rename_filter_refs(aflt, src_map, sc_map)) }
+        sources[si] = cur
+    }
+    for row in isocast.proto.items(isocast.proto.get(tpl, "scenes")) {
+        let orig = isocast.proto.text(row, "id", "")
+        if orig.is_empty() { continue }
+        let id = sc_map.get_cloned(orig) ?? orig.clone()
+        let next = assigned(row, "id", isocast.proto.string(id))
+        next = assigned(next, "items", rename_item_refs(isocast.proto.get(next, "items"), src_map, sc_map))
+        let sflt = isocast.proto.get(next, "filters")
+        if sflt.is_array() { next = assigned(next, "filters", rename_filter_refs(sflt, src_map, sc_map)) }
+        let vert = isocast.proto.get(next, "vertical")
+        if vert.is_object() {
+            next = assigned(next, "vertical", assigned(vert, "items", rename_item_refs(isocast.proto.get(vert, "items"), src_map, sc_map)))
+        }
+        if isocast.proto.get(next, "canvases") is .Object { keys, values } {
+            let mapped_c = std.json.object()
+            for ci in 0..keys.len() {
+                let lay = values.get(ci)
+                let next_lay = if lay.is_object() {
+                    assigned(lay, "items", rename_item_refs(isocast.proto.get(lay, "items"), src_map, sc_map))
+                } else { lay.clone() }
+                mapped_c.push(keys.get(ci), next_lay)
+            }
+            next = assigned(next, "canvases", mapped_c.finish())
+        }
+        scenes.push(next.clone())
+        let items_ids: Vec<str> = []
+        for it in isocast.proto.items(isocast.proto.get(next, "items")) {
+            let iid = isocast.proto.text(it, "id", isocast.proto.text(it, "source", isocast.proto.text(it, "scene", "")))
+            if !iid.is_empty() { items_ids.push(iid) }
+        }
+        let sc_obj = std.json.object()
+        sc_obj.push("id", isocast.proto.string(id))
+        sc_obj.push("name", isocast.proto.string(isocast.proto.text(next, "name", id)))
+        if !items_ids.is_empty() { sc_obj.push("items", isocast.proto.value(items_ids)) }
+        tpl_scene_rows.push(sc_obj.finish())
+    }
+    let merged = assigned(assigned(live, "sources", isocast.proto.array(sources)), "scenes", isocast.proto.array(scenes))
+    (merged, tpl_scene_rows, tpl_sources, renamed)
+}
+
+priv fn scale_rect_about_center(rect: std.json.Value, old_w: f64, old_h: f64, new_w: f64, new_h: f64) -> std.json.Value {
+    if !rect.is_object() || old_w <= 0.0 || old_h <= 0.0 { return rect.clone() }
+    let sx = new_w / old_w
+    let sy = new_h / old_h
+    let scale = std.num.min(sx, sy)
+    let ox = (new_w - old_w * scale) * 0.5
+    let oy = (new_h - old_h * scale) * 0.5
+    let x = isocast.proto.get(rect, "x").as_f64() ?? 0.0
+    let y = isocast.proto.get(rect, "y").as_f64() ?? 0.0
+    let w = isocast.proto.get(rect, "width").as_f64() ?? old_w
+    let h = isocast.proto.get(rect, "height").as_f64() ?? old_h
+    let nx = (x * scale + ox).round().to_i64()
+    let ny = (y * scale + oy).round().to_i64()
+    let nw = std.num.max(1u64, (w * scale).round().to_u64())
+    let nh = std.num.max(1u64, (h * scale).round().to_u64())
+    isocast.proto.object([
+        ("x", std.json.Value.from_i64(nx)),
+        ("y", std.json.Value.from_i64(ny)),
+        ("width", isocast.proto.value(nw)),
+        ("height", isocast.proto.value(nh)),
+    ])
+}
+
+priv fn scale_items_canvas(items: std.json.Value, old_w: f64, old_h: f64, new_w: f64, new_h: f64) -> std.json.Value {
+    if !items.is_array() { return items.clone() }
+    let out: Vec<std.json.Value> = []
+    for row in isocast.proto.items(items) {
+        let cur = row.clone()
+        let rect = isocast.proto.get(cur, "rect")
+        if rect.is_object() {
+            cur = assigned(cur, "rect", scale_rect_about_center(rect, old_w, old_h, new_w, new_h))
+        }
+        let kids = isocast.proto.get(cur, "children")
+        if kids.is_array() {
+            cur = assigned(cur, "children", scale_items_canvas(kids, old_w, old_h, new_w, new_h))
+        }
+        out.push(cur)
+    }
+    isocast.proto.array(out)
+}
+
+priv fn count_scene_items(items: std.json.Value) -> u64 {
+    if !items.is_array() { return 0 }
+    let n = 0u64
+    for row in isocast.proto.items(items) {
+        n += 1 + count_scene_items(isocast.proto.get(row, "children"))
+    }
+    n
+}
+
+priv fn handle_import_obs(s: Server, caller: isocast.proto.Caller, p: std.json.Value) -> std.json.Value
+    needs { Host, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let col = isocast.proto.text(p, "collection", "").trim()
+    if col.is_empty() { fail isocast.proto.invalid("collection: provide an OBS collection path or name") }
+    let prof = isocast.proto.text(p, "profile", "").trim()
+    let has_w = !isocast.proto.get(p, "width").is_null()
+    let has_h = !isocast.proto.get(p, "height").is_null()
+    if has_w != has_h { fail isocast.proto.invalid("width: give the canvas width and height together, above 0") }
+    let want_w = if has_w { isocast.proto.dimension(p, "width", 0) } else { 0u32 }
+    let want_h = if has_h { isocast.proto.dimension(p, "height", 0) } else { 0u32 }
+    if has_w && (want_w == 0 || want_h == 0 || want_w > 8192 || want_h > 8192) {
+        fail isocast.proto.invalid("width: give the canvas width and height together, above 0")
+    }
+    let has_fps = !isocast.proto.get(p, "fps").is_null()
+    let want_fps = if has_fps { isocast.proto.dimension(p, "fps", 0) } else { 0u32 }
+    if has_fps && (want_fps == 0 || want_fps > 240) {
+        fail isocast.proto.invalid("fps: fps must be between 1 and 240")
+    }
+    let report = obs_import_for(s, caller, col, prof, false)?
+    let doc = isocast.proto.parse_json(report.setup_json) ?? fail isocast.proto.invalid("collection: invalid setup")
+    if !(caller is .LocalPerson { .. }) {
+        let _ = restore_redacted_value(.Null, doc, "import_obs", "")?
+    }
+    if !isocast.proto.get(isocast.proto.get(doc, "stream"), "service").is_str() {
+        doc = assigned(doc, "stream", .Null)
+    }
+    let canvas = isocast.proto.get(doc, "canvas")
+    let old_w = isocast.proto.dimension(canvas, "width", 1920)
+    let old_h = isocast.proto.dimension(canvas, "height", 1080)
+    if has_w && (want_w != old_w || want_h != old_h) {
+        let scaled_scenes: Vec<std.json.Value> = []
+        for sc in isocast.proto.items(isocast.proto.get(doc, "scenes")) {
+            let scaled = assigned(sc, "items", scale_items_canvas(isocast.proto.get(sc, "items"), old_w.to_f64(), old_h.to_f64(), want_w.to_f64(), want_h.to_f64()))
+            scaled_scenes.push(scaled)
+        }
+        doc = assigned(doc, "scenes", isocast.proto.array(scaled_scenes))
+        canvas = isocast.proto.merge_patch(canvas, isocast.proto.object([
+            ("width", isocast.proto.value(want_w)),
+            ("height", isocast.proto.value(want_h)),
+        ]))
+        doc = assigned(doc, "canvas", canvas)
+    }
+    if has_fps {
+        canvas = isocast.proto.merge_patch(isocast.proto.get(doc, "canvas"), isocast.proto.object([("fps", isocast.proto.value(want_fps))]))
+        doc = assigned(doc, "canvas", canvas)
+    }
+    // Fill recording defaults when importing a bare collection with no profile.
+    let rec = isocast.proto.get(doc, "recording")
+    let container = isocast.proto.text(rec, "container", "mov")
+    let folder = isocast.proto.text(rec, "folder", s.ctl.setup.recording.folder)
+    if folder.is_empty() {
+        folder = if s.cfg.os == "macos" { "${s.cfg.home}/Movies/Isocast" } else { "${s.cfg.home}/Videos/Isocast" }
+    }
+    let enc = isocast.proto.object([("codec", isocast.proto.string("h264")), ("container", isocast.proto.string(if container == "mp4" || container == "mkv" { container } else { "mov" }))])
+    let prog = isocast.proto.merge_patch(isocast.proto.object([("enabled", isocast.proto.value(true)), ("encoder", enc)]), isocast.proto.get(rec, "program"))
+    doc = assigned(doc, "recording", isocast.proto.merge_patch(assigned(rec, "container", .Null), isocast.proto.object([("folder", isocast.proto.string(folder)), ("program", prog)])))
+
+    let notes: Vec<str> = []
+    for warning in report.warnings { notes.push(scrub(s, warning.message)) }
+    let unsupported: Vec<std.json.Value> = []
+    for item in report.skipped {
+        unsupported.push(isocast.proto.object([
+            ("kind", isocast.proto.string(item.obs_type)),
+            ("obs", isocast.proto.string(item.id)),
+            ("reason", isocast.proto.string(scrub(s, item.reason))),
+        ]))
+    }
+    let problems: Vec<std.json.Value> = []
+    if (try isocast.proto.from_setup(doc)) is .Ok(parsed) {
+        for prob in isocast.proto.validate(parsed) {
+            problems.push(isocast.proto.object([
+                ("path", isocast.proto.string(prob.path)),
+                ("message", isocast.proto.string(prob.message)),
+            ]))
+        }
+    }
+    let total_items = 0u64
+    for sc in isocast.proto.items(isocast.proto.get(doc, "scenes")) {
+        total_items += count_scene_items(isocast.proto.get(sc, "items"))
+    }
+    let counts = isocast.proto.object([
+        ("scenes", isocast.proto.value(report.scenes_imported)),
+        ("sources", isocast.proto.value(report.sources_imported)),
+        ("items", isocast.proto.value(total_items)),
+    ])
+    let out = std.json.object()
+    out.push("setup", doc)
+    out.push("collection", isocast.proto.string(report.name))
+    if !prof.is_empty() { out.push("profile", isocast.proto.string(prof)) }
+    out.push("counts", counts)
+    out.push("unsupported", isocast.proto.array(unsupported))
+    out.push("notes", isocast.proto.value(notes))
+    out.push("problems", isocast.proto.array(problems))
+    out.finish()
+}
+
 // Plans consume caller-provided data. They neither probe devices nor start
 // capture; installation follows the same validation as a normal edit.
-priv fn prepare_setup(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, method: str, p: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+priv fn prepare_setup(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller, method: str, p: std.json.Value) -> std.json.Value
+    needs { Host, secrets.Secrets, mediaio.Storage, std.sys.Fs } fails { isocast.proto.RpcError } {
     if method == "template_list" {
         let rows: Vec<std.json.Value> = []
         for t in isocast.templates.list() {
-            rows.push(isocast.proto.object([("id", isocast.proto.string(t.id)), ("name", isocast.proto.string(t.name)), ("summary", isocast.proto.string(t.summary)),
-                ("options_schema", isocast.proto.value(t.options_schema)), ("outputs_summary", isocast.proto.string(t.outputs_summary))]))
+            let built_scenes: Vec<std.json.Value> = []
+            if (try isocast.templates.build(t.id, isocast.templates.Options {})) is .Ok(sample) {
+                for sc in sample.scenes {
+                    built_scenes.push(isocast.proto.object([
+                        ("id", isocast.proto.string(sc.id)),
+                        ("name", isocast.proto.string(sc.name)),
+                    ]))
+                }
+            }
+            let opts_arr: Vec<std.json.Value> = [isocast.proto.object([
+                ("name", isocast.proto.string(o)),
+                ("description", isocast.proto.string(o)),
+            ]) for o in t.options_schema]
+            rows.push(isocast.proto.object([
+                ("id", isocast.proto.string(t.id)),
+                ("name", isocast.proto.string(t.name)),
+                ("description", isocast.proto.string(t.summary)),
+                ("summary", isocast.proto.string(t.summary)),
+                ("scenes", isocast.proto.array(built_scenes)),
+                ("options", isocast.proto.array(opts_arr)),
+                ("options_schema", isocast.proto.value(t.options_schema)),
+                ("outputs_summary", isocast.proto.string(t.outputs_summary)),
+            ]))
         }
         return isocast.proto.object([("templates", isocast.proto.array(rows))])
     }
     let restricted = !(caller is .LocalPerson { .. })
     if restricted {
-        let param_name = if method == "import_obs" { "collection" } else { "options" }
-        let _ = restore_redacted_value(.Null, isocast.proto.get(p, param_name), param_name, "")?
-    }
-    let dry = isocast.proto.flag(p, "dry_run", method == "import_obs")
-    let notes: Vec<str> = []
-    let doc = std.json.Value.Null
-    if method == "import_obs" {
-        let collection = isocast.proto.get(p, "collection")
-        if !collection.is_object() && !collection.is_str() { fail isocast.proto.invalid("collection: provide OBS collection JSON") }
-        let json = collection.as_str() ?? collection.encode()
-        let report = isocast.obs.import_collection(std.bytes.of_str(json), isocast.obs.Options {}) catch {
-            err => fail isocast.proto.invalid("collection: $err"),
+        if method == "import_obs" {
+            let _ = restore_redacted_value(.Null, isocast.proto.get(p, "collection"), "collection", "")?
+            let _ = restore_redacted_value(.Null, isocast.proto.get(p, "profile"), "profile", "")?
+        } else {
+            let _ = restore_redacted_value(.Null, isocast.proto.get(p, "options"), "options", "")?
+            let _ = restore_redacted_value(.Null, isocast.proto.get(p, "name"), "name", "")?
         }
-        doc = std.json.Value.parse(report.setup_json) ?? fail isocast.proto.invalid("collection: invalid setup")
-        for warning in report.warnings { notes.push(scrub(s, warning.message)) }
-        for item in report.skipped { notes.push(scrub(s, "${item.id}: ${item.reason}")) }
-    } else {
-        let opt = isocast.proto.get(p, "options")
-        let opts = isocast.templates.Options { recording_folder: isocast.proto.text(opt, "recording_folder", s.ctl.setup.recording.folder),
-            include_vertical: isocast.proto.flag(opt, "include_vertical", false), include_chat: isocast.proto.flag(opt, "include_chat", false),
-            include_countdown: isocast.proto.flag(opt, "include_countdown", false), countdown_minutes: isocast.proto.dimension(opt, "countdown_minutes", 0),
-            title: isocast.proto.text(opt, "title", ""), handle: isocast.proto.text(opt, "handle", ""), accent: isocast.proto.text(opt, "accent", "#121212"),
-            width: isocast.proto.dimension(opt, "width", 0), height: isocast.proto.dimension(opt, "height", 0), screen: isocast.proto.text(opt, "screen", "main"),
-            upload_kbps: isocast.proto.number(opt, "upload_kbps", 0), camera: isocast.proto.text(opt, "camera", ""), microphone: isocast.proto.text(opt, "microphone", ""),
-            chat: isocast.proto.text(opt, "chat", ""), music: isocast.proto.text(opt, "music", ""), video: isocast.proto.text(opt, "video", ""),
-            browser_url: isocast.proto.text(opt, "browser_url", ""), gaming_120: isocast.proto.flag(opt, "gaming_120", false), venue_60: isocast.proto.flag(opt, "venue_60", false),
-            whip: isocast.proto.flag(opt, "whip", false) }
-        let built = isocast.templates.build(isocast.proto.text(p, "template", ""), opts) catch { err => fail isocast.proto.invalid(scrub(s, err.message)) }
-        doc = std.json.Value.parse(built.setup_json) ?? fail isocast.proto.invalid("template: invalid setup")
-        notes = built.notes.clone()
     }
+    if method == "import_obs" {
+        return handle_import_obs(s, caller, p)?
+    }
+    // template_apply
+    let template_id = isocast.proto.text(p, "template", "")
+    let target = isocast.proto.text(p, "target", "new_collection")
+    if target != "new_collection" && target != "merge" {
+        fail isocast.proto.invalid("target: expected new_collection or merge")
+    }
+    let dry = isocast.proto.flag(p, "dry_run", false)
+    let opt = isocast.proto.get(p, "options")
+    let has_name = !isocast.proto.get(p, "name").is_null()
+    let has_switch = !isocast.proto.get(p, "switch").is_null()
+    let has_w = !isocast.proto.get(opt, "width").is_null()
+    let has_h = !isocast.proto.get(opt, "height").is_null()
+    if target == "merge" {
+        if has_name { fail isocast.proto.invalid("name: only for a new collection; merge adds to the current one as it is") }
+        if has_switch { fail isocast.proto.invalid("switch: only for a new collection; merge adds to the current one as it is") }
+        if has_w { fail isocast.proto.invalid("options.width: only for a new collection; merge adds to the current one as it is") }
+        if has_h { fail isocast.proto.invalid("options.height: only for a new collection; merge adds to the current one as it is") }
+    }
+    if has_w != has_h { fail isocast.proto.invalid("options.width: give the width and height together") }
+    let w = if has_w { isocast.proto.dimension(opt, "width", 0) } else { s.ctl.setup.canvas.width }
+    let h = if has_h { isocast.proto.dimension(opt, "height", 0) } else { s.ctl.setup.canvas.height }
+    if has_w && (w < 16 || w > 8192 || w % 2 != 0 || h < 16 || h > 8192 || h % 2 != 0) {
+        fail isocast.proto.invalid("options.width: width and height must be even numbers from 16 to 8192")
+    }
+    let music_raw = isocast.proto.text(opt, "music", "").trim()
+    if caller is .LocalPerson { .. } && !music_raw.is_empty() {
+        let mpath = expand_home_path(s, music_raw)
+        let ok = (try std.sys.Fs.stat(mpath)) is .Ok(st) && st.kind is .File
+        if !ok { fail isocast.proto.invalid("options.music: there is no file \"$music_raw\"") }
+    }
+    let opts = isocast.templates.Options {
+        recording_folder: isocast.proto.text(opt, "recording_folder", s.ctl.setup.recording.folder),
+        include_vertical: isocast.proto.flag(opt, "include_vertical", false),
+        include_chat: isocast.proto.flag(opt, "include_chat", false),
+        include_countdown: isocast.proto.flag(opt, "include_countdown", false),
+        countdown_minutes: isocast.proto.dimension(opt, "countdown_minutes", 0),
+        title: isocast.proto.text(opt, "title", ""),
+        handle: isocast.proto.text(opt, "handle", ""),
+        accent: isocast.proto.text(opt, "accent", "#121212"),
+        width: w, height: h,
+        screen: isocast.proto.text(opt, "screen", "main"),
+        upload_kbps: isocast.proto.number(opt, "upload_kbps", 0),
+        camera: isocast.proto.text(opt, "camera", ""),
+        microphone: isocast.proto.text(opt, "microphone", ""),
+        chat: isocast.proto.text(opt, "chat", ""),
+        music: music_raw.clone(),
+        video: isocast.proto.text(opt, "video", ""),
+        browser_url: isocast.proto.text(opt, "browser_url", ""),
+        gaming_120: isocast.proto.flag(opt, "gaming_120", false),
+        venue_60: isocast.proto.flag(opt, "venue_60", false),
+        whip: isocast.proto.flag(opt, "whip", false),
+    }
+    let built = isocast.templates.build(template_id, opts) catch { err => fail isocast.proto.invalid(scrub(s, err.message)) }
+    let doc = std.json.Value.parse(built.setup_json) ?? fail isocast.proto.invalid("template: invalid setup")
     if restricted {
         let _ = restore_redacted_value(.Null, doc, method, "")?
     }
-    if isocast.proto.text(p, "mode", "replace") != "replace" { fail isocast.proto.invalid("mode: only replace is supported") }
-    if !dry {
-        if isocast.proto.get(p, "revision").is_null() { fail isocast.proto.invalid("revision: provide the current setup revision to replace it") }
-        if s.cfg.os == "macos" && caller is .LocalPerson { .. } {
-            // The wizard imports only a collection. Its OBS report has no recording folder or encoder.
-            if method == "import_obs" { doc = assigned(doc, "recording", isocast.proto.get(part(s.ctl.setup.raw, true), "recording")) }
-        }
-        if caller is .LocalPerson { .. } { doc = local_clips(.Null, doc, s.cfg, s.book.roots.get()) }
-        check_sources(mut s, caller, doc, false)?
-        let applied = isocast.control.apply_document(mut s.ctl, mut out, caller, doc, false)?
-        for note in isocast.proto.strings(isocast.proto.get(applied, "notes")) { notes.push(note.clone()) }
-        if isocast.proto.get(doc, "hotkeys").is_null() && !isocast.proto.get(s.ctl.setup.raw, "hotkeys").is_null() {
-            doc = assigned(doc, "hotkeys", isocast.proto.get(s.ctl.setup.raw, "hotkeys"))
-        }
+    let notes = built.notes.clone()
+    let canvas_w = isocast.proto.dimension(isocast.proto.get(doc, "canvas"), "width", w)
+    let canvas_h = isocast.proto.dimension(isocast.proto.get(doc, "canvas"), "height", h)
+    let no_stream = isocast.proto.get(s.ctl.setup.raw, "stream").is_null()
+    if no_stream {
+        notes.push("Nowhere to stream to yet: a local person can add a destination with `isocast stream destination add twitch`, then set its key with `isocast stream key set`.")
     }
-    isocast.proto.object([("setup", doc), ("revision", isocast.proto.value(s.ctl.revision)), ("applied", isocast.proto.value(!dry)), ("notes", isocast.proto.value(notes))])
+
+    if target == "merge" {
+        let (merged, scene_rows, source_rows, renamed_rows) = merge_template_doc(s.ctl.setup.raw, doc)
+        if caller is .LocalPerson { .. } { merged = local_clips(s.ctl.setup.raw, merged, s.cfg, s.book.roots.get()) }
+        let issues: Vec<std.json.Value> = []
+        if (try isocast.proto.from_setup(merged)) is .Ok(parsed) {
+            for prob in isocast.proto.validate_edit(s.ctl.setup, parsed) {
+                issues.push(isocast.proto.object([("path", isocast.proto.string(prob.path)), ("message", isocast.proto.string(prob.message))]))
+            }
+        }
+        let rev_val = std.json.Value.Null
+        if !dry {
+            if caller is .LocalPerson { .. } {
+                check_stable_hotkeys(isocast.proto.get(s.ctl.setup.raw, "hotkeys"), isocast.proto.get(merged, "hotkeys"))?
+            }
+            check_sources(mut s, caller, merged, true)?
+            let checked = if caller is .LocalPerson { .. } { caller.clone() } else { target_caller(s, caller, merged)? }
+            let applied = isocast.control.apply_document(mut s.ctl, mut out, checked, merged, false)?
+            for note in isocast.proto.strings(isocast.proto.get(applied, "notes")) { notes.push(note.clone()) }
+            rev_val = isocast.proto.value(s.ctl.revision)
+        }
+        let resp = std.json.object()
+        resp.push("template", isocast.proto.string(built.id))
+        resp.push("target", isocast.proto.string("merge"))
+        resp.push("applied", isocast.proto.value(!dry))
+        resp.push("canvas", isocast.proto.object([("width", isocast.proto.value(canvas_w)), ("height", isocast.proto.value(canvas_h))]))
+        resp.push("scenes", isocast.proto.array(scene_rows))
+        resp.push("sources", isocast.proto.array(source_rows))
+        if !renamed_rows.is_empty() { resp.push("renamed", isocast.proto.array(renamed_rows)) }
+        resp.push("notes", isocast.proto.value(notes))
+        if !issues.is_empty() { resp.push("problems", isocast.proto.array(issues)) }
+        if !rev_val.is_null() { resp.push("revision", rev_val) }
+        if dry { resp.push("setup", merged) }
+        return resp.finish()
+    }
+
+    // Default target: "new_collection" -- creates a new collection in the library,
+    // leaving the current collection untouched unless `switch: true` (or no
+    // collection is in use yet).
+    let col_name = isocast.proto.text(p, "name", "").trim()
+    if col_name.is_empty() { col_name = if built.id == "stream-starter" { "Stream" } else { built.name.clone() } }
+    let in_use = !s.book.collection.is_empty()
+    let want_switch = isocast.proto.get(p, "switch").as_bool() ?? !in_use
+    let resolved_doc = if caller is .LocalPerson { .. } { local_clips(.Null, doc, s.cfg, s.book.roots.get()) } else { doc.clone() }
+    let col_doc = assigned(part(resolved_doc, false), "name", isocast.proto.string(col_name))
+    let scene_rows = template_scene_rows(col_doc)
+    let source_rows = template_source_rows(col_doc, [])
+
+    if dry {
+        let preview = join_parts(col_doc, part(s.ctl.setup.raw, true))
+        let issues: Vec<std.json.Value> = []
+        if (try isocast.proto.from_setup(preview)) is .Ok(parsed) {
+            for prob in isocast.proto.validate(parsed) {
+                issues.push(isocast.proto.object([("path", isocast.proto.string(prob.path)), ("message", isocast.proto.string(prob.message))]))
+            }
+        }
+        let resp = std.json.object()
+        resp.push("template", isocast.proto.string(built.id))
+        resp.push("target", isocast.proto.string("new_collection"))
+        resp.push("applied", isocast.proto.value(false))
+        resp.push("canvas", isocast.proto.object([("width", isocast.proto.value(canvas_w)), ("height", isocast.proto.value(canvas_h))]))
+        resp.push("scenes", isocast.proto.array(scene_rows))
+        resp.push("sources", isocast.proto.array(source_rows))
+        resp.push("notes", isocast.proto.value(notes))
+        if !issues.is_empty() { resp.push("problems", isocast.proto.array(issues)) }
+        resp.push("setup", preview)
+        return resp.finish()
+    }
+
+    let import_p = isocast.proto.object([
+        ("collection", col_doc),
+        ("name", isocast.proto.string(col_name)),
+        ("switch", isocast.proto.value(want_switch)),
+    ])
+    let imported = import_documents(mut s, mut out, caller, import_p, false)?
+    let col_id = isocast.proto.text(isocast.proto.get(imported, "collection"), "id", "")
+    for n in isocast.proto.strings(isocast.proto.get(imported, "notes")) { notes.push(n.clone()) }
+    if !want_switch && !col_id.is_empty() {
+        notes.push("The current collection is unchanged. Use the new one with `isocast collection switch $col_id` (method `library_switch`).")
+    }
+    let resp = std.json.object()
+    resp.push("template", isocast.proto.string(built.id))
+    resp.push("target", isocast.proto.string("new_collection"))
+    resp.push("applied", isocast.proto.value(true))
+    resp.push("canvas", isocast.proto.object([("width", isocast.proto.value(canvas_w)), ("height", isocast.proto.value(canvas_h))]))
+    resp.push("scenes", isocast.proto.array(scene_rows))
+    resp.push("sources", isocast.proto.array(source_rows))
+    resp.push("notes", isocast.proto.value(notes))
+    if !col_id.is_empty() { resp.push("collection", isocast.proto.string(col_id)) }
+    let rev = isocast.proto.get(imported, "revision")
+    if !rev.is_null() { resp.push("revision", rev) }
+    resp.finish()
+}
+
+test "merge_template_doc rewrites content, filter mask and extra canvas references on collision" {
+    let live = isocast.proto.parse_json(r##"{"sources":[{"id":"bg","kind":"color","color":"#000000"},{"id":"mask","kind":"color","color":"#ffffff"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}]}"##)?
+    let tpl = isocast.proto.parse_json(r##"{"sources":[{"id":"bg","kind":"color","color":"#111111","filters":[{"kind":"source_mask","mask_source":"mask","mask_scene":"main"}]},{"id":"mask","kind":"color","color":"#222222"}],"scenes":[{"id":"main","items":[{"content":{"source":"bg","scene":"main"},"filters":[{"kind":"source_mask","mask_source":"mask"}]}],"canvases":{"square":{"items":[{"source":"bg"}]}}}]}"##)?
+    let (merged, _, _, renamed) = merge_template_doc(live, tpl)
+    assert renamed.len() == 3
+    let srcs = isocast.proto.items(isocast.proto.get(merged, "sources"))
+    let bg2_flt = isocast.proto.items(isocast.proto.get(srcs[2], "filters"))[0]
+    assert isocast.proto.text(bg2_flt, "mask_source", "") == "mask-2"
+    assert isocast.proto.text(bg2_flt, "mask_scene", "") == "main-2"
+    let scs = isocast.proto.items(isocast.proto.get(merged, "scenes"))
+    let it0 = isocast.proto.items(isocast.proto.get(scs[1], "items"))[0]
+    assert isocast.proto.text(isocast.proto.get(it0, "content"), "source", "") == "bg-2"
+    assert isocast.proto.text(isocast.proto.get(it0, "content"), "scene", "") == "main-2"
+    assert isocast.proto.text(isocast.proto.items(isocast.proto.get(it0, "filters"))[0], "mask_source", "") == "mask-2"
+    let sq_it = isocast.proto.items(isocast.proto.get(isocast.proto.get(isocast.proto.get(scs[1], "canvases"), "square"), "items"))[0]
+    assert isocast.proto.text(sq_it, "source", "") == "bg-2"
 }
 
 test "restricted template_apply and import_obs refuse redacted placeholders" {
-    provide { std.sys.MemFs } {
+    provide { Host.Disabled, secrets.Secrets.Memory, mediaio.Sim, std.sys.MemFs } {
         let s = deferred_test_server(r#"{"canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bars","kind":"color"}],"scenes":[{"id":"main","items":[{"source":"bars"}]}]}"#)?
         defer s.key.wipe()
         let out = isocast.control.Outcome { reply: .Immediate("") }
         let remote = isocast.proto.Caller.RemotePeer { id: "peer", name: "Pad", can_apply: true }
         let bad_tpl = isocast.proto.parse_json(r#"{"template":"screen-plus-cam","dry_run":true,"options":{"title":"[private]"}}"#)?
         assert (try prepare_setup(mut s, mut out, remote, "template_apply", bad_tpl)) is .Err(e1) && e1.code == isocast.proto.NOT_PERMITTED
-        let bad_obs = isocast.proto.parse_json(r#"{"dry_run":true,"collection":{"name":"[private]","sources":[],"scene_order":[]}}"#)?
+        let bad_name = isocast.proto.parse_json(r#"{"template":"screen-plus-cam","dry_run":true,"name":"[private]"}"#)?
+        assert (try prepare_setup(mut s, mut out, remote, "template_apply", bad_name)) is .Err(en) && en.code == isocast.proto.NOT_PERMITTED
+        let bad_obs = isocast.proto.parse_json(r#"{"collection":"[private]"}"#)?
         assert (try prepare_setup(mut s, mut out, remote, "import_obs", bad_obs)) is .Err(e2) && e2.code == isocast.proto.NOT_PERMITTED
+        let bad_prof = isocast.proto.parse_json(r#"{"collection":"Main","profile":"[private]"}"#)?
+        assert (try prepare_setup(mut s, mut out, remote, "import_obs", bad_prof)) is .Err(e3) && e3.code == isocast.proto.NOT_PERMITTED
     }
 }
