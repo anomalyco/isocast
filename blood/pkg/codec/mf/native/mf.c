@@ -21,7 +21,7 @@ enum { AAC, AVC, HEVC, AV1, SESSIONS = 32, DEPTH = 128, PACKETS = 2048, PCM = 12
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 enum { MF_BANK = 0x4d46, PCM_BANK = 0x4d50, TICKS = 141120000, MAX_BYTES = 67108864 };
-enum { FIRST_CREDIT_MS = 5000, CREDIT_WAIT_MS = 2, CREDIT_STEP_US = 500 };
+enum { FIRST_CREDIT_MS = 5000, FIRST_OUTPUT_MS = 4000, STALL_GAP_MS = 1500, STALL_DEEP_SENT = 16, CREDIT_WAIT_MS = 2, CREDIT_STEP_US = 500, MAX_STALLED_HW = 16 };
 typedef struct {
     uint32_t codec, rate, channels, width, height, num, den, profile, level, keyint;
     uint32_t mode, kbps, peak, quality, speed, low_latency, bit_depth;
@@ -50,6 +50,10 @@ typedef struct {
     MFT_OUTPUT_STREAM_INFO stream;
     DWORD input, output;
     bool pinned, hw, force, header, started, drained, drain_seen, fault, draining, streaming, need_bitrate;
+    bool has_clsid, ever_live_output;
+    GUID clsid;
+    uint64_t first_send_us, last_send_us, stall_since_us, last_stall_check_us;
+    unsigned live_sent;
     HRESULT last_hr;
     uint32_t credits, have_output, samples, track;
     uint64_t epoch, units;
@@ -66,6 +70,53 @@ typedef struct {
 } Session;
 
 static char last_hw_reject[256];
+
+/* Process-lifetime list of hardware video MFTs that accepted input and
+ * produced no output before FIRST_OUTPUT_MS (or drained empty). Guarded by
+ * stall_lock so drain_discard() can call pump() without holding guard. */
+typedef struct {
+    uint32_t codec;
+    uint32_t bit_depth;
+    bool has_clsid;
+    GUID clsid;
+} StalledHw;
+static SRWLOCK stall_lock = SRWLOCK_INIT;
+static StalledHw stalled_hw[MAX_STALLED_HW];
+static unsigned stalled_hw_count;
+static LONG test_stall_cfg; /* (mode << 24) | (param & 0xffffff), 0 = off */
+
+static bool is_hw_stalled(uint32_t codec, uint32_t bit_depth, bool has_clsid, const GUID *clsid) {
+    bool hit = false;
+    AcquireSRWLockShared(&stall_lock);
+    for (unsigned i = 0; i < stalled_hw_count; ++i) {
+        if (stalled_hw[i].codec != codec || stalled_hw[i].bit_depth != bit_depth) continue;
+        if (stalled_hw[i].has_clsid != has_clsid) continue;
+        if (!has_clsid || IsEqualGUID(&stalled_hw[i].clsid, clsid)) { hit = true; break; }
+    }
+    ReleaseSRWLockShared(&stall_lock);
+    return hit;
+}
+
+static void mark_hw_stalled(uint32_t codec, uint32_t bit_depth, bool has_clsid, const GUID *clsid) {
+    AcquireSRWLockExclusive(&stall_lock);
+    for (unsigned i = 0; i < stalled_hw_count; ++i) {
+        if (stalled_hw[i].codec == codec && stalled_hw[i].bit_depth == bit_depth &&
+            stalled_hw[i].has_clsid == has_clsid &&
+            (!has_clsid || IsEqualGUID(&stalled_hw[i].clsid, clsid))) {
+            ReleaseSRWLockExclusive(&stall_lock);
+            return;
+        }
+    }
+    if (stalled_hw_count < MAX_STALLED_HW) {
+        stalled_hw[stalled_hw_count].codec = codec;
+        stalled_hw[stalled_hw_count].bit_depth = bit_depth;
+        stalled_hw[stalled_hw_count].has_clsid = has_clsid;
+        if (has_clsid) stalled_hw[stalled_hw_count].clsid = *clsid;
+        else memset(&stalled_hw[stalled_hw_count].clsid, 0, sizeof(GUID));
+        ++stalled_hw_count;
+    }
+    ReleaseSRWLockExclusive(&stall_lock);
+}
 
 static SRWLOCK guard = SRWLOCK_INIT;
 static SRWLOCK packet_lock = SRWLOCK_INIT;
@@ -715,6 +766,7 @@ static int configure(Session *s, IMFActivate *a, bool hw, bool begin_stream,
     IMFActivate_AddRef(a);
     s->activation = a;
     s->hw = hw;
+    s->has_clsid = hw && SUCCEEDED(IMFActivate_GetGUID(a, &MFT_TRANSFORM_CLSID_Attribute, &s->clsid));
     UINT32 async = 0, aware = 0;
     IMFAttributes *attr = NULL;
     if (SUCCEEDED(IMFTransform_GetAttributes(s->mft, &attr))) {
@@ -778,6 +830,14 @@ static int attach(Session *s, uint64_t id, int only_hw) {
         IMFActivate **items;
         UINT32 n = enumerate(s->cfg.codec, hw != 0, &items, &pinned);
         for (UINT32 j = 0; j < n; ++j) {
+            if (hw != 0 && !s->ever_live_output) {
+                GUID clsid = {0};
+                bool has_clsid = SUCCEEDED(IMFActivate_GetGUID(items[j], &MFT_TRANSFORM_CLSID_Attribute, &clsid));
+                if (is_hw_stalled(s->cfg.codec, s->cfg.bit_depth, has_clsid, &clsid)) {
+                    append_hw_reject(s, j, "stalled with no output", HRESULT_FROM_WIN32(WAIT_TIMEOUT));
+                    continue;
+                }
+            }
             bool prev_br = s->need_bitrate;
             bool retry_br = !prev_br && s->cfg.codec == HEVC &&
                             s->cfg.mode == eAVEncCommonRateControlMode_Quality;
@@ -972,6 +1032,8 @@ static bool collect(Session *s, IMFSample *sample) {
         if (ok) {
             ++s->units;
             ++s->received;
+            s->stall_since_us = s->last_stall_check_us = 0;
+            if (s->cfg.codec && m.track != 0) s->ever_live_output = true;
         }
 unlock:
         IMFMediaBuffer_Unlock(buf);
@@ -1008,6 +1070,7 @@ static int output_one(Session *s) {
                 SUCCEEDED(IMFTransform_SetOutputType(s->mft, s->output, mt, 0)) &&
                 SUCCEEDED(IMFTransform_GetOutputStreamInfo(s->mft, s->output, &s->stream))) {
                 s->header = false;
+                s->stall_since_us = s->last_stall_check_us = 0;
                 rc = 1;
             }
             IMFMediaType_Release(mt);
@@ -1020,6 +1083,82 @@ static int output_one(Session *s) {
     if (out.pSample && out.pSample != owned) IMFSample_Release(out.pSample);
     if (owned) IMFSample_Release(owned);
     return rc;
+}
+
+/* Isolated test hook (enabled only when ISOCAST_SOCKET is set by the host).
+ * Modes: 1=hw:N, 2=live:N, 3=slow:MS, 4=mid:K, 5=empty_drain. */
+static bool test_stall_holding(Session *s, bool *drop_credits, bool *fake_empty_drain) {
+    *drop_credits = false;
+    *fake_empty_drain = false;
+    uint32_t cfg = (uint32_t)InterlockedCompareExchange(&test_stall_cfg, 0, 0);
+    if (!cfg || !s->hw || !s->cfg.codec || !s->started) return false;
+    uint32_t mode = cfg >> 24;
+    uint32_t param = cfg & 0xffffffu;
+    if (mode == 1) {
+        uint32_t limit = param ? param : 1u;
+        if (s->sent >= limit) *drop_credits = true;
+        return true;
+    }
+    if (mode == 2) {
+        if (!s->live_sent) return false;
+        uint32_t limit = param ? param : 1u;
+        if (s->live_sent >= limit) *drop_credits = true;
+        return true;
+    }
+    if (mode == 3) {
+        if (s->received > 0 || !s->first_send_us) return false;
+        return now_us() - s->first_send_us < (uint64_t)param * 1000ULL;
+    }
+    if (mode == 4) {
+        uint32_t after = param ? param : 1u;
+        if (!s->ever_live_output || s->received < after) return false;
+        *drop_credits = true;
+        return true;
+    }
+    if (mode == 5) {
+        if (s->draining) *fake_empty_drain = true;
+        return true;
+    }
+    return false;
+}
+
+/* Detect a hardware video MFT that accepted input and never produced a first
+ * output packet. Never triggers on software MFTs, after any live output has
+ * been produced, or on D3D11 device removal. */
+static bool check_first_output_stall(Session *s, bool draining_now) {
+    if (!s->hw || !s->cfg.codec || !s->started || s->received > 0 || s->ever_live_output || s->fault)
+        return false;
+    if (gpu_lost(s)) return true;
+    if (is_hw_stalled(s->cfg.codec, s->cfg.bit_depth, s->has_clsid, &s->clsid)) {
+        s->fault = true;
+        s->last_hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+        return true;
+    }
+    uint64_t now = now_us();
+    uint64_t stamp = now ? now : 1;
+    uint64_t gap_us = (uint64_t)STALL_GAP_MS * 1000ULL;
+    /* Do not penalise a non-draining async MFT that is still requesting input
+     * (credits > 0) while buffering a few frames at low fps or while paused. */
+    bool deep_active = s->sent >= STALL_DEEP_SENT && s->last_send_us &&
+                       stamp >= s->last_send_us && stamp - s->last_send_us <= gap_us;
+    bool waiting = draining_now || s->draining || (s->events && !s->credits) || deep_active;
+    if (!waiting) {
+        s->stall_since_us = s->last_stall_check_us = 0;
+        return false;
+    }
+    /* Ignore a long gap between pump() calls (e.g. a sibling drain or brief
+     * OS/thread pause), matching BP_STALL_GAP_US with headroom for 1 fps. */
+    if (!s->stall_since_us || (s->last_stall_check_us && stamp > s->last_stall_check_us &&
+                               stamp - s->last_stall_check_us > gap_us)) {
+        s->stall_since_us = s->last_stall_check_us = stamp;
+        return false;
+    }
+    s->last_stall_check_us = stamp;
+    if (stamp - s->stall_since_us < (uint64_t)FIRST_OUTPUT_MS * 1000ULL) return false;
+    mark_hw_stalled(s->cfg.codec, s->cfg.bit_depth, s->has_clsid, &s->clsid);
+    s->fault = true;
+    s->last_hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+    return true;
 }
 
 static int pump(Session *s) {
@@ -1049,13 +1188,19 @@ static int pump(Session *s) {
                 }
                 if (type == METransformDrainComplete) s->drain_seen = true;
             }
-            while (s->have_output && s->count + 2 <= DEPTH && steps < 4 * DEPTH) {
-                --s->have_output;
-                ++steps;
-                progress = true;
-                if (output_one(s) < 0) goto broken;
+            bool drop_credits = false, fake_empty_drain = false;
+            bool holding = test_stall_holding(s, &drop_credits, &fake_empty_drain);
+            if (drop_credits) s->credits = 0;
+            if (fake_empty_drain) { s->drained = true; return 0; }
+            if (!holding) {
+                while (s->have_output && s->count + 2 <= DEPTH && steps < 4 * DEPTH) {
+                    --s->have_output;
+                    ++steps;
+                    progress = true;
+                    if (output_one(s) < 0) goto broken;
+                }
+                if (s->drain_seen && !s->have_output) { s->drained = true; return 0; }
             }
-            if (s->drain_seen && !s->have_output) { s->drained = true; return 0; }
             if (!progress) break;
         } else {
             if (s->count + 2 > DEPTH) break;
@@ -1068,6 +1213,7 @@ static int pump(Session *s) {
             }
         }
     }
+    if (check_first_output_stall(s, false)) return FAULT;
     return 0;
 broken:
     if (SUCCEEDED(s->last_hr)) s->last_hr = E_FAIL;
@@ -1089,6 +1235,8 @@ static int ready(Session *s, uint64_t id, uint64_t epoch) {
         s->draining = s->drained = false;
         detach(s);
         s->sent = s->received = s->since_key = s->samples = 0;
+        s->live_sent = 0;
+        s->first_send_us = s->last_send_us = s->stall_since_us = s->last_stall_check_us = 0;
         s->units = 0;
         s->started = s->header = false;
         int arc = attach(s, id, tier);
@@ -1127,6 +1275,13 @@ static int send_sample(Session *s, IMFSample *sample, Stamp m) {
     if (hr == MF_E_NOTACCEPTING) return BUSY;
     if (FAILED(hr)) { s->last_hr = hr; return FAULT; }
     if (s->events) --s->credits;
+    if (s->cfg.codec) {
+        uint64_t now = now_us();
+        uint64_t stamp = now ? now : 1;
+        if (!s->sent) s->first_send_us = stamp;
+        s->last_send_us = stamp;
+        if (m.track != 0) ++s->live_sent;
+    }
     s->stamps[s->sent++ % DEPTH] = m;
     s->started = true;
     s->epoch = m.epoch;
@@ -1357,22 +1512,45 @@ static int drain(Session *s) {
         HRESULT dhr = IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_NOTIFY_END_OF_STREAM, s->input);
         if (SUCCEEDED(dhr)) dhr = IMFTransform_ProcessMessage(s->mft, MFT_MESSAGE_COMMAND_DRAIN, 0);
         if (FAILED(dhr)) { s->last_hr = dhr; return FAULT; }
+        bool had_credits = !s->events || s->credits > 0;
         s->draining = true;
         s->drain_seen = false;
         s->credits = 0;
+        if (had_credits) s->stall_since_us = s->last_stall_check_us = 0;
     }
-    ULONGLONG end = GetTickCount64() + 5000;
+    /* Share now_us() with check_first_output_stall() and latch end_us after
+     * the first poll so GetTickCount64() granularity cannot pre-empt it. */
+    uint64_t end_us = 0;
     while (!s->drained) {
         if (gpu_lost(s) || pump(s)) return FAULT;
         if (s->drained) break;
         if (s->count + 2 > DEPTH) return BUSY;
-        if (GetTickCount64() > end) { s->last_hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT); return FAULT; }
+        if (check_first_output_stall(s, true)) return FAULT;
+        uint64_t now = now_us();
+        if (!end_us) {
+            end_us = now + 5000ULL * 1000ULL;
+        } else if (now > end_us) {
+            if (check_first_output_stall(s, true)) return FAULT;
+            s->last_hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+            s->fault = true;
+            return FAULT;
+        }
         Sleep(1);
+    }
+    if (s->hw && s->cfg.codec && s->sent > 0 && s->received == 0 && !s->ever_live_output && !gpu_lost(s)) {
+        mark_hw_stalled(s->cfg.codec, s->cfg.bit_depth, s->has_clsid, &s->clsid);
+        s->last_hr = HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+        s->fault = true;
+        return FAULT;
     }
     return 0;
 }
 
 int32_t blood_mf_control(uint64_t id, uint32_t op, uint32_t value) {
+    if (id == 0 && op == 5) {
+        InterlockedExchange(&test_stall_cfg, (LONG)value);
+        return 0;
+    }
     AcquireSRWLockExclusive(&guard);
     Session *s = session(id);
     int rc = STALE;

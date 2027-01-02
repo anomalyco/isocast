@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <math.h>
+#include <d3d11_4.h>
 #include "../../../pkg/frame/dxgi/include/blood_dxgi.h"
 
 extern void iso_random(uint8_t *, size_t);
@@ -392,6 +393,8 @@ typedef struct {
     int64_t rebase_hns;
     bool has_audio_end;
     int64_t audio_end;
+    bool gpu;
+    bool dxgi_pinned;
 } Track;
 
 typedef struct {
@@ -416,6 +419,10 @@ typedef struct ClipJob {
     bool want_audio;
     bool wav;
     bool mp4;
+    bool force_sw;
+    bool has_rebase;
+    int64_t rebase_hns;
+    int64_t seek_pos;
     bool counted_restart;
     bool cancelled;
     bool done;
@@ -448,6 +455,10 @@ typedef struct {
     Layout layout;
     uint64_t token;
     ID3D11Texture2D *image;
+    ID3D11Texture2D *gpu_pool[4];
+    bool force_sw, v_sw_pending, v_sw_failed, v_sw_has_rebase;
+    int64_t v_sw_seek_pos, v_sw_rebase_hns;
+    uint32_t gpu_frames;
     float *pcm;
     int64_t audio_epoch, audio_max;
     bool a_epoch_done, a_throttled, a_pending_slow, a_discarding, has_a_max_end;
@@ -547,7 +558,43 @@ static void close_track(Track *t) {
     if (t->next) IMFSample_Release(t->next);
     if (t->reader) IMFSourceReader_Release(t->reader);
     if (t->read) drop(&t->read->iface);
+    if (t->dxgi_pinned) blood_dxgi_release();
     *t = (Track){0};
+}
+
+static void gpu_pool_free(Clip *c) {
+    for (unsigned k = 0; k < 4u; k++) {
+        if (c->gpu_pool[k]) {
+            ID3D11Texture2D_Release(c->gpu_pool[k]);
+            c->gpu_pool[k] = NULL;
+        }
+    }
+}
+
+// ISOCAST_MEDIA_DECODE=software (also sw/cpu) forces CPU Media Foundation
+// decoding without attaching MF_SOURCE_READER_D3D_MANAGER or hardware MFTs.
+static bool media_force_sw_env(void) {
+    WCHAR buf[32];
+    DWORD n = GetEnvironmentVariableW(L"ISOCAST_MEDIA_DECODE", buf, ARRAYSIZE(buf));
+    if (n == 0 || n >= ARRAYSIZE(buf)) return false;
+    return !_wcsicmp(buf, L"software") || !_wcsicmp(buf, L"sw") || !_wcsicmp(buf, L"cpu");
+}
+
+// Isolated test hook (gated on non-empty ISOCAST_SOCKET, matching main.blood):
+// ISOCAST_TEST_MEDIA_GPU_FAIL=<N> injects a GPU decode failure on the Nth
+// decoded frame of a GPU-backed clip to exercise mid-stream software fallback.
+static uint32_t media_test_gpu_fail_frame(void) {
+    if (GetEnvironmentVariableW(L"ISOCAST_SOCKET", NULL, 0) <= 1u) return 0u;
+    WCHAR buf[16];
+    DWORD n = GetEnvironmentVariableW(L"ISOCAST_TEST_MEDIA_GPU_FAIL", buf, ARRAYSIZE(buf));
+    if (n == 0 || n >= ARRAYSIZE(buf)) return 0u;
+    uint32_t v = 0u;
+    for (DWORD k = 0; k < n; k++) {
+        if (buf[k] < L'0' || buf[k] > L'9') return 0u;
+        v = v * 10u + (uint32_t)(buf[k] - L'0');
+        if (v > 100000u) return 0u;
+    }
+    return v;
 }
 
 typedef struct {
@@ -651,6 +698,7 @@ static void close_clip(Clip *c) {
     if (c->video_bytes) { win_video_release(c->video_bytes); c->video_bytes = 0; }
     if (c->token) blood_dxgi_unbind(c->token);
     if (c->image) ID3D11Texture2D_Release(c->image);
+    gpu_pool_free(c);
     close_audio_track(&c->audio);
     close_track(&c->video);
     if (c->file) release_file(c->file);
@@ -682,15 +730,18 @@ static bool checked_format_track(Track *t, bool video, Layout *layout_out) {
     if (video) {
         UINT64 size;
         UINT32 pitch;
-        if (!IsEqualGUID(&sub, &MFVideoFormat_RGB32) || FAILED(IMFMediaType_GetUINT64(actual, &MF_MT_FRAME_SIZE, &size))) goto done;
-        // The first decode can report a padded coded size (e.g. 180 to
-        // 192 lines). Honor the visible aperture instead of scaling padding.
+        const GUID *want_sub = t->gpu ? &MFVideoFormat_ARGB32 : &MFVideoFormat_RGB32;
+        if (!IsEqualGUID(&sub, want_sub) || FAILED(IMFMediaType_GetUINT64(actual, &MF_MT_FRAME_SIZE, &size))) goto done;
+        // The first decode can report a padded coded size (e.g. 180 to 192 or
+        // 1080 to 1088 lines). Honor the visible aperture on the current type,
+        // else fall back to the native stream's aperture or unpadded frame size
+        // (matching crates/isocast-platform-windows/src/media.rs:layout).
         UINT w = (UINT)(size >> 32), h = (UINT)size;
         if (!w || !h || w > 8192 || h > 8192 || (uint64_t)w * h > 16777216) goto done;
         Layout layout = {w, h, 0, 0, h, -(LONG)(4 * w)};
         if (SUCCEEDED(IMFMediaType_GetUINT32(actual, &MF_MT_DEFAULT_STRIDE, &pitch))) layout.stride = (LONG)pitch;
         MFVideoArea area;
-        UINT32 bytes;
+        UINT32 bytes = 0;
         if (SUCCEEDED(IMFMediaType_GetBlob(actual, &MF_MT_MINIMUM_DISPLAY_APERTURE, (BYTE *)&area, sizeof area, &bytes)) ||
             SUCCEEDED(IMFMediaType_GetBlob(actual, &MF_MT_GEOMETRIC_APERTURE, (BYTE *)&area, sizeof area, &bytes))) {
             if (bytes != sizeof area || area.OffsetX.value < 0 || area.OffsetY.value < 0 ||
@@ -699,7 +750,42 @@ static bool checked_format_track(Track *t, bool video, Layout *layout_out) {
             layout.y = (UINT)area.OffsetY.value;
             layout.w = (UINT)area.Area.cx;
             layout.h = (UINT)area.Area.cy;
-            if (layout.x + layout.w > w || layout.y + layout.h > h) goto done;
+            if (layout.x > w || layout.w > w - layout.x ||
+                layout.y > h || layout.h > h - layout.y) goto done;
+        } else {
+            IMFMediaType *native = NULL;
+            if (FAILED(IMFSourceReader_GetNativeMediaType(t->reader, stream, MF_SOURCE_READER_CURRENT_TYPE_INDEX, &native))) {
+                (void)IMFSourceReader_GetNativeMediaType(t->reader, stream, 0, &native);
+            }
+            if (native) {
+                UINT32 rot = 0;
+                bool rot_swap = SUCCEEDED(IMFMediaType_GetUINT32(native, &MF_MT_VIDEO_ROTATION, &rot)) &&
+                                (rot == 90u || rot == 270u);
+                UINT64 nsize = 0;
+                bool has_nsize = SUCCEEDED(IMFMediaType_GetUINT64(native, &MF_MT_FRAME_SIZE, &nsize));
+                UINT nw = has_nsize ? (UINT)(nsize >> 32) : 0u;
+                UINT nh = has_nsize ? (UINT)nsize : 0u;
+                // Only apply native aperture/size when unrotated and native fits
+                // inside the coded frame, so a 90/270-rotated output is never
+                // cropped to a square or given an unrotated aperture.
+                bool same_orient = !rot_swap && (!has_nsize || (nw > 0 && nh > 0 && nw <= w && nh <= h));
+                if (same_orient &&
+                    (SUCCEEDED(IMFMediaType_GetBlob(native, &MF_MT_MINIMUM_DISPLAY_APERTURE, (BYTE *)&area, sizeof area, &bytes)) ||
+                     SUCCEEDED(IMFMediaType_GetBlob(native, &MF_MT_GEOMETRIC_APERTURE, (BYTE *)&area, sizeof area, &bytes))) &&
+                    bytes == sizeof area && area.OffsetX.value >= 0 && area.OffsetY.value >= 0 &&
+                    area.Area.cx >= 1 && area.Area.cy >= 1 &&
+                    (UINT)area.OffsetX.value <= w && (UINT)area.Area.cx <= w - (UINT)area.OffsetX.value &&
+                    (UINT)area.OffsetY.value <= h && (UINT)area.Area.cy <= h - (UINT)area.OffsetY.value) {
+                    layout.x = (UINT)area.OffsetX.value;
+                    layout.y = (UINT)area.OffsetY.value;
+                    layout.w = (UINT)area.Area.cx;
+                    layout.h = (UINT)area.Area.cy;
+                } else if (same_orient && has_nsize) {
+                    layout.w = nw;
+                    layout.h = nh;
+                }
+                IMFMediaType_Release(native);
+            }
         }
         if (layout_out) *layout_out = layout;
     } else {
@@ -995,19 +1081,27 @@ static bool pull_cancel(Track *t, bool video, Layout *layout_out, uint64_t deadl
     DWORD stream = video ? MF_SOURCE_READER_FIRST_VIDEO_STREAM : MF_SOURCE_READER_FIRST_AUDIO_STREAM;
     for (int k = 0; k < 16 && !t->eof && !t->next; k++) {
         if (cancel_ev && WaitForSingleObject(cancel_ev, 0) == WAIT_OBJECT_0) return false;
+        if (t->gpu && blood_dxgi_removed_reason() != 0) return false;
         uint64_t now = clip_now_us();
         if (now >= deadline_us) return false;
-        uint64_t rem_ms = (deadline_us - now + 999u) / 1000u;
-        uint64_t cap_ms = cancel_ev ? (uint64_t)(INFINITE - 1u) : 1000u;
-        DWORD wait_ms = rem_ms > cap_ms ? (DWORD)cap_ms : (DWORD)rem_ms;
         Completion *r = t->read;
         if (FAILED(IMFSourceReader_ReadSample(t->reader, stream, 0, NULL, NULL, NULL, NULL))) return false;
-        if (cancel_ev) {
-            HANDLE hs[2] = { r->ready, cancel_ev };
-            DWORD wr = WaitForMultipleObjects(2, hs, FALSE, wait_ms);
-            if (wr != WAIT_OBJECT_0) return false;
-        } else {
-            if (WaitForSingleObject(r->ready, wait_ms) != WAIT_OBJECT_0) return false;
+        for (;;) {
+            now = clip_now_us();
+            if (now >= deadline_us) return false;
+            uint64_t rem_ms = (deadline_us - now + 999u) / 1000u;
+            uint64_t cap_ms = t->gpu ? 50u : (cancel_ev ? (uint64_t)(INFINITE - 1u) : 1000u);
+            DWORD wait_ms = rem_ms > cap_ms ? (DWORD)cap_ms : (DWORD)rem_ms;
+            DWORD wr;
+            if (cancel_ev) {
+                HANDLE hs[2] = { r->ready, cancel_ev };
+                wr = WaitForMultipleObjects(2, hs, FALSE, wait_ms);
+            } else {
+                wr = WaitForSingleObject(r->ready, wait_ms);
+            }
+            if (wr == WAIT_OBJECT_0) break;
+            if (wr != WAIT_TIMEOUT || !t->gpu) return false;
+            if (blood_dxgi_removed_reason() != 0) return false;
         }
         if (FAILED(r->status)) return false;
         DWORD flags = r->flags;
@@ -1157,9 +1251,45 @@ static void record_codec_error(char *err, size_t cap, bool video, IMFSourceReade
     snprintf(err, cap, "w\t%s\t%s\t%s\t0x%08lx", kind, part, tag, (unsigned long)(uint32_t)hr);
 }
 
-static bool open_track_into(ClipFile *file, Track *t, bool video, int64_t *length_out,
-                            Layout *layout_out, HANDLE cancel_ev, bool *missing_out,
-                            char *err_out, size_t err_cap) {
+// Forward declaration for background seek on mid-stream software fallback.
+static bool seek(Track *t, int64_t pos);
+
+// Attach the shared hardware D3D11 device to a video IMFSourceReader so Media
+// Foundation uses DXVA/NVDEC and the GPU video processor (matching
+// crates/isocast-platform-windows/src/media.rs). Skipped when forced to
+// software, on WARP, or on a removed/retiring device; the DXGI pin lives in
+// Track and is released by close_track (or immediately here on failure).
+static bool bind_reader_d3d(Track *t, IMFAttributes *attrs) {
+    static const GUID multithread_iid = {0x9b7e4e00,0x342c,0x4106,{0xa1,0x9f,0x4f,0x27,0x04,0xf6,0x89,0xf0}};
+    if (media_force_sw_env()) return false;
+    ID3D11Device *dev = NULL;
+    ID3D11DeviceContext *ctx = NULL;
+    if (blood_dxgi_acquire(0, &dev, &ctx) != 0) return false;
+    bool ok = false;
+    int32_t warp = 0, opened = 0;
+    if (!blood_dxgi_adapter_info(NULL, NULL, 0, &warp, &opened) || warp ||
+        blood_dxgi_device_removed(dev) != 0) goto done;
+    ID3D11Multithread *mt = NULL;
+    if (FAILED(ID3D11DeviceContext_QueryInterface(ctx, &multithread_iid, (void **)&mt))) goto done;
+    blood_dxgi_lock_context();
+    ID3D11Multithread_SetMultithreadProtected(mt, TRUE);
+    blood_dxgi_unlock_context();
+    ID3D11Multithread_Release(mt);
+    UINT reset = 0;
+    IMFDXGIDeviceManager *mgr = NULL;
+    if (FAILED(MFCreateDXGIDeviceManager(&reset, &mgr))) goto done;
+    ok = SUCCEEDED(IMFDXGIDeviceManager_ResetDevice(mgr, (IUnknown *)dev, reset)) &&
+         SUCCEEDED(IMFAttributes_SetUnknown(attrs, &MF_SOURCE_READER_D3D_MANAGER, (IUnknown *)mgr));
+    IMFDXGIDeviceManager_Release(mgr);
+done:
+    if (ok) t->dxgi_pinned = true;
+    else blood_dxgi_release();
+    return ok;
+}
+
+static bool open_track_into_mode(ClipFile *file, Track *t, bool video, bool gpu, bool advanced_vp,
+                                 int64_t *length_out, Layout *layout_out, HANDLE cancel_ev,
+                                 bool *missing_out, char *err_out, size_t err_cap) {
     DWORD stream = video ? MF_SOURCE_READER_FIRST_VIDEO_STREAM : MF_SOURCE_READER_FIRST_AUDIO_STREAM;
     IMFAttributes *attrs = NULL;
     IMFMediaType *type = NULL;
@@ -1168,16 +1298,34 @@ static bool open_track_into(ClipFile *file, Track *t, bool video, int64_t *lengt
     if (missing_out) *missing_out = false;
     *t = (Track){0};
     t->last = -1;
+    t->gpu = video && gpu;
     if (cancel_ev && WaitForSingleObject(cancel_ev, 0) == WAIT_OBJECT_0) return false;
     t->read = calloc(1, sizeof(*t->read));
     if (!t->read) return false;
     t->read->iface.lpVtbl = &callbacks;
     t->read->refs = 1;
     t->read->ready = CreateEventW(NULL, FALSE, FALSE, NULL);
-    if (!t->read->ready || FAILED(MFCreateAttributes(&attrs, 3)) ||
-        FAILED(IMFAttributes_SetUnknown(attrs, &MF_SOURCE_READER_ASYNC_CALLBACK, (IUnknown *)&t->read->iface)) ||
-        FAILED(IMFAttributes_SetUINT32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE)) ||
-        (video && FAILED(IMFAttributes_SetUINT32(attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE)))) goto done;
+    if (!t->read->ready || FAILED(MFCreateAttributes(&attrs, t->gpu ? 4 : 3)) ||
+        FAILED(IMFAttributes_SetUnknown(attrs, &MF_SOURCE_READER_ASYNC_CALLBACK, (IUnknown *)&t->read->iface))) goto done;
+    if (video) {
+        // Prefer the advanced video processor (XVP) on both GPU and CPU paths,
+        // matching Rust media.rs:video_attributes, so full-range (pc) color and
+        // rotation metadata match across GPU and fallback. open_video_cpu
+        // retries once with legacy ENABLE_VIDEO_PROCESSING if CPU XVP rejects
+        // a clip.
+        const GUID *vp = (t->gpu || advanced_vp)
+            ? &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING
+            : &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING;
+        if (FAILED(IMFAttributes_SetUINT32(attrs, vp, TRUE))) goto done;
+        if (t->gpu) {
+            if (FAILED(IMFAttributes_SetUINT32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE)) ||
+                !bind_reader_d3d(t, attrs)) goto done;
+        }
+        // Omit MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS on the CPU path so a
+        // broken hardware MFT cannot be picked again on fallback or SW mode.
+    } else {
+        if (FAILED(IMFAttributes_SetUINT32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE))) goto done;
+    }
     HRESULT open_hr = E_FAIL;
     if (!open_reader(file, attrs, &t->reader, &open_hr)) {
         if (err_out && err_cap > 0 && !err_out[0]) {
@@ -1206,9 +1354,10 @@ static bool open_track_into(ClipFile *file, Track *t, bool video, int64_t *lengt
     }
     if (FAILED(MFCreateMediaType(&type))) goto done;
     int64_t len_samples = (int64_t)((length.uhVal.QuadPart * 48000 + 5000000) / 10000000);
+    const GUID *sub = !video ? &MFAudioFormat_Float : (t->gpu ? &MFVideoFormat_ARGB32 : &MFVideoFormat_RGB32);
     if (len_samples <= 0 || len_samples > INT64_MAX / 2 ||
         FAILED(IMFMediaType_SetGUID(type, &MF_MT_MAJOR_TYPE, video ? &MFMediaType_Video : &MFMediaType_Audio)) ||
-        FAILED(IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, video ? &MFVideoFormat_RGB32 : &MFAudioFormat_Float))) goto done;
+        FAILED(IMFMediaType_SetGUID(type, &MF_MT_SUBTYPE, sub))) goto done;
     if (!video) {
         if (FAILED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_NUM_CHANNELS, 2)) ||
             FAILED(IMFMediaType_SetUINT32(type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000)) ||
@@ -1233,6 +1382,69 @@ done:
     return ok;
 }
 
+// Open a CPU video reader with XVP first, retrying once with legacy
+// MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING so clips accepted only by the
+// older Color Converter DSP still play.
+static bool open_video_cpu(ClipFile *file, Track *t, int64_t *length_out,
+                           Layout *layout_out, HANDLE cancel_ev, bool *missing_out,
+                           char *err_out, size_t err_cap) {
+    char adv_err[128] = {0};
+    bool missing = false;
+    if (open_track_into_mode(file, t, true, false, true, length_out, layout_out,
+                             cancel_ev, &missing, adv_err, sizeof(adv_err))) {
+        return true;
+    }
+    if (missing) {
+        if (missing_out) *missing_out = true;
+        return false;
+    }
+    if (cancel_ev && WaitForSingleObject(cancel_ev, 0) == WAIT_OBJECT_0) return false;
+    if (open_track_into_mode(file, t, true, false, false, length_out, layout_out,
+                             cancel_ev, missing_out, err_out, err_cap)) {
+        return true;
+    }
+    if (err_out && err_cap > 0 && !err_out[0] && adv_err[0]) {
+        snprintf(err_out, err_cap, "%s", adv_err);
+    }
+    return false;
+}
+
+static bool open_track_into(ClipFile *file, Track *t, bool video, bool allow_gpu, int64_t *length_out,
+                            Layout *layout_out, HANDLE cancel_ev, bool *missing_out,
+                            char *err_out, size_t err_cap, bool *fell_back_out) {
+    if (fell_back_out) *fell_back_out = false;
+    if (!video) {
+        return open_track_into_mode(file, t, false, false, false, length_out, layout_out,
+                                    cancel_ev, missing_out, err_out, err_cap);
+    }
+    if (allow_gpu && !media_force_sw_env()) {
+        char gpu_err[128] = {0};
+        bool missing = false;
+        if (open_track_into_mode(file, t, true, true, true, length_out, layout_out, cancel_ev,
+                                 &missing, gpu_err, sizeof(gpu_err))) {
+            return true;
+        }
+        if (missing) {
+            if (missing_out) *missing_out = true;
+            return false;
+        }
+        if (cancel_ev && WaitForSingleObject(cancel_ev, 0) == WAIT_OBJECT_0) return false;
+        // On failure, report the CPU path's error (matching Rust media.rs:762)
+        // so missing-decoder and container hints stay clean without GPU noise.
+        if (open_video_cpu(file, t, length_out, layout_out, cancel_ev,
+                           missing_out, err_out, err_cap)) {
+            if (fell_back_out) *fell_back_out = true;
+            return true;
+        }
+        if (err_out && err_cap > 0 && !err_out[0] && gpu_err[0]) {
+            snprintf(err_out, err_cap, "%s", gpu_err);
+        }
+        return false;
+    }
+    return open_video_cpu(file, t, length_out, layout_out, cancel_ev,
+                          missing_out, err_out, err_cap);
+}
+
 static DWORD WINAPI clip_job_thread(LPVOID param) {
     ClipJob *j = (ClipJob *)param;
     uint64_t t0 = clip_now_us();
@@ -1254,8 +1466,10 @@ static DWORD WINAPI clip_job_thread(LPVOID param) {
             int64_t len = 0;
             bool has_v = false, vok = true, aok = true;
             if (!j->wav) {
-                bool v_missing = false;
-                if (open_track_into(j->file, &j->video, true, &len, &j->layout, j->cancel_event, &v_missing, j->err, sizeof(j->err))) {
+                bool v_missing = false, v_fb = false;
+                if (open_track_into(j->file, &j->video, true, !j->force_sw, &len, &j->layout,
+                                    j->cancel_event, &v_missing, j->err, sizeof(j->err), &v_fb)) {
+                    if (v_fb) j->force_sw = true;
                     size_t need = (size_t)j->layout.w * (size_t)j->layout.h * 4u * 2u;
                     if (!win_video_reserve(need)) {
                         j->oom = true;
@@ -1265,6 +1479,19 @@ static DWORD WINAPI clip_job_thread(LPVOID param) {
                         j->video.has_edit = j->has_edits;
                         j->video.edit = j->edits.video;
                         vok = pull_cancel(&j->video, true, &j->layout, deadline, j->cancel_event);
+                        if (!vok && j->video.gpu && blood_dxgi_removed_reason() == 0 &&
+                            (!j->cancel_event || WaitForSingleObject(j->cancel_event, 0) != WAIT_OBJECT_0)) {
+                            close_track(&j->video);
+                            j->force_sw = true;
+                            j->err[0] = '\0';
+                            if (open_video_cpu(j->file, &j->video, &len, &j->layout,
+                                               j->cancel_event, NULL, j->err, sizeof(j->err))) {
+                                j->video.has_edit = j->has_edits;
+                                j->video.edit = j->edits.video;
+                                uint64_t sw_deadline = clip_now_us() + CLIP_OPEN_WAIT_US;
+                                vok = pull_cancel(&j->video, true, &j->layout, sw_deadline, j->cancel_event);
+                            }
+                        }
                         has_v = vok;
                     }
                 } else if (!v_missing) {
@@ -1281,7 +1508,7 @@ static DWORD WINAPI clip_job_thread(LPVOID param) {
             if (vok && (j->want_audio || !has_v)) {
                 int64_t alen = 0;
                 bool a_missing = false;
-                if (open_track_into(j->file, &j->audio, false, &alen, NULL, j->cancel_event, &a_missing, j->err, sizeof(j->err))) {
+                if (open_track_into(j->file, &j->audio, false, false, &alen, NULL, j->cancel_event, &a_missing, j->err, sizeof(j->err), NULL)) {
                     j->file_has_audio = true;
                     if (len == 0) len = alen;
                     if (j->want_audio) {
@@ -1298,14 +1525,42 @@ static DWORD WINAPI clip_job_thread(LPVOID param) {
             ok = vok && aok && (has_v || j->file_has_audio) && len > 0;
             if (ok) j->length = len;
         } else if (!j->restart_audio) {
-            ok = open_track_into(j->file, &j->video, true, NULL, &j->layout, j->cancel_event, NULL, NULL, 0);
+            bool v_fb = false;
+            ok = open_track_into(j->file, &j->video, true, !j->force_sw, NULL, &j->layout,
+                                 j->cancel_event, NULL, NULL, 0, &v_fb);
+            if (v_fb) j->force_sw = true;
             if (ok) {
                 j->video.has_edit = j->has_edits;
                 j->video.edit = j->edits.video;
-                ok = pull_cancel(&j->video, true, &j->layout, deadline, j->cancel_event);
+                if (j->seek_pos > 0) {
+                    j->video.has_rebase = j->has_rebase;
+                    j->video.rebase_hns = j->rebase_hns;
+                    ok = seek(&j->video, j->seek_pos);
+                }
+                if (ok) ok = pull_cancel(&j->video, true, &j->layout, deadline, j->cancel_event);
+                if (!ok && j->video.gpu && blood_dxgi_removed_reason() == 0 &&
+                    (!j->cancel_event || WaitForSingleObject(j->cancel_event, 0) != WAIT_OBJECT_0)) {
+                    close_track(&j->video);
+                    j->force_sw = true;
+                    if (open_video_cpu(j->file, &j->video, NULL, &j->layout,
+                                       j->cancel_event, NULL, NULL, 0)) {
+                        j->video.has_edit = j->has_edits;
+                        j->video.edit = j->edits.video;
+                        ok = true;
+                        if (j->seek_pos > 0) {
+                            j->video.has_rebase = j->has_rebase;
+                            j->video.rebase_hns = j->rebase_hns;
+                            ok = seek(&j->video, j->seek_pos);
+                        }
+                        if (ok) {
+                            uint64_t sw_deadline = clip_now_us() + CLIP_OPEN_WAIT_US;
+                            ok = pull_cancel(&j->video, true, &j->layout, sw_deadline, j->cancel_event);
+                        }
+                    }
+                }
             }
         } else {
-            ok = open_track_into(j->file, &j->audio, false, NULL, NULL, j->cancel_event, NULL, NULL, 0);
+            ok = open_track_into(j->file, &j->audio, false, false, NULL, NULL, j->cancel_event, NULL, NULL, 0, NULL);
             if (ok) {
                 j->audio.has_edit = j->has_edits;
                 j->audio.edit = j->edits.audio;
@@ -1395,6 +1650,12 @@ static ClipJob *win_bg_submit_ex(const Clip *c, bool is_open, bool restart_audio
     j->want_audio = c->want_audio;
     j->wav = c->wav;
     j->mp4 = c->mp4;
+    j->force_sw = c->force_sw;
+    if (!is_open && !restart_audio && c->v_sw_pending) {
+        j->seek_pos = c->v_sw_seek_pos;
+        j->has_rebase = c->v_sw_has_rebase;
+        j->rebase_hns = c->v_sw_rebase_hns;
+    }
     j->has_edits = c->has_edits;
     j->edits = c->edits;
     j->counted_restart = !is_open;
@@ -1542,6 +1803,7 @@ static int clip_poll_open(Clip *c) {
     c->video_bytes = j->video_bytes;
     j->video_bytes = 0;
     c->file_has_audio = j->file_has_audio;
+    if (j->force_sw) c->force_sw = true;
     c->layout = j->layout;
     c->video = j->video;
     j->video = (Track){0};
@@ -1555,10 +1817,20 @@ static int clip_poll_open(Clip *c) {
     }
     if (c->audio.reader) {
         c->pcm = calloc(CACHE, 2 * sizeof(float));
-        if (!c->pcm) { c->open_failed = true; return -1; }
+        if (!c->pcm) {
+            close_audio_track(&c->audio);
+            close_track(&c->video);
+            c->open_failed = true;
+            return -1;
+        }
         if (c->loop && c->length <= CLIP_AUDIO_LOOP_MAX) {
             c->loop_pcm = calloc((size_t)c->length, 2 * sizeof(float));
-            if (!c->loop_pcm) { c->open_failed = true; return -1; }
+            if (!c->loop_pcm) {
+                close_audio_track(&c->audio);
+                close_track(&c->video);
+                c->open_failed = true;
+                return -1;
+            }
         }
     }
     c->open = true;
@@ -1655,7 +1927,7 @@ int32_t iso_clip_info(uint32_t i, uint32_t *flags, uint64_t *length) {
     if (open_state == 0) return 0;
     if (open_state < 0) return c->open_oom ? -3 : -1;
     uint32_t fl = 0u;
-    if (c->video.reader || c->v_single_frame || c->vloop_ready) fl |= 1u;
+    if (c->video.reader || c->v_sw_pending || c->v_sw_failed || c->v_single_frame || c->vloop_ready) fl |= 1u;
     if (c->audio.reader || c->loop_ready) fl |= 2u;
     if (c->file_has_audio || c->audio.reader || c->loop_ready) fl |= 4u;
     *flags = fl;
@@ -1688,6 +1960,8 @@ void iso_clip_hold(uint32_t i) {
     job_cancel_and_release(&c->v_job);
     job_cancel_and_release(&c->a_job);
     vloop_free(c);
+    gpu_pool_free(c);
+    c->v_sw_pending = false;
     close_audio_track(&c->audio);
     close_track(&c->video);
     if (c->file) { release_file(c->file); c->file = NULL; }
@@ -1733,9 +2007,111 @@ static void advance(Track *t) {
     t->next = NULL;
 }
 
+// Copy a GPU-decoded ARGB32 (B8G8R8A8_UNORM) sample into a pooled D3D11
+// texture and release MF's buffer immediately so its sample allocator never
+// runs dry (MF_E_SAMPLEALLOCATOR_EMPTY). A pooled slot is reused only when its
+// external COM refcount is 1 (no active bind_external, alias_external, vloop,
+// or copy_surface holder), and CopySubresourceRegion runs on the shared D3D11
+// immediate context under blood_dxgi_lock_context(), ordered after every prior
+// compositor draw and encoder input copy.
+static bool upload_dxgi(Clip *c, IMFSample *sample, Layout src, bool *handled) {
+    static const GUID dxgi_buffer_iid = {0xe7174cfa,0x1c9e,0x48b1,{0x88,0x66,0x62,0x62,0x26,0xbf,0xc2,0x58}};
+    static const GUID tex2d_iid = {0x6f15aaf2,0xd208,0x4e89,{0x9a,0xb4,0x48,0x95,0x35,0xd3,0x4f,0x9c}};
+    *handled = false;
+    IMFMediaBuffer *buf = NULL;
+    if (FAILED(IMFSample_GetBufferByIndex(sample, 0, &buf))) return false;
+    IMFDXGIBuffer *dxgi = NULL;
+    if (FAILED(IMFMediaBuffer_QueryInterface(buf, &dxgi_buffer_iid, (void **)&dxgi))) {
+        IMFMediaBuffer_Release(buf);
+        return false;
+    }
+    *handled = true;
+    bool ok = false;
+    ID3D11Texture2D *src_tex = NULL;
+    UINT sub = 0;
+    if (FAILED(IMFDXGIBuffer_GetSubresourceIndex(dxgi, &sub)) ||
+        FAILED(IMFDXGIBuffer_GetResource(dxgi, &tex2d_iid, (void **)&src_tex)) || !src_tex) goto done;
+    D3D11_TEXTURE2D_DESC sd;
+    ID3D11Texture2D_GetDesc(src_tex, &sd);
+    if (sd.Format != DXGI_FORMAT_B8G8R8A8_UNORM || sd.MipLevels != 1 || sub >= sd.ArraySize ||
+        sd.SampleDesc.Count != 1 || sd.SampleDesc.Quality != 0 ||
+        sd.Usage != D3D11_USAGE_DEFAULT || sd.CPUAccessFlags != 0 ||
+        !src.w || !src.h || src.x > sd.Width || src.w > sd.Width - src.x ||
+        src.y > sd.Height || src.h > sd.Height - src.y) goto done;
+    ID3D11Device *dev = NULL;
+    ID3D11DeviceContext *ctx = NULL;
+    if (blood_dxgi_acquire(0, &dev, &ctx) != 0) goto done;
+    ID3D11Texture2D *dst = NULL;
+    if (blood_dxgi_device_removed(dev) == 0) {
+        ID3D11Device *owner = NULL;
+        ID3D11Texture2D_GetDevice(src_tex, &owner);
+        bool same = (owner == dev);
+        if (owner) ID3D11Device_Release(owner);
+        if (same) {
+            int free_slot = -1;
+            for (unsigned k = 0; k < 4u; k++) {
+                ID3D11Texture2D *cand = c->gpu_pool[k];
+                if (!cand) { if (free_slot < 0) free_slot = (int)k; continue; }
+                if (cand == c->image) continue;
+                ID3D11Texture2D_AddRef(cand);
+                ULONG refs = ID3D11Texture2D_Release(cand);
+                if (refs != 1u) continue;
+                D3D11_TEXTURE2D_DESC cd;
+                ID3D11Texture2D_GetDesc(cand, &cd);
+                ID3D11Device *cowner = NULL;
+                ID3D11Texture2D_GetDevice(cand, &cowner);
+                bool csame = (cowner == dev);
+                if (cowner) ID3D11Device_Release(cowner);
+                if (csame && cd.Width == src.w && cd.Height == src.h) {
+                    ID3D11Texture2D_AddRef(cand);
+                    dst = cand;
+                    break;
+                }
+                if (free_slot < 0) free_slot = (int)k;
+            }
+            if (!dst) {
+                D3D11_TEXTURE2D_DESC dd = {src.w, src.h, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, {1, 0},
+                    D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0};
+                if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &dd, NULL, &dst)) && free_slot >= 0) {
+                    if (c->gpu_pool[free_slot]) ID3D11Texture2D_Release(c->gpu_pool[free_slot]);
+                    ID3D11Texture2D_AddRef(dst);
+                    c->gpu_pool[free_slot] = dst;
+                }
+            }
+            if (dst) {
+                D3D11_BOX box = {src.x, src.y, 0, src.x + src.w, src.y + src.h, 1};
+                blood_dxgi_lock_context();
+                ID3D11DeviceContext_CopySubresourceRegion(ctx, (ID3D11Resource *)dst,
+                    0, 0, 0, 0, (ID3D11Resource *)src_tex, sub, &box);
+                blood_dxgi_unlock_context();
+                ok = true;
+            }
+        }
+    }
+    blood_dxgi_release();
+    if (ok) {
+        if (c->image) ID3D11Texture2D_Release(c->image);
+        c->image = dst;
+        c->w = src.w;
+        c->h = src.h;
+    } else if (dst) {
+        ID3D11Texture2D_Release(dst);
+    }
+done:
+    if (src_tex) ID3D11Texture2D_Release(src_tex);
+    IMFDXGIBuffer_Release(dxgi);
+    IMFMediaBuffer_Release(buf);
+    return ok;
+}
+
 // MF RGB32 is BGRX. Normalize bottom-up DIBs, padding and the undefined
 // alpha byte before handing an immutable frame to the compositor.
 static bool upload(Clip *c, IMFSample *sample, Layout src) {
+    if (c->video.gpu) {
+        bool handled = false;
+        bool gok = upload_dxgi(c, sample, src, &handled);
+        if (handled) return gok;
+    }
     IMFMediaBuffer *buf = NULL;
     IMF2DBuffer2 *plane = NULL;
     BYTE *top = NULL, *base = NULL, *pixels = NULL;
@@ -1815,6 +2191,7 @@ static void vloop_maybe_seal(Clip *c) {
     if (c->v_pass_frames == 1u) {
         c->v_single_frame = true;
         vloop_free(c);
+        gpu_pool_free(c);
         job_cancel_and_release(&c->v_job);
         close_track(&c->video);
         return;
@@ -1822,6 +2199,7 @@ static void vloop_maybe_seal(Clip *c) {
     if (c->vloop_ok && c->vloop_count >= 2u) {
         c->vloop_ready = true;
         c->vloop_cur_idx = -1;
+        gpu_pool_free(c);
         job_cancel_and_release(&c->v_job);
         close_track(&c->video);
     }
@@ -1858,25 +2236,60 @@ static int video_try_swap_restart(Clip *c) {
         c->v_restart_not_before_us = clip_now_us() + cd;
     }
     if (!ok) {
+        if (c->v_sw_pending) {
+            c->v_sw_pending = false;
+            c->v_sw_failed = true;
+            c->v_wrap_waiting = false;
+        }
         c->v_restart_not_before_us = clip_now_us() + 2000000u;
         job_release(j);
         return -1;
     }
+    if (j->force_sw) c->force_sw = true;
+    bool from_zero = (j->seek_pos == 0);
     close_track(&c->video);
     c->video = j->video;
     j->video = (Track){0};
+    if (!c->video.gpu) gpu_pool_free(c);
     c->layout = j->layout;
     job_release(j);
 
-    if (c->vloop_ok && !c->vloop_ready) {
+    c->v_sw_pending = false;
+    c->v_sw_failed = false;
+    c->v_sw_seek_pos = 0;
+    if (!from_zero) {
+        vloop_free(c);
+    } else if (c->vloop_ok && !c->vloop_ready) {
         vloop_free(c);
         c->vloop_ok = true;
     }
     c->v_wrap_waiting = false;
-    c->v_pass_from_zero = true;
+    c->v_pass_from_zero = from_zero;
     c->v_pass_frames = 0;
     c->v_pass_incomplete = false;
     return 1;
+}
+
+// Switch a clip whose GPU video reader failed after opening to a software
+// reader on a background worker, releasing the GPU reader and its DXGI pin
+// immediately. The caller holds the last good frame (or reports loading, 3u)
+// until the software reader finishes opening and seeking to pos.
+static bool video_begin_sw_fallback(Clip *c, int64_t pos) {
+    if (!c->video.gpu || !c->file || blood_dxgi_removed_reason() != 0) return false;
+    c->v_sw_has_rebase = c->video.has_rebase;
+    c->v_sw_rebase_hns = c->video.rebase_hns;
+    c->v_sw_seek_pos = pos > 0 ? pos : 0;
+    c->force_sw = true;
+    c->v_sw_pending = true;
+    c->v_sw_failed = false;
+    c->v_wrap_waiting = true;
+    job_cancel_and_release(&c->v_job);
+    close_track(&c->video);
+    gpu_pool_free(c);
+    vloop_free(c);
+    c->v_restart_not_before_us = 0;
+    c->v_job = win_bg_submit(c, false, false);
+    return true;
 }
 
 bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, UINT fps, UINT *w, UINT *h) {
@@ -1892,7 +2305,7 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, UINT fps, UINT *w
             clip_now_us() >= c->v_restart_not_before_us) {
             c->v_job = win_bg_submit(c, false, false);
         }
-        *w = (c->video.reader || c->v_single_frame || c->vloop_ready) ? 0u : 5u;
+        *w = (c->video.reader || c->v_sw_pending || c->v_sw_failed || c->v_single_frame || c->vloop_ready) ? 0u : 5u;
         *h = 0u;
         return true;
     }
@@ -1929,17 +2342,30 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, UINT fps, UINT *w
     }
 
     Track *t = &c->video;
-    if (!t->reader) { *w = 5u; return false; }
+    if (c->v_sw_failed) { *w = 0u; return false; }
+    if (!t->reader && !c->v_sw_pending) { *w = 5u; return false; }
 
     // Forward loop wraps hold the last picture; explicit backward rewinds
     // drop it so a stale frame never shows while restarting or on a late pts.
-    if (rewind && (c->v_wrap_waiting || pos < t->last || c->v_pass_frames == 0)) {
+    if (rewind && (c->v_wrap_waiting || c->v_sw_pending || pos < t->last || c->v_pass_frames == 0)) {
         if (c->image) { ID3D11Texture2D_Release(c->image); c->image = NULL; }
     }
-    if (c->v_wrap_waiting || pos < t->last) {
+    if (c->v_wrap_waiting || c->v_sw_pending || pos < t->last) {
+        if (c->v_sw_pending && !c->v_job) c->v_sw_seek_pos = pos > 0 ? pos : 0;
+        int64_t sought = c->v_sw_pending ? c->v_sw_seek_pos : 0;
         c->v_wrap_waiting = true;
         int sr = video_try_swap_restart(c);
+        if (sr < 0 && c->v_sw_failed) { *w = 0u; return false; }
         if (sr <= 0) {
+            if (c->image) return bind_image(c, token, w, h);
+            *w = 3u;
+            return false;
+        }
+        // If the clip wrapped or rewound while a mid-stream fallback was
+        // seeking (including when the seek landed at EOF with t->next == NULL,
+        // or within 1 s of pos), queue a clean rewind from zero on CPU.
+        if (!c->v_pass_from_zero && (pos < sought || (t->next && t->at > pos + 48000))) {
+            c->v_wrap_waiting = true;
             if (c->image) return bind_image(c, token, w, h);
             *w = 3u;
             return false;
@@ -1953,7 +2379,20 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, UINT fps, UINT *w
                 uint64_t cd = (s1 - s0) > CLIP_MAX_COOLDOWN_US ? CLIP_MAX_COOLDOWN_US : (s1 - s0);
                 c->v_restart_not_before_us = s1 + cd;
             }
-            if (!sok) return false;
+            if (!sok) {
+                if (video_begin_sw_fallback(c, pos)) {
+                    if (c->image) return bind_image(c, token, w, h);
+                    *w = 3u;
+                    return false;
+                }
+                if (t->gpu) {
+                    close_track(t);
+                    gpu_pool_free(c);
+                    c->v_sw_failed = true;
+                    *w = 0u;
+                }
+                return false;
+            }
             c->v_pass_from_zero = (pos == 0);
             c->v_pass_frames = 0;
             c->v_pass_incomplete = false;
@@ -2003,11 +2442,30 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, UINT fps, UINT *w
             if (t1 > t0) excess_us += t1 - t0;
         }
     }
+    if (ok && best && t->gpu) {
+        uint32_t fail_at = media_test_gpu_fail_frame();
+        if (fail_at > 0u && c->gpu_frames + 1u >= fail_at) ok = false;
+    }
     if (ok && best) {
         ok = upload(c, best, layout);
+        if (ok && t->gpu) c->gpu_frames++;
         if (ok && c->vloop_ok) vloop_append(c, best_pts, c->image, c->w, c->h);
     }
     if (best) IMFSample_Release(best);
+    if (!ok && t->gpu) {
+        if (video_begin_sw_fallback(c, pos)) {
+            if (c->image) return bind_image(c, token, w, h);
+            *w = 3u;
+            return false;
+        }
+        // Device removed (or no file): drop the GPU reader and its DXGI pin
+        // immediately so no in-flight read or pin lingers.
+        close_track(t);
+        gpu_pool_free(c);
+        c->v_sw_failed = true;
+        *w = 0u;
+        return false;
+    }
     if (ok) {
         vloop_maybe_seal(c);
         video_maybe_prefetch(c, pos, sub_frame_loop);

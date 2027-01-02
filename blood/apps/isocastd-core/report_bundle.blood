@@ -515,7 +515,9 @@ priv fn is_strict_path_key(low: str) -> bool {
 priv fn redact_report_value(mut rr: ReportRedactor, v: std.json.Value, depth: u64) -> std.json.Value {
     if depth > 24 { return isocast.proto.string("[nested value omitted]") }
     if v is .Object { keys, values } {
-        let is_browser = isocast.proto.text(v, "kind", "") == "browser"
+        let obj_kind = isocast.proto.text(v, "kind", "")
+        let is_browser = obj_kind == "browser"
+        let diff_url_key = report_diff_url_field(isocast.proto.text(v, "path", ""))
         let out = std.json.object()
         for i in 0..keys.len() {
             let k = keys.get(i)
@@ -567,7 +569,11 @@ priv fn redact_report_value(mut rr: ReportRedactor, v: std.json.Value, depth: u6
                 let scrubbed = scrub_with_report_secrets(rr.rs, raw_s)
                 if scrubbed != raw_s { rr.counts.credentials = rr.counts.credentials.saturating_add(1) }
                 rr.counts.paths = rr.counts.paths.saturating_add(1)
-                out.push(clean_k, isocast.proto.string(hmac_pseudonym(rr.hmac_key, scrubbed)))
+                let hashed = hmac_pseudonym(rr.hmac_key, scrubbed)
+                let tagged = if low == "path" && !diff_url_key.is_empty() && has_report_diff_value(v) {
+                    strict_diff_url_path_tag(hashed, diff_url_key)
+                } else { hashed }
+                out.push(clean_k, isocast.proto.string(tagged))
                 continue
             }
             if rr.strict && low == "files" && child.is_array() {
@@ -589,6 +595,15 @@ priv fn redact_report_value(mut rr: ReportRedactor, v: std.json.Value, depth: u6
                 let masked = redact_css_field(raw_css)
                 if masked != raw_css { rr.counts.urls = rr.counts.urls.saturating_add(1) }
                 out.push(clean_k, isocast.proto.string(redact_report_text(mut rr, masked)))
+                continue
+            }
+            if is_report_url_key(low) || is_report_url_key(clean_low) {
+                let ukey = if is_strict_report_url_key(low) || !is_report_url_key(clean_low) { low } else { clean_low }
+                out.push(clean_k, redact_report_url_value(mut rr, ukey, obj_kind, child, depth + 1))
+                continue
+            }
+            if !diff_url_key.is_empty() && is_report_diff_value_key(low) {
+                out.push(clean_k, redact_report_url_value(mut rr, diff_url_key, "", child, depth + 1))
                 continue
             }
             out.push(clean_k, redact_report_value(mut rr, child, depth + 1))
@@ -613,33 +628,35 @@ priv fn redact_report_value(mut rr: ReportRedactor, v: std.json.Value, depth: u6
     v.clone()
 }
 
-priv fn redact_report_json_text(mut rr: ReportRedactor, raw: str, deadline_us: u64) -> str needs { Host } {
+priv fn redact_report_json_text(mut rr: ReportRedactor, raw: str) -> str {
+    if raw.trim().is_empty() { return "" }
     if (try std.json.Value.parse(raw)) is .Ok(doc) {
         let budget = 2048u64
         learn_report_value(mut rr, doc, 0, mut budget)
         let clean = redact_report_value(mut rr, doc, 0).encode()
-        if report_unsafe(clean).is_none() { return clean }
-        let rescrub = redact_urls(scrub_with_report_secrets(rr.rs, clean))
-        if report_unsafe(rescrub).is_none() { return rescrub }
+        if !contains_any_report_secret(rr.rs, clean) && report_unsafe(clean).is_none()
+            && report_json_text_url_unsafe(clean).is_none() { return clean }
+        let rescrub = rescrub_report_json_text(rr.rs, clean, false)
+        if !contains_any_report_secret(rr.rs, rescrub) && report_unsafe(rescrub).is_none()
+            && report_json_text_url_unsafe(rescrub).is_none() { return rescrub }
         rr.counts.credentials = rr.counts.credentials.saturating_add(1)
-        return "{\"redacted\":true}"
+        return safe_report_json_marker(rr.rs, "{\"redacted\":true}", true)
     }
-    redact_report_plain(mut rr, raw, deadline_us)
+    safe_report_json_marker(rr.rs, "{\"omitted\":\"malformed json\"}", true)
 }
 
 priv fn redact_report_jsonl(
     mut rr: ReportRedactor, raw_in: str, plugin_id: str, is_marker: bool, deadline_us: u64,
 ) -> str needs { Host } {
-    let raw = if has_multiline_seed(rr.rs) { scrub_with_report_secrets(rr.rs, raw_in) } else { raw_in.clone() }
-    let out = std.text.with_capacity(raw.len())
+    let out = std.text.with_capacity(raw_in.len())
     let seen = 0u64
     let pem_label = ""
     let msg_pem_label = ""
     let native_withheld = false
-    for line in raw.lines() {
+    for line in raw_in.lines() {
         seen += 1
         if (seen & 511u64) == 0 && micros() >= deadline_us {
-            out.push("{\"truncated\":\"collection time limit reached\"}\n")
+            push_report_jsonl_marker(mut out, rr.rs, "{\"truncated\":\"collection time limit reached\"}")
             break
         }
         let t = line.trim()
@@ -649,8 +666,7 @@ priv fn redact_report_jsonl(
         if !pem_label.is_empty() {
             let (_, after_pem) = redact_pem_line(t, mut pem_label, mut rr.counts.credentials)
             if plugin_id.is_empty() && !after_pem.is_empty() {
-                out.push(redact_report_text(mut rr, after_pem))
-                out.push("\n")
+                push_report_jsonl_marker(mut out, rr.rs, "{\"omitted\":\"malformed record\"}")
             }
             continue
         }
@@ -684,20 +700,22 @@ priv fn redact_report_jsonl(
                 proj
             } else { doc }
             let encoded = redact_report_value(mut rr, target, 0).encode()
-            if report_unsafe(encoded).is_some() {
+            if contains_any_report_secret(rr.rs, encoded) || report_unsafe(encoded).is_some()
+                || report_json_text_url_unsafe(encoded).is_some() {
                 rr.counts.credentials = rr.counts.credentials.saturating_add(1)
-                out.push("{\"redacted\":true}\n")
+                push_report_jsonl_marker(mut out, rr.rs, "{\"redacted\":true}")
             } else {
                 out.push(encoded)
                 out.push("\n")
             }
         } else {
-            let (_, stripped) = redact_pem_line(t, mut pem_label, mut rr.counts.credentials)
+            let (_, _) = redact_pem_line(t, mut pem_label, mut rr.counts.credentials)
             if !plugin_id.is_empty() { continue }
-            if stripped.is_empty() { continue }
-            out.push(redact_report_text(mut rr, stripped))
-            out.push("\n")
+            push_report_jsonl_marker(mut out, rr.rs, "{\"omitted\":\"malformed record\"}")
         }
+    }
+    if contains_any_report_secret(rr.rs, out) {
+        return repair_report_jsonl_secrets(rr.rs, out)
     }
     out
 }
@@ -772,7 +790,7 @@ priv fn bundle_collect_raw(
     let clean = match kind {
         .Jsonl => redact_report_jsonl(mut rr, raw, plugin_id, false, deadline_us),
         .Marker => redact_report_jsonl(mut rr, raw, plugin_id, true, deadline_us),
-        .Json => redact_report_json_text(mut rr, raw, deadline_us),
+        .Json => redact_report_json_text(mut rr, raw),
         .Plain => redact_report_plain(mut rr, raw, deadline_us),
     }
     if report_unsafe(clean).is_some() {
@@ -1397,6 +1415,7 @@ priv fn verify_bundle_entries_clean(rs: ReportSecrets, files: [(str, str)]) -> b
     for row in files {
         if !safe_zip_path(row.0) || report_unsafe(row.0).is_some() { return false }
         if contains_any_report_secret(rs, row.0) || contains_any_report_secret(rs, row.1) { return false }
+        if report_entry_url_unsafe(row.0, row.1).is_some() { return false }
     }
     true
 }
@@ -1540,7 +1559,10 @@ priv fn run_report_collect_with(mut job: ReportCollectJob, live_roots_rev: Atomi
         ("plugins.json", clean_plugins),
     ] {
         let enc = val.encode()
-        let safe_enc = if report_unsafe(enc).is_some() { "{\"redacted\":true}" } else { enc }
+        let safe_enc = if contains_any_report_secret(rr.rs, enc) || report_unsafe(enc).is_some()
+            || report_json_value_url_unsafe(val, false, 0).is_some() {
+            rescrub_report_json_text(rr.rs, enc, false)
+        } else { enc }
         let _ = bundle_insert(mut acc, name, safe_enc, true)
     }
 
@@ -1619,7 +1641,7 @@ priv fn run_report_collect_with(mut job: ReportCollectJob, live_roots_rev: Atomi
     if rr.learned_new {
         for i in 0..acc.files.len() {
             if contains_any_report_secret(rr.rs, acc.files[i].1) {
-                let updated = scrub_with_report_secrets(rr.rs, acc.files[i].1)
+                let updated = rescrub_report_entry(rr.rs, acc.files[i].0, acc.files[i].1)
                 acc.files[i] = (acc.files[i].0.clone(), updated)
             }
         }
@@ -1787,10 +1809,10 @@ priv fn run_report_collect_with(mut job: ReportCollectJob, live_roots_rev: Atomi
         ("last_logged_metrics", last_metrics),
         ("last_recording_metrics", last_rec_metrics),
     ])
-    let triage_clean = compact_triage(triage, state_val)
+    let triage_clean = compact_triage(minimize_public_stream_servers(triage, 0), state_val)
     let triage_json = triage_clean.encode()
-    if rr.learned_new && contains_any_report_secret(rr.rs, triage_json) {
-        triage_json = scrub_with_report_secrets(rr.rs, triage_json)
+    if contains_any_report_secret(rr.rs, triage_json) || report_json_value_url_unsafe(triage_clean, true, 0).is_some() {
+        triage_json = rescrub_report_json_text(rr.rs, triage_json, true)
     }
     let quoted = quote_description(description)
     let issue = "# Isocast bug report\n\nVersion: $version \u{00b7} $os_label \u{00b7} State: $state_str. ${prev_abn.len()} prior abnormal launch(es); ${warnings.len()} recent warning/error entries.\n\n## Description\n\n$quoted\n\n## Agent triage\n\n```json\n$triage_json\n```\n\nReview metrics.jsonl, logs/, status.json, manifests/ and crash reports in the report's zip. No media is included.\n"
@@ -1977,8 +1999,8 @@ test "default report folder, multiline PEM, title masking, entry name scan, core
     assert isocast.proto.text(strict_c, "title", "").starts_with("[hmac:")
 
     // Entry name scan catches known secrets in archive paths.
-    assert !verify_bundle_entries_clean(rr.rs, [("logs/dump-secret-canary-77.jsonl", "ok")])
-    assert verify_bundle_entries_clean(rr.rs, [("logs/clean.jsonl", "ok")])
+    assert !verify_bundle_entries_clean(rr.rs, [("logs/dump-secret-canary-77.jsonl", "{\"ok\":true}")])
+    assert verify_bundle_entries_clean(rr.rs, [("logs/clean.jsonl", "{\"ok\":true}")])
 
     // Coredump filtering also strips multiline PEM blocks and UID/Hostname/ago/Notice.
     rr.strict = false

@@ -57,7 +57,7 @@ if [ ! -f apps/isocastd-core/build.blood ]; then
 fi
 if [ ! -f package.lock ]; then "$BLOOD" pkg lock; fi
 "$BLOOD" load .
-"$BLOOD" build --release --opt z --lto full isocastd.main -o "$bin"
+"$BLOOD" build --release --opt "${BLOOD_OPT:-2}" --lto "${BLOOD_LTO:-full}" isocastd.main -o "$bin"
 echo "unstripped bytes: $(wc -c < "$bin" | tr -d ' ')"
 strip "$bin"
 codesign --force --sign - "$bin"

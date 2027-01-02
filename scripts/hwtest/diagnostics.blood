@@ -99,7 +99,8 @@ priv fn clean_fallback_reason(why: str, seeds: [str], cap: u64) -> str {
     let body = if (try std.text.split_once(why, ": ")) is .Ok(p) && p.before.starts_with("program/") {
         p.after.clone()
     } else { why.clone() }
-    let trimmed = body.strip_suffix("; recording with Media Foundation software encoder") ?? body
+    let trimmed = body.strip_suffix("; recording with Media Foundation software encoder") ??
+        body.strip_suffix("; recording with OpenH264 software encoder") ?? body
     clean_with(dedup_fallback_reason(trimmed), seeds, cap, true)
 }
 
@@ -191,25 +192,39 @@ priv fn clean_pci_label(raw: str, seeds: [str], cap: u64) -> str {
     if safe.is_empty() { "no message" } else { safe }
 }
 
-priv fn log_lines(r: Run, filename: str, kind: str, json: bool, unfiltered: bool, limit: u64) -> str needs { std.sys.Fs } {
+priv fn log_lines(r: Run, filename: str, kind: str, json: bool, unfiltered: bool, limit: u64, maps_leaf: str) -> str needs { std.sys.Fs } {
     let stat = std.sys.Fs.lstat(filename) ?? return ""
     if !(stat.kind is .File) || stat.len > 8388608 { return "" }
     let raw = std.sys.Fs.read_text(filename) ?? return ""
     let lines = raw.split("\n")
+    let decoded: Vec<str> = []
     let tail: Vec<str> = []
-    for i in lines.len().saturating_sub(80)..lines.len() {
+    let saw_crash = false
+    for i in lines.len().saturating_sub(120)..lines.len() {
         let line = if json {
             let row = std.json.Value.parse(lines[i]) ?? continue
             let msg = text(row, "message")
-            let err = text(field(row, "fields"), "error_message")
-            if !err.is_empty() && !msg.contains(err) { "$msg: $err" } else { msg }
+            let fields = field(row, "fields")
+            let err = text(fields, "error_message")
+            let why = if !err.is_empty() { err }
+                else if msg.starts_with("video encoder") { text(fields, "reason") }
+                else { "" }
+            if !why.is_empty() && !msg.contains(why) { "$msg: $why" } else { msg }
         } else { lines[i].trim() }
-        if line.is_empty() || (!unfiltered && diagnostic(line) == "unclassified") { continue }
+        if line.is_empty() { continue }
+        decoded.push(line.clone())
+        if line.trim().starts_with("blood crash:") || line.trim() == "backtrace:" { saw_crash = true }
+        if is_bt_noise(line) { continue }
+        if !unfiltered && diagnostic(line) == "unclassified" { continue }
         let detail = clean(line, r.seeds, 160)
         if !tail.contains(detail) { tail.push(detail.clone()) }
     }
     let out = ""
     for i in tail.len().saturating_sub(limit)..tail.len() { out.push("    $kind: ${tail[i]}\n") }
+    if saw_crash {
+        let segs = load_compact_maps(r, maps_leaf)
+        out.push(format_crash_backtrace(decoded, segs, r.seeds, kind))
+    }
     out
 }
 
@@ -295,6 +310,39 @@ priv fn vaapi_path_tag(raw: str) -> str {
     match raw { "copy" | "derive" | "put" | "prime" => raw.clone(), _ => "" }
 }
 
+priv fn vaapi_ver(raw: str) -> str {
+    let tok = raw.trim().split(" ")[0]
+    let base = tok.split("-")[0]
+    let v = version(base)
+    if v == "n/a" || !v.contains(".") { "" } else { v }
+}
+
+// Strictly allowlisted VA-API driver family and numeric version parsed from
+// vaQueryVendorString; never emits build tags, hashes, paths, or free-form text.
+priv fn format_vaapi_driver(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("Intel iHD") || s.starts_with("Intel i965") {
+        let name = if s.starts_with("Intel iHD") { "iHD" } else { "i965" }
+        let ver = if (try std.text.split_once(s, " - ")) is .Ok(p) { vaapi_ver(p.after) } else { "" }
+        return if ver.is_empty() { name } else { "$name $ver" }
+    }
+    if s.starts_with("Mesa Gallium driver ") {
+        let rest = s.strip_prefix("Mesa Gallium driver ") ?? ""
+        let ver = vaapi_ver(rest)
+        let head = if ver.is_empty() { "Mesa" } else { "Mesa $ver" }
+        let tag = if (try std.text.split_once(rest, "(")) is .Ok(p) {
+            let first = p.after.split(",")[0].split(")")[0].trim()
+            match first {
+                "radeonsi" | "r600" | "nouveau" | "d3d12" | "virtio_gpu" | "crocus" | "iris" => first.clone(),
+                _ => "",
+            }
+        } else { "" }
+        return if tag.is_empty() { head } else { "$head ($tag)" }
+    }
+    if s.starts_with("VAAPI NVDEC driver") { return "nvidia-nvdec" }
+    ""
+}
+
 // Brief, strictly numeric per-frame stage summary from vaapi-smoke results.
 priv fn format_vaapi_timing(v: std.json.Value) -> str {
     let items: Vec<(str, str)> = []
@@ -336,18 +384,22 @@ priv fn format_vaapi_errors(v: std.json.Value, seeds: [str]) -> str {
         let msg = text(v, "message").trim()
         if !msg.is_empty() { out.push("    vaapi: ${clean_vaapi_error(msg, seeds, 260)}\n") }
     }
+    let drv = format_vaapi_driver(text(v, "driver"))
+    if !drv.is_empty() { out.push("    vaapi: driver $drv\n") }
     let timing = format_vaapi_timing(v)
     if !timing.is_empty() { out.push("    vaapi: timing $timing\n") }
     out
 }
 
 priv fn vaapi_log(r: Run) -> str needs { std.sys.Fs } {
+    let out = ""
     let filename = path(r.dir, "vaapi.json")
-    let stat = std.sys.Fs.lstat(filename) ?? return ""
-    if !(stat.kind is .File) || stat.len > 1048576 { return "" }
-    let raw = std.sys.Fs.read_text(filename) ?? return ""
-    let v = std.json.Value.parse(raw) ?? return ""
-    format_vaapi_errors(v, r.seeds)
+    if (try std.sys.Fs.lstat(filename)) is .Ok(stat) && stat.kind is .File && stat.len <= 1048576 {
+        let raw = std.sys.Fs.read_text(filename) ?? ""
+        if (try std.json.Value.parse(raw)) is .Ok(v) { out.push(format_vaapi_errors(v, r.seeds)) }
+    }
+    out.push(log_lines(r, path(r.dir, "vaapi-stderr.log"), "vaapi", false, true, 5, "vaapi-maps.txt"))
+    out
 }
 // Strictly allowlisted device-check diagnostics: never emits free-form text,
 // device names, identifiers, or filesystem paths.
@@ -409,7 +461,7 @@ priv fn device_media_reason(raw: str) -> str {
         "Error.Backpressure", "Error.Disabled", "Error.InvalidConfig", "Error.InvalidSession",
         "Error.InvalidSource", "Error.InvalidToken", "Error.Unsupported", "Error.Overflow",
         "Error.Fault", "Error.Closed", "Error.TimedOut",
-        "encoder stalled", "all surfaces in flight", "no compatible encoder",
+        "stalled with no output", "encoder stalled", "all surfaces in flight", "no compatible encoder",
     ] {
         if raw.contains(detail) && detail != head { tail = detail.clone(); break }
     }
@@ -483,7 +535,7 @@ priv fn notes(r: Run, problem: str) -> str needs { std.sys.Fs } {
     if r.name == "vaapi" { out.push(vaapi_log(r)) }
     let exited = problem.starts_with("daemon exited")
     let limit = if exited { 5u64 } else { 2u64 }
-    out.push(log_lines(r, path(r.dir, "stderr.log"), "daemon", false, exited, limit))
+    out.push(log_lines(r, path(r.dir, "stderr.log"), "daemon", false, exited, limit, "maps.txt"))
     let folder = path(r.dir, "test.logs")
     let entries = std.sys.Fs.list(folder) ?? return out
     let native = ""
@@ -491,10 +543,10 @@ priv fn notes(r: Run, problem: str) -> str needs { std.sys.Fs } {
     for item in entries {
         if !item.name.ends_with(".jsonl") { continue }
         if item.name.contains("-native-") {
-            let lines = log_lines(r, path(folder, item.name), "native", true, exited, limit)
+            let lines = log_lines(r, path(folder, item.name), "native", true, exited, limit, "maps.txt")
             if !lines.is_empty() { native = lines.clone() }
         } else {
-            let lines = log_lines(r, path(folder, item.name), "daemon", true, exited, limit)
+            let lines = log_lines(r, path(folder, item.name), "daemon", true, exited, limit, "")
             if !lines.is_empty() { daemon = lines.clone() }
         }
     }
