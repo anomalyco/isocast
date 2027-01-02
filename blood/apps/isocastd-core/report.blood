@@ -258,11 +258,69 @@ priv fn build_issue_md(doc: IssueDoc) -> str {
     "# Isocast bug report\n\nVersion: ${doc.version} \u{00b7} ${doc.os} \u{00b7} State: ${doc.state}\n\n## Description\n\n$quoted\n\n## Agent triage\n\n```json\n${doc.triage}\n```\n\nReview report.json in the report's zip. No media is included.\n"
 }
 
-priv fn build_report_templates(state: str, width: u64, height: u64, fps: u64, source_count: u64, metrics: std.json.Value) -> (str, str) {
+priv fn report_process_name(raw: str) -> str {
+    match raw {
+        "isocastd" | "isocast" | "isocast-ui" | "isocast-media" => raw.clone(),
+        _ => "",
+    }
+}
+
+priv fn collect_launch_summaries(log_dir: str, limit: u64) -> Vec<std.json.Value> needs { std.sys.Fs, mediaio.Storage } {
+    let out: Vec<std.json.Value> = []
+    if log_dir.is_empty() || limit == 0 { return out }
+    let names: Vec<str> = []
+    for entry in mediaio.Storage.list_dir(log_dir) ?? [] {
+        if (entry.kind is .File) && entry.name.ends_with(".run") && !entry.name.contains("/") && !entry.name.contains("\\") {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    let counts = std.BTreeMap.new<str, u64>()
+    let max_total = limit.saturating_mul(4)
+    let scanned = 0u64
+    let i = names.len()
+    while i > 0 && out.len() < max_total && scanned < 512 {
+        i -= 1
+        scanned += 1
+        let path = "$log_dir/${names[i]}"
+        let text = read_regular_text_bounded(path, 8192) ?? continue
+        if text.is_empty() { continue }
+        let first = ""
+        let ready = false
+        let clean = false
+        for line in text.lines() {
+            let trimmed = line.trim()
+            if first.is_empty() && !trimmed.is_empty() { first = trimmed.clone() }
+            if trimmed == "{\"ready\":true}" { ready = true }
+            if trimmed == "{\"clean\":true}" { clean = true }
+        }
+        let doc = std.json.Value.parse(first) ?? continue
+        let proc = report_process_name(isocast.proto.text(doc, "process", ""))
+        if proc.is_empty() { continue }
+        let seen = counts.get_cloned(proc) ?? 0u64
+        if seen >= limit { continue }
+        let _ = counts.insert(proc.clone(), seen + 1)
+        let pid = isocast.proto.number(doc, "pid", 0)
+        out.push(isocast.proto.object([
+            ("process", isocast.proto.string(proc)),
+            ("pid", isocast.proto.value(pid)),
+            ("ready_marker", isocast.proto.value(ready)),
+            ("clean_exit_marker", isocast.proto.value(clean)),
+        ]))
+    }
+    out
+}
+
+priv fn build_report_templates(
+    state: str, width: u64, height: u64, fps: u64, source_count: u64, metrics: std.json.Value,
+    launches_limit: u64, launch_summaries: std.json.Value,
+) -> (str, str) {
     let empty_report = isocast.proto.object([("describe", isocast.proto.string("")),
         ("version", isocast.proto.string("")), ("os", isocast.proto.string("")), ("state", isocast.proto.string(state)),
         ("width", isocast.proto.value(width)), ("height", isocast.proto.value(height)),
         ("fps", isocast.proto.value(fps)), ("source_count", isocast.proto.value(source_count)),
+        ("launches_limit", isocast.proto.value(launches_limit)),
+        ("launch_summaries", launch_summaries.clone()),
         ("metrics", metrics.clone())]).encode()
     let empty_triage = isocast.proto.object([("schema", isocast.proto.value(1u64)),
         ("title", isocast.proto.string("")),
@@ -363,6 +421,12 @@ priv fn bug_report(mut s: Server, caller: isocast.proto.Caller, req: isocast.pro
     } else {
         validate_raw_local_path(s, raw_dir, "out")?
     }
+    let launches_val = isocast.proto.get(p, "launches")
+    let launches_limit = if launches_val.is_null() { 3u64 } else {
+        let n = launches_val.as_u64() ?? fail isocast.proto.invalid("params.launches: valid range: 1..10")
+        if n < 1 || n > 10 { fail isocast.proto.invalid("params.launches: valid range: 1..10") }
+        n
+    }
     let desc = isocast.proto.text(p, "describe", "")
     if desc.len() > 16384 { fail isocast.proto.invalid("describe: limit is 16384 bytes") }
     let canvas = s.ctl.setup.canvas
@@ -392,10 +456,13 @@ priv fn bug_report(mut s: Server, caller: isocast.proto.Caller, req: isocast.pro
         fail isocast.proto.invalid("bug_report: redaction failed")
     }
     let metrics_val = isocast.proto.value(s.metrics)
+    let launch_summaries = isocast.proto.array(collect_launch_summaries(s.cfg.log, launches_limit))
     let report = isocast.proto.object([("describe", isocast.proto.string(description)),
         ("version", isocast.proto.string(version)), ("os", isocast.proto.string(os)), ("state", isocast.proto.string(state)),
         ("width", isocast.proto.value(canvas.width)), ("height", isocast.proto.value(canvas.height)),
         ("fps", isocast.proto.value(canvas.fps)), ("source_count", isocast.proto.value(s.ctl.setup.sources.len())),
+        ("launches_limit", isocast.proto.value(launches_limit)),
+        ("launch_summaries", launch_summaries.clone()),
         ("metrics", metrics_val.clone())])
     let body = report.encode()
     let triage = isocast.proto.object([("schema", isocast.proto.value(1u64)),
@@ -407,7 +474,7 @@ priv fn bug_report(mut s: Server, caller: isocast.proto.Caller, req: isocast.pro
         ("source_count", isocast.proto.value(s.ctl.setup.sources.len())),
         ("metrics", metrics_val.clone())])
     let issue = build_issue_md(IssueDoc { version: version.clone(), os: os.clone(), state: state.clone(), description: description.clone(), triage: triage.encode() })
-    let (empty_issue, empty_body) = build_report_templates(state, canvas.width.to_u64(), canvas.height.to_u64(), canvas.fps.to_u64(), s.ctl.setup.sources.len(), metrics_val)
+    let (empty_issue, empty_body) = build_report_templates(state, canvas.width.to_u64(), canvas.height.to_u64(), canvas.fps.to_u64(), s.ctl.setup.sources.len(), metrics_val, launches_limit, launch_summaries)
     if !verify_assembled_artifact(rs, issue, empty_issue) || !verify_assembled_artifact(rs, body, empty_body) {
         fail isocast.proto.invalid("bug_report: redaction failed")
     }
@@ -439,6 +506,8 @@ priv fn bug_report(mut s: Server, caller: isocast.proto.Caller, req: isocast.pro
         let prev_os = isocast.proto.text(prev_doc, "os", "")
         let prev_title = report_title(issue, version)
         let prev_state = isocast.proto.text(prev_doc, "state", state)
+        let prev_launches = isocast.proto.number(prev_doc, "launches_limit", 3)
+        let prev_summaries = isocast.proto.get(prev_doc, "launch_summaries")
         let (prev_empty_issue, prev_empty_body) = build_report_templates(
             prev_state,
             isocast.proto.number(prev_doc, "width", canvas.width.to_u64()),
@@ -446,6 +515,8 @@ priv fn bug_report(mut s: Server, caller: isocast.proto.Caller, req: isocast.pro
             isocast.proto.number(prev_doc, "fps", canvas.fps.to_u64()),
             isocast.proto.number(prev_doc, "source_count", s.ctl.setup.sources.len()),
             isocast.proto.get(prev_doc, "metrics"),
+            prev_launches,
+            if prev_summaries.is_array() { prev_summaries } else { isocast.proto.array([]) },
         )
         if contains_any_report_secret(rs, prev_desc) || contains_any_report_secret(rs, prev_title) ||
             contains_any_report_secret(rs, version) || contains_any_report_secret(rs, prev_os) ||
@@ -573,4 +644,26 @@ priv fn read_logs(s: Server, p: std.json.Value) -> std.json.Value needs { mediai
         cursor.push(item.name, isocast.proto.value(end))
     }
     isocast.proto.object([("cursor", cursor.finish()), ("records", isocast.proto.array(rows))])
+}
+
+test "collect_launch_summaries honors launches limit and allowlists process names" {
+    provide { std.sys.MemFs, mediaio.Sim } {
+        std.sys.Fs.make_dir_all("/logs")?
+        for i in 0u64..5 {
+            let path = "/logs/20270101-00000$i-100$i-isocastd.run"
+            let body = "{\"process\":\"isocastd\",\"pid\":${1000 + i},\"launch\":\"L$i\"}\n{\"ready\":true}\n{\"clean\":true}\n"
+            std.sys.write_text(path, body)?
+            atomic(path, body)?
+        }
+        let bad_path = "/logs/20270101-999999-2000-unknown.run"
+        let bad_body = "{\"process\":\"evil-proc\",\"pid\":2000,\"launch\":\"bad\"}\n"
+        std.sys.write_text(bad_path, bad_body)?
+        atomic(bad_path, bad_body)?
+        let two = collect_launch_summaries("/logs", 2)
+        assert two.len() == 2
+        assert isocast.proto.text(two[0], "process", "") == "isocastd"
+        assert isocast.proto.flag(two[0], "ready_marker", false) && isocast.proto.flag(two[0], "clean_exit_marker", false)
+        let four = collect_launch_summaries("/logs", 4)
+        assert four.len() == 4
+    }
 }

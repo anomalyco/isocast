@@ -110,7 +110,8 @@ priv fn initial_full_mode(d: Demand) -> bool {
 
 priv fn sync_snap_demand(mut s: Server) {
     let real = s.demand.watching & REAL_VIEWERS
-    let has_snaps = !s.snap_queue.is_empty()
+    let has_checked_tiles = s.checked_jobs.any { j => j.phase is .RenderingTiles && j.tile_index < j.tiles.len() }
+    let has_snaps = !s.snap_queue.is_empty() || has_checked_tiles
     let snap_only = has_snaps && !full_engine_wanted(s) &&
         (!s.demand.running || (s.demand.watching & SNAP_ONLY) != 0)
     let bits = (if has_snaps { SNAP_VIEWER } else { 0u32 }) | (if snap_only { SNAP_ONLY } else { 0u32 })
@@ -449,9 +450,21 @@ priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host, Surfaces } {
         return
     }
     if bus.done.try_recv() is .Ok(reply) {
+        let sheet_job = s.snap_sheet_job
+        s.snap_sheet_job = 0
         s.snap_inflight = 0
-        if !s.snap_queue.is_empty() && s.snap_queue[0].request.key == reply.key {
-            if s.snap_queue.try_remove(0) is .Some(job) { snapshot_reply(mut s, job, move reply) }
+        if sheet_job != 0 {
+            if !reply.error.is_empty() { on_checked_snap_error(mut s, sheet_job, reply.key, reply.error, false) }
+            else { on_checked_snap_reply(mut s, sheet_job, move reply) }
+        } else if !s.snap_queue.is_empty() && s.snap_queue[0].request.key == reply.key {
+            if s.snap_queue.try_remove(0) is .Some(job) {
+                if job.checked_job != 0 {
+                    if !reply.error.is_empty() { on_checked_snap_error(mut s, job.checked_job, reply.key, reply.error, false) }
+                    else { on_checked_snap_reply(mut s, job.checked_job, move reply) }
+                } else {
+                    snapshot_reply(mut s, job, move reply)
+                }
+            }
         }
     }
     let now = micros()
@@ -468,8 +481,12 @@ priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host, Surfaces } {
             .Dead => { let _ = s.snap_queue.try_remove(i); continue },
             .Denied(err) => {
                 if s.snap_queue.try_remove(i) is .Some(old) {
-                    let req_id = std.json.Value.parse(old.req_id_json) ?? .Null
-                    queue(mut s, old.client, finalize_reply_error(s, true, req_id, err))
+                    if old.checked_job != 0 {
+                        on_checked_snap_error(mut s, old.checked_job, old.request.key, err.message, true)
+                    } else {
+                        let req_id = std.json.Value.parse(old.req_id_json) ?? .Null
+                        queue(mut s, old.client, finalize_reply_error(s, true, req_id, err))
+                    }
                 }
                 continue
             },
@@ -481,7 +498,10 @@ priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host, Surfaces } {
             else if !snapshot_version_ok(s, job) { "snapshot: setup changed during capture" }
             else { "" }
         if reason.is_empty() { i += 1; continue }
-        if s.snap_queue.try_remove(i) is .Some(old) { snapshot_error(mut s, old, reason) }
+        if s.snap_queue.try_remove(i) is .Some(old) {
+            if old.checked_job != 0 { on_checked_snap_error(mut s, old.checked_job, old.request.key, reason, false) }
+            else { snapshot_error(mut s, old, reason) }
+        }
     }
     sync_snap_demand(mut s)
     // A long-poll for a future host timestamp has no picture to reserve.
@@ -519,7 +539,8 @@ priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host, Surfaces } {
         if pic.key != key || pic.epoch != s.demand.epoch || s.snap_inflight != 0 { release_snapshot(pic); return }
         let job = s.snap_queue[0].clone()
         let doc = snapshot_overlay(s, job.caller, job.request)
-        let work = SnapWork { job, image: pic.clone(), doc, cache: s.cfg.cache.clone(), shader: s.cfg.shader.clone() }
+        let is_tile = job.checked_job != 0
+        let work = SnapWork { job, image: pic.clone(), doc, cache: s.cfg.cache.clone(), shader: s.cfg.shader.clone(), checked_tile: is_tile }
         if bus.jobs.try_send(work).is_err() { release_snapshot(pic); return }
         s.snap_inflight = key
     }
@@ -569,11 +590,44 @@ priv fn encode_snapshot(bus: SnapBus, work: SnapWork) -> ipc.Outbox
     out
 }
 
+priv fn read_checked_tile(bus: SnapBus, work: SnapWork) -> (Vec<u8>, u32, u32, Vec<str>)
+    needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } fails { isocast.proto.RpcError } {
+    let pic = work.image
+    let pixels = {
+        defer release_snapshot(pic)
+        if !(bus.cover_frames.with_mutex { mut slot => slot.encoding == pic.key }) { fail isocast.proto.invalid("snapshot: cancelled") }
+        read_snapshot(work) catch { e => fail isocast.proto.invalid(e.message) }
+    }
+    if !(bus.cover_frames.with_mutex { mut slot => slot.encoding == pic.key }) { fail isocast.proto.invalid("snapshot: cancelled") }
+    (pixels, pic.width, pic.height, pic.notes.clone())
+}
+
 priv fn snapshot_worker(bus: SnapBus, wake: reactor.Waker)
     needs { Host, compositor.Compositor, Surfaces, typeset.Typeset, reactor.Reactor } {
     while (try bus.jobs.recv()) is .Ok(work) {
+        if work.sheet is .Some(sw) {
+            let key = sw.key
+            let epoch = sw.epoch
+            let reply = match try compose_contact_sheet_work(sw) {
+                .Ok(res) => SnapReply { key, epoch, sheet_png_b64: res.0, sheet_w: res.1, sheet_h: res.2 },
+                .Err(e) => SnapReply { key, epoch, error: e.message.clone() },
+            }
+            let _ = bus.done.send(move reply)
+            reactor.Reactor.signal(wake) ?? ()
+            continue
+        }
         let key = work.image.key
         let epoch = work.image.epoch
+        if work.checked_tile {
+            let reply = match try read_checked_tile(bus, work) {
+                .Ok(res) => SnapReply { key, epoch, pixels: res.0, width: res.1, height: res.2, notes: res.3 },
+                .Err(e) => SnapReply { key, epoch, error: e.message.clone() },
+            }
+            if !(bus.cover_frames.with_mutex { mut slot => slot.encoding == key }) { reply.pixels.clear() }
+            let _ = bus.done.send(move reply)
+            reactor.Reactor.signal(wake) ?? ()
+            continue
+        }
         let answer = try encode_snapshot(bus, work)
         let reply = match move answer {
             .Ok(out) => SnapReply { key, epoch, output: .Some(move out) },
