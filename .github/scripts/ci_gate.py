@@ -20,8 +20,8 @@ Each job gets a mode, written to $GITHUB_OUTPUT as `<job>=<mode>`:
    against main's previous head; a ci/** snapshot: against its parent,
    public main; a pull request: against its merge base) are tagged by
    PATH_RULES, and a job runs when any path carries a tag in its
-   JOB_RULES entry. A path no rule knows, and anything under .github/ or
-   the Cargo manifests, is tagged `all`: every job runs. A push whose
+   JOB_RULES entry. Unknown paths, Cargo manifests and .github/ files
+   outside the two Blood workflows are tagged `all`: every job runs. A push whose
    base isn't green (its three workflows' latest push runs, or an
    identical green tree) is compared with the newest green first-parent
    ancestor within MAX_ANCESTORS instead (the diff then includes the
@@ -48,6 +48,7 @@ ENGINE_NOT_RENDER = (
     "audio_filter|capacity|critical|data|doctor|encoder_calibration|estimate|governor|hotkeys|"
     "machine_profile|project|time|trace|tune|wasm")
 PATH_RULES = [
+    (r"\.github/workflows/(blood|hwtest)\.yml|scripts/hwtest/.*", {"blood"}, "Blood and hardware checks"),
     (r"\.github/.*", {"all"}, "workflows and their scripts"),
     # blood.yml owns these builds separately. Keep the Rust tags for inputs
     # shared with the generated MCP index and protocol.

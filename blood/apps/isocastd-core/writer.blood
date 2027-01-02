@@ -230,9 +230,10 @@ priv fn finalize_sink(mut s: Sink) needs { mediaio.Storage, Host } fails { Fault
     if s.mux.samples != samples(s.mux.frames, s.format.fps)+s.mux.delay { fail fault("incomplete audio") }
 }
 
-priv fn write_take(b: Bridge, take: u64, delay: u32, reserve: f64, audio: bool, video: codec.VideoCodec, mut headers: Vec<Vec<u8>>)
+priv fn write_take(b: Bridge, cfg: Settings, take: u64, delay: u32, reserve: f64, audio: bool, video: codec.VideoCodec, mut headers: Vec<Vec<u8>>)
     needs { std.sys.Fs, mediaio.Storage, Host, reactor.Reactor } fails { Fault } {
     let d = b.desired.with { mut v => v.clone() }
+    let identify = cfg.os == "linux" && cfg.hwtest == "encoder"
     let dir = std.text.from_utf8_slice(d.folder[0..d.len]) ?? fail fault("invalid take folder")
     let raw_bytes = std.sys.Fs.read_regular_bounded_nofollow("$dir/take-$take.session.json", MAX_MANIFEST_BYTES) ?? fail fault("manifest read")
     let raw = std.text.from_utf8_slice(raw_bytes.view_of()) ?? fail fault("manifest read")
@@ -373,6 +374,12 @@ priv fn write_take(b: Bridge, take: u64, delay: u32, reserve: f64, audio: bool, 
         let bytes = copy_packet(p)
         if !b.written.try_push(p.token) { fail fault("writer return ring overflow") }
         if p.output >= sinks.len() { fail fault("unknown output") }
+        // The packet bank identifies the encoder that actually delivered video,
+        // even when the first choice fell back after probing.
+        if identify && !p.audio && !p.config && p.output == 0 {
+            identify = false
+            developer_log(cfg, "video bank ${p.token.bank()}")
+        }
         if p.config && !p.audio { headers[p.output] = bytes.clone() }
         if !p.audio {
             accept_sample(mut sinks[p.output], p, move bytes)?
@@ -425,13 +432,13 @@ priv fn writer(b: Bridge, video: codec.VideoCodec, cfg: Settings)
     for _ in 0..MAX_FILES { headers.push([]) }
     while (try b.disk.recv()) is .Ok(msg) {
         if msg is .Begin { take, delay, reserve, audio } {
-            if (try write_take(b, take, delay, reserve, audio, video, mut headers)) is .Err(e) {
+            if (try write_take(b, cfg, take, delay, reserve, audio, video, mut headers)) is .Err(e) {
                 std.sys.Stdio.eprintln("writer: ${redact.scrub(e.message)}")
                 if e.message != "writer stopped" { notice(b, failure(e.message, true)) }
             }
         } else if msg is .EncoderLog {
             let log = b.encoder_log.with { mut text => std.mem.replace(mut text, "") }
-            developer_log(cfg, log)
+            if !log.is_empty() { developer_log(cfg, log) }
         } else if msg is .Persist {
             b.manifest.with { mut slot => slot = .None }
         } else if msg is .Data(p) {
