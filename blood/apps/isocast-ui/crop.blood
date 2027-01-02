@@ -46,7 +46,7 @@ priv fn own_size(m: Model, id: str) -> Option<(f64, f64)> {
 }
 
 /// Where an item that's fitted inside its box is drawn: the part of the box it fills. Its edges are what a crop takes from.
-priv fn fitted(m: Model, path: str, t: Turned) -> Turned {
+priv fn fitted_with(m: Model, path: str, t: Turned, flip_x: bool, flip_y: bool) -> Turned {
     let item = stage_item_at(m, path)
     if isocast.proto.text(item, "fit", "") != "contain" { return t }
     let .Some((wide, tall)) = stage_natural_size(m, item) else { return t }
@@ -58,23 +58,21 @@ priv fn fitted(m: Model, path: str, t: Turned) -> Turned {
     if t.at.w - w < 1.0 && t.at.h - h < 1.0 { return t }
     // It's in the middle of the room left over, unless it was put to a side.
     let side = isocast.proto.text(item, "align", "center")
-    let tr = look_up(item, "style/transform")
     let (x, y): (f64, f64) = (if side.contains("left") { -0.5 } else if side.contains("right") { 0.5 } else { 0.0 }, if side.contains("top") { -0.5 } else if side.contains("bottom") { 0.5 } else { 0.0 })
-    if isocast.proto.flag(tr, "flip_horizontal", false) { x = 0.0 - x }
-    if isocast.proto.flag(tr, "flip_vertical", false) { y = 0.0 - y }
+    if flip_x { x = 0.0 - x }
+    if flip_y { y = 0.0 - y }
     let off = t.along((t.at.w - w) * x, (t.at.h - h) * y)
     let mid = t.middle()
     Turned { at: Area { x: (mid.x + off.x - w / 2.0).round(), y: (mid.y + off.y - h / 2.0).round(), w: w.round(), h: h.round() }, ..t }
 }
 
 /// The start of a crop. An item that hasn't said how big it is counts as big as it's shown.
-priv fn begin_crop(m: Model, path: str, at: Area) -> Cropping {
+priv fn begin_crop_with(m: Model, path: str, at: Area, flip_x: bool, flip_y: bool) -> Cropping {
     let item = stage_item_at(m, path)
     let had = isocast.proto.get(item, "crop")
     let was = read_crop(had)
-    let tr = look_up(item, "style/transform")
     let (wide, tall) = stage_filtered_size(m, item) ?? (at.w + was.left + was.right, at.h + was.top + was.bottom)
-    Cropping { was, had, now: was, wide, tall, flip_x: isocast.proto.flag(tr, "flip_horizontal", false), flip_y: isocast.proto.flag(tr, "flip_vertical", false) }
+    Cropping { was, had, now: was, wide, tall, flip_x, flip_y }
 }
 
 /// The box and what's cut with handle `i` dragged by `by`. The far side stays, and there's always a pixel left.
@@ -102,16 +100,21 @@ pub fn Turned.cropped(t: Turned, by: Spot, i: u64, c: Cropping) -> (Area, Cut4) 
         Cut4 { left: cut[0], top: cut[1], right: cut[2], bottom: cut[3] })
 }
 
-/// Converts a dragged on-canvas box back to the item's stored `rect`.
+/// Converts a dragged on-canvas box back to the item's stored parent-local `rect`.
 priv fn stage_grip_rect(g: Hold) -> Area {
-    if g.scale == 1.0 && g.tx == 0.0 && g.ty == 0.0 && !g.unbounded { return g.now }
-    let (cx, cy) = (g.now.x + g.now.w / 2.0, g.now.y + g.now.h / 2.0)
+    let flat = g.parent.is_identity()
+    if flat && g.scale == 1.0 && g.tx == 0.0 && g.ty == 0.0 && !g.unbounded { return g.now }
+    let wc = Spot { x: g.now.x + g.now.w / 2.0, y: g.now.y + g.now.h / 2.0 }
+    let lc = if flat { wc } else { g.parent.local(wc) }
     if g.unbounded && g.crop.is_none() && g.raw_rect.w > 0.0 && g.raw_rect.h > 0.0 {
-        return Area { x: (cx - g.tx - g.raw_rect.w / 2.0).round(), y: (cy - g.ty - g.raw_rect.h / 2.0).round(), w: g.raw_rect.w, h: g.raw_rect.h }
+        return Area { x: (lc.x - g.tx - g.raw_rect.w / 2.0).round(), y: (lc.y - g.ty - g.raw_rect.h / 2.0).round(), w: g.raw_rect.w, h: g.raw_rect.h }
     }
+    let (psx0, psy0): (f64, f64) = if flat { (1.0, 1.0) } else { g.parent.scales() }
+    let psx = if psx0 > 1e-9 && psx0.is_finite() { psx0 } else { 1.0 }
+    let psy = if psy0 > 1e-9 && psy0.is_finite() { psy0 } else { 1.0 }
     let sc = if g.scale > 0.0 && g.scale.is_finite() { g.scale } else { 1.0 }
-    let (rw, rh) = (std.num.max((g.now.w / sc).round(), 1.0), std.num.max((g.now.h / sc).round(), 1.0))
-    Area { x: (cx - g.tx - rw / 2.0).round(), y: (cy - g.ty - rh / 2.0).round(), w: rw, h: rh }
+    let (rw, rh) = (std.num.max((g.now.w / (psx * sc)).round(), 1.0), std.num.max((g.now.h / (psy * sc)).round(), 1.0))
+    Area { x: (lc.x - g.tx - rw / 2.0).round(), y: (lc.y - g.ty - rh / 2.0).round(), w: rw, h: rh }
 }
 
 /// What a drag sends for where it's got to, and for putting it back.
@@ -131,7 +134,9 @@ priv fn grip_edit(m: Model, g: Hold, back: bool) -> Option<std.json.Value> {
         pairs.push(("crop", if back { c.had.clone() } else { c.now.json() }))
     } else if g.unbounded && g.side.is_some() && g.raw_rect.w > 0.0 {
         let sc = if back { g.had_scale.clone() } else {
-            let k = std.num.clamp(g.now.w / g.raw_rect.w, 0.0001, 1000.0)
+            let ps0 = if g.parent.is_identity() { 1.0 } else { g.parent.scales().0 }
+            let ps = if ps0 > 1e-9 && ps0.is_finite() { ps0 } else { 1.0 }
+            let k = std.num.clamp(g.now.w / (g.raw_rect.w * ps), 0.0001, 1000.0)
             stage_tidy4(k)
         }
         pairs.push(("style", jo([("transform", jo([("scale", sc)]))])) )
@@ -236,7 +241,7 @@ test "a picture that doesn't fill its box is cropped from its own edges, so what
     learn(mut m, "engine", isocast.proto.parse_json("{\"sources\":[{\"source\":\"cam\",\"width\":720,\"height\":1280}]}")?)
     let raw = isocast.proto.setup_patch(m.raw, nest("scenes@a/items@cam", jo([("fit", js("contain")), ("align", js("left")), ("rect", rect_of(400.0, 300.0, 640.0, 640.0))])))
     apply_show(mut m, raw)
-    let t = fitted(m, "cam", Turned { at: Area { x: 400.0, y: 300.0, w: 640.0, h: 640.0 }, cos: 0.0, sin: 1.0 })
+    let t = fitted_with(m, "cam", Turned { at: Area { x: 400.0, y: 300.0, w: 640.0, h: 640.0 }, cos: 0.0, sin: 1.0 }, false, false)
     assert t.at.w == 360.0 && t.at.h == 640.0 && t.middle() == Spot { x: 720.0, y: 480.0 }
 }
 

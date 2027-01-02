@@ -35,6 +35,7 @@ priv struct Server {
     snap_queue: Vec<SnapJob> = [], snap_inflight: u64 = 0, snap_sheet_job: u64 = 0, snap_next: u64 = 0,
     checked_jobs: Vec<ApplyCheckedJob> = [], engine_announced: bool = false,
     overload: OverloadWatch = OverloadWatch {}, refused_limit: RefusedLimit = RefusedLimit {},
+    parity: StatusParity = StatusParity {},
     levels_last_ms: u64 = 0, levels_seq: u64 = 0, inv_poll_at: u64 = 0,
     inv: InventoryCache = InventoryCache {}, os_cache: OsProbeCache = OsProbeCache {},
     pending_manifests: PendingManifests = PendingManifests {},
@@ -49,7 +50,7 @@ priv struct Server {
     parameter_sets: Vec<Vec<u8>> = [[], [], [], [], [], []],
     unplugged: bool = false, zoomed_ids: Vec<str> = [], hidden: Vec<std.json.Value> = [], rates: Rates = Rates {}, frames_peer: u64 = 0, frames_id: u64 = 0, offers: Vec<isocast.proto.Request> = [], replay_saves: Vec<isocast.proto.Request> = [],
     microphones: Vec<MicWatch> = [], silent: bool = false, silent_since: u64 = 0, quiet_from: u64 = 0, env_key: bool = false, account: str = "", local: u64, extensions: Vec<Extension> = [], plugin_issues: Vec<PluginIssue> = [], warned_filters: Vec<str> = [], recording_roots: Vec<str> = [], root_bindings: Vec<RootBinding> = [], roots_state: RootState = RootState {}, project_root: str = "", project_path: str = "",
-    levels: [Level; 32] = [Level {}; 32], project_json: str = "", room: Room = Room {},
+    levels: [Level; 32] = [Level {}; 32], program_level: Level = Level {}, project_json: str = "", room: Room = Room {},
     reopen: bool = false, engine_retry_at: i64 = 0, engine_retry_step: u32 = 0, engine_warned: str = "", showing: Vec<Showing> = [], scene_tick: i64 = 0, portrait_offset: f64 = 0.0,
     portrait: Option<Uplink> = .None, portrait_header: Vec<u8> = [], portrait_at: u64 = 0,
     buffer: Option<Buffer> = .None, retry_at: u64 = 0, shots: Vec<Shot> = [], plan: Plan = Plan {}, last_show: str = "", show_saved_ms: u64 = 0, show_dirty: bool = false,
@@ -57,6 +58,8 @@ priv struct Server {
     held: Vec<str> = [], hotkeys: GlobalHotkeysState = GlobalHotkeysState {}, book: Book, cfg: Settings, ctl: isocast.control.Controller, clients: Vec<Client> = [], demand: Demand = Demand {},
     splitting: Option<(u64, str)> = .None,
     stinger_probed: std.BTreeMap<str, i64> = std.BTreeMap.new<str, i64>(), stinger_rev: u64 = 0,
+    live_pics: LivePicSnapshot = LivePicSnapshot {}, pic_rev: u64 = 0, layout_gen: u64 = 0,
+    resolved_gets: Vec<PendingResolvedGet> = [], resolved_cache: ResolvedCache = ResolvedCache {},
     mutes: MuteTimeline = MuteTimeline {},
     low_space: bool = false, index_bytes: u64 = 0, committed: u64 = 0, starting: Option<(u64, str)> = .None,
     starting_split: bool = false, starting_setup: bool = false,
@@ -162,6 +165,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                 s.engine_warned = ""
                 clear_vst_bypass(mut s)
                 s.levels = [Level {}; 32]
+                s.program_level = Level {}
                 let filters = excluded_apps(s.ctl.setup)
                 if filters != s.exclusions {
                     privacy_cut(mut s)
@@ -327,6 +331,7 @@ priv fn handle_for(mut s: Server, client: u64, method: str, out: isocast.control
                     await_draw(mut s, client, text, "cover")
                 }
                 s.levels = [Level {}; 32]
+                s.program_level = Level {}
             },
             .PersistCover(c) => apply_cover_persist(mut s, mut delivery, c),
             .SetDebug(debug) => apply_set_debug(mut s, debug),
@@ -416,7 +421,7 @@ priv fn file_counts(s: Server, frames: u64, counts: [Counts; 18], final: bool) -
         for i in 0..session.manifest.files.len() {
             let f = session.manifest.files[i]
             let c = counts[i]
-            let length = if final && c.stopped { frames } else { c.slots+c.head }
+            let length = if final && c.stopped { output_slots_for(frames, f.fps, s.ctl.setup.canvas.fps) } else { c.slots+c.head }
             rows.push(isocast.control.FileStats { source: f.source.clone(), frames: c.pictures,
                 audio_dropouts: f.audio_stops.len(), dropped_frames: length.saturating_sub(c.pictures), start_offset_seconds: c.head.to_f64()/f.fps.to_f64(), output_active: !c.stopped,
                 committed_seconds: if s.committed > 0 { .Some(s.committed.to_f64()/48000.0) } else { .None },
@@ -474,7 +479,7 @@ priv fn finished(mut s: Server, split: bool, frames: u64, counts: [Counts; 18], 
     let elapsed = mediatime.rescale(frames.to_i64(), mediatime.TICKS_PER_SEC, s.ctl.setup.canvas.fps.to_u64(), .HalfUp, 0) ?? 0
     let end = if session.frozen.is_some() { ticks() }
         else if (try session.clock.to_host(elapsed)) is .Ok(pos) { pos.tick } else { ticks() }
-    let report = isocast.control.Report { session: m.session.clone(), take: m.take_index, files, end_tick: .Some(end) }
+    let report = isocast.control.Report { session: m.session.clone(), take: m.take_index, files, end_tick: .Some(end), cut_seconds: .Some(cut_sec), captures: s.parity.media.last_captures.clone() }
     if !split && session.next is .Some(next) {
         let canceled = next.manifest.clone()
         if s.splitting.take() is .Some(cut) {
@@ -616,9 +621,10 @@ priv fn message(mut s: Server, msg: Notice)
                 s.ctl.session = .Some(current)
             }
         },
-        .Levels { rows, version, epoch } => {
+        .Levels { rows, program, version, epoch } => {
             if version == s.demand.version && epoch == s.demand.epoch {
                 s.levels = rows
+                s.program_level = program
                 s.levels_seq = s.levels_seq.wrapping_add(1)
                 advice_note_levels(mut s)
                 mic_watch(mut s, true)
@@ -657,10 +663,17 @@ priv fn message(mut s: Server, msg: Notice)
         },
         .CoverApplied { epoch, drawn, active, take, file_slot, on } => {
             let at = cover_slot_seconds(file_slot, s.ctl.setup.canvas.fps)
-            while !s.cover_edges.is_empty() && s.cover_edges[0].0 <= epoch {
-                let (_, edge_on, edge_take, idx) = s.cover_edges.try_remove(0) ?? break
+            let kept: Vec<(u64, bool, u64, u64)> = []
+            for edge in s.cover_edges {
+                let (edge_epoch, edge_on, edge_take, idx) = edge
+                if edge_epoch > epoch { kept.push(edge); continue }
                 if active && s.ctl.session.take() is .Some(current) {
-                    if current.manifest.take_index == take && edge_take == take && idx < current.manifest.covers.len() {
+                    // Keep an earlier take's unacknowledged edge when the next
+                    // take's CoverApplied races ahead of the writer's Finished,
+                    // so finished() still clamps it to cut_sec.
+                    if edge_take < take && current.manifest.take_index == edge_take {
+                        kept.push(edge)
+                    } else if current.manifest.take_index == take && edge_take == take && idx < current.manifest.covers.len() {
                         if edge_on {
                             current.manifest.covers[idx].start_seconds = at
                             if current.manifest.covers[idx].end_seconds is .Some(e) && e < at {
@@ -675,6 +688,7 @@ priv fn message(mut s: Server, msg: Notice)
                     s.ctl.session = .Some(current)
                 }
             }
+            s.cover_edges = kept
             confirm_draw(mut s, epoch, on, drawn)
         },
         .Committed { take, samples, index_bytes, bytes, available } => {
@@ -744,9 +758,11 @@ priv fn message(mut s: Server, msg: Notice)
             let row = isocast.proto.Incident { incident_id: 1, scope: if iso { "source" } else { "output" },
                 owner_id: if iso && m.files.len() > 1 { m.files[1].source.clone() } else { "program" },
                 fault_kind: if iso { "capture_stopped" } else { "invalid_session" },
-                state: if iso { "ended_early" } else { "resumed" }, fps: s.ctl.setup.canvas.fps,
+                state: if iso { "ended_early" } else { "resumed" },
+                fps: if iso && m.files.len() > 1 { m.files[1].fps } else { s.ctl.setup.canvas.fps },
                 reason: if iso { "injected capture failure" } else if injected { "injected ${Host.label(.Video)} $status; recreated session" } else { "${Host.label(.Video)} $status; recreated session" },
-                first_lost_slot: frame, end_slot_exclusive: if iso { frame+1 } else { frame },
+                first_lost_slot: if iso && m.files.len() > 1 { output_slots_for(frame, m.files[1].fps, s.ctl.setup.canvas.fps) } else { frame },
+                end_slot_exclusive: if iso && m.files.len() > 1 { output_slots_for(frame, m.files[1].fps, s.ctl.setup.canvas.fps)+1 } else if iso { frame+1 } else { frame },
                 attempts_started: if iso { 0 } else { 1 } }
             s.incident = .Some(row.clone())
             let sig = isocast.control.Signal.EncoderIncident { session: m.session.clone(), take: m.take_index, incident: row }
@@ -873,9 +889,9 @@ priv fn validate_start(mut s: Server, req: isocast.proto.Request, caller: isocas
                 if !prores && f.codec != "h264" && f.codec != "hevc" { fail fault("recording ${f.source}.encoder.codec: choose h264, hevc or ProRes") }
                 if f.codec == "h264" && f.bit_depth != 8 { fail fault("recording ${f.source}.encoder.bit_depth: H.264 requires 8") }
                 if prores && !f.path.ends_with(".mov") { fail fault("recording ${f.source}.encoder.container: use mov for ProRes") }
-                if f.fps != preview.setup.canvas.fps { fail fault("recording.iso: use the canvas frame rate") }
+                check_output_fps(f, preview.setup.canvas.fps)?
             }
-            if s.cfg.os == "windows" { check_hevc10_start(preview.setup, manifest)? }
+            if s.cfg.os == "windows" || s.cfg.os == "linux" { check_encoders_start(preview.setup, manifest)? }
             let dir = std.path.parent_in(std.path.host_flavor(), manifest.folder) ?? fail fault("invalid recording folder")
             if manifest.folder.len() > 960 { fail fault("recording folder too long") }
             let seconds = isocast.proto.get(req.params, "seconds").as_f64() ?? 0.0
@@ -923,7 +939,8 @@ priv fn output_spec_with(setup: isocast.proto.Setup, devices: std.json.Value) ->
     for src in setup.sources {
         if isocast.control.audio_only(src.kind) || !(src.iso || (on && ids.contains(src.id))) { continue }
         isos.push(isocast.proto.array([isocast.proto.string(src.id), isocast.proto.value(src.width),
-            isocast.proto.value(src.height), isocast.proto.value(isocast.proto.iso_source_bit_depth(setup, src.id)),
+            isocast.proto.value(src.height), isocast.proto.value(isocast.control.iso_record_fps(src, setup.canvas.fps)),
+            isocast.proto.value(isocast.proto.iso_source_bit_depth(setup, src.id)),
             isocast.proto.value(isocast.control.iso_tracks(setup, src))]))
     }
     isocast.proto.object([
@@ -1129,17 +1146,25 @@ priv fn dispatch_request(
     } else { [] }
     if req.method == "shared_frames" || req.method.starts_with("projector_") {
         if req.notification { return .Handled { replied: true } }
-        if scope != 0 || !(caller is .LocalPerson { .. }) {
+        let ws_ok = projector_ws_allowed(scope, caller, req.method)
+        if (scope != 0 || !(caller is .LocalPerson { .. })) && !ws_ok {
             let err = isocast.proto.denied("projectors: local viewer required")
             emit_refused(mut s, caller, req.method, err)
             if hotkey { return .Failed(err) }
             queue(mut s, id, isocast.proto.failure(req.id, err))
             return .Handled { replied: true }
         }
-        let result = if req.method == "shared_frames" { try share(mut s, peer, req.params) } else { try projectors(mut s, req.method, req.params) }
+        let result = if req.method == "shared_frames" { try share(mut s, peer, req.params) }
+            else if ws_ok { try projectors_ws(mut s, req.method, req.params) }
+            else { try projectors(mut s, req.method, req.params) }
         match result {
             .Ok(v) => { if !hotkey { queue(mut s, id, isocast.proto.success(req.id, v)) }; return .Handled { replied: !hotkey } },
-            .Err(e) => { if hotkey { return .Failed(e) }; queue(mut s, id, isocast.proto.failure(req.id, e)); return .Handled { replied: true } },
+            .Err(e) => {
+                if ws_ok && e.code == isocast.proto.NOT_PERMITTED { emit_refused(mut s, caller, req.method, e) }
+                if hotkey { return .Failed(e) }
+                queue(mut s, id, isocast.proto.failure(req.id, e))
+                return .Handled { replied: true }
+            },
         }
     }
     if req.method == "remote_pair_cancel" {
@@ -1524,6 +1549,7 @@ priv fn dispatch_request(
             out.reply = .Immediate(isocast.proto.success(req.id, updated))
         }
     }
+    if !hotkey && req.method == "get" { let _ = maybe_defer_resolved_get(mut s, id, caller, req, mut out) }
     if out.reply is .Immediate(raw) && req.method == "apply" &&
         (!s.plan.info.is_empty() || s.plan.queue.held_since_ms().is_some()) {
         let result = isocast.proto.get(std.json.Value.parse(raw) ?? .Null, "result")
