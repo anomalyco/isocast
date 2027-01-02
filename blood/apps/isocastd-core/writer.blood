@@ -294,17 +294,20 @@ priv fn write_take(b: Bridge, cfg: Settings, run: u64, take: u64, delay: u32, re
     }
     let m = std.json.decode<isocast.proto.Manifest>(raw) ?? fail fault("manifest decode")
     wdirs.session = m.session.clone()
+    let mpath = isocast.proto.manifest_path(m)
+    let manifest_retry = false
+    let manifest_retries = 0u32
     if apply_take_manifest_sizes(mut m, sizes) {
         if isocast.proto.encode_manifest_bounded(m) is .Some(json) {
             if begin_live_manifest_sizes(b, run, take) {
-                write_live_manifest(b, cfg, wdirs.proj_pin, run, take, json)
+                manifest_retry = write_live_manifest(b, cfg, wdirs.proj_pin, run, take, mpath, json, mut manifest_retries)
             }
-        } else if !manifest_key_sealed(b, run, take) { notice(b, .ManifestFailed(take)) }
+        } else if !manifest_key_sealed(b, run, take) { notice(b, .ManifestFailed { take, code: MANIFEST_ERR_ENCODE }) }
     }
     // Drain any update queued for this take before .Begin was consumed (or
     // preserved by an earlier take) without needing another .Persist wakeup.
-    if begin_live_manifest_persist(b, run, take, isocast.proto.manifest_path(m)) is .Some(json) {
-        write_live_manifest(b, cfg, wdirs.proj_pin, run, take, json)
+    if !manifest_retry && begin_live_manifest_persist(b, run, take, mpath) is .Some(json) {
+        manifest_retry = write_live_manifest(b, cfg, wdirs.proj_pin, run, take, mpath, json, mut manifest_retries)
     }
     if m.files.is_empty() || m.files.len() > headers.len() { fail fault("unsupported output count") }
     let sinks = Vec.new_linear<Sink>()
@@ -354,8 +357,8 @@ priv fn write_take(b: Bridge, cfg: Settings, run: u64, take: u64, delay: u32, re
     loop {
         let msg = b.disk.recv() ?? { salvage_open_sinks(mut sinks); fail fault("writer stopped") }
         if msg is .Persist {
-            if begin_live_manifest_persist(b, run, take, isocast.proto.manifest_path(m)) is .Some(json) {
-                write_live_manifest(b, cfg, wdirs.proj_pin, run, take, json)
+            if begin_live_manifest_persist(b, run, take, mpath) is .Some(json) {
+                manifest_retry = write_live_manifest(b, cfg, wdirs.proj_pin, run, take, mpath, json, mut manifest_retries)
             }
             continue
         }
@@ -419,6 +422,12 @@ priv fn write_take(b: Bridge, cfg: Settings, run: u64, take: u64, delay: u32, re
             return
         }
         if msg is .Pulse { frames, pending, failed, recovering } {
+            if manifest_retry {
+                manifest_retry = false
+                if begin_live_manifest_persist(b, run, take, mpath) is .Some(json) {
+                    manifest_retry = write_live_manifest(b, cfg, wdirs.proj_pin, run, take, mpath, json, mut manifest_retries)
+                }
+            }
             // Probe free space off the video clock and socket loop. Let the
             // normal stop drain pending packets and finalize all files.
             let now = micros()
