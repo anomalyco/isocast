@@ -12,8 +12,15 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #include <wchar.h>
+#include "process_clock.h"
+
+static _Atomic bool g_helper_mode = false;
+void blood_wasapi_enable_helper(void) {
+    atomic_store_explicit(&g_helper_mode, true, memory_order_release);
+}
 
 #ifndef AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
 #define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
@@ -526,7 +533,7 @@ static int verify_exclude_pid(DWORD pid, HANDLE *out_proc) {
     if (!h) return UNSUPPORTED;
     if (WaitForSingleObject(h, 0) != WAIT_TIMEOUT) { CloseHandle(h); return UNSUPPORTED; }
     FILETIME ft_now = {0};
-    GetSystemTimeAsFileTime(&ft_now);
+    GetSystemTimePreciseAsFileTime(&ft_now);
     uint64_t taken = ft_to_u64(ft_now);
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) { CloseHandle(h); return UNSUPPORTED; }
@@ -568,7 +575,7 @@ static int resolve_tree(const WCHAR *identity, bool exclude_mode, DWORD *out_pid
     if (!binary[0]) return INVALID;
 
     FILETIME ft_now = {0};
-    GetSystemTimeAsFileTime(&ft_now);
+    GetSystemTimePreciseAsFileTime(&ft_now);
     uint64_t taken = ft_to_u64(ft_now);
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -748,6 +755,32 @@ static HRESULT process_client(DWORD pid, bool exclude, IAudioClient **out) {
     }
     FreeLibrary(lib);
     return hr;
+}
+
+HRESULT wasapi_process_client(DWORD pid, bool exclude, IAudioClient **out) {
+    return process_client(pid, exclude, out);
+}
+int wasapi_verify_exclude_pid(DWORD pid, HANDLE *out_proc) {
+    return verify_exclude_pid(pid, out_proc);
+}
+bool wasapi_unavailable(HRESULT hr) {
+    return unavailable(hr);
+}
+WCHAR *wasapi_self_exe_alloc(void) {
+    return query_image_name_alloc(GetCurrentProcess());
+}
+WCHAR *wasapi_process_image_alloc(DWORD pid) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return NULL;
+    WCHAR *out = query_image_name_alloc(h);
+    CloseHandle(h);
+    return out;
+}
+uint64_t wasapi_query_creation_time(DWORD pid) {
+    return query_creation_time(pid, NULL);
+}
+uint64_t wasapi_ticks(uint64_t count, uint64_t hz) {
+    return ticks(count, hz);
 }
 
 typedef struct { float pcm[2 * Q]; int64_t pts; } Block;
@@ -1030,8 +1063,353 @@ done:
     return rc;
 }
 
+static void capture_pcm_units(Stream *s, const float *src, unsigned n, int64_t pts, uint64_t frame_units) {
+    for (unsigned i = 0; i < n; ++i) {
+        unsigned j = s->offset;
+        if (!j) {
+            pc_i128 off = pc_units_to_ticks((pc_i128)i * (pc_i128)frame_units);
+            pc_i128 p = (pc_i128)pts + off;
+            s->partial.pts = p > (pc_i128)INT64_MAX ? INT64_MAX : (p < (pc_i128)INT64_MIN ? INT64_MIN : (int64_t)p);
+        }
+        size_t base = (size_t)i * s->channels;
+        float left = src ? clamp(src[base + s->first]) : 0;
+        s->partial.pcm[j] = left;
+        s->partial.pcm[Q + j] = s->stereo ? (src ? clamp(src[base + s->second]) : 0) : left;
+        if (++s->offset == Q) {
+            if (!push(&s->ring, &s->partial)) atomic_fetch_add(&s->xruns, 1);
+            s->offset = 0;
+        }
+    }
+    atomic_fetch_add(&s->frames, n);
+}
+
+static int inproc_next_packet(IAudioCaptureClient *cap, LbPacket *pkt, float *dst, bool excl) {
+    UINT32 next = 0;
+    HRESULT hr = IAudioCaptureClient_GetNextPacketSize(cap, &next);
+    if (FAILED(hr)) return excl ? UNSUPPORTED : DEVICE;
+    if (next == 0) return 0;
+    if (next > PC_MAX_FRAMES) return excl ? UNSUPPORTED : DEVICE;
+    BYTE *data = NULL;
+    UINT32 frames = 0;
+    DWORD flags = 0;
+    UINT64 pos = 0, qpc = 0;
+    hr = IAudioCaptureClient_GetBuffer(cap, &data, &frames, &flags, &pos, &qpc);
+    if (FAILED(hr)) return excl ? UNSUPPORTED : DEVICE;
+    if (hr == AUDCLNT_S_BUFFER_EMPTY || frames == 0) return 0;
+    if (frames > PC_MAX_FRAMES) {
+        (void)IAudioCaptureClient_ReleaseBuffer(cap, frames);
+        return excl ? UNSUPPORTED : DEVICE;
+    }
+    size_t nfloats = (size_t)frames * 2u;
+    uint64_t nf = 0;
+    if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) || !data) {
+        memset(dst, 0, nfloats * sizeof(float));
+        flags |= AUDCLNT_BUFFERFLAGS_SILENT;
+    } else {
+        for (size_t i = 0; i < nfloats; ++i) {
+            float v;
+            memcpy(&v, data + i * 4u, 4u);
+            if (isfinite(v)) dst[i] = v; else { dst[i] = 0.0f; ++nf; }
+        }
+    }
+    if (FAILED(IAudioCaptureClient_ReleaseBuffer(cap, frames))) return excl ? UNSUPPORTED : DEVICE;
+    *pkt = (LbPacket){ frames, flags, qpc, nf };
+    return 1;
+}
+
+static DWORD process_worker(Stream *s) {
+    bool excl = s->mode == MODE_EXCLUDE_PID || s->mode == MODE_EXCLUDE_APP;
+    bool use_helper = atomic_load_explicit(&g_helper_mode, memory_order_acquire);
+    HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    int rc = SUCCEEDED(co) ? 0 : (excl ? UNSUPPORTED : DEVICE);
+    HANDLE data_wake = NULL;
+    PcMonitor *mon = NULL;
+    LbHelper *active = NULL;
+    LbHelper *standby = NULL;
+    PcSpliceBuffer sb = {0};
+    bool sb_ok = false;
+    float *act_pcm = NULL, *sb_pcm = NULL, *extra_pcm = NULL;
+
+    if (!rc) {
+        if (s->mode >= MODE_INCLUDE_APP) {
+            rc = resolve_tree(s->uid, excl, &s->pid, &s->target_proc);
+        } else if (excl) {
+            rc = verify_exclude_pid(s->pid, &s->target_proc);
+        } else {
+            s->target_proc = OpenProcess(SYNCHRONIZE, FALSE, s->pid);
+        }
+    }
+    if (!rc) {
+        s->channels = 2;
+        s->rate = PC_SAMPLE_RATE;
+        if (s->first >= s->channels || (s->stereo && (s->second >= s->channels || s->second == s->first))) {
+            rc = INVALID;
+        }
+    }
+    if (!rc && s->target_proc && WaitForSingleObject(s->target_proc, 0) != WAIT_TIMEOUT) {
+        rc = excl ? UNSUPPORTED : DEVICE;
+    }
+    if (!rc) {
+        /* 128 Q128 blocks (~341 ms) gives headroom for leading-standby splice bursts. */
+        s->ring.cap = 128;
+        s->ring.slots = calloc(s->ring.cap, sizeof(Block));
+        data_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+        act_pcm = malloc((size_t)PC_MAX_FRAMES * 2u * sizeof(float));
+        if (use_helper) {
+            sb_pcm = malloc((size_t)PC_MAX_FRAMES * 2u * sizeof(float));
+            extra_pcm = malloc((size_t)PC_NEW_BUF_CAP_FRAMES * 2u * sizeof(float));
+            sb_ok = pc_splice_init(&sb);
+        }
+        if (!s->ring.slots || !data_wake || !act_pcm || (use_helper && (!sb_pcm || !extra_pcm || !sb_ok))) {
+            rc = CAPACITY;
+        }
+    }
+    if (!rc) {
+        /* Always pass strict_start=false so dual-output apps degrade to the
+         * default render endpoint's clock instead of refusing capture (B3). */
+        const WCHAR *ident = (s->mode >= MODE_INCLUDE_APP) ? s->uid : NULL;
+        rc = pc_monitor_start(s->pid, ident, excl, use_helper, false, s->stop, data_wake, &mon);
+    }
+    if (!rc) {
+        if (use_helper) {
+            /* Never silently fall back to in-process when helper mode is enabled. */
+            rc = lb_helper_spawn(s->pid, excl, s->stop, NULL, &active);
+        } else {
+            HRESULT hr = process_client(s->pid, excl, &s->client);
+            if (FAILED(hr)) {
+                rc = unavailable(hr) ? (excl ? UNSUPPORTED : DEVICE) : UNSUPPORTED;
+            } else {
+                WAVEFORMATEX fmt = { WAVE_FORMAT_IEEE_FLOAT, 2, PC_SAMPLE_RATE, PC_SAMPLE_RATE * 8, 8, 32, 0 };
+                DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_LOOPBACK |
+                              AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+                if (FAILED(initialize(s, NULL, &fmt, flags)) ||
+                    FAILED(IAudioClient_SetEventHandle(s->client, s->event)) ||
+                    FAILED(IAudioClient_GetService(s->client, &capture_iid, (void **)&s->capture))) {
+                    rc = UNSUPPORTED;
+                } else if (FAILED(IAudioClient_Start(s->client))) {
+                    rc = excl ? UNSUPPORTED : DEVICE;
+                }
+            }
+        }
+    }
+    if (!rc && s->target_proc && WaitForSingleObject(s->target_proc, 0) != WAIT_TIMEOUT) {
+        rc = excl ? UNSUPPORTED : DEVICE;
+    }
+    if (!rc) blood_wasapi_realtime(2666667, 1333333, 2666667);
+    atomic_store(&s->error, rc);
+    SetEvent(s->ready);
+
+    if (!rc) {
+        PcPacketClock act_clk = {0}, sb_clk = {0};
+        PcTimeline tl;
+        pc_timeline_init(&tl);
+        bool has_last_pts = false, has_act_end = false, has_sb_end = false, force_disc = false;
+        int64_t last_pts = 0;
+        uint64_t act_end_qpc = 0, sb_end_qpc = 0;
+
+        for (;;) {
+            if (WaitForSingleObject(s->stop, 0) == WAIT_OBJECT_0) break;
+            if (use_helper && !standby) {
+                LbHelper *opened = NULL;
+                if (pc_monitor_poll_standby(mon, &opened)) {
+                    if (opened) {
+                        pc_splice_reset_standby(&sb);
+                        memset(&sb_clk, 0, sizeof sb_clk);
+                        has_sb_end = false;
+                        standby = opened;
+                    } else {
+                        /* Restart cooldown on failure so timed-out spawns do not spin. */
+                        pc_timeline_mark_attempt(&tl);
+                    }
+                }
+            }
+            HANDLE waits[5];
+            DWORD nw = 0;
+            DWORD proc_idx = UINT32_MAX;
+            waits[nw++] = s->stop;
+            /* In exclude mode, check target_proc ahead of data events (N2). */
+            if (excl && s->target_proc) { proc_idx = nw; waits[nw++] = s->target_proc; }
+            waits[nw++] = data_wake;
+            waits[nw++] = use_helper ? lb_helper_event(active) : s->event;
+            if (standby) waits[nw++] = lb_helper_event(standby);
+            if (!excl && s->target_proc) { proc_idx = nw; waits[nw++] = s->target_proc; }
+
+            DWORD w = WaitForMultipleObjects(nw, waits, FALSE, INFINITE);
+            if (w == WAIT_OBJECT_0) break;
+            if (w == WAIT_FAILED || w < WAIT_OBJECT_0 || (w - WAIT_OBJECT_0) >= nw) {
+                atomic_store(&s->error, excl ? UNSUPPORTED : DEVICE);
+                break;
+            }
+            bool exited = (w - WAIT_OBJECT_0) == proc_idx;
+            if (exited && excl) {
+                atomic_store(&s->error, UNSUPPORTED);
+                break;
+            }
+
+            bool stop_loop = false;
+            for (;;) {
+                if (WaitForSingleObject(s->stop, 0) == WAIT_OBJECT_0) { stop_loop = true; break; }
+                LbPacket pkt = {0};
+                int pr;
+                int pop_rc = excl ? UNSUPPORTED : DEVICE;
+                if (use_helper) {
+                    uint64_t dropped = 0;
+                    pr = lb_helper_pop(active, &pkt, act_pcm, &dropped, &pop_rc);
+                    if (dropped) atomic_fetch_add(&s->xruns, dropped);
+                } else {
+                    pr = inproc_next_packet(s->capture, &pkt, act_pcm, excl);
+                    if (pr < 0) { pop_rc = pr; pr = -1; }
+                }
+                if (pr == 0) {
+                    if (exited) { atomic_store(&s->error, excl ? UNSUPPORTED : DEVICE); stop_loop = true; }
+                    break;
+                }
+                if (pr < 0) { atomic_store(&s->error, pop_rc); stop_loop = true; break; }
+
+                uint64_t eff_qpc = 0, gap = 0;
+                bool reanchored = false;
+                int cs = pc_packet_clock_step(&act_clk, pkt.frames, pkt.qpc_100ns, pkt.flags,
+                                              &eff_qpc, &gap, &reanchored);
+                if (cs == 0) continue;
+                if (cs < 0) { atomic_store(&s->error, excl ? UNSUPPORTED : DEVICE); stop_loop = true; break; }
+
+                uint64_t net_gap = use_helper ? pc_splice_absorb_gap(&sb, gap) : gap;
+                if (use_helper && (net_gap > 0 || reanchored)) {
+                    pc_splice_clear_rings_on_gap(&sb);
+                    has_sb_end = false;
+                }
+                size_t drop_n = use_helper ? pc_splice_accept_active(&sb, act_pcm, pkt.frames) : 0;
+                size_t keep = (size_t)pkt.frames - drop_n;
+                if (keep > 0) {
+                    uint64_t span_hns = ((uint64_t)pkt.frames * PC_HNS_PER_SEC + PC_SAMPLE_RATE / 2) / PC_SAMPLE_RATE;
+                    act_end_qpc = eff_qpc + span_hns;
+                    has_act_end = true;
+                    uint64_t fu = pc_monitor_frame_units(mon);
+                    int64_t raw_ticks = (int64_t)ticks(eff_qpc, HNS);
+                    int64_t pts = pc_timeline_packet_time(&tl, raw_ticks, (uint32_t)keep, net_gap, fu);
+                    last_pts = pts;
+                    has_last_pts = true;
+                    if (pc_timeline_check_unspliced_limit(&tl)) {
+                        atomic_fetch_add(&s->xruns, 1);
+                    }
+                    bool disc = net_gap > 0 || reanchored || force_disc;
+                    force_disc = false;
+                    if (disc) {
+                        s->offset = 0;
+                        atomic_fetch_add(&s->xruns, 1);
+                    }
+                    const float *src = (pkt.flags & AUDCLNT_BUFFERFLAGS_SILENT) ? NULL : (act_pcm + drop_n * 2u);
+                    capture_pcm_units(s, src, (unsigned)keep, pts, fu);
+                }
+                if (use_helper && !standby && pc_timeline_should_request_splice(&tl) &&
+                    pc_monitor_request_standby(mon)) {
+                    pc_timeline_mark_attempt(&tl);
+                }
+            }
+            if (stop_loop) break;
+
+            if (use_helper && standby) {
+                bool sb_failed = false, sb_advanced = false;
+                for (;;) {
+                    LbPacket sp = {0};
+                    uint64_t dropped = 0;
+                    int src_rc = 0;
+                    int pr = lb_helper_pop(standby, &sp, sb_pcm, &dropped, &src_rc);
+                    if (pr == 0) break;
+                    if (pr < 0) { sb_failed = true; break; }
+                    uint64_t sqpc = 0, sgap = 0;
+                    bool srea = false;
+                    int cs = pc_packet_clock_step(&sb_clk, sp.frames, sp.qpc_100ns, sp.flags,
+                                                  &sqpc, &sgap, &srea);
+                    if (cs == 0) continue;
+                    if (cs < 0) { sb_failed = true; break; }
+                    if (sgap > 0 || srea) pc_splice_clear_standby_ring(&sb);
+                    if (!pc_splice_push_standby(&sb, sb_pcm, sp.frames)) { sb_failed = true; break; }
+                    uint64_t span_hns = ((uint64_t)sp.frames * PC_HNS_PER_SEC + PC_SAMPLE_RATE / 2) / PC_SAMPLE_RATE;
+                    sb_end_qpc = sqpc + span_hns;
+                    has_sb_end = true;
+                    sb_advanced = true;
+                }
+                if (sb_failed) {
+                    pc_splice_reset_standby(&sb);
+                    has_sb_end = false;
+                    pc_timeline_mark_attempt(&tl);
+                    pc_monitor_retire(mon, standby);
+                    standby = NULL;
+                } else if (sb_advanced) {
+                    int64_t qpc_diff = pc_qpc_tail_diff_frames(has_act_end, act_end_qpc, has_sb_end, sb_end_qpc);
+                    int64_t exp_drift = (int64_t)llround(tl.drift_frames);
+                    PcSpliceDecision dec = pc_splice_try_align(&sb, exp_drift, qpc_diff);
+                    if (dec.kind == PC_SPLICE_MATCHED) {
+                        LbHelper *old = active;
+                        active = standby;
+                        standby = NULL;
+                        act_clk = sb_clk;
+                        pc_timeline_reset_drift(&tl);
+                        pc_monitor_retire(mon, old);
+                        size_t ex = pc_splice_commit_matched(&sb, dec.next_new_frame, extra_pcm);
+                        if (ex > 0) { act_end_qpc = sb_end_qpc; has_act_end = has_sb_end; }
+                        has_sb_end = false;
+                        size_t at = 0;
+                        while (at < ex && WaitForSingleObject(s->stop, 0) != WAIT_OBJECT_0) {
+                            size_t chunk = (ex - at) > 480u ? 480u : (ex - at);
+                            uint64_t fu = pc_monitor_frame_units(mon);
+                            int64_t raw_now = has_last_pts ? last_pts : (int64_t)blood_wasapi_now();
+                            int64_t pts = pc_timeline_packet_time(&tl, raw_now, (uint32_t)chunk, 0, fu);
+                            last_pts = pts;
+                            has_last_pts = true;
+                            capture_pcm_units(s, extra_pcm + at * 2u, (unsigned)chunk, pts, fu);
+                            at += chunk;
+                        }
+                    } else if (dec.kind == PC_SPLICE_FAILED) {
+                        LbHelper *old = active;
+                        active = standby;
+                        standby = NULL;
+                        act_clk = sb_clk;
+                        pc_i128 est_lag = (pc_i128)exp_drift - (pc_i128)qpc_diff;
+                        pc_timeline_reset_drift(&tl);
+                        has_act_end = false;
+                        has_sb_end = false;
+                        atomic_fetch_add(&s->xruns, 1);
+                        pc_monitor_retire(mon, old);
+                        if (est_lag > 0) {
+                            size_t sk = est_lag > (pc_i128)SIZE_MAX ? SIZE_MAX : (size_t)est_lag;
+                            pc_splice_commit_failed(&sb, sk);
+                        } else {
+                            pc_splice_commit_failed(&sb, 0);
+                            uint64_t gf = (-est_lag) > (pc_i128)UINT64_MAX ? UINT64_MAX : (uint64_t)(-est_lag);
+                            int64_t nt = 0;
+                            if (gf > 0 && pc_timeline_advance_gap(&tl, gf, pc_monitor_frame_units(mon), &nt)) {
+                                last_pts = nt;
+                                has_last_pts = true;
+                            }
+                        }
+                        force_disc = true;
+                    }
+                }
+            }
+        }
+        if (s->client) IAudioClient_Stop(s->client);
+    }
+
+    blood_wasapi_revert();
+    pc_monitor_stop(mon);
+    if (standby) lb_helper_close(standby, false);
+    if (active) lb_helper_close(active, true);
+    if (s->capture) { IAudioCaptureClient_Release(s->capture); s->capture = NULL; }
+    if (s->client) { IAudioClient_Release(s->client); s->client = NULL; }
+    pc_splice_free(&sb);
+    free(extra_pcm);
+    free(sb_pcm);
+    free(act_pcm);
+    if (data_wake) CloseHandle(data_wake);
+    if (SUCCEEDED(co)) CoUninitialize();
+    return 0;
+}
+
 static DWORD WINAPI worker(void *arg) {
     Stream *s = arg;
+    if (s->mode >= MODE_INCLUDE_PID) return process_worker(s);
     bool excl = s->mode == MODE_EXCLUDE_PID || s->mode == MODE_EXCLUDE_APP;
     HRESULT co = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     int rc = SUCCEEDED(co) ? setup(s) : (excl ? UNSUPPORTED : DEVICE);

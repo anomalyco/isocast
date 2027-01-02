@@ -15,7 +15,7 @@ priv const ADVICE_AWAKE_POLL_MS: u64 = 50
 priv const ADVICE_MAX_PLAN_CACHE: u64 = 128
 
 @derive(Copy)
-priv struct AdvicePeak { present: bool = false, peak: f32 = 0.0, at_ms: u64 = 0 }
+priv struct AdvicePeak { present: bool = false, peak: f32 = 0.0, peak_l: f32 = 0.0, peak_r: f32 = 0.0, at_ms: u64 = 0 }
 
 priv struct AdviceUndo {
     id: str, key: str, label: str, by: str, collection: str,
@@ -105,8 +105,18 @@ priv fn advice_note_levels(mut s: Server) needs { Host } {
         let m = s.levels[j]
         if !m.present { continue }
         let cur = s.advice_x.peaks[j]
-        if !cur.present || now.saturating_sub(cur.at_ms) > ADVICE_PEAK_HOLD_MS || m.peak >= cur.peak {
-            s.advice_x.peaks[j] = AdvicePeak { present: true, peak: m.peak, at_ms: now }
+        let expired = !cur.present || now.saturating_sub(cur.at_ms) > ADVICE_PEAK_HOLD_MS
+        if expired {
+            s.advice_x.peaks[j] = AdvicePeak { present: true, peak: m.peak, peak_l: m.peak_l, peak_r: m.peak_r, at_ms: now }
+        } else {
+            let pl = std.num.max(cur.peak_l, m.peak_l)
+            let pr = std.num.max(cur.peak_r, m.peak_r)
+            if m.peak >= cur.peak {
+                s.advice_x.peaks[j] = AdvicePeak { present: true, peak: m.peak, peak_l: pl, peak_r: pr, at_ms: now }
+            } else {
+                s.advice_x.peaks[j].peak_l = pl
+                s.advice_x.peaks[j].peak_r = pr
+            }
         }
     }
 }
@@ -241,6 +251,12 @@ priv fn advice_pump_split(mut s: Server) needs { Host, std.sys.Fs, mediaio.Stora
         if cv.recording.is_object() && isocast.proto.flag(cv.recording, "enabled", true) {
             let cf = std.num.max(1u64, cv.fps.to_u64())
             min_fps = if min_fps == 0 { cf } else { std.num.min(min_fps, cf) }
+        }
+    }
+    for mf in cur.manifest.files {
+        if mf.fps > 0 {
+            let ff = mf.fps.to_u64()
+            min_fps = if min_fps == 0 { ff } else { std.num.min(min_fps, ff) }
         }
     }
     if min_fps == 0 { min_fps = std.num.max(1u64, s.ctl.setup.canvas.fps.to_u64()) }
@@ -626,6 +642,7 @@ priv fn advice_snapshot(mut s: Server, setup: isocast.proto.Setup, live_setup: b
                     else { src.device.clone() }
                 } else { src.device.clone() }
                 let lv = isocast.advisor.Levels {}
+                let live_ch: Option<u32> = .None
                 let silent = false
                 if peaks_ok && slot < 32 {
                     let pk = s.advice_x.peaks[slot]
@@ -639,13 +656,22 @@ priv fn advice_snapshot(mut s: Server, setup: isocast.proto.Setup, live_setup: b
                         if !live_sound(src.kind) || !has_fx || raw_db >= -0.1 {
                             lv.peak = .Some(std.num.clamp((eff_db * 10.0).round(), -1200.0, 600.0).to_i32())
                         }
+                        if akind is .Mic && !src.mono && (pk.peak_l > 0.0 || pk.peak_r > 0.0) {
+                            let l_db = db(pk.peak_l)
+                            let r_db = db(pk.peak_r)
+                            if (l_db >= -36.0 && r_db <= -60.0) || (r_db >= -36.0 && l_db <= -60.0) {
+                                live_ch = .Some(1u32)
+                            } else if l_db >= -36.0 && r_db >= -36.0 {
+                                live_ch = .Some(2u32)
+                            }
+                        }
                     }
                 }
                 let active_in = if akind is .Mic { true } else { routed }
                 snap.audio_inputs.push(isocast.advisor.AudioInput {
                     id: src.id.clone(), kind: akind, active: active_in, device_id: dev_id,
                     sample_rate: sr, primary, muted: src.muted, silent,
-                    speech: akind is .Mic, stereo: !src.mono,
+                    speech: akind is .Mic, stereo: !src.mono, live_channels: live_ch,
                     exclude_self: !desktop_kind(src.kind), routed, monitor_only: mode == "monitor_only", levels: lv,
                 })
             }
