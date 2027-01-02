@@ -1375,7 +1375,7 @@ static IsoVstHost *audioHost(NSData *data, bool isolated) {
 // The media task owns staging and playout. The audio queue owns launch,
 // audio transfers and teardown. A slot is handed off once per 480 frames. Late
 // replies can never move to another slot, bus or privacy generation.
-enum { vstFrames = 480, vstDelay = 4, vstDepth = 8, vstBuses = 6 };
+enum { vstFrames = 480, vstDelay = 4, vstDepth = 16, vstBuses = 6 };
 typedef struct {
     uint8_t magic[4];
     uint32_t number[2], flags;
@@ -1393,7 +1393,41 @@ typedef struct {
     VstReply reply;
 } VstSlot;
 
+static const uint64_t vstAudioIoNs = UINT64_C(200000000);
+static const uint64_t vstWaitOneNs = UINT64_C(2000000);
+static const uint64_t vstWaitBurstNs = UINT64_C(8000000);
+static const uint64_t vstWaitMaxDebtNs = UINT64_C(20000000);
 static const uint64_t vstCapGraceNs = UINT64_C(300000000);
+
+// Shared per-media-thread wait budget: refills at 20% of real time up to an
+// 8 ms burst across frame boundaries, capped at 2 ms per single wait.
+static _Thread_local uint64_t vstWaitRefillNs;
+static _Thread_local uint64_t vstWaitCreditNs;
+
+static uint64_t mediaWaitBudgetNs(uint64_t now) {
+    if (!vstWaitRefillNs) {
+        vstWaitCreditNs = vstWaitBurstNs;
+        vstWaitRefillNs = now;
+    } else if (now > vstWaitRefillNs) {
+        uint64_t gained = (now - vstWaitRefillNs) / 5;
+        if (gained > vstWaitBurstNs - vstWaitCreditNs) vstWaitCreditNs = vstWaitBurstNs;
+        else vstWaitCreditNs += gained;
+        vstWaitRefillNs = now;
+    }
+    return vstWaitCreditNs < vstWaitOneNs ? vstWaitCreditNs : vstWaitOneNs;
+}
+
+static void mediaWaitSpent(uint64_t endNs, uint64_t spentNs) {
+    if (spentNs <= vstWaitCreditNs) {
+        vstWaitCreditNs -= spentNs;
+        vstWaitRefillNs = endNs;
+    } else {
+        uint64_t over = spentNs - vstWaitCreditNs;
+        if (over > vstWaitMaxDebtNs) over = vstWaitMaxDebtNs;
+        vstWaitCreditNs = 0;
+        vstWaitRefillNs = endNs + over * 5;
+    }
+}
 // Backoffs total 4.2 s so a remapped replacement keeps retrying past a
 // predecessor's worst-case 2 s launch deadline plus teardown grace (120 ms).
 static const uint64_t vstRetryWindowNs = UINT64_C(4000000000);
@@ -1404,7 +1438,12 @@ static const uint32_t vstStartBackoffMs[6] = { 50, 150, 400, 800, 1200, 1600 };
     dispatch_queue_t queue;
     dispatch_semaphore_t stopSem;
     IsoVstHost *host;
+    pthread_mutex_t outMu;
+    pthread_cond_t outCv;
+    bool outSyncInit;
     _Atomic bool ready, failed, retired, bypassed, counted;
+    _Atomic uint64_t mediaSerial;
+    uint64_t workerLastNum;
     uint32_t bus, slotId;
     VstSlot ring[vstDepth];
     VstRequest staging;
@@ -1413,10 +1452,16 @@ static const uint32_t vstStartBackoffMs[6] = { 50, 150, 400, 800, 1200, 1600 };
     unsigned pos, buffered;
     uint8_t silentMode;
     unsigned bypassRun;
-    bool started, reset, everWet, no_worker, cap_wait;
+    bool started, reset, waitArmed, everWet, no_worker, cap_wait;
 }
 @end
 @implementation IsoVstAudio
+- (void)dealloc {
+    if (outSyncInit) {
+        pthread_cond_destroy(&outCv);
+        pthread_mutex_destroy(&outMu);
+    }
+}
 @end
 
 static IsoVstAudio *mixers[vstBuses][maxHosts];
@@ -1584,6 +1629,7 @@ static void fillUnready(float *block, size_t n, bool silent) {
 static void submitVst(IsoVstAudio *s, bool side) {
     VstSlot *slot = &s->ring[s->serial % vstDepth];
     uint64_t number = ++s->serial;
+    atomic_store(&s->mediaSerial, number);
     if (s->no_worker || atomic_load(&slot->busy) || atomic_load(&s->failed) || !atomic_load(&s->ready)) { s->reset = true; return; }
     memcpy(s->staging.magic, "V3AQ", 4);
     memcpy(s->staging.number, &number, 8);
@@ -1592,8 +1638,12 @@ static void submitVst(IsoVstAudio *s, bool side) {
     slot->request = s->staging;
     atomic_store(&slot->busy, true);
     dispatch_async(s->queue, ^{
-        if (!atomic_load(&s->retired) && !atomic_load(&s->failed) && s->host) {
-            uint64_t deadline = nanos() + 30000000;
+        uint64_t curSerial = atomic_load(&s->mediaSerial);
+        bool expired = curSerial >= vstDelay && number <= curSerial - vstDelay;
+        if (!expired && !atomic_load(&s->retired) && !atomic_load(&s->failed) && s->host) {
+            if (s->workerLastNum != 0 && number != s->workerLastNum + 1) slot->request.flags |= 2u;
+            s->workerLastNum = number;
+            uint64_t deadline = nanos() + vstAudioIoNs;
             VstReply *reply = &slot->reply;
             size_t n = side ? sizeof(VstRequest) : offsetof(VstRequest, side);
             int fd = s->host->audio;
@@ -1602,7 +1652,10 @@ static void submitVst(IsoVstAudio *s, bool side) {
                 memcmp(reply->magic, "V3AR", 4) || memcmp(reply->number, &number, 8) ||
                 reply->latency > 48000 || (reply->flags & ~1u)) {
                 memset(reply, 0, sizeof(*reply));
+                pthread_mutex_lock(&s->outMu);
                 atomic_store(&s->failed, true);
+                pthread_cond_broadcast(&s->outCv);
+                pthread_mutex_unlock(&s->outMu);
                 [s->host stop];
                 s->host = nil;
                 releaseWorkerCount(s);
@@ -1610,7 +1663,10 @@ static void submitVst(IsoVstAudio *s, bool side) {
                 atomic_store(&s->bypassed, true);
             }
         }
+        pthread_mutex_lock(&s->outMu);
         atomic_store(&slot->busy, false);
+        pthread_cond_broadcast(&s->outCv);
+        pthread_mutex_unlock(&s->outMu);
     });
 }
 
@@ -1622,8 +1678,16 @@ static void launchVstWorker(IsoVstAudio *s, uint32_t bus, const uint8_t *json, s
     atomic_store(&s->bypassed, false);
     atomic_store(&s->ready, false);
     s->reset = true;
+    s->waitArmed = true;
+    s->workerLastNum = 0;
+    if (!s->outSyncInit) {
+        pthread_mutex_init(&s->outMu, NULL);
+        pthread_cond_init(&s->outCv, NULL);
+        s->outSyncInit = true;
+    }
     if (!s->stopSem) s->stopSem = dispatch_semaphore_create(0);
-    s->queue = dispatch_queue_create("dev.isocast.vst-audio", DISPATCH_QUEUE_SERIAL);
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+    s->queue = dispatch_queue_create("dev.isocast.vst-audio", attr);
     NSData *data = [[NSData alloc] initWithBytes:json length:len];
     atomic_store(&s->counted, true);
     atomic_fetch_add(&vstWorkers, 1);
@@ -1762,6 +1826,37 @@ bool iso_vst_pcm(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t at, const u
         if (!s->pos && s->buffered == vstDelay) {
             uint64_t wanted = s->serial - vstDelay + 1;
             VstSlot *slot = &s->ring[(wanted - 1) % vstDepth];
+            bool didWait = false;
+            if (atomic_load(&slot->busy) && !memcmp(slot->request.number, &wanted, 8) &&
+                s->waitArmed && s->outSyncInit &&
+                atomic_load(&s->ready) && !atomic_load(&s->failed) && !atomic_load(&s->retired)) {
+                uint64_t t0 = nanos();
+                uint64_t avail = mediaWaitBudgetNs(t0);
+                if (avail > 0) {
+                    didWait = true;
+                    uint64_t deadline = t0 + avail;
+                    bool timedOut = false;
+                    pthread_mutex_lock(&s->outMu);
+                    while (atomic_load(&slot->busy) &&
+                           !atomic_load(&s->failed) && !atomic_load(&s->retired)) {
+                        uint64_t cur = nanos();
+                        if (cur >= deadline) { timedOut = true; break; }
+                        uint64_t rem = deadline - cur;
+                        struct timespec rel = {
+                            (time_t)(rem / UINT64_C(1000000000)),
+                            (long)(rem % UINT64_C(1000000000)),
+                        };
+                        if (pthread_cond_timedwait_relative_np(&s->outCv, &s->outMu, &rel) == ETIMEDOUT) {
+                            timedOut = true;
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&s->outMu);
+                    uint64_t t1 = nanos();
+                    mediaWaitSpent(t1, t1 > t0 ? t1 - t0 : 0);
+                    if (timedOut && atomic_load(&slot->busy)) s->waitArmed = false;
+                }
+            }
             bool hasReply = !atomic_load(&slot->busy) && !memcmp(slot->reply.number, &wanted, 8);
             bool wet = hasReply && !slot->reply.flags;
             bool byp = hasReply && (slot->reply.flags & 1u) != 0;
@@ -1769,6 +1864,7 @@ bool iso_vst_pcm(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t at, const u
                 s->everWet = true;
                 s->silentMode = vstSilentNone;
                 s->bypassRun = 0;
+                if (!didWait) s->waitArmed = true;
                 memcpy(s->playing, slot->reply.main, sizeof(s->playing));
             } else {
                 if (byp && s->silentMode == vstSilentSoft && ++s->bypassRun >= vstSoftMaxBypass) {
