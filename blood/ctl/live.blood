@@ -44,24 +44,62 @@ priv fn video_kind(kind: str) -> bool {
     }
 }
 
-priv fn iso_rows(setup: std.json.DocNode) -> std.json.Value {
-    let iso = field(field(setup.to_value(), "recording"), "iso")
-    let recorded = items(field(iso, "sources"))
+priv fn node_str_list(n: std.json.DocNode) -> Vec<str> {
+    let out: Vec<str> = []
+    if n.is_array() {
+        let it = n.elems()
+        while it.next(n) is .Some(el) {
+            if el.as_str() is .Some(s) { out.push(s) }
+        }
+    }
+    out
+}
+
+priv fn iso_rows(setup: std.json.DocNode, limit: u64) -> std.json.Value fails { CommandError } {
+    let recorded: Vec<str> = []
+    let has_shared = false
+    let shared_tracks: Vec<str> = []
+    let has_iso = setup.get("recording") is .Some(rec) && rec.is_object() && rec.get("iso") is .Some(iso_n) && iso_n.is_object()
+    if setup.get("recording") is .Some(rec) && rec.is_object() && rec.get("iso") is .Some(iso_n) && iso_n.is_object() {
+        if iso_n.get("sources") is .Some(rs) { recorded = node_str_list(rs) }
+        if iso_n.get("audio") is .Some(sa) && sa.is_array() {
+            has_shared = true
+            shared_tracks = node_str_list(sa)
+        }
+    }
     let rows: Vec<std.json.Value> = []
-    if setup.get("sources") is .Some(sources) {
+    let est_bytes = 0u64
+    if setup.get("sources") is .Some(sources) && sources.is_array() {
         for active in [true, false] {
             let it = sources.elems()
             while it.next(sources) is .Some(row) {
                 let id = j_str(row, "id")
-                if !video_kind(j_str(row, "kind")) || recorded.contains(js(id)) != active { continue }
-                let per_source = field(field(iso, "source_audio"), id)
-                let shared = field(iso, "audio")
-                let from = if per_source.is_array() { "source_audio" } else if shared.is_array() { "shared" } else { "own" }
-                let tracks = items(if per_source.is_array() { per_source } else { shared })
-                let own = field(field(row.to_value(), "audio"), "iso").as_bool()
-                if own == .Some(false) { tracks = [t.clone() for t in tracks if t.as_str() != .Some(id.clone())] }
-                if (own ?? (from == "own")) && source_has_audio(row) && !tracks.contains(js(id)) { tracks.push(js(id)) }
-                rows.push(object([("source", js(id)), ("recorded", jb(active)), ("audio", array(tracks.view_of())), ("from", js(from))]))
+                if !video_kind(j_str(row, "kind")) || recorded.contains(id) != active { continue }
+                let has_per = false
+                let tracks: Vec<str> = []
+                if has_iso && setup.get("recording") is .Some(rec) && rec.get("iso") is .Some(iso_n)
+                    && iso_n.get("source_audio") is .Some(sa_map) && sa_map.is_object()
+                    && sa_map.get(id) is .Some(ps) && ps.is_array() {
+                    has_per = true
+                    tracks = node_str_list(ps)
+                } else if has_shared {
+                    tracks = shared_tracks.clone()
+                }
+                let from = if has_per { "source_audio" } else if has_shared { "shared" } else { "own" }
+                let own: Option<bool> = if row.get("audio") is .Some(a) && a.is_object() && a.get("iso") is .Some(iv) {
+                    iv.as_bool()
+                } else { .None }
+                if own == .Some(false) {
+                    tracks = [t.clone() for t in tracks if t != id]
+                }
+                if (own ?? (from == "own")) && source_has_audio(row) && !tracks.contains(id) {
+                    tracks.push(id.clone())
+                }
+                est_bytes += id.len() + 64
+                for t in tracks { est_bytes += t.len() + 4 }
+                check_out_budget(est_bytes, limit)?
+                rows.push(object([("source", js(id)), ("recorded", jb(active)),
+                    ("audio", array([js(t) for t in tracks].view_of())), ("from", js(from))]))
             }
         }
     }
@@ -130,7 +168,8 @@ priv fn live_command(mut ctx: Ctx, path: str, mut p: Params) -> u8
     if !setup.is_object() { fail failed("apply a live setup first") }
     if path == "iso-audio" && !arg_has(p, "source") {
         if !p.fields.is_empty() { fail invalid_arg("--default and --none require a video source") }
-        return emit_value(mut ctx, path, iso_rows(setup), false)
+        let limit = output_budget(r.result.len(), MAX_HUMAN_OUTPUT_BYTES)
+        return emit_value(mut ctx, path, iso_rows(setup, limit)?, false)
     }
     let patch = if path.starts_with("chat ") {
         channel_patch(setup.to_value(), path == "chat add", arg_strval(p, "channel"))?
@@ -145,6 +184,7 @@ priv fn live_command(mut ctx: Ctx, path: str, mut p: Params) -> u8
     let .Ok(applied) = parse_doc(reply.result.view_of()) else { fail failed("unreadable apply result") }
     let rev = j_u64(applied.root(), "revision", 0)
     if path.starts_with("chat ") { return emit_text(mut ctx, "Updated chat channels at revision $rev.\n") }
+    check_human_budget(applied.root(), reply.result.len())?
     let out = "Live setup is now at revision $rev.\n"
     append_lines(mut out, applied.root(), "notes", "note: ")
     emit_text(mut ctx, out)

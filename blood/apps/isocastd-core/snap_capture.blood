@@ -6,7 +6,7 @@ namespace isocastd_core
 priv struct SnapTap {
     pending: Option<SnapFrame> = .None,
     key: u64 = 0, inputs: Option<isocast.proto.Setup> = .None,
-    images: bool = false, video: bool = false, scripted: bool = false, external: bool = false,
+    images: bool = false, texts: bool = false, video: bool = false, scripted: bool = false, external: bool = false,
     first_frame_us: u64 = 0,
 }
 
@@ -14,6 +14,7 @@ priv fn reset_snap_tap(mut tap: SnapTap) {
     tap.key = 0
     tap.inputs = .None
     tap.images = false
+    tap.texts = false
     tap.video = false
     tap.scripted = false
     tap.external = false
@@ -216,12 +217,13 @@ priv fn snap_picture_setup(setup: isocast.proto.Setup, keep_ids: std.BTreeSet<st
 // PNG snapshot (full_mode == false) opens capture/browser/picture/ingress
 // inputs strictly limited to snapshot_refs (or cover_media when covered).
 priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mode: bool, setup: isocast.proto.Setup,
-    d: Demand, cfg: Settings, mut pic_bank: PictureBank, b: Bridge, mut feeds: Vec<VideoFeed>,
+    d: Demand, cfg: Settings, mut pic_bank: PictureBank, mut text_bank: TextBank, b: Bridge, mut feeds: Vec<VideoFeed>,
     wanted: Vec<VideoInput>, mut external: External, saved_pages: Vec<PageSpec>, mut screen: StandIn)
-    needs { Host, Surfaces, capture.Capture, reactor.Reactor } fails { Fault } {
+    needs { Host, Surfaces, capture.Capture, reactor.Reactor, typeset.Typeset } fails { Fault } {
     let key = if request is .Some(r) { r.key } else { 0u64 }
     if tap.key == key { return }
     let had_images = tap.images
+    let had_texts = tap.texts
     if tap.video { reconcile_video(mut feeds, wanted); camera_policy(mut feeds, setup) }
     if tap.external { close_external(mut external) }
     if tap.scripted { release_screens(mut screen) }
@@ -232,11 +234,16 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
             if full_mode { sync_pictures(mut pic_bank, b, setup, cfg, false) }
             else { sync_pictures(mut pic_bank, b, snap_picture_setup(setup, std.BTreeSet.new<str>()), cfg, false) }
         }
+        if had_texts {
+            if full_mode { sync_texts(mut text_bank, b, setup, d, cfg, false) }
+            else { sync_texts_list(mut text_bank, b, [], .Null, d.data_version, d.covered, false, false) }
+        }
         return
     }
     if r.covered {
         if full_mode {
             if had_images { sync_pictures(mut pic_bank, b, setup, cfg, false) }
+            if had_texts { sync_texts(mut text_bank, b, setup, d, cfg, false) }
             return
         }
         let cover_ids = cover_source_ids(setup)
@@ -248,14 +255,23 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
             sync_pictures(mut pic_bank, b, snap_picture_setup(setup, cover_ids), cfg, false)
             tap.images = has_cover_pic
         }
+        let cover_texts = collect_snapshot_text_wants(setup, r, d, cfg)
+        if !cover_texts.is_empty() || had_texts {
+            let vals = parse_data_values(b, d)
+            text_bank.last_data_ver = d.data_version
+            text_bank.cached_values = vals.clone()
+            sync_texts_list(mut text_bank, b, cover_texts, vals, d.data_version, true, false, false)
+            tap.texts = !cover_texts.is_empty()
+        }
         return
     }
     let refs = snapshot_refs(setup, r, d)
     if full_mode {
-        // Standalone PNG of an unplaced local image or slideshow decodes off-RT
-        // via picture_worker; frame and all capture/browser/ingress sources use
-        // running inputs only.
+        // Standalone PNG of an unplaced local image, slideshow or text source
+        // renders off-RT via picture_worker / text_worker; frame and all
+        // capture/browser/ingress sources use running inputs only.
         let added = false
+        let added_text = false
         if !r.jpeg && !r.source.is_empty() {
             for i in 0..setup.sources.len() {
                 let src = setup.sources[i]
@@ -273,9 +289,19 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
                     added = true
                     break
                 }
+                if src.kind == "text" && src.id == r.source && source_enabled(setup, src.id) &&
+                    !(text_bank.slots.any { s => s.id == src.id }) {
+                    let txt_setup = setup.clone()
+                    txt_setup.sources[i].iso = true
+                    sync_texts(mut text_bank, b, txt_setup, d, cfg, false)
+                    tap.texts = true
+                    added_text = true
+                    break
+                }
             }
         }
         if !added && had_images { sync_pictures(mut pic_bank, b, setup, cfg, false) }
+        if !added_text && had_texts { sync_texts(mut text_bank, b, setup, d, cfg, false) }
         return
     }
     let pic_refs = std.BTreeSet.new<str>()
@@ -304,6 +330,14 @@ priv fn snapshot_inputs(mut tap: SnapTap, request: Option<SnapRequest>, full_mod
     if !pic_refs.is_empty() || had_images {
         sync_pictures(mut pic_bank, b, snap_picture_setup(setup, pic_refs), cfg, false)
         tap.images = !pic_refs.is_empty()
+    }
+    let text_wants = collect_snapshot_text_wants(setup, r, d, cfg)
+    if !text_wants.is_empty() || had_texts {
+        let vals = parse_data_values(b, d)
+        text_bank.last_data_ver = d.data_version
+        text_bank.cached_values = vals.clone()
+        sync_texts_list(mut text_bank, b, text_wants, vals, d.data_version, false, false, false)
+        tap.texts = !text_wants.is_empty()
     }
     if !need_video && !need_scripted && !need_ext { return }
     let only = snap_only_setup(setup, d, refs)
@@ -461,6 +495,7 @@ priv fn picture_reason(bank: PictureBank, id: str) -> str {
 priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compositor.BackendCaps,
     r: SnapRequest, full_mode: bool, setup: isocast.proto.Setup, d: Demand, index: u64, due: i64,
     scene: compositor.Scene, live: Vec<LivePicture>, clips: Vec<Clip>, pic_bank: PictureBank,
+    text_bank: TextBank, cfg: Settings,
     feeds: Vec<VideoFeed>, external: External, mut screen: StandIn, scripted: bool)
     needs { Host, compositor.Compositor, Surfaces } {
     let seq = (mediatime.rescale(due, 1000000000, mediatime.TICKS_PER_SEC, .Floor, 0) ?? 0).to_u64()
@@ -468,13 +503,14 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
     if seq <= r.after || now >= r.until { return }
     let notes: Vec<str> = []
     if d.covered {
-        // Wait for asynchronously decoded Cover images/slideshows and Cover filter assets before drawing.
+        // Wait for asynchronously decoded Cover images/slideshows, filter assets, and text before drawing.
         for id in isocast.proto.cover_media(setup) ?? [] {
             if !(setup.sources.any { src => src.id == id && (src.kind == "image" || src.kind == "slideshow") }) { continue }
             if (clips.any { c => c.id == id && !c.offline && c.frame.is_some() }) { continue }
             if picture_reason(pic_bank, id).is_empty() && now < r.settle { return }
         }
         if filter_assets_pending(pic_bank, cover_source_ids(setup)) && now < r.settle { return }
+        if snapshot_texts_waiting(text_bank, clips, setup, r, d, cfg) && now < r.settle { return }
     } else {
         let refs = snapshot_refs(setup, r, d)
         let waiting = false
@@ -534,6 +570,22 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
                     if !r.source.is_empty() { standalone_err = "snapshot: ${src.id}: $reason" }
                     else if !r.jpeg { notes.push("${src.id}: omitted from picture ($reason)") }
                 }
+            } else if src.kind == "text" {
+                if text_id_blocked(src.id, r.blocked_text) { continue }
+                let restrict = r.restricted_caller || d.covered
+                let has_frame = clips.any { c => c.id == src.id && !c.offline && c.frame.is_some() && !(restrict && c.holding_old) }
+                if !has_frame || text_slot_must_wait(text_bank, src.id, restrict) {
+                    let reason = text_reason(text_bank, src.id, restrict)
+                    if reason.is_empty() {
+                        let limit = if !r.source.is_empty() { r.until.saturating_sub(250000) } else { r.settle }
+                        if now < limit { waiting = true }
+                        else { reason = "timed out rendering text" }
+                    }
+                    if !reason.is_empty() {
+                        if !r.source.is_empty() { standalone_err = "snapshot: ${src.id}: $reason" }
+                        else if !r.jpeg { notes.push("${src.id}: omitted from picture ($reason)") }
+                    }
+                }
             } else if src.kind is "media" | "chat" {
                 if !(clips.any { c => c.id == src.id && !c.offline && c.frame.is_some() }) {
                     if !r.jpeg && r.source.is_empty() {
@@ -543,6 +595,7 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
             }
         }
         if filter_assets_pending(pic_bank, refs) && now < r.settle { waiting = true }
+        if !waiting && snapshot_texts_waiting(text_bank, clips, setup, r, d, cfg) && now < r.settle { waiting = true }
         if waiting { return }
         if !standalone_err.is_empty() {
             tap.pending = .Some(SnapFrame { key: r.key, epoch: r.epoch, error: standalone_err })
@@ -557,10 +610,11 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
         setup.scenes[d.scene].id.clone()
     } else { r.scene.clone() }
     let answer = try {
-        if r.canvas.is_empty() && r.program && !r.filter_text {
+        if r.canvas.is_empty() && r.program && !r.filter_text && !r.restricted_caller {
             snapshot_submit(mut gpu, caps, r, scene, label, seq, d.revision, notes)?
         } else {
-            let pic = snapshot_scene(r, full_mode, setup, d, index, live, clips, mut screen, caps.max_layers.to_u64())?
+            let snap_clips = filter_text_clips(clips, r.blocked_text, r.restricted_caller || d.covered)
+            let pic = snapshot_scene(r, full_mode, setup, d, index, live, snap_clips, mut screen, caps.max_layers.to_u64())?
             snapshot_submit(mut gpu, caps, r, pic, label, seq, d.revision, notes)?
         }
     }
@@ -652,7 +706,7 @@ test "idle snapshot opens only requested video and picture sources; full mode op
         stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
         cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
     let fake_page = PageSpec { id: "web1", width: 320, height: 180, fps: 30, flags: 0, line: "https://example.com", unload: false, refresh: false, iso: false }
-    provide { Host.Disabled, Surfaces.Disabled, reactor.Reactor.Disabled, capture.Capture.Sim(camera), capture.CameraPort } {
+    provide { Host.Disabled, Surfaces.Disabled, reactor.Reactor.Disabled, typeset.Typeset.Sim, capture.Capture.Sim(camera), capture.CameraPort } {
         provide { capture.Capture.Sim(windows), capture.WindowPort } {
             provide { capture.Capture.Sim(displays), capture.Multiplex } {
                 let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
@@ -664,6 +718,8 @@ test "idle snapshot opens only requested video and picture sources; full mode op
                 let tap = SnapTap {}
                 let pic_bank = PictureBank {}
                 defer close_pictures(mut pic_bank)
+                let text_bank = TextBank {}
+                defer close_texts(mut text_bank)
                 let feeds = Vec.new_linear<VideoFeed>()
                 defer close_feeds(move feeds)
                 let external = External {}
@@ -671,7 +727,7 @@ test "idle snapshot opens only requested video and picture sources; full mode op
                 // 1. Idle snapshot of color scene opens zero capture, picture, browser, ingress or audio inputs.
                 let r_img = SnapRequest { key: 1, epoch: 1, version: 1, covered: false, cover_sig: "",
                     scene: "img", source: "", canvas: "", program: false, jpeg: false, width: 320, after: 0, until: 1000, settle: 500 }
-                snapshot_inputs(mut tap, .Some(r_img), false, setup, Demand {}, cfg, mut pic_bank, b,
+                snapshot_inputs(mut tap, .Some(r_img), false, setup, Demand {}, cfg, mut pic_bank, mut text_bank, b,
                     mut feeds, [], mut external, [fake_page.clone()], mut screen)?
                 assert !(feeds.any { f => !f.spec.id.is_empty() }) && !tap.video && !tap.external && !tap.images
                 assert !(pic_bank.slots.any { s => !s.id.is_empty() })
@@ -679,7 +735,7 @@ test "idle snapshot opens only requested video and picture sources; full mode op
                 // 2. Idle snapshot of scene p1 queues async decode ONLY for pic1 (never pic2, slide1 or cameras).
                 let r_p1 = SnapRequest { key: 2, epoch: 1, version: 1, covered: false, cover_sig: "",
                     scene: "p1", source: "", canvas: "", program: false, jpeg: false, width: 320, after: 0, until: 1000, settle: 500 }
-                snapshot_inputs(mut tap, .Some(r_p1), false, setup, Demand {}, cfg, mut pic_bank, b,
+                snapshot_inputs(mut tap, .Some(r_p1), false, setup, Demand {}, cfg, mut pic_bank, mut text_bank, b,
                     mut feeds, [], mut external, [fake_page.clone()], mut screen)?
                 let pic_ids = [s.id.clone() for s in pic_bank.slots if !s.id.is_empty()]
                 assert pic_ids == ["pic1"] && tap.images && !tap.video && !tap.external
@@ -687,21 +743,21 @@ test "idle snapshot opens only requested video and picture sources; full mode op
                 // 3. Idle snapshot of scene s1 opens ONLY cam1 (releases pic1, never cam2/cam_off/pic2/web1/srt1).
                 let r_s1 = SnapRequest { key: 3, epoch: 1, version: 1, covered: false, cover_sig: "",
                     scene: "s1", source: "", canvas: "", program: false, jpeg: false, width: 320, after: 0, until: 1000, settle: 500 }
-                snapshot_inputs(mut tap, .Some(r_s1), false, setup, Demand {}, cfg, mut pic_bank, b,
+                snapshot_inputs(mut tap, .Some(r_s1), false, setup, Demand {}, cfg, mut pic_bank, mut text_bank, b,
                     mut feeds, [], mut external, [fake_page.clone()], mut screen)?
                 let opened = [f.spec.id.clone() for f in feeds if !f.spec.id.is_empty()]
                 assert opened == ["cam1"] && tap.video && !tap.external && !tap.images
                 assert !(pic_bank.slots.any { s => !s.id.is_empty() })
                 assert external.pages.is_empty() && external.inputs.is_empty()
                 // Releasing the idle request clears cam1 back to empty.
-                snapshot_inputs(mut tap, .None, false, setup, Demand {}, cfg, mut pic_bank, b,
+                snapshot_inputs(mut tap, .None, false, setup, Demand {}, cfg, mut pic_bank, mut text_bank, b,
                     mut feeds, [], mut external, [fake_page.clone()], mut screen)?
                 assert !(feeds.any { f => !f.spec.id.is_empty() })
                 // 4. In full_mode, snapshot_inputs never mutates feeds, external or screen,
                 //    and queues unplaced slideshows asynchronously on picture_worker.
                 let r_slide = SnapRequest { key: 4, epoch: 1, version: 1, covered: false, cover_sig: "",
                     scene: "", source: "slide1", canvas: "", program: false, jpeg: false, width: 320, after: 0, until: 1000, settle: 500 }
-                snapshot_inputs(mut tap, .Some(r_slide), true, setup, Demand {}, cfg, mut pic_bank, b,
+                snapshot_inputs(mut tap, .Some(r_slide), true, setup, Demand {}, cfg, mut pic_bank, mut text_bank, b,
                     mut feeds, [], mut external, [fake_page.clone()], mut screen)?
                 assert !(feeds.any { f => !f.spec.id.is_empty() }) && !tap.video && !tap.external && !tap.scripted && tap.images
                 assert pic_bank.slots.any { s => s.id == "slide1" && s.is_slideshow && s.in_flight }
