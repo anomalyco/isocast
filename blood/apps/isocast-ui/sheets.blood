@@ -124,7 +124,8 @@ priv fn stream_detail(m: Model) -> str {
         out.push(provider_name(a.provider))
     }
     if out.is_empty() { return "No platform connected" }
-    if m.stats.kbps is .Some(k) { "$out · ${grouped(k.to_u64())} kb/s" } else { out }
+    if social_viewer_total(m) is .Some(n) { out.push(" \u{00b7} ${social_viewers_text(n)}") }
+    if m.stats.kbps is .Some(k) { "$out \u{00b7} ${grouped(k.to_u64())} kb/s" } else { out }
 }
 
 priv fn connect_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
@@ -135,7 +136,10 @@ priv fn connect_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
             chip(mut v, p, "remote", "Remote", m.connect_tab is .Remote, .ConnectTab(.Remote))
         }
         match m.connect_tab {
-            .Accounts => group(mut v, p, "accounts", "") { mut v => account_rows(m, mut v, p) }
+            .Accounts => {
+                group(mut v, p, "accounts", "") { mut v => account_rows(m, mut v, p) }
+                social_connect_chat_row(m, mut v, p)
+            }
             .Phone => group(mut v, p, "phone", "") { mut v => irl_rows(m, mut v, p) }
             .Remote => remote_rows(m, mut v, p)
         }
@@ -143,24 +147,75 @@ priv fn connect_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
 }
 
 priv fn account_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    if !m.socialx.accounts_error.is_empty() {
+        v.row("err", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center }) { mut v =>
+            fill_text(mut v, "t", m.socialx.accounts_error, body(), p.red_ink)
+        }
+        return
+    }
+    if m.accounts.is_empty() && !m.socialx.accounts_loaded {
+        v.row("loading", ui.Box { h: .Fixed { pt: 40.0 }, align: .Center }) { mut v =>
+            fill_text(mut v, "t", if m.ready() { "Asking the engine\u{2026}" } else { "The engine is offline." }, body(), p.dim)
+        }
+        return
+    }
+    let shown = 0u64
     for i in 0..m.accounts.len() {
         let a = m.accounts[i]
+        if !a.configured { continue }
         let (text, bad) = a.said()
         let verb = a.verb()
-        if i > 0 { hairline(mut v, "sep-$i", p.line) }
-        v.row_ix(i, ui.Box { h: .Fixed { pt: 52.0 }, align: .Center, gap: 10.0 }) { mut v =>
+        let has_code = a.state == "waiting" && !a.user_code.is_empty()
+        let has_chat = a.connected && (m.mode is .Demo || !social_account_channel(a).is_empty())
+        if shown > 0 { hairline(mut v, "sep-$i", p.line) }
+        shown += 1
+        v.row_ix(i, ui.Box { h: .Fixed { pt: 54.0 }, align: .Center, gap: 10.0 }) { mut v =>
             v.col("text", ui.Box { gap: 2.0 }) { mut v =>
                 v.row("who", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                     say(mut v, "name", provider_name(a.provider), heading(), p.ink)
-                    one_line(mut v, "status", text, 520.0, small(), if bad { p.red_ink } else if a.connected && !a.busy() { p.green_ink } else { p.faint })
+                    if has_code {
+                        say(mut v, "code", a.user_code, mono(), p.ink)
+                        one_line(mut v, "status", "Enter this code on ${provider_name(a.provider)}", 300.0, small(), p.dim)
+                    } else {
+                        one_line(mut v, "status", text, 340.0, small(), if bad { p.red_ink } else if a.connected && !a.busy() { p.green_ink } else { p.faint })
+                    }
                 }
-                fill_text(mut v, "info", if !a.connected { "Connect to stream here and read its chat." } else if a.info.title.is_empty() { "Its title and category are in Settings, under Stream." } else { "${a.info.title} · ${a.info.category_name}" }, small(), p.dim)
+                let info = if has_code {
+                    "Approve Isocast in your browser; this window updates once you finish."
+                } else if !a.connected {
+                    "Sign in to set up streaming, edit stream info and read chat."
+                } else if !a.info.title.is_empty() && !a.info.category_name.is_empty() {
+                    "${a.info.title} \u{00b7} ${a.info.category_name}"
+                } else if !a.info.title.is_empty() {
+                    a.info.title.clone()
+                } else if a.stream_ready {
+                    "Stream key saved. Edit title and category anytime."
+                } else {
+                    "Signed in. Set up streaming or edit title and category."
+                }
+                one_line(mut v, "info", info, 400.0, small(), p.dim)
             }
-            if a.connected && !a.login.is_empty() {
+            if has_code {
+                button(mut v, p, "copy", "Copy code", .Plain, .Hug, 24.0, true, .SocialX(.CopyCode(i)))
+                if !a.verify_url.is_empty() { button(mut v, p, "open", "Open page", .Quiet, .Hug, 24.0, true, .SocialX(.OpenVerify(i))) }
+            }
+            if a.connected && m.mode is .Live && m.can("account_stream_setup") && !a.stream_ready {
+                button(mut v, p, "setup", "Use for stream", .Plain, .Hug, 24.0, m.ready() && !a.busy(),
+                    .SocialX(.SetupStream { index: i, dest: "auto", server: "" }))
+            }
+            if has_chat {
                 say(mut v, "chat-label", "Chat", small(), p.dim)
                 switch(mut v, p, "chat", a.chat, .AccountChat(i))
             }
-            if !verb.is_empty() { button(mut v, p, "toggle", verb, if verb == "Connect" { .Solid } else { .Plain }, .Fixed { pt: 112.0 }, 24.0, m.ready(), .Account(i)) }
+            if a.connected {
+                button(mut v, p, "edit", "Edit", .Quiet, .Hug, 24.0, m.ready(), .SocialX(.OpenAccount(i)))
+            }
+            if !verb.is_empty() { button(mut v, p, "toggle", verb, if verb == "Connect" { .Solid } else { .Plain }, .Fixed { pt: 96.0 }, 24.0, m.ready(), .Account(i)) }
+        }
+    }
+    if shown == 0 {
+        v.row("none", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center }) { mut v =>
+            fill_text(mut v, "t", "No platform sign-in is set up in this build. Paste a stream key in Settings, or add chat channels below.", small(), p.dim)
         }
     }
 }

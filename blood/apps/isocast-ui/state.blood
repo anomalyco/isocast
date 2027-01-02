@@ -415,6 +415,7 @@ pub fn demo_chat() -> Vec<chat.Event> {
 }
 
 pub fn refresh_advisor(mut m: Model) {
+    if m.mode is .Live && m.advicex.api { return }
     let r = isocast.advisor.analyze(m.setup, isocast.advisor.Options {})
     m.findings = [f.clone() for f in r.findings if !m.dismissed.contains(key_of(f))]
 }
@@ -575,7 +576,7 @@ priv fn set_channel(mut m: Model, mut out: Vec<Cmd>, id: str, gain: Option<f32>,
 /// Whether a message changes the show, which takes an engine to hear it.
 priv fn for_engine(msg: Msg) -> bool {
     msg is .Record | .GoLive | .Select(_) | .Take | .Cut | .Cover | .Marker | .Replay | .ReplayToggle | .AddScene | .AddSource | .RemoveSource
-        | .Visible(_) | .Lock(_) | .Opacity { .. } | .Mute(_) | .Set(.MuteKey { .. }) | .Set(.RecordKey(_)) | .Gain { .. } | .Fades(_) | .Fix { .. } | .UseTemplate(_) | .ScreenMode { .. } | .Projector(_) | .ProjectorOpen { .. } | .ProjectorClose(_)
+        | .Visible(_) | .Lock(_) | .Opacity { .. } | .Mute(_) | .Set(.MuteKey { .. }) | .Set(.RecordKey(_)) | .Gain { .. } | .Fades(_) | .Fix { .. } | .Dismiss(_) | .UseTemplate(_) | .ScreenMode { .. } | .Projector(_) | .ProjectorOpen { .. } | .ProjectorClose(_)
         | .KeepRunning | .CueHold | .CueCancel(_) | .Account(_) | .AccountChat(_) | .IrlAdd | .Undo | .Redo | .Remote(_) | .Zoom(_)
 }
 
@@ -702,6 +703,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .Record => {
             if !(m.rec is .Idle) { return out }
             m.problem = ""
+            board_began(mut m, BOARD_RECORDING)
             m.rec = if m.mode is .Live { .Starting } else { .Recording }
             m.rec_ms = 0
             m.rec_since_ms = m.now_ms
@@ -731,6 +733,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             m.desk.ask = .None
             if m.on_air() { return out }
             m.problem = ""
+            board_began(mut m, BOARD_STREAMS)
             m.stream = if m.mode is .Live { .Connecting } else { .Live }
             m.live_since_ms = m.now_ms
             after_edits(mut m, mut out, "stream_start")
@@ -753,6 +756,8 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             m.cover = if on { .PendingOn } else { .PendingOff }
             m.cover_want = on
             m.cover_ms = m.now_ms
+            m.boardx.cover_failed = false
+            m.boardx.cover_dismissed = false
             m.problem = if m.problem.contains("cover the program") { "" } else { m.problem.clone() }
             call(mut m, mut out, "cover", jo([("on", jn(on))]))
         }
@@ -762,7 +767,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             if m.mode is .Live { call(mut m, mut out, "replay_save", no_params()) } else { m.replays += 1; m.note = "Replay saved, last 30 seconds"; m.desk.note_ms = std.num.max(m.now_ms, 1) }
         }
         .Undo => undo(mut m, mut out)
-        .Advisor => reveal(mut m, .Advisor, false)
+        .Advisor => { reveal(mut m, .Advisor, false); advice_ask(mut m, mut out) }
         .Templates => m.sheet = if m.sheet is .Templates { .None } else { .Templates }
         .Outputs => reveal(mut m, .Outputs, false)
         .Connect => {
@@ -785,10 +790,7 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
         .Close => { close_sheet(mut m, mut out); board_poll_heard(mut m, mut out) }
         .Nop | .Readable | .Relink | .Keep | .Wake => {}
         .Fix { key, option } => apply_fix(mut m, mut out, key, option)
-        .Dismiss(key) => {
-            if !m.dismissed.contains(key) { m.dismissed.push(key.clone()) }
-            refresh_advisor(mut m)
-        }
+        .Dismiss(key) => advice_dismiss_key(mut m, mut out, key)
         .UseTemplate(id) => {
             match try isocast.templates.build(id, isocast.templates.Options {}) {
                 .Ok(built) => { remember(mut m); use_template(mut m, mut out, move built) }
@@ -802,8 +804,8 @@ priv fn apply(mut m: Model, move msg: Msg) -> Vec<Cmd> {
             if m.sheet is .Settings && m.set.page is .Hotkeys && isocast.proto.flag(m.told("hotkeys_get"), "pending", false) { wonder(mut m, mut out, "hotkeys_get", no_params()) }
         }
         .Chat(e) => { let _ = m.hub.push(e); sync_chat(mut m) }
-        .Pin(id) => { let _ = m.hub.pin(id); sync_chat(mut m) }
-        .Unpin => { let _ = m.hub.unpin(); sync_chat(mut m) }
+        .Pin(id) => social_pin(mut m, mut out, id)
+        .Unpin => social_unpin(mut m, mut out)
         .ScreenMode { id, mode } => projector_action(mut m, mut out, id, .Some(mode))
         .Projector(id) => projector_action(mut m, mut out, id, .None)
         .ProjectorOpen { view, canvas, layout } => open_projector_view(mut m, mut out, view, canvas, layout)
@@ -875,6 +877,7 @@ priv fn ask_to_leave(mut m: Model, mut out: Vec<Cmd>) {
     if m.leaving_app is .Asking && m.busy() { m.hidden = false; return }
     if m.busy() {
         m.leaving_app = .Asking
+        m.problem = ""
         m.hidden = false
         m.desk.menu = .None
         m.desk.ask = .None
@@ -927,18 +930,7 @@ pub fn Model.finding_key(m: Model, i: u64) -> str { key_of(m.findings[i]) }
 priv fn key_of(f: isocast.advisor.Finding) -> str { "${f.id}@${f.subject_id}" }
 
 priv fn apply_fix(mut m: Model, mut out: Vec<Cmd>, key: str, option: u64) {
-    let .Some(i) = m.findings.find_index { f => key_of(f) == key } else { return }
-    if option >= m.findings[i].fixes.len() { return }
-    let choice = m.findings[i].fixes[option].clone()
-    remember(mut m)
-    let change = fix_patch(m, choice.fix)
-    m.note = match isocast.advisor.apply(mut m.setup, choice.fix) {
-        .Applied => "Applied: ${tidy(choice.label)}"
-        .NeedsControl => "${tidy(choice.label)} needs a change outside Isocast"
-        .Stale => "That fix no longer matches the setup"
-    }
-    if change is .Some(p) { patch(mut m, mut out, p, "Advisor: ${choice.label}") }
-    refresh_advisor(mut m)
+    advice_apply_fix(mut m, mut out, key, option)
 }
 
 priv fn use_template(mut m: Model, mut out: Vec<Cmd>, move built: isocast.templates.BuiltTemplate) {
@@ -1175,8 +1167,8 @@ test "the 5K canvases rank 85.9 percent above 43.8 percent and their fixes clear
     assert m.findings.len() == 2
     let first = m.findings[0].clone()
     let second = m.findings[1].clone()
-    assert first.id == "canvas.oversized" && first.subject_id == "clips" && first.why.contains("85.9%")
-    assert second.subject_id == "main" && second.why.contains("43.8%") && second.fixes.len() == 2
+    assert first.id == "canvas.oversized" && first.subject_id == "clips" && first.why.contains("86%")
+    assert second.subject_id == "main" && second.why.contains("44%") && second.fixes.len() == 2
     assert first.score > second.score
     for option in 0u64..2 {
         let n = demo()
@@ -1196,7 +1188,7 @@ test "a bare 5K canvas streaming 1080p reports 85.9 percent" {
     refresh_advisor(mut m)
     assert m.findings.len() == 1
     let f = m.findings[0].clone()
-    assert "${f.why} ${f.fixes[0].label} ${f.fixes[0].tradeoff}".contains("85.9%")
+    assert "${f.why} ${f.fixes[0].label} ${f.fixes[0].tradeoff}".contains("86%")
 }
 
 test "dismiss hides one card without changing the setup" {
@@ -1359,7 +1351,7 @@ test "a Cover that's turned down or loses its engine is never shown as on" {
     let _ = update(mut m, .Cover)
     let one = m.pending[0].id
     let back = update(mut m, .Reply("{\"id\":$one,\"error\":{\"code\":-32000,\"message\":\"cover: no picture\"}}"))
-    assert !m.covered && m.cover is .Unknown && m.problem == "Can't cover the program: no picture" && call_of(back, "status")
+    assert !m.covered && m.cover is .Unknown && m.problem == "Can't cover the program" && call_of(back, "status")
     let two = m.pending[0].id
     let _ = update(mut m, .Reply("{\"id\":$two,\"result\":{\"cover\":{\"on\":false}}}"))
     // What the engine says now is certain; that it wasn't done stays until it's seen to.

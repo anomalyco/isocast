@@ -74,6 +74,47 @@ pub struct DeviceCode {
     pub verification_uri_complete: Option<str>, pub expires_in_sec: u64, pub interval_sec: u64,
 }
 
+pub fn DeviceCode.wipe(mut d: DeviceCode) { d.device_code.wipe() }
+
+/// Map an OAuth/provider error JSON body onto a fixed allowlist of codes.
+/// Never returns raw server-supplied text.
+pub fn parse_oauth_error(json_bytes: [u8]) -> Option<str> {
+    if json_bytes.is_empty() || json_bytes.len() > 4096 { return .None }
+    let d = std.json.Doc.parse_bytes_with(json_bytes, .{ max_depth: 8, surrogates: .Reject }) ?? return .None
+    let n = d.root()
+    if !n.is_object() { return .None }
+    if n.get("error") is .Some(err) {
+        if err.as_str() is .Some(code) { return known_oauth_error(code) }
+        if err.is_object() && err.get("errors") is .Some(list) && list.is_array() && list.len() <= 16 {
+            let it = list.elems()
+            while it.next(list) is .Some(e) {
+                if e.get("reason") is .Some(r) && r.as_str() == .Some("quotaExceeded") {
+                    return .Some("quota_exceeded")
+                }
+            }
+        }
+    }
+    // Twitch's device-code token endpoint reports {"status":400,"message":"authorization_pending"}.
+    if n.get("message") is .Some(msg) && msg.as_str() is .Some(code) {
+        return known_oauth_error(code)
+    }
+    .None
+}
+
+priv fn known_oauth_error(raw: str) -> Option<str> {
+    match raw {
+        "authorization_pending" => .Some("authorization_pending"),
+        "slow_down" => .Some("slow_down"),
+        "access_denied" => .Some("access_denied"),
+        "expired_token" => .Some("expired_token"),
+        "invalid_grant" => .Some("invalid_grant"),
+        "invalid_client" => .Some("invalid_client"),
+        "invalid device code" | "invalid_device_code" => .Some("invalid_device_code"),
+        "Invalid refresh token" => .Some("invalid_grant"),
+        _ => .None,
+    }
+}
+
 priv fn oauth_doc(bytes: [u8]) -> std.json.Doc fails { Error } {
     if bytes.len() > 65536 { fail .InvalidResponse }
     let d = std.json.Doc.parse_bytes_with(bytes, .{ max_depth: 8, surrogates: .Reject }) ?? fail .InvalidResponse
@@ -109,6 +150,11 @@ pub fn parse_token_response(json_bytes: [u8], now_sec: u64) -> TokenSet fails { 
 }
 
 pub fn parse_device_code_response(json_bytes: [u8]) -> DeviceCode fails { Error } {
+    parse_device_code_response_for(json_bytes, false)?
+}
+
+/// Allow literal loopback HTTP verification URIs only for isolated test origins.
+pub fn parse_device_code_response_for(json_bytes: [u8], allow_loopback: bool) -> DeviceCode fails { Error } {
     let d = oauth_doc(json_bytes)?
     let n = d.root()
     let .Some(ttl) = n.get("expires_in") else { fail .InvalidResponse }
@@ -121,11 +167,11 @@ pub fn parse_device_code_response(json_bytes: [u8]) -> DeviceCode fails { Error 
     let key = if n.get("verification_uri").is_some() { "verification_uri" } else { "verification_url" }
     let .Some(uri) = n.get(key) else { fail .InvalidResponse }
     let verification_uri = uri.as_str() ?? fail .InvalidResponse
-    if !valid_url(verification_uri, false) { fail .InvalidResponse }
+    if !valid_url(verification_uri, allow_loopback) { fail .InvalidResponse }
     let verification_uri_complete: Option<str> = .None
     if n.get("verification_uri_complete") is .Some(v) {
         let value = v.as_str() ?? fail .InvalidResponse
-        if !valid_url(value, false) { fail .InvalidResponse }
+        if !valid_url(value, allow_loopback) { fail .InvalidResponse }
         verification_uri_complete = .Some(value)
     }
     let .Some(code) = n.get("device_code") else { fail .InvalidResponse }
@@ -166,5 +212,15 @@ test "private token and device responses, skew and overflow" {
     assert error is .Err(e) && !"$e".contains("private-response")
     let d = parse_device_code_response("{\"device_code\":\"a\",\"user_code\":\"ABC\",\"verification_uri\":\"https://example.org/authorize\",\"expires_in\":600}")?
     assert d.interval_sec == 5 && d.expires_in_sec == 600 && d.user_code == "ABC"
-    d.device_code.wipe()
+    d.wipe()
+    assert d.device_code.expose().is_empty()
+    let local_raw = "{\"device_code\":\"a\",\"user_code\":\"ABC\",\"verification_uri\":\"http://127.0.0.1:9999/activate\",\"expires_in\":60}"
+    assert (try parse_device_code_response(local_raw)) is .Err(.InvalidResponse)
+    let dl = parse_device_code_response_for(local_raw, true)?
+    dl.wipe()
+    assert parse_oauth_error(r#"{"status":400,"message":"authorization_pending"}"#) == .Some("authorization_pending")
+    assert parse_oauth_error(r#"{"error":"slow_down","error_description":"secret"}"#) == .Some("slow_down")
+    assert parse_oauth_error(r#"{"status":400,"message":"invalid device code"}"#) == .Some("invalid_device_code")
+    assert parse_oauth_error(r#"{"error":{"errors":[{"reason":"quotaExceeded"}]}}"#) == .Some("quota_exceeded")
+    assert parse_oauth_error(r#"{"error":"untrusted-text"}"#).is_none()
 }
