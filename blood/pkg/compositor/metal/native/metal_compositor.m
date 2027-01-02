@@ -24,11 +24,17 @@ enum {
     MAX_INFLIGHT     = 16,
     MAX_LAYERS       = 2048,
     MAX_OUTPUTS      = 32,
-    TEX_CACHE_CAP    = 128,
+    TEX_CACHE_CAP              = 128,
+    TEX_CACHE_PER_SLOT         = 24,
+    TEX_CACHE_MIN_SLOT_RESERVE = 4,
+    TEX_CACHE_MAX_IDLE_FRAMES  = 45,
     SCALE_CACHE_CAP  = 4,
     MAX_FRAME_SCALES = 4,
     MAX_DELAY_SLOTS  = 1280
 };
+
+/* Distinct retained IOSurface allocation cap (matches clip.m's 512 MiB budget). */
+static const size_t TEX_CACHE_MAX_BYTES = (size_t)512u * 1024u * 1024u;
 
 /* Shader uniform layouts matching shaders/compositor.metal exactly. */
 typedef struct {
@@ -102,7 +108,12 @@ typedef struct {
     uint16_t slot;
     uint32_t surface_id;
     uint32_t mtl_format;
+    uint32_t width;
+    uint32_t height;
     uint64_t lru_tick;
+    uint64_t last_frame;
+    size_t   surf_bytes; /* IOSurfaceGetAllocSize(surf); counted once per unique surf */
+    IOSurfaceRef surf; /* retained while valid so pointer/ID cannot be recycled */
     __strong id<MTLTexture> tex;
 } TexCacheEntry;
 
@@ -129,6 +140,7 @@ typedef struct {
     uint32_t max_inflight;
     uint64_t last_bank_version;
     uint64_t lru_clock;
+    uint64_t frame_tick;
 
     __strong id<MTLDevice> dev;
     __strong id<MTLCommandQueue> queue;
@@ -173,6 +185,7 @@ typedef struct {
     uint64_t pso_archive_save_ns;
     uint32_t pso_warm_loaded;
     uint32_t tex_cache_evictions;
+    size_t   tex_cache_bytes;
 } MetalEngine;
 
 static os_unfair_lock g_table_lock = OS_UNFAIR_LOCK_INIT;
@@ -356,11 +369,80 @@ static bool build_all_psos(MetalEngine *e, id<MTLBinaryArchive> archive, id<MTLB
     return true;
 }
 
+static bool tex_cache_has_surf(const MetalEngine *e, IOSurfaceRef surf) {
+    if (!surf) return false;
+    for (size_t i = 0; i < TEX_CACHE_CAP; i++) {
+        if (e->tex_cache[i].valid && e->tex_cache[i].surf == surf) return true;
+    }
+    return false;
+}
+
+static void clear_tex_cache_entry(MetalEngine *e, TexCacheEntry *c) {
+    IOSurfaceRef old = c->surf;
+    size_t old_bytes = c->surf_bytes;
+    uint8_t was_valid = c->valid;
+    c->valid = 0;
+    c->surf = NULL;
+    c->surf_bytes = 0;
+    c->tex = nil;
+    if (old) {
+        if (was_valid && !tex_cache_has_surf(e, old)) {
+            e->tex_cache_bytes = (e->tex_cache_bytes >= old_bytes) ? (e->tex_cache_bytes - old_bytes) : 0u;
+        }
+        CFRelease(old);
+    }
+}
+
 static void clear_tex_cache(MetalEngine *e) {
     for (size_t i = 0; i < TEX_CACHE_CAP; i++) {
-        e->tex_cache[i].valid = 0;
-        e->tex_cache[i].tex = nil;
+        TexCacheEntry *c = &e->tex_cache[i];
+        c->valid = 0;
+        c->surf_bytes = 0;
+        c->tex = nil;
+        if (c->surf) {
+            CFRelease(c->surf);
+            c->surf = NULL;
+        }
     }
+    e->tex_cache_bytes = 0;
+}
+
+static void prune_tex_cache(MetalEngine *e) {
+    uint64_t now = e->frame_tick;
+    for (size_t i = 0; i < TEX_CACHE_CAP; i++) {
+        TexCacheEntry *c = &e->tex_cache[i];
+        if (c->valid && now > c->last_frame && (now - c->last_frame) > TEX_CACHE_MAX_IDLE_FRAMES) {
+            clear_tex_cache_entry(e, c);
+        }
+    }
+}
+
+/* Pick the most-recently-used entry of the largest (bank, slot, plane, usage)
+ * bucket exceeding TEX_CACHE_MIN_SLOT_RESERVE so a newly seen small pool
+ * (still or render target) can enter a full cache without triggering LRU
+ * thrashing on cyclic pools. Returns -1 when no bucket can donate. */
+static int pick_tex_cache_donor(const MetalEngine *e, IOSurfaceRef exclude_surf) {
+    int best_count = TEX_CACHE_MIN_SLOT_RESERVE;
+    int best_idx = -1;
+    uint64_t best_mru = 0;
+    for (int i = 0; i < TEX_CACHE_CAP; i++) {
+        const TexCacheEntry *a = &e->tex_cache[i];
+        if (!a->valid || a->surf == exclude_surf) continue;
+        int cnt = 0;
+        for (int j = 0; j < TEX_CACHE_CAP; j++) {
+            const TexCacheEntry *b = &e->tex_cache[j];
+            if (b->valid && b->bank == a->bank && b->slot == a->slot &&
+                b->plane == a->plane && b->usage_kind == a->usage_kind) {
+                cnt++;
+            }
+        }
+        if (cnt > best_count || (cnt == best_count && best_idx >= 0 && a->lru_tick > best_mru)) {
+            best_count = cnt;
+            best_idx = i;
+            best_mru = a->lru_tick;
+        }
+    }
+    return best_idx;
 }
 
 static id<MTLTexture> cached_iosurf_texture(MetalEngine *e,
@@ -373,12 +455,16 @@ static id<MTLTexture> cached_iosurf_texture(MetalEngine *e,
     uint16_t slot = (uint16_t)((token_bits >> 32) & 0xFFFFu);
     uint32_t sid  = (uint32_t)IOSurfaceGetID(surf);
     if (sid == 0) return nil;
+    size_t planes = IOSurfaceGetPlaneCount(surf);
+    if (planes == 0 ? (plane != 0u) : ((size_t)plane >= planes)) return nil;
+    size_t w = (planes == 0) ? IOSurfaceGetWidth(surf) : IOSurfaceGetWidthOfPlane(surf, plane);
+    size_t h = (planes == 0) ? IOSurfaceGetHeight(surf) : IOSurfaceGetHeightOfPlane(surf, plane);
+    if (w == 0 || h == 0 || w > UINT32_MAX || h > UINT32_MAX) return nil;
 
     e->lru_clock++;
     int empty_idx = -1;
-    int replace_idx = -1;
-    int lru_idx = 0;
-    uint64_t oldest_tick = UINT64_MAX;
+    int slot_count = 0;
+    bool surf_present = false;
 
     for (int i = 0; i < TEX_CACHE_CAP; i++) {
         TexCacheEntry *c = &e->tex_cache[i];
@@ -386,25 +472,31 @@ static id<MTLTexture> cached_iosurf_texture(MetalEngine *e,
             if (empty_idx < 0) empty_idx = i;
             continue;
         }
-        if (c->bank == bank && c->slot == slot && c->plane == (uint8_t)plane &&
-            c->usage_kind == usage_kind && c->mtl_format == (uint32_t)mtl_fmt) {
-            if (c->surface_id == sid && c->tex != nil) {
-                c->lru_tick = e->lru_clock;
-                return c->tex;
+        /* Match the exact retained IOSurfaceRef + ID + plane/usage/format/size so
+         * rotating CVPixelBufferPool buffers on one (bank, slot) hit without
+         * ever serving a stale, resized, or recycled surface. */
+        if (c->surf == surf && c->surface_id == sid && c->plane == (uint8_t)plane &&
+            c->usage_kind == usage_kind && c->mtl_format == (uint32_t)mtl_fmt &&
+            c->width == (uint32_t)w && c->height == (uint32_t)h && c->tex != nil) {
+            c->bank = bank;
+            c->slot = slot;
+            c->lru_tick = e->lru_clock;
+            c->last_frame = e->frame_tick;
+            return c->tex;
+        }
+        if (c->bank == bank && c->slot == slot && c->usage_kind == usage_kind) {
+            if ((planes == 0 && c->plane > 0) ||
+                (c->plane == (uint8_t)plane &&
+                 (c->width != (uint32_t)w || c->height != (uint32_t)h ||
+                  c->mtl_format != (uint32_t)mtl_fmt))) {
+                clear_tex_cache_entry(e, c);
+                if (empty_idx < 0) empty_idx = i;
+                continue;
             }
-            /* Same (bank, slot, plane, usage) but rotated IOSurfaceID: evict stale ref immediately! */
-            replace_idx = i;
-            break;
+            if (c->plane == (uint8_t)plane) slot_count++;
         }
-        if (c->lru_tick < oldest_tick) {
-            oldest_tick = c->lru_tick;
-            lru_idx = i;
-        }
+        if (c->surf == surf) surf_present = true;
     }
-
-    size_t w = (IOSurfaceGetPlaneCount(surf) == 0) ? IOSurfaceGetWidth(surf) : IOSurfaceGetWidthOfPlane(surf, plane);
-    size_t h = (IOSurfaceGetPlaneCount(surf) == 0) ? IOSurfaceGetHeight(surf) : IOSurfaceGetHeightOfPlane(surf, plane);
-    if (w == 0 || h == 0) return nil;
 
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:mtl_fmt
                                                                                   width:w
@@ -419,17 +511,56 @@ static id<MTLTexture> cached_iosurf_texture(MetalEngine *e,
     id<MTLTexture> tex = [e->dev newTextureWithDescriptor:td iosurface:surf plane:plane];
     if (!tex) return nil;
 
-    int dst = (replace_idx >= 0) ? replace_idx : ((empty_idx >= 0) ? empty_idx : lru_idx);
-    if (e->tex_cache[dst].valid) e->tex_cache_evictions++;
-    e->tex_cache[dst].valid = 1;
-    e->tex_cache[dst].plane = (uint8_t)plane;
-    e->tex_cache[dst].usage_kind = usage_kind;
-    e->tex_cache[dst].bank = bank;
-    e->tex_cache[dst].slot = slot;
-    e->tex_cache[dst].surface_id = sid;
-    e->tex_cache[dst].mtl_format = (uint32_t)mtl_fmt;
-    e->tex_cache[dst].lru_tick = e->lru_clock;
-    e->tex_cache[dst].tex = tex;
+    /* Graceful degradation when more surfaces rotate than fit in the per-slot,
+     * global, or byte cap: pure LRU hits 0% on a cyclic pool of size N > C.
+     * Dead entries are already removed by prune_tex_cache (after
+     * TEX_CACHE_MAX_IDLE_FRAMES), format/size change, and bank_version; once
+     * the cache is full of active entries, return the extra texture uncached so
+     * the resident subset keeps hitting at C/N (only letting a slot below
+     * TEX_CACHE_MIN_SLOT_RESERVE borrow from a larger bucket). */
+    size_t surf_bytes = IOSurfaceGetAllocSize(surf);
+    if (surf_bytes > TEX_CACHE_MAX_BYTES || slot_count >= TEX_CACHE_PER_SLOT) {
+        return tex;
+    }
+    size_t add_bytes = surf_present ? 0u : surf_bytes;
+    while (empty_idx < 0 || add_bytes > TEX_CACHE_MAX_BYTES - e->tex_cache_bytes) {
+        if (slot_count >= TEX_CACHE_MIN_SLOT_RESERVE) return tex;
+        bool need_bytes = add_bytes > TEX_CACHE_MAX_BYTES - e->tex_cache_bytes;
+        int donor = pick_tex_cache_donor(e, surf);
+        if (donor < 0) return tex;
+        if (need_bytes) {
+            /* Drop all planes sharing the donor IOSurface so its bytes are freed. */
+            IOSurfaceRef vsurf = e->tex_cache[donor].surf;
+            for (int i = 0; i < TEX_CACHE_CAP; i++) {
+                if (e->tex_cache[i].valid && e->tex_cache[i].surf == vsurf) {
+                    clear_tex_cache_entry(e, &e->tex_cache[i]);
+                    e->tex_cache_evictions++;
+                    if (empty_idx < 0) empty_idx = i;
+                }
+            }
+        } else {
+            clear_tex_cache_entry(e, &e->tex_cache[donor]);
+            e->tex_cache_evictions++;
+            empty_idx = donor;
+        }
+    }
+
+    TexCacheEntry *dst = &e->tex_cache[empty_idx];
+    dst->valid = 1;
+    dst->plane = (uint8_t)plane;
+    dst->usage_kind = usage_kind;
+    dst->bank = bank;
+    dst->slot = slot;
+    dst->surface_id = sid;
+    dst->mtl_format = (uint32_t)mtl_fmt;
+    dst->width = (uint32_t)w;
+    dst->height = (uint32_t)h;
+    dst->lru_tick = e->lru_clock;
+    dst->last_frame = e->frame_tick;
+    dst->surf_bytes = surf_bytes;
+    dst->surf = (IOSurfaceRef)CFRetain(surf);
+    dst->tex = tex;
+    e->tex_cache_bytes += add_bytes;
     return tex;
 }
 
@@ -579,6 +710,7 @@ int32_t blood_metal_comp_open(uint32_t max_inflight,
         e->lib = lib;
         e->last_bank_version = blood_iosurf_bank_version();
         e->lru_clock = 0;
+        e->frame_tick = 0;
         e->next_fence = 0;
         e->completed_watermark = 0;
         e->cmd_buffers_submitted = 0;
@@ -586,6 +718,7 @@ int32_t blood_metal_comp_open(uint32_t max_inflight,
         e->pso_archive_save_ns = 0;
         e->pso_warm_loaded = 0;
         e->tex_cache_evictions = 0;
+        e->tex_cache_bytes = 0;
         atomic_store(&e->last_gpu_ns, 0);
         atomic_store(&e->gpu_errors, 0);
         atomic_store(&e->lost, 0);
@@ -1030,6 +1163,15 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
             os_unfair_lock_unlock(&e->lock);
             return BLOOD_METAL_ERR_GPU;
         }
+        /* Invalidate and prune before the SkipStatic / all-Passthrough early
+         * return so retained IOSurfaces from closed clips are still released. */
+        uint64_t cur_bank_ver = blood_iosurf_bank_version();
+        if (cur_bank_ver != e->last_bank_version) {
+            clear_tex_cache(e);
+            e->last_bank_version = cur_bank_ver;
+        }
+        e->frame_tick++;
+        prune_tex_cache(e);
     }
 
     /* Zero-GPU paths (SkipStatic or all-Passthrough): 0 command buffers, no AGX render set! */
@@ -1046,12 +1188,6 @@ int32_t blood_metal_comp_execute(uint32_t slot, uint32_t gen,
     if (hdr->render_width == 0 || hdr->render_height == 0 || output_count == 0 || !outputs) {
         os_unfair_lock_unlock(&e->lock);
         return BLOOD_METAL_ERR_INVALID;
-    }
-
-    uint64_t cur_bank_ver = blood_iosurf_bank_version();
-    if (cur_bank_ver != e->last_bank_version) {
-        clear_tex_cache(e);
-        e->last_bank_version = cur_bank_ver;
     }
 
     @autoreleasepool {
