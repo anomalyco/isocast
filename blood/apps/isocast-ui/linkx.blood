@@ -1,20 +1,2006 @@
-/// State and wiring for phone and network inputs.
+/// State, RPC wiring and Phone & IRL UI (SRT, SRTLA2 bonding, HTTPS WHIP
+/// browser camera with one-time token, QR code, live health and failover).
 namespace isocast_ui
 
-pub struct LinkState { pub note: str = "" }
-pub enum LinkMsg { Open(str) }
+@derive(Copy, Eq, Show)
+pub enum LinkMode { Srt, Whip }
 
-priv fn link_update(mut m: Model, mut _out: Vec<Cmd>, move msg: LinkMsg) {
-    match move msg { .Open(x) => m.linkx.note = x }
+pub struct LinkWhip {
+    pub enabled: bool = false,
+    pub running: bool = false,
+    pub bind: str = "127.0.0.1",
+    pub port: u16 = 8443,
+    pub source: str = "phone",
+    pub tls: str = "self_signed",
+    pub fingerprint: str = "",
+    pub tls_note: str = "",
+    pub bind_warning: str = "",
+    pub token_active: bool = false,
+    pub token_used: bool = false,
+    pub token_expires_at: u64 = 0,
+    pub publishers: u64 = 0,
+    pub error: str = "",
+    pub addresses: Vec<str> = [],
 }
-priv fn link_sheet(_m: Model, mut v: ui.View<Msg>, p: Pal) { tray(mut v, p, 480.0, .Hug) { mut v => sheet_head(mut v, p, "") } }
+
+/// Masked SRT passphrase field. Accepts printable ASCII (32..126, including
+/// spaces as allowed by SRT) and shows only one bullet per character.
+pub struct LinkSecret {
+    priv raw: ui.TextField = ui.TextField {},
+    pub shown: ui.TextField = ui.TextField {},
+}
+
+pub fn LinkSecret.change(mut s: LinkSecret, c: ui.FieldChange) {
+    let dot = "\u{2022}"
+    let at = dot.len()
+    let text = ""
+    for b in std.bytes.of_str(c.text) { if b >= 32u8 && b < 127u8 { text.push_byte(b) } }
+    let _ = s.raw.apply_change(ui.FieldChange {
+        operation: c.operation,
+        selection: ui.doc.Selection { anchor: c.selection.anchor / at, caret: c.selection.caret / at },
+        text,
+        time_ns: c.time_ns,
+    })
+    let dots = ""
+    for _i in 0..s.raw.value.len() { dots.push(dot) }
+    let (anchor, caret) = (s.raw.selection.anchor * at, s.raw.selection.caret * at)
+    s.shown.set(dots)
+    s.shown.select(anchor, caret)
+}
+
+pub fn LinkSecret.is_empty(s: LinkSecret) -> bool { s.raw.value.is_empty() }
+pub fn LinkSecret.len(s: LinkSecret) -> u64 { s.raw.value.len() }
+
+pub fn LinkSecret.wipe(mut s: LinkSecret) {
+    std.text.zeroize(mut s.raw.value)
+    s.raw = ui.TextField {}
+    let rev = s.shown.rev
+    s.shown = ui.TextField { rev: rev + 1 }
+}
+
+priv fn link_secret_take(mut s: LinkSecret) -> str {
+    let text = s.raw.value.clone()
+    s.wipe()
+    text
+}
+
+pub struct LinkState {
+    pub mode: LinkMode = .Whip,
+    pub advanced: bool = false,
+    pub srt_encrypted: bool = false,
+    priv pending_key: str = "",
+    pub pending_key_source: str = "",
+    pub pending_key_len: u8 = 16,
+    pub pending_key_req: u64 = 0,
+    pub pending_key_ahead: u64 = 0,
+    pub pending_key_wait: bool = false,
+    pub pending_key_confirmed: bool = false,
+    pub pending_key_rev: u64 = 0,
+    pub loaded: bool = false,
+    pub busy: bool = false,
+    pub addresses: Vec<str> = [],
+    pub url_dirty: bool = false,
+    pub mode_dirty: bool = false,
+    pub port_text: str = "8443",
+    pub port_dirty: bool = false,
+    pub whip_bind: str = "",
+    pub cert_file: str = "",
+    pub key_file: str = "",
+    pub secret: LinkSecret = LinkSecret {},
+    pub pbkeylen: u8 = 16,
+    pub has_passphrase: bool = false,
+    pub saved_pbkeylen: u8 = 0,
+    pub aac_decode: bool = true,
+    pub srt_bind_warning: str = "",
+    pub trip_hold_ms: u64 = 2000,
+    pub recover_hold_ms: u64 = 3000,
+    pub auto_return: bool = true,
+    pub degraded: str = "",
+    pub offline: str = "",
+    pub min_bitrate_kbps: u64 = 0,
+    pub max_stale_ms: u64 = 1500,
+    pub max_loss_ppm: u64 = 100000,
+    pub min_dwell_ms: u64 = 1000,
+    pub offline_hold_ms: u64 = 30000,
+    pub link_kind: str = "",
+    pub link_state: str = "",
+    pub link_enabled: bool = false,
+    pub link_connected: bool = false,
+    pub link_encrypted: bool = false,
+    pub link_audio_ready: bool = false,
+    pub decoded_frames: u64 = 0,
+    pub decoded_audio: u64 = 0,
+    pub reconnects: u64 = 0,
+    pub fo_state: str = "",
+    pub fo_reason: str = "",
+    pub fo_active: str = "",
+    pub fo_manual: bool = false,
+    pub whip: LinkWhip = LinkWhip {},
+    priv token: str = "",
+    pub token_until_ms: u64 = 0,
+    pub qr_hash: str = "",
+    pub qr: LinkQr = LinkQr {},
+    pub error: str = "",
+    pub apply_pending: bool = false,
+    pub apply_ahead: u64 = 0,
+    pub apply_req: u64 = 0,
+    pub local_person: bool = true,
+    pub net: LinkNetState = LinkNetState {},
+}
+
+impl std.Show for LinkState {
+    fn show(_s: Self, mut out: str) { out.push("LinkState([redacted])") }
+}
+
+pub enum LinkMsg {
+    Open(str),
+    Refresh,
+    Mode(LinkMode),
+    ToggleAdvanced,
+    Address(str),
+    CycleAddress,
+    CycleLanAddress,
+    BondOff,
+    TripHold,
+    RecoverHold,
+    Pass(ui.FieldChange),
+    KeyLen,
+    SavePass,
+    ClearPass,
+    CopySrt,
+    WhipToggle,
+    WhipApply,
+    WhipBind,
+    WhipLanBind,
+    WhipPort(str),
+    WhipNewToken,
+    WhipRevoke,
+    CopyWhipLink,
+    CopyWhipEndpoint,
+    CopyWhipToken,
+    CopyFingerprint,
+    PickCert,
+    PickKey,
+    ClearCert,
+    OfflineHold,
+    NetRefresh,
+    NetKey { id: str, change: ui.FieldChange },
+    NetKeySave(str),
+    NetKeyGen(str),
+    NetKeyHide,
+    NetPass { id: str, change: ui.FieldChange },
+    NetRtspSave(str),
+    NetCredClear(str),
+    NetSrtPass { id: str, change: ui.FieldChange },
+    NetSrtSave(str),
+    NetSrtClear(str),
+    NetCopy(str),
+}
+
+priv fn link_restricted(m: Model) -> bool {
+    m.remote_engine || (m.mode is .Live && !m.linkx.local_person)
+}
+
+priv fn link_wipe_token(mut s: LinkState) {
+    std.text.zeroize(mut s.token)
+    s.token = ""
+    s.token_until_ms = 0
+}
+
+priv fn link_drop_pending_key(mut s: LinkState) {
+    std.text.zeroize(mut s.pending_key)
+    s.pending_key = ""
+    s.pending_key_source = ""
+    s.pending_key_len = 16
+    s.pending_key_req = 0
+    s.pending_key_ahead = 0
+    s.pending_key_wait = false
+    s.pending_key_confirmed = false
+    s.pending_key_rev = 0
+}
+
+priv fn link_applies_ahead(m: Model) -> u64 {
+    let n = m.edits.len()
+    for p in m.pending {
+        if p.method == "apply" { n += 1 }
+    }
+    n
+}
+
+priv fn link_setup_has_srt(result: std.json.Value, id: str) -> bool {
+    if id.is_empty() { return false }
+    let setup = if isocast.proto.get(result, "setup").is_object() { isocast.proto.get(result, "setup") } else { result.clone() }
+    if !setup.is_object() { return false }
+    for row in isocast.proto.items(isocast.proto.get(setup, "sources")) {
+        if isocast.proto.text(row, "id", "") == id && isocast.proto.text(row, "kind", "") == "srt" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn link_flush_pending_key(mut m: Model, mut out: Vec<Cmd>, result: std.json.Value) {
+    if !m.linkx.pending_key_confirmed || m.linkx.pending_key_source.is_empty() { return }
+    if link_restricted(m) { link_drop_pending_key(mut m.linkx); return }
+    let rev = isocast.proto.number(result, "revision", 0)
+    if m.linkx.pending_key_rev > 0 && rev < m.linkx.pending_key_rev {
+        ask(mut m, mut out, "get")
+        return
+    }
+    let src_id = m.linkx.pending_key_source.clone()
+    let kl = m.linkx.pending_key_len
+    if !link_setup_has_srt(result, src_id) {
+        link_drop_pending_key(mut m.linkx)
+        return
+    }
+    let pass = m.linkx.pending_key.clone()
+    defer std.text.zeroize(mut pass)
+    link_drop_pending_key(mut m.linkx)
+    if pass.len() >= 10 && pass.len() <= 79 {
+        call(mut m, mut out, "srt_key_set", jo([
+            ("source", js(src_id)),
+            ("passphrase", js(pass)),
+            ("pbkeylen", jn(kl.to_u64())),
+        ]))
+    }
+}
+
+priv fn link_fmt_host(host: str) -> str {
+    let bare = isocast.proto.ingest_bare_host(host)
+    if bare.contains(":") { "[$bare]" } else { bare }
+}
+
+priv fn link_source_id(m: Model) -> str {
+    for row in rows_of(m.raw, "sources") {
+        let id = isocast.proto.text(row, "id", "")
+        let kind = isocast.proto.text(row, "kind", "")
+        if id == "phone" && (kind == "srt" || kind == "whip") { return "phone" }
+    }
+    for row in rows_of(m.raw, "sources") {
+        let kind = isocast.proto.text(row, "kind", "")
+        if kind == "srt" || kind == "whip" {
+            let id = isocast.proto.text(row, "id", "")
+            if !id.is_empty() { return id }
+        }
+    }
+    "phone"
+}
+
+priv fn link_phone_row(m: Model) -> std.json.Value {
+    let id = link_source_id(m)
+    for row in rows_of(m.raw, "sources") {
+        if isocast.proto.text(row, "id", "") == id { return row.clone() }
+    }
+    .Null
+}
+
+pub fn link_has_phone(m: Model) -> bool {
+    let id = link_source_id(m)
+    m.find_source(id).is_some() || !link_phone_row(m).is_null()
+}
+
+priv fn link_phone_kind(m: Model) -> str {
+    let row = link_phone_row(m)
+    if !row.is_null() { return isocast.proto.text(row, "kind", "") }
+    if m.find_source("phone") is .Some(i) {
+        return if m.sources[i].kind == "WHIP" { "whip" } else { "srt" }
+    }
+    ""
+}
+
+priv fn link_bonding_str(irl: Irl) -> str {
+    if !irl.bonded { return "none" }
+    match irl.bond {
+        .Broadcast => "broadcast",
+        .Backup | .Balance => "backup",
+    }
+}
+
+/// Update only the `latency=` query parameter, preserving what the user typed
+/// (host, port, mode, streamid, maxbw). If the URL is empty, build a default.
+pub fn link_set_url_latency(url: str, fallback_url: str, ms: u16) -> str {
+    let trimmed = url.trim()
+    if trimmed.is_empty() { return fallback_url.clone() }
+    if !trimmed.starts_with("srt://") { return url.clone() }
+    let pair = trimmed.split_once("?") ?? std.text.Pair { before: trimmed.clone(), after: "" }
+    let parts: Vec<str> = []
+    let replaced = false
+    for item in pair.after.split("&") {
+        if item.is_empty() { continue }
+        if item.starts_with("latency=") {
+            if !replaced { parts.push("latency=$ms"); replaced = true }
+        } else {
+            parts.push(item.clone())
+        }
+    }
+    if !replaced { parts.push("latency=$ms") }
+    "${pair.before}?${std.text.join(parts, "&")}"
+}
+
+/// Replace only the host of a valid SRT URL, preserving port and query options.
+pub fn link_set_url_host(url: str, host: str, default_port: u16, default_latency: u16) -> str {
+    let fh = link_fmt_host(host)
+    if (try srt.parse_url(url)) is .Ok(u) {
+        let port = u.port
+        u.wipe()
+        let pair = url.split_once("?") ?? std.text.Pair { before: url.clone(), after: "" }
+        if pair.after.is_empty() { return "srt://$fh:$port" }
+        return "srt://$fh:$port?${pair.after}"
+    }
+    "srt://$fh:$default_port?mode=listener&latency=$default_latency"
+}
+
+priv fn link_display_host(m: Model, bind: str) -> str {
+    let bare = isocast.proto.ingest_bare_host(bind)
+    if !bare.is_empty() && bare != "0.0.0.0" && bare != "::" { return bare }
+    for a in m.linkx.addresses {
+        if bare == "::" && !a.contains(":") { continue }
+        if bare == "0.0.0.0" && a.contains(":") { continue }
+        if !isocast.proto.ingest_is_loopback(a) { return a.clone() }
+    }
+    if !m.linkx.addresses.is_empty() { return m.linkx.addresses[0].clone() }
+    if !m.irl.host.is_empty() && m.irl.host != "0.0.0.0" && m.irl.host != "::" { return m.irl.host.clone() }
+    "127.0.0.1"
+}
+
+/// The caller URL a phone SRT app should dial to reach this listener.
+/// Never embeds a passphrase.
+pub fn link_caller_url(m: Model) -> str {
+    if link_restricted(m) { return "" }
+    let .Ok(u) = try srt.parse_url(m.irl.url) else { return "" }
+    defer u.wipe()
+    if u.mode != .Listener || !u.passphrase().is_empty() || u.pbkeylen != 0 { return "" }
+    if !isocast.proto.ingest_ip_allowed(u.host, true) { return "" }
+    let host = link_fmt_host(link_display_host(m, u.host))
+    let pair = m.irl.url.split_once("?") ?? std.text.Pair { before: m.irl.url.clone(), after: "" }
+    let parts: Vec<str> = ["mode=caller"]
+    let has_lat = false
+    for item in pair.after.split("&") {
+        if item.is_empty() || item.starts_with("mode=") || item.starts_with("passphrase=") || item.starts_with("pbkeylen=") { continue }
+        if item.starts_with("latency=") { has_lat = true }
+        parts.push(item.clone())
+    }
+    if !has_lat { parts.push("latency=${u.latency}") }
+    "srt://$host:${u.port}?${std.text.join(parts, "&")}"
+}
+
+priv fn link_whip_host_port(m: Model) -> str {
+    let w = m.linkx.whip
+    if w.enabled && !w.addresses.is_empty() { return w.addresses[0].clone() }
+    let bind = if w.enabled { w.bind.clone() } else if !m.linkx.whip_bind.is_empty() { m.linkx.whip_bind.clone() } else { m.irl.host.clone() }
+    let host = link_fmt_host(link_display_host(m, bind))
+    let port = if w.enabled { w.port } else { (std.num.parse_u64(m.linkx.port_text) ?? 8443u64).to_u16() }
+    "$host:$port"
+}
+
+priv fn link_whip_endpoint(m: Model) -> str {
+    let src = if m.linkx.whip.enabled && !m.linkx.whip.source.is_empty() { m.linkx.whip.source.clone() } else { link_source_id(m) }
+    "https://${link_whip_host_port(m)}/whip/$src"
+}
+
+priv fn link_whip_capture_url(m: Model) -> str {
+    if link_restricted(m) || !m.linkx.whip.enabled || m.linkx.token.is_empty() { return "" }
+    if !m.linkx.whip.token_active { return "" }
+    let src = if !m.linkx.whip.source.is_empty() { m.linkx.whip.source.clone() } else { link_source_id(m) }
+    "https://${link_whip_host_port(m)}/cam#token=${m.linkx.token}&source=$src"
+}
+
+priv fn link_qr_payload(m: Model) -> str {
+    if link_restricted(m) { return "" }
+    match m.linkx.mode {
+        .Srt => link_caller_url(m),
+        .Whip => link_whip_capture_url(m),
+    }
+}
+
+priv fn link_sync_qr(mut m: Model) {
+    let payload = link_qr_payload(m)
+    defer std.text.zeroize(mut payload)
+    if payload.is_empty() {
+        m.linkx.qr_hash = ""
+        m.linkx.qr = LinkQr {}
+        return
+    }
+    let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(payload)))
+    if h == m.linkx.qr_hash { return }
+    m.linkx.qr_hash = h
+    m.linkx.qr = link_qr_encode(payload)
+}
+
+priv fn link_address_options(m: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    if m.mode is .Demo {
+        out.push("192.168.1.20")
+        out.push("127.0.0.1")
+        out.push("0.0.0.0")
+        return out
+    }
+    for a in m.linkx.addresses {
+        if !out.contains(a) { out.push(a.clone()) }
+    }
+    if !out.contains("127.0.0.1") { out.push("127.0.0.1") }
+    if !out.contains("0.0.0.0") { out.push("0.0.0.0") }
+    out
+}
+
+priv fn link_lan_addresses(m: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    if m.mode is .Demo { return ["192.168.1.20"] }
+    for a in m.linkx.addresses {
+        if !isocast.proto.ingest_is_loopback(a) && a != "0.0.0.0" && a != "::" && !out.contains(a) {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+priv fn link_addr_label(a: str) -> str {
+    if a == "0.0.0.0" { "All (0.0.0.0)" }
+    else if a == "127.0.0.1" { "127.0.0.1" }
+    else { a.clone() }
+}
+
+/// Short, plain error text for a failed click (never a raw engine message).
+priv fn link_plain_error(method: str, raw: str) -> str {
+    let low = std.text.ascii_lower_str(raw)
+    if low.contains("stop outputs before") { return "Stop recording or streaming to change this" }
+    if low.contains("requires a local person") || low.contains("engine computer") { return "Change this on the engine computer" }
+    if low.contains("cannot listen") || low.contains("port unavailable") { return "That port is unavailable" }
+    if low.contains("do not match") || low.contains("cert_file") || low.contains("key_file") { return "Check the certificate and key files" }
+    if low.contains("10..79") { return "Use 10 to 79 characters" }
+    if low.contains("passphrase") && low.contains("malformed") { return "Saved passphrase could not be read" }
+    if low.contains("credential store") || low.contains("cannot read stored") { return "Could not read the saved passphrase" }
+    if low.contains("passphrase required") { return "Enter a passphrase to start this feed" }
+    if low.contains("add the srt source") { return "Add the SRT source first" }
+    if low.contains("mode=listener") { return "Requires listener mode" }
+    if low.contains("cancelled") { return "" }
+    match method {
+        "whip_listen_enable" => "Could not start the listener",
+        "whip_listen_disable" => "Could not stop the listener",
+        "whip_listen_token" => "Could not update the link",
+        "srt_key_set" | "srt_key_clear" => "Could not update the passphrase",
+        "ingest_status" => "Could not check network addresses",
+        _ => "Could not save changes",
+    }
+}
+
+pub fn link_ask(mut m: Model, mut out: Vec<Cmd>) {
+    link_sync_qr(mut m)
+    if m.mode is .Live && m.connected {
+        wonder(mut m, mut out, "ingest_status", no_params())
+    }
+}
+
+priv fn link_fallback_choices(m: Model) -> Vec<str> {
+    let out: Vec<str> = [""]
+    for s in m.scenes { out.push(s.id.clone()) }
+    out
+}
+
+priv fn link_scene_label(m: Model, id: str, empty_label: str) -> str {
+    if id.is_empty() { return empty_label.clone() }
+    if m.find_scene(id) is .Some(i) { return m.scenes[i].name.clone() }
+    empty_label.clone()
+}
+
+priv fn link_scene_choices(m: Model, cur: str, empty_label: str) -> Vec<Choice> {
+    let out: Vec<Choice> = [Choice { label: empty_label.clone(), value: js(""), on: cur.is_empty() || m.find_scene(cur).is_none() }]
+    for s in m.scenes {
+        out.push(Choice { label: s.name.clone(), value: js(s.id), on: s.id == cur })
+    }
+    out
+}
+
+priv fn link_ms_label(ms: u64) -> str {
+    if ms % 1000 == 0 { "${ms / 1000} s" } else { "${ms / 1000}.${(ms % 1000) / 100} s" }
+}
+
+priv fn link_cycle_u64(vals: Vec<u64>, cur: u64) -> u64 {
+    let i = (vals.find_index { v => v == cur }) ?? (vals.len() - 1)
+    vals[(i + 1) % vals.len()]
+}
+
+priv fn link_srt_is_listener(url: str) -> bool {
+    if url.trim().is_empty() { return true }
+    if (try srt.parse_url(url)) is .Ok(u) {
+        let ok = u.mode == .Listener
+        u.wipe()
+        return ok
+    }
+    true
+}
+
+priv fn link_build_rule(m: Model, id: str) -> std.json.Value {
+    let b = std.json.object()
+    b.push("source", js(id))
+    b.push("fallback", js(m.irl.fallback))
+    if !m.linkx.degraded.is_empty() && m.find_scene(m.linkx.degraded).is_some() {
+        b.push("degraded", js(m.linkx.degraded))
+    }
+    if !m.linkx.offline.is_empty() && m.find_scene(m.linkx.offline).is_some() {
+        b.push("offline", js(m.linkx.offline))
+    }
+    b.push("trip_hold_ms", jn(m.linkx.trip_hold_ms))
+    b.push("recover_hold_ms", jn(m.linkx.recover_hold_ms))
+    b.push("auto_return", jn(m.linkx.auto_return))
+    if m.linkx.min_bitrate_kbps > 0 { b.push("min_bitrate_kbps", jn(m.linkx.min_bitrate_kbps)) }
+    if m.linkx.max_stale_ms != 1500 { b.push("max_stale_ms", jn(m.linkx.max_stale_ms)) }
+    if m.linkx.max_loss_ppm != 100000 { b.push("max_loss_ppm", jn(m.linkx.max_loss_ppm)) }
+    if m.linkx.min_dwell_ms != 1000 { b.push("min_dwell_ms", jn(m.linkx.min_dwell_ms)) }
+    if m.linkx.offline_hold_ms != 30000 { b.push("offline_hold_ms", jn(m.linkx.offline_hold_ms)) }
+    b.finish()
+}
+
+/// Add or update the phone source, its audio routing, and its failover rule.
+pub fn link_save_phone(mut m: Model, mut out: Vec<Cmd>, adding_ok: bool) {
+    let exists = link_has_phone(m)
+    if !exists && !adding_ok { return }
+    let is_whip = m.linkx.mode is .Whip
+    let want_pass = false
+    if !is_whip {
+        let (ok, why) = srt_check(m.irl.url)
+        if !ok {
+            if adding_ok { m.note = why.clone(); m.linkx.error = why }
+            return
+        }
+        if m.irl.bonded && !link_srt_is_listener(m.irl.url) {
+            m.irl.bonded = false
+        }
+        if adding_ok && !m.linkx.secret.is_empty() && !link_restricted(m) && link_srt_is_listener(m.irl.url) {
+            let n = m.linkx.secret.len()
+            if n < 10 || n > 79 {
+                m.linkx.error = "Use 10 to 79 characters for the passphrase"
+                return
+            }
+            want_pass = true
+        }
+    } else {
+        link_drop_pending_key(mut m.linkx)
+        m.linkx.srt_encrypted = false
+    }
+    let id = link_source_id(m)
+    let kind = if is_whip { "whip" } else { "srt" }
+    let is_listener = !is_whip && link_srt_is_listener(m.irl.url)
+    let want_enc = if link_restricted(m) {
+        m.linkx.srt_encrypted
+    } else {
+        is_listener && (want_pass || m.linkx.srt_encrypted || m.linkx.has_passphrase)
+    }
+    let src = if is_whip {
+        jo([
+            ("id", js(id)), ("kind", js("whip")), ("name", js("Phone")),
+            ("url", .Null), ("bonding", .Null), ("encrypted", .Null),
+            ("audio_source", js(m.irl.audio)),
+            ("audio", jo([("follow_scene", jn(true))])),
+        ])
+    } else {
+        jo([
+            ("id", js(id)), ("kind", js("srt")), ("name", js("Phone")),
+            ("url", js(m.irl.url)),
+            ("bonding", js(link_bonding_str(m.irl))),
+            ("encrypted", if want_enc { jn(true) } else { .Null }),
+            ("audio_source", js(m.irl.audio)),
+            ("audio", jo([("follow_scene", jn(true))])),
+        ])
+    }
+    let rules: Vec<std.json.Value> = []
+    for r in rows_of(m.raw, "failover_rules") {
+        if isocast.proto.text(r, "source", "") != id { rules.push(r.clone()) }
+    }
+    let has_fb = !m.irl.fallback.is_empty() && m.find_scene(m.irl.fallback).is_some()
+    if has_fb { rules.push(link_build_rule(m, id)) }
+    let p = merge(jo([("sources", ja([src]))]), jo([("failover_rules", ja(rules))]))
+    // Keep phone in recording.program.audio unless audio is "none" so both own
+    // audio and delegated audio_source routing are actually mixed.
+    p = compose(p, hear(m, id, m.irl.audio != "none"), "")
+    if !exists {
+        remember(mut m)
+        m.sources.push(Source { id: id.clone(), name: "Phone", kind: if is_whip { "WHIP" } else { "SRT" } })
+        let scene = m.edited()
+        if !scene.is_empty() {
+            let place = first_place(m, kind, id)
+            p = merge(p, jo([("scenes", ja([jo([("id", js(scene)), ("items", ja([place]))])]))]))
+        }
+    } else if m.find_source(id) is .Some(i) {
+        m.sources[i].kind = if is_whip { "WHIP" } else { "SRT" }
+    }
+    m.linkx.url_dirty = false
+    m.linkx.mode_dirty = false
+    m.linkx.error = ""
+    if !is_whip { m.linkx.srt_encrypted = want_enc }
+    let immediate = m.mode is .Live && !editing(m) && m.edits.is_empty()
+    let sent_id = if immediate { m.next_id } else { 0u64 }
+    let ahead = if m.mode is .Live { link_applies_ahead(m) } else { 0u64 }
+    if want_pass {
+        if m.mode is .Demo {
+            m.linkx.secret.wipe()
+            m.linkx.has_passphrase = true
+            m.linkx.saved_pbkeylen = m.linkx.pbkeylen
+        } else {
+            link_drop_pending_key(mut m.linkx)
+            m.linkx.pending_key = link_secret_take(mut m.linkx.secret)
+            m.linkx.pending_key_source = id.clone()
+            m.linkx.pending_key_len = m.linkx.pbkeylen
+            m.linkx.pending_key_req = sent_id
+            m.linkx.pending_key_ahead = ahead
+            m.linkx.pending_key_wait = true
+        }
+    }
+    m.linkx.apply_pending = m.mode is .Live
+    m.linkx.apply_req = sent_id
+    m.linkx.apply_ahead = ahead
+    let label = if exists { "Update phone" } else { "Add phone" }
+    patch(mut m, mut out, move p, label)
+    if !exists {
+        m.source_sel = id
+        m.note = if has_fb { "Phone added. On drop: ${m.scene_name(m.irl.fallback)}" } else { "Phone added" }
+    } else if adding_ok {
+        m.note = "Phone settings updated"
+    }
+    link_sync_qr(mut m)
+}
+
+pub fn link_set_latency(mut m: Model, mut out: Vec<Cmd>, ms: u16) {
+    m.irl.latency = ms
+    let def = if m.irl.host.is_empty() { "" } else { srt_url(m.irl) }
+    m.irl.url = link_set_url_latency(m.irl.url, def, ms)
+    link_sync_qr(mut m)
+    if link_has_phone(m) && m.linkx.mode is .Srt && !m.linkx.url_dirty {
+        link_save_phone(mut m, mut out, false)
+    }
+}
+
+pub fn link_set_bond(mut m: Model, mut out: Vec<Cmd>, strategy: Option<srt.Strategy>) {
+    if strategy is .Some(s) {
+        if !link_srt_is_listener(m.irl.url) {
+            m.linkx.error = "SRTLA2 bonding requires mode=listener"
+            return
+        }
+        m.irl.bonded = true
+        m.irl.bond = s
+    } else {
+        m.irl.bonded = false
+    }
+    m.linkx.error = ""
+    if link_has_phone(m) && m.linkx.mode is .Srt && !m.linkx.mode_dirty {
+        link_save_phone(mut m, mut out, false)
+    }
+}
+
+pub fn link_cycle_audio(mut m: Model, mut out: Vec<Cmd>) {
+    m.irl.audio = cycle(audio_choices(m), m.irl.audio)
+    if link_has_phone(m) && !m.linkx.mode_dirty {
+        link_save_phone(mut m, mut out, false)
+    }
+}
+
+pub fn link_cycle_fallback(mut m: Model, mut out: Vec<Cmd>) {
+    m.irl.fallback = cycle(link_fallback_choices(m), m.irl.fallback)
+    if link_has_phone(m) && !m.linkx.mode_dirty {
+        link_save_phone(mut m, mut out, false)
+    }
+}
+
+pub fn link_set_url(mut m: Model, text: str) {
+    let shown = text.clone()
+    if !link_restricted(m) && m.can("srt_key_set") {
+        if link_net_split_srt_url(text) is .Ok((clean, pass, kl)) && !pass.is_empty() {
+            m.linkx.secret.wipe()
+            m.linkx.secret.change(ui.FieldChange { operation: .Paste, selection: ui.doc.Selection {}, text: pass.clone() })
+            let wp = pass
+            std.text.zeroize(mut wp)
+            m.linkx.pbkeylen = kl
+            std.text.zeroize(mut shown)
+            shown = clean
+        }
+    }
+    m.irl.url = shown.clone()
+    m.linkx.url_dirty = true
+    m.linkx.error = ""
+    if (try srt.parse_url(shown)) is .Ok(u) {
+        m.irl.latency = u.latency
+        m.irl.port = u.port
+        if u.mode != .Listener { m.irl.bonded = false }
+        u.wipe()
+    }
+    link_sync_qr(mut m)
+}
+
+priv fn link_send_whip_enable(mut m: Model, mut out: Vec<Cmd>) {
+    if link_restricted(m) {
+        m.linkx.error = "Turn on the WHIP listener on the engine computer"
+        return
+    }
+    let port_n = std.num.parse_u64(m.linkx.port_text.trim()) ?? 0
+    if port_n == 0 || port_n > 65535 {
+        m.linkx.error = "Port must be 1..65535"
+        return
+    }
+    if m.linkx.cert_file.is_empty() != m.linkx.key_file.is_empty() {
+        m.linkx.error = "Choose both a certificate and a key file, or clear both"
+        return
+    }
+    let opts = link_address_options(m)
+    let bind = if !m.linkx.whip_bind.is_empty() { m.linkx.whip_bind.clone() } else { opts[0].clone() }
+    if m.mode is .Demo {
+        m.linkx.whip.enabled = true
+        m.linkx.whip.running = true
+        m.linkx.whip.bind = bind.clone()
+        m.linkx.whip.port = port_n.to_u16()
+        m.linkx.whip.source = link_source_id(m)
+        m.linkx.whip.tls = if m.linkx.cert_file.is_empty() { "self_signed" } else { "custom" }
+        m.linkx.whip.fingerprint = "4A:91:C2:08:7E:55:1B:D0:33:F4:8A:12:6C:09:E1:77:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+        m.linkx.whip.token_active = true
+        m.linkx.whip.token_used = false
+        m.linkx.token = "demoOneTimeToken0123456789abcdef"
+        m.linkx.token_until_ms = m.now_ms + 300000
+        m.linkx.port_dirty = false
+        m.linkx.error = ""
+        link_sync_qr(mut m)
+        return
+    }
+    let pairs: Vec<(str, std.json.Value)> = [
+        ("bind", js(bind)),
+        ("port", jn(port_n)),
+        ("source", js(link_source_id(m))),
+    ]
+    if !m.linkx.cert_file.is_empty() {
+        pairs.push(("cert_file", js(m.linkx.cert_file)))
+        pairs.push(("key_file", js(m.linkx.key_file)))
+    }
+    m.linkx.busy = true
+    m.linkx.error = ""
+    call(mut m, mut out, "whip_listen_enable", jo(pairs))
+}
+
+priv fn link_update(mut m: Model, mut out: Vec<Cmd>, move msg: LinkMsg) {
+    match move msg {
+        .Open(_) => {
+            m.sheet = .Connect
+            m.connect_tab = .Phone
+            link_ask(mut m, mut out)
+        },
+        .Refresh => link_ask(mut m, mut out),
+        .Mode(mode) => {
+            m.linkx.mode = mode
+            m.linkx.error = ""
+            if m.mode is .Demo {
+                if mode is .Whip {
+                    m.irl.paths = []
+                    m.irl.kbps = 0
+                } else if m.irl.paths.is_empty() {
+                    let d = demo_irl()
+                    m.irl.paths = d.paths
+                    m.irl.kbps = d.kbps
+                }
+            }
+            let cur = link_phone_kind(m)
+            let want = if mode is .Whip { "whip" } else { "srt" }
+            m.linkx.mode_dirty = !cur.is_empty() && cur != want
+            link_sync_qr(mut m)
+        },
+        .ToggleAdvanced => {
+            m.linkx.advanced = !m.linkx.advanced
+        },
+        .CycleLanAddress => {
+            let opts = link_lan_addresses(m)
+            if opts.is_empty() { return }
+            let next = cycle(opts, m.irl.host)
+            m.irl.host = next.clone()
+            m.irl.url = link_set_url_host(m.irl.url, next, m.irl.port, m.irl.latency)
+            m.linkx.url_dirty = link_has_phone(m)
+            m.linkx.error = ""
+            link_sync_qr(mut m)
+        },
+        .Address(addr) => {
+            m.irl.host = addr.clone()
+            m.irl.url = link_set_url_host(m.irl.url, addr, m.irl.port, m.irl.latency)
+            m.linkx.url_dirty = link_has_phone(m)
+            m.linkx.error = ""
+            link_sync_qr(mut m)
+        },
+        .CycleAddress => {
+            let opts = link_address_options(m)
+            let next = cycle(opts, m.irl.host)
+            m.irl.host = next.clone()
+            m.irl.url = link_set_url_host(m.irl.url, next, m.irl.port, m.irl.latency)
+            m.linkx.url_dirty = link_has_phone(m)
+            m.linkx.error = ""
+            link_sync_qr(mut m)
+        },
+        .BondOff => link_set_bond(mut m, mut out, .None),
+        .TripHold => {
+            m.linkx.trip_hold_ms = link_cycle_u64([1000, 2000, 3500, 5000, 10000], m.linkx.trip_hold_ms)
+            if link_has_phone(m) && !m.linkx.mode_dirty { link_save_phone(mut m, mut out, false) }
+        },
+        .RecoverHold => {
+            if !m.linkx.auto_return {
+                m.linkx.auto_return = true
+                m.linkx.recover_hold_ms = 3000
+            } else if m.linkx.recover_hold_ms == 3000 {
+                m.linkx.recover_hold_ms = 5000
+            } else if m.linkx.recover_hold_ms == 5000 {
+                m.linkx.recover_hold_ms = 10000
+            } else {
+                m.linkx.auto_return = false
+            }
+            if link_has_phone(m) && !m.linkx.mode_dirty { link_save_phone(mut m, mut out, false) }
+        },
+        .OfflineHold => {
+            m.linkx.offline_hold_ms = link_cycle_u64([10000, 30000, 60000], m.linkx.offline_hold_ms)
+            if link_has_phone(m) && !m.linkx.mode_dirty { link_save_phone(mut m, mut out, false) }
+        },
+        .NetRefresh => {
+            if m.can("netsrc_status") { wonder(mut m, mut out, "netsrc_status", no_params()) }
+        },
+        .NetKey { id, change } => {
+            if !link_restricted(m) {
+                link_net_ensure_source(mut m.linkx.net, id)
+                m.linkx.net.key.change(change)
+            }
+        },
+        .NetKeySave(id) => {
+            if link_restricted(m) { m.linkx.net.err_source = id; m.linkx.net.err = "Change this on the engine computer"; return }
+            if m.linkx.net.cred_source != id || m.linkx.net.key.is_empty() { return }
+            let sk = link_secret_take(mut m.linkx.net.key)
+            defer std.text.zeroize(mut sk)
+            m.linkx.net.err_source = id.clone()
+            m.linkx.net.err = ""
+            if m.mode is .Demo {
+                link_net_upsert(mut m.linkx.net, LinkNetRow { source: id, kind: "rtmp", state: "listening", has_credential: true })
+                return
+            }
+            m.linkx.net.busy = true
+            wonder(mut m, mut out, "source_credential_set", jo([("source", js(id)), ("stream_key", js(sk))]))
+        },
+        .NetKeyGen(id) => {
+            if link_restricted(m) { m.linkx.net.err_source = id; m.linkx.net.err = "Change this on the engine computer"; return }
+            m.linkx.net.err_source = id.clone()
+            m.linkx.net.err = ""
+            if m.mode is .Demo {
+                link_net_upsert(mut m.linkx.net, LinkNetRow { source: id.clone(), kind: "rtmp", state: "listening", has_credential: true })
+                m.linkx.net.gen_source = id
+                m.linkx.net.gen_key = "demo0123456789ab"
+                return
+            }
+            m.linkx.net.busy = true
+            wonder(mut m, mut out, "source_credential_set", jo([("source", js(id)), ("generate", jn(true))]))
+        },
+        .NetKeyHide => link_net_wipe_gen(mut m.linkx.net),
+        .NetPass { id, change } => {
+            if !link_restricted(m) {
+                link_net_ensure_source(mut m.linkx.net, id)
+                m.linkx.net.pass.change(change)
+            }
+        },
+        .NetRtspSave(id) => {
+            if link_restricted(m) { m.linkx.net.err_source = id; m.linkx.net.err = "Change this on the engine computer"; return }
+            if m.linkx.net.cred_source != id { return }
+            let user = m.linkx.net.user.clone()
+            std.text.zeroize(mut m.linkx.net.user)
+            m.linkx.net.user = ""
+            let pw = link_secret_take(mut m.linkx.net.pass)
+            defer { std.text.zeroize(mut user); std.text.zeroize(mut pw) }
+            if user.is_empty() && pw.is_empty() { return }
+            m.linkx.net.err_source = id.clone()
+            m.linkx.net.err = ""
+            if m.mode is .Demo {
+                link_net_upsert(mut m.linkx.net, LinkNetRow { source: id, kind: "rtsp", state: "connected", connected: true, has_credential: true })
+                return
+            }
+            m.linkx.net.busy = true
+            wonder(mut m, mut out, "source_credential_set", jo([("source", js(id)), ("username", js(user)), ("password", js(pw))]))
+        },
+        .NetCredClear(id) => {
+            if link_restricted(m) { m.linkx.net.err_source = id; m.linkx.net.err = "Change this on the engine computer"; return }
+            link_net_ensure_source(mut m.linkx.net, id)
+            m.linkx.net.key.wipe()
+            m.linkx.net.pass.wipe()
+            link_net_wipe_gen(mut m.linkx.net)
+            m.linkx.net.err_source = id.clone()
+            m.linkx.net.err = ""
+            if m.mode is .Demo {
+                if (m.linkx.net.rows.find_index { r => r.source == id }) is .Some(i) {
+                    m.linkx.net.rows[i].has_credential = false
+                }
+                return
+            }
+            m.linkx.net.busy = true
+            wonder(mut m, mut out, "source_credential_clear", jo([("source", js(id))]))
+        },
+        .NetSrtPass { id, change } => {
+            if !link_restricted(m) {
+                link_net_ensure_source(mut m.linkx.net, id)
+                m.linkx.net.srt_pass.change(change)
+            }
+        },
+        .NetSrtSave(id) => {
+            if link_restricted(m) { m.linkx.net.err_source = id; m.linkx.net.err = "Change this on the engine computer"; return }
+            if m.linkx.net.cred_source != id || m.linkx.net.srt_pass.is_empty() { return }
+            let n = m.linkx.net.srt_pass.len()
+            if n < 10 || n > 79 {
+                m.linkx.net.err_source = id
+                m.linkx.net.err = "Use 10 to 79 characters"
+                return
+            }
+            let pw = link_secret_take(mut m.linkx.net.srt_pass)
+            defer std.text.zeroize(mut pw)
+            m.linkx.net.err = ""
+            if m.mode is .Demo { m.linkx.has_passphrase = true; return }
+            wonder(mut m, mut out, "srt_key_set", jo([("source", js(id)), ("passphrase", js(pw)), ("pbkeylen", jn(m.linkx.pbkeylen.to_u64()))]))
+        },
+        .NetSrtClear(id) => {
+            if link_restricted(m) { m.linkx.net.err_source = id; m.linkx.net.err = "Change this on the engine computer"; return }
+            m.linkx.net.srt_pass.wipe()
+            if m.mode is .Demo { m.linkx.has_passphrase = false; return }
+            wonder(mut m, mut out, "srt_key_clear", jo([("source", js(id))]))
+        },
+        .NetCopy(text) => {
+            out.push(.Copy(text))
+            m.note = "Copied"
+        },
+        .Pass(c) => {
+            if !link_restricted(m) { m.linkx.secret.change(c) }
+        },
+        .KeyLen => {
+            m.linkx.pbkeylen = match m.linkx.pbkeylen { 16 => 24, 24 => 32, _ => 16 }
+        },
+        .SavePass => {
+            if link_restricted(m) { m.linkx.error = "Change this on the engine computer"; return }
+            if link_phone_kind(m) != "srt" {
+                m.linkx.error = "Add the SRT source first"
+                return
+            }
+            let n = m.linkx.secret.len()
+            if n < 10 || n > 79 {
+                m.linkx.error = "Use 10 to 79 characters"
+                return
+            }
+            let pass = link_secret_take(mut m.linkx.secret)
+            defer std.text.zeroize(mut pass)
+            if m.mode is .Demo {
+                m.linkx.has_passphrase = true
+                m.linkx.saved_pbkeylen = m.linkx.pbkeylen
+                m.linkx.error = ""
+                m.note = "SRT passphrase saved"
+                return
+            }
+            m.linkx.error = ""
+            call(mut m, mut out, "srt_key_set", jo([
+                ("source", js(link_source_id(m))),
+                ("passphrase", js(pass)),
+                ("pbkeylen", jn(m.linkx.pbkeylen.to_u64())),
+            ]))
+        },
+        .ClearPass => {
+            m.linkx.secret.wipe()
+            link_drop_pending_key(mut m.linkx)
+            if link_restricted(m) { return }
+            if m.mode is .Demo {
+                m.linkx.has_passphrase = false
+                m.linkx.saved_pbkeylen = 0
+                m.linkx.srt_encrypted = false
+                m.note = "SRT passphrase cleared"
+                return
+            }
+            call(mut m, mut out, "srt_key_clear", jo([("source", js(link_source_id(m)))]))
+        },
+        .CopySrt => {
+            let u = link_caller_url(m)
+            let text = if !u.is_empty() { u } else if !link_restricted(m) { m.irl.url.clone() } else { "" }
+            if !text.is_empty() { out.push(.Copy(text)); m.note = "SRT URL copied" }
+        },
+        .WhipToggle => {
+            if link_restricted(m) {
+                m.linkx.error = "Turn on the WHIP listener on the engine computer"
+                return
+            }
+            if m.linkx.whip.enabled {
+                if m.mode is .Demo {
+                    m.linkx.whip = LinkWhip { bind: m.linkx.whip.bind.clone(), port: m.linkx.whip.port }
+                    link_wipe_token(mut m.linkx)
+                    link_sync_qr(mut m)
+                    return
+                }
+                m.linkx.busy = true
+                m.linkx.error = ""
+                call(mut m, mut out, "whip_listen_disable", no_params())
+            } else {
+                link_send_whip_enable(mut m, mut out)
+            }
+        },
+        .WhipApply => link_send_whip_enable(mut m, mut out),
+        .WhipLanBind => {
+            let opts = link_lan_addresses(m)
+            if opts.is_empty() { return }
+            let cur = if m.linkx.whip_bind.is_empty() { opts[0].clone() } else { m.linkx.whip_bind.clone() }
+            m.linkx.whip_bind = cycle(opts, cur)
+            m.linkx.port_dirty = m.linkx.whip.enabled
+            link_sync_qr(mut m)
+        },
+        .WhipBind => {
+            let opts = link_address_options(m)
+            let cur = if m.linkx.whip_bind.is_empty() { opts[0].clone() } else { m.linkx.whip_bind.clone() }
+            m.linkx.whip_bind = cycle(opts, cur)
+            m.linkx.port_dirty = m.linkx.whip.enabled
+            link_sync_qr(mut m)
+        },
+        .WhipPort(t) => {
+            let clean = ""
+            for b in std.bytes.of_str(t) { if b >= '0' && b <= '9' && clean.len() < 5 { clean.push_byte(b) } }
+            m.linkx.port_text = clean
+            m.linkx.port_dirty = true
+        },
+        .WhipNewToken => {
+            if link_restricted(m) { return }
+            if m.mode is .Demo {
+                m.linkx.whip.token_active = true
+                m.linkx.whip.token_used = false
+                m.linkx.token = "demoFreshToken0123456789abcdefgh"
+                m.linkx.token_until_ms = m.now_ms + 300000
+                link_sync_qr(mut m)
+                return
+            }
+            m.linkx.error = ""
+            call(mut m, mut out, "whip_listen_token", jo([("source", js(link_source_id(m)))]))
+        },
+        .WhipRevoke => {
+            if link_restricted(m) { return }
+            if m.mode is .Demo {
+                m.linkx.whip.token_active = false
+                link_wipe_token(mut m.linkx)
+                link_sync_qr(mut m)
+                return
+            }
+            call(mut m, mut out, "whip_listen_token", jo([("revoke", jn(true))]))
+        },
+        .CopyWhipLink => {
+            let u = link_whip_capture_url(m)
+            if !u.is_empty() { out.push(.Copy(u)); m.note = "One-time phone link copied" }
+        },
+        .CopyWhipEndpoint => {
+            let u = link_whip_endpoint(m)
+            if !u.is_empty() { out.push(.Copy(u)); m.note = "WHIP endpoint copied" }
+        },
+        .CopyWhipToken => {
+            if !link_restricted(m) && !m.linkx.token.is_empty() && m.linkx.whip.token_active {
+                out.push(.Copy(m.linkx.token.clone()))
+                m.note = "One-time token copied"
+            }
+        },
+        .CopyFingerprint => {
+            if !m.linkx.whip.fingerprint.is_empty() {
+                out.push(.Copy(m.linkx.whip.fingerprint.clone()))
+                m.note = "Certificate fingerprint copied"
+            }
+        },
+        .PickCert => {
+            if !link_restricted(m) { out.push(.Choose { to: "linkx:cert", folder: false }) }
+        },
+        .PickKey => {
+            if !link_restricted(m) { out.push(.Choose { to: "linkx:key", folder: false }) }
+        },
+        .ClearCert => {
+            m.linkx.cert_file = ""
+            m.linkx.key_file = ""
+            if m.linkx.whip.enabled { m.linkx.port_dirty = true }
+        },
+    }
+}
+
+priv fn link_read_whip(mut m: Model, w: std.json.Value, has_full: bool) {
+    if !w.is_object() { return }
+    let prev_addrs = m.linkx.whip.addresses.clone()
+    let prev_note = m.linkx.whip.tls_note.clone()
+    let prev_warn = m.linkx.whip.bind_warning.clone()
+    m.linkx.whip.enabled = isocast.proto.flag(w, "enabled", false)
+    m.linkx.whip.running = isocast.proto.flag(w, "running", false)
+    m.linkx.whip.bind = isocast.proto.text(w, "bind", m.linkx.whip.bind)
+    let port = isocast.proto.number(w, "port", m.linkx.whip.port.to_u64())
+    if port >= 1 && port <= 65535 { m.linkx.whip.port = port.to_u16() }
+    m.linkx.whip.source = isocast.proto.text(w, "source", m.linkx.whip.source)
+    m.linkx.whip.tls = isocast.proto.text(w, "tls", "self_signed")
+    m.linkx.whip.fingerprint = isocast.proto.text(w, "fingerprint_sha256", "")
+    m.linkx.whip.token_active = isocast.proto.flag(w, "token_active", false)
+    m.linkx.whip.token_used = isocast.proto.flag(w, "token_used", false)
+    m.linkx.whip.token_expires_at = isocast.proto.number(w, "token_expires_at", 0)
+    m.linkx.whip.publishers = isocast.proto.number(w, "publishers", 0)
+    m.linkx.whip.error = isocast.proto.text(w, "error", "")
+    if has_full {
+        m.linkx.whip.addresses = isocast.proto.strings(isocast.proto.get(w, "addresses"))
+        m.linkx.whip.tls_note = isocast.proto.text(w, "tls_note", "")
+        m.linkx.whip.bind_warning = isocast.proto.text(w, "bind_warning", "")
+    } else {
+        m.linkx.whip.addresses = if m.linkx.whip.enabled { prev_addrs } else { [] }
+        m.linkx.whip.tls_note = prev_note
+        m.linkx.whip.bind_warning = if m.linkx.whip.enabled { prev_warn } else { "" }
+    }
+    if m.linkx.whip.enabled && !m.linkx.port_dirty {
+        m.linkx.port_text = "${m.linkx.whip.port}"
+        m.linkx.whip_bind = m.linkx.whip.bind.clone()
+    }
+    let left_s = isocast.proto.number(w, "token_expires_in_seconds", 0)
+    if m.linkx.whip.token_active && left_s > 0 {
+        m.linkx.token_until_ms = m.now_ms.saturating_add(left_s * 1000)
+    }
+    let tok = isocast.proto.text(w, "token", "")
+    defer std.text.zeroize(mut tok)
+    if !tok.is_empty() && !link_restricted(m) {
+        std.text.zeroize(mut m.linkx.token)
+        m.linkx.token = tok.clone()
+    } else if !m.linkx.whip.enabled || !m.linkx.whip.token_active || link_restricted(m) {
+        link_wipe_token(mut m.linkx)
+    }
+    link_sync_qr(mut m)
+}
+
+priv fn link_read_telemetry(mut m: Model, ing: std.json.Value, has_full: bool) {
+    if !ing.is_object() { return }
+    link_net_read_ingest_links(mut m, ing)
+    let id = link_source_id(m)
+    let found = false
+    for row in isocast.proto.items(isocast.proto.get(ing, "links")) {
+        if isocast.proto.text(row, "source", "") != id { continue }
+        found = true
+        m.linkx.link_kind = isocast.proto.text(row, "kind", "")
+        m.linkx.link_state = isocast.proto.text(row, "state", "offline")
+        m.linkx.link_enabled = isocast.proto.flag(row, "enabled", false)
+        m.linkx.link_connected = isocast.proto.flag(row, "connected", false)
+        m.linkx.link_encrypted = isocast.proto.flag(row, "encrypted", false)
+        m.linkx.link_audio_ready = isocast.proto.flag(row, "audio_ready", false)
+        m.linkx.decoded_frames = isocast.proto.number(row, "decoded_frames", 0)
+        m.linkx.decoded_audio = isocast.proto.number(row, "decoded_audio", 0)
+        m.linkx.reconnects = isocast.proto.number(row, "reconnects", 0)
+        m.irl.kbps = isocast.proto.number(row, "bitrate_kbps", 0)
+        let paths: Vec<Path> = []
+        for p in isocast.proto.items(isocast.proto.get(row, "paths")) {
+            paths.push(Path {
+                name: isocast.proto.text(p, "name", "Path"),
+                rtt_ms: isocast.proto.number(p, "rtt_ms", 0).to_u32(),
+                loss_permille: std.num.min(1000u64, isocast.proto.number(p, "loss_permille", 0)).to_u16(),
+                active: isocast.proto.flag(p, "active", true),
+            })
+        }
+        m.irl.paths = move paths
+        break
+    }
+    if !found && m.mode is .Live {
+        m.linkx.link_kind = ""
+        m.linkx.link_state = ""
+        m.linkx.link_enabled = false
+        m.linkx.link_connected = false
+        m.irl.kbps = 0
+        m.irl.paths = []
+    }
+    let fo_found = false
+    for row in isocast.proto.items(isocast.proto.get(ing, "failover")) {
+        if isocast.proto.text(row, "source", "") != id { continue }
+        fo_found = true
+        m.linkx.fo_state = isocast.proto.text(row, "state", "")
+        m.linkx.fo_reason = isocast.proto.text(row, "reason", "")
+        m.linkx.fo_active = isocast.proto.text(row, "active_scene", "")
+        m.linkx.fo_manual = isocast.proto.flag(row, "manual_override", false)
+        break
+    }
+    if !fo_found {
+        m.linkx.fo_state = ""
+        m.linkx.fo_reason = ""
+        m.linkx.fo_active = ""
+        m.linkx.fo_manual = false
+    }
+    link_read_whip(mut m, isocast.proto.get(ing, "whip_listener"), has_full)
+}
+
+priv fn link_read_setup(mut m: Model, result: std.json.Value) {
+    let setup = if isocast.proto.get(result, "setup").is_object() { isocast.proto.get(result, "setup") } else { result.clone() }
+    if !setup.is_object() { return }
+    let id = "phone"
+    let found = std.json.Value.Null
+    for row in isocast.proto.items(isocast.proto.get(setup, "sources")) {
+        let k = isocast.proto.text(row, "kind", "")
+        let rid = isocast.proto.text(row, "id", "")
+        if (k == "srt" || k == "whip") && (rid == "phone" || found.is_null()) {
+            found = row.clone()
+            id = rid
+            if id == "phone" { break }
+        }
+    }
+    if !found.is_null() {
+        let kind = isocast.proto.text(found, "kind", "srt")
+        if !m.linkx.mode_dirty {
+            m.linkx.mode = if kind == "whip" { .Whip } else { .Srt }
+        }
+        let audio = isocast.proto.text(found, "audio_source", "own")
+        m.irl.audio = if audio.is_empty() { "own" } else { audio }
+        if kind == "srt" {
+            m.linkx.srt_encrypted = isocast.proto.flag(found, "encrypted", false)
+            let b = isocast.proto.text(found, "bonding", "none")
+            m.irl.bonded = b == "backup" || b == "broadcast"
+            if b == "broadcast" { m.irl.bond = .Broadcast }
+            else if b == "backup" { m.irl.bond = .Backup }
+            let url = isocast.proto.text(found, "url", "")
+            if !m.linkx.url_dirty && !url.is_empty() {
+                m.irl.url = url.clone()
+                if (try srt.parse_url(url)) is .Ok(u) {
+                    m.irl.host = isocast.proto.ingest_bare_host(u.host)
+                    m.irl.port = u.port
+                    m.irl.latency = u.latency
+                    u.wipe()
+                }
+            }
+        }
+    }
+    let has_rule = false
+    for r in isocast.proto.items(isocast.proto.get(setup, "failover_rules")) {
+        if isocast.proto.text(r, "source", "") != id { continue }
+        has_rule = true
+        m.irl.fallback = isocast.proto.text(r, "fallback", "")
+        m.linkx.degraded = isocast.proto.text(r, "degraded", "")
+        m.linkx.offline = isocast.proto.text(r, "offline", "")
+        m.linkx.trip_hold_ms = isocast.proto.number(r, "trip_hold_ms", 2000)
+        m.linkx.recover_hold_ms = isocast.proto.number(r, "recover_hold_ms", 3000)
+        m.linkx.auto_return = isocast.proto.flag(r, "auto_return", true)
+        m.linkx.min_bitrate_kbps = isocast.proto.number(r, "min_bitrate_kbps", 0)
+        m.linkx.max_stale_ms = isocast.proto.number(r, "max_stale_ms", 1500)
+        m.linkx.max_loss_ppm = isocast.proto.number(r, "max_loss_ppm", 100000)
+        m.linkx.min_dwell_ms = isocast.proto.number(r, "min_dwell_ms", 1000)
+        m.linkx.offline_hold_ms = isocast.proto.number(r, "offline_hold_ms", 30000)
+        break
+    }
+    if !has_rule && !found.is_null() {
+        m.irl.fallback = ""
+    }
+    link_sync_qr(mut m)
+}
+
+priv fn link_sheet(_m: Model, mut v: ui.View<Msg>, p: Pal) {
+    tray(mut v, p, 480.0, .Hug) { mut v => sheet_head(mut v, p, "") }
+}
+
 /// Sees every reply first. Return true only for calls this feature owns.
-priv fn link_reply(mut _m: Model, mut _out: Vec<Cmd>, _id: u64, _method: str, _v: std.json.Value) -> bool { false }
+priv fn link_reply(mut m: Model, mut out: Vec<Cmd>, id: u64, method: str, v: std.json.Value) -> bool {
+    let err = isocast.proto.get(v, "error")
+    let res = isocast.proto.get(v, "result")
+    if link_net_reply(mut m, mut out, method, err, res) { return true }
+    if method == "ingest_status" {
+        m.linkx.loaded = true
+        if !err.is_null() {
+            m.linkx.error = link_plain_error(method, isocast.proto.text(err, "message", ""))
+            return true
+        }
+        m.linkx.local_person = isocast.proto.flag(res, "local_person", !m.remote_engine)
+        if link_restricted(m) { link_drop_pending_key(mut m.linkx); link_net_drop_pending_rtsp(mut m.linkx.net) }
+        m.linkx.addresses = isocast.proto.strings(isocast.proto.get(res, "addresses"))
+        if m.irl.host.is_empty() && !m.linkx.addresses.is_empty() {
+            m.irl.host = m.linkx.addresses[0].clone()
+        }
+        if m.linkx.whip_bind.is_empty() && !m.linkx.addresses.is_empty() {
+            m.linkx.whip_bind = m.linkx.addresses[0].clone()
+        }
+        if m.irl.url.is_empty() && !m.linkx.url_dirty && !m.irl.host.is_empty() {
+            m.irl.url = srt_url(m.irl)
+        }
+        let srt_info = isocast.proto.get(res, "srt")
+        if srt_info.is_object() {
+            m.linkx.has_passphrase = isocast.proto.flag(srt_info, "has_passphrase", false)
+            let kl = isocast.proto.number(srt_info, "pbkeylen", 0)
+            m.linkx.saved_pbkeylen = if kl == 16 || kl == 24 || kl == 32 { kl.to_u8() } else { 0u8 }
+            if m.linkx.saved_pbkeylen != 0 { m.linkx.pbkeylen = m.linkx.saved_pbkeylen }
+            m.linkx.aac_decode = isocast.proto.flag(srt_info, "aac_decode", m.engine_os == "macos")
+            m.linkx.srt_bind_warning = isocast.proto.text(srt_info, "bind_warning", "")
+            let se = isocast.proto.text(srt_info, "error", "")
+            if !se.is_empty() && m.linkx.error.is_empty() && isocast.proto.flag(srt_info, "key_error", false) {
+                m.linkx.error = link_plain_error("srt_key_set", se)
+            }
+        }
+        link_read_telemetry(mut m, res, true)
+        link_sync_qr(mut m)
+        return true
+    }
+    if method is "whip_listen_enable" | "whip_listen_disable" | "whip_listen_token" {
+        m.linkx.busy = false
+        if !err.is_null() {
+            m.linkx.error = link_plain_error(method, isocast.proto.text(err, "message", ""))
+            return true
+        }
+        m.linkx.error = ""
+        m.linkx.port_dirty = false
+        link_read_whip(mut m, res, true)
+        return true
+    }
+    if method is "srt_key_set" | "srt_key_clear" {
+        if !err.is_null() {
+            m.linkx.error = link_plain_error(method, isocast.proto.text(err, "message", ""))
+            return true
+        }
+        m.linkx.error = ""
+        m.linkx.has_passphrase = isocast.proto.flag(res, "has_passphrase", false)
+        let kl = isocast.proto.number(res, "pbkeylen", 0)
+        m.linkx.saved_pbkeylen = if kl == 16 || kl == 24 || kl == 32 { kl.to_u8() } else { 0u8 }
+        if method == "srt_key_clear" && !m.linkx.has_passphrase && m.linkx.srt_encrypted && !link_restricted(m) && link_phone_kind(m) == "srt" {
+            let src_id = isocast.proto.text(res, "source", link_source_id(m))
+            m.linkx.srt_encrypted = false
+            patch(mut m, mut out, jo([("sources", ja([jo([("id", js(src_id)), ("encrypted", .Null)])]))]), "Clear SRT encryption")
+        }
+        m.note = if m.linkx.has_passphrase { "SRT passphrase saved" } else { "SRT passphrase cleared" }
+        return true
+    }
+    // Observe shared replies without claiming them.
+    if method == "status" && err.is_null() {
+        let ing = isocast.proto.get(res, "ingest")
+        if ing.is_object() { link_read_telemetry(mut m, ing, false) }
+        link_net_read_list(mut m, isocast.proto.get(res, "network_sources"))
+    } else if method == "get" {
+        if err.is_null() {
+            if !editing(m) { link_read_setup(mut m, res) }
+            link_flush_pending_key(mut m, mut out, res)
+            link_net_flush_pending_rtsp(mut m, mut out, res)
+        } else {
+            if m.linkx.pending_key_confirmed {
+                link_drop_pending_key(mut m.linkx)
+                m.linkx.error = "Could not update the passphrase"
+            }
+            if m.linkx.net.pending_rtsp_confirmed {
+                let sid = m.linkx.net.pending_rtsp_source.clone()
+                link_net_drop_pending_rtsp(mut m.linkx.net)
+                m.linkx.net.err_source = sid
+                m.linkx.net.err = "Could not update credentials"
+            }
+        }
+    } else if method == "apply" {
+        link_net_on_apply(mut m, mut out, id, err, res)
+        if m.linkx.pending_key_wait {
+            let is_ours = if m.linkx.pending_key_req != 0 {
+                id == m.linkx.pending_key_req
+            } else if m.linkx.pending_key_ahead > 0 {
+                m.linkx.pending_key_ahead -= 1
+                false
+            } else {
+                true
+            }
+            if is_ours {
+                m.linkx.pending_key_wait = false
+                m.linkx.pending_key_req = 0
+                if !err.is_null() {
+                    link_drop_pending_key(mut m.linkx)
+                } else {
+                    m.linkx.pending_key_confirmed = true
+                    m.linkx.pending_key_rev = isocast.proto.number(res, "revision", 0)
+                    if isocast.proto.get(res, "setup").is_object() {
+                        link_flush_pending_key(mut m, mut out, res)
+                    } else {
+                        ask(mut m, mut out, "get")
+                    }
+                }
+            }
+        }
+        if m.linkx.apply_pending {
+            let is_ours = if m.linkx.apply_req != 0 {
+                id == m.linkx.apply_req
+            } else if m.linkx.apply_ahead > 0 {
+                m.linkx.apply_ahead -= 1
+                false
+            } else {
+                true
+            }
+            if is_ours {
+                m.linkx.apply_pending = false
+                m.linkx.apply_req = 0
+                if !err.is_null() {
+                    m.linkx.error = link_plain_error(method, isocast.proto.text(err, "message", ""))
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Sees every event first. Return true only for events this feature owns.
-priv fn link_event(mut _m: Model, mut _out: Vec<Cmd>, _p: std.json.Value) -> bool { false }
-priv fn link_hello(mut _m: Model, mut _out: Vec<Cmd>) { () }
-priv fn link_timers(_m: Model, mut _out: Vec<(str, i64, Msg)>) { () }
-priv fn link_screens(mut _out: Vec<(str, Model)>) { () }
+priv fn link_event(mut _m: Model, mut _out: Vec<Cmd>, p: std.json.Value) -> bool {
+    // Per alert policy, failover does not raise a banner or toast; the scene
+    // list and Link row reflect the active scene directly.
+    isocast.proto.text(p, "type", "") == "failover"
+}
+
+priv fn link_hello(mut m: Model, mut out: Vec<Cmd>) {
+    link_drop_pending_key(mut m.linkx)
+    m.linkx.apply_pending = false
+    m.linkx.apply_ahead = 0
+    m.linkx.apply_req = 0
+    m.linkx.aac_decode = m.engine_os == "macos"
+    if m.remote_engine {
+        m.linkx.local_person = false
+        link_wipe_token(mut m.linkx)
+        m.linkx.secret.wipe()
+    }
+    link_net_wipe_drafts(mut m.linkx.net)
+    if m.can("ingest_status") {
+        wonder(mut m, mut out, "ingest_status", no_params())
+    }
+    if m.can("netsrc_status") {
+        wonder(mut m, mut out, "netsrc_status", no_params())
+    }
+}
+
+priv fn link_timers(m: Model, mut out: Vec<(str, i64, Msg)>) {
+    if m.mode is .Live && m.connected && m.sheet is .Connect && m.connect_tab is .Phone && m.can("ingest_status") {
+        out.push(("linkx-refresh", 4000, .LinkX(.Refresh)))
+    }
+    if m.mode is .Live && m.connected && m.can("netsrc_status") && (link_net_open_kind(m) is "rtmp" | "rtsp") && link_net_has_any(m) {
+        out.push(("linkx-net", 2000, .LinkX(.NetRefresh)))
+    }
+}
+
 /// Fields and chosen files addressed "linkx:...".
-priv fn link_put(mut _m: Model, mut _out: Vec<Cmd>, _rest: str, _value: std.json.Value) { () }
-priv fn link_choices(_m: Model, _rest: str) -> Vec<Choice> { [] }
+priv fn link_put(mut m: Model, mut out: Vec<Cmd>, rest: str, value: std.json.Value) {
+    if link_net_put(mut m, mut out, rest, value) { return }
+    let val = value.as_str() ?? ""
+    if rest is "fo/degraded" | "fo/fallback" | "fo/offline" {
+        if !val.is_empty() && m.find_scene(val).is_none() { return }
+        if rest == "fo/degraded" { m.linkx.degraded = val }
+        else if rest == "fo/fallback" { m.irl.fallback = val }
+        else { m.linkx.offline = val }
+        if link_has_phone(m) && !m.linkx.mode_dirty { link_save_phone(mut m, mut out, false) }
+        return
+    }
+    if rest == "cert" {
+        m.linkx.cert_file = val
+        if m.linkx.whip.enabled { m.linkx.port_dirty = true }
+    } else if rest == "key" {
+        m.linkx.key_file = val
+        if m.linkx.whip.enabled { m.linkx.port_dirty = true }
+    }
+}
+
+priv fn link_choices(m: Model, rest: str) -> Vec<Choice> {
+    if rest == "fo/degraded" { return link_scene_choices(m, m.linkx.degraded, "None") }
+    if rest == "fo/fallback" { return link_scene_choices(m, m.irl.fallback, "Stay on scene") }
+    if rest == "fo/offline" { return link_scene_choices(m, m.linkx.offline, "None") }
+    link_net_choices(m, rest)
+}
+
+priv fn link_short_fp(fp: str) -> str {
+    for b in std.bytes.of_str(fp) {
+        if b < 32 || b >= 127 { return "" }
+    }
+    if fp.len() <= 23 { fp.clone() } else { fp[0..23].clone() }
+}
+
+priv fn link_token_left(m: Model) -> str {
+    let s = (m.linkx.token_until_ms.saturating_sub(m.now_ms) + 999) / 1000
+    let mins = s / 60
+    let secs = s % 60
+    if secs < 10 { "$mins:0$secs" } else { "$mins:$secs" }
+}
+
+priv fn link_field_style(mut v: ui.View<Msg>, p: Pal, ok: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.canvas),
+        border: .Some(if ok { p.line } else { p.red }),
+        border_w: 1.0,
+        radius: 6.0,
+        pad: ui.Insets.xy(8.0, 0.0),
+        color: .Some(p.ink),
+    })
+}
+
+priv fn link_advanced_toggle(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let st = v.style(ui.Style { hover_bg: .Some(p.hover), radius: 5.0 })
+    v.row("adv-toggle", ui.Box { h: .Fixed { pt: 32.0 }, align: .Center, gap: 4.0, style: st }) { mut v =>
+        icon(mut v, "chevron", if m.linkx.advanced { .Down } else { .Right }, 12.0, p.dim)
+        say(mut v, "label", "Advanced", small(), p.dim)
+    }
+    v.on_click(.LinkX(.ToggleAdvanced))
+}
+
+priv fn link_labeled(mut v: ui.View<Msg>, p: Pal, key: str, label: str, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { h: .Fixed { pt: 36.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        let st = v.style(ui.Style { font: small(), color: .Some(p.dim) })
+        v.text_box("label", label, .Fixed { pt: 96.0 }, .Hug, st)
+        body(mut v)
+    }
+}
+
+priv fn link_common_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    link_labeled(mut v, p, "audio", "Audio") { mut v =>
+        stepper(mut v, p, "pick", m.audio_label(m.irl.audio), .IrlAudio)
+    }
+    let can_edit = far_may_edit(m)
+    let has_fb = !m.irl.fallback.is_empty() && m.find_scene(m.irl.fallback).is_some()
+    if has_fb {
+        link_labeled(mut v, p, "degraded", "Weak signal") { mut v =>
+            let lbl = link_scene_label(m, m.linkx.degraded, "None")
+            if can_edit { pop(mut v, p, "pick", lbl, 180.0, "linkx:fo/degraded") }
+            else { say(mut v, "t", lbl, body(), p.dim) }
+        }
+    }
+    link_labeled(mut v, p, "fallback", "Dropped") { mut v =>
+        let lbl = link_scene_label(m, m.irl.fallback, "Stay on scene")
+        if can_edit { pop(mut v, p, "pick", lbl, 180.0, "linkx:fo/fallback") }
+        else { say(mut v, "t", lbl, body(), p.dim) }
+        if has_fb {
+            let trip = "After ${link_ms_label(m.linkx.trip_hold_ms)}"
+            let ret = if m.linkx.auto_return { "Back after ${link_ms_label(m.linkx.recover_hold_ms)}" } else { "No return" }
+            if can_edit {
+                stepper(mut v, p, "trip", trip, .LinkX(.TripHold))
+                stepper(mut v, p, "ret", ret, .LinkX(.RecoverHold))
+            } else {
+                say(mut v, "trip", "$trip \u{00b7} $ret", small(), p.dim)
+            }
+        }
+    }
+    if has_fb {
+        link_labeled(mut v, p, "offline", "Gone for longer") { mut v =>
+            let lbl = link_scene_label(m, m.linkx.offline, "None")
+            if can_edit { pop(mut v, p, "pick", lbl, 180.0, "linkx:fo/offline") }
+            else { say(mut v, "t", lbl, body(), p.dim) }
+            if !m.linkx.offline.is_empty() && m.find_scene(m.linkx.offline).is_some() {
+                let hold = "After ${link_ms_label(m.linkx.offline_hold_ms)}"
+                if can_edit { stepper(mut v, p, "hold", hold, .LinkX(.OfflineHold)) }
+                else { say(mut v, "hold", hold, small(), p.dim) }
+            }
+        }
+    }
+    link_labeled(mut v, p, "health", "Link") { mut v =>
+        let want_kind = if m.linkx.mode is .Whip { "whip" } else { "srt" }
+        let wrong_kind = !m.linkx.link_kind.is_empty() && m.linkx.link_kind != want_kind
+        let demo_whip_idle = m.mode is .Demo && m.linkx.mode is .Whip && !m.linkx.whip.running
+        if m.irl.paths.is_empty() || wrong_kind || demo_whip_idle {
+            let msg = if m.linkx.fo_state is "fallback" | "offline" | "degraded" {
+                "Showing ${m.scene_name(m.linkx.fo_active)}"
+            } else if m.linkx.fo_manual {
+                "Failover paused"
+            } else if m.linkx.link_enabled || (m.linkx.mode is .Whip && m.linkx.whip.running) {
+                "Waiting for phone"
+            } else if m.mode is .Live && !m.linkx.loaded {
+                "Checking..."
+            } else {
+                "Not connected"
+            }
+            fill_text(mut v, "empty", msg, small(), p.faint)
+        } else if m.irl.paths.len() <= 2 {
+            let active = active_paths(m.irl).to_u64()
+            for i in 0..m.irl.paths.len() {
+                let q = m.irl.paths[i]
+                let on = if m.mode is .Live { q.active } else { ((active >> i) & 1u64) == 1u64 }
+                v.row_ix(i, ui.Box { w: .Hug, align: .Center, gap: 5.0, pad: ui.Insets { right: 8.0 } }) { mut v =>
+                    say(mut v, "name", q.name, small(), if on { p.ink } else { p.faint })
+                    let st = if q.rtt_ms > 0 { "${q.rtt_ms} ms \u{00b7} ${q.loss_permille / 10}.${q.loss_permille % 10}%" } else { "${q.loss_permille / 10}.${q.loss_permille % 10}% loss" }
+                    say(mut v, "stats", st, mono(), p.dim)
+                    say(mut v, "state", if on { "active" } else { "standby" }, small(), if on { p.green_ink } else { p.faint })
+                }
+            }
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+            say(mut v, "kbps", "${grouped(m.irl.kbps)} kb/s", mono(), p.dim)
+        } else {
+            let on_n = 0u64
+            for q in m.irl.paths { if q.active { on_n += 1 } }
+            fill_text(mut v, "many", "$on_n of ${m.irl.paths.len()} paths active", small(), p.ink)
+            say(mut v, "kbps", "${grouped(m.irl.kbps)} kb/s", mono(), p.dim)
+        }
+    }
+}
+
+priv fn link_srt_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let locked = link_restricted(m)
+    let lan = link_lan_addresses(m)
+    if !locked && (lan.len() > 1 || (m.mode is .Live && !m.linkx.loaded) || lan.is_empty()) {
+        link_labeled(mut v, p, "addr", "Address") { mut v =>
+            if m.mode is .Live && !m.linkx.loaded {
+                fill_text(mut v, "wait", "Checking...", small(), p.faint)
+            } else if lan.is_empty() {
+                fill_text(mut v, "lo", "This computer only", small(), p.faint)
+            } else if lan.len() > 3 || (lan.any { a => a.len() > 15 }) {
+                let cur = if lan.contains(m.irl.host) { m.irl.host.clone() } else { lan[0].clone() }
+                stepper(mut v, p, "pick", cur, .LinkX(.CycleLanAddress))
+            } else {
+                for a in lan {
+                    chip(mut v, p, a, a.clone(), m.irl.host == a, .LinkX(.Address(a.clone())))
+                }
+            }
+        }
+    }
+    let waiting = m.mode is .Live && !m.linkx.loaded && m.irl.url.is_empty() && !m.linkx.url_dirty
+    let (ok, said) = if waiting { (true, "") } else { srt_check(m.irl.url) }
+    link_labeled(mut v, p, "srt", "URL") { mut v =>
+        if locked {
+            let shown = if m.irl.url.is_empty() { "Not set" } else { m.irl.url.clone() }
+            fill_text(mut v, "url", shown, mono(), p.dim)
+        } else {
+            let st = link_field_style(mut v, p, ok || m.irl.url.is_empty())
+            v.field("url", "srt://0.0.0.0:9000?mode=listener", m.irl.url, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, font: .Some(mono()), style: st }) { move s => Msg.IrlUrl(s) }
+            if !ok && !m.irl.url.is_empty() && !said.is_empty() {
+                say(mut v, "check", said, small(), p.red_ink)
+            }
+            button(mut v, p, "copy", "Copy", .Quiet, .Hug, 26.0, ok, .LinkX(.CopySrt))
+        }
+    }
+    link_labeled(mut v, p, "latency", "Latency") { mut v =>
+        for ms in [80u16, 120u16, 250u16, 500u16, 1000u16] {
+            chip(mut v, p, "$ms", "$ms ms", m.irl.latency == ms, .Latency(ms))
+        }
+    }
+    let is_listener = link_srt_is_listener(m.irl.url)
+    if is_listener {
+        link_labeled(mut v, p, "bond", "Bonding") { mut v =>
+            chip(mut v, p, "off", "Off", !m.irl.bonded, .LinkX(.BondOff))
+            chip(mut v, p, "backup", "Backup", m.irl.bonded && m.irl.bond is .Backup, .Bond(.Backup))
+            chip(mut v, p, "broadcast", "Broadcast", m.irl.bonded && m.irl.bond is .Broadcast, .Bond(.Broadcast))
+        }
+        link_labeled(mut v, p, "pass", "Passphrase") { mut v =>
+            if locked {
+                let txt = if m.linkx.has_passphrase || m.linkx.link_encrypted { "Saved" } else { "None" }
+                fill_text(mut v, "state", txt, small(), p.faint)
+            } else {
+                let hint = if m.linkx.has_passphrase { "Saved" } else { "Optional" }
+                let st = link_field_style(mut v, p, true)
+                v.text_field("secret", hint, m.linkx.secret.shown, ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, font: .Some(small()), style: st }) { move c => Msg.LinkX(.Pass(c)) }
+                if link_phone_kind(m) == "srt" {
+                    button(mut v, p, "save", "Save", .Plain, .Hug, 26.0, !m.linkx.secret.is_empty(), .LinkX(.SavePass))
+                }
+                if m.linkx.has_passphrase {
+                    button(mut v, p, "clear", "Clear", .Quiet, .Hug, 26.0, true, .LinkX(.ClearPass))
+                }
+            }
+        }
+    }
+}
+
+priv fn link_srt_advanced(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    if link_restricted(m) { return }
+    link_advanced_toggle(m, mut v, p)
+    if !m.linkx.advanced { return }
+    let opts = link_address_options(m)
+    let cur = if m.irl.host.is_empty() { opts[0].clone() } else { m.irl.host.clone() }
+    link_labeled(mut v, p, "bind", "Address") { mut v =>
+        if opts.len() > 3 || (opts.any { a => a.len() > 15 }) {
+            stepper(mut v, p, "pick", link_addr_label(cur), .LinkX(.CycleAddress))
+        } else {
+            for a in opts {
+                chip(mut v, p, a, link_addr_label(a), m.irl.host == a, .LinkX(.Address(a.clone())))
+            }
+        }
+    }
+    if link_srt_is_listener(m.irl.url) {
+        link_labeled(mut v, p, "cipher", "Cipher") { mut v =>
+            stepper(mut v, p, "len", "AES-${m.linkx.pbkeylen.to_u64() * 8}", .LinkX(.KeyLen))
+        }
+    }
+}
+
+priv fn link_whip_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let locked = link_restricted(m)
+    let w = m.linkx.whip
+    let lan = link_lan_addresses(m)
+    link_labeled(mut v, p, "listen", "Receive") { mut v =>
+        if locked {
+            fill_text(mut v, "locked", if w.running { "Managed on the engine computer" } else { "Off" }, small(), p.faint)
+        } else {
+            switch(mut v, p, "toggle", w.enabled, .LinkX(.WhipToggle))
+            if lan.len() > 1 {
+                let cur = if lan.contains(m.linkx.whip_bind) { m.linkx.whip_bind.clone() } else { lan[0].clone() }
+                stepper(mut v, p, "lan", cur, .LinkX(.WhipLanBind))
+            }
+            if w.enabled && m.linkx.port_dirty && !m.linkx.advanced {
+                button(mut v, p, "apply", "Restart", .Plain, .Hug, 26.0, !m.linkx.busy, .LinkX(.WhipApply))
+            }
+        }
+    }
+    if !locked && w.running {
+        link_labeled(mut v, p, "invite", "Invite") { mut v =>
+            if w.token_active && !m.linkx.token.is_empty() {
+                fill_text(mut v, "live", "Expires in ${link_token_left(m)}", small(), p.ink)
+                button(mut v, p, "copy", "Copy link", .Plain, .Hug, 26.0, true, .LinkX(.CopyWhipLink))
+                button(mut v, p, "new", "New", .Quiet, .Hug, 26.0, true, .LinkX(.WhipNewToken))
+                button(mut v, p, "revoke", "Revoke", .Quiet, .Hug, 26.0, true, .LinkX(.WhipRevoke))
+            } else {
+                let why = if w.token_used { "Link used" } else { "No active link" }
+                fill_text(mut v, "none", why, small(), p.faint)
+                button(mut v, p, "new", "New link", .Plain, .Hug, 26.0, true, .LinkX(.WhipNewToken))
+            }
+        }
+        if w.tls != "custom" {
+            v.row("tls-note", ui.Box { pad: ui.Insets { left: 102.0, bottom: 6.0 } }) { mut v =>
+                fill_text(mut v, "text", "Your phone will warn once about this connection.", tiny(), p.faint)
+            }
+        }
+    }
+}
+
+priv fn link_whip_advanced(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let locked = link_restricted(m)
+    if locked { return }
+    link_advanced_toggle(m, mut v, p)
+    if !m.linkx.advanced { return }
+    let w = m.linkx.whip
+    let opts = link_address_options(m)
+    let bind = if !m.linkx.whip_bind.is_empty() { m.linkx.whip_bind.clone() } else { opts[0].clone() }
+    link_labeled(mut v, p, "bind", "Address") { mut v =>
+        stepper(mut v, p, "pick", link_addr_label(bind), .LinkX(.WhipBind))
+        say(mut v, "pl", "Port", small(), p.dim)
+        let st = link_field_style(mut v, p, !m.linkx.port_text.is_empty())
+        v.field("port", "8443", m.linkx.port_text, ui.FieldSpec { w: .Fixed { pt: 64.0 }, h: .Fixed { pt: 26.0 }, font: .Some(mono()), style: st }) { move t => Msg.LinkX(.WhipPort(t)) }
+        if w.enabled && m.linkx.port_dirty {
+            button(mut v, p, "apply", "Restart", .Plain, .Hug, 26.0, !m.linkx.busy, .LinkX(.WhipApply))
+        }
+    }
+    link_labeled(mut v, p, "whip", "Endpoint") { mut v =>
+        fill_text(mut v, "url", if w.running { link_whip_endpoint(m) } else { "Off" }, if w.running { mono() } else { small() }, if w.running { p.dim } else { p.faint })
+        if w.running {
+            button(mut v, p, "copy-url", "Copy URL", .Quiet, .Hug, 26.0, true, .LinkX(.CopyWhipEndpoint))
+            if w.token_active && !m.linkx.token.is_empty() {
+                button(mut v, p, "copy-tok", "Copy token", .Quiet, .Hug, 26.0, true, .LinkX(.CopyWhipToken))
+            }
+        }
+    }
+    link_labeled(mut v, p, "tls", "Certificate") { mut v =>
+        let label = if !m.linkx.cert_file.is_empty() && !m.linkx.key_file.is_empty() {
+            file_name(m.linkx.cert_file)
+        } else if w.running && w.tls == "custom" {
+            "Custom \u{00b7} ${link_short_fp(w.fingerprint)}"
+        } else if w.running && !w.fingerprint.is_empty() {
+            "Self-signed \u{00b7} ${link_short_fp(w.fingerprint)}"
+        } else {
+            "Self-signed"
+        }
+        fill_text(mut v, "info", label, if w.running && !w.fingerprint.is_empty() { mono() } else { small() }, p.dim)
+        if w.running && !w.fingerprint.is_empty() {
+            button(mut v, p, "fp", "Copy", .Quiet, .Hug, 26.0, true, .LinkX(.CopyFingerprint))
+        }
+        button(mut v, p, "cert", "Cert...", .Quiet, .Hug, 26.0, true, .LinkX(.PickCert))
+        button(mut v, p, "key", "Key...", .Quiet, .Hug, 26.0, true, .LinkX(.PickKey))
+        if !m.linkx.cert_file.is_empty() || !m.linkx.key_file.is_empty() {
+            button(mut v, p, "clr", "Clear", .Quiet, .Hug, 26.0, true, .LinkX(.ClearCert))
+        }
+    }
+}
+
+priv fn link_qr_panel(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    let locked = link_restricted(m)
+    let payload = link_qr_payload(m)
+    defer std.text.zeroize(mut payload)
+    let qr = if payload.is_empty() {
+        LinkQr {}
+    } else {
+        let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(payload)))
+        if h == m.linkx.qr_hash && m.linkx.qr.size > 0 { m.linkx.qr.clone() } else { link_qr_encode(payload) }
+    }
+    let frame_st = v.style(ui.Style { bg: .Some(p.canvas), border: .Some(p.line), border_w: 1.0, radius: 6.0 })
+    let cap_st = v.style(ui.Style { font: ui.Font { align: .Center, ..tiny() }, color: .Some(p.faint) })
+    if qr.size > 0 {
+        v.col("box", ui.Box { w: .Fixed { pt: 152.0 }, h: .Fixed { pt: 152.0 }, align: .Center, justify: .Center, style: frame_st }) { mut v =>
+            link_draw_qr(mut v, "code", qr, 144.0)
+        }
+        let caption = if m.linkx.mode is .Whip {
+            "Scan with your phone"
+        } else if isocast.proto.ingest_is_loopback(link_display_host(m, m.irl.host)) {
+            "This computer only"
+        } else {
+            "Scan in an SRT app"
+        }
+        v.text_box("cap", caption, .Fill, .Hug, cap_st)
+    } else {
+        let reason = if locked { "Hidden remotely" }
+            else if m.linkx.mode is .Whip {
+                if m.linkx.whip.running { "Create a new link" } else { "Turn on to scan" }
+            } else if !link_srt_is_listener(m.irl.url) { "Outgoing call" }
+            else if payload.len() > 213 { "URL too long" }
+            else { "Enter an SRT URL" }
+        v.col("box", ui.Box { w: .Fixed { pt: 152.0 }, h: .Fixed { pt: 152.0 }, align: .Center, justify: .Center, pad: ui.Insets.all(12.0), style: frame_st }) { mut v =>
+            v.text_box("empty", reason, .Fill, .Hug, cap_st)
+        }
+    }
+}
+
+/// Draw the Connect > Phone & IRL tab body.
+pub fn link_rows(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    v.row("body", ui.Box { gap: 16.0, align: .Start }) { mut v =>
+        v.col("fields", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            link_labeled(mut v, p, "mode", "Input") { mut v =>
+                chip(mut v, p, "whip", "Phone browser", m.linkx.mode is .Whip, .LinkX(.Mode(.Whip)))
+                chip(mut v, p, "srt", "SRT", m.linkx.mode is .Srt, .LinkX(.Mode(.Srt)))
+            }
+            match m.linkx.mode {
+                .Whip => link_whip_rows(m, mut v, p),
+                .Srt => link_srt_rows(m, mut v, p),
+            }
+            link_common_rows(m, mut v, p)
+            match m.linkx.mode {
+                .Whip => link_whip_advanced(m, mut v, p),
+                .Srt => link_srt_advanced(m, mut v, p),
+            }
+        }
+        v.col("qr", ui.Box { w: .Fixed { pt: 156.0 }, align: .Center, gap: 6.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            link_qr_panel(m, mut v, p)
+        }
+    }
+    let added = link_has_phone(m)
+    let valid = if m.linkx.mode is .Whip { true } else { srt_check(m.irl.url).0 }
+    let dirty = m.linkx.url_dirty || m.linkx.mode_dirty
+    let err = if !m.linkx.error.is_empty() { m.linkx.error.clone() }
+        else if m.linkx.mode is .Whip && !m.linkx.whip.error.is_empty() { link_plain_error("whip_listen_enable", m.linkx.whip.error) }
+        else { "" }
+    v.row("foot", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets { top: 8.0, bottom: 4.0 } }) { mut v =>
+        if !err.is_empty() {
+            fill_text(mut v, "warn", err, small(), p.red_ink)
+        } else {
+            v.spacer("gap", .Fill, .Fixed { pt: 1.0 })
+        }
+        let label = if !added { "Add source" } else if dirty { "Save changes" } else { "Added" }
+        let tone: Tone = if !added || dirty { .Solid } else { .Plain }
+        let can = valid && (!added || dirty) && !(link_restricted(m) && m.linkx.mode is .Srt && !isocast.proto.ingest_is_loopback(m.irl.host))
+        button(mut v, p, "add", label, tone, .Hug, 28.0, can, .IrlAdd)
+    }
+}
+
+priv fn link_screens(mut out: Vec<(str, Model)>) {
+    let whip_off = after([.Connect, .ConnectTab(.Phone)])
+    out.push(("phone-whip-off", move whip_off))
+
+    let whip_on = after([.Connect, .ConnectTab(.Phone), .LinkX(.WhipToggle)])
+    whip_on.irl.paths = [Path { name: "WebRTC", rtt_ms: 0, loss_permille: 0, active: true }]
+    whip_on.irl.kbps = 3200
+    out.push(("phone-whip-on", whip_on.clone()))
+    whip_on.linkx.advanced = true
+    out.push(("phone-whip-advanced", move whip_on))
+
+    let rem = after([.Connect, .ConnectTab(.Phone), .LinkX(.WhipToggle)])
+    rem.irl.paths = [Path { name: "WebRTC", rtt_ms: 0, loss_permille: 0, active: true }]
+    rem.irl.kbps = 3200
+    rem.linkx.link_kind = "whip"
+    rem.mode = .Live
+    rem.connected = true
+    rem.engine = .Up
+    rem.remote_engine = true
+    rem.linkx.local_person = false
+    link_wipe_token(mut rem.linkx)
+    link_sync_qr(mut rem)
+    out.push(("phone-whip-remote", move rem))
+
+    let srt_m = after([.Connect, .ConnectTab(.Phone), .LinkX(.Mode(.Srt))])
+    srt_m.linkx.has_passphrase = true
+    srt_m.linkx.saved_pbkeylen = 32
+    srt_m.linkx.pbkeylen = 32
+    link_sync_qr(mut srt_m)
+    out.push(("phone-srt", srt_m.clone()))
+    let srt_adv = srt_m.clone()
+    srt_adv.linkx.advanced = true
+    out.push(("phone-srt-advanced", move srt_adv))
+    srt_m.desk.daylight = true
+    out.push(("phone-srt-daylight", move srt_m))
+
+    let empty = Model { mode: .Live, connected: true, engine: .Up, engine_os: "linux", templates: isocast.templates.list() }
+    empty.sheet = .Connect
+    empty.connect_tab = .Phone
+    empty.linkx.mode = .Srt
+    empty.linkx.loaded = true
+    empty.linkx.aac_decode = false
+    empty.linkx.addresses = ["127.0.0.1"]
+    empty.irl.host = "127.0.0.1"
+    empty.irl.url = srt_url(empty.irl)
+    link_sync_qr(mut empty)
+    out.push(("phone-srt-empty", move empty))
+
+    let fo = after([.Connect, .ConnectTab(.Phone), .LinkX(.Mode(.Srt)), .IrlAdd])
+    fo.mode = .Live
+    fo.connected = true
+    fo.engine = .Up
+    fo.linkx.loaded = true
+    fo.linkx.addresses = ["192.168.1.42", "127.0.0.1"]
+    fo.irl.host = "192.168.1.42"
+    fo.irl.url = "srt://192.168.1.42:9000?mode=listener&latency=120"
+    fo.irl.paths = []
+    fo.irl.kbps = 0
+    fo.linkx.fo_state = "fallback"
+    fo.linkx.fo_active = "brb"
+    link_sync_qr(mut fo)
+    out.push(("phone-srt-failover", move fo))
+    link_net_screens(mut out)
+}
+
+test "link URL helpers preserve typed fields and caller QR strips listener/credentials" {
+    let custom = "srt://10.0.0.5:9123?mode=listener&streamid=cam1&latency=80"
+    assert link_set_url_latency(custom, "", 500) == "srt://10.0.0.5:9123?mode=listener&streamid=cam1&latency=500"
+    assert link_set_url_latency("srt://10.0.0.5:9123?mode=caller", "", 250) == "srt://10.0.0.5:9123?mode=caller&latency=250"
+    assert link_set_url_host(custom, "192.168.1.9", 9000, 120) == "srt://192.168.1.9:9123?mode=listener&streamid=cam1&latency=80"
+
+    let m = Model { mode: .Live, connected: true, engine: .Up }
+    // Live mode starts on Phone browser with no hardcoded 192.168.1.20 and Advanced collapsed.
+    assert m.linkx.mode is .Whip && !m.linkx.advanced
+    assert m.irl.host.is_empty() && m.irl.url.is_empty() && !m.irl.bonded
+    assert link_short_fp("00:11:22:33:44:55:66:7\u{00e9}:88").is_empty()
+    m.linkx.mode = .Srt
+    let out: Vec<Cmd> = []
+    let reply = isocast.proto.parse_json(r#"{"result":{"local_person":true,"addresses":["10.0.0.42","127.0.0.1"],"links":[{"source":"phone","kind":"srt","enabled":true,"connected":true,"state":"healthy","bitrate_kbps":2450,"paths":[{"name":"Path 1","active":true,"rtt_ms":19,"loss_permille":3}]}],"failover":[],"whip_listener":{"enabled":false,"running":false,"bind":"127.0.0.1","port":8443},"srt":{"has_passphrase":true,"pbkeylen":32,"aac_decode":false}}}"#)?
+    assert link_reply(mut m, mut out, 1, "ingest_status", reply)
+    assert m.irl.host == "10.0.0.42" && m.irl.url == "srt://10.0.0.42:9000?mode=listener&latency=120"
+    assert m.irl.kbps == 2450 && m.irl.paths.len() == 1 && m.irl.paths[0].rtt_ms == 19
+    assert m.linkx.has_passphrase && m.linkx.saved_pbkeylen == 32 && !m.linkx.aac_decode
+    assert link_caller_url(m) == "srt://10.0.0.42:9000?mode=caller&latency=120"
+    assert m.linkx.qr.size == 33
+    // Show redacts LinkState.
+    assert "${m.linkx}" == "LinkState([redacted])"
+    // Restricted view hides caller QR and wipes WHIP token.
+    m.remote_engine = true
+    assert link_caller_url(m).is_empty() && link_whip_capture_url(m).is_empty()
+}
+
+test "Phone & IRL screens have zero layout findings at 1100x680" {
+    provide { std.sys.Host } {
+        let screens: Vec<(str, Model)> = []
+        link_screens(mut screens)
+        for (_name, m) in move screens {
+            let sh = ui.FakeShell {}
+            let w = ui.Scene.open<Msg>(8192, 1100.0, 680.0)
+            settle(mut w, m, mut sh)
+            assert findings(w) == 0
+        }
+    }
+}
+
+test "adding an encrypted SRT source sets encrypted and stores key only after its own edit is confirmed" {
+    let base_raw = isocast.proto.parse_json(r#"{"version":1,"name":"Live","sources":[{"id":"mic","kind":"mic"}],"scenes":[{"id":"main","items":[]}]}"#)?
+    let m = Model { mode: .Live, connected: true, engine: .Up, next_id: 1, revision: 5, raw: base_raw.clone() }
+    m.linkx.mode = .Srt
+    m.linkx.loaded = true
+    m.irl.host = "10.0.0.42"
+    m.irl.url = "srt://10.0.0.42:9000?mode=listener&latency=120"
+    m.linkx.pbkeylen = 32
+
+    // Simulate an unrelated apply already in flight (id=1).
+    let out0: Vec<Cmd> = []
+    call(mut m, mut out0, "apply", jo([("patch", jo([("name", js("Other"))])), ("revision", jn(5u64))]))
+    assert m.pending.len() == 1 && m.pending[0].id == 1
+
+    // Enter a passphrase and click Add source: edit is queued with encrypted: true, key not sent yet.
+    m.linkx.secret.change(ui.FieldChange { operation: .Paste, selection: ui.doc.Selection {}, text: "velvet mango 42" })
+    let add_cmds = update(mut m, .IrlAdd)
+    assert !call_of(add_cmds, "srt_key_set") && !call_of(add_cmds, "apply")
+    assert m.edits.len() == 1 && m.linkx.secret.is_empty()
+    assert m.linkx.pending_key_source == "phone" && m.linkx.pending_key_wait && m.linkx.pending_key_ahead == 1
+    let queued_src = rows_of(m.edits[0].patch, "sources")[0]
+    assert isocast.proto.flag(queued_src, "encrypted", false)
+
+    // Unrelated apply (id=1) succeeds: must NOT send srt_key_set; sends our queued apply (id=2).
+    let r1 = update(mut m, .Reply(r#"{"id":1,"result":{"revision":6}}"#))
+    assert !call_of(r1, "srt_key_set") && call_of(r1, "apply")
+    assert m.linkx.pending_key_wait && m.linkx.pending_key_ahead == 0
+    let our_id = m.pending[0].id
+
+    // Our apply succeeds at revision 7: asks for get, still waits for confirmed setup.
+    let r2 = update(mut m, .Reply("{\"id\":$our_id,\"result\":{\"revision\":7}}"))
+    assert !call_of(r2, "srt_key_set") && call_of(r2, "get")
+    assert m.linkx.pending_key_confirmed && m.linkx.pending_key_rev == 7
+    let get1 = m.pending[0].id
+
+    // Stale get (revision 6) without phone must NOT drop or send the key; re-asks get.
+    let r_stale = update(mut m, .Reply("{\"id\":$get1,\"result\":{\"revision\":6,\"setup\":{\"sources\":[{\"id\":\"mic\",\"kind\":\"mic\"}]}}}"))
+    assert !call_of(r_stale, "srt_key_set") && call_of(r_stale, "get")
+    assert m.linkx.pending_key_source == "phone"
+    let get2 = m.pending[0].id
+
+    // Confirmed get (revision 7) containing SRT source "phone" sends srt_key_set tied to "phone" and wipes pending key.
+    let r_ok = update(mut m, .Reply("{\"id\":$get2,\"result\":{\"revision\":7,\"setup\":{\"sources\":[{\"id\":\"phone\",\"kind\":\"srt\",\"encrypted\":true,\"url\":\"srt://10.0.0.42:9000?mode=listener&latency=120\"}]}}}"))
+    assert call_of(r_ok, "srt_key_set")
+    let kp = params_of(r_ok, "srt_key_set")
+    assert isocast.proto.text(kp, "source", "") == "phone" && isocast.proto.text(kp, "passphrase", "") == "velvet mango 42" && isocast.proto.number(kp, "pbkeylen", 0) == 32
+    assert m.linkx.pending_key_source.is_empty() && !m.linkx.pending_key_confirmed
+
+    // Failed Add apply drops the pending key and never sends srt_key_set on a later get.
+    let mf = Model { mode: .Live, connected: true, engine: .Up, next_id: 10, revision: 1, raw: base_raw }
+    mf.linkx.mode = .Srt
+    mf.linkx.loaded = true
+    mf.irl.host = "10.0.0.42"
+    mf.irl.url = "srt://10.0.0.42:9000?mode=listener&latency=120"
+    mf.linkx.secret.change(ui.FieldChange { operation: .Paste, selection: ui.doc.Selection {}, text: "secret phrase 99" })
+    let fc = update(mut mf, .IrlAdd)
+    assert call_of(fc, "apply") && !call_of(fc, "srt_key_set")
+    assert isocast.proto.flag(rows_of(isocast.proto.get(params_of(fc, "apply"), "patch"), "sources")[0], "encrypted", false)
+    let fid = mf.pending[0].id
+    let fr = update(mut mf, .Reply("{\"id\":$fid,\"error\":{\"code\":-32602,\"message\":\"stop outputs before changing sources\"}}"))
+    assert !call_of(fr, "srt_key_set") && mf.linkx.pending_key_source.is_empty() && !mf.linkx.pending_key_wait && !mf.linkx.pending_key_confirmed
+    assert !mf.linkx.error.is_empty()
+    let fg = mf.pending[0].id
+    let fr2 = update(mut mf, .Reply("{\"id\":$fg,\"result\":{\"revision\":2,\"setup\":{\"sources\":[{\"id\":\"phone\",\"kind\":\"srt\",\"encrypted\":true}]}}}"))
+    assert !call_of(fr2, "srt_key_set")
+}

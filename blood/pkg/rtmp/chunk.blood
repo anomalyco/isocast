@@ -17,12 +17,13 @@ pub struct Header {
     priv extended: bool = false
 }
 
-pub struct Message { pub header: Header, pub body: Vec<u8> }
+pub struct Message { pub header: Header, pub body: Vec<u8>, pub tainted: bool = false }
 
 priv struct Channel {
     last: Header
     partial: Vec<u8> = Vec.new<u8>()
     active: bool = false
+    tainted: bool = false
 }
 
 pub struct ChunkRx {
@@ -32,9 +33,27 @@ pub struct ChunkRx {
     priv reserved: u32 = 0
     priv remaining: u32 = 0
     priv slot: u64 = 0
+    priv max_msg: u32 = 1048576
+    priv max_reserved: u32 = 2097152
+    priv taint_prefix: bool = false
 }
 
 pub fn ChunkRx.new() -> ChunkRx { ChunkRx {} }
+
+pub fn ChunkRx.with_limits(max_msg: u32, max_reserved: u32) -> ChunkRx {
+    let msg = std.num.clamp(max_msg, 128u32, 4194304u32)
+    let res = std.num.clamp(max_reserved, msg, 8388608u32)
+    ChunkRx { max_msg: msg, max_reserved: res }
+}
+
+/// Mark every in-progress message and any partially read chunk header as
+/// tainted so callers can discard messages that straddle a privacy cut.
+pub fn ChunkRx.taint_in_flight(mut rx: ChunkRx) {
+    for c in mut rx.channels {
+        if c.active { c.tainted = true }
+    }
+    if !rx.prefix.is_empty() { rx.taint_prefix = true }
+}
 
 pub fn Header.new(csid: u32, stream: u32, kind: u8, time: u32, size: u32) -> Header {
     Header { csid, stream, kind, time, size }
@@ -124,7 +143,7 @@ priv fn parse_prefix(rx: ChunkRx) -> Option<Parsed> {
 
 priv fn begin_chunk(mut rx: ChunkRx, p: Parsed) fails { Error } {
     if p.h.csid == 0 { fail .Chunk }
-    if p.h.size > 1048576 { fail .Limit }
+    if p.h.size > rx.max_msg { fail .Limit }
     if p.slot == rx.channels.len() {
         if p.slot >= 64 { fail .Limit }
         rx.channels.push(Channel { last: p.h })
@@ -133,10 +152,15 @@ priv fn begin_chunk(mut rx: ChunkRx, p: Parsed) fails { Error } {
     if !p.continuation {
         // Keep room for exactly one four-byte Abort even at the data ceiling.
         let abort = p.h.csid == 2 && p.h.kind == 2 && p.h.size == 4
-        if !abort && rx.reserved + p.h.size > 2097152 { fail .Limit }
+        if !abort && rx.reserved + p.h.size > rx.max_reserved { fail .Limit }
         rx.reserved += p.h.size
         rx.channels[p.slot].last = p.h
         rx.channels[p.slot].active = true
+        rx.channels[p.slot].tainted = false
+    }
+    if rx.taint_prefix {
+        rx.channels[p.slot].tainted = true
+        rx.taint_prefix = false
     }
     let seen = rx.channels[p.slot].partial.len()
     if seen > p.h.size.to_u64() { fail .Chunk }
@@ -161,6 +185,7 @@ priv fn apply_control(mut rx: ChunkRx, h: Header, body: [u8]) fails { Error } {
             if i < rx.channels.len() && rx.channels[i].active {
                 rx.reserved = rx.reserved.saturating_sub(rx.channels[i].last.size)
                 rx.channels[i].active = false
+                rx.channels[i].tainted = false
                 rx.channels[i].partial = Vec.new<u8>()
             }
         }
@@ -185,11 +210,13 @@ pub fn ChunkRx.next(mut rx: ChunkRx, mut input: std.bytes.Reader) -> Option<Mess
         }
         let h = rx.channels[i].last
         if rx.remaining == 0 && rx.channels[i].partial.len() == h.size.to_u64() {
+            let tainted = rx.channels[i].tainted
             rx.channels[i].active = false
+            rx.channels[i].tainted = false
             rx.reserved = rx.reserved.saturating_sub(h.size)
             let body = std.mem.replace(mut rx.channels[i].partial, Vec.new<u8>())
             apply_control(mut rx, h, body)?
-            return .Some(Message { header: h, body })
+            return .Some(Message { header: h, body, tainted })
         }
     }
     .None
@@ -310,4 +337,22 @@ test "message reservations and CSID limits reject at header time without body by
     let rx3 = ChunkRx.new()
     for _ in 0..64u64 { assert rx3.next(mut r3)? is .Some(_) }
     assert (try rx3.next(mut r3)) is .Err(.Limit)
+    let rx4 = ChunkRx.with_limits(4194304, 6291456)
+    let big = Vec.new<u8>()
+    assert chunk_header(mut big, 0, Header.new(6, 1, 9, 0, 2000000))
+    big.push_bytes(block)
+    let r4 = std.bytes.Reader.new(big)
+    assert rx4.next(mut r4)? is .None && rx4.incomplete()
+    // Partial chunk header tainting: 3 of 12 fmt-0 header bytes read before cut.
+    let rx5 = ChunkRx.new()
+    let pwire = framed(6, 1, 9, 10, [1, 2, 3], 128)
+    let rp1 = std.bytes.Reader.new(pwire[..3])
+    assert rx5.next(mut rp1)? is .None
+    rx5.taint_in_flight()
+    let rp2 = std.bytes.Reader.new(pwire[3..])
+    let assert .Some(tm) = rx5.next(mut rp2)?
+    assert tm.tainted
+    let rp3 = std.bytes.Reader.new(framed(6, 1, 9, 20, [4, 5], 128))
+    let assert .Some(cm) = rx5.next(mut rp3)?
+    assert !cm.tainted
 }

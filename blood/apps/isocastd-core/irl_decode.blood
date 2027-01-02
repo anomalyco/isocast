@@ -38,6 +38,7 @@ priv fn check_listener_collection(s: Server, collection: str) fails { isocast.pr
 // Run on the reactor, before any more input can be consumed. Each edge
 // retires the receive token even if the worker coalesces two updates.
 priv fn fence_inputs(mut s: Server) needs { Host } {
+    netsrc_fence(mut s)
     let edge = s.ingress.epoch != s.demand.epoch
     if !edge && s.ingress.version == s.demand.version { return }
     let next = bindings(s.book.collection, s.ctl.setup, s.ingress.bindings)
@@ -61,10 +62,80 @@ priv struct IngressPicture {
     epoch: u64 = 0, armed: bool = false,
 }
 
-priv fn irl_packet(au: mpegts.AccessUnit, epoch: u64) needs { Host } {
-    let codec = match au.codec { .H264 => 1u32, .Hevc => 2u32, .Aac => 3u32, _ => return }
-    if au.discontinuity && codec != 3 { let _ = Host.decode(0, 0, 0, [], 0) }
-    let _ = Host.decode(codec, 0, au.pts_90k ?? -1, au.data, epoch)
+priv const IRL_AAC_RATES: [u64; 13] = [
+    96000, 88200, 64000, 48000, 44100, 32000, 24000,
+    22050, 16000, 12000, 11025, 8000, 7350,
+]
+priv const IRL_MAX_ADTS_PER_PES: u64 = 64
+priv const IRL_PTS_MASK: u64 = 0x1_ffff_ffff
+priv const IRL_MAX_HOLD_US: u64 = 500_000
+priv const IRL_HOLD_MARGIN_US: u64 = 30_000
+priv const IRL_MAX_HELD_VIDEO: u64 = 64
+priv const IRL_MAX_HELD_BYTES: u64 = 4_194_304
+
+// Split a concatenated ADTS PES payload into (offset, length, pts_90k) slices
+// and return the total burst duration in microseconds. Stops at the first
+// malformed frame or IRL_MAX_ADTS_PER_PES.
+priv fn irl_adts_frames(data: [u8], base_pts: i64) -> (Vec<(u64, u64, i64)>, u64) {
+    let out: Vec<(u64, u64, i64)> = []
+    let has_pts = base_pts >= 0 && base_pts <= IRL_PTS_MASK.to_i64()
+    let anchor = if has_pts { base_pts.to_u64() } else { 0u64 }
+    let anchor_rate = 0u64
+    let samples = 0u64
+    let dur_us = 0u64
+    let off = 0u64
+    let n = data.len()
+    while off + 7 <= n && out.len() < IRL_MAX_ADTS_PER_PES {
+        if data[off] != 0xff || (data[off + 1] & 0xf6) != 0xf0 { break }
+        let h = if (data[off + 1] & 1) != 0 { 7u64 } else { 9u64 }
+        let ridx = ((data[off + 2] >> 2) & 15).to_u64()
+        let ch = ((data[off + 2] & 1) * 4 + (data[off + 3] >> 6)).to_u64()
+        let flen = ((data[off + 3] & 3).to_u64() << 11) |
+            (data[off + 4].to_u64() << 3) |
+            (data[off + 5] >> 5).to_u64()
+        if ridx >= 13 || (ch != 1 && ch != 2) || (data[off + 6] & 3) != 0 || flen <= h || flen > n - off {
+            break
+        }
+        let rate = IRL_AAC_RATES[ridx]
+        if anchor_rate != 0 && rate != anchor_rate {
+            anchor = (anchor + (samples * 90000) / anchor_rate) & IRL_PTS_MASK
+            dur_us = dur_us.saturating_add((samples * 1_000_000 + anchor_rate - 1) / anchor_rate)
+            samples = 0
+        }
+        anchor_rate = rate
+        let pts = if has_pts { ((anchor + (samples * 90000) / rate) & IRL_PTS_MASK).to_i64() } else { -1i64 }
+        out.push((off, flen, pts))
+        off += flen
+        samples += 1024
+    }
+    if anchor_rate != 0 {
+        dur_us = dur_us.saturating_add((samples * 1_000_000 + anchor_rate - 1) / anchor_rate)
+    }
+    (out, dur_us)
+}
+
+// Wrap-safe positive lag (video_pts - audio_pts) in microseconds, capped at 2 s.
+priv fn irl_pts_lag_us(video_pts: i64, audio_pts: i64) -> u64 {
+    if video_pts < 0 || audio_pts < 0 { return 0 }
+    let d = ((video_pts.to_u64() + 0x2_0000_0000u64 - audio_pts.to_u64()) & IRL_PTS_MASK)
+    if d == 0 || d > 180_000 { return 0 }
+    (d * 1000) / 90
+}
+
+// Submit one SRT AAC PES immediately (preserving true arrival time for
+// capture-time muting) and return (frames_sent, burst_us).
+priv fn irl_aac_packet(au: mpegts.AccessUnit, epoch: u64, own_audio: bool) -> (u64, u64) needs { Host } {
+    if !own_audio { return (0, 0) }
+    let (frames, dur_us) = irl_adts_frames(au.data, au.pts_90k ?? -1)
+    for (off, flen, pts) in frames {
+        let _ = Host.decode(3, 0, pts, au.data[off..off + flen], epoch)
+    }
+    (frames.len(), if frames.len() > 1 { dur_us } else { 0u64 })
+}
+
+priv fn irl_video_submit(codec: u32, pts: i64, discontinuity: bool, data: [u8], epoch: u64) needs { Host } {
+    if discontinuity { let _ = Host.decode(0, 0, 0, [], 0) }
+    let _ = Host.decode(codec, 0, pts, data, epoch)
 }
 
 priv fn whip_stream(setup: isocast.proto.Setup, requested: str) -> u32 {
@@ -142,6 +213,7 @@ priv fn prepare_ingress(mut rows: Vec<IngressPicture>, setup: isocast.proto.Setu
         if stream > 3 || (wanted.any { v => v.stream == stream }) { fail fault("sources: at most one SRT and three WHIP inputs") }
         wanted.push(IngressPicture { id, stream })
     }
+    netsrc_prepare_ingress(mut wanted, setup, cfg)?
     if [v.id.clone() for v in wanted] == [v.id.clone() for v in rows] &&
         [v.stream for v in wanted] == [v.stream for v in rows] { return }
     close_ingress(mut rows)
@@ -152,8 +224,9 @@ priv fn poll_ingress(mut rows: Vec<IngressPicture>, d: Demand, origin: i64, due:
     needs { Host, Surfaces } {
     for v in mut rows {
         if v.last.take() is .Some(pic) { Surfaces.unbind(pic.token) ?? () }
-        if d.receive[v.stream.to_u64()] != v.epoch || !v.armed {
-            v.epoch = d.receive[v.stream.to_u64()]
+        let recv_epoch = if v.stream < NETSRC_BASE { d.receive[v.stream.to_u64()] } else { d.netsrc_receive[(v.stream - NETSRC_BASE).to_u64()] }
+        if recv_epoch != v.epoch || !v.armed {
+            v.epoch = recv_epoch
             let _ = Host.decode(if d.covered { 5 } else { 7 }, v.stream, origin, [], v.epoch)
             v.armed = true
         }
@@ -171,49 +244,135 @@ priv fn poll_ingress(mut rows: Vec<IngressPicture>, d: Demand, origin: i64, due:
 // Source documents are persisted as JSON. Never accept a passphrase there.
 // An operator can attach a separately managed listener by omitting the URL.
 priv fn source_endpoint(raw: str) -> srt.Url fails { Fault } {
-    let bad = fault("sources.srt.url: expected plaintext loopback SRT, caller or listener, latency 0..4000 ms")
+    let bad = fault("sources.srt.url: expected plaintext SRT with an IPv4 or IPv6 address, caller or listener, latency 0..4000 ms")
     let url = srt.parse_url(raw) ?? fail bad
     errdefer url.wipe()
-    if url.host != "127.0.0.1" || url.mode == .Rendezvous || url.latency > 4000 ||
+    if !isocast.proto.ingest_ip_allowed(url.host, url.mode == .Listener) || url.mode == .Rendezvous || url.latency > 4000 ||
         !url.passphrase().is_empty() || url.pbkeylen != 0 { fail bad }
     url
 }
 
+priv fn srt_source_bonding(setup: isocast.proto.Setup, id: str) -> str {
+    if id.is_empty() { return "none" }
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "id", "") == id && isocast.proto.text(row, "kind", "") == "srt" {
+            let b = isocast.proto.text(row, "bonding", "none")
+            return if b is "backup" | "broadcast" { b } else { "none" }
+        }
+    }
+    "none"
+}
+
+priv fn srt_source_encrypted(setup: isocast.proto.Setup, id: str) -> bool {
+    if id.is_empty() { return false }
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "id", "") == id && isocast.proto.text(row, "kind", "") == "srt" {
+            return isocast.proto.flag(row, "encrypted", false)
+        }
+    }
+    false
+}
+
 // Reconcile the automatic socket before publishing a new worker mapping.
 // An operator-owned socket is never silently reassigned to another ID.
-priv fn sync_listener(mut s: Server, mut io: reactor.Loop) -> bool needs { srt.Associations, Host, reactor.Reactor } {
+priv fn sync_listener(mut s: Server, mut io: reactor.Loop) -> bool
+    needs { srt.Associations, Host, reactor.Reactor, std.sys.Fs, secrets.Secrets } {
     if !(s.cfg.os is "macos" | "linux" | "windows") { return true }
     let next = s.ingress.bindings[0]
-    if s.net.listener is .Some(r) {
-        if r.binding == next { return true }
-        if !s.auto_srt { return next.source_id.is_empty() }
+    let wanted_bond = srt_source_bonding(s.ctl.setup, next.source_id)
+    let wanted_strat = srt_parse_bonding(wanted_bond) ?? .None
+    let wanted_enc = srt_source_encrypted(s.ctl.setup, next.source_id)
+    let own = ingest_source_own_audio(s.ctl.setup, next.source_id)
+    if s.net.listener.is_some() {
+        let same = false
+        let need_stop = false
+        if s.net.listener.take() is .Some(r) {
+            if r.binding == next && (!s.auto_srt || (r.key_gen == s.ingest_x.srt_key_gen && r.pipe.bonded == wanted_strat.is_some() && (!wanted_enc || r.pipe.cipher.is_some()))) {
+                r.own_audio = own
+                if s.auto_srt && wanted_strat is .Some(pol) && r.pipe.bond.take() is .Some(b) {
+                    b.set_policy(pol)
+                    r.pipe.bond = .Some(b)
+                }
+                same = true
+            } else if s.auto_srt {
+                need_stop = true
+            }
+            s.net.listener = .Some(r)
+        }
+        if same { return true }
+        if !need_stop { return next.source_id.is_empty() }
         let _ = srt_rpc(mut s, mut io, "srt", stop_listener()) ?? return false
     }
-    if next.url.is_empty() { return true }
-    let endpoint = source_endpoint(next.url) ?? return false
-    endpoint.wipe()
-    let params = isocast.proto.object([("url", isocast.proto.string(next.url))])
-    let _ = srt_rpc(mut s, mut io, "srt", params) ?? return false
-    s.auto_srt = true
-    true
+    if next.url.is_empty() { s.ingest_x.srt_error = ""; return true }
+    let endpoint = source_endpoint(next.url) catch { e => { s.ingest_x.srt_error = e.message.clone(); return false } }
+    defer endpoint.wipe()
+    if endpoint.mode != .Listener && wanted_strat.is_some() {
+        s.ingest_x.srt_error = "bonding: use mode=listener"
+        return false
+    }
+    match try ingest_load_srt_key(mut s, next.source_id) {
+        .Ok(.Some((sz, sec))) => {
+            defer sec.wipe()
+            if (try endpoint.credential(sec.expose(), sz.to_u64())).is_err() {
+                s.ingest_x.srt_error = "srt: invalid stored passphrase"
+                return false
+            }
+        },
+        .Ok(.None) => {
+            if wanted_enc {
+                // Hold the socket closed without halting a running preview engine;
+                // srt_key_set bumps demand.version to reconcile once stored.
+                s.ingest_x.srt_error = "srt: passphrase required for encrypted source ${next.source_id}"
+                return true
+            }
+        },
+        .Err(e) => {
+            s.ingest_x.srt_error = e.message.clone()
+            return false
+        },
+    }
+    match try srt_open_bonded(mut io, endpoint.clone(), wanted_strat, false) {
+        .Ok(pipe) => {
+            s.net.listener = .Some(SrtInput { pipe, binding: next.clone(), own_audio: own, key_gen: s.ingest_x.srt_key_gen })
+            s.auto_srt = true
+            s.ingest_x.srt_error = ""
+            true
+        },
+        .Err(e) => {
+            s.ingest_x.srt_error = e.message.clone()
+            false
+        },
+    }
 }
 
 priv fn ingress_failed(mut s: Server, mut io: reactor.Loop)
     needs { Host, reactor.Reactor, std.sys.Fs, mediaio.Storage } fails { Fault } {
     s.auto_srt = false
-    message(mut s, failure("sources.srt.url: cannot open loopback socket; check the URL and active listener", false))?
+    let why = if s.ingest_x.srt_error.is_empty() {
+        "sources.srt.url: cannot open SRT socket; check the URL and active listener"
+    } else {
+        "sources.srt.url: ${s.ingest_x.srt_error}"
+    }
+    message(mut s, failure(why, false))?
     notify(mut s, .EngineStopped)?
     flush_clients(mut s, mut io)
 }
 
 priv fn stop_listener() -> std.json.Value { isocast.proto.object([("enabled", isocast.proto.value(false))]) }
 
-test "source listeners admit only plaintext loopback URLs" {
-    let good = source_endpoint("srt://127.0.0.1:9123?mode=listener&latency=120")?
-    defer good.wipe()
-    assert good.port == 9123 && good.mode == .Listener && good.latency == 120
-    for url in ["", "srt://0.0.0.0:9123", "srt://127.0.0.1:9123?mode=rendezvous",
-        "srt://127.0.0.1:9123?mode=listener&latency=4001", "srt://127.0.0.1:9123?pbkeylen=16"] {
+test "source listeners admit plaintext IP-literal SRT URLs and reject wildcards for callers" {
+    for ok_url in ["srt://127.0.0.1:9123?mode=listener&latency=120",
+        "srt://0.0.0.0:9123?mode=listener&latency=250",
+        "srt://192.168.1.20:9123?mode=listener",
+        "srt://[::1]:9123?mode=caller"] {
+        let good = source_endpoint(ok_url)?
+        defer good.wipe()
+        assert good.port == 9123
+    }
+    for url in ["", "srt://0.0.0.0:9123", "srt://example.com:9123?mode=listener",
+        "srt://224.0.0.1:9123?mode=listener", "srt://127.0.0.1:9123?mode=rendezvous",
+        "srt://127.0.0.1:9123?mode=listener&latency=4001", "srt://127.0.0.1:9123?pbkeylen=16",
+        "srt://127.0.0.1:9123?mode=listener&passphrase=abcdefghij"] {
         assert (try source_endpoint(url)).is_err()
     }
 }
@@ -301,4 +460,38 @@ test "SRT fence clears an unfinished video PES before the next start marker" {
     while r.demux.poll() is .Some(event) {
         if event is .Packet(au) { assert std.bytes.eq(au.data, b"\x00\x00\x01\x65fresh") }
     }
+}
+
+test "irl_adts_frames splits batched PES with exact 90 kHz PTS, 33-bit wrap, duration, and cap" {
+    let make_adts: fn(u8, u64) -> Vec<u8> = { ridx, payload =>
+        let flen = 7u64 + payload
+        let v: Vec<u8> = [
+            0xffu8, 0xf1u8,
+            0x40u8 | (ridx << 2),
+            0x80u8 | ((flen >> 11) & 3).to_u8(),
+            ((flen >> 3) & 0xff).to_u8(),
+            (((flen & 7) << 5) | 0x1f).to_u8(),
+            0xfcu8,
+        ]
+        for _ in 0..payload { v.push(0x55u8) }
+        v
+    }
+    let buf: Vec<u8> = []
+    for _ in 0..3 { buf.push_bytes(make_adts(3u8, 5)) }
+    buf.push_bytes([0xffu8, 0xf1u8, 0x4cu8])
+    let start = (IRL_PTS_MASK - 1000).to_i64()
+    let (got, dur_us) = irl_adts_frames(buf.view_of(), start)
+    assert got.len() == 3 && dur_us == 64_000u64
+    assert got[0] == (0u64, 12u64, start)
+    assert got[1] == (12u64, 12u64, 919i64)
+    assert got[2] == (24u64, 12u64, 2839i64)
+
+    let b44: Vec<u8> = []
+    for _ in 0..70 { b44.push_bytes(make_adts(4u8, 1)) }
+    let (g44, _) = irl_adts_frames(b44.view_of(), 0)
+    assert g44.len() == IRL_MAX_ADTS_PER_PES
+    assert g44[49].2 == 102400i64
+
+    assert irl_pts_lag_us(919i64, start) == 21_333u64
+    assert irl_pts_lag_us(100i64, 200i64) == 0u64
 }

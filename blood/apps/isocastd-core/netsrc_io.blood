@@ -1,0 +1,2520 @@
+namespace isocastd_core
+
+priv const NETSRC_METHODS: str = "netsrc_status, source_credential_set, source_credential_clear"
+priv const NETSRC_BASE: u32 = 4
+priv const NETSRC_SLOTS: u64 = 4
+priv const EXT_NONE: u32 = 40
+priv const NETSRC_MAX_PENDING: u64 = 4
+priv const NETSRC_PREAUTH_TIMEOUT_MS: u64 = 5000
+priv const NETSRC_REJECT_DRAIN_MS: u64 = 250
+priv const NETSRC_CONNECT_TIMEOUT_MS: u64 = 10000
+priv const NETSRC_IDLE_TIMEOUT_MS: u64 = 15000
+priv const NETSRC_BACKOFF_MIN_MS: u64 = 500
+priv const NETSRC_BACKOFF_MAX_MS: u64 = 30000
+priv const NETSRC_HEALTHY_MS: u64 = 5000
+priv const NETSRC_WARMUP_MAX_ITEMS: u64 = 16
+priv const NETSRC_WARMUP_MAX_BYTES: u64 = 1048576
+priv const NETSRC_WARMUP_MS: u64 = 500
+priv const NETSRC_READ_STEPS: u64 = 8
+priv const NETSRC_DRAIN_MAX_BYTES: u64 = 4194304
+priv const NETSRC_DRAIN_MAX_MSGS: u64 = 4096
+priv const NETSRC_MAX_INLINE_PINS: u64 = 16
+
+priv fn is_netsrc_kind(kind: str) -> bool { isocast.proto.is_netsrc_kind(kind) }
+
+priv fn netsrc_allow_hevc(os: str) -> bool { os == "macos" || os == "windows" }
+
+priv struct NetSrcDnsBus {
+    jobs: std.sync.Channel<(u64, str)> = std.sync.Channel.new<(u64, str)>(8),
+    results: std.sync.Channel<(u64, Option<str>)> = std.sync.Channel.new<(u64, Option<str>)>(16),
+}
+
+priv fn netsrc_free_dns(move bus: NetSrcDnsBus) {
+    let NetSrcDnsBus { jobs, results } = move bus
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move results)
+}
+
+priv fn netsrc_resolve_one(host: str) -> Option<str> needs { std.sys.Dns } {
+    let ips = std.sys.Dns.resolve(host) ?? return .None
+    for raw in ips {
+        if (try std.sys.IpAddr.parse(raw)) is .Ok(ip) {
+            if isocast.proto.netsrc_ip_dialable(ip) { return .Some(raw.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn netsrc_dns_worker(bus: NetSrcDnsBus, wake: reactor.Waker) needs { std.sys.Dns, reactor.Reactor } {
+    while (try bus.jobs.recv()) is .Ok(job) {
+        let _ = bus.results.try_send((job.0, netsrc_resolve_one(job.1)))
+        reactor.Reactor.signal(wake) ?? ()
+    }
+}
+
+priv struct NetSrcSecret {
+    account: str,
+    kind: str,
+    key: secrets.Secret,
+    extra_pin: secrets.Secret,
+}
+
+priv fn netsrc_wipe_secrets(mut items: Vec<NetSrcSecret>) {
+    for item in mut items {
+        item.key.wipe()
+        item.extra_pin.wipe()
+    }
+    items.clear()
+}
+
+@derive(std.Eq)
+priv struct NetSrcSpec {
+    collection: str = "",
+    id: str = "",
+    kind: str = "",
+    mode: str = "",
+    url: str = "",
+    bind: str = "127.0.0.1",
+    port: u16 = 1935,
+    app: str = "live",
+    allow_md5: bool = true,
+    stale_ms: u64 = 3000,
+    account: str = "",
+    cred_gen: u64 = 0,
+}
+
+@derive(std.Eq)
+priv struct NetSrcBinding {
+    source_id: str = "",
+    sig: str = "",
+    generation: u64 = 0,
+}
+
+priv struct NetSrcPending {
+    fd: u64,
+    conn: RtmpConn,
+    deadline_ms: u64,
+    readable: bool = true,
+    closed: bool = false,
+}
+
+priv struct NetSrcSlot {
+    binding: NetSrcBinding = NetSrcBinding {},
+    spec: NetSrcSpec = NetSrcSpec {},
+    active: bool = false,
+    state: str = "idle",
+    error: str = "",
+    has_cred: bool = false,
+    cred_loaded: bool = false,
+    cred: secrets.Secret = secrets.Secret.new([]),
+    listener_fd: u64 = 0,
+    pending: Vec<NetSrcPending> = [],
+    fd: u64 = 0,
+    tcp_connected: bool = false,
+    readable: bool = false,
+    closed: bool = false,
+    tls_slot: u64 = std.u64.MAX,
+    tls_ready: bool = false,
+    wire_out: NetSrcOutbox = NetSrcOutbox {},
+    dns_serial: u64 = 0,
+    dns_host: str = "",
+    dns_port: u16 = 0,
+    dns_secure: bool = false,
+    rtmp: Option<RtmpConn> = .None,
+    rtsp: Option<RtspConn> = .None,
+    rtmp_started: bool = false,
+    rtsp_started: bool = false,
+    started_ms: u64 = 0,
+    connected_ms: u64 = 0,
+    last_rx_ms: u64 = 0,
+    last_media_ms: u64 = 0,
+    retry_at_ms: u64 = 0,
+    backoff_ms: u64 = NETSRC_BACKOFF_MIN_MS,
+    reconnects: u64 = 0,
+    ever_live: bool = false,
+    rejected: u64 = 0,
+    bytes: u64 = 0,
+    rate_bucket_ms: u64 = 0,
+    rate_cur: u64 = 0,
+    rate_prev: u64 = 0,
+    video_units: u64 = 0,
+    audio_units: u64 = 0,
+    video_codec: str = "",
+    audio_codec: str = "",
+    decoded_cache: u64 = 0,
+    warmup: Vec<NetSrcUnit> = [],
+    warmup_bytes: u64 = 0,
+    warmup_until_ms: u64 = 0,
+    warmup_done: bool = false,
+    cut_pending: bool = false,
+    relisten_at_ms: u64 = 0,
+}
+
+priv struct NetSrcState {
+    slots: [NetSrcSlot; 4] = [NetSrcSlot {}, NetSrcSlot {}, NetSrcSlot {}, NetSrcSlot {}],
+    bindings: [NetSrcBinding; 4] = [NetSrcBinding {}, NetSrcBinding {}, NetSrcBinding {}, NetSrcBinding {}],
+    version: u64 = 0,
+    epoch: u64 = 0,
+    cred_rev: u64 = 0,
+    cred_seen: u64 = 0,
+    cred_gens: Vec<(str, u64)> = [],
+    dns_seq: u64 = 0,
+    last_now_ms: u64 = 0,
+    engine_active: bool = false,
+}
+
+priv fn netsrc_now_ms() -> u64 needs { Host } { micros() / 1000 }
+
+priv fn netsrc_origin(kind: str, mode: str, url: str) -> str {
+    if kind == "rtmp" && mode == "listen" { return "" }
+    if kind == "rtmp" {
+        if rtmp.parse_url(url) is .Some(ep) {
+            let scheme = if ep.secure { "rtmps" } else { "rtmp" }
+            return "$scheme://${ep.host.ascii_lower_str()}:${ep.port}"
+        }
+        return ""
+    }
+    if (try rtsp.parse_url(url)) is .Ok(u) {
+        let scheme = if u.secure { "rtsps" } else { "rtsp" }
+        return "$scheme://${u.host.ascii_lower_str()}:${u.port}"
+    }
+    ""
+}
+
+// Bind stored credentials to (kind, mode, collection, source_id, origin) so
+// switching collections or pointing a source at another host never sends an
+// old secret to a new destination.
+priv struct NetSrcAccountKey {
+    collection: str,
+    id: str,
+    kind: str,
+    mode: str,
+    url: str,
+}
+
+priv fn netsrc_account_for(k: NetSrcAccountKey) -> str {
+    if k.id.is_empty() || !is_netsrc_kind(k.kind) { return "" }
+    let origin = netsrc_origin(k.kind, k.mode, k.url)
+    if (k.kind == "rtsp" || k.mode == "pull") && origin.is_empty() { return "" }
+    let parts: Vec<str> = [k.kind.clone(), k.mode.clone(), k.collection.clone(), k.id.clone(), origin]
+    "netsrc.v1:${std.enc.hex_32(std.crypto.sha256(std.json.encode(parts)))}"
+}
+
+priv fn netsrc_cred_gen(ns: NetSrcState, account: str) -> u64 {
+    if account.is_empty() { return 0 }
+    for pair in ns.cred_gens {
+        if pair.0 == account { return pair.1 }
+    }
+    0
+}
+
+priv fn netsrc_bump_cred(mut ns: NetSrcState, account: str) {
+    if account.is_empty() { return }
+    ns.cred_rev += 1
+    for i in 0..ns.cred_gens.len() {
+        if ns.cred_gens[i].0 == account {
+            ns.cred_gens[i] = (account.clone(), ns.cred_rev)
+            return
+        }
+    }
+    if ns.cred_gens.len() >= 128 { let _ = ns.cred_gens.swap_remove(0) ?? ("", 0u64) }
+    ns.cred_gens.push((account.clone(), ns.cred_rev))
+}
+
+priv fn netsrc_spec_of(collection: str, row: std.json.Value, ns: NetSrcState) -> NetSrcSpec {
+    let kind = isocast.proto.text(row, "kind", "")
+    let id = isocast.proto.text(row, "id", "")
+    let mode = isocast.proto.netsrc_mode(row)
+    let url = isocast.proto.text(row, "url", "")
+    let bind = isocast.proto.text(row, "bind", "127.0.0.1")
+    let port_raw = isocast.proto.get(row, "port").as_u64() ?? 1935u64
+    let port = if port_raw >= 1 && port_raw <= 65535 { port_raw.to_u16() } else { 1935u16 }
+    let app = isocast.proto.text(row, "app", "live")
+    let allow_md5 = isocast.proto.flag(row, "allow_md5", true)
+    let stale_raw = isocast.proto.get(row, "stale_ms").as_u64() ?? isocast.proto.NETSRC_DEFAULT_STALE_MS
+    let stale_ms = std.num.clamp(stale_raw, 250u64, 60000u64)
+    let account = netsrc_account_for(NetSrcAccountKey { collection: collection.clone(), id: id.clone(), kind: kind.clone(), mode: mode.clone(), url: url.clone() })
+    let cred_gen = netsrc_cred_gen(ns, account)
+    NetSrcSpec { collection: collection.clone(), id, kind, mode, url, bind, port, app, allow_md5, stale_ms, account, cred_gen }
+}
+
+priv fn netsrc_spec_sig(sp: NetSrcSpec) -> str {
+    let fields: Vec<str> = [
+        sp.collection.clone(), sp.id.clone(), sp.kind.clone(), sp.mode.clone(),
+        sp.url.clone(), sp.bind.clone(), "${sp.port}", sp.app.clone(),
+        "${sp.allow_md5}", sp.account.clone(), "${sp.cred_gen}",
+    ]
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(fields)))
+}
+
+priv fn netsrc_enabled_specs(collection: str, setup: isocast.proto.Setup, ns: NetSrcState) -> [NetSrcSpec; 4] {
+    let out = [NetSrcSpec {}, NetSrcSpec {}, NetSrcSpec {}, NetSrcSpec {}]
+    let k = 0u64
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if !isocast.proto.flag(row, "enabled", true) { continue }
+        if !is_netsrc_kind(isocast.proto.text(row, "kind", "")) { continue }
+        if k >= NETSRC_SLOTS { break }
+        out[k] = netsrc_spec_of(collection, row, ns)
+        k += 1
+    }
+    out
+}
+
+priv fn netsrc_stream(setup: isocast.proto.Setup, id: str) -> u32 {
+    let k = 0u32
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if !isocast.proto.flag(row, "enabled", true) { continue }
+        if !is_netsrc_kind(isocast.proto.text(row, "kind", "")) { continue }
+        if k >= 4 { break }
+        if isocast.proto.text(row, "id", "") == id { return NETSRC_BASE + k }
+        k += 1
+    }
+    0
+}
+
+priv fn netsrc_audio_slot(setup: isocast.proto.Setup, id: str) -> u32 {
+    let st = netsrc_stream(setup, id)
+    if st >= NETSRC_BASE && st < NETSRC_BASE + 4 { 32u32 + st } else { EXT_NONE }
+}
+
+priv fn netsrc_prepare_ingress(mut wanted: Vec<IngressPicture>, setup: isocast.proto.Setup, cfg: Settings) fails { Fault } {
+    let k = 0u32
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        let kind = isocast.proto.text(row, "kind", "")
+        if !is_netsrc_kind(kind) || !isocast.proto.flag(row, "enabled", true) { continue }
+        if !(cfg.os is "macos" | "linux" | "windows") {
+            fail fault("sources.kind: RTMP/RTSP decoding unavailable on this platform")
+        }
+        if k >= 4 { fail fault("sources: at most 4 enabled rtmp/rtsp network sources") }
+        let id = isocast.proto.text(row, "id", "")
+        wanted.push(IngressPicture { id, stream: NETSRC_BASE + k })
+        k += 1
+    }
+}
+
+priv fn netsrc_snap_slots(mut rows: Vec<IngressPicture>, full_setup: isocast.proto.Setup) {
+    for v in mut rows {
+        if v.stream >= NETSRC_BASE {
+            let real = netsrc_stream(full_setup, v.id)
+            if real >= NETSRC_BASE { v.stream = real }
+        }
+    }
+}
+
+priv fn netsrc_snap_wants(s: Server, id: str) -> bool {
+    if id.is_empty() || s.ctl.cover.on { return false }
+    for j in s.snap_queue {
+        if snapshot_refs(s.ctl.setup, j.request, s.demand).contains(id) { return true }
+    }
+    false
+}
+
+priv fn netsrc_clear_warmup(mut sl: NetSrcSlot) {
+    sl.warmup.clear()
+    sl.warmup_bytes = 0
+    sl.warmup_until_ms = 0
+    sl.warmup_done = false
+}
+
+priv fn netsrc_discard_slot(mut sl: NetSrcSlot) {
+    netsrc_clear_warmup(mut sl)
+    for p in mut sl.pending { rtmp_discard(mut p.conn) }
+    if sl.rtmp.take() is .Some(c) {
+        rtmp_discard(mut c)
+        sl.rtmp = .Some(move c)
+    }
+    if sl.rtsp.take() is .Some(c) {
+        rtsp_discard(mut c)
+        sl.rtsp = .Some(move c)
+    }
+    sl.rate_cur = 0
+    sl.rate_prev = 0
+    sl.rate_bucket_ms = 0
+    sl.decoded_cache = 0
+}
+
+// Run on the reactor before any further input is consumed. Each Cover edge,
+// setup edit or credential rotation retires the slot's receive token and
+// immediately disarms the native decoder.
+priv fn netsrc_fence(mut s: Server) needs { Host } {
+    let edge = s.netsrc.epoch != s.demand.epoch
+    if !edge && s.netsrc.version == s.demand.version && s.netsrc.cred_seen == s.netsrc.cred_rev { return }
+    let specs = netsrc_enabled_specs(s.book.collection, s.ctl.setup, s.netsrc)
+    let next = [NetSrcBinding {}, NetSrcBinding {}, NetSrcBinding {}, NetSrcBinding {}]
+    for i in 0u64..NETSRC_SLOTS {
+        if !specs[i].id.is_empty() {
+            next[i] = NetSrcBinding { source_id: specs[i].id.clone(), sig: netsrc_spec_sig(specs[i]) }
+        }
+        next[i].generation = s.netsrc.bindings[i].generation
+        if next[i] != s.netsrc.bindings[i] { next[i].generation += 1 }
+        if !edge && next[i] == s.netsrc.bindings[i] {
+            // Update non-connection threshold (stale_ms) in place without resetting.
+            if !specs[i].id.is_empty() { s.netsrc.slots[i].spec.stale_ms = specs[i].stale_ms }
+            continue
+        }
+        s.demand.netsrc_receive[i] += 1
+        if edge && s.netsrc.slots[i].active { s.netsrc.slots[i].cut_pending = true }
+        netsrc_discard_slot(mut s.netsrc.slots[i])
+        if !next[i].source_id.is_empty() || !s.netsrc.bindings[i].source_id.is_empty() {
+            let _ = Host.decode(5, NETSRC_BASE + i.to_u32(), 0, [], s.demand.netsrc_receive[i])
+        }
+    }
+    s.netsrc.bindings = next
+    s.netsrc.epoch = s.demand.epoch
+    s.netsrc.version = s.demand.version
+    s.netsrc.cred_seen = s.netsrc.cred_rev
+}
+
+priv fn netsrc_remove_tls(mut ns: NetSrcState, mut tls: Vec<tlsx.Conn>, slot: u64) needs { tlsx.Tls } {
+    if slot == std.u64.MAX || slot >= tls.len() { return }
+    let .Ok(last) = try tls.pop_linear() else { return }
+    if slot == tls.len() {
+        tlsx.Tls.close(move last)
+        return
+    }
+    let old = std.mem.replace(mut tls[slot], move last)
+    tlsx.Tls.close(move old)
+    let moved_from = tls.len()
+    for i in 0u64..NETSRC_SLOTS {
+        if ns.slots[i].tls_slot == moved_from { ns.slots[i].tls_slot = slot }
+    }
+}
+
+priv fn netsrc_close_conn(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
+    needs { reactor.Reactor, tlsx.Tls } {
+    let tslot = ns.slots[i].tls_slot
+    ns.slots[i].tls_slot = std.u64.MAX
+    ns.slots[i].tls_ready = false
+    if tslot != std.u64.MAX { netsrc_remove_tls(mut ns, mut tls, tslot) }
+    if ns.slots[i].fd != 0 {
+        reactor.Reactor.close_handle(mut io, ns.slots[i].fd) ?? ()
+        ns.slots[i].fd = 0
+    }
+    ns.slots[i].tcp_connected = false
+    ns.slots[i].readable = false
+    ns.slots[i].closed = false
+    ns_out_wipe(mut ns.slots[i].wire_out)
+    ns.slots[i].dns_serial = 0
+    ns.slots[i].dns_host = ""
+    ns.slots[i].rtmp_started = false
+    ns.slots[i].rtsp_started = false
+    if ns.slots[i].rtmp.take() is .Some(c) { rtmp_wipe(mut c) }
+    if ns.slots[i].rtsp.take() is .Some(c) { rtsp_wipe(mut c) }
+    netsrc_clear_warmup(mut ns.slots[i])
+    ns.slots[i].rate_cur = 0
+    ns.slots[i].rate_prev = 0
+    ns.slots[i].rate_bucket_ms = 0
+    ns.slots[i].started_ms = 0
+    ns.slots[i].connected_ms = 0
+    ns.slots[i].last_rx_ms = 0
+    ns.slots[i].last_media_ms = 0
+}
+
+priv fn netsrc_close_slot(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
+    needs { reactor.Reactor, tlsx.Tls } {
+    netsrc_close_conn(mut ns, i, mut io, mut tls)
+    for p in mut ns.slots[i].pending {
+        rtmp_wipe(mut p.conn)
+        if p.fd != 0 { reactor.Reactor.close_handle(mut io, p.fd) ?? () }
+    }
+    ns.slots[i].pending.clear()
+    if ns.slots[i].listener_fd != 0 {
+        reactor.Reactor.close_handle(mut io, ns.slots[i].listener_fd) ?? ()
+        ns.slots[i].listener_fd = 0
+    }
+    ns.slots[i].cred.wipe()
+    ns.slots[i] = NetSrcSlot {}
+}
+
+priv fn netsrc_close_all(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>)
+    needs { reactor.Reactor, tlsx.Tls, Host } {
+    s.netsrc.engine_active = false
+    for i in 0u64..NETSRC_SLOTS {
+        if s.netsrc.slots[i].active || s.netsrc.slots[i].fd != 0 || s.netsrc.slots[i].listener_fd != 0 {
+            if !s.netsrc.slots[i].spec.id.is_empty() {
+                ingest_remove_link(mut s.ingest_x, s.netsrc.slots[i].spec.id)
+            }
+            let _ = Host.decode(0, NETSRC_BASE + i.to_u32(), 0, [], 0)
+            netsrc_close_slot(mut s.netsrc, i, mut io, mut tls)
+        }
+    }
+}
+
+priv fn netsrc_schedule_retry(mut sl: NetSrcSlot, now_ms: u64, err: str) needs { Host } {
+    let jitter_b = [0u8; 2]
+    Host.random(mut jitter_b)
+    let jitter = (std.bytes.load_u16_be(jitter_b, 0).to_u64()) % 251
+    let delay = std.num.clamp(sl.backoff_ms, NETSRC_BACKOFF_MIN_MS, NETSRC_BACKOFF_MAX_MS)
+    sl.retry_at_ms = now_ms.saturating_add(delay + jitter)
+    sl.backoff_ms = std.num.min(delay * 2, NETSRC_BACKOFF_MAX_MS)
+    sl.state = "reconnecting"
+    sl.error = err.clone()
+    if sl.ever_live { sl.reconnects += 1 }
+}
+
+priv fn netsrc_fail_conn(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, now_ms: u64, err: str)
+    needs { reactor.Reactor, tlsx.Tls, Host } {
+    let was_listen = ns.slots[i].spec.kind == "rtmp" && ns.slots[i].spec.mode == "listen"
+    let was_live = ns.slots[i].state == "connected"
+    let healthy = was_live && ns.slots[i].connected_ms != 0 &&
+        now_ms.saturating_sub(ns.slots[i].connected_ms) >= NETSRC_HEALTHY_MS &&
+        ns.slots[i].last_media_ms != 0
+    netsrc_close_conn(mut ns, i, mut io, mut tls)
+    let _ = Host.decode(0, NETSRC_BASE + i.to_u32(), 0, [], 0)
+    if healthy { ns.slots[i].backoff_ms = NETSRC_BACKOFF_MIN_MS }
+    if was_listen && ns.slots[i].listener_fd != 0 {
+        if was_live { ns.slots[i].reconnects += 1 }
+        ns.slots[i].state = "listening"
+        ns.slots[i].error = err.clone()
+        return
+    }
+    if was_listen { ns.slots[i].relisten_at_ms = 0 }
+    netsrc_schedule_retry(mut ns.slots[i], now_ms, err)
+}
+
+priv fn netsrc_record_bytes(mut sl: NetSrcSlot, n: u64, now_ms: u64) {
+    if n == 0 { return }
+    sl.bytes = sl.bytes.saturating_add(n)
+    if sl.rate_bucket_ms == 0 {
+        sl.rate_bucket_ms = now_ms
+        sl.rate_cur = n
+        sl.rate_prev = 0
+        return
+    }
+    let elapsed = now_ms.saturating_sub(sl.rate_bucket_ms)
+    if elapsed >= 2000 {
+        sl.rate_prev = 0
+        sl.rate_cur = n
+        sl.rate_bucket_ms = now_ms
+    } else if elapsed >= 1000 {
+        sl.rate_prev = sl.rate_cur
+        sl.rate_cur = n
+        sl.rate_bucket_ms = now_ms
+    } else {
+        sl.rate_cur = sl.rate_cur.saturating_add(n)
+    }
+}
+
+priv fn netsrc_bitrate_kbps(sl: NetSrcSlot, now_ms: u64, covered: bool) -> f64 {
+    if covered || sl.state != "connected" || sl.rate_bucket_ms == 0 { return 0.0 }
+    let elapsed = now_ms.saturating_sub(sl.rate_bucket_ms)
+    if elapsed >= 2500 { return 0.0 }
+    if sl.rate_prev > 0 && elapsed < 2000 {
+        let total = sl.rate_prev.saturating_add(sl.rate_cur)
+        let span = 1000u64 + elapsed
+        return total.to_f64() * 8.0 / span.to_f64()
+    }
+    let span = std.num.max(250u64, elapsed)
+    sl.rate_cur.to_f64() * 8.0 / span.to_f64()
+}
+
+priv fn netsrc_flush_warmup(mut sl: NetSrcSlot, stream: u32, epoch: u64, now_ms: u64, covered: bool) needs { Host } {
+    if sl.warmup.is_empty() { return }
+    if covered || (sl.warmup_until_ms != 0 && now_ms >= sl.warmup_until_ms) {
+        netsrc_clear_warmup(mut sl)
+        sl.warmup_done = true
+        return
+    }
+    let sent = 0u64
+    while sent < sl.warmup.len() {
+        let u = sl.warmup[sent]
+        if Host.decode(u.codec, stream, u.pts_90k, u.data, epoch) == 0 { break }
+        sent += 1
+    }
+    if sent == 0 { return }
+    if sent == sl.warmup.len() {
+        netsrc_clear_warmup(mut sl)
+        sl.warmup_done = true
+        return
+    }
+    let rest: Vec<NetSrcUnit> = []
+    let bytes = 0u64
+    for k in sent..sl.warmup.len() {
+        bytes += sl.warmup[k].data.len()
+        rest.push(sl.warmup[k].clone())
+    }
+    sl.warmup = move rest
+    sl.warmup_bytes = bytes
+}
+
+priv fn netsrc_submit_units(mut sl: NetSrcSlot, stream: u32, epoch: u64, units: Vec<NetSrcUnit>, media_bytes: u64, now_ms: u64, covered: bool)
+    needs { Host } {
+    if covered { return }
+    if media_bytes > 0 {
+        netsrc_record_bytes(mut sl, media_bytes, now_ms)
+        sl.last_media_ms = now_ms
+    }
+    netsrc_flush_warmup(mut sl, stream, epoch, now_ms, false)
+    for u in units {
+        let is_audio = u.codec == 3 || u.codec == 11
+        if u.codec == 1 { sl.video_units += 1; sl.video_codec = "h264" }
+        else if u.codec == 2 { sl.video_units += 1; sl.video_codec = "hevc" }
+        else if is_audio {
+            sl.audio_units += 1
+            sl.audio_codec = if !u.audio_label.is_empty() { u.audio_label.clone() } else { "aac" }
+        }
+        if !sl.warmup.is_empty() && !is_audio {
+            if sl.warmup.len() < NETSRC_WARMUP_MAX_ITEMS && sl.warmup_bytes + u.data.len() <= NETSRC_WARMUP_MAX_BYTES {
+                sl.warmup_bytes += u.data.len()
+                sl.warmup.push(u.clone())
+            } else {
+                netsrc_clear_warmup(mut sl)
+                sl.warmup_done = true
+            }
+            continue
+        }
+        let ok = Host.decode(u.codec, stream, u.pts_90k, u.data, epoch)
+        if ok != 0 {
+            if !is_audio { sl.warmup_done = true }
+        } else if !is_audio && !sl.warmup_done && u.key && u.data.len() <= NETSRC_WARMUP_MAX_BYTES {
+            // Hold the opening keyframe briefly while the media worker arms the decoder.
+            sl.warmup_until_ms = now_ms.saturating_add(NETSRC_WARMUP_MS)
+            sl.warmup_bytes = u.data.len()
+            sl.warmup.push(u.clone())
+        }
+    }
+}
+
+priv fn netsrc_write_outbox(mut io: reactor.Loop, fd: u64, mut out: NetSrcOutbox) -> Result<bool, str>
+    needs { reactor.Reactor } {
+    while !ns_out_empty(out) {
+        let .Ok(st) = try reactor.Reactor.write(mut io, fd, ns_out_peek(out)) else {
+            return .Err("socket write failed")
+        }
+        match st {
+            .Bytes(n) => {
+                if n == 0 { return .Ok(false) }
+                ns_out_advance(mut out, n)
+            },
+            .WouldBlock => return .Ok(false),
+            .Eof => return .Err("peer closed connection"),
+        }
+    }
+    .Ok(true)
+}
+
+priv fn netsrc_cnonce() -> str needs { Host } {
+    let raw = [0u8; 16]
+    Host.random(mut raw)
+    std.enc.hex_str(raw)
+}
+
+priv fn netsrc_load_cred(s: Server, mut sl: NetSrcSlot) needs { std.sys.Fs, secrets.Secrets } {
+    sl.cred.wipe()
+    sl.has_cred = false
+    sl.cred_loaded = true
+    if sl.spec.account.is_empty() { return }
+    if saved_secret(s, sl.spec.account) is .Some(sec) {
+        if !sec.expose().is_empty() {
+            sl.has_cred = true
+            sl.cred = move sec
+        } else {
+            sec.wipe()
+        }
+    }
+}
+
+priv fn netsrc_begin_tcp(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>,
+    ip_str: str, host: str, port: u16, secure: bool, now_ms: u64)
+    needs { reactor.Reactor, tlsx.Tls, std.sys.Env, std.sys.Fs, std.sys.TlsRoots, Host } {
+    let opts = reactor.SocketOptions { tcp_nodelay: true, recv_buf: 262144, send_buf: 65536 }
+    let .Ok(fd) = try reactor.Reactor.connect_tcp(mut io, ip_str, port, opts) else {
+        netsrc_schedule_retry(mut ns.slots[i], now_ms, "cannot connect to host")
+        return
+    }
+    let tslot = std.u64.MAX
+    if secure {
+        let .Ok(cfg) = try client_tls(host) else {
+            reactor.Reactor.close_handle(mut io, fd) ?? ()
+            netsrc_schedule_retry(mut ns.slots[i], now_ms, "TLS configuration failed")
+            return
+        }
+        defer tlsx.ClientConfig.wipe(move cfg)
+        let .Ok(conn) = try tlsx.Tls.open_client(cfg) else {
+            reactor.Reactor.close_handle(mut io, fd) ?? ()
+            netsrc_schedule_retry(mut ns.slots[i], now_ms, "TLS initialization failed")
+            return
+        }
+        tls.push_linear(move conn)
+        tslot = tls.len() - 1
+    }
+    ns.slots[i].fd = fd
+    ns.slots[i].tcp_connected = false
+    ns.slots[i].readable = false
+    ns.slots[i].closed = false
+    ns.slots[i].tls_slot = tslot
+    ns.slots[i].tls_ready = !secure
+    ns.slots[i].started_ms = now_ms
+    ns.slots[i].last_rx_ms = now_ms
+    ns.slots[i].state = "connecting"
+    ns.slots[i].error = ""
+}
+
+priv fn netsrc_start_slot(mut s: Server, i: u64, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>,
+    dns: NetSrcDnsBus, now_ms: u64)
+    needs { reactor.Reactor, tlsx.Tls, secrets.Secrets, std.sys.Env, std.sys.Fs, std.sys.TlsRoots, Host } {
+    if !s.netsrc.slots[i].cred_loaded {
+        let sl = std.mem.replace(mut s.netsrc.slots[i], NetSrcSlot {})
+        netsrc_load_cred(s, mut sl)
+        if sl.has_cred {
+            netsrc_pin_secret(mut s.pins, sl.spec.account, sl.spec.kind, sl.cred.expose())
+        }
+        netsrc_pin_inline_url(mut s.pins, sl.spec.account, sl.spec.kind, sl.spec.url)
+        s.netsrc.slots[i] = move sl
+    }
+    let sp = s.netsrc.slots[i].spec.clone()
+    if sp.kind == "rtmp" && sp.mode == "listen" {
+        if !s.netsrc.slots[i].has_cred {
+            s.netsrc.slots[i].state = "waiting_for_key"
+            s.netsrc.slots[i].error = "stream key required; call source_credential_set"
+            return
+        }
+        match try reactor.Reactor.listen_tcp(mut io, sp.bind, sp.port) {
+            .Ok(fd) => {
+                s.netsrc.slots[i].listener_fd = fd
+                s.netsrc.slots[i].state = "listening"
+                s.netsrc.slots[i].error = ""
+                s.netsrc.slots[i].backoff_ms = NETSRC_BACKOFF_MIN_MS
+            },
+            .Err(e) => {
+                let msg = if e is .InUse { "cannot listen on port ${sp.port} (address in use)" }
+                    else { "cannot listen on ${sp.bind}:${sp.port}" }
+                netsrc_schedule_retry(mut s.netsrc.slots[i], now_ms, msg)
+            },
+        }
+        return
+    }
+    let host = ""
+    let port = 0u16
+    let secure = false
+    if sp.kind == "rtmp" {
+        let .Some((ep, play)) = netsrc_rtmp_split_url(sp.url) else {
+            netsrc_schedule_retry(mut s.netsrc.slots[i], now_ms, "invalid RTMP URL")
+            return
+        }
+        if play.is_empty() && !s.netsrc.slots[i].has_cred {
+            s.netsrc.slots[i].state = "waiting_for_key"
+            s.netsrc.slots[i].error = "stream key required; set it with source_credential_set or include it in url"
+            return
+        }
+        host = ep.host.clone()
+        port = ep.port
+        secure = ep.secure
+    } else {
+        let .Ok(u) = try rtsp.parse_url(sp.url) else {
+            netsrc_schedule_retry(mut s.netsrc.slots[i], now_ms, "invalid RTSP URL")
+            return
+        }
+        host = u.host.clone()
+        port = u.port
+        secure = u.secure
+    }
+    if host == "localhost" {
+        netsrc_begin_tcp(mut s.netsrc, i, mut io, mut tls, "127.0.0.1", host, port, secure, now_ms)
+        return
+    }
+    if (try std.sys.IpAddr.parse(host)) is .Ok(ip) {
+        if !isocast.proto.netsrc_ip_dialable(ip) {
+            netsrc_schedule_retry(mut s.netsrc.slots[i], now_ms, "target IP is not a dialable unicast address")
+            return
+        }
+        netsrc_begin_tcp(mut s.netsrc, i, mut io, mut tls, host, host, port, secure, now_ms)
+        return
+    }
+    s.netsrc.dns_seq += 1
+    let serial = s.netsrc.dns_seq
+    if dns.jobs.try_send((serial, host.clone())).is_err() {
+        netsrc_schedule_retry(mut s.netsrc.slots[i], now_ms, "DNS resolver busy")
+        return
+    }
+    s.netsrc.slots[i].dns_serial = serial
+    s.netsrc.slots[i].dns_host = host
+    s.netsrc.slots[i].dns_port = port
+    s.netsrc.slots[i].dns_secure = secure
+    s.netsrc.slots[i].started_ms = now_ms
+    s.netsrc.slots[i].state = "connecting"
+    s.netsrc.slots[i].error = ""
+}
+
+priv fn netsrc_init_pull_proto(mut sl: NetSrcSlot, allow_hevc: bool, now_ms: u64) -> str needs { Host } {
+    if sl.spec.kind == "rtmp" {
+        if sl.rtmp_started { return "" }
+        let .Some((ep, _)) = netsrc_rtmp_split_url(sl.spec.url) else { return "invalid RTMP URL" }
+        let rnd = [0u8; 1528]
+        Host.random(mut rnd)
+        let .Some(c) = rtmp_client_new(ep, allow_hevc, now_ms, rnd) else { return "RTMP init failed" }
+        sl.rtmp = .Some(move c)
+        sl.rtmp_started = true
+        return ""
+    }
+    if sl.rtsp_started { return "" }
+    let c = match rtsp_conn_new(sl.spec.url, sl.spec.allow_md5) {
+        .Ok(v) => v,
+        .Err(e) => return e,
+    }
+    let err = rtsp_send_next(mut c, sl.cred.expose(), netsrc_cnonce(), now_ms)
+    if !err.is_empty() { rtsp_wipe(mut c); return err }
+    sl.rtsp = .Some(move c)
+    sl.rtsp_started = true
+    ""
+}
+
+priv fn netsrc_pump_pending(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, now_ms: u64,
+    epoch: u64, covered: bool) needs { reactor.Reactor, Host } {
+    if ns.slots[i].pending.is_empty() { return }
+    let list = std.mem.replace(mut ns.slots[i].pending, [])
+    let keep: Vec<NetSrcPending> = []
+    let buf = [0u8; 16384]
+    let stream = NETSRC_BASE + i.to_u32()
+    for p_in in list {
+        let p = p_in.clone()
+        if p.closed || now_ms >= p.deadline_ms {
+            rtmp_wipe(mut p.conn)
+            reactor.Reactor.close_handle(mut io, p.fd) ?? ()
+            continue
+        }
+        let drop_it = false
+        let promoted = false
+        if p.readable && p.conn.phase != .Closing {
+            p.readable = false
+            let pbudget = NetSrcBudget {}
+            for step in 0..4u64 {
+                let st = match try reactor.Reactor.read(mut io, p.fd, mut buf) {
+                    .Ok(v) => v,
+                    .Err(_) => { drop_it = true; break },
+                }
+                if st is .Eof { drop_it = true; break }
+                let .Bytes(n) = st else { break }
+                let rnd = [0u8; 1528]
+                if p.conn.phase == .ServerC0C1 { Host.random(mut rnd) }
+                let allow_pub = ns.slots[i].fd == 0
+                let res = rtmp_feed(mut p.conn, buf[0..n], now_ms, rnd, ns.slots[i].cred.expose(), allow_pub, covered, mut pbudget)
+                std.mem.volatile_zero(mut buf[0..n])
+                if res.rejected {
+                    ns.slots[i].rejected += 1
+                    p.deadline_ms = std.num.min(p.deadline_ms, now_ms.saturating_add(NETSRC_REJECT_DRAIN_MS))
+                }
+                if !res.err.is_empty() || res.ended { drop_it = true; break }
+                if res.became_live {
+                    let _ = Host.decode(0, stream, 0, [], 0)
+                    ns.slots[i].fd = p.fd
+                    ns.slots[i].tcp_connected = true
+                    ns.slots[i].tls_ready = true
+                    ns.slots[i].readable = step == 3
+                    ns.slots[i].closed = false
+                    ns.slots[i].rtmp_started = true
+                    ns.slots[i].state = "connected"
+                    ns.slots[i].error = ""
+                    ns.slots[i].connected_ms = now_ms
+                    ns.slots[i].last_rx_ms = now_ms
+                    ns.slots[i].last_media_ms = 0
+                    ns.slots[i].ever_live = true
+                    netsrc_clear_warmup(mut ns.slots[i])
+                    ns.slots[i].rtmp = .Some(p.conn.clone())
+                    if !res.units.is_empty() || res.media_bytes > 0 {
+                        netsrc_submit_units(mut ns.slots[i], stream, epoch, res.units, res.media_bytes, now_ms, covered)
+                    }
+                    promoted = true
+                    break
+                }
+                if p.conn.phase == .Closing { break }
+                if step == 3 { p.readable = true }
+            }
+        }
+        if promoted {
+            rtmp_wipe(mut p.conn)
+            continue
+        }
+        if !drop_it {
+            match netsrc_write_outbox(mut io, p.fd, mut p.conn.out) {
+                .Ok(done) => {
+                    if p.conn.phase == .Closing && done { drop_it = true }
+                },
+                .Err(_) => { drop_it = true },
+            }
+        }
+        if drop_it {
+            rtmp_wipe(mut p.conn)
+            reactor.Reactor.close_handle(mut io, p.fd) ?? ()
+            continue
+        }
+        let interest = if p.conn.phase == .Closing { reactor.Interest.Write }
+            else if !ns_out_empty(p.conn.out) { reactor.Interest.ReadWrite }
+            else { reactor.Interest.Read }
+        if (try reactor.Reactor.set_interest(mut io, p.fd, interest)).is_err() {
+            rtmp_wipe(mut p.conn)
+            reactor.Reactor.close_handle(mut io, p.fd) ?? ()
+            continue
+        }
+        keep.push(move p)
+    }
+    for p_old in mut list { rtmp_wipe(mut p_old.conn) }
+    ns.slots[i].pending = move keep
+}
+
+priv fn netsrc_feed_plain(mut sl: NetSrcSlot, stream: u32, epoch: u64, data: [u8], now_ms: u64, covered: bool,
+    mut budget: NetSrcBudget) -> str
+    needs { Host } {
+    if sl.spec.kind == "rtmp" {
+        let .Some(c) = sl.rtmp.take() else { return "RTMP session missing" }
+        let play_tmp = ""
+        let is_pull = sl.spec.mode == "pull"
+        if is_pull {
+            if netsrc_rtmp_split_url(sl.spec.url) is .Some((_, p)) { play_tmp = p }
+        }
+        defer std.text.zeroize(mut play_tmp)
+        let secret: [u8] = if is_pull && !play_tmp.is_empty() { play_tmp } else { sl.cred.expose() }
+        let res = rtmp_feed(mut c, data, now_ms, [], secret, false, covered, mut budget)
+        sl.rtmp = .Some(move c)
+        if res.became_live {
+            sl.state = "connected"
+            sl.error = ""
+            sl.connected_ms = now_ms
+            sl.last_media_ms = 0
+            sl.ever_live = true
+        }
+        if !res.units.is_empty() || res.media_bytes > 0 {
+            netsrc_submit_units(mut sl, stream, epoch, res.units, res.media_bytes, now_ms, covered)
+        }
+        if !res.err.is_empty() { return res.err }
+        if res.ended { return if is_pull { "RTMP stream ended" } else { "" } }
+        return ""
+    }
+    let .Some(c) = sl.rtsp.take() else { return "RTSP session missing" }
+    let res = rtsp_feed(mut c, data, now_ms, sl.cred.expose(), netsrc_cnonce(), covered, mut budget)
+    sl.rtsp = .Some(move c)
+    if res.became_live {
+        sl.state = "connected"
+        sl.error = ""
+        sl.connected_ms = now_ms
+        sl.last_media_ms = 0
+        sl.ever_live = true
+    }
+    if !res.units.is_empty() || res.media_bytes > 0 {
+        netsrc_submit_units(mut sl, stream, epoch, res.units, res.media_bytes, now_ms, covered)
+    }
+    res.err
+}
+
+priv fn netsrc_pump_conn(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>,
+    allow_hevc: bool, now_ms: u64, epoch: u64, covered: bool)
+    needs { reactor.Reactor, tlsx.Tls, Host } {
+    let fd = ns.slots[i].fd
+    if fd == 0 { return }
+    let is_listen = ns.slots[i].spec.kind == "rtmp" && ns.slots[i].spec.mode == "listen"
+    if ns.slots[i].closed {
+        netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, if is_listen { "" } else { "connection closed" })
+        return
+    }
+    if !is_listen && ns.slots[i].state == "connecting" &&
+        ns.slots[i].started_ms != 0 && now_ms.saturating_sub(ns.slots[i].started_ms) >= NETSRC_CONNECT_TIMEOUT_MS {
+        netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "connection timed out")
+        return
+    }
+    if !ns.slots[i].tcp_connected { return }
+    let idle_limit = std.num.max(NETSRC_IDLE_TIMEOUT_MS, ns.slots[i].spec.stale_ms.saturating_mul(2))
+    if ns.slots[i].state == "connected" &&
+        ns.slots[i].last_rx_ms != 0 && now_ms.saturating_sub(ns.slots[i].last_rx_ms) >= idle_limit {
+        netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "stream timed out (no data)")
+        return
+    }
+    let stream = NETSRC_BASE + i.to_u32()
+    netsrc_flush_warmup(mut ns.slots[i], stream, epoch, now_ms, covered)
+    if ns.slots[i].tls_ready && !is_listen {
+        let init_err = netsrc_init_pull_proto(mut ns.slots[i], allow_hevc, now_ms)
+        if !init_err.is_empty() {
+            netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, init_err)
+            return
+        }
+    }
+    let tslot = ns.slots[i].tls_slot
+    let buf = [0u8; 16384]
+    let more_read = false
+    let budget = NetSrcBudget {}
+    for step in 0..NETSRC_READ_STEPS {
+        let st = match try reactor.Reactor.read(mut io, fd, mut buf) {
+            .Ok(v) => v,
+            .Err(_) => {
+                netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "socket read failed")
+                return
+            },
+        }
+        if st is .Eof {
+            netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, if is_listen { "" } else { "peer disconnected" })
+            return
+        }
+        let .Bytes(n) = st else { break }
+        ns.slots[i].last_rx_ms = now_ms
+        if tslot == std.u64.MAX {
+            let err = netsrc_feed_plain(mut ns.slots[i], stream, epoch, buf[0..n], now_ms, covered, mut budget)
+            let rtmp_closing = ns.slots[i].rtmp is .Some(rc) && rc.phase == .Closing
+            if !err.is_empty() || rtmp_closing {
+                netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, err)
+                return
+            }
+        } else {
+            if (try tlsx.Tls.feed_rx(mut tls[tslot], buf[0..n])).is_err() {
+                netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "TLS input error")
+                return
+            }
+        }
+        if step + 1 == NETSRC_READ_STEPS { more_read = true }
+    }
+    ns.slots[i].readable = more_read
+
+    if tslot != std.u64.MAX {
+        if !ns.slots[i].tls_ready {
+            match try tlsx.Tls.step(mut tls[tslot]) {
+                .Ok(.Ready) => {
+                    ns.slots[i].tls_ready = true
+                    let init_err = netsrc_init_pull_proto(mut ns.slots[i], allow_hevc, now_ms)
+                    if !init_err.is_empty() {
+                        netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, init_err)
+                        return
+                    }
+                },
+                .Ok(.Closed) => {
+                    netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "TLS peer closed")
+                    return
+                },
+                .Ok(_) => {},
+                .Err(_) => {
+                    netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "TLS handshake failed")
+                    return
+                },
+            }
+        }
+        if ns.slots[i].tls_ready {
+            for _ in 0..NETSRC_READ_STEPS {
+                let .Ok(n) = try tlsx.Tls.read(mut tls[tslot], mut buf) else {
+                    netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "TLS read failed")
+                    return
+                }
+                if n == 0 { break }
+                let err = netsrc_feed_plain(mut ns.slots[i], stream, epoch, buf[0..n], now_ms, covered, mut budget)
+                if !err.is_empty() {
+                    netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, err)
+                    return
+                }
+            }
+        }
+    }
+
+    // RTSP keepalive and request-timeout tick.
+    if ns.slots[i].rtsp.take() is .Some(rc) {
+        let err = rtsp_tick(mut rc, now_ms, ns.slots[i].cred.expose(), netsrc_cnonce())
+        ns.slots[i].rtsp = .Some(move rc)
+        if !err.is_empty() {
+            netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, err)
+            return
+        }
+    }
+
+    // Flush outgoing protocol bytes (plain or via TLS).
+    let want_write = false
+    if tslot == std.u64.MAX {
+        let wres: Result<bool, str> = if ns.slots[i].rtmp.take() is .Some(rc) {
+            let r = netsrc_write_outbox(mut io, fd, mut rc.out)
+            ns.slots[i].rtmp = .Some(move rc)
+            r
+        } else if ns.slots[i].rtsp.take() is .Some(rc) {
+            let r = netsrc_write_outbox(mut io, fd, mut rc.out)
+            ns.slots[i].rtsp = .Some(move rc)
+            r
+        } else { .Ok(true) }
+        match wres {
+            .Ok(done) => { want_write = !done },
+            .Err(e) => { netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, e); return },
+        }
+    } else {
+        if ns.slots[i].tls_ready {
+            if ns.slots[i].rtmp.take() is .Some(rc) {
+                while !ns_out_empty(rc.out) {
+                    let .Ok(n) = try tlsx.Tls.write(mut tls[tslot], ns_out_peek(rc.out)) else {
+                        ns.slots[i].rtmp = .Some(move rc)
+                        netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "TLS write failed")
+                        return
+                    }
+                    if n == 0 { break }
+                    ns_out_advance(mut rc.out, n)
+                }
+                if !ns_out_empty(rc.out) { want_write = true }
+                ns.slots[i].rtmp = .Some(move rc)
+            } else if ns.slots[i].rtsp.take() is .Some(rc) {
+                while !ns_out_empty(rc.out) {
+                    let .Ok(n) = try tlsx.Tls.write(mut tls[tslot], ns_out_peek(rc.out)) else {
+                        ns.slots[i].rtsp = .Some(move rc)
+                        netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "TLS write failed")
+                        return
+                    }
+                    if n == 0 { break }
+                    ns_out_advance(mut rc.out, n)
+                }
+                if !ns_out_empty(rc.out) { want_write = true }
+                ns.slots[i].rtsp = .Some(move rc)
+            }
+        }
+        for _ in 0..8 {
+            match netsrc_write_outbox(mut io, fd, mut ns.slots[i].wire_out) {
+                .Ok(done) => { if !done { want_write = true; break } },
+                .Err(e) => { netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, e); return },
+            }
+            let .Ok(n) = try tlsx.Tls.take_tx(mut tls[tslot], mut buf) else {
+                netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "TLS output error")
+                return
+            }
+            if n == 0 { break }
+            if !ns_out_push(mut ns.slots[i].wire_out, buf[0..n]) {
+                netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "TLS send buffer full")
+                return
+            }
+        }
+        if !ns_out_empty(ns.slots[i].wire_out) { want_write = true }
+    }
+
+    let interest = if want_write { reactor.Interest.ReadWrite } else { reactor.Interest.Read }
+    if (try reactor.Reactor.set_interest(mut io, fd, interest)).is_err() {
+        netsrc_fail_conn(mut ns, i, mut io, mut tls, now_ms, "socket poll error")
+        return
+    }
+    if ns.slots[i].state == "connected" && ns.slots[i].connected_ms != 0 &&
+        now_ms.saturating_sub(ns.slots[i].connected_ms) >= NETSRC_HEALTHY_MS &&
+        ns.slots[i].last_media_ms != 0 {
+        ns.slots[i].backoff_ms = NETSRC_BACKOFF_MIN_MS
+    }
+}
+
+// Enforce a Cover/Uncover privacy cut on transport state before any DNS
+// completion, pending connection, or new-epoch media read runs.
+// - RTMP listen: close all pending connections, close/re-open the listening
+//   socket to drop the kernel accept backlog, and drain all already-received
+//   bytes on a live publisher socket (discarding media) before tainting every
+//   in-progress message and partial chunk header. Disconnects fail-closed if
+//   the peer cannot be drained within NETSRC_DRAIN_MAX_BYTES.
+// - Pull sources (RTMP/RTMPS/RTSP/RTSPS): close and reconnect on Uncover so no
+//   unread socket byte or half-received TLS record can cross the boundary.
+priv fn netsrc_apply_cut(mut ns: NetSrcState, i: u64, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>,
+    os: str, run_ok: bool, now_ms: u64) needs { reactor.Reactor, tlsx.Tls, Host } {
+    ns.slots[i].cut_pending = false
+    if !ns.slots[i].active { return }
+    let is_listen = ns.slots[i].spec.kind == "rtmp" && ns.slots[i].spec.mode == "listen"
+    if !is_listen {
+        netsrc_close_conn(mut ns, i, mut io, mut tls)
+        let _ = Host.decode(0, NETSRC_BASE + i.to_u32(), 0, [], 0)
+        if ns.slots[i].state != "waiting_for_key" {
+            ns.slots[i].state = "idle"
+            ns.slots[i].retry_at_ms = 0
+            ns.slots[i].error = ""
+        }
+        return
+    }
+    for p in mut ns.slots[i].pending {
+        rtmp_wipe(mut p.conn)
+        if p.fd != 0 { reactor.Reactor.close_handle(mut io, p.fd) ?? () }
+    }
+    ns.slots[i].pending.clear()
+    let had_listener = ns.slots[i].listener_fd != 0 || ns.slots[i].relisten_at_ms != 0
+    if ns.slots[i].listener_fd != 0 {
+        reactor.Reactor.close_handle(mut io, ns.slots[i].listener_fd) ?? ()
+        ns.slots[i].listener_fd = 0
+    }
+    ns.slots[i].relisten_at_ms = 0
+
+    let fd = ns.slots[i].fd
+    if fd != 0 {
+        let buf = [0u8; 16384]
+        let drained = 0u64
+        let dbudget = NetSrcBudget { units_left: 0, bytes_left: 0, msgs_left: NETSRC_DRAIN_MAX_MSGS }
+        // Windows IOCP stages one 64 KiB overlapped receive and returns WouldBlock
+        // until the completion queue is pumped, so read() cannot prove the socket
+        // backlog is drained; retire the publisher and relisten there.
+        let drop_pub = os == "windows" || ns.slots[i].closed || !ns.slots[i].tcp_connected || ns.slots[i].tls_slot != std.u64.MAX
+        let drop_err = ""
+        while !drop_pub {
+            let st = match try reactor.Reactor.read(mut io, fd, mut buf) {
+                .Ok(v) => v,
+                .Err(_) => { drop_pub = true; drop_err = "socket read failed"; break },
+            }
+            if st is .WouldBlock { break }
+            if st is .Eof { drop_pub = true; break }
+            let .Bytes(n) = st else { break }
+            drained = drained.saturating_add(n)
+            ns.slots[i].last_rx_ms = now_ms
+            if ns.slots[i].rtmp.take() is .Some(c) {
+                let res = rtmp_feed(mut c, buf[0..n], now_ms, [], ns.slots[i].cred.expose(), false, true, mut dbudget)
+                let closing = c.phase == .Closing
+                ns.slots[i].rtmp = .Some(move c)
+                if !res.err.is_empty() || res.ended || closing {
+                    drop_pub = true
+                    drop_err = res.err
+                    break
+                }
+            } else {
+                drop_pub = true
+                break
+            }
+            if drained >= NETSRC_DRAIN_MAX_BYTES {
+                drop_pub = true
+                drop_err = "RTMP privacy drain limit exceeded"
+                break
+            }
+        }
+        if drop_pub {
+            netsrc_close_conn(mut ns, i, mut io, mut tls)
+            let _ = Host.decode(0, NETSRC_BASE + i.to_u32(), 0, [], 0)
+            ns.slots[i].reconnects += 1
+            ns.slots[i].state = "listening"
+            ns.slots[i].error = drop_err
+        } else {
+            ns.slots[i].readable = false
+            netsrc_discard_slot(mut ns.slots[i])
+        }
+    }
+
+    if run_ok && had_listener && ns.slots[i].has_cred {
+        let bind = ns.slots[i].spec.bind.clone()
+        let port = ns.slots[i].spec.port
+        match try reactor.Reactor.listen_tcp(mut io, bind, port) {
+            .Ok(lfd) => {
+                ns.slots[i].listener_fd = lfd
+                if ns.slots[i].fd == 0 { ns.slots[i].state = "listening" }
+            },
+            .Err(_) => {
+                // On Windows SO_EXCLUSIVEADDRUSE, an active publisher socket may
+                // hold the port until it closes; retry without dropping it.
+                if ns.slots[i].fd != 0 {
+                    ns.slots[i].relisten_at_ms = now_ms.saturating_add(NETSRC_BACKOFF_MIN_MS)
+                } else {
+                    netsrc_schedule_retry(mut ns.slots[i], now_ms, "cannot re-open RTMP listener on port $port")
+                }
+            },
+        }
+    }
+}
+
+priv fn netsrc_pump(mut s: Server, mut io: reactor.Loop, mut tls: Vec<tlsx.Conn>, dns: NetSrcDnsBus)
+    needs { reactor.Reactor, tlsx.Tls, secrets.Secrets, std.sys.Env, std.sys.Fs, std.sys.TlsRoots, Host } {
+    if !(s.cfg.os is "macos" | "linux" | "windows") { return }
+    let now_ms = netsrc_now_ms()
+    s.netsrc.last_now_ms = now_ms
+    let run_ok = s.demand.running && !s.reopen && !optimize_holding_media(s)
+    let snap_only = (s.demand.watching & SNAP_ONLY) != 0
+    s.netsrc.engine_active = run_ok
+    let allow_hevc = netsrc_allow_hevc(s.cfg.os)
+    let covered = s.demand.covered
+
+    // Apply any pending Cover/Uncover transport cuts before DNS or media reads.
+    for i in 0u64..NETSRC_SLOTS {
+        if s.netsrc.slots[i].cut_pending {
+            netsrc_apply_cut(mut s.netsrc, i, mut io, mut tls, s.cfg.os, run_ok, now_ms)
+        }
+    }
+
+    // Drain completed off-loop DNS lookups.
+    while dns.results.try_recv() is .Ok((serial, answer)) {
+        for i in 0u64..NETSRC_SLOTS {
+            if s.netsrc.slots[i].dns_serial != serial || serial == 0 { continue }
+            let host = s.netsrc.slots[i].dns_host.clone()
+            let port = s.netsrc.slots[i].dns_port
+            let secure = s.netsrc.slots[i].dns_secure
+            s.netsrc.slots[i].dns_serial = 0
+            s.netsrc.slots[i].dns_host = ""
+            if answer is .Some(ip_str) {
+                netsrc_begin_tcp(mut s.netsrc, i, mut io, mut tls, ip_str, host, port, secure, now_ms)
+            } else {
+                netsrc_schedule_retry(mut s.netsrc.slots[i], now_ms, "host lookup failed")
+            }
+        }
+    }
+
+    let specs = netsrc_enabled_specs(s.book.collection, s.ctl.setup, s.netsrc)
+    for i in 0u64..NETSRC_SLOTS {
+        let want = run_ok && !specs[i].id.is_empty() && (!snap_only || netsrc_snap_wants(s, specs[i].id))
+        let b = s.netsrc.bindings[i].clone()
+        if !want {
+            if s.netsrc.slots[i].active {
+                let old_id = s.netsrc.slots[i].spec.id.clone()
+                let _ = Host.decode(0, NETSRC_BASE + i.to_u32(), 0, [], 0)
+                netsrc_close_slot(mut s.netsrc, i, mut io, mut tls)
+                if !old_id.is_empty() { ingest_remove_link(mut s.ingest_x, old_id) }
+            }
+            continue
+        }
+        if !s.netsrc.slots[i].active || s.netsrc.slots[i].binding != b {
+            let old_id = s.netsrc.slots[i].spec.id.clone()
+            netsrc_close_slot(mut s.netsrc, i, mut io, mut tls)
+            if !old_id.is_empty() && old_id != specs[i].id { ingest_remove_link(mut s.ingest_x, old_id) }
+            s.netsrc.slots[i].active = true
+            s.netsrc.slots[i].binding = b
+            s.netsrc.slots[i].spec = specs[i].clone()
+            s.netsrc.slots[i].state = "idle"
+        }
+        if s.netsrc.slots[i].dns_serial != 0 {
+            if now_ms.saturating_sub(s.netsrc.slots[i].started_ms) >= NETSRC_CONNECT_TIMEOUT_MS {
+                s.netsrc.slots[i].dns_serial = 0
+                s.netsrc.slots[i].dns_host = ""
+                netsrc_schedule_retry(mut s.netsrc.slots[i], now_ms, "DNS lookup timed out")
+            }
+            continue
+        }
+        let is_listen = s.netsrc.slots[i].spec.kind == "rtmp" && s.netsrc.slots[i].spec.mode == "listen"
+        if is_listen && s.netsrc.slots[i].listener_fd == 0 && s.netsrc.slots[i].relisten_at_ms != 0 &&
+            now_ms >= s.netsrc.slots[i].relisten_at_ms && s.netsrc.slots[i].has_cred {
+            let bind = s.netsrc.slots[i].spec.bind.clone()
+            let port = s.netsrc.slots[i].spec.port
+            match try reactor.Reactor.listen_tcp(mut io, bind, port) {
+                .Ok(lfd) => {
+                    s.netsrc.slots[i].listener_fd = lfd
+                    s.netsrc.slots[i].relisten_at_ms = 0
+                },
+                .Err(_) => {
+                    s.netsrc.slots[i].relisten_at_ms = now_ms.saturating_add(NETSRC_BACKOFF_MIN_MS)
+                },
+            }
+        }
+        let st = s.netsrc.slots[i].state
+        if (is_listen || !covered) && (st == "idle" || (st == "reconnecting" && now_ms >= s.netsrc.slots[i].retry_at_ms)) {
+            s.netsrc.slots[i].retry_at_ms = 0
+            netsrc_start_slot(mut s, i, mut io, mut tls, dns, now_ms)
+        }
+        let epoch = s.demand.netsrc_receive[i]
+        if s.netsrc.slots[i].listener_fd != 0 {
+            netsrc_pump_pending(mut s.netsrc, i, mut io, now_ms, epoch, covered)
+        }
+        if s.netsrc.slots[i].fd != 0 {
+            netsrc_pump_conn(mut s.netsrc, i, mut io, mut tls, allow_hevc, now_ms, epoch, covered)
+        }
+        let stream = NETSRC_BASE + i.to_u32()
+        let decoded = if covered { 0u64 } else { Host.decode(6, stream, 0, [], 0) }
+        s.netsrc.slots[i].decoded_cache = decoded
+        if !snap_only && !covered {
+            let report = netsrc_health_report(s.netsrc.slots[i], stream, decoded, now_ms)
+            ingest_report_link(mut s.ingest_x, report, now_ms)
+        }
+    }
+}
+
+priv fn netsrc_health_report(sl: NetSrcSlot, stream: u32, decoded: u64, now_ms: u64) -> IngestLinkReport
+    needs { Host } {
+    let connected = sl.state == "connected"
+    let has_media = sl.last_media_ms != 0
+    let (_, age_opt) = netsrc_stale_info(sl, now_ms, false)
+    let stale = age_opt ?? 0u64
+    let kbps_f = netsrc_bitrate_kbps(sl, now_ms, false)
+    let kbps = if kbps_f <= 0.0 { 0u32 } else if kbps_f >= 4294967295.0 { std.u32.MAX } else { kbps_f.to_u32() }
+    let decoded_audio = Host.decode(9, stream, 0, [], 0)
+    let ready = Host.decode(10, stream, 0, [], 0)
+    let audio_bit = if sl.audio_codec == "pcmu" || sl.audio_codec == "pcma" { 1u64 << 11 } else { 1u64 << 3 }
+    let state = ingest_classify_state(connected, has_media, stale, 0u32)
+    let encrypted = sl.tls_slot != std.u64.MAX ||
+        sl.spec.url.starts_with("rtmps://") || sl.spec.url.starts_with("rtsps://")
+    IngestLinkReport {
+        source: sl.spec.id.clone(),
+        kind: sl.spec.kind.clone(),
+        enabled: true,
+        connected,
+        health: capture.Health {
+            state,
+            bitrate_kbps: if connected { kbps } else { 0u32 },
+            stale_ms: std.num.min(stale, std.u32.MAX.to_u64()).to_u32(),
+            captured_frames: decoded,
+            reconnections: std.num.min(sl.reconnects, std.u32.MAX.to_u64()).to_u32(),
+        },
+        encrypted,
+        audio_ready: (ready & audio_bit) != 0,
+        bytes: sl.bytes,
+        video_units: sl.video_units,
+        audio_units: sl.audio_units,
+        decoded_frames: decoded,
+        decoded_audio,
+        error: sl.error.clone(),
+    }
+}
+
+priv fn netsrc_event(mut s: Server, mut io: reactor.Loop, event: reactor.Event, fd: u64) -> bool
+    needs { reactor.Reactor, Host } {
+    if event is .Accepted { listener, conn, .. } && listener != 0 {
+        for i in 0u64..NETSRC_SLOTS {
+            if s.netsrc.slots[i].listener_fd != listener { continue }
+            if s.netsrc.slots[i].cut_pending {
+                reactor.Reactor.close_handle(mut io, conn) ?? ()
+                return true
+            }
+            if s.netsrc.slots[i].pending.len() >= NETSRC_MAX_PENDING {
+                s.netsrc.slots[i].rejected += 1
+                reactor.Reactor.close_handle(mut io, conn) ?? ()
+                return true
+            }
+            let now_ms = netsrc_now_ms()
+            let rc = rtmp_server_new(s.netsrc.slots[i].spec.app, netsrc_allow_hevc(s.cfg.os))
+            reactor.Reactor.set_interest(mut io, conn, .Read) ?? ()
+            s.netsrc.slots[i].pending.push(NetSrcPending {
+                fd: conn, conn: rc, deadline_ms: now_ms.saturating_add(NETSRC_PREAUTH_TIMEOUT_MS),
+            })
+            return true
+        }
+        return false
+    }
+    if fd == 0 { return false }
+    for i in 0u64..NETSRC_SLOTS {
+        if s.netsrc.slots[i].listener_fd == fd {
+            if event is .Closed { .. } {
+                reactor.Reactor.close_handle(mut io, fd) ?? ()
+                s.netsrc.slots[i].listener_fd = 0
+                if s.netsrc.slots[i].fd == 0 {
+                    netsrc_schedule_retry(mut s.netsrc.slots[i], netsrc_now_ms(), "RTMP listener closed")
+                }
+            }
+            return true
+        }
+        if s.netsrc.slots[i].fd == fd {
+            if event is .Connected { .. } { s.netsrc.slots[i].tcp_connected = true }
+            if event is .Readable { .. } { s.netsrc.slots[i].readable = true }
+            if event is .Closed { .. } { s.netsrc.slots[i].closed = true }
+            return true
+        }
+        for j in 0..s.netsrc.slots[i].pending.len() {
+            if s.netsrc.slots[i].pending[j].fd == fd {
+                if event is .Readable { .. } { s.netsrc.slots[i].pending[j].readable = true }
+                if event is .Closed { .. } { s.netsrc.slots[i].pending[j].closed = true }
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn netsrc_sooner(cur: i32, due_ms: u64, now_ms: u64) -> i32 {
+    if due_ms == 0 { return cur }
+    let left = std.num.min(60000u64, due_ms.saturating_sub(now_ms)).to_i32()
+    if cur < 0 || left < cur { left } else { cur }
+}
+
+priv fn netsrc_timeout(s: Server, timeout: i32) -> i32 needs { Host } {
+    if !s.netsrc.engine_active { return timeout }
+    let t = timeout
+    let now_ms = netsrc_now_ms()
+    for i in 0u64..NETSRC_SLOTS {
+        let sl = s.netsrc.slots[i]
+        if !sl.active { continue }
+        let is_listen = sl.spec.kind == "rtmp" && sl.spec.mode == "listen"
+        if sl.cut_pending || sl.readable || sl.closed { return 0 }
+        if sl.state == "idle" && (is_listen || !s.demand.covered) { return 0 }
+        if sl.relisten_at_ms != 0 { t = netsrc_sooner(t, sl.relisten_at_ms, now_ms) }
+        if !sl.warmup.is_empty() && (t < 0 || t > 10) { t = 10 }
+        if sl.state == "reconnecting" { t = netsrc_sooner(t, sl.retry_at_ms, now_ms) }
+        if sl.state == "connecting" && sl.started_ms != 0 {
+            t = netsrc_sooner(t, sl.started_ms.saturating_add(NETSRC_CONNECT_TIMEOUT_MS), now_ms)
+        }
+        if sl.state == "connected" {
+            if sl.last_rx_ms != 0 {
+                let idle_limit = std.num.max(NETSRC_IDLE_TIMEOUT_MS, sl.spec.stale_ms.saturating_mul(2))
+                t = netsrc_sooner(t, sl.last_rx_ms.saturating_add(idle_limit), now_ms)
+            }
+            if t < 0 || t > 500 { t = 500 }
+        }
+        if sl.rtsp is .Some(rc) {
+            t = netsrc_sooner(t, rc.req_deadline_ms, now_ms)
+            if rc.client.next_deadline_ms() is .Some(due) { t = netsrc_sooner(t, due, now_ms) }
+        }
+        for p in sl.pending {
+            if p.readable || p.closed { return 0 }
+            t = netsrc_sooner(t, p.deadline_ms, now_ms)
+        }
+    }
+    t
+}
+
+priv fn netsrc_check_sources(s: Server, caller: isocast.proto.Caller, doc: std.json.Value, _edit: bool)
+    fails { isocast.proto.RpcError } {
+    isocast.proto.netsrc_authorize_rows(caller, s.ctl.setup.raw, doc)?
+    let enabled_count = 0u64
+    for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+        let kind = isocast.proto.text(row, "kind", "")
+        if !is_netsrc_kind(kind) { continue }
+        let id = isocast.proto.text(row, "id", kind)
+        if isocast.proto.unsafe_netsrc_source(row) {
+            fail isocast.proto.invalid("sources.$id: store network source credentials with source_credential_set, not in setup")
+        }
+        let url = isocast.proto.text(row, "url", "")
+        if !url.is_empty() {
+            if kind == "rtmp" {
+                if netsrc_rtmp_split_url(url).is_none() {
+                    fail isocast.proto.invalid("sources.$id.url: expected a valid rtmp:// or rtmps:// URL with an app path")
+                }
+            } else if (try rtsp.parse_url(url)).is_err() {
+                fail isocast.proto.invalid("sources.$id.url: expected a valid rtsp:// or rtsps:// URL")
+            }
+        }
+        if !isocast.proto.flag(row, "enabled", true) { continue }
+        enabled_count += 1
+        if !(s.cfg.os is "macos" | "linux" | "windows") {
+            fail isocast.proto.invalid("sources.$id.kind: RTMP/RTSP decode requires macOS, Linux or Windows")
+        }
+    }
+    if enabled_count > NETSRC_SLOTS {
+        fail isocast.proto.invalid("sources: at most $NETSRC_SLOTS enabled rtmp/rtsp network sources")
+    }
+}
+
+priv fn netsrc_clean_secret_text(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes { if b < 32 || b == 127 { return false } }
+    true
+}
+
+priv fn netsrc_validate_stream_key(key: str, path: str) fails { isocast.proto.RpcError } {
+    if key.is_empty() || key.len() > 4096 || !netsrc_clean_secret_text(key) || key.contains("/") {
+        fail isocast.proto.invalid("$path: expected 1..4096 printable UTF-8 bytes without '/'")
+    }
+}
+
+priv fn netsrc_build_rtsp_identity(user: str, pass: str, path: str) -> str fails { isocast.proto.RpcError } {
+    if user.is_empty() || user.len() > 256 || user.contains(":") || !netsrc_clean_secret_text(user) {
+        fail isocast.proto.invalid("$path.username: expected 1..256 printable characters without ':'")
+    }
+    if !netsrc_clean_secret_text(pass) || user.len() + 1 + pass.len() > 4096 {
+        fail isocast.proto.invalid("$path.password: expected printable characters (combined username:password <= 4096 bytes)")
+    }
+    "$user:$pass"
+}
+
+priv fn netsrc_pin_secret(mut pins: CredentialPins, account: str, kind: str, raw: [u8]) {
+    if account.is_empty() || raw.is_empty() { return }
+    pin_credential(mut pins, account, raw)
+    if kind == "rtsp" {
+        let colon = raw.find_byte(0, raw.len(), ':')
+        if colon + 1 < raw.len() {
+            pin_credential(mut pins, "$account:pw", raw[colon + 1..])
+        }
+    }
+}
+
+priv fn netsrc_find_row(doc: std.json.Value, id: str) -> std.json.Value {
+    for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+        if isocast.proto.text(row, "id", "") == id { return row.clone() }
+    }
+    .Null
+}
+
+priv fn netsrc_row_has_cred(row: std.json.Value) -> bool {
+    if row is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if isocast.proto.netsrc_is_credential_field(keys.get(i)) { return true }
+        }
+    }
+    if isocast.proto.get(row, "url").as_str() is .Some(u) {
+        if isocast.proto.netsrc_url_has_userinfo(u) { return true }
+    }
+    false
+}
+
+// Extract credentials from a local person's apply/apply_checked/plan/start
+// request before validation, echoing, history or persistence.
+priv fn netsrc_import_request(
+    s: Server, caller: isocast.proto.Caller, scope: u64,
+    mut req: isocast.proto.Request, mut out: Vec<NetSrcSecret>,
+) fails { isocast.proto.RpcError } {
+    if !(req.method is "apply" | "apply_checked" | "plan" | "start") { return }
+    let full = isocast.proto.get(req.params, "setup")
+    let patch = isocast.proto.get(req.params, "patch")
+    let is_patch = full.is_null() && patch.is_object()
+    let container = if full.is_object() { full.clone() } else if is_patch { patch.clone() } else { return }
+    let sources_val = isocast.proto.get(container, "sources")
+    if !sources_val.is_array() { return }
+    let rows = isocast.proto.items(sources_val)
+    let changed = false
+    let next_rows: Vec<std.json.Value> = []
+    let person = scope == 0 && (isocast.proto.attributed(caller, req.by) is .LocalPerson { .. })
+    for row in rows {
+        let id = isocast.proto.text(row, "id", "")
+        let prior = if is_patch && !id.is_empty() { netsrc_find_row(s.ctl.setup.raw, id) } else { std.json.Value.Null }
+        let kind = isocast.proto.text(row, "kind", isocast.proto.text(prior, "kind", ""))
+        if !is_netsrc_kind(kind) || !netsrc_row_has_cred(row) {
+            next_rows.push(row.clone())
+            continue
+        }
+        if !person {
+            fail isocast.proto.denied("network source credentials require a local person")
+        }
+        if id.is_empty() {
+            fail isocast.proto.invalid("sources.$kind.id: expected a source id")
+        }
+        let path = "sources.$id"
+        let clean = std.json.object()
+        let has_sk = false
+        let sk = ""
+        let has_user = false
+        let user = ""
+        let has_pass = false
+        let pass = ""
+        defer { std.text.zeroize(mut sk); std.text.zeroize(mut user); std.text.zeroize(mut pass) }
+        if row is .Object { keys, values } {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                let v = values.get(i)
+                if !isocast.proto.netsrc_is_credential_field(k) {
+                    clean.push(k, v)
+                    continue
+                }
+                if kind == "rtmp" && k == "stream_key" {
+                    sk = v.as_str() ?? fail isocast.proto.invalid("$path.stream_key: expected a string")
+                    has_sk = true
+                } else if kind == "rtsp" && k == "username" {
+                    user = v.as_str() ?? fail isocast.proto.invalid("$path.username: expected a string")
+                    has_user = true
+                } else if kind == "rtsp" && k == "password" {
+                    pass = v.as_str() ?? fail isocast.proto.invalid("$path.password: expected a string")
+                    has_pass = true
+                } else {
+                    fail isocast.proto.invalid("$path.$k: credential field not permitted; use source_credential_set")
+                }
+            }
+        }
+        let clean_row = clean.finish()
+        let raw_url = isocast.proto.text(clean_row, "url", "")
+        defer std.text.zeroize(mut raw_url)
+        let url_has_ui = !raw_url.is_empty() && isocast.proto.netsrc_url_has_userinfo(raw_url)
+        if kind == "rtmp" {
+            if url_has_ui {
+                fail isocast.proto.invalid("$path.url: RTMP URLs cannot contain userinfo; use stream_key")
+            }
+            if has_sk {
+                netsrc_validate_stream_key(sk, "$path.stream_key")?
+                let eff = if prior.is_object() { isocast.proto.merge_patch(prior, clean_row) } else { clean_row.clone() }
+                let mode = isocast.proto.netsrc_mode(eff)
+                let eff_url = isocast.proto.text(eff, "url", "")
+                if mode == "pull" {
+                    if netsrc_rtmp_split_url(eff_url) is .Some((_, play)) && !play.is_empty() {
+                        fail isocast.proto.invalid("$path.stream_key: omit the stream path from url when setting stream_key")
+                    }
+                }
+                let account = netsrc_account_for(NetSrcAccountKey { collection: s.book.collection.clone(), id: id.clone(), kind: kind.clone(), mode: mode.clone(), url: eff_url.clone() })
+                if account.is_empty() { fail isocast.proto.invalid("$path.url: expected a valid RTMP URL before setting stream_key") }
+                out.push(NetSrcSecret { account, kind: "rtmp", key: secrets.Secret.new(sk), extra_pin: secrets.Secret.new([]) })
+            }
+        } else {
+            if url_has_ui && (has_user || has_pass) {
+                fail isocast.proto.invalid("$path: supply RTSP credentials in url or via username/password, not both")
+            }
+            if has_user != has_pass {
+                fail isocast.proto.invalid("$path: supply both username and password")
+            }
+            if url_has_ui {
+                let parsed = rtsp.parse_url(raw_url) ?? fail isocast.proto.invalid("$path.url: invalid RTSP URL")
+                let cred = rtsp.credentials(raw_url) ?? fail isocast.proto.invalid("$path.url: expected username:password in RTSP URL")
+                defer std.crypto.Secret.wipe(move cred)
+                let raw_cred = cred.expose_bytes()
+                if raw_cred.len() > 4096 { fail isocast.proto.invalid("$path.url: RTSP credentials exceed 4096 bytes") }
+                let red_url = parsed.redacted_url()
+                clean_row = assigned(clean_row, "url", isocast.proto.string(red_url))
+                let account = netsrc_account_for(NetSrcAccountKey { collection: s.book.collection.clone(), id: id.clone(), kind: "rtsp", mode: "pull", url: red_url.clone() })
+                let colon = raw_cred.find_byte(0, raw_cred.len(), ':')
+                let pw_pin = if colon + 1 < raw_cred.len() { secrets.Secret.new(raw_cred[colon + 1..]) } else { secrets.Secret.new([]) }
+                out.push(NetSrcSecret { account, kind: "rtsp", key: secrets.Secret.new(raw_cred), extra_pin: pw_pin })
+            } else if has_user {
+                let ident = netsrc_build_rtsp_identity(user, pass, path)?
+                defer std.text.zeroize(mut ident)
+                let eff = if prior.is_object() { isocast.proto.merge_patch(prior, clean_row) } else { clean_row.clone() }
+                let eff_url = isocast.proto.text(eff, "url", "")
+                let account = netsrc_account_for(NetSrcAccountKey { collection: s.book.collection.clone(), id: id.clone(), kind: "rtsp", mode: "pull", url: eff_url.clone() })
+                if account.is_empty() { fail isocast.proto.invalid("$path.url: expected a valid RTSP URL before setting credentials") }
+                out.push(NetSrcSecret { account, kind: "rtsp", key: secrets.Secret.new(ident), extra_pin: secrets.Secret.new(pass) })
+            }
+        }
+        next_rows.push(clean_row)
+        changed = true
+    }
+    if !changed { return }
+    let updated = assigned(container, "sources", isocast.proto.array(next_rows))
+    let field = if full.is_object() { "setup" } else { "patch" }
+    req.params = assigned(req.params, field, updated)
+}
+
+priv struct NetSrcBackup {
+    account: str,
+    kind: str,
+    had: bool,
+    value: secrets.Secret,
+}
+
+priv fn netsrc_wipe_backups(mut list: Vec<NetSrcBackup>) {
+    for b in mut list { b.value.wipe() }
+    list.clear()
+}
+
+// Returns "" on success, or an error message on storage failure after
+// restoring any earlier writes from this batch (and fencing any entry whose
+// rollback itself failed so live slots never silently diverge from storage).
+priv fn netsrc_commit_imported(mut s: Server, method: str, out: isocast.control.Outcome, items: [NetSrcSecret]) -> str
+    needs { std.sys.Fs, mediaio.Storage, secrets.Secrets, Host } {
+    if items.is_empty() || method == "plan" { return "" }
+    let saved = out.effects.any { e => e is .SaveSetupAtomic { .. } }
+    let ok_reply = out.reply is .Immediate(text) && !text.is_empty() && {
+        let parsed = std.json.Value.parse(text) ?? .Null
+        isocast.proto.get(parsed, "error").is_null() &&
+            (method != "apply_checked" || isocast.proto.flag(isocast.proto.get(parsed, "result"), "applied", false))
+    }
+    if !saved && !(ok_reply && (method == "apply" || method == "apply_checked")) { return "" }
+    let backups: Vec<NetSrcBackup> = []
+    defer netsrc_wipe_backups(mut backups)
+    for entry in items {
+        let .Ok(prev_opt) = try stored(s, entry.account) else {
+            return "network source: cannot read existing credential"
+        }
+        match prev_opt {
+            .Some(prev) => backups.push(NetSrcBackup { account: entry.account.clone(), kind: entry.kind.clone(), had: true, value: prev }),
+            .None => backups.push(NetSrcBackup { account: entry.account.clone(), kind: entry.kind.clone(), had: false, value: secrets.Secret.new([]) }),
+        }
+    }
+    for i in 0..items.len() {
+        if !persist_secret(s, items[i].account, items[i].key, false) {
+            let rollback_failed = false
+            let empty = secrets.Secret.new([])
+            defer empty.wipe()
+            // Include the failing entry i because write_atomic can rename before
+            // failing on directory sync.
+            let j = i + 1
+            while j > 0 {
+                j -= 1
+                if backups[j].had {
+                    netsrc_pin_secret(mut s.pins, backups[j].account, backups[j].kind, backups[j].value.expose())
+                }
+                netsrc_pin_secret(mut s.pins, items[j].account, items[j].kind, items[j].key.expose())
+                if !items[j].extra_pin.expose().is_empty() {
+                    pin_credential(mut s.pins, "${items[j].account}:pw", items[j].extra_pin.expose())
+                }
+                let restored = if backups[j].had {
+                    persist_secret(s, backups[j].account, backups[j].value, false)
+                } else {
+                    persist_secret(s, backups[j].account, empty, true)
+                }
+                if !restored {
+                    netsrc_bump_cred(mut s.netsrc, backups[j].account)
+                    rollback_failed = true
+                }
+            }
+            if rollback_failed {
+                netsrc_fence(mut s)
+                return "network source: cannot save credential (rollback incomplete; check source credentials)"
+            }
+            return "network source: cannot save credential"
+        }
+    }
+    for i in 0..items.len() {
+        if backups[i].had {
+            netsrc_pin_secret(mut s.pins, backups[i].account, backups[i].kind, backups[i].value.expose())
+        }
+        netsrc_pin_secret(mut s.pins, items[i].account, items[i].kind, items[i].key.expose())
+        if !items[i].extra_pin.expose().is_empty() {
+            pin_credential(mut s.pins, "${items[i].account}:pw", items[i].extra_pin.expose())
+        }
+        netsrc_bump_cred(mut s.netsrc, items[i].account)
+    }
+    netsrc_fence(mut s)
+    ""
+}
+
+priv fn netsrc_slot_for_id(ns: NetSrcState, id: str) -> Option<u64> {
+    for i in 0u64..NETSRC_SLOTS {
+        if ns.slots[i].active && ns.slots[i].spec.id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn netsrc_stale_info(sl: NetSrcSlot, now_ms: u64, covered: bool) -> (bool, Option<u64>) {
+    if covered || sl.state != "connected" { return (false, .None) }
+    let anchor = if sl.last_media_ms != 0 { sl.last_media_ms } else { sl.connected_ms }
+    if anchor == 0 { return (false, .Some(0u64)) }
+    let age = now_ms.saturating_sub(anchor)
+    (age >= sl.spec.stale_ms, .Some(age))
+}
+
+priv fn netsrc_row_json(s: Server, row: std.json.Value, now_ms: u64, decoded_override: Option<u64>, cred_override: Option<bool>) -> std.json.Value {
+    let sp = netsrc_spec_of(s.book.collection, row, s.netsrc)
+    let enabled = isocast.proto.flag(row, "enabled", true)
+    let covered = s.demand.covered
+    let out = std.json.object()
+    out.push("source", isocast.proto.string(sp.id))
+    out.push("kind", isocast.proto.string(sp.kind))
+    out.push("mode", isocast.proto.string(sp.mode))
+    out.push("enabled", isocast.proto.value(enabled))
+    if sp.kind == "rtmp" && sp.mode == "listen" {
+        out.push("bind", isocast.proto.string(sp.bind))
+        out.push("port", isocast.proto.value(sp.port))
+        out.push("app", isocast.proto.string(sp.app))
+    }
+    if !enabled {
+        out.push("state", isocast.proto.string("off"))
+        out.push("connected", isocast.proto.value(false))
+        out.push("has_credential", isocast.proto.value(cred_override ?? false))
+        out.push("bitrate_kbps", isocast.proto.value(0.0f64))
+        out.push("bytes", isocast.proto.value(0u64))
+        out.push("stale", isocast.proto.value(false))
+        out.push("stale_ms", .Null)
+        out.push("stale_threshold_ms", isocast.proto.value(sp.stale_ms))
+        out.push("reconnects", isocast.proto.value(0u64))
+        out.push("rejected", isocast.proto.value(0u64))
+        out.push("decoded_frames", isocast.proto.value(0u64))
+        out.push("covered", isocast.proto.value(covered))
+        return out.finish()
+    }
+    let .Some(i) = netsrc_slot_for_id(s.netsrc, sp.id) else {
+        out.push("state", isocast.proto.string("idle"))
+        out.push("connected", isocast.proto.value(false))
+        out.push("has_credential", isocast.proto.value(cred_override ?? false))
+        out.push("bitrate_kbps", isocast.proto.value(0.0f64))
+        out.push("bytes", isocast.proto.value(0u64))
+        out.push("stale", isocast.proto.value(false))
+        out.push("stale_ms", .Null)
+        out.push("stale_threshold_ms", isocast.proto.value(sp.stale_ms))
+        out.push("reconnects", isocast.proto.value(0u64))
+        out.push("rejected", isocast.proto.value(0u64))
+        out.push("decoded_frames", isocast.proto.value(0u64))
+        out.push("covered", isocast.proto.value(covered))
+        return out.finish()
+    }
+    let sl = s.netsrc.slots[i]
+    let (stale, age) = netsrc_stale_info(sl, now_ms, covered)
+    let kbps = netsrc_bitrate_kbps(sl, now_ms, covered)
+    let decoded = if covered { 0u64 } else { decoded_override ?? sl.decoded_cache }
+    out.push("state", isocast.proto.string(sl.state))
+    out.push("connected", isocast.proto.value(sl.state == "connected"))
+    out.push("has_credential", isocast.proto.value(cred_override ?? sl.has_cred))
+    out.push("bitrate_kbps", isocast.proto.value(kbps))
+    out.push("bytes", isocast.proto.value(sl.bytes))
+    out.push("stale", isocast.proto.value(stale))
+    out.push("stale_ms", if age is .Some(ms) { isocast.proto.value(ms) } else { .Null })
+    out.push("stale_threshold_ms", isocast.proto.value(sl.spec.stale_ms))
+    out.push("reconnects", isocast.proto.value(sl.reconnects))
+    out.push("rejected", isocast.proto.value(sl.rejected))
+    out.push("video_codec", isocast.proto.string(sl.video_codec))
+    out.push("audio_codec", isocast.proto.string(sl.audio_codec))
+    out.push("video_units", isocast.proto.value(sl.video_units))
+    out.push("audio_units", isocast.proto.value(sl.audio_units))
+    out.push("decoded_frames", isocast.proto.value(decoded))
+    out.push("covered", isocast.proto.value(covered))
+    if sl.state == "reconnecting" && sl.retry_at_ms > 0 {
+        out.push("retry_in_ms", isocast.proto.value(sl.retry_at_ms.saturating_sub(now_ms)))
+    }
+    let code = netsrc_state_code(sl.state, stale, sl.error)
+    if !code.is_empty() { out.push("code", isocast.proto.string(code)) }
+    if !sl.error.is_empty() {
+        out.push("error", isocast.proto.string(sl.error))
+    }
+    out.finish()
+}
+
+/// Stable problem code for an RTMP/RTSP source row in the quiet alert system.
+/// Waiting for a publisher (listening), idle, connecting, and off return "".
+priv fn netsrc_state_code(state: str, stale: bool, err: str) -> str {
+    if state == "connected" { return if stale { "no_media" } else { "" } }
+    if state == "waiting_for_key" { return "needs_key" }
+    if state != "reconnecting" { return "" }
+    let low = std.text.ascii_lower_str(err)
+    if low.contains("address in use") { return "port_in_use" }
+    if low.contains("cannot listen") { return "bind_failed" }
+    if low.contains("legacy md5") { return "auth_md5_disabled" }
+    if low.contains("authentication required") { return "auth_required" }
+    if low.contains("authentication failed") || low.contains("401") || low.contains("authentication challenge") { return "auth_failed" }
+    if low.contains("tls") { return "tls_failed" }
+    if low.contains("invalid rtmp url") || low.contains("invalid rtsp url") { return "invalid_url" }
+    if low.contains("refused") || low.contains("rejected") { return "stream_refused" }
+    if low.contains("timed out") { return "timeout" }
+    if low.contains("unsupported") || low.contains("sdp") { return "unsupported_format" }
+    "reconnecting"
+}
+
+// Used by status_view.blood:build_source_row (pure, no Host effect).
+priv fn netsrc_source_row(s: Server, id: str) -> std.json.Value {
+    let out = std.json.object()
+    out.push("source", isocast.proto.string(id))
+    let .Some(i) = netsrc_slot_for_id(s.netsrc, id) else {
+        out.push("state", isocast.proto.string("opening"))
+        out.push("connection", isocast.proto.string("idle"))
+        out.push("bitrate_kbps", isocast.proto.value(0.0f64))
+        out.push("stale", isocast.proto.value(false))
+        out.push("stale_ms", .Null)
+        return out.finish()
+    }
+    let sl = s.netsrc.slots[i]
+    let now_ms = s.netsrc.last_now_ms
+    let covered = s.demand.covered
+    let (stale, age) = netsrc_stale_info(sl, now_ms, covered)
+    let engine_state = if sl.state == "connected" { "running" }
+        else if sl.state == "reconnecting" || sl.state == "waiting_for_key" { "failed" }
+        else { "opening" }
+    out.push("state", isocast.proto.string(engine_state))
+    out.push("connection", isocast.proto.string(sl.state))
+    out.push("bitrate_kbps", isocast.proto.value(netsrc_bitrate_kbps(sl, now_ms, covered)))
+    out.push("stale", isocast.proto.value(stale))
+    out.push("stale_ms", if age is .Some(ms) { isocast.proto.value(ms) } else { .Null })
+    out.push("reconnects", isocast.proto.value(sl.reconnects))
+    out.push("decoded_frames", isocast.proto.value(if covered { 0u64 } else { sl.decoded_cache }))
+    let code = netsrc_state_code(sl.state, stale, sl.error)
+    if !code.is_empty() { out.push("code", isocast.proto.string(code)) }
+    if stale { out.push("warning", isocast.proto.string("no recent media from network source")) }
+    if !sl.error.is_empty() { out.push("error", isocast.proto.string(sl.error)) }
+    out.finish()
+}
+
+priv fn netsrc_status_field(s: Server, mut out: std.json.ObjectBuilder) needs { Host } {
+    let list: Vec<std.json.Value> = []
+    let now_ms = netsrc_now_ms()
+    for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
+        if !is_netsrc_kind(isocast.proto.text(row, "kind", "")) { continue }
+        let id = isocast.proto.text(row, "id", "")
+        let dec: Option<u64> = if netsrc_slot_for_id(s.netsrc, id) is .Some(i) && !s.demand.covered {
+            .Some(Host.decode(6, NETSRC_BASE + i.to_u32(), 0, [], 0))
+        } else { .None }
+        list.push(netsrc_row_json(s, row, now_ms, dec, .None))
+    }
+    if !list.is_empty() {
+        out.push("network_sources", isocast.proto.array(list))
+    }
+}
+
+priv fn netsrc_check_params(p: std.json.Value, allowed: Vec<str>) fails { isocast.proto.RpcError } {
+    if p.is_null() { return }
+    let .Object { keys, .. } = p else { fail isocast.proto.invalid("params: expected an object") }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if !allowed.contains(k) {
+            fail isocast.proto.invalid("params.$k: accepted fields ${std.json.encode(allowed)}")
+        }
+    }
+}
+
+priv fn netsrc_has_saved_cred(s: Server, row: std.json.Value) -> bool needs { std.sys.Fs, secrets.Secrets } {
+    let id = isocast.proto.text(row, "id", "")
+    if netsrc_slot_for_id(s.netsrc, id) is .Some(i) && s.netsrc.slots[i].cred_loaded {
+        return s.netsrc.slots[i].has_cred
+    }
+    let sp = netsrc_spec_of(s.book.collection, row, s.netsrc)
+    if sp.account.is_empty() { return false }
+    if saved_secret(s, sp.account) is .Some(sec) {
+        let ok = !sec.expose().is_empty()
+        sec.wipe()
+        return ok
+    }
+    false
+}
+
+priv fn netsrc_rpc(mut s: Server, caller: isocast.proto.Caller, scope: u64, req: isocast.proto.Request)
+    -> std.json.Value needs { Host, secrets.Secrets, std.sys.Fs, mediaio.Storage } fails { isocast.proto.RpcError } {
+    let auth = isocast.proto.attributed(caller, req.by)
+    isocast.proto.authorize(auth, req.method, req.params)?
+    if s.ctl.shutdown_requested { fail wrong_state("shutdown: engine is stopping") }
+    let p = req.params
+    if req.method == "netsrc_status" {
+        netsrc_check_params(p, ["source"])?
+        let want = isocast.proto.text(p, "source", "")
+        if !isocast.proto.get(p, "source").is_null() && !isocast.proto.get(p, "source").is_str() {
+            fail isocast.proto.invalid("params.source: expected a string")
+        }
+        let now_ms = netsrc_now_ms()
+        if !want.is_empty() {
+            let row = netsrc_find_row(s.ctl.setup.raw, want)
+            if !row.is_object() || !is_netsrc_kind(isocast.proto.text(row, "kind", "")) {
+                fail isocast.proto.invalid("params.source: unknown rtmp or rtsp source \"$want\"")
+            }
+            let dec: Option<u64> = if netsrc_slot_for_id(s.netsrc, want) is .Some(i) && !s.demand.covered {
+                .Some(Host.decode(6, NETSRC_BASE + i.to_u32(), 0, [], 0))
+            } else { .None }
+            let hc = netsrc_has_saved_cred(s, row)
+            return netsrc_row_json(s, row, now_ms, dec, .Some(hc))
+        }
+        let list: Vec<std.json.Value> = []
+        for row in isocast.proto.items(isocast.proto.get(s.ctl.setup.raw, "sources")) {
+            if !is_netsrc_kind(isocast.proto.text(row, "kind", "")) { continue }
+            let id = isocast.proto.text(row, "id", "")
+            let dec: Option<u64> = if netsrc_slot_for_id(s.netsrc, id) is .Some(i) && !s.demand.covered {
+                .Some(Host.decode(6, NETSRC_BASE + i.to_u32(), 0, [], 0))
+            } else { .None }
+            let hc = netsrc_has_saved_cred(s, row)
+            list.push(netsrc_row_json(s, row, now_ms, dec, .Some(hc)))
+        }
+        return isocast.proto.object([("sources", isocast.proto.array(list))])
+    }
+    if scope != 0 || !(auth is .LocalPerson { .. }) || client_is_restricted(s, req.client_id) {
+        fail isocast.proto.denied("${req.method}: requires a local person in Isocast or the CLI")
+    }
+    if req.method == "source_credential_clear" {
+        netsrc_check_params(p, ["source"])?
+        let id = isocast.proto.get(p, "source").as_str() ?? fail isocast.proto.invalid("params.source: expected a source id")
+        let row = netsrc_find_row(s.ctl.setup.raw, id)
+        if !row.is_object() || !is_netsrc_kind(isocast.proto.text(row, "kind", "")) {
+            fail isocast.proto.invalid("params.source: unknown rtmp or rtsp source \"$id\"")
+        }
+        let sp = netsrc_spec_of(s.book.collection, row, s.netsrc)
+        if !sp.account.is_empty() {
+            if saved_secret(s, sp.account) is .Some(prev) {
+                defer prev.wipe()
+                netsrc_pin_secret(mut s.pins, sp.account, sp.kind, prev.expose())
+            }
+            let empty = secrets.Secret.new([])
+            defer empty.wipe()
+            if !persist_secret(s, sp.account, empty, true) {
+                fail wrong_state("source_credential_clear: cannot clear credential")
+            }
+            netsrc_bump_cred(mut s.netsrc, sp.account)
+            netsrc_fence(mut s)
+        }
+        return isocast.proto.object([("source", isocast.proto.string(id)), ("has_credential", isocast.proto.value(false))])
+    }
+    // source_credential_set
+    netsrc_check_params(p, ["source", "stream_key", "username", "password", "generate"])?
+    let id = isocast.proto.get(p, "source").as_str() ?? fail isocast.proto.invalid("params.source: expected a source id")
+    let row = netsrc_find_row(s.ctl.setup.raw, id)
+    let kind = isocast.proto.text(row, "kind", "")
+    if !row.is_object() || !is_netsrc_kind(kind) {
+        fail isocast.proto.invalid("params.source: unknown rtmp or rtsp source \"$id\"")
+    }
+    let sp = netsrc_spec_of(s.book.collection, row, s.netsrc)
+    if sp.account.is_empty() {
+        fail isocast.proto.invalid("params.source: configure a valid url on \"$id\" before storing credentials")
+    }
+    let gen_val = isocast.proto.get(p, "generate")
+    if !gen_val.is_null() && !gen_val.is_bool() {
+        fail isocast.proto.invalid("params.generate: expected a boolean")
+    }
+    let generate = gen_val.as_bool() ?? false
+    let generated = ""
+    defer std.text.zeroize(mut generated)
+    let value = secrets.Secret.new([])
+    defer value.wipe()
+    if kind == "rtmp" {
+        if !isocast.proto.get(p, "username").is_null() || !isocast.proto.get(p, "password").is_null() {
+            fail isocast.proto.invalid("params: rtmp sources accept stream_key, not username/password")
+        }
+        let sk = if generate {
+            if !isocast.proto.get(p, "stream_key").is_null() {
+                fail isocast.proto.invalid("params.generate: omit stream_key when generating a key")
+            }
+            if sp.mode != "listen" {
+                fail isocast.proto.invalid("params.generate: only supported for rtmp listen sources")
+            }
+            let raw = [0u8; 16]
+            Host.random(mut raw)
+            let hex = std.enc.hex_str(raw)
+            std.mem.volatile_zero(mut raw)
+            generated = hex.clone()
+            hex
+        } else {
+            isocast.proto.get(p, "stream_key").as_str() ?? fail isocast.proto.invalid("params.stream_key: expected a string")
+        }
+        defer std.text.zeroize(mut sk)
+        netsrc_validate_stream_key(sk, "params.stream_key")?
+        if sp.mode == "pull" {
+            if netsrc_rtmp_split_url(sp.url) is .Some((_, play)) && !play.is_empty() {
+                fail isocast.proto.invalid("params.stream_key: omit the stream path from url when setting stream_key")
+            }
+        }
+        value = secrets.Secret.new(sk)
+    } else {
+        if !isocast.proto.get(p, "stream_key").is_null() || generate {
+            fail isocast.proto.invalid("params: rtsp sources accept username and password, not stream_key")
+        }
+        let user = isocast.proto.get(p, "username").as_str() ?? fail isocast.proto.invalid("params.username: expected a string")
+        let pass = isocast.proto.get(p, "password").as_str() ?? fail isocast.proto.invalid("params.password: expected a string")
+        defer { std.text.zeroize(mut user); std.text.zeroize(mut pass) }
+        let ident = netsrc_build_rtsp_identity(user, pass, "params")?
+        defer std.text.zeroize(mut ident)
+        value = secrets.Secret.new(ident)
+    }
+    if saved_secret(s, sp.account) is .Some(prev) {
+        defer prev.wipe()
+        netsrc_pin_secret(mut s.pins, sp.account, sp.kind, prev.expose())
+    }
+    if !persist_secret(s, sp.account, value, false) {
+        fail wrong_state("source_credential_set: cannot save credential")
+    }
+    netsrc_pin_secret(mut s.pins, sp.account, sp.kind, value.expose())
+    netsrc_bump_cred(mut s.netsrc, sp.account)
+    netsrc_fence(mut s)
+    if !generated.is_empty() {
+        return isocast.proto.object([("source", isocast.proto.string(id)), ("has_credential", isocast.proto.value(true)), ("stream_key", isocast.proto.string(generated))])
+    }
+    isocast.proto.object([("source", isocast.proto.string(id)), ("has_credential", isocast.proto.value(true))])
+}
+
+priv fn netsrc_dispatch(mut s: Server, caller: isocast.proto.Caller, scope: u64, req: isocast.proto.Request)
+    -> bool needs { Host, secrets.Secrets, std.sys.Fs, mediaio.Storage } {
+    if !NETSRC_METHODS.split(", ").contains(req.method) { return false }
+    let restricted = scope != 0 || !(isocast.proto.attributed(caller, req.by) is .LocalPerson { .. }) || client_is_restricted(s, req.client_id)
+    let res = try netsrc_rpc(mut s, caller, scope, req)
+    if !req.notification {
+        match res {
+            .Ok(v) => queue(mut s, req.client_id, finalize_reply_json(s, restricted, isocast.proto.success(req.id, v))),
+            .Err(e) => queue(mut s, req.client_id, finalize_reply_error(s, restricted, req.id, e)),
+        }
+    }
+    true
+}
+
+priv fn netsrc_collect_doc_accounts(collection: str, doc: std.json.Value, mut out: Vec<(str, str)>) {
+    for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+        let kind = isocast.proto.text(row, "kind", "")
+        if !is_netsrc_kind(kind) { continue }
+        let id = isocast.proto.text(row, "id", "")
+        let mode = isocast.proto.netsrc_mode(row)
+        let url = isocast.proto.text(row, "url", "")
+        let acc = netsrc_account_for(NetSrcAccountKey { collection: collection.clone(), id: id.clone(), kind: kind.clone(), mode: mode.clone(), url: url.clone() })
+        if !acc.is_empty() && !(out.any { p => p.0 == acc }) {
+            out.push((acc, kind))
+        }
+    }
+}
+
+priv fn netsrc_push_report_secret(mut rs: ReportSecrets, kind: str, raw: [u8]) {
+    if raw.is_empty() { return }
+    push_report_seed(mut rs, raw)
+    if kind == "rtsp" {
+        let colon = raw.find_byte(0, raw.len(), ':')
+        if colon + 1 < raw.len() { push_report_seed(mut rs, raw[colon + 1..]) }
+    }
+}
+
+priv fn netsrc_push_inline_token(mut out: Vec<str>, raw: str) {
+    if raw.is_empty() || is_redacted_placeholder(raw) { return }
+    if !out.contains(raw) { out.push(raw.clone()) }
+    if raw.contains("%") {
+        let dec = std.text.with_capacity(raw.len())
+        if (try std.url.decode_component(raw, mut dec)).is_ok() && !dec.is_empty() &&
+            !is_redacted_placeholder(dec) && !out.contains(dec) {
+            out.push(move dec)
+        } else {
+            std.text.zeroize(mut dec)
+        }
+    }
+}
+
+// Inspect ';' and ',' sub-parameters inside one '&' query segment, matching
+// redact_subparam_tail in shared_view.blood. RTMP treats every non-allowlisted
+// sub-item as private; RTSP uses is_credential_param and also seeds the tail
+// from each sensitive sub-value to the end of the '&' segment.
+priv fn netsrc_collect_subparam_secrets(item: str, rtmp_all_private: bool, mut out: Vec<str>) {
+    if !item.contains(";") && !item.contains(",") { return }
+    let i = 0u64
+    let n = item.len()
+    while i < n {
+        let start = i
+        while i < n && item.byte(i) != ';' && item.byte(i) != ',' { i += 1 }
+        let part = item[start..i].clone()
+        if !part.is_empty() && !is_redacted_placeholder(part) {
+            if rtmp_all_private {
+                if !isocast.remote.is_safe_rtmp_query_item(part) {
+                    if (try part.split_once("=")) is .Ok(sub) {
+                        netsrc_push_inline_token(mut out, sub.after)
+                    } else {
+                        netsrc_push_inline_token(mut out, part)
+                    }
+                }
+            } else if (try part.split_once("=")) is .Ok(sub) {
+                if !sub.after.is_empty() && !is_redacted_placeholder(sub.after) &&
+                    is_credential_param(sub.before, sub.after) {
+                    netsrc_push_inline_token(mut out, sub.after)
+                    let val_start = start + sub.before.len() + 1
+                    if val_start < n {
+                        netsrc_push_inline_token(mut out, item[val_start..n].clone())
+                    }
+                }
+            }
+        }
+        if i < n { i += 1 }
+    }
+}
+
+priv fn netsrc_collect_rtmp_query_secrets(query: str, mut out: Vec<str>) {
+    if query.is_empty() { return }
+    for item in query.split("&") {
+        if item.is_empty() || is_redacted_placeholder(item) { continue }
+        if isocast.remote.is_safe_rtmp_query_item(item) { continue }
+        netsrc_push_inline_token(mut out, item)
+        if (try item.split_once("=")) is .Ok(pair) {
+            netsrc_push_inline_token(mut out, pair.after)
+        }
+        netsrc_collect_subparam_secrets(item, true, mut out)
+    }
+}
+
+// Extract effective inline credentials from an RTMP(S) or RTSP(S) source URL
+// (RTMP play name, non-allowlisted RTMP query items/values, RTSP credential
+// query values) for bug-report seeding and rotation pinning.
+priv fn netsrc_inline_url_secrets(kind: str, url: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if url.is_empty() { return out }
+    if kind == "rtmp" {
+        let .Some((ep, play)) = netsrc_rtmp_split_url(url) else { return out }
+        if !play.is_empty() {
+            netsrc_push_inline_token(mut out, play)
+            if (try play.split_once("?")) is .Ok(qp) {
+                netsrc_push_inline_token(mut out, qp.before)
+                for seg in qp.before.split("/") { netsrc_push_inline_token(mut out, seg) }
+                netsrc_collect_rtmp_query_secrets(qp.after, mut out)
+            } else {
+                for seg in play.split("/") { netsrc_push_inline_token(mut out, seg) }
+            }
+        } else if (try ep.app.split_once("?")) is .Ok(qp) {
+            netsrc_collect_rtmp_query_secrets(qp.after, mut out)
+        }
+        return out
+    }
+    if kind == "rtsp" {
+        if (try rtsp.parse_url(url)) is .Ok(u) && u.query is .Some(q) {
+            for item in q.split("&") {
+                if (try item.split_once("=")) is .Ok(pair) {
+                    if is_credential_param(pair.before, pair.after) {
+                        netsrc_push_inline_token(mut out, pair.after)
+                    }
+                }
+                netsrc_collect_subparam_secrets(item, false, mut out)
+            }
+        }
+    }
+    out
+}
+
+priv fn netsrc_pin_inline_url(mut pins: CredentialPins, account: str, kind: str, url: str) {
+    if account.is_empty() || url.is_empty() { return }
+    let toks = netsrc_inline_url_secrets(kind, url)
+    defer wipe_str_vec(mut toks)
+    if toks.len() > NETSRC_MAX_INLINE_PINS {
+        pins.overflow = true
+        return
+    }
+    for i in 0..toks.len() {
+        pin_credential(mut pins, "$account:in$i", toks[i])
+    }
+}
+
+priv fn netsrc_pin_changed_inline(mut pins: CredentialPins, before_col: str, before_raw: std.json.Value,
+    after_col: str, after_raw: std.json.Value) {
+    for row in isocast.proto.items(isocast.proto.get(before_raw, "sources")) {
+        let kind = isocast.proto.text(row, "kind", "")
+        if !is_netsrc_kind(kind) { continue }
+        let old_url = isocast.proto.text(row, "url", "")
+        if old_url.is_empty() { continue }
+        let id = isocast.proto.text(row, "id", "")
+        let same = before_col == after_col && {
+            let cur = netsrc_find_row(after_raw, id)
+            isocast.proto.text(cur, "kind", "") == kind && isocast.proto.text(cur, "url", "") == old_url
+        }
+        if same { continue }
+        let mode = isocast.proto.netsrc_mode(row)
+        let acc = netsrc_account_for(NetSrcAccountKey { collection: before_col.clone(), id, kind: kind.clone(), mode, url: old_url.clone() })
+        netsrc_pin_inline_url(mut pins, acc, kind, old_url)
+    }
+}
+
+priv fn netsrc_seed_doc_inline(doc: std.json.Value, mut rs: ReportSecrets) {
+    for row in isocast.proto.items(isocast.proto.get(doc, "sources")) {
+        let kind = isocast.proto.text(row, "kind", "")
+        if !is_netsrc_kind(kind) { continue }
+        let url = isocast.proto.text(row, "url", "")
+        if url.is_empty() { continue }
+        let toks = netsrc_inline_url_secrets(kind, url)
+        for t in toks { push_report_seed(mut rs, t) }
+        wipe_str_vec(mut toks)
+    }
+}
+
+priv fn netsrc_collect_report_secrets(s: Server, mut rs: ReportSecrets) needs { std.sys.Fs, secrets.Secrets } {
+    for i in 0u64..NETSRC_SLOTS {
+        if s.netsrc.slots[i].has_cred {
+            netsrc_push_report_secret(mut rs, s.netsrc.slots[i].spec.kind, s.netsrc.slots[i].cred.expose())
+        }
+        if s.netsrc.slots[i].active && !s.netsrc.slots[i].spec.url.is_empty() {
+            let toks = netsrc_inline_url_secrets(s.netsrc.slots[i].spec.kind, s.netsrc.slots[i].spec.url)
+            for t in toks { push_report_seed(mut rs, t) }
+            wipe_str_vec(mut toks)
+        }
+    }
+    let accounts: Vec<(str, str)> = []
+    netsrc_collect_doc_accounts(s.book.collection, s.ctl.setup.raw, mut accounts)
+    netsrc_seed_doc_inline(s.ctl.setup.raw, mut rs)
+    for entry in s.book.lib.list(.Collection) {
+        let cpath = "${s.book.dir}/collections/${entry.id}.toml"
+        if !(exists(cpath) ?? false) { continue }
+        let label = if entry.name.is_empty() { entry.id.clone() } else { "${entry.name} (${entry.id})" }
+        let loaded: Option<str> = try std.sys.Fs.read_text(cpath)
+        let .Some(text) = loaded else {
+            mark_incomplete(mut rs, "saved collection '$label' could not be read")
+            continue
+        }
+        if text.is_empty() { continue }
+        let .Ok(parsed) = try toml.parse(text) else {
+            mark_incomplete(mut rs, "saved collection '$label' could not be parsed")
+            continue
+        }
+        let .Ok(doc) = try std.json.Value.parse(toml.encode_json(parsed, false)) else {
+            mark_incomplete(mut rs, "saved collection '$label' could not be parsed")
+            continue
+        }
+        netsrc_collect_doc_accounts(entry.id, doc, mut accounts)
+        netsrc_seed_doc_inline(doc, mut rs)
+    }
+    let hint = store_hint(s)
+    for pair in accounts {
+        match try stored(s, pair.0) {
+            .Ok(.Some(found)) => {
+                defer found.wipe()
+                netsrc_push_report_secret(mut rs, pair.1, found.expose())
+            },
+            .Ok(.None) => {},
+            .Err(_) => mark_incomplete(mut rs, "network source credential could not be read; $hint"),
+        }
+    }
+}
+
+// Redact RTMP(S) stream-name path segments after /app for restricted callers.
+// Returns (redacted_tail, has_play_name, changed). When has_play_name is true,
+// the caller also drops any ?query because RTMP sends stream?query as the play name.
+priv fn netsrc_redact_rtmp_tail(tail: str) -> (str, bool, bool) {
+    let n = tail.len()
+    let i = 0u64
+    while i < n && tail.byte(i) == '/' { i += 1 }
+    if i >= n { return (tail.clone(), false, false) }
+    while i < n && tail.byte(i) != '/' { i += 1 }
+    if i >= n { return (tail.clone(), false, false) }
+    let after_slash = i + 1
+    let j = after_slash
+    while j < n && tail.byte(j) == '/' { j += 1 }
+    if j >= n { return (tail.clone(), false, false) }
+    let rest = tail[after_slash..n].clone()
+    if is_redacted_placeholder(rest) { return (tail.clone(), true, false) }
+    ("${tail[0..after_slash]}[redacted]", true, true)
+}
+
+// Redact app-only RTMP(S) queries using isocast.remote's exact allowlist.
+// Unknown keys, bare values, and empty queries collapse to [redacted].
+priv fn netsrc_redact_rtmp_query(query: str) -> (str, bool) {
+    if query.is_empty() { return ("[redacted]", true) }
+    let parts: Vec<str> = []
+    let changed = false
+    let masked = false
+    for item in query.split("&") {
+        if isocast.remote.is_safe_rtmp_query_item(item) {
+            parts.push(item.clone())
+        } else if is_redacted_placeholder(item) {
+            if !masked { parts.push("[redacted]"); masked = true } else { changed = true }
+            if item != "[redacted]" { changed = true }
+        } else {
+            changed = true
+            if !masked { parts.push("[redacted]"); masked = true }
+        }
+    }
+    if !changed { return (query.clone(), false) }
+    (std.text.join(parts, "&"), true)
+}
+
+test "netsrc backoff, bitrate, staleness, account binding and RTMP path redaction" {
+    provide { Host.Disabled } {
+        let sl = NetSrcSlot { state: "connected", connected_ms: 1000, spec: NetSrcSpec { stale_ms: 2000 } }
+        netsrc_record_bytes(mut sl, 125000, 1000)
+        sl.last_media_ms = 1000
+        let kbps = netsrc_bitrate_kbps(sl, 2000, false)
+        assert kbps > 999.0 && kbps < 1001.0
+        assert netsrc_bitrate_kbps(sl, 2000, true) == 0.0
+        let (st1, age1) = netsrc_stale_info(sl, 2500, false)
+        assert !st1 && age1 == .Some(1500u64)
+        let (st2, age2) = netsrc_stale_info(sl, 3000, false)
+        assert st2 && age2 == .Some(2000u64)
+        let (st3, age3) = netsrc_stale_info(sl, 3000, true)
+        assert !st3 && age3.is_none()
+
+        sl.ever_live = true
+        netsrc_schedule_retry(mut sl, 5000, "down")
+        assert sl.state == "reconnecting" && sl.retry_at_ms == 5500 && sl.backoff_ms == 1000 && sl.reconnects == 1
+        for _ in 0..10 { netsrc_schedule_retry(mut sl, 10000, "down") }
+        assert sl.backoff_ms == NETSRC_BACKOFF_MAX_MS && sl.retry_at_ms == 40000
+    }
+    // Account keys are scoped by collection and origin.
+    let a1 = netsrc_account_for(NetSrcAccountKey { collection: "c1", id: "cam", kind: "rtsp", mode: "pull", url: "rtsp://192.0.2.1:554/a" })
+    let a2 = netsrc_account_for(NetSrcAccountKey { collection: "c1", id: "cam", kind: "rtsp", mode: "pull", url: "rtsp://192.0.2.1:554/b" })
+    let a3 = netsrc_account_for(NetSrcAccountKey { collection: "c1", id: "cam", kind: "rtsp", mode: "pull", url: "rtsp://192.0.2.2:554/a" })
+    let a4 = netsrc_account_for(NetSrcAccountKey { collection: "c2", id: "cam", kind: "rtsp", mode: "pull", url: "rtsp://192.0.2.1:554/a" })
+    assert !a1.is_empty() && a1 == a2 && a1 != a3 && a1 != a4
+    assert migration_account(a1).is_empty()
+
+    // RTMP pull stream-name redaction and round-trip.
+    assert redact_url("rtmp://127.0.0.1:1935/live") == "rtmp://127.0.0.1:1935/live"
+    // Blocker 4: full RTMP play name (including arbitrary and bare queries) and app-only queries.
+    for orig in [
+        "rtmp://127.0.0.1:1935/live/cam1?token=abc",
+        "rtmp://192.0.2.1/live/camera?x=ordinaryopaque",
+        "rtmp://192.0.2.1/live/camera?baresecret",
+        "rtmp://192.0.2.1/live/camera?",
+        "rtmp://192.0.2.1/live?x=ordinaryopaque",
+        "rtmp://192.0.2.1/live?baresecret",
+        "rtmp://192.0.2.1/live?backup=1&x=ordinaryopaque&y=two",
+    ] {
+        let red = redact_url(orig)
+        assert !red.contains("ordinaryopaque") && !red.contains("baresecret") && !red.contains("camera") && !red.contains("abc")
+        assert redact_url(red) == red
+        let restored = restore_redacted_value(isocast.proto.string(orig), isocast.proto.string(red), "url", "url")?
+        assert (restored.as_str() ?? "") == orig
+    }
+    assert redact_url("rtmp://192.0.2.1/live/camera?x=ordinaryopaque") == "rtmp://192.0.2.1/live/[redacted]"
+    assert redact_url("rtmp://192.0.2.1/live?backup=1&x=ordinaryopaque") == "rtmp://192.0.2.1/live?backup=1&[redacted]"
+    assert redact_url("rtmps://a.rtmp.youtube.com/live2?backup=1") == "rtmps://a.rtmp.youtube.com/live2?backup=1"
+    assert redact_url("rtmp://127.0.0.1:1935/live/[redacted]") == "rtmp://127.0.0.1:1935/live/[redacted]"
+    assert redact_url("rtsp://viewer:pw@127.0.0.1:8554/live") == "[private]"
+    assert isocast.remote.remote_call_denied("plan", b"{\"patch\":{\"sources\":[{\"id\":\"p\",\"kind\":\"rtmp\",\"url\":\"rtmp://192.0.2.1/live?backup=1&[redacted]\"}]}}").is_none()
+
+    // Blocker 5: inline RTMP play names and private query values are extracted for report seeding.
+    let toks = netsrc_inline_url_secrets("rtmp", "rtmp://192.0.2.1/live/mangoquartz?x=ordinaryopaque&bareval&backup=1")
+    assert toks.contains("mangoquartz") && toks.contains("ordinaryopaque") && toks.contains("bareval")
+    assert !toks.contains("backup=1")
+    let rtmp_sub = netsrc_inline_url_secrets("rtmp", "rtmp://192.0.2.1/live/feedpath?x=weekday;token=mango%2Bquartz,y=topaz")
+    assert rtmp_sub.contains("x=weekday;token=mango%2Bquartz,y=topaz")
+    assert rtmp_sub.contains("weekday;token=mango%2Bquartz,y=topaz")
+    assert rtmp_sub.contains("mango%2Bquartz") && rtmp_sub.contains("mango+quartz") && rtmp_sub.contains("topaz")
+    let rtsp_sub = netsrc_inline_url_secrets("rtsp", "rtsp://192.0.2.1:554/s?x=weekday;token=mango%2Bquartz,sig=amber&bare;secret=jade")
+    assert rtsp_sub.contains("mango%2Bquartz") && rtsp_sub.contains("mango+quartz")
+    assert rtsp_sub.contains("amber") && rtsp_sub.contains("jade")
+    assert !rtsp_sub.contains("weekday")
+}
+
+priv struct FailSecondStore {
+    entries: Vec<(str, Vec<u8>)> = [],
+    sets: u64 = 0,
+    fail_on: u64 = 0,
+    fail_get: str = "",
+    mutate_on_fail: bool = false,
+    fail_all_sets: bool = false,
+}
+
+priv layer MockFailSecrets(st: std.sync.Shared<std.sync.Mutex<FailSecondStore>>): secrets.Secrets {
+    fn get(key: secrets.Key) -> Option<secrets.Secret> fails { secrets.Error } {
+        let (bad, found) = st.with { m => m.with { cur =>
+            if !cur.fail_get.is_empty() && cur.fail_get == key.account {
+                let none: Option<secrets.Secret> = .None
+                (true, none)
+            } else {
+                let hit: Option<secrets.Secret> = .None
+                for e in cur.entries {
+                    if e.0 == key.account { hit = .Some(secrets.Secret.new(e.1)); break }
+                }
+                (false, hit)
+            }
+        } }
+        if bad { fail .Unavailable }
+        found
+    }
+    fn set(key: secrets.Key, value: secrets.Secret) fails { secrets.Error } {
+        let failed = st.with { m => m.with { mut cur =>
+            cur.sets += 1
+            let hit = cur.fail_all_sets || (cur.fail_on != 0 && cur.sets == cur.fail_on)
+            if !hit || cur.mutate_on_fail {
+                let raw = value.expose().to_vec()
+                let replaced = for i in 0..cur.entries.len() {
+                    if cur.entries[i].0 == key.account {
+                        cur.entries[i] = (key.account.clone(), raw.clone())
+                        break true
+                    }
+                } else { false }
+                if !replaced { cur.entries.push((key.account.clone(), raw)) }
+            }
+            hit
+        } }
+        if failed { fail .Unavailable }
+    }
+    fn delete(key: secrets.Key) -> bool fails { secrets.Error } {
+        st.with { m => m.with { mut cur =>
+            let before = cur.entries.len()
+            cur.entries.retain { e => e.0 != key.account }
+            cur.entries.len() != before
+        } }
+    }
+    fn list_accounts(_service: str) -> Vec<str> fails { secrets.Error } { [] }
+}
+
+test "netsrc commit rolls back on second write failure and pins old RTSP bare password" {
+    let store = std.sync.Shared.new_mutex(FailSecondStore {
+        entries: [("netsrc.v1:a", b"viewer:oldbarepw".to_vec())],
+        fail_on: 2,
+    })
+    defer std.sync.Shared.release_mutex(move store)
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, MockFailSecrets(store) } {
+        let cfg = Settings { os: "linux", home: "/h", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "dev.isocast.test", plugins: "/p", file_keys: false, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "/s", setup: "/setup.json",
+            cache: "/c", meter: "", shader: "", inject: "", hold: "", log: "/l", require_hw: false }
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"T","sources":[],"scenes":[]}"#)?
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s = Server { local: 1, book, ctl: isocast.control.Controller.new(setup), cfg, key: secrets.Secret.new([]) }
+        let out = isocast.control.Outcome { reply: .Immediate(r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#) }
+        let batch: Vec<NetSrcSecret> = [
+            NetSrcSecret { account: "netsrc.v1:a", kind: "rtsp", key: secrets.Secret.new(b"viewer:newpw1"), extra_pin: secrets.Secret.new(b"newpw1") },
+            NetSrcSecret { account: "netsrc.v1:b", kind: "rtmp", key: secrets.Secret.new(b"newkey2"), extra_pin: secrets.Secret.new([]) },
+        ]
+        defer netsrc_wipe_secrets(mut batch)
+        let err = netsrc_commit_imported(mut s, "apply", out, batch.view_of())
+        assert !err.is_empty() && !err.contains("incomplete")
+        let assert .Some(restored) = saved_secret(s, "netsrc.v1:a")
+        defer restored.wipe()
+        assert std.bytes.eq(restored.expose(), b"viewer:oldbarepw")
+        assert saved_secret(s, "netsrc.v1:b").is_none()
+        // Read error on snapshot aborts before any write and leaves existing key intact.
+        store.with { m => m.with { mut cur => cur.sets = 0; cur.fail_on = 0; cur.fail_get = "netsrc.v1:a" } }
+        let rerr = netsrc_commit_imported(mut s, "apply", out, batch.view_of())
+        assert rerr.contains("cannot read")
+        assert store.with { m => m.with { cur => cur.sets } } == 0
+        // Failing entry that already mutated storage (rename before dir-sync error) is rolled back and pinned.
+        store.with { m => m.with { mut cur =>
+            cur.fail_get = ""; cur.sets = 0; cur.fail_on = 2; cur.mutate_on_fail = true
+            cur.entries.push(("netsrc.v1:b", b"oldkey2".to_vec()))
+        } }
+        let merr = netsrc_commit_imported(mut s, "apply", out, batch.view_of())
+        assert !merr.is_empty() && !merr.contains("incomplete")
+        let assert .Some(rb) = saved_secret(s, "netsrc.v1:b")
+        defer rb.wipe()
+        assert std.bytes.eq(rb.expose(), b"oldkey2")
+        let rs_fail = collect_report_secrets(s)
+        defer wipe_report_secrets(mut rs_fail)
+        assert !scrub_with_report_secrets(rs_fail, "oldkey2 newkey2").contains("oldkey2")
+        assert !scrub_with_report_secrets(rs_fail, "oldkey2 newkey2").contains("newkey2")
+        // Restore failure on the failing entry bumps cred_rev and reports incomplete rollback.
+        let rev0 = s.netsrc.cred_rev
+        store.with { m => m.with { mut cur => cur.sets = 0; cur.fail_on = 0; cur.mutate_on_fail = false; cur.fail_all_sets = true } }
+        let ierr = netsrc_commit_imported(mut s, "apply", out, batch.view_of())
+        assert ierr.contains("rollback incomplete") && s.netsrc.cred_rev > rev0
+        // Now succeed and confirm the old bare RTSP password is pinned for bug reports.
+        store.with { m => m.with { mut cur => cur.fail_on = 0; cur.fail_all_sets = false } }
+        assert netsrc_commit_imported(mut s, "apply", out, batch.view_of()).is_empty()
+        let rs = collect_report_secrets(s)
+        defer wipe_report_secrets(mut rs)
+        assert !scrub_with_report_secrets(rs, "failed with oldbarepw").contains("oldbarepw")
+        assert !scrub_with_report_secrets(rs, "failed with newpw1").contains("newpw1")
+        wipe_pins(mut s.pins)
+    }
+}
+
+test "network input state codes skip waiting-for-publisher and classify failures" {
+    assert netsrc_state_code("listening", false, "") == ""
+    assert netsrc_state_code("listening", false, "peer disconnected") == ""
+    assert netsrc_state_code("connecting", false, "") == ""
+    assert netsrc_state_code("idle", false, "") == ""
+    assert netsrc_state_code("off", false, "") == ""
+    assert netsrc_state_code("connected", false, "") == ""
+    assert netsrc_state_code("connected", true, "") == "no_media"
+    assert netsrc_state_code("waiting_for_key", false, "stream key required") == "needs_key"
+    assert netsrc_state_code("reconnecting", false, "cannot listen on port 1935 (address in use)") == "port_in_use"
+    assert netsrc_state_code("reconnecting", false, "cannot listen on 0.0.0.0:1935") == "bind_failed"
+    assert netsrc_state_code("reconnecting", false, "camera requires legacy MD5 digest auth; set allow_md5 to true") == "auth_md5_disabled"
+    assert netsrc_state_code("reconnecting", false, "RTSP authentication required; set credentials with source_credential_set") == "auth_required"
+    assert netsrc_state_code("reconnecting", false, "RTSP authentication failed (401)") == "auth_failed"
+    assert netsrc_state_code("reconnecting", false, "TLS handshake failed") == "tls_failed"
+    assert netsrc_state_code("reconnecting", false, "invalid RTSP URL") == "invalid_url"
+    assert netsrc_state_code("reconnecting", false, "RTMP stream refused") == "stream_refused"
+    assert netsrc_state_code("reconnecting", false, "connection timed out") == "timeout"
+    assert netsrc_state_code("reconnecting", false, "invalid or unsupported RTSP SDP") == "unsupported_format"
+    assert netsrc_state_code("reconnecting", false, "peer disconnected") == "reconnecting"
+    assert ingest_srt_error_code("srt: passphrase required for encrypted source phone") == "needs_passphrase"
+    assert ingest_srt_error_code("srt: invalid stored passphrase") == "key_error"
+    assert ingest_srt_error_code("srt: malformed key") == "key_error"
+    assert ingest_srt_error_code("bonding: use mode=listener") == "invalid_url"
+    assert ingest_srt_error_code("cannot bind: address in use") == "port_in_use"
+    assert ingest_srt_error_code("cannot listen on 0.0.0.0:9000") == "bind_failed"
+}

@@ -1,0 +1,344 @@
+/// OBS transition presets, active transition selection, and per-scene overrides.
+namespace isocast.obs
+
+priv const MAX_TRANSITION_MS: u64 = 10000
+
+priv struct TransitionSpec {
+    priv kind: str,
+    priv duration_ms: u64 = 0,
+    priv direction: str = "",
+    priv swipe_in: bool = false,
+    priv color: str = "",
+    priv switch_point: f64 = 50.0,
+    priv pattern: str = "",
+    priv image: str = "",
+    priv softness: f64 = 0.03,
+    priv invert: bool = false,
+    priv file: str = "",
+    priv matte_layout: str = "",
+    priv cut_point_ms: u64 = 0,
+    priv has_cut_point: bool = false,
+}
+
+priv struct ConfiguredTransition {
+    priv name: str,
+    priv uuid: str,
+    priv raw_kind: str,
+    priv base_kind: str,
+    priv spec: Option<TransitionSpec>,
+    priv err: str,
+}
+
+priv struct TransitionTable {
+    priv duration_ms: u64,
+    priv items: Vec<ConfiguredTransition>,
+}
+
+priv fn transition_ms(label: str, node: Option<std.json.DocNode>, fallback: u64, mut report: ImportResult) -> u64 {
+    let .Some(v) = node else { return fallback }
+    let .Some(raw) = v.as_f64() else {
+        note(mut report, "transition", "$label has an invalid duration; using $fallback ms")
+        return fallback
+    }
+    if !raw.is_finite() || raw < 0.0 {
+        note(mut report, "transition", "$label has an invalid duration; using $fallback ms")
+        return fallback
+    }
+    let ms = if raw >= MAX_TRANSITION_MS.to_f64() { MAX_TRANSITION_MS } else { raw.round().to_u64() }
+    if raw > MAX_TRANSITION_MS.to_f64() {
+        note(mut report, "transition", "$label lasts longer than $MAX_TRANSITION_MS ms in OBS; using $ms ms")
+    }
+    ms
+}
+
+priv fn valid_direction(raw: str) -> str {
+    match raw {
+        "up" | "down" | "right" | "left" => raw.clone(),
+        _ => "left",
+    }
+}
+
+priv fn luma_basename(image: str) -> str {
+    let start = 0u64
+    for i in 0..image.len() {
+        let c = image.byte(i)
+        if c == '/' || c == '\\' { start = i + 1 }
+    }
+    let tail = image[start..image.len()].clone()
+    std.text.ascii_lower_str(tail)
+}
+
+priv fn read_transition(raw_kind: str, s: std.json.DocNode, ms: u64, mut report: ImportResult) -> (Option<TransitionSpec>, str) {
+    let base = unversioned(raw_kind)
+    let dur = std.num.max(1u64, std.num.min(ms, MAX_TRANSITION_MS))
+    let dir_raw = text(s, "direction")
+    let dir = if dir_raw.is_empty() { "left" } else { valid_direction(dir_raw) }
+    match base {
+        "Cut" | "cut" | "cut_transition" => (.Some(TransitionSpec { kind: "cut", duration_ms: 0 }), ""),
+        "Fade" | "fade" | "fade_transition" => (.Some(TransitionSpec { kind: "fade", duration_ms: dur }), ""),
+        "Slide" | "slide" | "slide_transition" => {
+            if !dir_raw.is_empty() && !(dir_raw is "left" | "right" | "up" | "down") {
+                return (.None, "unknown slide direction \"$dir_raw\"")
+            }
+            (.Some(TransitionSpec { kind: "slide", duration_ms: dur, direction: dir }), "")
+        },
+        "Swipe" | "swipe" | "swipe_transition" => {
+            if !dir_raw.is_empty() && !(dir_raw is "left" | "right" | "up" | "down") {
+                return (.None, "unknown swipe direction \"$dir_raw\"")
+            }
+            (.Some(TransitionSpec { kind: "swipe", duration_ms: dur, direction: dir, swipe_in: flag(s, "swipe_in", false) }), "")
+        },
+        "fade_to_color_transition" => {
+            let col = obs_color(int_val(s, "color") ?? 0xFF000000, false)
+            let sp = (raw_number(s, "switch_point") ?? 50.0).clamp(0.0, 100.0)
+            (.Some(TransitionSpec { kind: "fade_to_color", duration_ms: dur, color: col, switch_point: sp }), "")
+        },
+        "wipe_transition" => {
+            let img_raw = text(s, "luma_image")
+            let image = if img_raw.is_empty() { "linear-h.png" } else { img_raw }
+            let name = luma_basename(image)
+            let stem = name.strip_suffix(".png") ?? name
+            let custom = ""
+            let pattern = if stem.starts_with("linear-v") { "vertical" }
+                else if stem.starts_with("linear-t") || stem.starts_with("linear-b") { "diagonal" }
+                else if stem.starts_with("linear") { "horizontal" }
+                else if stem.starts_with("barndoor-v") { "barn_door_vertical" }
+                else if stem.starts_with("barndoor") { "barn_door_horizontal" }
+                else if stem.starts_with("blinds-v") { "blinds_vertical" }
+                else if stem.starts_with("blinds") { "blinds_horizontal" }
+                else if stem.starts_with("box") { "box" }
+                else if stem.starts_with("circle") || stem.starts_with("spiral") { "circle" }
+                else if stem.starts_with("diamond") { "diamond" }
+                else if stem.starts_with("clock") || stem.starts_with("radial") { "clock" }
+                else if stem.starts_with("checker") { "checkerboard" }
+                else if image.contains("/") || image.contains("\\") {
+                    if is_network_uri(image) || image.contains("\0") {
+                        return (.None, "luma wipe image must be a local file")
+                    }
+                    custom = image.clone()
+                    "horizontal"
+                } else {
+                    note(mut report, "transition", "luma wipe image has no built-in match; using a horizontal wipe")
+                    "horizontal"
+                }
+            let soft = (raw_number(s, "luma_softness") ?? 0.03).clamp(0.0, 1.0)
+            let inv = flag(s, "luma_invert", false)
+            (.Some(TransitionSpec { kind: "luma_wipe", duration_ms: dur, pattern, image: custom, softness: soft, invert: inv }), "")
+        },
+        "obs_stinger_transition" => {
+            let path = text(s, "path")
+            if path.trim().is_empty() || path.contains("\0") {
+                return (.None, "a stinger with no video file")
+            }
+            if is_network_uri(path) {
+                return (.None, "a stinger video must be a local file")
+            }
+            let spec = TransitionSpec { kind: "stinger", duration_ms: dur, file: path.clone() }
+            let point = raw_number(s, "transition_point") ?? 0.0
+            if flag(s, "track_matte_enabled", false) {
+                let layout = match int_val(s, "track_matte_layout") ?? 0 {
+                    0 => "side_by_side",
+                    1 => "stacked",
+                    _ => return (.None, "a track matte in a separate file isn't supported"),
+                }
+                spec.matte_layout = layout
+            } else if (int_val(s, "tp_type") ?? 0) != 0 {
+                note(mut report, "transition", "stinger cut point counts frames; it cuts at the video's middle instead")
+            } else if point > 0.0 {
+                let cp = point.round().clamp(1.0, 3600000.0).to_u64()
+                spec.cut_point_ms = cp
+                spec.has_cut_point = true
+            }
+            (.Some(spec), "")
+        },
+        "move_transition" => (.Some(TransitionSpec { kind: "move", duration_ms: dur }), ""),
+        _ => (.None, "there is no matching transition"),
+    }
+}
+
+priv fn write_transition_spec(mut w: std.json.Writer, t: TransitionSpec) {
+    w.begin_object()
+    w.field_str("kind", t.kind)
+    if t.kind != "cut" { w.field_u64("duration_ms", std.num.clamp(t.duration_ms, 1, MAX_TRANSITION_MS)) }
+    match t.kind {
+        "slide" => w.field_str("direction", if t.direction.is_empty() { "left" } else { t.direction }),
+        "swipe" => {
+            w.field_str("direction", if t.direction.is_empty() { "left" } else { t.direction })
+            if t.swipe_in { w.field_bool("swipe_in", true) }
+        },
+        "fade_to_color" => {
+            w.field_str("color", t.color)
+            w.field_f64("switch_point", t.switch_point)
+        },
+        "luma_wipe" => {
+            w.field_str("pattern", t.pattern)
+            if !t.image.is_empty() { w.field_str("image", t.image) }
+            w.field_f64("softness", t.softness)
+            if t.invert { w.field_bool("invert", true) }
+        },
+        "stinger" => {
+            w.field_str("file", t.file)
+            if !t.matte_layout.is_empty() {
+                w.key("matte")
+                w.begin_object()
+                w.field_str("layout", t.matte_layout)
+                w.end_object()
+            } else if t.has_cut_point {
+                w.field_u64("cut_point_ms", t.cut_point_ms)
+            }
+        },
+        _ => {},
+    }
+    w.end_object()
+}
+
+priv fn build_transitions(root: std.json.DocNode, mut report: ImportResult) -> TransitionTable fails { Error } {
+    let duration_ms = transition_ms("the transition", root.get("transition_duration"), 300, mut report)
+    let items: Vec<ConfiguredTransition> = []
+    let names = std.BTreeSet.new<str>()
+    if root.get("transitions") is .Some(arr) && arr.is_array() {
+        let it = arr.elems()
+        let count = 0u64
+        while it.next(arr) is .Some(t) {
+            count += 1
+            if count > 256 { fail .CountLimit }
+            let name = text(t, "name")
+            let raw_kind = obs_kind_raw(t)
+            let base_kind = unversioned(raw_kind)
+            let label = "transition \"$name\""
+            if name.trim().is_empty() || !names.insert(name.clone()) {
+                skip(mut report, label, raw_kind, "a preset needs a unique, nonempty name")
+                continue
+            }
+            let dur_node = if t.get("duration").is_some() { t.get("duration") } else { t.get("transition_duration") }
+            let ms = transition_ms(label, dur_node, duration_ms, mut report)
+            let s = t.get("settings") ?? t
+            let (spec, err) = read_transition(raw_kind, s, ms, mut report)
+            items.push(ConfiguredTransition { name, uuid: text(t, "uuid"), raw_kind, base_kind, spec, err })
+        }
+    }
+    TransitionTable { duration_ms, items }
+}
+
+// Returns (found_index_or_none, ambiguous_error).
+priv fn find_transition(tbl: TransitionTable, reference: str) -> (Option<u64>, str) {
+    for i in 0..tbl.items.len() {
+        let t = tbl.items[i]
+        if t.name == reference || (!t.uuid.is_empty() && t.uuid == reference) {
+            return (.Some(i), "")
+        }
+    }
+    let want = unversioned(reference)
+    let first: Option<u64> = .None
+    for i in 0..tbl.items.len() {
+        if tbl.items[i].base_kind == want {
+            if first.is_some() { return (.None, "more than one transition has that id") }
+            first = .Some(i)
+        }
+    }
+    (first, "")
+}
+
+priv fn scene_transition(label: str, node: std.json.DocNode, tbl: TransitionTable, mut report: ImportResult) -> Option<TransitionSpec> {
+    let .Some(priv_s) = node.get("private_settings") else { return .None }
+    if !priv_s.is_object() { return .None }
+    let saved_opt = priv_s.get("transition")
+    let id = text(priv_s, "transition_id")
+    if id.is_empty() {
+        if saved_opt is .Some(sv) && sv.is_object() { id = text(sv, "id") }
+    }
+    let reference = ""
+    if saved_opt is .Some(sv) {
+        if sv.as_str() is .Some(rs) { reference = rs.clone() }
+        else if sv.is_object() { reference = text(sv, "name") }
+    }
+    if reference.is_empty() { reference = id.clone() }
+    if reference.is_empty() { return .None }
+    let settings_opt = priv_s.get("transition_settings")
+    if settings_opt.is_none() {
+        if saved_opt is .Some(sv) && sv.is_object() { settings_opt = sv.get("settings") }
+    }
+    let spec_opt: Option<TransitionSpec> = .None
+    let err = ""
+    if !id.is_empty() && settings_opt is .Some(st) && st.is_object() {
+        let (sp, er) = read_transition(id, st, tbl.duration_ms, mut report)
+        spec_opt = sp; err = er
+    } else {
+        let (idx_opt, ferr) = find_transition(tbl, reference)
+        if !ferr.is_empty() {
+            err = ferr
+        } else if idx_opt is .Some(i) {
+            spec_opt = tbl.items[i].spec.clone()
+            err = tbl.items[i].err.clone()
+        } else {
+            let which = if !id.is_empty() { id } else { reference }
+            let st = settings_opt ?? priv_s
+            let (sp, er) = read_transition(which, st, tbl.duration_ms, mut report)
+            spec_opt = sp; err = er
+        }
+    }
+    let .Some(spec) = spec_opt else {
+        skip(mut report, label, "scene", "transition \"$reference\": $err; using the collection's transition")
+        return .None
+    }
+    if spec.kind != "cut" {
+        let dur_node: Option<std.json.DocNode> = if priv_s.get("transition_duration").is_some() {
+            priv_s.get("transition_duration")
+        } else if saved_opt is .Some(sv) && sv.is_object() {
+            sv.get("duration")
+        } else {
+            .None
+        }
+        spec.duration_ms = std.num.max(1u64, transition_ms("$label's transition", dur_node, spec.duration_ms, mut report))
+    }
+    .Some(spec)
+}
+
+priv fn write_transitions(mut w: std.json.Writer, root: std.json.DocNode, tbl: TransitionTable,
+    has_filtered_scene: bool, mut report: ImportResult) {
+    let cur_raw = text(root, "current_transition")
+    let current = if cur_raw.is_empty() { "Fade" } else { cur_raw }
+    let (sel_idx, sel_err) = find_transition(tbl, current)
+    let active_kind = "transition"
+    let active_spec: Option<TransitionSpec> = .None
+    let active_err = ""
+    if !sel_err.is_empty() {
+        active_err = sel_err
+    } else if sel_idx is .Some(i) {
+        active_kind = tbl.items[i].raw_kind.clone()
+        active_spec = tbl.items[i].spec.clone()
+        active_err = tbl.items[i].err.clone()
+    } else {
+        active_kind = current.clone()
+        let (sp, er) = read_transition(current, root, tbl.duration_ms, mut report)
+        active_spec = sp
+        active_err = er
+    }
+    let has_preset = tbl.items.any { t => t.spec.is_some() }
+    if has_preset {
+        w.key("transition_presets")
+        w.begin_object()
+    }
+    for i in 0..tbl.items.len() {
+        let t = tbl.items[i]
+        if t.spec is .Some(sp) {
+            w.key(t.name)
+            write_transition_spec(mut w, sp)
+        } else if !(sel_idx is .Some(si) && si == i) {
+            skip(mut report, "transition \"${t.name}\"", t.raw_kind, t.err)
+        }
+    }
+    if has_preset { w.end_object() }
+    let chosen = if active_spec is .Some(sp) {
+        sp
+    } else {
+        let ms = std.num.max(1u64, tbl.duration_ms)
+        skip(mut report, "transition \"$current\"", active_kind, "$active_err; a $ms ms fade instead")
+        TransitionSpec { kind: "fade", duration_ms: ms }
+    }
+    if chosen.kind == "move" && has_filtered_scene {
+        note(mut report, "transition", "Move transitions to or from a filtered scene use a fade to preserve the scene's effects")
+    }
+    w.key("transition")
+    write_transition_spec(mut w, chosen)
+}
