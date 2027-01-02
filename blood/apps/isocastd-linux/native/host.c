@@ -51,6 +51,15 @@ void iso_raise_nofile(void) {
     }
 }
 
+void iso_init_driver_env(void) {
+    /* Entry thread only, before any worker threads start. On NixOS, VA-API
+     * drivers live in /run/opengl-driver/lib/dri; keep any caller override. */
+    const char *cur = getenv("LIBVA_DRIVERS_PATH");
+    if ((!cur || !cur[0]) && access("/run/opengl-driver/lib/dri", X_OK) == 0) {
+        (void)setenv("LIBVA_DRIVERS_PATH", "/run/opengl-driver/lib/dri", 1);
+    }
+}
+
 // Retain this non-inheritable descriptor until process exit, even on a
 // failed startup. Never unlink the file: every contender locks the same inode.
 int32_t iso_lock(const char *src, size_t n) {

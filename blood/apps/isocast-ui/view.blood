@@ -1,5 +1,5 @@
 /// The window: a titlebar with the layout switcher, the desk of panes, and a
-/// status bar you can run a show from. Panes tile without gaps; every edge can
+/// status bar with read-only output status. Panes tile without gaps; every edge can
 /// be dragged and every tab can move.
 namespace isocast_ui
 
@@ -26,7 +26,7 @@ pub fn window(m: Model, mut v: ui.View<Msg>, wide: f32, tall: f32) {
             board_strips(m, mut v, p, wide - side_w, tall, strips_h)
             if !m.framex.hide_status {
                 hairline(mut v, "status-line", p.line)
-                status_bar(m, mut v, p)
+                status_bar(m, mut v, p, wide - side_w, desk_h)
             }
         }
         let body_tall = if m.framex.hide_status { tall + STATUS + 1.0 } else { tall }
@@ -62,7 +62,7 @@ priv fn keys(m: Model, mut v: ui.View<Msg>) {
     v.key(.Char { ch: 122u32 }, shift_cmd, .Redo)
     v.key(.Char { ch: 121u32 }, cmd, .Redo)
     v.key(.Char { ch: 101u32 }, cmd, .Desk(.Edit))
-    v.key(.Char { ch: 114u32 }, cmd, record_msg(m, .Bar))
+    v.key(.Char { ch: 114u32 }, cmd, record_msg(m))
     v.key(.Char { ch: 110u32 }, shift_cmd, .AddScene)
     v.key(.Char { ch: 97u32 }, shift_cmd, .AddSource)
     if m.studio { v.key(.Enter, cmd, .Take) }
@@ -171,7 +171,7 @@ priv fn tab_label(m: Model, d: Dock) -> str {
 
 priv fn tab_light(m: Model, p: Pal, d: Dock) -> Option<ui.Color> {
     match d {
-        .Program => .Some(if !m.ready() { p.faint } else if m.covered { p.amber } else { p.red })
+        .Program => .Some(if !m.ready() { p.faint } else if m.covered { p.amber } else if m.rec is .Recording || m.stream is .Live { p.red } else if m.rec is .Paused | .Starting || m.stream is .Connecting | .Reconnecting { p.amber } else { p.faint })
         .Preview => .Some(p.green)
         _ => .None
     }
@@ -367,6 +367,7 @@ priv fn tab_bar(m: Model, mut v: ui.View<Msg>, p: Pal, t: Tree, a: Pane, w: f32,
                 tab(m, mut v, p, t, n.docks[k], k == n.active, widths)
                 used += widths[n.docks[k].ix()]
             }
+            if !m.desk.edit && edit <= 0.004 && n.docks[n.active] is .Program { used += program_tally(m, mut v, p, w - used) }
             v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
             let room = w - used
             if edit > 0.004 { edit_tools(mut v, p, a, n, room, edit) } else { pane_tools(m, mut v, p, a, n, room) }
@@ -493,49 +494,68 @@ priv fn landing(m: Model, mut v: ui.View<Msg>, p: Pal, t: Tree, panes: [Pane], w
     }
 }
 
-/// A slot of the status bar. With `clock` the host draws the time after its text, on the bar's own fill.
-/// One that can't do anything right now is dimmed.
-priv fn slot(mut v: ui.View<Msg>, p: Pal, key: str, w: f32, light: Option<ui.Color>, text: str, on: bool, clock: bool, able: bool, move msg: Msg) {
-    let g = if clock || !able { 0.0 } else { glow(mut v, v.scope_id().child(key), "hot-$key") }
+/// A clickable slot of the status bar. One that can't do anything right now is dimmed.
+priv fn slot(mut v: ui.View<Msg>, p: Pal, key: str, w: f32, light: Option<ui.Color>, text: str, on: bool, able: bool, move msg: Msg) {
+    let g = if !able { 0.0 } else { glow(mut v, v.scope_id().child(key), "hot-$key") }
     let st = v.style(ui.Style { bg: .Some(p.control.scale_alpha(g)), opacity: if able { 1.0 } else { 0.5 } })
     v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: PAD }, style: st }) { mut v =>
         if light is .Some(c) { dot(mut v, "light", c) }
         let (f, c) = if on { (small_strong(), p.ink) } else { (small(), p.dim) }
-        if clock {
-            say(mut v, "t", text, f, c)
-            v.stack("time", ui.Box { w: .Fixed { pt: 56.0 }, h: .Fixed { pt: 14.0 } }) { mut v =>
-                hole(mut v, "hole", 56.0, 14.0)
-                native_layer(mut v, "clock", SLOT_CLOCK, 56.0, 14.0)
-            }
-        } else { fill_text(mut v, "t", text, f, c) }
+        fill_text(mut v, "t", text, f, c)
     }
     v.on_click(move msg)
     upright(mut v, "$key-edge", p.line)
 }
 
-/// Record, stream, cover and replay, always in reach; then what happened or needs seeing to; then the numbers.
-priv fn status_bar(m: Model, mut v: ui.View<Msg>, p: Pal) {
+/// Read-only status-bar recording readout, shown only while active and when the
+/// Program header tally is not visible. On a native layer host the host draws the
+/// running clock on the bar's own fill.
+priv fn record_readout(m: Model, mut v: ui.View<Msg>, p: Pal, after_stream: bool) -> f32 {
+    if m.rec is .Idle { return 0.0 }
+    let ticking = m.native && m.rec is .Recording
+    let (light, label, clock, tone) = match m.rec {
+        .Recording => (p.red, "Recording", clock_text(m.elapsed_ms()), p.red_ink)
+        .Paused => (p.amber, "Paused", clock_text(m.elapsed_ms()), p.amber_ink)
+        .Starting => (p.amber, "Starting recording\u{2026}", "", p.amber_ink)
+        _ => (p.amber, "Stopping recording\u{2026}", "", p.amber_ink)
+    }
+    let f = small_strong()
+    let lw = v.measure_text(label, f).ceil() + 1.0
+    let cw = if ticking { 56.0 + 6.0 } else if clock.is_empty() { 0.0 } else { std.num.max(v.measure_text(clock, f).ceil(), v.measure_text("00:00:00", f).ceil()) + 6.0 }
+    let lpad = if after_stream { 8.0 } else { PAD }
+    let w = lpad + 6.0 + 6.0 + lw + cw + PAD
+    v.row("record", ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: lpad, right: PAD } }) { mut v =>
+        dot(mut v, "light", light)
+        say(mut v, "t", label, f, tone)
+        if ticking {
+            v.stack("time", ui.Box { w: .Fixed { pt: 56.0 }, h: .Fixed { pt: 14.0 } }) { mut v =>
+                hole(mut v, "hole", 56.0, 14.0)
+                native_layer(mut v, "clock", SLOT_CLOCK, 56.0, 14.0)
+            }
+        } else if !clock.is_empty() {
+            say(mut v, "time", clock, f, p.ink)
+        }
+    }
+    w
+}
+
+/// Fallback read-only output status (only when the Program header tally is hidden),
+/// then cover and replay, notes, and the numbers.
+priv fn status_bar(m: Model, mut v: ui.View<Msg>, p: Pal, desk_w: f32, desk_h: f32) {
     let wide = v.width()
     let bar = v.style(ui.Style { bg: .Some(p.bar) })
+    let active = !(m.rec is .Idle) || !(m.stream is .Offline)
+    let fallback = active && !program_tally_visible(m, mut v, p, desk_w, desk_h)
+    let show_rec = fallback && !(m.rec is .Idle)
     v.row("status", ui.Box { h: .Fixed { pt: STATUS }, align: .Center, style: bar }) { mut v =>
-        let on = m.desk.place is .Bar && !(m.desk.ask is .None)
-        let t = v.spring("ask", if on { 1.0 } else { 0.0 }, QUICK)
         let able = far_may_operate(m)
-        let used = 0.0f32
-        if on && m.desk.ask is .Stop { used += bar_question(m, mut v, p, t) } else {
-            let ticking = m.native && m.rec is .Recording
-            let w = if m.rec is .Idle { 74.0 } else if m.recording() { 112.0 } else { 90.0 }
-            slot(mut v, p, "record", w, .Some(if m.rec is .Idle { p.faint } else if m.rec is .Recording { p.red } else { p.amber }), if ticking { "REC" } else { record_text(m) },
-                !(m.rec is .Idle), ticking, able, record_msg(m, .Bar))
-            used += w + 1.0
-        }
-        if on && !(m.desk.ask is .Stop) { used += bar_question(m, mut v, p, t) } else {
-            used += board_stream_slot(m, mut v, p, able)
-        }
+        let used = board_stream_slot(m, mut v, p, fallback, show_rec)
+        if show_rec { used += record_readout(m, mut v, p, used > 0.0) }
+        if used > 0.0 { upright(mut v, "air-edge", p.line); used += 1.0 }
         let (cover, tone): (f32, Option<ui.Color>) = match m.cover { .Off => (60.0, .None), .On => (72.0, .Some(p.amber)), .PendingOn => (92.0, .Some(p.faint)), .PendingOff => (104.0, .Some(p.amber)), .Unknown => (72.0, .Some(p.amber)) }
-        slot(mut v, p, "cover", cover, tone, if m.cover_waits() { m.cover_label() } else { "Cover" }, m.cover is .On, false, able, .Cover)
+        slot(mut v, p, "cover", cover, tone, if m.cover_waits() { m.cover_label() } else { "Cover" }, m.cover is .On, able, .Cover)
         used += cover + 1.0
-        if m.can_replay() { slot(mut v, p, "replay", 86.0, .None, "Save replay", false, false, able, .Replay); used += 87.0 }
+        if m.can_replay() { slot(mut v, p, "replay", 86.0, .None, "Save replay", false, able, .Replay); used += 87.0 }
         // Only what's known: a number nobody measures is left to Stats, which says so.
         let s = m.stats
         let numbers: Vec<(str, str, f32, ui.Color)> = []
@@ -606,20 +626,6 @@ priv fn note_text(mut v: ui.View<Msg>, key: str, text: str, room: f32, c: ui.Col
     v.row(key, ui.Box { w: .Fixed { pt: w } }) { mut v => one_line(mut v, "t", text, w, small(), c) }
 }
 
-/// A status slot widened into its own confirmation, whole at once; its words fade in. How wide it is.
-priv fn bar_question(m: Model, mut v: ui.View<Msg>, p: Pal, t: f32) -> f32 {
-    let bad = !(m.desk.ask is .Live)
-    let (text, yes, no, act) = question(m, m.desk.ask)
-    let st = v.style(ui.Style { bg: .Some(if bad { ui.Color.mix_srgb(p.bar, p.red, 0.1) } else { p.control }), opacity: 0.4 + 0.6 * t })
-    v.row("question", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 4.0, pad: ui.Insets { left: PAD, right: 4.0 }, style: st }) { mut v =>
-        say(mut v, "text", text, small_strong(), if bad { p.red_ink } else { p.ink })
-        v.spacer("gap", .Fixed { pt: 4.0 }, .Fixed { pt: 1.0 })
-        button(mut v, p, "yes", yes, if bad { .Danger } else { .Solid }, .Hug, 18.0, true, act)
-        button(mut v, p, "no", no, .Quiet, .Hug, 18.0, true, .Desk(.Never))
-    }
-    upright(mut v, "question-edge", p.line)
-    PAD + 53.0 + v.measure_text(text, small_strong()) + v.measure_text(yes, small_strong()) + v.measure_text(no, small_strong())
-}
 
 priv fn on_msg(mut m: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     let _ = update(mut m, move msg)
@@ -906,7 +912,7 @@ test "with no engine the Program says so and offers a retry or the sample, and n
                 assert findings(w) == 0
                 press(mut w, mut m, mut sh, [ui.Input.Key { key: .Char { ch: 114u32 }, mods: ui.Mods { cmd: true } }])
                 assert m.rec is .Idle && m.note == "The engine is offline"
-                let note = dock_id(m, .Program).child("monitor").child("well").child("engine").child("act")
+                let note = dock_id(m, .Program).child("monitor").child("well-pad").child("well").child("engine").child("act")
                 assert click(mut w, mut m, mut sh, note.child("retry")) && m.engine is .Starting
                 m.engine = .Down
                 redraw(mut w, m, mut sh)
@@ -966,37 +972,151 @@ test "Studio Mode takes the preview to program, and scene rows pick the preview"
     }
 }
 
-test "going live and stopping ask in place, and the status bar can run a show on its own" {
+test "recording and streaming toggle in one click without shifting, and the status bar stays quiet unless Program tally is hidden" {
     provide { std.sys.Host } {
-        for (w0, h0) in sizes() {
-            let m = opened(2)
-            let sh = ui.FakeShell {}
-            let w = ui.Scene.open<Msg>(8192, w0, h0)
-            let ns = 1000000000u64
-            settle(mut w, m, mut sh)
-            let c = dock_id(m, .Controls).child("buttons").child("on-air")
-            assert click(mut w, mut m, mut sh, c.child("stream").child("go"))
-            land(mut w, mut m, mut sh, mut ns)
-            assert m.desk.ask is .Live && m.stream is .Offline && findings(w) == 0
-            assert click(mut w, mut m, mut sh, c.child("ask").child("answers").child("yes"))
-            land(mut w, mut m, mut sh, mut ns)
-            assert m.stream is .Live && m.desk.ask is .None && findings(w) == 0
-            let bar = at(["app", "main", "status"])
-            assert click(mut w, mut m, mut sh, bar.child("record"))
-            assert m.rec is .Recording
-            assert click(mut w, mut m, mut sh, bar.child("record"))
-            land(mut w, mut m, mut sh, mut ns)
-            assert m.desk.ask is .Stop && findings(w) == 0
-            assert click(mut w, mut m, mut sh, bar.child("question").child("no"))
-            assert m.rec is .Recording && m.desk.ask is .None
-            assert click(mut w, mut m, mut sh, bar.child("record"))
-            land(mut w, mut m, mut sh, mut ns)
-            assert click(mut w, mut m, mut sh, bar.child("question").child("yes"))
-            assert m.rec is .Idle
-            assert click(mut w, mut m, mut sh, bar.child("cover"))
-            assert click(mut w, mut m, mut sh, bar.child("replay"))
-            assert m.covered && m.replays == 1 && m.note_left() > 0.9 && findings(w) == 0
+        let dp = dark()
+        for (w0, h0) in [(1100.0f32, 680.0f32), (1280.0f32, 800.0f32), (1440.0f32, 900.0f32)] {
+            for i in 0..preset_layouts().len() {
+                let m = opened(i)
+                m.now_ms = 1000
+                // Every preset (including Gaming) keeps Controls visible.
+                assert m.tree().shows(.Controls)
+                let sh = ui.FakeShell {}
+                let w = ui.Scene.open<Msg>(8192, w0, h0)
+                settle(mut w, m, mut sh)
+                assert findings(w) == 0
+                // Idle: no "Not streaming" / "Not recording" text, neutral Program dot, no tally.
+                let bar = at(["app", "main", "status"])
+                assert w.rect_of(bar.child("stream")).is_none() && w.rect_of(bar.child("record")).is_none()
+                assert tab_light(m, dp, .Program) == .Some(dp.faint)
+                let mon_id = dock_id(m, .Program).child("monitor")
+                assert w.rect_of(mon_id.child("tally")).is_none()
+                assert w.rect_of(bar_id(m, .Program).child("tally")).is_none()
+                let box = dock_id(m, .Controls).child("buttons")
+                let c = box.child("on-air")
+                let set_id = box.child("settings").child("open")
+                let .Some(go_r) = w.rect_of(c.child("stream").child("go")) else { assert false; return }
+                let .Some(start_r) = w.rect_of(c.child("record").child("start")) else { assert false; return }
+                let vcam_r = w.rect_of(box.child("vcam").child("toggle"))
+                assert vcam_r.is_some() == frame_vcam_available(m)
+                let .Some(modes_r) = w.rect_of(box.child("modes")) else { assert false; return }
+                let .Some(show_r) = w.rect_of(box.child("show")) else { assert false; return }
+                let .Some(set_r) = w.rect_of(set_id) else { assert false; return }
+                let .Some(ch_r) = w.rect_of(box.child("changes")) else { assert false; return }
+                let .Some(how_r) = w.rect_of(box.child("changes").child("how")) else { assert false; return }
+                let .Some(br) = w.rect_of(box) else { assert false; return }
+                // Pause, Split and Marker are omitted while idle.
+                assert w.rect_of(box.child("show").child("pause")).is_none()
+                assert w.rect_of(box.child("show").child("split")).is_none()
+                assert w.rect_of(box.child("show").child("marker")).is_none()
+                // OBS order: Go live, Start recording, Start virtual camera, Studio Mode, compact utility row, full-width Settings, transition row.
+                assert go_r.y < start_r.y && start_r.y < modes_r.y && modes_r.y < show_r.y && show_r.y < set_r.y && set_r.y < ch_r.y
+                if vcam_r is .Some(vr) { assert start_r.y < vr.y && vr.y < modes_r.y }
+                // Settings is always visible inside the Controls dock without scrolling and spans the full width.
+                assert set_r.y + set_r.h <= br.y + br.h + 0.5
+                for rr in [start_r, modes_r, show_r, set_r, ch_r] {
+                    assert (rr.x - go_r.x).abs() <= 0.5 && (rr.x + rr.w - (go_r.x + go_r.w)).abs() <= 0.5
+                }
+                if vcam_r is .Some(vr) {
+                    assert (vr.x - go_r.x).abs() <= 0.5 && (vr.x + vr.w - (go_r.x + go_r.w)).abs() <= 0.5
+                }
+                assert (how_r.x + how_r.w - (go_r.x + go_r.w)).abs() <= 0.5 && (how_r.h - ch_r.h).abs() <= 0.5
+                // First click arms Go live in place; second click goes live; a stray third click is guarded.
+                assert click(mut w, mut m, mut sh, c.child("stream").child("go"))
+                assert m.stream is .Offline && m.stream_armed() && w.rect_of(c.child("stream").child("go")) == .Some(go_r) && findings(w) == 0
+                m.now_ms += 40
+                assert click(mut w, mut m, mut sh, c.child("stream").child("go"))
+                assert m.stream is .Live && !m.stream_armed() && tab_light(m, dp, .Program) == .Some(dp.red) && findings(w) == 0
+                assert w.rect_of(c.child("stream").child("end")) == .Some(go_r)
+                m.now_ms += 150
+                assert click(mut w, mut m, mut sh, c.child("stream").child("end"))
+                assert m.stream is .Live && m.note.is_empty()
+                // One click starts recording; Pause/Split/Marker appear in `show` without moving any primary button.
+                assert click(mut w, mut m, mut sh, c.child("record").child("start"))
+                assert m.rec is .Recording && findings(w) == 0
+                assert w.rect_of(c.child("record").child("stop")) == .Some(start_r)
+                assert w.rect_of(box.child("vcam").child("toggle")) == vcam_r
+                assert w.rect_of(box.child("modes")) == .Some(modes_r)
+                assert w.rect_of(box.child("show")) == .Some(show_r)
+                assert w.rect_of(set_id) == .Some(set_r)
+                assert w.rect_of(box.child("changes")) == .Some(ch_r)
+                assert w.rect_of(box.child("show").child("pause")).is_some()
+                assert w.rect_of(box.child("show").child("split")).is_some()
+                assert w.rect_of(box.child("show").child("marker")).is_some()
+                // Tally frame hugs the picture and stays inset from every edge of the Program monitor.
+                let .Some(mr) = w.rect_of(mon_id) else { assert false; return }
+                let .Some(fr) = w.rect_of(mon_id.child("tally").child("frame")) else { assert false; return }
+                assert fr.x >= mr.x + 7.5 && fr.y >= mr.y + 7.5 && fr.x + fr.w <= mr.x + mr.w - 7.5 && fr.y + fr.h <= mr.y + mr.h - 7.5
+                assert w.rect_of(bar_id(m, .Program).child("tally")).is_some()
+                // Header tally is visible, so the status bar does not repeat either timer.
+                assert w.rect_of(bar.child("stream")).is_none() && w.rect_of(bar.child("record")).is_none()
+                m.now_ms += 150
+                assert click(mut w, mut m, mut sh, c.child("record").child("stop"))
+                assert m.rec is .Recording && m.note.is_empty()
+                // When the Program header tally is hidden (e.g. Edit layout or Program removed), read-only status appears in the status bar.
+                if i == 0 {
+                    let _ = update(mut m, .Desk(.Edit))
+                    redraw(mut w, m, mut sh)
+                    assert w.rect_of(bar_id(m, .Program).child("tally")).is_none()
+                    assert click(mut w, mut m, mut sh, bar.child("stream")) && m.stream is .Live
+                    assert click(mut w, mut m, mut sh, bar.child("record")) && m.rec is .Recording
+                    assert findings(w) == 0
+                    let _ = update(mut m, .Desk(.Edit))
+                    redraw(mut w, m, mut sh)
+                }
+                // After the guard expires, one click stops each; a quick double click does not restart.
+                m.now_ms += TOGGLE_GUARD_MS
+                assert click(mut w, mut m, mut sh, c.child("record").child("stop")) && m.rec is .Idle
+                assert w.rect_of(c.child("record").child("start")) == .Some(start_r)
+                m.now_ms += 100
+                assert click(mut w, mut m, mut sh, c.child("record").child("start")) && m.rec is .Idle
+                assert click(mut w, mut m, mut sh, c.child("stream").child("end")) && m.stream is .Offline
+                assert w.rect_of(c.child("stream").child("go")) == .Some(go_r)
+                assert tab_light(m, dp, .Program) == .Some(dp.faint)
+                // Cover and Save replay remain clickable in the status bar; Settings opens from Controls.
+                if i == 0 {
+                    assert click(mut w, mut m, mut sh, bar.child("cover"))
+                    assert click(mut w, mut m, mut sh, bar.child("replay"))
+                    assert m.covered && m.replays == 1 && m.note_left() > 0.9 && findings(w) == 0
+                    assert click(mut w, mut m, mut sh, set_id) && m.sheet is .Settings
+                }
+            }
         }
+        // Without Controls, Cmd+R still toggles recording in one press; without Program, status bar shows read-only status.
+        let m = opened(0)
+        m.now_ms = 1000
+        let _ = update(mut m, .Desk(.Remove(.Controls)))
+        let _ = update(mut m, .Desk(.Remove(.Program)))
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w, m, mut sh)
+        let bar = at(["app", "main", "status"])
+        press(mut w, mut m, mut sh, [ui.Input.Key { key: .Char { ch: 114u32 }, mods: ui.Mods { cmd: true } }])
+        assert m.rec is .Recording && click(mut w, mut m, mut sh, bar.child("record")) && m.rec is .Recording && findings(w) == 0
+        m.now_ms += TOGGLE_GUARD_MS
+        press(mut w, mut m, mut sh, [ui.Input.Key { key: .Char { ch: 114u32 }, mods: ui.Mods { cmd: true } }])
+        assert m.rec is .Idle && w.rect_of(bar.child("record")).is_none() && findings(w) == 0
+    }
+}
+
+test "selecting a source adds no inline opacity row and keeps opacity in its properties" {
+    provide { std.sys.Host } {
+        let m = demo()
+        let sh = ui.FakeShell {}
+        let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
+        settle(mut w, m, mut sh)
+        let list = dock_id(m, .Sources).child("list")
+        let .Some(cam_ix) = m.find_source("camera") else { assert false; return }
+        let foot_before = w.rect_of(list.child("foot"))
+        let _ = update(mut m, .PickSource("camera"))
+        redraw(mut w, m, mut sh)
+        assert w.rect_of(list.child("opacity").index(cam_ix)).is_none()
+        assert w.rect_of(list.child("foot")) == foot_before
+        let _ = update(mut m, .Ed(.Open("camera")))
+        redraw(mut w, m, mut sh)
+        let rows = at(["app", "side", "box", "in", "col", "rows"])
+        assert w.rect_of(rows.child("opacity")).is_some()
+        assert findings(w) == 0
     }
 }
 
@@ -1065,16 +1185,22 @@ test "the advisor pane ranks the 5K findings and two clicks clear it" {
     }
 }
 
-test "native hosts get surface holes for both monitors, every meter and the clock" {
+test "native hosts get surface holes for both monitors, every meter and the fallback clock" {
     provide { std.sys.Host } {
         let m = native_scenario()
         let sh = ui.FakeShell {}
         let w = ui.Scene.open<Msg>(8192, 1280.0, 800.0)
         settle(mut w, m, mut sh)
         let slots = [p.slot_id for p in w.surfaces()]
-        assert slots.contains(SLOT_PROGRAM) && slots.contains(SLOT_PREVIEW) && slots.contains(SLOT_CLOCK)
+        // While Program's header tally is visible, the status bar omits the duplicate clock hole.
+        assert slots.contains(SLOT_PROGRAM) && slots.contains(SLOT_PREVIEW) && !slots.contains(SLOT_CLOCK)
         for i in 0..m.channels.len() { assert slots.contains(SLOT_METER + i.to_u32()) }
         assert findings(w) == 0
+        // Once Program is hidden, the status bar mounts the native clock hole as fallback.
+        let _ = update(mut m, .Desk(.Remove(.Program)))
+        redraw(mut w, m, mut sh)
+        let fallback = [p.slot_id for p in w.surfaces()]
+        assert fallback.contains(SLOT_CLOCK) && findings(w) == 0
     }
 }
 
