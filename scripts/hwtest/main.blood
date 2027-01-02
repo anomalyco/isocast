@@ -243,17 +243,55 @@ priv fn diagnostic(raw: str) -> str {
     "unclassified"
 }
 
+priv fn missing_video_encoder(raw: str) -> bool {
+    raw.contains("ISOCAST_VIDEO_ENCODER: no compatible encoder") ||
+        raw.contains("no compatible video encoder is available on this machine")
+}
+
+priv fn optional_encoder_unavailable(name: str, raw: str) -> bool {
+    if !(name is "hevc" | "hevc10" || name.starts_with("prores")) { return false }
+    if raw.contains("no compatible encoder") ||
+        raw.contains("no compatible video encoder is available on this machine") ||
+        raw.contains("Error.Disabled") || raw.contains("Error.Unsupported") ||
+        raw.contains("unsupported codec") {
+        return true
+    }
+    if (name is "hevc" | "hevc10") && (raw.contains("no HEVC encoder is available") ||
+        raw.contains("no Media Foundation HEVC encoder is available")) {
+        return true
+    }
+    if name == "hevc10" && (raw.contains("no 10-bit HEVC encoder is available") ||
+        raw.contains("no Media Foundation HEVC Main10") ||
+        raw.contains("D3D11 adapter does not support 10-bit P010 output") ||
+        raw.contains("10-bit HEVC is not supported on this machine") ||
+        raw.contains("requires even dimensions within adapter limits")) {
+        return true
+    }
+    name.starts_with("prores") && raw.contains("ProRes is not supported")
+}
+
+priv fn needs_cisco(on_linux: bool, name: str, method: str, raw: str, has_cisco: bool) -> bool {
+    if !on_linux { return false }
+    let optional = name is "hevc" | "hevc10" || name.starts_with("prores")
+    if optional { return false }
+    if (method is "start" | "engine") && missing_video_encoder(raw) {
+        return true
+    }
+    // CQP-only VA-API drivers pass constant-quality checks and fail only when
+    // a bitrate-controlled H.264 output opens without OpenH264 installed.
+    !has_cisco && (name is "replay" | "stream") &&
+        (method is "start" | "engine" | "replay_start" | "stream_start") &&
+        raw.contains("Linux video encoder open: Error.Disabled")
+}
+
 priv fn issue(raw: str, method: str, r: Run) -> Problem {
     let name = r.name
     if raw.contains("-32601") || raw.contains("unknown method") { return .Skip("method unavailable: $method") }
+    let has_cisco = r.env.any { entry => entry.starts_with("BLOOD_OPENH264_PATH=") }
+    if needs_cisco(linux(), name, method, raw, has_cisco) { return .Cisco }
     if method is "start" | "engine" {
-        let optional = name is "hevc" | "hevc10" || name.starts_with("prores")
-        if linux() && !optional && raw.contains("ISOCAST_VIDEO_ENCODER: no compatible encoder") {
-            return .Cisco
-        }
         if win() && name == "hevc10" && raw.contains("MF open: Error.InvalidConfig") { return .Skip("MF lacks 10-bit input") }
-        if optional && (raw.contains("no compatible encoder") || raw.contains("Error.Disabled") ||
-            raw.contains("Error.Unsupported") || raw.contains("unsupported codec")) { return .Skip("no compatible encoder") }
+        if optional_encoder_unavailable(name, raw) { return .Skip("no compatible encoder") }
     }
     if method == "screen_pick" {
         let lower = std.text.ascii_lower_str(raw)
@@ -340,9 +378,37 @@ priv fn wait_recording(r: Run, watch: std.sys.SignalWatcher, ms: u64)
     }
 }
 
+// A failed stream/replay encoder open is isolated from recording start
+// (logged and warned rather than failing the start RPC). Check stderr.log
+// so replay/stream still fetch OpenH264 on CQP-only VA-API drivers.
+priv fn log_has_disabled_vaapi(log: str) -> bool {
+    log.contains("Linux video encoder open: Error.Disabled") ||
+        log.contains("Error.Disabled); OpenH264 unavailable")
+}
+
+priv fn run_has_disabled_vaapi(r: Run) -> bool needs { std.sys.Fs } {
+    if log_has_disabled_vaapi(std.sys.Fs.read_text(path(r.dir, "stderr.log")) ?? "") { return true }
+    let folder = path(r.dir, "test.logs")
+    let entries = std.sys.Fs.list(folder) ?? return false
+    for item in entries {
+        if !item.name.ends_with(".jsonl") { continue }
+        if log_has_disabled_vaapi(std.sys.Fs.read_text(path(folder, item.name)) ?? "") { return true }
+    }
+    false
+}
+
+priv fn check_cisco_log(r: Run) needs { std.sys.Fs } fails { Problem } {
+    if !linux() || !(r.name is "replay" | "stream") { return }
+    if !run_has_disabled_vaapi(r) { return }
+    let has_cisco = r.env.any { entry => entry.starts_with("BLOOD_OPENH264_PATH=") }
+    if !has_cisco { fail .Cisco }
+    fail .Failed("${r.name}: Linux video encoder open: Error.Disabled")
+}
+
 priv fn prefer_engine_error(r: Run, watch: std.sys.SignalWatcher, move err: Problem) -> Problem
     needs { std.sys.Process, std.sys.Fs, std.sys.Signals } {
     if !(err is .Failed(_)) { return err }
+    if (try check_cisco_log(r)) is .Err(p) { return p }
     match try call(r, watch, "status") {
         .Err(.Interrupted) => .Interrupted,
         .Ok(st) => {
@@ -479,6 +545,7 @@ priv fn execute_check(r: Run, watch: std.sys.SignalWatcher) -> Verdict
         let _ = rpc(r, watch, "srt", "{\"host\":\"127.0.0.1\",\"bind\":\"127.0.0.1\",\"port\":$port}")?
     }
     let _ = call(r, watch, "start")?
+    check_cisco_log(r)?
     let (note, current, stopped) = match try run_recording(r, watch) {
         .Ok(res) => res,
         .Err(e) => fail prefer_engine_error(r, watch, move e),
@@ -519,7 +586,10 @@ priv fn once(r: Run, watch: std.sys.SignalWatcher) -> Verdict
             }
             fail .Failed("VA-API encode failed")
         }
-        return ok_verdict("${rows(field(v, "results")).len()} profiles")
+        let count = rows(field(v, "results")).len()
+        let timing = format_vaapi_timing(v)
+        let suffix = if timing.is_empty() { "" } else { "; $timing" }
+        return ok_verdict("$count profiles$suffix")
     }
     let child = launch(r)?
     defer std.sys.IoChild.abort(move child)
@@ -592,4 +662,67 @@ priv fn run() -> u8 needs { Meter, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.s
     let watch = std.sys.Signals.open([.Int, .Hup, .Term, .Quit]) ?? return 2
     defer { std.sys.Signals.close(move watch) ?? () }
     report(args[0], args, watch)
+}
+
+test "pre-start encoder refusals map to Cisco fetch or optional skip" {
+    let no_enc = "error: start: recording program.encoder.codec: no compatible video encoder is available on this machine (nvenc, vaapi or H.264-only openh264)"
+    assert needs_cisco(true, "h264", "start", no_enc, false)
+    assert needs_cisco(true, "h264", "start", no_enc, true)
+    assert needs_cisco(true, "screen", "engine", no_enc, false)
+    assert !needs_cisco(true, "hevc", "start", no_enc, false)
+    assert !needs_cisco(true, "hevc10", "start", no_enc, false)
+    assert !needs_cisco(true, "prores422", "start", no_enc, false)
+    assert !needs_cisco(false, "h264", "start", no_enc, false)
+    assert optional_encoder_unavailable("hevc", no_enc)
+    assert optional_encoder_unavailable("hevc10", no_enc)
+    assert !optional_encoder_unavailable("h264", no_enc)
+
+    let no_hevc = "error: start: recording program.encoder.codec: no HEVC encoder is available on this machine; choose h264"
+    let no_hevc10 = "error: start: recording program.encoder.bit_depth: no 10-bit HEVC encoder is available on this machine; choose bit_depth 8"
+    let mf_hevc = "error: start: recording program.encoder.codec: no Media Foundation HEVC encoder is available on this machine; choose h264"
+    let mf_main10 = "error: start: recording program.encoder.bit_depth: no Media Foundation HEVC Main10 (10-bit P010) encoder is available on this machine; choose bit_depth 8"
+    let d3d_p010 = "error: start: recording program.encoder.bit_depth: D3D11 adapter does not support 10-bit P010 output; choose bit_depth 8"
+    let core_hevc10 = "error: start: recording program.encoder.bit_depth: 10-bit HEVC is not supported on this machine; choose 8 or h264"
+    let va_dim = "error: start: recording program.encoder: VA-API requires even dimensions within adapter limits"
+    let no_prores = "error: start: recording program.encoder.codec: ProRes is not supported on Linux; choose h264 or hevc"
+    assert optional_encoder_unavailable("hevc", no_hevc) && optional_encoder_unavailable("hevc10", no_hevc)
+    assert optional_encoder_unavailable("hevc", mf_hevc) && optional_encoder_unavailable("hevc10", mf_hevc)
+    assert optional_encoder_unavailable("hevc10", no_hevc10) && !optional_encoder_unavailable("hevc", no_hevc10)
+    assert optional_encoder_unavailable("hevc10", mf_main10) && !optional_encoder_unavailable("hevc", mf_main10)
+    assert optional_encoder_unavailable("hevc10", d3d_p010) && !optional_encoder_unavailable("hevc", d3d_p010)
+    assert optional_encoder_unavailable("hevc10", core_hevc10) && !optional_encoder_unavailable("hevc", core_hevc10)
+    assert optional_encoder_unavailable("hevc10", va_dim) && !optional_encoder_unavailable("hevc", va_dim)
+    assert optional_encoder_unavailable("prores422", no_prores) && !optional_encoder_unavailable("hevc", no_prores)
+    assert !optional_encoder_unavailable("h264", no_hevc)
+    assert !optional_encoder_unavailable("hevc10", "error: start: recording program.encoder.bit_depth: encoder capability check failed")
+    assert !optional_encoder_unavailable("hevc", "error: start: recording cam.fps: 60 fps exceeds canvas.fps (30)")
+    assert optional_encoder_unavailable("hevc", "error: start: ISOCAST_VIDEO_ENCODER: no compatible encoder")
+    assert optional_encoder_unavailable("hevc", "error: start: Linux video encoder open: Error.Disabled")
+    assert optional_encoder_unavailable("hevc", "error: start: MF open: Error.Unsupported")
+    assert optional_encoder_unavailable("prores422", "error: start: unsupported codec")
+}
+
+test "needs_cisco triggers for missing encoder and CQP-only bitrate checks" {
+    let none = "error: start: ISOCAST_VIDEO_ENCODER: no compatible encoder (nvenc, vaapi or H.264-only openh264)"
+    let disabled = "error: start: Linux video encoder open: Error.Disabled"
+    assert needs_cisco(true, "h264", "start", none, false)
+    assert needs_cisco(true, "h264", "start", none, true)
+    assert needs_cisco(true, "screen", "engine", none, false)
+    assert !needs_cisco(true, "hevc", "start", none, false)
+    assert !needs_cisco(true, "hevc10", "start", none, false)
+    assert !needs_cisco(true, "prores422", "start", none, false)
+    assert !needs_cisco(false, "h264", "start", none, false)
+    assert needs_cisco(true, "replay", "start", disabled, false)
+    assert needs_cisco(true, "stream", "start", disabled, false)
+    assert needs_cisco(true, "replay", "replay_start", disabled, false)
+    assert needs_cisco(true, "stream", "stream_start", disabled, false)
+    assert !needs_cisco(true, "replay", "start", disabled, true)
+    assert !needs_cisco(true, "stream", "start", disabled, true)
+    assert !needs_cisco(true, "h264", "start", disabled, false)
+    assert !needs_cisco(true, "iso", "start", disabled, false)
+    assert !needs_cisco(true, "replay", "stop", disabled, false)
+    assert !needs_cisco(false, "replay", "start", disabled, false)
+    assert log_has_disabled_vaapi("isocastd: VA-API encoder could not open (640x360: Error.Disabled); OpenH264 unavailable (Error.Disabled)")
+    assert log_has_disabled_vaapi("stream (main): could not open encoder: Linux video encoder open: Error.Disabled")
+    assert !log_has_disabled_vaapi("isocastd: VA-API encoder could not open (640x360: Error.Disabled); using OpenH264")
 }
