@@ -17,6 +17,20 @@ pub struct PropsVstReq {
     pub open: bool,
 }
 
+/// Target of an active drag in the Sources dock.
+@derive(Eq, Show) pub struct PropsDrop {
+    /// Destination parent item path (`""` for the scene's root `items`).
+    pub parent: str,
+    /// Insertion index in `parent`'s lowest-first `items`/`children` before removing the dragged item.
+    pub index: u64,
+    /// True when dropping directly onto a group row to place the item inside it.
+    pub into: bool,
+    /// Displayed row index (`0` = top of Sources dock) for the drop indicator.
+    pub row: u64,
+    /// True when the indicator bar sits on the bottom edge of `row`.
+    pub after: bool,
+}
+
 pub struct PropsState {
     pub note: str = ""
     /// Error shown inside the Advanced Audio Properties sheet.
@@ -24,10 +38,23 @@ pub struct PropsState {
     /// Optional explicit name and chat site typed in the Add source sheet.
     pub add_name: str = ""
     pub add_site: str = "twitch"
-    /// Copied raw scene item for paste reference / paste duplicate.
-    pub clip: Option<std.json.Value> = .None
+    /// Copied raw scene items (lowest-first) for paste reference / paste duplicate.
+    pub clip: Vec<std.json.Value> = []
     /// Collapsed group item paths in the edited scene.
     pub collapsed: Vec<str> = []
+    /// Multi-selected item paths in `marked_scene` (non-empty only when 2+ rows are marked).
+    pub marked: Vec<str> = []
+    pub marked_scene: str = ""
+    /// Active Sources-dock row drag, its resolved drop target, and whether the current pointer
+    /// grip was aborted (by Escape or a row-list change) so remaining Move/End events are ignored.
+    pub drag: str = ""
+    pub drop: Option<PropsDrop> = .None
+    pub drag_aborted: bool = false
+    /// Snapshot of the scene item behind an open inline `m.ed.ask = "source:<path>"` prompt.
+    pub ask_scene: str = ""
+    pub ask_expected: str = ""
+    /// Mirrored from `ui.Scene` by `props_sync_scene`: true while a mounted text field has focus.
+    pub text_focused: bool = false
     /// Scene item path currently being renamed in place, and its draft text.
     pub naming: str = ""
     pub name: str = ""
@@ -101,6 +128,14 @@ pub enum PropsMsg {
     SrtSid(ui.FieldChange),
     SrtSidSave(str),
     SrtSidClear(str),
+    Select { path: str, shift: bool, toggle: bool },
+    Go { path: str, shift: bool },
+    Fold { path: str, right: bool },
+    DragStart,
+    Drag { path: str, from_k: u64, rel_x: f32, rel_y: f32, row_h: f32, twice: u64, lpad: f32, step: f32 },
+    Drop { path: str, from_k: u64, rel_x: f32, rel_y: f32, row_h: f32, twice: u64, lpad: f32, step: f32 },
+    DragCancel,
+    DragEnd,
 }
 
 /// Whether the connected engine is the Blood engine (or the demo, which mirrors it).
@@ -141,7 +176,7 @@ priv fn props_split(s: str, sep: str) -> (str, str) {
 
 /// Whether `msg` can reorder, rename or remove scene items, so debounced typing must land first.
 priv fn props_commits_before(msg: Msg) -> bool {
-    msg is .Ed(.Raise | .Lower | .DropSource(_)) | .PropsX(.Item { .. } | .RenameTo { .. } | .DropSourceOnly(_))
+    msg is .Ed(.Raise | .Lower | .DropSource(_)) | .PropsX(.Item { .. } | .RenameTo { .. } | .DropSourceOnly(_) | .Drop { .. })
 }
 
 /// Whether a pending `Typed` entry belongs to an item in the edited scene and must drop on scene switch.
@@ -380,6 +415,26 @@ priv fn props_update(mut m: Model, mut out: Vec<Cmd>, move msg: PropsMsg) {
         .SrtSid(c) => m.propsx.srt_sid.change(c)
         .SrtSidSave(id) => props_srt_sid_save(mut m, mut out, id)
         .SrtSidClear(id) => props_srt_sid_clear(mut m, mut out, id)
+        .Select { path, shift, toggle } => props_select(mut m, path, shift, toggle)
+        .Go { path, shift } => props_go_source(mut m, path, shift)
+        .Fold { path, right } => props_fold_source(mut m, path, right)
+        .DragStart => { m.propsx.drag_aborted = false }
+        .Drag { path, from_k, rel_x, rel_y, row_h, twice, lpad, step } => {
+            if !m.ready() || m.propsx.drag_aborted { return }
+            if !m.propsx.drag.is_empty() && m.propsx.drag != path { return }
+            m.propsx.drag = path.clone()
+            m.propsx.drop = props_drop_target(m, path, from_k, rel_x, rel_y, row_h, twice, lpad, step)
+        }
+        .Drop { path, from_k, rel_x, rel_y, row_h, twice, lpad, step } => {
+            let aborted = m.propsx.drag_aborted || m.propsx.drag != path
+            let target = if aborted { Option<PropsDrop>.None } else { props_drop_target(m, path, from_k, rel_x, rel_y, row_h, twice, lpad, step) }
+            m.propsx.drag = ""
+            m.propsx.drop = .None
+            m.propsx.drag_aborted = false
+            if m.ready() && target is .Some(d) { props_apply_drop(mut m, mut out, path, d) }
+        }
+        .DragCancel => props_abort_drag(mut m)
+        .DragEnd => { m.propsx.drag = ""; m.propsx.drop = .None; m.propsx.drag_aborted = false }
     }
 }
 
@@ -1142,7 +1197,7 @@ test "props r2: SRT streamid is hidden/preserved/remote-guarded, and source dele
     let _ = update(mut b, .PropsX(.Item { path: "group", act: "clip" }))
     assert !props_is_clipped(props_item_at(b.raw, "live", "group") ?? .Null)
     // NB5: pasting a group whose child source was deleted is refused.
-    b.propsx.clip = .Some(jo([("id", js("g")), ("rect", rect_of(0.0, 0.0, 10.0, 10.0)), ("children", ja([jo([("source", js("gone"))])]))]))
+    b.propsx.clip = [jo([("id", js("g")), ("rect", rect_of(0.0, 0.0, 10.0, 10.0)), ("children", ja([jo([("source", js("gone"))])]))])]
     let _ = update(mut b, .PropsX(.Item { path: "", act: "paste" }))
     assert b.note.contains("removed") && props_item_at(b.raw, "live", "g").is_none()
     // NB1: stale estimate_capacity reply is ignored when recording.iso changed.
