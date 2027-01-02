@@ -1398,6 +1398,7 @@ priv fn add_source_wants(setup: isocast.proto.Setup, ids: std.BTreeSet<str>, cfg
 priv fn items_have_layout_inline_text(rows: std.json.Value, depth: u64) -> bool {
     if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return false }
     for row in isocast.proto.items(rows) {
+        if !isocast.proto.flag(row, "visible", true) { continue }
         let src = isocast.proto.text(row, "source", "")
         let nested_sc = isocast.proto.text(row, "scene", "")
         let content = isocast.proto.get(row, "content")
@@ -1412,9 +1413,16 @@ priv fn items_have_layout_inline_text(rows: std.json.Value, depth: u64) -> bool 
     false
 }
 
+priv fn evict_off_air_layout_needs(mut cache: Vec<CachedSceneLayoutNeeds>, sid: str) {
+    if (cache.any { c => c.scene_id == sid }) {
+        let kept: Vec<CachedSceneLayoutNeeds> = [c.clone() for c in cache if c.scene_id != sid]
+        cache = move kept
+    }
+}
+
 priv fn cached_off_air_layout_needs(mut cache: Vec<CachedSceneLayoutNeeds>, raw_sc: std.json.Value,
     canvas: isocast.proto.Canvas, raw_sources: [std.json.Value], values: std.json.Value,
-    file_texts: std.BTreeMap<str, str>) -> Vec<LayoutTextNeed> needs { typeset.Typeset } {
+    file_texts: std.BTreeMap<str, str>, mut tm: TextMeasureCtx) -> Vec<LayoutTextNeed> needs { typeset.Typeset } {
     let sid = isocast.proto.text(raw_sc, "id", "")
     for i in 0..cache.len() {
         if cache[i].scene_id == sid && cache[i].canvas_w == canvas.width &&
@@ -1422,7 +1430,7 @@ priv fn cached_off_air_layout_needs(mut cache: Vec<CachedSceneLayoutNeeds>, raw_
             return cache[i].needs.clone()
         }
     }
-    let solved = collect_layout_scene_text_needs(raw_sc, canvas, raw_sources, values, file_texts)
+    let solved = collect_layout_scene_text_needs_cached(raw_sc, canvas, raw_sources, values, file_texts, mut tm)
     if (cache.find_index { c => c.scene_id == sid }) is .Some(ci) {
         cache[ci] = CachedSceneLayoutNeeds {
             scene_id: sid, raw_scene: raw_sc.clone(), canvas_w: canvas.width,
@@ -1439,16 +1447,17 @@ priv fn cached_off_air_layout_needs(mut cache: Vec<CachedSceneLayoutNeeds>, raw_
 
 priv fn add_scene_wants(setup: isocast.proto.Setup, raw_sc: std.json.Value, raw_sources: [std.json.Value],
     values: std.json.Value, file_texts: std.BTreeMap<str, str>, cfg: Settings, priority: u8,
-    is_cover: bool, mut off_air_cache: Vec<CachedSceneLayoutNeeds>, mut out: Vec<WantedText>) needs { typeset.Typeset } {
+    is_cover: bool, mut off_air_cache: Vec<CachedSceneLayoutNeeds>, mut tm: TextMeasureCtx,
+    mut out: Vec<WantedText>) needs { typeset.Typeset } {
     let src_ids = std.BTreeSet.new<str>()
     collect_scene_text_sources(setup, raw_sc, mut src_ids)
     add_source_wants(setup, src_ids, cfg, priority, mut out)
     let uses_lay = scene_uses_layout(raw_sc)
     if uses_lay && !is_cover && items_have_layout_inline_text(isocast.proto.get(raw_sc, "items"), 0) {
         let needs_list = if priority < 2u8 {
-            cached_off_air_layout_needs(mut off_air_cache, raw_sc, setup.canvas, raw_sources, values, file_texts)
+            cached_off_air_layout_needs(mut off_air_cache, raw_sc, setup.canvas, raw_sources, values, file_texts, mut tm)
         } else {
-            collect_layout_scene_text_needs(raw_sc, setup.canvas, raw_sources, values, file_texts)
+            collect_layout_scene_text_needs_cached(raw_sc, setup.canvas, raw_sources, values, file_texts, mut tm)
         }
         for n in needs_list {
             let spec = build_layout_text_spec(n.content, n.box_w, n.box_h)
@@ -1458,6 +1467,8 @@ priv fn add_scene_wants(setup: isocast.proto.Setup, raw_sc: std.json.Value, raw_
                 key: n.key.clone(), is_content: true, is_layout_content: true, priority, spec, resolved_file: rf,
             })
         }
+    } else if !is_cover && priority < 2u8 {
+        evict_off_air_layout_needs(mut off_air_cache, isocast.proto.text(raw_sc, "id", ""))
     }
     let seen_sc = std.BTreeSet.new<str>()
     collect_inline_items_for_scene(setup, isocast.proto.get(raw_sc, "items"), cfg, priority,
@@ -1492,7 +1503,8 @@ priv fn wanted_texts_prioritized(setup: isocast.proto.Setup, d: Demand, values: 
     if !cover_scene.is_empty() {
         for sc in raw_scenes {
             if isocast.proto.text(sc, "id", "") == cover_scene {
-                add_scene_wants(setup, sc, raw_sources.view_of(), values, file_texts, cfg, 3u8, true, mut off_air_cache, mut out)
+                let cov_tm = TextMeasureCtx {}
+                add_scene_wants(setup, sc, raw_sources.view_of(), values, file_texts, cfg, 3u8, true, mut off_air_cache, mut cov_tm, mut out)
             }
         }
     }
@@ -1510,15 +1522,16 @@ priv fn wanted_texts_prioritized(setup: isocast.proto.Setup, d: Demand, values: 
     if d.scene < raw_scenes.len() { on_air_indices.push(d.scene) }
     if d.preview is .Some(pv) && pv < raw_scenes.len() && !on_air_indices.contains(pv) { on_air_indices.push(pv) }
     push_extra_on_air_scenes(setup, d, raw_scenes.len(), mut on_air_indices)
+    let shared_tm = TextMeasureCtx {}
     for idx in on_air_indices {
-        add_scene_wants(setup, raw_scenes[idx], raw_sources.view_of(), values, file_texts, cfg, 2u8, false, mut off_air_cache, mut out)
+        add_scene_wants(setup, raw_scenes[idx], raw_sources.view_of(), values, file_texts, cfg, 2u8, false, mut off_air_cache, mut shared_tm, mut out)
     }
 
     // Priority 1: Remaining off-air scenes (cached by raw scene JSON + canvas size).
     for i in 0..raw_scenes.len() {
         if on_air_indices.contains(i) { continue }
         if !cover_scene.is_empty() && isocast.proto.text(raw_scenes[i], "id", "") == cover_scene { continue }
-        add_scene_wants(setup, raw_scenes[i], raw_sources.view_of(), values, file_texts, cfg, 1u8, false, mut off_air_cache, mut out)
+        add_scene_wants(setup, raw_scenes[i], raw_sources.view_of(), values, file_texts, cfg, 1u8, false, mut off_air_cache, mut shared_tm, mut out)
     }
     out
 }

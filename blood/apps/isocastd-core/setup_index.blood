@@ -58,6 +58,29 @@ priv fn build_wasm_demand_index(setup: isocast.proto.Setup, version: u64, pinned
         rec.get_view("program") is .Some(prog) && prog.get_view("audio") is .Some(aud) {
         isocast.proto.strings(aud)
     } else { [] }
+    // Project only the routing fields of delegating sources so
+    // ingest_audio_delegation_targets stays the single rule without copying
+    // filter arrays.
+    let ingest_rows: Vec<std.json.Value> = []
+    if setup.raw.get_view("sources") is .Some(raw_sources) {
+        for i in 0..raw_sources.len() {
+            let row = raw_sources.at_view(i) ?? continue
+            let pick = isocast.proto.text(row, "audio_source", "")
+            if pick.is_empty() || pick == "own" || pick == "none" { continue }
+            let mode = if row.get_view("audio") is .Some(a) {
+                isocast.proto.text(a, "monitor", "off")
+            } else { "off" }
+            ingest_rows.push(isocast.proto.object([
+                ("id", isocast.proto.string(isocast.proto.text(row, "id", ""))),
+                ("kind", isocast.proto.string(isocast.proto.text(row, "kind", ""))),
+                ("enabled", isocast.proto.value(isocast.proto.flag(row, "enabled", true))),
+                ("audio_source", isocast.proto.string(pick)),
+                ("audio", isocast.proto.object([("monitor", isocast.proto.string(mode))])),
+            ]))
+        }
+    }
+    let delegated: Vec<str> = if ingest_rows.is_empty() { [] }
+        else { isocast.proto.ingest_audio_delegation_targets(ingest_rows.view_of(), program.view_of()) }
     let iso = isocast.control.iso_inputs(setup)
     let static_keys = sidechains_view(setup.raw, [])
     let rows: Vec<WasmRouteRow> = []
@@ -69,7 +92,9 @@ priv fn build_wasm_demand_index(setup: isocast.proto.Setup, version: u64, pinned
             let mode = if row.get_view("audio") is .Some(a) {
                 isocast.proto.text(a, "monitor", "off")
             } else { "off" }
-            let pub_program = mode != "monitor_only" && program.contains(name)
+            let suppressed = isocast.proto.ingest_audio_muted(row)
+            let pub_program = !suppressed && mode != "monitor_only" &&
+                (program.contains(name) || delegated.contains(name))
             let mon_routed = mode == "monitor_only" || mode == "monitor_and_output"
             let static_key = static_keys.contains(name)
             let iso_routed = iso.contains(name)
@@ -88,11 +113,12 @@ priv fn wasm_demand_from_index(idx: WasmDemandIndex, m: Mixer, d: Demand, active
     listening: bool, sides: Vec<str>, fps: u32) -> WasmDemand {
     let pub_sources: Vec<str> = []
     let iso_sources: Vec<str> = []
-    let has_out = active || live || d.remote > 0
+    let has_out = active || live || d.replaying || d.replay_mask != 0u16 || d.remote > 0
     for row in idx.rows {
         let .Some(j) = (m.voices.find_index { v => v.name == row.name && !v.guests.is_empty() }) else { continue }
-        let direct_pub = has_out && row.pub_program
-        let direct_mon = listening && row.mon_routed
+        let ctl = voice_control(m, d, j)
+        let direct_pub = has_out && (row.pub_program || (ctl.assigned && ctl.active))
+        let direct_mon = listening && (row.mon_routed || (ctl.assigned && ctl.monitor))
         let key_pub = has_out && wasm_key_demanded(m, d, j, false, sides)
         let key_mon = listening && wasm_key_demanded(m, d, j, true, sides)
         if direct_pub || direct_mon || key_pub || key_mon {
@@ -350,6 +376,74 @@ test "solid color lookup, cover filter check and Wasm demand index avoid copying
     }
     let dm_key = wasm_demand_from_index(idx, m, d_act, true, false, false, [], 30)
     assert dm_key.pub_sources.contains("key") && !dm_key.pub_sources.contains("mon")
+}
+
+test "Wasm demand follows delegated, multi-canvas, replay, sidechain and active mixer routes" {
+    let doc = r##"{
+        "version": 1, "name": "wasm-routes",
+        "canvas": {"width": 1280, "height": 720, "fps": 30},
+        "vertical": {"width": 720, "height": 1280, "fps": 30, "follow_main": true},
+        "recording": {"folder": "/takes", "program": {"enabled": true, "encoder": {"codec": "h264"}, "audio": ["phone", "vert_phone", "mon_phone", "off_phone", "music"]}},
+        "sources": [
+            {"id": "phone", "kind": "whip", "audio_source": "lav", "audio_filters": [{"kind": "t/fx"}]},
+            {"id": "lav", "kind": "microphone", "audio_filters": [{"kind": "t/fx"}]},
+            {"id": "vert_phone", "kind": "srt", "url": "srt://127.0.0.1:9000?mode=listener", "audio_source": "vert_lav", "audio": {"follow_scene": true}},
+            {"id": "vert_lav", "kind": "microphone", "audio_filters": [{"kind": "t/fx"}]},
+            {"id": "mon_phone", "kind": "whip", "audio_source": "mon_target", "audio": {"monitor": "monitor_only"}},
+            {"id": "mon_target", "kind": "microphone", "audio_filters": [{"kind": "t/fx"}]},
+            {"id": "off_phone", "kind": "whip", "enabled": false, "audio_source": "off_target"},
+            {"id": "off_target", "kind": "microphone", "audio_filters": [{"kind": "t/fx"}]},
+            {"id": "music", "kind": "tone", "audio_filters": [{"kind": "compressor", "sidechain_source": "main_key"}]},
+            {"id": "main_key", "kind": "microphone", "audio": {"follow_scene": true, "monitor": "monitor_only"}, "audio_filters": [{"kind": "t/fx"}]},
+            {"id": "mon_music", "kind": "tone", "audio": {"monitor": "monitor_only"}, "audio_filters": [{"kind": "compressor", "sidechain_source": "mon_key"}]},
+            {"id": "mon_key", "kind": "microphone", "audio": {"monitor": "off"}, "audio_filters": [{"kind": "t/fx"}]},
+            {"id": "unrouted", "kind": "microphone", "audio_filters": [{"kind": "t/fx"}]},
+            {"id": "dyn", "kind": "tone", "audio_filters": [{"kind": "t/fx"}]}
+        ],
+        "scenes": [{"id": "main", "items": [{"source": "main_key"}], "vertical": {"items": [{"source": "vert_phone"}]}}]
+    }"##
+    let setup = isocast.proto.parse_setup(doc)?
+    assert isocast.proto.validate(setup).is_empty()
+    let m = mixer(setup, [], 0)?
+    let idx = build_wasm_demand_index(setup, 3, true)
+
+    // Public output keeps delegated targets (including vertical-only follow_scene)
+    // while leaving sidechain keys on the base wasm_key_demanded rule.
+    let d_rec = Demand { version: 3, record: true }
+    let dm = wasm_demand_from_index(idx, m, d_rec, true, false, false, [], 30)
+    assert dm.pub_sources.contains("lav")
+    assert dm.pub_sources.contains("vert_lav")
+    assert !dm.pub_sources.contains("main_key")
+    assert !dm.pub_sources.contains("phone")
+    assert !dm.pub_sources.contains("mon_target")
+    assert !dm.pub_sources.contains("off_target")
+    assert !dm.pub_sources.contains("mon_key")
+    assert !dm.pub_sources.contains("unrouted")
+    assert !dm.pub_sources.contains("dyn")
+
+    // Local-only listening keeps directly monitored sources without demanding
+    // unflagged keys or public-only delegated targets.
+    let dm_mon = wasm_demand_from_index(idx, m, Demand { version: 3 }, false, false, true, [], 30)
+    assert dm_mon.any_output && dm_mon.pub_sources.contains("main_key") && !dm_mon.pub_sources.contains("mon_key")
+    assert !dm_mon.pub_sources.contains("lav") && !dm_mon.pub_sources.contains("unrouted")
+
+    // Replay alone counts as an active public output.
+    let d_rep = Demand { version: 3, replaying: true }
+    let dm_rep = wasm_demand_from_index(idx, m, d_rep, false, false, false, [], 30)
+    assert dm_rep.any_output && dm_rep.pub_sources.contains("lav") && dm_rep.pub_sources.contains("vert_lav")
+
+    // A voice marked active by effective mixer routing is demanded even when absent from static lists.
+    let d_dyn = Demand { version: 3, replay_mask: 2u16 }
+    let .Some(dj) = (m.voices.find_index { v => v.name == "dyn" }) else { assert false; return }
+    let dv = m.voices[dj]
+    d_dyn.sounds[dj] = Sound { assigned: true, graph_gen: m.graph_gen, id_lo: dv.id_lo, id_hi: dv.id_hi,
+        active: true, gain: 1.0f32 }
+    let dm_dyn = wasm_demand_from_index(idx, m, d_dyn, false, false, false, [], 30)
+    assert dm_dyn.pub_sources.contains("dyn") && !dm_dyn.pub_sources.contains("unrouted")
+
+    // Stopping all outputs releases delegated and key demand.
+    let dm_idle = wasm_demand_from_index(idx, m, Demand { version: 3 }, false, false, false, [], 30)
+    assert !dm_idle.any_output && dm_idle.pub_sources.is_empty()
 }
 test "cover reachability cache reuses steady state and invalidates on every relevant change" {
     let base_doc = r##"{
