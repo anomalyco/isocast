@@ -1,0 +1,526 @@
+namespace isocastd_core
+
+priv const OVERSIZED_MANIFEST_HEAD_BYTES: u64 = 4096
+
+priv struct OversizedManifest {
+    size: u64,
+    status: str = "",
+    started_at: str = "",
+    setup: str = "",
+    session: str = "",
+    take_index: u64 = 0,
+    host_time_ns: i64 = 0,
+}
+
+priv enum ManifestRead {
+    Ok(str),
+    Oversized(OversizedManifest),
+    HitCap,
+    Skip,
+}
+
+priv fn oversized_manifest_warning(path: str, size: u64) -> str {
+    "$path: manifest exceeds 4 MiB ($size bytes); skipped full read and left untouched"
+}
+
+priv fn oversized_manifest_short_warning(size: u64) -> str {
+    "manifest exceeds 4 MiB ($size bytes); skipped full read and left untouched"
+}
+
+priv fn is_json_ws(b: u8) -> bool {
+    b == 0x20 || b == 0x09 || b == 0x0a || b == 0x0d
+}
+
+priv fn skip_json_ws(buf: [u8], mut i: u64) {
+    while i < buf.len() && is_json_ws(buf[i]) { i += 1 }
+}
+
+priv fn trim_incomplete_utf8(mut raw: Vec<u8>) {
+    if raw.is_empty() { return }
+    let n = raw.len()
+    let back = 0u64
+    while back < 4 && back < n && (raw[n - 1 - back] & 0xc0) == 0x80 { back += 1 }
+    if back == n { raw.clear(); return }
+    let start = n - 1 - back
+    let lead = raw[start]
+    let need = if lead < 0x80 { 1u64 }
+        else if (lead & 0xe0) == 0xc0 { 2u64 }
+        else if (lead & 0xf0) == 0xe0 { 3u64 }
+        else if (lead & 0xf8) == 0xf0 { 4u64 }
+        else { 0u64 }
+    if need == 0 || (n - start) < need { raw.truncate(start) }
+}
+
+priv fn parse_head_json_string(buf: [u8], mut i: u64, max_out: u64) -> Option<str> {
+    if i >= buf.len() || buf[i] != '"' { return .None }
+    i += 1
+    let raw: Vec<u8> = []
+    let truncated = false
+    while i < buf.len() {
+        let b = buf[i]
+        i += 1
+        if b == '"' {
+            if truncated { trim_incomplete_utf8(mut raw) }
+            let text = std.text.from_utf8_slice(raw.view_of()) ?? return .None
+            return .Some(text)
+        }
+        if b == '\\' {
+            if i >= buf.len() { return .None }
+            let esc = buf[i]
+            i += 1
+            let mapped: Option<u8> = match esc {
+                '"' => .Some('"'), '\\' => .Some('\\'), '/' => .Some('/'),
+                'b' => .Some(0x08u8), 'f' => .Some(0x0cu8), 'n' => .Some('\n'),
+                'r' => .Some('\r'), 't' => .Some('\t'),
+                'u' => {
+                    if i + 4 > buf.len() { return .None }
+                    i += 4
+                    .None
+                },
+                _ => return .None,
+            }
+            if mapped is .Some(ch) && !truncated {
+                if raw.len() < max_out { raw.push(ch) } else { truncated = true }
+            }
+            continue
+        }
+        if b < 0x20 { return .None }
+        if !truncated {
+            if raw.len() < max_out { raw.push(b) } else { truncated = true }
+        }
+    }
+    .None
+}
+
+priv fn skip_head_json_value(buf: [u8], mut i: u64) -> bool {
+    skip_json_ws(buf, mut i)
+    if i >= buf.len() { return false }
+    let b = buf[i]
+    if b == '"' {
+        return parse_head_json_string(buf, mut i, 0).is_some()
+    }
+    if b == '{' || b == '[' {
+        let depth = 0u64
+        while i < buf.len() {
+            let c = buf[i]
+            if c == '"' {
+                if parse_head_json_string(buf, mut i, 0).is_none() { return false }
+                continue
+            }
+            if c == '{' || c == '[' { depth += 1 }
+            else if c == '}' || c == ']' {
+                if depth == 0 { return false }
+                depth -= 1
+                i += 1
+                if depth == 0 { return true }
+                continue
+            }
+            i += 1
+        }
+        return false
+    }
+    let start = i
+    while i < buf.len() && !is_json_ws(buf[i]) && buf[i] != ',' && buf[i] != '}' && buf[i] != ']' {
+        i += 1
+    }
+    i > start
+}
+
+priv fn head_has_control(s: str) -> bool {
+    for ch in s.chars() {
+        if ch < 32 || (ch >= 127 && ch <= 159) { return true }
+    }
+    false
+}
+
+priv fn parse_head_u64(buf: [u8], mut i: u64) -> Option<u64> {
+    let start = i
+    let acc = 0u64
+    while i < buf.len() && buf[i] >= '0' && buf[i] <= '9' {
+        let d = (buf[i] - '0').to_u64()
+        acc = acc.checked_mul(10) ?? return .None
+        acc = acc.checked_add(d) ?? return .None
+        i += 1
+    }
+    if i == start { return .None }
+    .Some(acc)
+}
+
+priv fn parse_head_i64(buf: [u8], mut i: u64) -> Option<i64> {
+    if i >= buf.len() { return .None }
+    let neg = false
+    if buf[i] == '-' { neg = true; i += 1 }
+    let mag = parse_head_u64(buf, mut i) ?? return .None
+    if !neg {
+        if mag > 9_223_372_036_854_775_807u64 { return .None }
+        return .Some(mag.to_i64())
+    }
+    if mag == 9_223_372_036_854_775_808u64 { return .Some(-9_223_372_036_854_775_807i64 - 1i64) }
+    if mag > 9_223_372_036_854_775_807u64 { return .None }
+    .Some(-mag.to_i64())
+}
+
+/// Extract top-level scalar metadata from a bounded prefix of an oversized manifest
+/// without allocating or parsing the full file.
+priv fn scan_manifest_head(head: [u8], total_size: u64) -> OversizedManifest {
+    let out = OversizedManifest { size: total_size }
+    let i = 0u64
+    skip_json_ws(head, mut i)
+    if i >= head.len() || head[i] != '{' { return out }
+    i += 1
+    let fields = 0u64
+    while i < head.len() && fields < 32 {
+        skip_json_ws(head, mut i)
+        if i >= head.len() { break }
+        if head[i] == '}' { break }
+        if head[i] == ',' { i += 1; skip_json_ws(head, mut i) }
+        if i >= head.len() || head[i] != '"' { break }
+        let .Some(key) = parse_head_json_string(head, mut i, 64) else { break }
+        skip_json_ws(head, mut i)
+        if i >= head.len() || head[i] != ':' { break }
+        i += 1
+        skip_json_ws(head, mut i)
+        if i >= head.len() { break }
+        fields += 1
+        if key == "status" || key == "started_at" || key == "setup" || key == "session" {
+            if head[i] == '"' {
+                let .Some(val) = parse_head_json_string(head, mut i, 256) else { break }
+                if key == "status" && (val is "recording" | "complete" | "failed" | "interrupted") {
+                    out.status = val
+                } else if key == "started_at" && (try std.time.parse_rfc3339(val)).is_ok() {
+                    out.started_at = val
+                } else if key == "setup" && !val.trim().is_empty() && !head_has_control(val) {
+                    out.setup = val
+                } else if key == "session" && !val.is_empty() && val.len() <= 128 && !head_has_control(val) {
+                    out.session = val
+                }
+            } else {
+                if !skip_head_json_value(head, mut i) { break }
+            }
+        } else if key == "take_index" {
+            if head[i] >= '0' && head[i] <= '9' {
+                if parse_head_u64(head, mut i) is .Some(n) && n > 0 { out.take_index = n }
+                else { break }
+            } else {
+                if !skip_head_json_value(head, mut i) { break }
+            }
+        } else if key == "host_time_ns" {
+            if head[i] == '-' || (head[i] >= '0' && head[i] <= '9') {
+                if parse_head_i64(head, mut i) is .Some(ns) { out.host_time_ns = ns }
+                else { break }
+            } else {
+                if !skip_head_json_value(head, mut i) { break }
+            }
+        } else {
+            if !skip_head_json_value(head, mut i) { break }
+        }
+    }
+    out
+}
+
+/// Read a manifest within `limit` and total metadata `cap`, distinguishing an
+/// oversized regular file so callers can surface it with a bounded prefix read.
+priv fn read_manifest_at_cap(
+    dir: mediaio.Dir, leaf: str, limit: u64, cap: u64, mut used: u64,
+) -> ManifestRead needs { mediaio.Storage } {
+    if leaf.is_empty() || leaf == "." || leaf == ".." || has_separator(leaf) || leaf.contains("\0") {
+        return .Skip
+    }
+    let fd = mediaio.Storage.open_at(dir, leaf, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true }) ?? return .Skip
+    defer { mediaio.Storage.close(move fd) ?? () }
+    let n = mediaio.Storage.size(fd) ?? return .Skip
+    if n == 0 { return .Skip }
+    if n > limit {
+        let head_n = std.num.min(n, OVERSIZED_MANIFEST_HEAD_BYTES)
+        if cap > 0 && (used > cap || head_n > cap - used) { return .HitCap }
+        let head = Vec.zeroed_u8(head_n)
+        let got = mediaio.Storage.read_at(fd, 0, mut head) ?? 0
+        if cap > 0 { used += got }
+        return .Oversized(scan_manifest_head(head[0..got], n))
+    }
+    if cap > 0 && (used > cap || n > cap - used) { return .HitCap }
+    let buf = Vec.zeroed_u8(n)
+    if (mediaio.Storage.read_at(fd, 0, mut buf) ?? 0) != n { return .Skip }
+    let probe = [0u8; 1]
+    if (mediaio.Storage.read_at(fd, n, mut probe) ?? 1) != 0 {
+        let cur_n = mediaio.Storage.size(fd) ?? (n + 1)
+        if cur_n > limit {
+            let head_n = std.num.min(n, OVERSIZED_MANIFEST_HEAD_BYTES)
+            if cap > 0 { used += head_n }
+            return .Oversized(scan_manifest_head(buf[0..head_n], cur_n))
+        }
+        return .Skip
+    }
+    if cap > 0 { used += n }
+    let text = std.text.from_utf8_slice(buf) ?? return .Skip
+    .Ok(text)
+}
+
+priv fn parse_take_num_leaf(name: str) -> Option<u64> {
+    let rest = name.strip_prefix("take-") ?? return .None
+    let digits = rest.strip_suffix(".session.json") ?? return .None
+    let n = std.num.parse_u64(digits) ?? return .None
+    if n == 0 { return .None }
+    .Some(n)
+}
+
+priv fn dir_has_unpublished_media(dir: mediaio.Dir, entries: Vec<mediaio.DirEntry>, budget: RecoveryBudget) -> bool needs { mediaio.Storage } {
+    let checked = 0u64
+    for e in entries {
+        if checked >= 32 || budget.orphan_checks >= MAX_ORPHAN_SCAN { break }
+        if !(e.kind is .File) || !is_plain_leaf(e.name) { continue }
+        let part = e.name.rsplit_once(".") ?? continue
+        let ext = std.text.ascii_lower_str(part.after)
+        if !(ext is "mov" | "mp4" | "mkv") { continue }
+        checked += 1
+        if unpublished_media_at(dir, e.name, ext) { return true }
+    }
+    false
+}
+
+/// Surface an already-oversized manifest during recovery without reading past the bounded prefix.
+priv fn handle_oversized_manifest(
+    mut ctl: isocast.control.Controller, dir: mediaio.Dir, label_dir: str, entries: Vec<mediaio.DirEntry>,
+    name: str, path: str, recording_only: bool, over: OversizedManifest, mut budget: RecoveryBudget,
+) needs { mediaio.Storage } {
+    if budget.oversized_manifests >= MAX_ENDED_SESSIONS {
+        record_recovery_note(mut budget, "$path: skipped oversized manifest due to recovery budget")
+        return
+    }
+    budget.oversized_manifests += 1
+    let warn = oversized_manifest_short_warning(over.size)
+    record_recovery_note(mut budget, oversized_manifest_warning(path, over.size))
+    let looks_done = over.status == "complete" || over.status == "failed"
+    let has_unpub = dir_has_unpublished_media(dir, entries, budget)
+    if looks_done && !has_unpub { return }
+    if recording_only && over.status == "interrupted" && !has_unpub { return }
+    let o = std.json.object()
+    o.push("version", isocast.proto.value(1u64))
+    if !over.session.is_empty() { o.push("session", isocast.proto.string(over.session)) }
+    o.push("folder", isocast.proto.string(label_dir))
+    let take_num = if over.take_index > 0 { over.take_index } else { parse_take_num_leaf(name) ?? 0u64 }
+    if take_num > 0 { o.push("take_index", isocast.proto.value(take_num)) }
+    o.push("setup", isocast.proto.string(if over.setup.is_empty() { "unknown" } else { over.setup }))
+    o.push("status", isocast.proto.string("interrupted"))
+    let started = if over.started_at.is_empty() { "1970-01-01T00:00:00Z" } else { over.started_at }
+    o.push("started_at", isocast.proto.string(started))
+    o.push("host_time_ns", isocast.proto.value(over.host_time_ns))
+    o.push("duration_seconds", .Null)
+    o.push("files", isocast.proto.array([]))
+    o.push("markers", isocast.proto.array([]))
+    o.push("scenes", isocast.proto.array([]))
+    o.push("pauses", isocast.proto.array([]))
+    o.push("errors", isocast.proto.array([isocast.proto.string(warn)]))
+    o.push("warnings", isocast.proto.array([isocast.proto.string(warn)]))
+    upsert_interrupted(mut ctl, path, has_unpub, o.finish())
+}
+
+test "oversized manifests surface with warnings in recovery and project listing using bounded reads" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"recording":{"folder":"/lib"}}"#)?
+        let ctl = isocast.control.Controller.new(setup)
+        let dir = "/lib/2026-12-31 12-00-00 BigShow"
+        std.sys.Fs.make_dir_all(dir)?
+        let pjson = isocast.proto.object([
+            ("version", isocast.proto.value(1u64)),
+            ("id", isocast.proto.string("sess-big")),
+            ("prefix", isocast.proto.string("2026-12-31 12-00-00 ")),
+        ]).encode()
+        mediaio.Storage.write_atomic("$dir/.isocast-project.json", pjson, 0o600)?
+
+        // Construct a > 4 MiB manifest still marked recording alongside an unpublished movie.
+        let head = r#"{"version":1,"session":"sess-big","folder":"/lib/2026-12-31 12-00-00 BigShow","take_index":1,"setup":"BigShow","status":"recording","started_at":"2026-12-31T12:00:00Z","host_time_ns":1,"files":[{"path":"program.mov","source":"program","kind":"program","width":640,"height":360,"fps":30,"audio":[]}],"markers":["#
+        let huge = head
+        let pad = "{\"label\":\"x\",\"time_seconds\":1},"
+        while huge.len() <= MAX_MANIFEST_BYTES + 4096 { huge.push(pad) }
+        huge.push("{\"label\":\"end\",\"time_seconds\":2}]}")
+        assert huge.len() > MAX_MANIFEST_BYTES
+        mediaio.Storage.write_atomic("$dir/take-1.session.json", huge, 0o600)?
+        let live_mov = make_isw2_bytes(.Mov, 2) ?? { assert false; return }
+        mediaio.Storage.write_atomic("$dir/program.mov", live_mov.view_of(), 0o600)?
+
+        // Bounded read only consumes the 4 KiB head, never the 4+ MiB body.
+        let used = 0u64
+        let dh = mediaio.Storage.open_dir(dir, false)?
+        defer { mediaio.Storage.close_dir(move dh) ?? () }
+        match read_manifest_at_cap(dh, "take-1.session.json", MAX_MANIFEST_BYTES, 16_384, mut used) {
+            .Oversized(over) => {
+                assert over.size == huge.len()
+                assert over.status == "recording" && over.session == "sess-big" && over.take_index == 1
+                assert over.setup == "BigShow" && over.started_at == "2026-12-31T12:00:00Z"
+                assert used == OVERSIZED_MANIFEST_HEAD_BYTES
+            },
+            _ => assert false,
+        }
+
+        // Recovery surfaces the oversized take with complete schema fields and leaves the manifest intact.
+        let budget = RecoveryBudget {}
+        recover_dir(mut ctl, "/lib", true, false, mut budget)
+        assert ctl.interrupted.len() == 1
+        assert isocast.proto.text(ctl.interrupted[0], "manifest", "") == "$dir/take-1.session.json"
+        assert isocast.proto.get(ctl.interrupted[0], "newly_detected").as_bool() == .Some(true)
+        let rec = isocast.proto.get(ctl.interrupted[0], "recording")
+        assert validate_manifest_doc(rec).is_none()
+        assert isocast.proto.text(rec, "status", "") == "interrupted"
+        assert isocast.proto.text(rec, "started_at", "") == "2026-12-31T12:00:00Z"
+        assert isocast.proto.get(rec, "host_time_ns").as_i64() == .Some(1)
+        assert obj_has(rec, "duration_seconds") && isocast.proto.get(rec, "duration_seconds").is_null()
+        assert isocast.proto.get(rec, "markers").is_array() && isocast.proto.get(rec, "scenes").is_array() && isocast.proto.get(rec, "pauses").is_array()
+        assert isocast.proto.strings(isocast.proto.get(rec, "warnings")).any { w => w.contains("4 MiB") }
+        assert budget.notes.any { n => n.contains("take-1.session.json") && n.contains("4 MiB") }
+
+        // A second launch after orphan repair keeps the take listed without repeating newly_detected.
+        let ctl2 = isocast.control.Controller.new(setup)
+        let budget2 = RecoveryBudget {}
+        recover_dir(mut ctl2, "/lib", true, false, mut budget2)
+        assert ctl2.interrupted.len() == 1
+        assert isocast.proto.get(ctl2.interrupted[0], "newly_detected").as_bool() == .Some(false)
+
+        // Project listing surfaces the project and take with a warning within a tiny metadata cap.
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let listed = projects_with_budget(ctl, mut out, "list_projects", isocast.proto.object([("limit", isocast.proto.value(50u64))]), 16_384)?
+        let rows = isocast.proto.items(isocast.proto.get(listed, "projects"))
+        assert rows.len() == 1
+        assert isocast.proto.text(rows[0], "id", "") == "sess-big"
+        assert isocast.proto.strings(isocast.proto.get(rows[0], "takes")) == ["$dir/take-1.session.json"]
+        assert isocast.proto.strings(isocast.proto.get(rows[0], "warnings")).any { w => w.contains("4 MiB") }
+        assert isocast.proto.strings(isocast.proto.get(listed, "warnings")).any { w => w.contains("4 MiB") }
+
+        // Renaming a single-take project with an oversized manifest still works.
+        let renamed = projects_with_budget(ctl, mut out, "rename_project",
+            isocast.proto.object([("project", isocast.proto.string("sess-big")), ("name", isocast.proto.string("Saved"))]), 16_384)?
+        assert isocast.proto.text(isocast.proto.get(renamed, "project"), "name", "") == "Saved"
+    }
+}
+
+test "final and live manifest writers always produce readable files under 4 MiB with final state" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim } {
+        let dir = "/takes/2026-12-31 12-00-00 FinalFit"
+        std.sys.Fs.make_dir_all(dir)?
+        let pjson = isocast.proto.object([
+            ("version", isocast.proto.value(1u64)),
+            ("id", isocast.proto.string("sess-fit")),
+            ("prefix", isocast.proto.string("2026-12-31 12-00-00 ")),
+        ]).encode()
+        mediaio.Storage.write_atomic("$dir/.isocast-project.json", pjson, 0o600)?
+
+        let s = hotkeys_test_server(r##"{"version":1,"name":"FinalFit","canvas":{"width":640,"height":360,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#000000"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}],"recording":{"folder":"/takes","program":{"encoder":{"codec":"h264"}}}}"##)?
+        let m = isocast.proto.Manifest {
+            version: 1, session: "sess-fit", take_index: 1, folder: dir.clone(),
+            setup: "FinalFit", status: "complete", started_at: "2026-12-31T12:00:00Z",
+            stopped_at: .Some("2026-12-31T12:02:00Z"), host_time_ns: 42,
+            duration_seconds: .Some(120.0),
+            files: [isocast.proto.ManifestFile {
+                path: "program.mov", source: "program", kind: "program",
+                width: 640, height: 360, fps: 30,
+                frames: .Some(3600), duration_seconds: .Some(120.0),
+            }],
+        }
+        let quoted = "\"".repeat(1024)
+        for i in 0u64..2200u64 {
+            m.markers.push(isocast.proto.Marker { label: quoted.clone(), time_seconds: i.to_f64() * 0.01 })
+        }
+        assert isocast.proto.manifest_json(m).len() > MAX_MANIFEST_BYTES
+
+        // save_final_manifest writes a valid <= 4 MiB manifest preserving final state and files.
+        assert save_final_manifest(mut s, m)
+        let saved = read_bounded_regular("$dir/take-1.session.json", MAX_MANIFEST_BYTES) ?? ""
+        assert !saved.is_empty() && saved.len() <= MAX_MANIFEST_BYTES
+        let doc = std.json.Value.parse(saved) ?? .Null
+        assert validate_manifest_doc(doc).is_none()
+        assert isocast.proto.text(doc, "status", "") == "complete"
+        assert isocast.proto.text(doc, "stopped_at", "") == "2026-12-31T12:02:00Z"
+        assert isocast.proto.get(doc, "duration_seconds").as_f64() == .Some(120.0)
+        assert isocast.proto.items(isocast.proto.get(doc, "files")).len() == 1
+        assert isocast.proto.strings(isocast.proto.get(doc, "warnings")).any { w => w.contains("4 MiB") }
+
+        // list_projects reads the written manifest cleanly with no oversized warning.
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let listed = projects_with_budget(s.ctl, mut out, "list_projects", isocast.proto.object([("limit", isocast.proto.value(50u64))]), MAX_TOTAL_METADATA_BYTES)?
+        let rows = isocast.proto.items(isocast.proto.get(listed, "projects"))
+        assert rows.len() == 1 && isocast.proto.text(rows[0], "id", "") == "sess-fit"
+        assert isocast.proto.strings(isocast.proto.get(rows[0], "files")) == ["$dir/program.mov"]
+
+        // Live save_manifest also never exceeds 4 MiB.
+        let live = m.clone()
+        live.take_index = 2
+        live.status = "recording"
+        live.stopped_at = .None
+        save_manifest(live)?
+        let saved_live = read_bounded_regular("$dir/take-2.session.json", MAX_MANIFEST_BYTES) ?? ""
+        assert !saved_live.is_empty() && saved_live.len() <= MAX_MANIFEST_BYTES
+        assert validate_manifest_doc(std.json.Value.parse(saved_live) ?? .Null).is_none()
+    }
+}
+
+test "oversized complete, unparseable and export manifests handle warnings and bounds cleanly" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"recording":{"folder":"/lib2"}}"#)?
+        let ctl = isocast.control.Controller.new(setup)
+
+        // 1. Oversized complete manifest with finalized media stays listed with warning, not interrupted.
+        let done_dir = "/lib2/2026-12-31 13-00-00 DoneBig"
+        std.sys.Fs.make_dir_all(done_dir)?
+        mediaio.Storage.write_atomic("$done_dir/.isocast-project.json",
+            r#"{"version":1,"id":"sess-done","prefix":"2026-12-31 13-00-00 "}"#, 0o600)?
+        let done_huge = r#"{"version":1,"session":"sess-done","folder":"/lib2/2026-12-31 13-00-00 DoneBig","take_index":1,"setup":"DoneBig","status":"complete","started_at":"2026-12-31T13:00:00Z","host_time_ns":1,"files":[],"markers":["#
+        let pad = "{\"label\":\"x\",\"time_seconds\":1},"
+        while done_huge.len() <= MAX_MANIFEST_BYTES + 2048 { done_huge.push(pad) }
+        done_huge.push("{\"label\":\"end\",\"time_seconds\":2}]}")
+        mediaio.Storage.write_atomic("$done_dir/take-1.session.json", done_huge, 0o600)?
+
+        // 2. Oversized non-JSON manifest surfaces in both recovery (interrupted) and project listing.
+        let bad_dir = "/lib2/2026-12-31 14-00-00 BadBig"
+        std.sys.Fs.make_dir_all(bad_dir)?
+        mediaio.Storage.write_atomic("$bad_dir/.isocast-project.json",
+            r#"{"version":1,"id":"sess-bad","prefix":"2026-12-31 14-00-00 "}"#, 0o600)?
+        let junk = "X".repeat(MAX_MANIFEST_BYTES + 1024)
+        mediaio.Storage.write_atomic("$bad_dir/take-1.session.json", junk, 0o600)?
+
+        // 2b. Oversized complete manifest whose UTF-8 setup name exceeds 256 bytes cuts cleanly on a scalar boundary.
+        let utf8_dir = "/lib2/2026-12-31 13-30-00 Utf8Done"
+        std.sys.Fs.make_dir_all(utf8_dir)?
+        mediaio.Storage.write_atomic("$utf8_dir/.isocast-project.json",
+            r#"{"version":1,"id":"sess-utf8","prefix":"2026-12-31 13-30-00 "}"#, 0o600)?
+        let long_utf8 = "a"
+        long_utf8.push("\u{00e9}".repeat(150))
+        let utf8_huge = "{\"version\":1,\"session\":\"sess-utf8\",\"folder\":\"$utf8_dir\",\"take_index\":1,\"setup\":\"$long_utf8\",\"status\":\"complete\",\"started_at\":\"2026-12-31T13:30:00Z\",\"host_time_ns\":98765,\"files\":[],\"markers\":["
+        while utf8_huge.len() <= MAX_MANIFEST_BYTES + 2048 { utf8_huge.push(pad) }
+        utf8_huge.push("{\"label\":\"end\",\"time_seconds\":2}]}")
+        mediaio.Storage.write_atomic("$utf8_dir/take-1.session.json", utf8_huge, 0o600)?
+        let parsed_utf8 = scan_manifest_head(utf8_huge[0..OVERSIZED_MANIFEST_HEAD_BYTES], utf8_huge.len())
+        assert parsed_utf8.status == "complete" && parsed_utf8.host_time_ns == 98765 && parsed_utf8.setup.len() == 255
+
+        let b = RecoveryBudget {}
+        recover_dir(mut ctl, "/lib2", true, false, mut b)
+        assert b.notes.any { n => n.contains("DoneBig") && n.contains("4 MiB") }
+        assert b.notes.any { n => n.contains("Utf8Done") && n.contains("4 MiB") }
+        assert b.notes.any { n => n.contains("BadBig") && n.contains("4 MiB") }
+        assert ctl.interrupted.len() == 1
+        assert isocast.proto.text(ctl.interrupted[0], "manifest", "") == "$bad_dir/take-1.session.json"
+        let bad_rec = isocast.proto.get(ctl.interrupted[0], "recording")
+        assert validate_manifest_doc(bad_rec).is_none()
+        assert isocast.proto.text(bad_rec, "started_at", "") == "1970-01-01T00:00:00Z"
+        assert isocast.proto.get(bad_rec, "host_time_ns").as_i64() == .Some(0)
+        assert obj_has(bad_rec, "duration_seconds") && isocast.proto.get(bad_rec, "duration_seconds").is_null()
+        assert isocast.proto.get(bad_rec, "markers").is_array() && isocast.proto.get(bad_rec, "scenes").is_array() && isocast.proto.get(bad_rec, "pauses").is_array()
+
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let listed = projects_with_budget(ctl, mut out, "list_projects", isocast.proto.object([("limit", isocast.proto.value(50u64))]), 32_768)?
+        let rows = isocast.proto.items(isocast.proto.get(listed, "projects"))
+        assert rows.len() == 3
+        for row in rows {
+            assert isocast.proto.strings(isocast.proto.get(row, "warnings")).any { w => w.contains("4 MiB") }
+        }
+
+        // 3. take_export_nle refuses an oversized manifest before reading its body.
+        std.sys.write_text("$done_dir/take-1.session.json", done_huge)?
+        let s = hotkeys_test_server(r##"{"version":1,"name":"Exp","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"bg","kind":"color","color":"#000000"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}],"recording":{"folder":"/lib2","program":{"encoder":{"codec":"h264"}}}}"##)?
+        let res = try export_take(s, isocast.proto.Caller.LocalPerson { by: "cli" }, isocast.proto.object([
+            ("take", isocast.proto.string("$done_dir/take-1.session.json")),
+            ("path", isocast.proto.string("$done_dir/out.otio")),
+            ("format", isocast.proto.string("otio")),
+        ]))
+        assert res is .Err(e) && e.message.contains("4 MiB")
+    }
+}

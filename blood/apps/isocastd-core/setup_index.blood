@@ -1,0 +1,226 @@
+namespace isocastd_core
+
+// Pre-indexed and zero-copy setup helpers for the media thread so per-frame
+// and per-block work stays independent of unrelated setup and filter JSON size.
+
+/// Resolve a solid/color source's RGBA fill from pre-projected `setup.sources`
+/// without copying raw setup JSON.
+priv fn solid_source_color(setup: isocast.proto.Setup, id: str) -> compositor.Rgba {
+    for src in setup.sources {
+        if src.id == id {
+            return item_color(src.color) ?? compositor.Rgba.black()
+        }
+    }
+    compositor.Rgba.black()
+}
+
+priv struct WasmRouteRow {
+    name: str,
+    pub_program: bool,
+    mon_routed: bool,
+    static_key: bool,
+    iso_routed: bool,
+}
+
+priv struct WasmDemandIndex {
+    pinned: bool = false,
+    version: u64 = 0,
+    rows: Vec<WasmRouteRow> = [],
+}
+
+/// Extract sidechain keys from raw setup JSON without cloning source rows or
+/// filter arrays.
+priv fn sidechains_view(raw: std.json.Value, extras: Vec<str>) -> Vec<str> {
+    let keys = extras.clone()
+    if raw.get_view("sources") is .Some(rows) {
+        for i in 0..rows.len() {
+            let row = rows.at_view(i) ?? continue
+            if !isocast.proto.flag(row, "enabled", true) { continue }
+            let self_id = isocast.proto.text(row, "id", "")
+            if row.get_view("audio_filters") is .Some(filters) {
+                for j in 0..filters.len() {
+                    let f = filters.at_view(j) ?? continue
+                    let id = isocast.proto.text(f, "sidechain_source", "")
+                    if id.is_empty() || id == self_id { continue }
+                    let duck = isocast.proto.text(f, "kind", "") == "compressor" && isocast.proto.flag(f, "enabled", true)
+                    if (duck || vst_filter(f)) && !keys.contains(id) { keys.push(id) }
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Compile compact per-source Wasm routing facts from setup state without
+/// deep-cloning source or filter JSON.
+priv fn build_wasm_demand_index(setup: isocast.proto.Setup, version: u64, pinned: bool) -> WasmDemandIndex {
+    let program: Vec<str> = if setup.raw.get_view("recording") is .Some(rec) &&
+        rec.get_view("program") is .Some(prog) && prog.get_view("audio") is .Some(aud) {
+        isocast.proto.strings(aud)
+    } else { [] }
+    let iso = isocast.control.iso_inputs(setup)
+    let static_keys = sidechains_view(setup.raw, [])
+    let rows: Vec<WasmRouteRow> = []
+    if setup.raw.get_view("sources") is .Some(raw_sources) {
+        for i in 0..raw_sources.len() {
+            let row = raw_sources.at_view(i) ?? continue
+            if !sound_kind(isocast.proto.text(row, "kind", "")) || !isocast.proto.flag(row, "enabled", true) { continue }
+            let name = isocast.proto.text(row, "id", "")
+            let mode = if row.get_view("audio") is .Some(a) {
+                isocast.proto.text(a, "monitor", "off")
+            } else { "off" }
+            let pub_program = mode != "monitor_only" && program.contains(name)
+            let mon_routed = mode == "monitor_only" || mode == "monitor_and_output"
+            let static_key = static_keys.contains(name)
+            let iso_routed = iso.contains(name)
+            rows.push(WasmRouteRow { name, pub_program, mon_routed, static_key, iso_routed })
+        }
+    }
+    WasmDemandIndex { pinned, version, rows }
+}
+
+priv fn sync_wasm_demand_index(bus: WasmBus, setup: isocast.proto.Setup, version: u64) {
+    let idx = build_wasm_demand_index(setup, version, true)
+    bus.media.with { mut ms => ms.demand_index = idx }
+}
+
+priv fn wasm_demand_from_index(idx: WasmDemandIndex, m: Mixer, d: Demand, active: bool, live: bool,
+    listening: bool, sides: Vec<str>, fps: u32) -> WasmDemand {
+    let pub_sources: Vec<str> = []
+    let iso_sources: Vec<str> = []
+    let has_out = active || live || d.remote > 0
+    for row in idx.rows {
+        let .Some(j) = (m.voices.find_index { v => v.name == row.name && !v.guests.is_empty() }) else { continue }
+        let direct_pub = has_out && row.pub_program
+        let direct_mon = listening && row.mon_routed
+        let key_pub = has_out && wasm_key_demanded(m, d, j, false, sides)
+        let key_mon = listening && wasm_key_demanded(m, d, j, true, sides)
+        if direct_pub || direct_mon || key_pub || key_mon {
+            if !pub_sources.contains(row.name) { pub_sources.push(row.name.clone()) }
+        }
+        if active && m.filtered && row.iso_routed {
+            if !iso_sources.contains(row.name) { iso_sources.push(row.name.clone()) }
+        }
+    }
+    WasmDemand { pub_sources, iso_sources, any_output: has_out || listening, fps }
+}
+
+/// Evaluate video filter chain policy directly over borrowed JSON elements.
+priv fn filter_policy_view(filters: std.json.Value, oversized: bool) -> (bool, u32) {
+    let keys = 0u64
+    let corrections = 0u64
+    let canvas = false
+    if filters.is_array() {
+        if filters.len() > isocast.proto.MAX_FILTERS_PER_CHAIN { return (true, FILTER_TOO_LARGE) }
+        for i in 0..filters.len() {
+            let f = filters.at_view(i) ?? continue
+            if !isocast.proto.flag(f, "enabled", true) { continue }
+            match isocast.proto.text(f, "kind", "") {
+                "image_mask" => {
+                    if isocast.proto.text(f, "path", "").trim().is_empty() { return (true, IMAGE_MASK_HIDDEN) }
+                    canvas = true
+                },
+                "color_correction" => { corrections += 1 },
+                "chroma_key" | "color_key" | "luma_key" => { keys += 1 },
+                "shape_mask" | "gradient_mask" | "source_mask" | "crop_pad" | "scaling" | "scroll" |
+                "sharpen" | "lut" | "render_delay" => { canvas = true },
+                _ => (),
+            }
+        }
+    }
+    canvas = canvas || keys > 1 || corrections > 1
+    (canvas, if canvas && oversized { FILTER_TOO_LARGE } else { 0u32 })
+}
+
+/// Whether a filter chain has any enabled time-tracked video filter, without
+/// cloning its filter list.
+priv fn filters_have_tracked_filter(filters: std.json.Value) -> bool {
+    if !filters.is_array() || filters.len() == 0 { return false }
+    for i in 0..filters.len() {
+        let f = filters.at_view(i) ?? continue
+        if !isocast.proto.flag(f, "enabled", true) { continue }
+        let kind = isocast.proto.text(f, "kind", "")
+        if kind == "scroll" { return true }
+        if (kind == "shape_mask" || kind == "gradient_mask" || kind == "source_mask") &&
+            f.get_view("animations") is .Some(a) && a.len() != 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a source has any enabled time-tracked video filter, without cloning
+/// its filter list.
+priv fn source_has_tracked_filter(src: isocast.proto.Source) -> bool {
+    filters_have_tracked_filter(src.filters)
+}
+
+/// Whether `src` has a `source_mask` filter targeting `target_id`, without
+/// cloning its filter list.
+priv fn source_masks_target(src: isocast.proto.Source, target_id: str) -> bool {
+    if !src.filters.is_array() { return false }
+    for i in 0..src.filters.len() {
+        let f = src.filters.at_view(i) ?? continue
+        if isocast.proto.text(f, "kind", "") == "source_mask" &&
+            isocast.proto.text(f, "mask_source", "") == target_id {
+            return true
+        }
+    }
+    false
+}
+
+test "solid color lookup, cover filter check and Wasm demand index avoid copying raw filter data" {
+    let comma0 = ",0".repeat(1999)
+    let row = "[0$comma0]"
+    let pad = "[$row,$row,$row,$row]"
+    let doc = "{\"version\":1,\"name\":\"idx\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"recording\":{\"folder\":\"out\",\"program\":{\"enabled\":true,\"encoder\":{\"codec\":\"h264\"},\"audio\":[\"tone\",\"mon\"]},\"iso\":{\"enabled\":true,\"filtered\":true,\"sources\":[\"paint\"],\"audio\":[\"tone\"]}},\"sources\":[{\"id\":\"paint\",\"kind\":\"color\",\"color\":\"#f0a040\",\"filters\":[{\"kind\":\"lut\",\"path\":\"/assets/warm.cube\"},{\"kind\":\"lut\",\"enabled\":false,\"path\":\"/assets/off.cube\"},{\"kind\":\"color_correction\",\"enabled\":false,\"padding\":$pad}]},{\"id\":\"plain\",\"kind\":\"color\",\"color\":\"#112233\",\"filters\":[{\"kind\":\"color_correction\",\"enabled\":false,\"padding\":$pad}]},{\"id\":\"tone\",\"kind\":\"tone\",\"audio_filters\":[{\"kind\":\"gain/gain\",\"gain_db\":-6},{\"kind\":\"unused/effect\",\"enabled\":false,\"padding\":$pad}]},{\"id\":\"mon\",\"kind\":\"tone\",\"audio\":{\"monitor\":\"monitor_only\"},\"audio_filters\":[{\"kind\":\"gain/gain\"}]},{\"id\":\"key\",\"kind\":\"tone\",\"audio_filters\":[{\"kind\":\"gain/gain\"}]},{\"id\":\"ducked\",\"kind\":\"tone\",\"audio_filters\":[{\"kind\":\"compressor\",\"sidechain_source\":\"key\"}]}],\"scenes\":[{\"id\":\"main\",\"items\":[{\"source\":\"paint\"}]},{\"id\":\"safe\",\"items\":[{\"source\":\"paint\"}]}],\"cover\":{\"scene\":\"safe\"}}"
+    let setup = isocast.proto.parse_setup(doc)?
+
+    // Color lookup reads pre-projected Source.color and falls back to black for unknown ids.
+    let col = solid_source_color(setup, "paint")
+    let want = item_color("#f0a040") ?? compositor.Rgba.black()
+    assert col.r == want.r && col.g == want.g && col.b == want.b && col.a == want.a
+    let missing = solid_source_color(setup, "absent")
+    assert missing.r == 0.0f32 && missing.g == 0.0f32 && missing.b == 0.0f32
+
+    // Video filter policy and tracked-filter scan ignore disabled padded filters.
+    assert filter_policy_view(setup.sources[0].filters, false) == (true, 0u32)
+    assert filter_policy_view(setup.sources[1].filters, false) == (false, 0u32)
+    assert !source_has_tracked_filter(setup.sources[0])
+    assert !source_masks_target(setup.sources[0], "tone")
+
+    // Cover filter asset check allows only enabled matching assets on Cover-reachable sources.
+    let cov = cover_source_ids(setup)
+    assert cov.contains("paint") && !cov.contains("plain")
+    let ok_lut = FilterAssetRef { lut: true, path: "/assets/warm.cube" }
+    let off_lut = FilterAssetRef { lut: true, path: "/assets/off.cube" }
+    let wrong_kind = FilterAssetRef { lut: false, path: "/assets/warm.cube" }
+    let other_lut = FilterAssetRef { lut: true, path: "/assets/other.cube" }
+    assert cover_filter_allowed(setup, cov, ok_lut)
+    assert !cover_filter_allowed(setup, cov, off_lut)
+    assert !cover_filter_allowed(setup, cov, wrong_kind)
+    assert !cover_filter_allowed(setup, cov, other_lut)
+
+    // Wasm demand index matches program, monitor_only, static sidechains, dynamic Wasm sidechains and filtered ISO.
+    let m = mixer(setup, [], 0)?
+    let idx = build_wasm_demand_index(setup, 7, true)
+    assert idx.pinned && idx.version == 7
+    let d = Demand { version: 7, record: true }
+    // Dormant sidechain consumer ("ducked" not active) must not demand "key" or "mon".
+    let dm_out = wasm_demand_from_index(idx, m, d, true, false, false, [], 30)
+    assert dm_out.pub_sources.contains("tone") && !dm_out.pub_sources.contains("key") && !dm_out.pub_sources.contains("mon")
+    assert dm_out.iso_sources.contains("tone") && dm_out.any_output
+    let dm_mon = wasm_demand_from_index(idx, m, d, false, false, true, ["mon"], 30)
+    assert dm_mon.pub_sources.contains("mon") && !dm_mon.pub_sources.contains("tone") && dm_mon.iso_sources.is_empty()
+    // Once "ducked" is actively audible and "key" is an enabled key, "key" is demanded.
+    let d_act = Demand { version: 7, record: true }
+    for j in 0..m.voices.len() {
+        let v = m.voices[j]
+        let is_ducked = v.name == "ducked"
+        let is_key = v.name == "key"
+        d_act.sounds[j] = Sound { assigned: true, graph_gen: m.graph_gen, id_lo: v.id_lo, id_hi: v.id_hi,
+            active: is_ducked || v.name == "tone", key: is_key, gain: 1.0f32 }
+    }
+    let dm_key = wasm_demand_from_index(idx, m, d_act, true, false, false, [], 30)
+    assert dm_key.pub_sources.contains("key") && !dm_key.pub_sources.contains("mon")
+}

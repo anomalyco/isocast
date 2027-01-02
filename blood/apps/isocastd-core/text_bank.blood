@@ -1237,14 +1237,14 @@ priv fn build_layout_text_spec(content: std.json.Value, box_w: u32, box_h: u32) 
     spec
 }
 
-/// Collect unsized inline text items from `items`. When `skip_layout_items` is
-/// true, items with a `layout` object are skipped because their box-sized slots
-/// are created directly from layout solving (avoiding duplicate slots).
-priv fn collect_inline_items_for_scene(setup: isocast.proto.Setup, rows: std.json.Value, cfg: Settings,
-    priority: u8, skip_layout_items: bool, mut seen_sc: std.BTreeSet<str>, depth: u64, mut out: Vec<WantedText>) {
-    if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return }
-    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+priv fn scan_inline_rows(rows: std.json.Value, cfg: Settings, priority: u8,
+    skip_layout_items: bool, canvas: str, scene_depth: u32, item_depth: u64,
+    seen_src: std.BTreeSet<str>, mut src_q: Vec<str>, mut sc_q: Vec<(str, str, u32)>,
+    mut visits: u64, max_visits: u64, mut out: Vec<WantedText>) {
+    if item_depth >= isocast.proto.MAX_LAYOUT_DEPTH || visits >= max_visits { return }
     for row in isocast.proto.items(rows) {
+        if visits >= max_visits { return }
+        visits += 1
         let src = isocast.proto.text(row, "source", "")
         let nested_sc = isocast.proto.text(row, "scene", "")
         let content = isocast.proto.get(row, "content")
@@ -1261,19 +1261,97 @@ priv fn collect_inline_items_for_scene(setup: isocast.proto.Setup, rows: std.jso
                 })
             }
         }
+        if !src.is_empty() && !seen_src.contains(src) {
+            src_q.push(src)
+        }
         let kids = isocast.proto.get(row, "children")
         if kids.is_array() {
-            collect_inline_items_for_scene(setup, kids, cfg, priority, skip_layout_items, mut seen_sc, depth + 1, mut out)
+            scan_inline_rows(kids, cfg, priority, skip_layout_items, canvas, scene_depth, item_depth + 1,
+                seen_src, mut src_q, mut sc_q, mut visits, max_visits, mut out)
         }
-        if !nested_sc.is_empty() && seen_sc.insert(nested_sc.clone()) {
-            for sc in raw_scenes {
-                if isocast.proto.text(sc, "id", "") == nested_sc {
-                    collect_inline_items_for_scene(setup, isocast.proto.get(sc, "items"), cfg, priority,
-                        false, mut seen_sc, depth + 1, mut out)
-                }
-            }
+        if !nested_sc.is_empty() && scene_depth + 1 <= isocast.proto.MAX_SCENE_NESTING.to_u32() {
+            sc_q.push((nested_sc, canvas.clone(), scene_depth + 1))
         }
     }
+}
+
+/// Collect unsized inline text items from `items` and transitively reachable
+/// nested scenes and enabled `source_mask` `mask_scene`s in bounded O(V + E)
+/// level-by-level BFS (so diamond mask DAGs never recurse exponentially and
+/// shallow paths are always visited before deeper ones).
+priv fn collect_inline_items_for_canvas(setup: isocast.proto.Setup, rows: std.json.Value, canvas: str,
+    cfg: Settings, priority: u8, skip_layout_items: bool, mut seen_sc: std.BTreeSet<str>, mut out: Vec<WantedText>) {
+    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    let seen_sc_extra = std.BTreeSet.new<str>()
+    let seen_src = std.BTreeSet.new<str>()
+    let visits = 0u64
+    let max_visits = isocast.proto.MAX_LAYOUT_NODES * 4
+    let sc_q: Vec<(str, str, u32)> = []
+    let src_q: Vec<str> = []
+    scan_inline_rows(rows, cfg, priority, skip_layout_items, canvas, 0, 0,
+        seen_src, mut src_q, mut sc_q, mut visits, max_visits, mut out)
+    let md = 0u32
+    while md <= isocast.proto.MAX_MASK_DEPTH && visits < max_visits && (!sc_q.is_empty() || !src_q.is_empty()) {
+        let qi = 0u64
+        while qi < sc_q.len() && visits < max_visits {
+            let sid = sc_q[qi].0.clone()
+            let cid = sc_q[qi].1.clone()
+            let sdepth = sc_q[qi].2
+            qi += 1
+            let is_extra = !cid.is_empty()
+            if is_extra {
+                if !seen_sc_extra.insert(sid.clone()) { continue }
+            } else {
+                if !seen_sc.insert(sid.clone()) { continue }
+            }
+            for sc in raw_scenes {
+                if isocast.proto.text(sc, "id", "") != sid { continue }
+                let sc_items = isocast.proto.get(sc, "items")
+                let has_extra = false
+                if is_extra {
+                    if resolve_extra_canvas_slot(sc, cid) is .Some((lay, _)) {
+                        has_extra = true
+                        sc_items = isocast.proto.get(lay, "items")
+                    }
+                }
+                let next_cid = if is_extra && (has_extra || scene_uses_layout(sc)) { cid } else { "" }
+                scan_inline_rows(sc_items, cfg, priority, false, next_cid, sdepth, 0,
+                    seen_src, mut src_q, mut sc_q, mut visits, max_visits, mut out)
+                break
+            }
+        }
+        if md >= isocast.proto.MAX_MASK_DEPTH { break }
+        let next_sc_q: Vec<(str, str, u32)> = []
+        let next_src_q: Vec<str> = []
+        for src_id in src_q {
+            if visits >= max_visits { break }
+            if !seen_src.insert(src_id.clone()) { continue }
+            for s in setup.sources {
+                if s.id != src_id { continue }
+                for f in isocast.proto.items(s.filters) {
+                    if visits >= max_visits { break }
+                    visits += 1
+                    if !isocast.proto.flag(f, "enabled", true) || isocast.proto.text(f, "kind", "") != "source_mask" { continue }
+                    let ms = isocast.proto.text(f, "mask_source", "")
+                    if !ms.is_empty() && !seen_src.contains(ms) { next_src_q.push(ms) }
+                    let msc = isocast.proto.text(f, "mask_scene", "")
+                    if !msc.is_empty() && !seen_sc.contains(msc) { next_sc_q.push((msc, "", 0u32)) }
+                }
+                break
+            }
+        }
+        sc_q = move next_sc_q
+        src_q = move next_src_q
+        md += 1
+    }
+}
+
+/// Collect unsized inline text items from `items`. When `skip_layout_items` is
+/// true, items with a `layout` object are skipped because their box-sized slots
+/// are created directly from layout solving (avoiding duplicate slots).
+priv fn collect_inline_items_for_scene(setup: isocast.proto.Setup, rows: std.json.Value, cfg: Settings,
+    priority: u8, skip_layout_items: bool, mut seen_sc: std.BTreeSet<str>, _depth: u64, mut out: Vec<WantedText>) {
+    collect_inline_items_for_canvas(setup, rows, "", cfg, priority, skip_layout_items, mut seen_sc, mut out)
 }
 
 priv fn collect_scene_text_sources(setup: isocast.proto.Setup, raw_sc: std.json.Value,
@@ -1282,13 +1360,14 @@ priv fn collect_scene_text_sources(setup: isocast.proto.Setup, raw_sc: std.json.
     let seen = std.BTreeSet.new<str>()
     let visits = 0u64
     snapshot_item_refs(setup, isocast.proto.get(raw_sc, "items"), mut ids, mut seen, mut visits, 0)
+    let done_src = std.BTreeSet.new<str>()
     let added = true
     let round = 0u32
-    while added && round < 8 {
+    while added && round < isocast.proto.MAX_MASK_DEPTH {
         added = false
         round += 1
         for src in setup.sources {
-            if !ids.contains(src.id) { continue }
+            if !ids.contains(src.id) || !done_src.insert(src.id.clone()) { continue }
             let before = ids.len()
             snapshot_mask_refs(setup, src.filters, mut ids)
             if ids.len() > before { added = true }
@@ -1973,46 +2052,94 @@ priv fn nested_text_content(mut scene: compositor.Scene, it: isocast.proto.Item,
 
 // --- Cover & restricted-caller snapshot protections ---
 
-priv fn collect_cover_content_keys(setup: isocast.proto.Setup, scene_id: str, depth: u64, mut seen: Vec<str>, mut keys: Vec<str>) {
-    if scene_id.is_empty() || depth > 16 || seen.contains(scene_id) { return }
-    seen.push(scene_id.clone())
-    for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
-        if isocast.proto.text(sc, "id", "") != scene_id { continue }
-        let layouts: Vec<std.json.Value> = [sc.clone()]
-        if sc is .Object { keys: sc_keys, values: sc_vals } {
-            for j in 0..sc_keys.len() {
-                let k = sc_keys.get(j)
-                let v = sc_vals.get(j)
-                if k == "vertical" && v.is_object() { layouts.push(v.clone()) }
-                else if k == "canvases" && v is .Object { values: cvals, .. } {
-                    for ci in 0..cvals.len() {
-                        let cv = cvals.get(ci)
-                        if cv.is_object() { layouts.push(cv.clone()) }
-                    }
-                } else if k != "items" && v.is_object() && isocast.proto.get(v, "items").is_array() {
-                    layouts.push(v.clone())
+priv fn collect_cover_content_keys(setup: isocast.proto.Setup, scene_id: str, _depth: u64, mut seen: Vec<str>, mut keys: Vec<str>) {
+    if scene_id.is_empty() { return }
+    let raw_scenes = setup.raw.get_view("scenes") ?? return
+    if !raw_scenes.is_array() { return }
+    let seen_sc = std.BTreeSet.new<str>()
+    for s in seen { let _ = seen_sc.insert(s.clone()) }
+    let seen_src = std.BTreeSet.new<str>()
+    let sc_queue: Vec<str> = [scene_id.clone()]
+    let src_queue: Vec<str> = []
+    let sc_i = 0u64
+    let src_i = 0u64
+    while sc_i < sc_queue.len() || src_i < src_queue.len() {
+        while sc_i < sc_queue.len() {
+            let sid = sc_queue[sc_i]
+            sc_i += 1
+            if !seen_sc.insert(sid.clone()) { continue }
+            seen.push(sid.clone())
+            for si in 0..raw_scenes.len() {
+                let sc = raw_scenes.at_view(si) ?? continue
+                if isocast.proto.text(sc, "id", "") != sid { continue }
+                if sc.get_view("items") is .Some(its) {
+                    collect_cover_item_text_keys_q(its, 0, mut sc_queue, mut src_queue, mut keys)
                 }
+                if sc is .Object { keys: sc_keys, values: sc_vals } {
+                    let n = std.num.min(sc_keys.len(), sc_vals.len())
+                    for j in 0..n {
+                        let k = sc_keys.get(j)
+                        let v = sc_vals.get(j)
+                        if k == "vertical" && v.is_object() {
+                            if v.get_view("items") is .Some(its) {
+                                collect_cover_item_text_keys_q(its, 0, mut sc_queue, mut src_queue, mut keys)
+                            }
+                        } else if k == "canvases" && v is .Object { values: cvals, .. } {
+                            if v.get_view("items") is .Some(its) && its.is_array() {
+                                collect_cover_item_text_keys_q(its, 0, mut sc_queue, mut src_queue, mut keys)
+                            }
+                            for ci in 0..cvals.len() {
+                                let cv = cvals.get(ci)
+                                if cv.is_object() && cv.get_view("items") is .Some(its) {
+                                    collect_cover_item_text_keys_q(its, 0, mut sc_queue, mut src_queue, mut keys)
+                                }
+                            }
+                        } else if k != "items" && v.is_object() && v.get_view("items") is .Some(its) && its.is_array() {
+                            collect_cover_item_text_keys_q(its, 0, mut sc_queue, mut src_queue, mut keys)
+                        }
+                    }
+                }
+                break
             }
         }
-        for lay in layouts {
-            collect_cover_item_text_keys(setup, isocast.proto.get(lay, "items"), depth, mut seen, mut keys)
+        while src_i < src_queue.len() {
+            let src_id = src_queue[src_i]
+            src_i += 1
+            if !seen_src.insert(src_id.clone()) { continue }
+            for s in setup.sources {
+                if s.id != src_id { continue }
+                if s.filters.is_array() {
+                    for fi in 0..s.filters.len() {
+                        let f = s.filters.at_view(fi) ?? continue
+                        if !isocast.proto.flag(f, "enabled", true) || isocast.proto.text(f, "kind", "") != "source_mask" { continue }
+                        let ms = isocast.proto.text(f, "mask_source", "")
+                        if !ms.is_empty() && !seen_src.contains(ms) { src_queue.push(ms) }
+                        let msc = isocast.proto.text(f, "mask_scene", "")
+                        if !msc.is_empty() && !seen_sc.contains(msc) { sc_queue.push(msc) }
+                    }
+                }
+                break
+            }
         }
     }
 }
 
-priv fn collect_cover_item_text_keys(setup: isocast.proto.Setup, rows: std.json.Value, depth: u64, mut seen: Vec<str>, mut keys: Vec<str>) {
-    if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return }
-    for row in isocast.proto.items(rows) {
+priv fn collect_cover_item_text_keys_q(rows: std.json.Value, depth: u64, mut sc_queue: Vec<str>, mut src_queue: Vec<str>, mut keys: Vec<str>) {
+    if depth >= isocast.proto.MAX_LAYOUT_DEPTH || !rows.is_array() { return }
+    for ri in 0..rows.len() {
+        let row = rows.at_view(ri) ?? continue
         let src = isocast.proto.text(row, "source", "")
         let nested_sc = isocast.proto.text(row, "scene", "")
-        if !nested_sc.is_empty() { collect_cover_content_keys(setup, nested_sc, depth + 1, mut seen, mut keys) }
-        let content = isocast.proto.get(row, "content")
-        if src.is_empty() && nested_sc.is_empty() && content.is_object() && isocast.proto.text(content, "kind", "") == "text" {
+        if !src.is_empty() { src_queue.push(src.clone()) }
+        if !nested_sc.is_empty() { sc_queue.push(nested_sc.clone()) }
+        if src.is_empty() && nested_sc.is_empty() && row.get_view("content") is .Some(content) &&
+            content.is_object() && isocast.proto.text(content, "kind", "") == "text" {
             let k = isocast.proto.text_content_key(content, 0, 0)
             if !keys.contains(k) { keys.push(k) }
         }
-        let kids = isocast.proto.get(row, "children")
-        if kids.is_array() { collect_cover_item_text_keys(setup, kids, depth + 1, mut seen, mut keys) }
+        if row.get_view("children") is .Some(kids) && kids.is_array() {
+            collect_cover_item_text_keys_q(kids, depth + 1, mut sc_queue, mut src_queue, mut keys)
+        }
     }
 }
 
@@ -2150,12 +2277,17 @@ priv fn collect_snapshot_text_wants(setup: isocast.proto.Setup, r: SnapRequest, 
             let raw_sc = scenes[i]
             let items = isocast.proto.get(raw_sc, "items")
             let is_main_layout = r.key != 0 && r.canvas.is_empty() && i == d.scene && scene_uses_layout(raw_sc) && !r.filter_text
+            let has_extra = false
             if !r.canvas.is_empty() {
                 let lay = snapshot_layout(raw_sc, r.canvas)
-                if isocast.proto.get(lay, "items").is_array() { items = isocast.proto.get(lay, "items") }
+                if isocast.proto.get(lay, "items").is_array() {
+                    has_extra = true
+                    items = isocast.proto.get(lay, "items")
+                }
             }
+            let eff_canvas = if !r.canvas.is_empty() && (has_extra || scene_uses_layout(raw_sc)) { r.canvas.clone() } else { "" }
             let seen_sc = std.BTreeSet.new<str>()
-            collect_inline_items_for_scene(setup, items, cfg, 2u8, is_main_layout, mut seen_sc, 0, mut out)
+            collect_inline_items_for_canvas(setup, items, eff_canvas, cfg, 2u8, is_main_layout, mut seen_sc, mut out)
         }
     }
     out

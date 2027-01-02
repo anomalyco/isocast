@@ -58,7 +58,15 @@ enum {
 static const uint64_t SLOW_BLOCK_NS = UINT64_C(10000000);
 static const uint64_t WAIT_ONE_NS = UINT64_C(2000000);
 static const uint64_t WAIT_BURST_NS = UINT64_C(8000000);
+static const uint64_t VST_CAP_GRACE_NS = UINT64_C(300000000);
+// Backoffs total 4.2 s so a remapped replacement keeps retrying past a
+// predecessor's worst-case 2 s launch deadline plus teardown grace (120 ms).
+static const uint64_t VST_RETRY_WINDOW_NS = UINT64_C(4000000000);
+static const uint32_t VST_START_BACKOFF_MS[6] = { 50, 150, 400, 800, 1200, 1600 };
 static const float VST3_MAX_SAMPLE = 63.095734f;
+
+static void vst2_clear_pending_silent(uint32_t id);
+static void vst3_clear_pending_silent_bus0(uint32_t id);
 static const float VST2_MAX_SAMPLE = 16.0f;
 
 static uint64_t mono_ns(void) {
@@ -214,12 +222,12 @@ uint64_t iso_vst_cache_get(uint8_t *out, size_t cap) {
     return n;
 }
 
-void iso_vst_cache_set(const uint8_t *data, size_t len) {
-    if (len > VST_MAX_FRAME) return;
+bool iso_vst_cache_set(const uint8_t *data, size_t len) {
+    if (len > VST_MAX_FRAME) return false;
     uint8_t *copy = NULL;
     if (len) {
         copy = malloc(len);
-        if (!copy) return;
+        if (!copy) return false;
         memcpy(copy, data, len);
     }
     pthread_mutex_lock(&cache_mu);
@@ -227,6 +235,17 @@ void iso_vst_cache_set(const uint8_t *data, size_t len) {
     cache_blob = copy;
     cache_len = len;
     pthread_mutex_unlock(&cache_mu);
+    return true;
+}
+
+static _Atomic bool vst_scan_cancel = false;
+
+void iso_vst_scan_cancel(bool cancel) {
+    atomic_store_explicit(&vst_scan_cancel, cancel, memory_order_release);
+}
+
+bool iso_vst_scan_cancelled(void) {
+    return atomic_load_explicit(&vst_scan_cancel, memory_order_acquire);
 }
 
 // ---------------------------------------------------------------------------
@@ -978,7 +997,7 @@ uint64_t iso_vst3_probe(const uint8_t *exe, size_t elen, const uint8_t *dir, siz
                         uint64_t timeout_ms, uint8_t *out, size_t cap) {
     char prog[PATH_MAX], tmpdir[PATH_MAX];
     bool has_dir = copy_cstr(tmpdir, sizeof tmpdir, dir, dlen);
-    if (tlen != 32 || !has_dir || !copy_cstr(prog, sizeof prog, exe, elen)) {
+    if (tlen != 32 || !has_dir || !copy_cstr(prog, sizeof prog, exe, elen) || iso_vst_scan_cancelled()) {
         if (has_dir) (void)rmdir(tmpdir);
         return 0;
     }
@@ -1207,9 +1226,21 @@ typedef struct {
     float main[VST3_SAMPLES];
 } Vst3OutItem;
 
+typedef struct {
+    bool valid;
+    char exe[PATH_MAX];
+    uint8_t *roots;
+    size_t roots_len;
+    uint8_t *config;
+    size_t config_len;
+} Vst3LaunchSpec;
+
 typedef struct Vst3AudioStream {
     bool no_worker;
+    bool cap_wait;
     bool isolated;
+    bool retry_start;
+    uint32_t bus, id;
     char exe[PATH_MAX];
     uint8_t *roots;
     size_t roots_len;
@@ -1234,17 +1265,61 @@ typedef struct Vst3AudioStream {
     Vst3OutItem early;
     bool wait_armed;
     unsigned missed_score;
-    uint64_t epoch, next, serial;
+    uint64_t epoch, next, serial, last_used_ns;
     unsigned pos, buffered;
+    bool started;
     bool reset;
+    bool silent_until_ready;
 
     struct Vst3AudioStream *next_retired;
 } Vst3AudioStream;
 
 static pthread_mutex_t vst3_audio_mu = PTHREAD_MUTEX_INITIALIZER;
 static Vst3AudioStream *vst3_mixers[VST3_BUSES][VST3_MAX_HOSTS];
+static Vst3LaunchSpec vst3_specs[VST3_BUSES][VST3_MAX_HOSTS];
+static bool vst3_pending_silent[VST3_BUSES][VST3_MAX_HOSTS];
+static bool vst3_pending_reopen[VST3_BUSES][VST3_MAX_HOSTS];
+static uint64_t vst3_cap_since[VST3_BUSES][VST3_MAX_HOSTS];
+static uint32_t vst3_demand[VST3_BUSES] = { 0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu };
 static Vst3AudioStream *vst3_retired_head;
 static _Atomic unsigned vst3_audio_workers;
+
+static void vst3_spec_clear(Vst3LaunchSpec *sp) {
+    free(sp->roots);
+    free(sp->config);
+    memset(sp, 0, sizeof *sp);
+}
+
+static bool vst3_spec_set(Vst3LaunchSpec *sp, const char *exe, const uint8_t *roots, size_t rlen,
+                          const uint8_t *cfg, size_t clen) {
+    uint8_t *rc = rlen ? malloc(rlen) : NULL;
+    uint8_t *cc = clen ? malloc(clen) : NULL;
+    if ((rlen && !rc) || (clen && !cc)) {
+        free(rc);
+        free(cc);
+        return false;
+    }
+    if (rlen) memcpy(rc, roots, rlen);
+    if (clen) memcpy(cc, cfg, clen);
+    vst3_spec_clear(sp);
+    strcpy(sp->exe, exe);
+    sp->roots = rc;
+    sp->roots_len = rlen;
+    sp->config = cc;
+    sp->config_len = clen;
+    sp->valid = true;
+    return true;
+}
+
+static void vst3_clear_pending_silent_bus0(uint32_t id) {
+    if (id >= VST3_MAX_HOSTS) return;
+    pthread_mutex_lock(&vst3_audio_mu);
+    if (!vst3_mixers[0][id]) {
+        vst3_pending_silent[0][id] = false;
+        vst3_pending_reopen[0][id] = false;
+    }
+    pthread_mutex_unlock(&vst3_audio_mu);
+}
 
 static void vst3_audio_free_stream(Vst3AudioStream *s) {
     if (!s->no_worker) {
@@ -1275,7 +1350,7 @@ static bool vst3_audio_prepare_and_launch(Vst3AudioStream *s, Vst3Host *h, char 
     want_cid[0] = 0;
     const uint8_t *cfg = s->config;
     size_t clen = s->config_len;
-    if (!cfg || !clen) return false;
+    if (!cfg || !clen || !iso_vst_exe_trusted((const uint8_t *)s->exe, strlen(s->exe), true)) return false;
 
     size_t ps = 0, pe = 0;
     char raw_plugin[PATH_MAX], bundle[PATH_MAX];
@@ -1360,25 +1435,46 @@ static void *vst3_audio_worker(void *arg) {
     vst3_host_init(&h);
     char want_cid[33] = {0};
 
-    bool open_ok = !atomic_load_explicit(&s->retired, memory_order_acquire) &&
-                   vst3_audio_prepare_and_launch(s, &h, want_cid);
+    bool open_ok = false;
+    unsigned max_attempts = s->retry_start ? 7u : 1u;
+    uint64_t retry_until = mono_ns() + VST_RETRY_WINDOW_NS;
+    for (unsigned attempt = 0; attempt < max_attempts; ++attempt) {
+        if (atomic_load_explicit(&s->retired, memory_order_acquire)) break;
+        if (attempt > 0) {
+            struct timespec ts;
+            mono_deadline_ts(&ts, VST_START_BACKOFF_MS[attempt - 1]);
+            pthread_mutex_lock(&s->mu);
+            while (!atomic_load_explicit(&s->retired, memory_order_acquire)) {
+                if (pthread_cond_timedwait(&s->cv, &s->mu, &ts) != 0) break;
+            }
+            pthread_mutex_unlock(&s->mu);
+            if (atomic_load_explicit(&s->retired, memory_order_acquire)) break;
+        }
+        bool last_try = attempt > 0 && mono_ns() >= retry_until;
+        vst3_host_init(&h);
+        want_cid[0] = 0;
+        open_ok = vst3_audio_prepare_and_launch(s, &h, want_cid);
+        if (open_ok) {
+            size_t ks = 0, ke = 0, ls = 0, le = 0, cs = 0, ce = 0;
+            uint64_t lat = 0;
+            open_ok = json_obj_find(h.ready_json, h.ready_len, "kind", &ks, &ke) &&
+                      json_is_str_lit(h.ready_json, ks, ke, "ready") &&
+                      json_obj_find(h.ready_json, h.ready_len, "latency_samples", &ls, &le) &&
+                      json_parse_exact_u64(h.ready_json, ls, le, &lat) && lat <= VST3_MAX_LATENCY &&
+                      json_obj_find(h.ready_json, h.ready_len, "class", &cs, &ce) && h.ready_json[cs] == '{';
+            if (open_ok && want_cid[0]) {
+                size_t ids = 0, ide = 0;
+                open_ok = json_obj_find(h.ready_json + cs, ce - cs, "class_id", &ids, &ide) &&
+                          json_is_str_lit(h.ready_json + cs, ids, ide, want_cid);
+            }
+            if (open_ok) open_ok = vst3_host_start_reader(&h, false);
+        }
+        if (open_ok) break;
+        vst3_host_stop(&h);
+        if (last_try) break;
+    }
     free(s->roots); s->roots = NULL; s->roots_len = 0;
     free(s->config); s->config = NULL; s->config_len = 0;
-    if (open_ok) {
-        size_t ks = 0, ke = 0, ls = 0, le = 0, cs = 0, ce = 0;
-        uint64_t lat = 0;
-        open_ok = json_obj_find(h.ready_json, h.ready_len, "kind", &ks, &ke) &&
-                  json_is_str_lit(h.ready_json, ks, ke, "ready") &&
-                  json_obj_find(h.ready_json, h.ready_len, "latency_samples", &ls, &le) &&
-                  json_parse_exact_u64(h.ready_json, ls, le, &lat) && lat <= VST3_MAX_LATENCY &&
-                  json_obj_find(h.ready_json, h.ready_len, "class", &cs, &ce) && h.ready_json[cs] == '{';
-        if (open_ok && want_cid[0]) {
-            size_t ids = 0, ide = 0;
-            open_ok = json_obj_find(h.ready_json + cs, ce - cs, "class_id", &ids, &ide) &&
-                      json_is_str_lit(h.ready_json + cs, ids, ide, want_cid);
-        }
-        if (open_ok) open_ok = vst3_host_start_reader(&h, false);
-    }
     if (!open_ok) {
         vst3_host_stop(&h);
         if (!atomic_load_explicit(&s->retired, memory_order_acquire)) {
@@ -1496,38 +1592,164 @@ static void *vst3_audio_worker(void *arg) {
     return NULL;
 }
 
+static void vst3_copy_delay_state(Vst3AudioStream *dst, const Vst3AudioStream *src) {
+    if (!dst || !src) return;
+    dst->started = src->started;
+    dst->epoch = src->epoch;
+    dst->next = src->next;
+    dst->serial = src->serial;
+    dst->pos = src->pos;
+    dst->buffered = src->buffered;
+    memcpy(dst->dry, src->dry, sizeof dst->dry);
+    memcpy(dst->playing, src->playing, sizeof dst->playing);
+    memcpy(dst->staging_main, src->staging_main, sizeof dst->staging_main);
+    memcpy(dst->staging_side, src->staging_side, sizeof dst->staging_side);
+}
+
 static void vst3_audio_retire_locked(Vst3AudioStream *s) {
     if (!s) return;
-    if (!s->no_worker) {
-        atomic_store_explicit(&s->retired, true, memory_order_release);
-        pthread_mutex_lock(&s->mu);
-        pthread_cond_broadcast(&s->cv);
-        pthread_cond_broadcast(&s->out_cv);
-        pthread_mutex_unlock(&s->mu);
+    if (s->no_worker) {
+        vst3_audio_free_stream(s);
+        return;
     }
+    atomic_store_explicit(&s->retired, true, memory_order_release);
+    pthread_mutex_lock(&s->mu);
+    pthread_cond_broadcast(&s->cv);
+    pthread_cond_broadcast(&s->out_cv);
+    pthread_mutex_unlock(&s->mu);
     s->next_retired = vst3_retired_head;
     vst3_retired_head = s;
 }
 
-static void vst3_install_failed_stub_locked(uint32_t id, uint32_t bus) {
+static bool vst3_slot_retiring_locked(uint32_t id, uint32_t bus) {
+    for (Vst3AudioStream *cur = vst3_retired_head; cur; cur = cur->next_retired) {
+        if (!cur->no_worker && cur->bus == bus && cur->id == id &&
+            !atomic_load_explicit(&cur->done, memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool vst3_evict_idle_locked(uint32_t skip_bus, uint32_t skip_id) {
+    uint32_t best_b = 0, best_i = 0;
+    uint64_t best_ns = UINT64_MAX;
+    bool found = false;
+    for (uint32_t b = 0; b < VST3_BUSES; ++b) {
+        if (b == 5) continue;
+        for (uint32_t i = 0; i < VST3_MAX_HOSTS; ++i) {
+            if (b == skip_bus && i == skip_id) continue;
+            if ((vst3_demand[b] & (1u << i)) != 0) continue;
+            Vst3AudioStream *cand = vst3_mixers[b][i];
+            if (!cand || cand->no_worker ||
+                atomic_load_explicit(&cand->done, memory_order_acquire) ||
+                atomic_load_explicit(&cand->retired, memory_order_acquire)) continue;
+            if (!found || cand->last_used_ns < best_ns) {
+                best_ns = cand->last_used_ns;
+                best_b = b;
+                best_i = i;
+                found = true;
+            }
+        }
+    }
+    if (!found) return false;
+    Vst3AudioStream *victim = vst3_mixers[best_b][best_i];
+    if (victim->silent_until_ready) vst3_pending_silent[best_b][best_i] = true;
+    vst3_pending_reopen[best_b][best_i] = true;
+    vst3_audio_retire_locked(victim);
+    vst3_mixers[best_b][best_i] = NULL;
+    return true;
+}
+
+static Vst3AudioStream *vst3_install_stub_locked(uint32_t id, uint32_t bus, bool cap_wait, const Vst3AudioStream *carry) {
     Vst3AudioStream *stub = calloc(1, sizeof *stub);
-    if (!stub) return;
+    if (!stub) return NULL;
     stub->no_worker = true;
+    stub->cap_wait = cap_wait;
+    stub->bus = bus;
+    stub->id = id;
+    stub->silent_until_ready = (bus != 5) && vst3_pending_silent[bus][id];
+    vst3_pending_silent[bus][id] = false;
+    vst3_pending_reopen[bus][id] = false;
     atomic_store_explicit(&stub->failed, true, memory_order_release);
     atomic_store_explicit(&stub->done, true, memory_order_release);
+    if (carry && !stub->silent_until_ready) vst3_copy_delay_state(stub, carry);
     vst3_mixers[bus][id] = stub;
+    return stub;
+}
+
+static void vst_fill_unready(float *block, size_t n, bool silent) {
+    if (silent) {
+        memset(block, 0, n * sizeof(float));
+    } else {
+        for (size_t i = 0; i < n; ++i) block[i] = safe_pcm(block[i]);
+    }
+}
+
+static Vst3AudioStream *vst3_audio_spawn_from_spec_locked(uint32_t id, uint32_t bus,
+                                                          const Vst3LaunchSpec *sp, uint64_t now) {
+    Vst3AudioStream *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->bus = bus;
+    s->id = id;
+    s->isolated = (bus == 5);
+    strcpy(s->exe, sp->exe);
+    s->roots = sp->roots_len ? malloc(sp->roots_len) : NULL;
+    s->config = sp->config_len ? malloc(sp->config_len) : NULL;
+    if ((sp->roots_len && !s->roots) || (sp->config_len && !s->config)) {
+        free(s->roots);
+        free(s->config);
+        free(s);
+        return NULL;
+    }
+    if (sp->roots_len) memcpy(s->roots, sp->roots, sp->roots_len);
+    s->roots_len = sp->roots_len;
+    if (sp->config_len) memcpy(s->config, sp->config, sp->config_len);
+    s->config_len = sp->config_len;
+    s->reset = true;
+    s->wait_armed = true;
+    s->last_used_ns = now;
+    s->silent_until_ready = (bus != 5) && vst3_pending_silent[bus][id];
+    s->retry_start = s->silent_until_ready || vst3_pending_reopen[bus][id];
+    pthread_mutex_init(&s->mu, NULL);
+    init_mono_cond(&s->cv);
+    init_mono_cond(&s->out_cv);
+    atomic_fetch_add_explicit(&vst3_audio_workers, 1, memory_order_acq_rel);
+    if (spawn_normal_thread(&s->thread, vst3_audio_worker, s) != 0) {
+        atomic_fetch_sub_explicit(&vst3_audio_workers, 1, memory_order_acq_rel);
+        vst3_audio_free_stream(s);
+        (void)vst3_install_stub_locked(id, bus, false, NULL);
+        return NULL;
+    }
+    vst3_pending_silent[bus][id] = false;
+    vst3_pending_reopen[bus][id] = false;
+    vst3_cap_since[bus][id] = 0;
+    vst3_mixers[bus][id] = s;
+    return s;
 }
 
 void iso_vst3_audio_fail(uint32_t id, uint32_t bus) {
     if (id >= VST3_MAX_HOSTS || bus >= VST3_BUSES) return;
     pthread_mutex_lock(&vst3_audio_mu);
     vst3_audio_reap_finished();
-    if (vst3_mixers[bus][id]) {
-        vst3_audio_retire_locked(vst3_mixers[bus][id]);
-        vst3_mixers[bus][id] = NULL;
+    Vst3AudioStream *prev = vst3_mixers[bus][id];
+    vst3_spec_clear(&vst3_specs[bus][id]);
+    if (prev && prev->no_worker) {
+        prev->cap_wait = false;
+        if (bus != 5 && vst3_pending_silent[bus][id]) prev->silent_until_ready = true;
+        vst3_pending_silent[bus][id] = false;
+        vst3_pending_reopen[bus][id] = false;
+        atomic_store_explicit(&prev->failed, true, memory_order_release);
+        pthread_mutex_unlock(&vst3_audio_mu);
+        if (bus == 0) vst2_clear_pending_silent(id);
+        return;
     }
-    vst3_install_failed_stub_locked(id, bus);
+    if (prev && bus != 5 && prev->silent_until_ready) vst3_pending_silent[bus][id] = true;
+    vst3_mixers[bus][id] = NULL;
+    (void)vst3_install_stub_locked(id, bus, false, prev);
+    if (prev) vst3_audio_retire_locked(prev);
     pthread_mutex_unlock(&vst3_audio_mu);
+    if (bus == 0) vst2_clear_pending_silent(id);
 }
 
 bool iso_vst3_audio_open(uint32_t id, uint32_t bus, const uint8_t *exe, size_t elen,
@@ -1542,159 +1764,269 @@ bool iso_vst3_audio_open(uint32_t id, uint32_t bus, const uint8_t *exe, size_t e
         return false;
     }
 
+    uint64_t now = mono_ns();
+    pthread_mutex_lock(&vst3_audio_mu);
+    vst3_audio_reap_finished();
+    Vst3AudioStream *prev = vst3_mixers[bus][id];
+    Vst3AudioStream *carry = NULL;
+    if (prev) {
+        if (bus != 5 && prev->silent_until_ready) vst3_pending_silent[bus][id] = true;
+        if (prev->no_worker && !vst3_pending_silent[bus][id]) {
+            carry = prev;
+        } else {
+            vst3_audio_retire_locked(prev);
+        }
+        vst3_mixers[bus][id] = NULL;
+    }
+    if (!vst3_spec_set(&vst3_specs[bus][id], prog, roots, rlen, cfg, clen)) {
+        if (carry) vst3_mixers[bus][id] = carry;
+        pthread_mutex_unlock(&vst3_audio_mu);
+        return false;
+    }
+    if (vst3_slot_retiring_locked(id, bus)) {
+        if (carry) vst3_audio_retire_locked(carry);
+        pthread_mutex_unlock(&vst3_audio_mu);
+        if (bus == 0) vst2_clear_pending_silent(id);
+        return true;
+    }
+    if (atomic_load_explicit(&vst3_audio_workers, memory_order_acquire) >= VST3_MAX_HOSTS) {
+        if (carry) {
+            carry->cap_wait = true;
+            vst3_mixers[bus][id] = carry;
+        } else if (!(bus != 5 && vst3_pending_silent[bus][id])) {
+            (void)vst3_install_stub_locked(id, bus, true, NULL);
+        }
+        pthread_mutex_unlock(&vst3_audio_mu);
+        return false;
+    }
+    Vst3AudioStream *s = vst3_audio_spawn_from_spec_locked(id, bus, &vst3_specs[bus][id], now);
+    if (s && carry && !s->silent_until_ready) vst3_copy_delay_state(s, carry);
+    if (carry) vst3_audio_retire_locked(carry);
+    pthread_mutex_unlock(&vst3_audio_mu);
+    if (s && bus == 0) vst2_clear_pending_silent(id);
+    return s != NULL;
+}
+
+void iso_vst3_audio_retire(uint32_t id, uint32_t bus) {
+    if (id >= VST3_MAX_HOSTS || bus >= VST3_BUSES || bus == 5) return;
     pthread_mutex_lock(&vst3_audio_mu);
     vst3_audio_reap_finished();
     if (vst3_mixers[bus][id]) {
         vst3_audio_retire_locked(vst3_mixers[bus][id]);
         vst3_mixers[bus][id] = NULL;
     }
-    unsigned cur = atomic_load_explicit(&vst3_audio_workers, memory_order_acquire);
-    if (cur >= VST3_MAX_HOSTS) {
-        pthread_mutex_unlock(&vst3_audio_mu);
-        return false;
-    }
-    Vst3AudioStream *s = calloc(1, sizeof *s);
-    if (!s) {
-        pthread_mutex_unlock(&vst3_audio_mu);
-        return false;
-    }
-    s->isolated = (bus == 5);
-    strcpy(s->exe, prog);
-    s->roots = rlen ? malloc(rlen) : NULL;
-    s->config = clen ? malloc(clen) : NULL;
-    if ((rlen && !s->roots) || (clen && !s->config)) {
-        free(s->roots);
-        free(s->config);
-        free(s);
-        pthread_mutex_unlock(&vst3_audio_mu);
-        return false;
-    }
-    if (rlen) memcpy(s->roots, roots, rlen);
-    s->roots_len = rlen;
-    if (clen) memcpy(s->config, cfg, clen);
-    s->config_len = clen;
-    s->reset = true;
-    s->wait_armed = true;
-    pthread_mutex_init(&s->mu, NULL);
-    init_mono_cond(&s->cv);
-    init_mono_cond(&s->out_cv);
-    atomic_fetch_add_explicit(&vst3_audio_workers, 1, memory_order_acq_rel);
-    if (spawn_normal_thread(&s->thread, vst3_audio_worker, s) != 0) {
-        atomic_fetch_sub_explicit(&vst3_audio_workers, 1, memory_order_acq_rel);
-        vst3_audio_free_stream(s);
-        vst3_install_failed_stub_locked(id, bus);
-        pthread_mutex_unlock(&vst3_audio_mu);
-        return false;
-    }
-    vst3_mixers[bus][id] = s;
+    vst3_pending_silent[bus][id] = true;
+    vst3_pending_reopen[bus][id] = true;
+    vst3_cap_since[bus][id] = 0;
     pthread_mutex_unlock(&vst3_audio_mu);
-    return true;
 }
 
-// Returns: 1 = OK, 0 = failed/bypassed (warn), -1 = not open yet (caller must open).
+bool iso_vst3_audio_latched(uint32_t id, uint32_t bus) {
+    if (id >= VST3_MAX_HOSTS || bus >= VST3_BUSES || bus == 5) return false;
+    pthread_mutex_lock(&vst3_audio_mu);
+    bool out = vst3_pending_silent[bus][id] ||
+               (vst3_mixers[bus][id] && vst3_mixers[bus][id]->silent_until_ready);
+    pthread_mutex_unlock(&vst3_audio_mu);
+    return out;
+}
+
+void iso_vst3_audio_demand(uint32_t bus, uint32_t mask) {
+    if (bus >= VST3_BUSES || bus == 5) return;
+    pthread_mutex_lock(&vst3_audio_mu);
+    vst3_demand[bus] = mask & 0xffffu;
+    pthread_mutex_unlock(&vst3_audio_mu);
+}
+
+// Returns: 1 = OK, 0 = failed/bypassed (warn), -1 = not open yet, -2 = silent open needed.
 int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t at,
                             float *block, size_t n, const float *side, size_t count) {
     if (id >= VST3_MAX_HOSTS || bus >= VST3_BUSES || n != 256 || (count && count != 256)) return 0;
+    uint64_t now = mono_ns();
+    bool spawned_from_spec = false;
+    bool cap_grace = false;
     pthread_mutex_lock(&vst3_audio_mu);
     if (vst3_retired_head) vst3_audio_reap_finished();
     Vst3AudioStream *s = vst3_mixers[bus][id];
-    bool draining = vst3_retired_head != NULL; // still under vst3_audio_mu
+    if (s && s->started && bus != 5 && epoch != s->epoch) {
+        // Privacy boundary: retire the old helper (or dry delay stub) off the
+        // media thread and recreate from saved launch details once it exits;
+        // stay silent until wet.
+        vst3_audio_retire_locked(s);
+        vst3_mixers[bus][id] = NULL;
+        s = NULL;
+        vst3_pending_silent[bus][id] = true;
+        vst3_pending_reopen[bus][id] = true;
+        vst3_cap_since[bus][id] = 0;
+        vst3_audio_reap_finished();
+    }
+    if (!s || s->cap_wait) {
+        bool pending_silent = (bus != 5) && (vst3_pending_silent[bus][id] || (s && s->silent_until_ready));
+        if (vst3_slot_retiring_locked(id, bus)) {
+            pthread_mutex_unlock(&vst3_audio_mu);
+            vst_fill_unready(block, n, pending_silent);
+            return 1;
+        }
+        if (atomic_load_explicit(&vst3_audio_workers, memory_order_acquire) >= VST3_MAX_HOSTS) {
+            bool draining = vst3_retired_head != NULL;
+            if (!draining && vst3_evict_idle_locked(bus, id)) draining = true;
+            if (vst3_cap_since[bus][id] == 0) vst3_cap_since[bus][id] = now;
+            cap_grace = draining || (now - vst3_cap_since[bus][id] < VST_CAP_GRACE_NS);
+            if (pending_silent) {
+                pthread_mutex_unlock(&vst3_audio_mu);
+                vst_fill_unready(block, n, true);
+                return cap_grace ? 1 : 0;
+            }
+            if (!s) {
+                // Keep the dry delay ring running while all 16 worker slots are busy so
+                // bypassed audio stays aligned with the mixer's VST3 latency compensation.
+                s = vst3_install_stub_locked(id, bus, true, NULL);
+                if (!s) {
+                    pthread_mutex_unlock(&vst3_audio_mu);
+                    vst_fill_unready(block, n, false);
+                    return cap_grace ? 1 : 0;
+                }
+            }
+        } else {
+            vst3_cap_since[bus][id] = 0;
+            if (!vst3_specs[bus][id].valid) {
+                pthread_mutex_unlock(&vst3_audio_mu);
+                return pending_silent ? -2 : -1;
+            }
+            Vst3AudioStream *carry = (s && s->no_worker && !pending_silent) ? s : NULL;
+            if (s && !carry) {
+                if (bus != 5 && s->silent_until_ready) vst3_pending_silent[bus][id] = true;
+                vst3_audio_retire_locked(s);
+            }
+            vst3_mixers[bus][id] = NULL;
+            s = vst3_audio_spawn_from_spec_locked(id, bus, &vst3_specs[bus][id], now);
+            if (s && carry && !s->silent_until_ready) vst3_copy_delay_state(s, carry);
+            if (carry) vst3_audio_retire_locked(carry);
+            spawned_from_spec = (s != NULL);
+            if (!s) {
+                s = vst3_mixers[bus][id];
+                if (!s || pending_silent) {
+                    pthread_mutex_unlock(&vst3_audio_mu);
+                    vst_fill_unready(block, n, pending_silent);
+                    return 0;
+                }
+            }
+        }
+    }
+    s->last_used_ns = now;
     pthread_mutex_unlock(&vst3_audio_mu);
-    if (!s) {
-        if (atomic_load_explicit(&vst3_audio_workers, memory_order_acquire) < VST3_MAX_HOSTS) return -1;
-        for (unsigned i = 0; i < 256; ++i) block[i] = safe_pcm(block[i]);
-        return draining ? 1 : 0; // busy: retry next quantum; warn only if nothing is draining
-    }
+    if (spawned_from_spec && bus == 0) vst2_clear_pending_silent(id);
 
-    if (s->no_worker) {
-        for (unsigned i = 0; i < 256; ++i) block[i] = safe_pcm(block[i]);
-        return 0;
-    }
-
-    if (epoch != s->epoch || at != s->next) {
+    if (!s->started) {
+        s->started = true;
         s->epoch = epoch;
+        s->next = at;
+        s->pos = s->buffered = 0;
+        s->reset = true;
+    } else if (at != s->next) {
         s->pos = s->buffered = 0;
         s->reset = true;
     }
     s->next = at + 128;
 
+    if (s->silent_until_ready) {
+        if (atomic_load_explicit(&s->failed, memory_order_acquire)) {
+            memset(block, 0, n * sizeof(float));
+            return 0;
+        }
+        if (!atomic_load_explicit(&s->ready, memory_order_acquire)) {
+            memset(block, 0, n * sizeof(float));
+            s->pos = s->buffered = 0;
+            s->reset = true;
+            return 1;
+        }
+    }
+
     for (unsigned j = 0; j < 128; ++j) {
         unsigned k = (unsigned)(s->serial % VST3_DELAY);
         if (s->pos == 0 && s->buffered == VST3_DELAY) {
-            uint64_t wanted = s->serial - VST3_DELAY + 1;
-            bool got_wet = false;
-            bool got_bypassed = false;
-            bool did_wait = false;
-            for (unsigned tries = 0; tries <= VST3_DEPTH + 2; ++tries) {
-                Vst3OutItem resp;
-                bool have = false;
-                if (s->has_early) {
-                    resp = s->early;
-                    s->has_early = false;
-                    have = true;
+            if (s->no_worker) {
+                memcpy(s->playing, s->dry[k], sizeof s->playing);
+            } else {
+                uint64_t wanted = s->serial - VST3_DELAY + 1;
+                bool got_wet = false;
+                bool got_bypassed = false;
+                bool did_wait = false;
+                for (unsigned tries = 0; tries <= VST3_DEPTH + 2; ++tries) {
+                    Vst3OutItem resp;
+                    bool have = false;
+                    if (s->has_early) {
+                        resp = s->early;
+                        s->has_early = false;
+                        have = true;
+                    } else {
+                        pthread_mutex_lock(&s->mu);
+                        if (s->out_count == 0 && !did_wait && s->wait_armed &&
+                            atomic_load_explicit(&s->ready, memory_order_acquire) &&
+                            !atomic_load_explicit(&s->failed, memory_order_acquire) &&
+                            !atomic_load_explicit(&s->retired, memory_order_acquire)) {
+                            uint64_t t0 = mono_ns();
+                            uint64_t avail = media_wait_budget_ns(t0);
+                            if (avail > 0) {
+                                did_wait = true;
+                                struct timespec ts;
+                                mono_deadline_ts_ns(&ts, avail);
+                                bool timed_out = false;
+                                while (s->out_count == 0 &&
+                                       !atomic_load_explicit(&s->failed, memory_order_acquire) &&
+                                       !atomic_load_explicit(&s->retired, memory_order_acquire)) {
+                                    if (pthread_cond_timedwait(&s->out_cv, &s->mu, &ts) == ETIMEDOUT) {
+                                        timed_out = true;
+                                        break;
+                                    }
+                                }
+                                media_wait_spent(mono_ns() - t0);
+                                if (timed_out && s->out_count == 0) s->wait_armed = false;
+                            }
+                        }
+                        if (s->out_count > 0) {
+                            resp = s->out_q[s->out_head];
+                            s->out_head = (s->out_head + 1) % VST3_DEPTH;
+                            --s->out_count;
+                            have = true;
+                        }
+                        pthread_mutex_unlock(&s->mu);
+                    }
+                    if (!have) break;
+                    if (resp.number == wanted) {
+                        if (resp.bypassed) {
+                            got_bypassed = true;
+                        } else {
+                            memcpy(s->playing, resp.main, sizeof s->playing);
+                            got_wet = true;
+                        }
+                        break;
+                    }
+                    if (resp.number > wanted) {
+                        s->early = resp;
+                        s->has_early = true;
+                        break;
+                    }
+                }
+                if (got_wet) {
+                    s->silent_until_ready = false;
+                    if (!did_wait) s->wait_armed = true;
+                    if (s->missed_score > 0) --s->missed_score;
                 } else {
-                    pthread_mutex_lock(&s->mu);
-                    if (s->out_count == 0 && !did_wait && s->wait_armed &&
-                        atomic_load_explicit(&s->ready, memory_order_acquire) &&
+                    if (s->silent_until_ready) {
+                        memset(s->playing, 0, sizeof s->playing);
+                    } else {
+                        memcpy(s->playing, s->dry[k], sizeof s->playing);
+                    }
+                    if (!got_bypassed && atomic_load_explicit(&s->ready, memory_order_acquire) &&
                         !atomic_load_explicit(&s->failed, memory_order_acquire) &&
                         !atomic_load_explicit(&s->retired, memory_order_acquire)) {
-                        uint64_t t0 = mono_ns();
-                        uint64_t avail = media_wait_budget_ns(t0);
-                        if (avail > 0) {
-                            did_wait = true;
-                            struct timespec ts;
-                            mono_deadline_ts_ns(&ts, avail);
-                            bool timed_out = false;
-                            while (s->out_count == 0 &&
-                                   !atomic_load_explicit(&s->failed, memory_order_acquire) &&
-                                   !atomic_load_explicit(&s->retired, memory_order_acquire)) {
-                                if (pthread_cond_timedwait(&s->out_cv, &s->mu, &ts) == ETIMEDOUT) {
-                                    timed_out = true;
-                                    break;
-                                }
-                            }
-                            media_wait_spent(mono_ns() - t0);
-                            if (timed_out && s->out_count == 0) s->wait_armed = false;
+                        s->missed_score += 2;
+                        if (s->missed_score >= VST3_MAX_SLOW * 2) {
+                            atomic_store_explicit(&s->failed, true, memory_order_release);
+                            pthread_mutex_lock(&s->mu);
+                            pthread_cond_broadcast(&s->cv);
+                            pthread_mutex_unlock(&s->mu);
                         }
-                    }
-                    if (s->out_count > 0) {
-                        resp = s->out_q[s->out_head];
-                        s->out_head = (s->out_head + 1) % VST3_DEPTH;
-                        --s->out_count;
-                        have = true;
-                    }
-                    pthread_mutex_unlock(&s->mu);
-                }
-                if (!have) break;
-                if (resp.number == wanted) {
-                    if (resp.bypassed) {
-                        got_bypassed = true;
-                    } else {
-                        memcpy(s->playing, resp.main, sizeof s->playing);
-                        got_wet = true;
-                    }
-                    break;
-                }
-                if (resp.number > wanted) {
-                    s->early = resp;
-                    s->has_early = true;
-                    break;
-                }
-            }
-            if (got_wet) {
-                if (!did_wait) s->wait_armed = true;
-                if (s->missed_score > 0) --s->missed_score;
-            } else {
-                memcpy(s->playing, s->dry[k], sizeof s->playing);
-                if (!got_bypassed && atomic_load_explicit(&s->ready, memory_order_acquire) &&
-                    !atomic_load_explicit(&s->failed, memory_order_acquire) &&
-                    !atomic_load_explicit(&s->retired, memory_order_acquire)) {
-                    s->missed_score += 2;
-                    if (s->missed_score >= VST3_MAX_SLOW * 2) {
-                        atomic_store_explicit(&s->failed, true, memory_order_release);
-                        pthread_mutex_lock(&s->mu);
-                        pthread_cond_broadcast(&s->cv);
-                        pthread_mutex_unlock(&s->mu);
                     }
                 }
             }
@@ -1708,7 +2040,7 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
         }
         if (++s->pos == VST3_FRAMES) {
             uint64_t number = ++s->serial;
-            if (atomic_load_explicit(&s->failed, memory_order_acquire)) {
+            if (s->no_worker || atomic_load_explicit(&s->failed, memory_order_acquire)) {
                 s->reset = true;
             } else {
                 uint32_t flags = (count ? 1u : 0u) | (s->reset ? 2u : 0u);
@@ -1731,7 +2063,9 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
             if (s->buffered < VST3_DELAY) ++s->buffered;
         }
     }
-    return (!atomic_load_explicit(&s->failed, memory_order_acquire) &&
+    if (s->cap_wait) return cap_grace ? 1 : 0;
+    return (!s->no_worker &&
+            !atomic_load_explicit(&s->failed, memory_order_acquire) &&
             !atomic_load_explicit(&s->bypassed, memory_order_acquire)) ? 1 : 0;
 }
 
@@ -1739,7 +2073,12 @@ void iso_vst3_audio_close(uint32_t bus) {
     pthread_mutex_lock(&vst3_audio_mu);
     for (unsigned j = 0; j < VST3_BUSES; ++j) {
         if (bus < VST3_BUSES && bus != j) continue;
+        vst3_demand[j] = 0xffffu;
         for (unsigned i = 0; i < VST3_MAX_HOSTS; ++i) {
+            vst3_pending_silent[j][i] = false;
+            vst3_pending_reopen[j][i] = false;
+            vst3_cap_since[j][i] = 0;
+            vst3_spec_clear(&vst3_specs[j][i]);
             if (vst3_mixers[j][i]) {
                 vst3_audio_retire_locked(vst3_mixers[j][i]);
                 vst3_mixers[j][i] = NULL;
@@ -1864,8 +2203,17 @@ typedef struct {
     float samples[VST2_SAMPLES];
 } Vst2Block;
 
+typedef struct {
+    bool valid;
+    char exe[PATH_MAX];
+    char digest[65];
+    char effect[PATH_MAX];
+} Vst2LaunchSpec;
+
 typedef struct Vst2Stream {
     bool no_worker;
+    bool retry_start;
+    uint32_t id;
     char exe[PATH_MAX];
     char digest[65];
     char effect[PATH_MAX];
@@ -1887,8 +2235,9 @@ typedef struct Vst2Stream {
     Vst2Block early;
     bool started;
     bool wait_armed;
+    bool silent_until_ready;
     unsigned missed_score;
-    uint64_t epoch, next, number;
+    uint64_t epoch, next, number, last_used_ns;
     unsigned offset;
 
     struct Vst2Stream *next_retired;
@@ -1896,8 +2245,23 @@ typedef struct Vst2Stream {
 
 static pthread_mutex_t vst2_mu = PTHREAD_MUTEX_INITIALIZER;
 static Vst2Stream *vst2_slots[VST2_MAX_SLOTS];
+static Vst2LaunchSpec vst2_specs[VST2_MAX_SLOTS];
+static bool vst2_pending_silent[VST2_MAX_SLOTS];
+static bool vst2_pending_reopen[VST2_MAX_SLOTS];
+static uint64_t vst2_cap_since[VST2_MAX_SLOTS];
+static uint32_t vst2_demand = 0xffffu;
 static Vst2Stream *vst2_retired_head;
 static _Atomic unsigned vst2_workers;
+
+static void vst2_clear_pending_silent(uint32_t id) {
+    if (id >= VST2_MAX_SLOTS) return;
+    pthread_mutex_lock(&vst2_mu);
+    if (!vst2_slots[id]) {
+        vst2_pending_silent[id] = false;
+        vst2_pending_reopen[id] = false;
+    }
+    pthread_mutex_unlock(&vst2_mu);
+}
 
 static void vst2_free_stream(Vst2Stream *s) {
     if (!s->no_worker) {
@@ -1948,22 +2312,40 @@ static void *vst2_worker_main(void *arg) {
         if (!have) break;
 
         int fd = -1;
-        pid_t pid = spawn_vst2(s->exe, s->digest, s->effect, &fd);
-        if (pid <= 0 || fd < 0) {
-            if (fd >= 0) close(fd);
-            if (pid > 0) reap_pid(pid, 0);
-            if (!atomic_load_explicit(&s->retired, memory_order_acquire)) {
-                atomic_store_explicit(&s->failed, true, memory_order_release);
+        pid_t pid = -1;
+        bool started_ok = false;
+        unsigned max_attempts = s->retry_start ? 7u : 1u;
+        uint64_t retry_until = mono_ns() + VST_RETRY_WINDOW_NS;
+        for (unsigned attempt = 0; attempt < max_attempts; ++attempt) {
+            if (atomic_load_explicit(&s->retired, memory_order_acquire) ||
+                atomic_load_explicit(&s->failed, memory_order_acquire)) break;
+            if (attempt > 0) {
+                struct timespec ts;
+                mono_deadline_ts(&ts, VST_START_BACKOFF_MS[attempt - 1]);
+                pthread_mutex_lock(&s->mu);
+                while (!atomic_load_explicit(&s->retired, memory_order_acquire) &&
+                       !atomic_load_explicit(&s->failed, memory_order_acquire)) {
+                    if (pthread_cond_timedwait(&s->cv, &s->mu, &ts) != 0) break;
+                }
+                pthread_mutex_unlock(&s->mu);
+                if (atomic_load_explicit(&s->retired, memory_order_acquire) ||
+                    atomic_load_explicit(&s->failed, memory_order_acquire)) break;
             }
-            pthread_mutex_lock(&s->mu);
-            pthread_cond_broadcast(&s->out_cv);
-            pthread_mutex_unlock(&s->mu);
-            break;
+            bool last_try = attempt > 0 && mono_ns() >= retry_until;
+            fd = -1;
+            pid = spawn_vst2(s->exe, s->digest, s->effect, &fd);
+            if (pid > 0 && fd >= 0) {
+                ssize_t hlen = dgram_recv_ms(fd, hello, sizeof hello, VST2_GREET_MS);
+                if (hlen == 14 && memcmp(hello, "ISOCAST-VST2/1", 14) == 0) {
+                    started_ok = true;
+                    break;
+                }
+            }
+            if (fd >= 0) { close(fd); fd = -1; }
+            if (pid > 0) { reap_pid(pid, 0); pid = -1; }
+            if (last_try) break;
         }
-        ssize_t hlen = dgram_recv_ms(fd, hello, sizeof hello, VST2_GREET_MS);
-        if (hlen != 14 || memcmp(hello, "ISOCAST-VST2/1", 14) != 0) {
-            close(fd);
-            reap_pid(pid, 0);
+        if (!started_ok) {
             if (!atomic_load_explicit(&s->retired, memory_order_acquire)) {
                 atomic_store_explicit(&s->failed, true, memory_order_release);
             }
@@ -2079,13 +2461,81 @@ static void vst2_retire_locked(Vst2Stream *s) {
     vst2_retired_head = s;
 }
 
+static bool vst2_slot_retiring_locked(uint32_t id) {
+    for (Vst2Stream *cur = vst2_retired_head; cur; cur = cur->next_retired) {
+        if (!cur->no_worker && cur->id == id &&
+            !atomic_load_explicit(&cur->done, memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool vst2_evict_idle_locked(uint32_t skip_id) {
+    uint32_t best_i = 0;
+    uint64_t best_ns = UINT64_MAX;
+    bool found = false;
+    for (uint32_t i = 0; i < VST2_MAX_SLOTS; ++i) {
+        if (i == skip_id) continue;
+        if ((vst2_demand & (1u << i)) != 0) continue;
+        Vst2Stream *cand = vst2_slots[i];
+        if (!cand || cand->no_worker ||
+            atomic_load_explicit(&cand->done, memory_order_acquire) ||
+            atomic_load_explicit(&cand->retired, memory_order_acquire)) continue;
+        if (!found || cand->last_used_ns < best_ns) {
+            best_ns = cand->last_used_ns;
+            best_i = i;
+            found = true;
+        }
+    }
+    if (!found) return false;
+    Vst2Stream *victim = vst2_slots[best_i];
+    if (victim->silent_until_ready) vst2_pending_silent[best_i] = true;
+    vst2_pending_reopen[best_i] = true;
+    vst2_retire_locked(victim);
+    vst2_slots[best_i] = NULL;
+    return true;
+}
+
 static void vst2_install_failed_stub_locked(uint32_t id) {
     Vst2Stream *stub = calloc(1, sizeof *stub);
     if (!stub) return;
     stub->no_worker = true;
+    stub->id = id;
+    stub->silent_until_ready = vst2_pending_silent[id];
+    vst2_pending_silent[id] = false;
+    vst2_pending_reopen[id] = false;
     atomic_store_explicit(&stub->failed, true, memory_order_release);
     atomic_store_explicit(&stub->done, true, memory_order_release);
     vst2_slots[id] = stub;
+}
+
+static Vst2Stream *vst2_spawn_from_spec_locked(uint32_t id, const Vst2LaunchSpec *sp, uint64_t now) {
+    Vst2Stream *s = calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->id = id;
+    strcpy(s->exe, sp->exe);
+    strcpy(s->digest, sp->digest);
+    strcpy(s->effect, sp->effect);
+    s->wait_armed = true;
+    s->last_used_ns = now;
+    s->silent_until_ready = vst2_pending_silent[id];
+    s->retry_start = s->silent_until_ready || vst2_pending_reopen[id];
+    pthread_mutex_init(&s->mu, NULL);
+    init_mono_cond(&s->cv);
+    init_mono_cond(&s->out_cv);
+    atomic_fetch_add_explicit(&vst2_workers, 1, memory_order_acq_rel);
+    if (spawn_normal_thread(&s->thread, vst2_worker_main, s) != 0) {
+        atomic_fetch_sub_explicit(&vst2_workers, 1, memory_order_acq_rel);
+        vst2_free_stream(s);
+        vst2_install_failed_stub_locked(id);
+        return NULL;
+    }
+    vst2_pending_silent[id] = false;
+    vst2_pending_reopen[id] = false;
+    vst2_cap_since[id] = 0;
+    vst2_slots[id] = s;
+    return s;
 }
 
 void iso_vst2_audio_fail(uint32_t id) {
@@ -2093,11 +2543,14 @@ void iso_vst2_audio_fail(uint32_t id) {
     pthread_mutex_lock(&vst2_mu);
     vst2_reap_finished();
     if (vst2_slots[id]) {
+        if (vst2_slots[id]->silent_until_ready) vst2_pending_silent[id] = true;
         vst2_retire_locked(vst2_slots[id]);
         vst2_slots[id] = NULL;
     }
+    memset(&vst2_specs[id], 0, sizeof vst2_specs[id]);
     vst2_install_failed_stub_locked(id);
     pthread_mutex_unlock(&vst2_mu);
+    vst3_clear_pending_silent_bus0(id);
 }
 
 bool iso_vst2_audio_open(uint32_t id, const uint8_t *exe, size_t elen, const uint8_t *digest,
@@ -2113,56 +2566,115 @@ bool iso_vst2_audio_open(uint32_t id, const uint8_t *exe, size_t elen, const uin
         return false;
     }
 
+    uint64_t now = mono_ns();
+    pthread_mutex_lock(&vst2_mu);
+    vst2_reap_finished();
+    if (vst2_slots[id]) {
+        if (vst2_slots[id]->silent_until_ready) vst2_pending_silent[id] = true;
+        vst2_retire_locked(vst2_slots[id]);
+        vst2_slots[id] = NULL;
+    }
+    strcpy(vst2_specs[id].exe, prog);
+    strcpy(vst2_specs[id].digest, dig);
+    strcpy(vst2_specs[id].effect, eff);
+    vst2_specs[id].valid = true;
+    if (vst2_slot_retiring_locked(id)) {
+        pthread_mutex_unlock(&vst2_mu);
+        vst3_clear_pending_silent_bus0(id);
+        return true;
+    }
+    if (atomic_load_explicit(&vst2_workers, memory_order_acquire) >= VST2_WORKERS) {
+        pthread_mutex_unlock(&vst2_mu);
+        return false;
+    }
+    Vst2Stream *s = vst2_spawn_from_spec_locked(id, &vst2_specs[id], now);
+    pthread_mutex_unlock(&vst2_mu);
+    if (s) vst3_clear_pending_silent_bus0(id);
+    return s != NULL;
+}
+
+void iso_vst2_audio_retire(uint32_t id) {
+    if (id >= VST2_MAX_SLOTS) return;
     pthread_mutex_lock(&vst2_mu);
     vst2_reap_finished();
     if (vst2_slots[id]) {
         vst2_retire_locked(vst2_slots[id]);
         vst2_slots[id] = NULL;
     }
-    if (atomic_load_explicit(&vst2_workers, memory_order_acquire) >= VST2_WORKERS) {
-        pthread_mutex_unlock(&vst2_mu);
-        return false;
-    }
-    Vst2Stream *s = calloc(1, sizeof *s);
-    if (!s) {
-        pthread_mutex_unlock(&vst2_mu);
-        return false;
-    }
-    strcpy(s->exe, prog);
-    strcpy(s->digest, dig);
-    strcpy(s->effect, eff);
-    s->wait_armed = true;
-    pthread_mutex_init(&s->mu, NULL);
-    init_mono_cond(&s->cv);
-    init_mono_cond(&s->out_cv);
-    atomic_fetch_add_explicit(&vst2_workers, 1, memory_order_acq_rel);
-    if (spawn_normal_thread(&s->thread, vst2_worker_main, s) != 0) {
-        atomic_fetch_sub_explicit(&vst2_workers, 1, memory_order_acq_rel);
-        vst2_free_stream(s);
-        vst2_install_failed_stub_locked(id);
-        pthread_mutex_unlock(&vst2_mu);
-        return false;
-    }
-    vst2_slots[id] = s;
+    vst2_pending_silent[id] = true;
+    vst2_pending_reopen[id] = true;
+    vst2_cap_since[id] = 0;
     pthread_mutex_unlock(&vst2_mu);
-    return true;
+}
+
+bool iso_vst2_audio_latched(uint32_t id) {
+    if (id >= VST2_MAX_SLOTS) return false;
+    pthread_mutex_lock(&vst2_mu);
+    bool out = vst2_pending_silent[id] ||
+               (vst2_slots[id] && vst2_slots[id]->silent_until_ready);
+    pthread_mutex_unlock(&vst2_mu);
+    return out;
+}
+
+void iso_vst2_audio_demand(uint32_t mask) {
+    pthread_mutex_lock(&vst2_mu);
+    vst2_demand = mask & 0xffffu;
+    pthread_mutex_unlock(&vst2_mu);
 }
 
 int32_t iso_vst2_audio_step(uint32_t id, uint64_t epoch, uint64_t at, float *block, size_t n) {
     if (id >= VST2_MAX_SLOTS || n != 256) return 0;
+    uint64_t now = mono_ns();
+    bool spawned_from_spec = false;
     pthread_mutex_lock(&vst2_mu);
     if (vst2_retired_head) vst2_reap_finished();
     Vst2Stream *s = vst2_slots[id];
-    bool draining = vst2_retired_head != NULL; // still under vst2_mu
-    pthread_mutex_unlock(&vst2_mu);
-    if (!s) {
-        if (atomic_load_explicit(&vst2_workers, memory_order_acquire) < VST2_WORKERS) return -1;
-        for (unsigned i = 0; i < 256; ++i) block[i] = safe_pcm(block[i]);
-        return draining ? 1 : 0; // busy: retry next quantum; warn only if nothing is draining
+    if (s && !s->no_worker && s->started && epoch != s->epoch) {
+        // Privacy boundary: retire the old VST2 helper process off the media
+        // thread and spawn a fresh instance once it exits; stay silent until wet.
+        vst2_retire_locked(s);
+        vst2_slots[id] = NULL;
+        s = NULL;
+        vst2_pending_silent[id] = true;
+        vst2_pending_reopen[id] = true;
+        vst2_cap_since[id] = 0;
+        vst2_reap_finished();
     }
+    if (!s) {
+        bool pending_silent = vst2_pending_silent[id];
+        if (vst2_slot_retiring_locked(id)) {
+            pthread_mutex_unlock(&vst2_mu);
+            vst_fill_unready(block, n, pending_silent);
+            return 1;
+        }
+        if (atomic_load_explicit(&vst2_workers, memory_order_acquire) >= VST2_WORKERS) {
+            bool draining = vst2_retired_head != NULL;
+            if (!draining && vst2_evict_idle_locked(id)) draining = true;
+            if (vst2_cap_since[id] == 0) vst2_cap_since[id] = now;
+            bool grace = draining || (now - vst2_cap_since[id] < VST_CAP_GRACE_NS);
+            pthread_mutex_unlock(&vst2_mu);
+            vst_fill_unready(block, n, pending_silent);
+            return grace ? 1 : 0;
+        }
+        vst2_cap_since[id] = 0;
+        if (!vst2_specs[id].valid) {
+            pthread_mutex_unlock(&vst2_mu);
+            return pending_silent ? -2 : -1;
+        }
+        s = vst2_spawn_from_spec_locked(id, &vst2_specs[id], now);
+        spawned_from_spec = (s != NULL);
+        if (!s) {
+            pthread_mutex_unlock(&vst2_mu);
+            vst_fill_unready(block, n, pending_silent);
+            return 0;
+        }
+    }
+    s->last_used_ns = now;
+    pthread_mutex_unlock(&vst2_mu);
+    if (spawned_from_spec) vst3_clear_pending_silent_bus0(id);
 
     if (s->no_worker) {
-        for (unsigned i = 0; i < 256; ++i) block[i] = safe_pcm(block[i]);
+        vst_fill_unready(block, n, s->silent_until_ready);
         return 0;
     }
 
@@ -2170,14 +2682,18 @@ int32_t iso_vst2_audio_step(uint32_t id, uint64_t epoch, uint64_t at, float *blo
         s->started = true;
         s->epoch = epoch;
         s->next = at;
-    } else if (epoch != s->epoch || at != s->next) {
-        s->epoch = epoch;
+    } else if (at != s->next) {
         memset(s->delay, 0, sizeof s->delay);
         s->has_early = false;
         s->number += 3;
         s->offset = 0;
     }
     s->next = at + 128;
+
+    if (s->silent_until_ready && atomic_load_explicit(&s->failed, memory_order_acquire)) {
+        memset(block, 0, n * sizeof(float));
+        return 0;
+    }
 
     for (unsigned j = 0; j < 128; ++j) {
         unsigned slot = (unsigned)(s->number % 2);
@@ -2238,6 +2754,7 @@ int32_t iso_vst2_audio_step(uint32_t id, uint64_t epoch, uint64_t at, float *blo
                 }
             }
             if (got_wet) {
+                s->silent_until_ready = false;
                 if (!did_wait) s->wait_armed = true;
                 if (s->missed_score > 0) --s->missed_score;
             } else if (atomic_load_explicit(&s->ready, memory_order_acquire) &&
@@ -2255,13 +2772,22 @@ int32_t iso_vst2_audio_step(uint32_t id, uint64_t epoch, uint64_t at, float *blo
         unsigned p = s->offset * 2;
         float in_l = safe_pcm(block[j]);
         float in_r = safe_pcm(block[128 + j]);
-        block[j] = safe_pcm(s->delay[slot][p]);
-        block[128 + j] = safe_pcm(s->delay[slot][p + 1]);
+        if (s->silent_until_ready) {
+            block[j] = 0.0f;
+            block[128 + j] = 0.0f;
+        } else {
+            block[j] = safe_pcm(s->delay[slot][p]);
+            block[128 + j] = safe_pcm(s->delay[slot][p + 1]);
+        }
         s->delay[slot][p] = in_l;
         s->delay[slot][p + 1] = in_r;
         if (++s->offset == VST2_FRAMES) {
             if (!atomic_load_explicit(&s->failed, memory_order_acquire)) {
                 pthread_mutex_lock(&s->mu);
+                if (s->in_count == VST2_QUEUE && !atomic_load_explicit(&s->ready, memory_order_acquire)) {
+                    s->in_head = (s->in_head + 1) % VST2_QUEUE;
+                    --s->in_count;
+                }
                 if (s->in_count < VST2_QUEUE) {
                     unsigned tail = (s->in_head + s->in_count) % VST2_QUEUE;
                     s->in_q[tail].number = s->number;
@@ -2280,7 +2806,12 @@ int32_t iso_vst2_audio_step(uint32_t id, uint64_t epoch, uint64_t at, float *blo
 
 void iso_vst2_audio_close(void) {
     pthread_mutex_lock(&vst2_mu);
+    vst2_demand = 0xffffu;
     for (unsigned i = 0; i < VST2_MAX_SLOTS; ++i) {
+        vst2_pending_silent[i] = false;
+        vst2_pending_reopen[i] = false;
+        vst2_cap_since[i] = 0;
+        memset(&vst2_specs[i], 0, sizeof vst2_specs[i]);
         if (vst2_slots[i]) {
             vst2_retire_locked(vst2_slots[i]);
             vst2_slots[i] = NULL;

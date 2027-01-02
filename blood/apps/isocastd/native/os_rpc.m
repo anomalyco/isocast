@@ -15,10 +15,14 @@ extern bool iso_relay_start(const char *folder, size_t folder_len, const char *e
 extern void iso_relay_stop(void);
 extern void iso_relay_write_orig(const char *msg, size_t len);
 extern size_t iso_relay_health_json(char *dst, size_t cap);
+extern void iso_pointer_stop(void);
+extern NSDictionary *iso_pointer_rpc(NSDictionary *args);
+#include <dirent.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <os/lock.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stddef.h>
@@ -633,6 +637,7 @@ static NSArray<NSString *> *vstFolders(void) {
     NSString *override = env[@"ISOCAST_VST3_PATH"];
     NSMutableOrderedSet *roots = [NSMutableOrderedSet orderedSet];
     if (override) {
+        if ([override lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 65536) return @[];
         for (NSString *s in [override componentsSeparatedByString:@":"]) if (s.length) [roots addObject:s];
     } else {
         [roots addObject:@"/Library/Audio/Plug-Ins/VST3"];
@@ -1064,42 +1069,120 @@ typedef struct {
     VstReply reply;
 } VstSlot;
 
+static const uint64_t vstCapGraceNs = UINT64_C(300000000);
+// Backoffs total 4.2 s so a remapped replacement keeps retrying past a
+// predecessor's worst-case 2 s launch deadline plus teardown grace (120 ms).
+static const uint64_t vstRetryWindowNs = UINT64_C(4000000000);
+static const uint32_t vstStartBackoffMs[6] = { 50, 150, 400, 800, 1200, 1600 };
+
 @interface IsoVstAudio : NSObject {
 @public
     dispatch_queue_t queue;
+    dispatch_semaphore_t stopSem;
     IsoVstHost *host;
-    _Atomic bool failed, retired, bypassed;
+    _Atomic bool ready, failed, retired, bypassed, counted;
+    uint32_t bus, slotId;
     VstSlot ring[vstDepth];
     VstRequest staging;
     float dry[vstDelay][vstFrames * 2], playing[vstFrames * 2];
-    uint64_t epoch, next, serial;
+    uint64_t epoch, next, serial, lastUsedNs;
     unsigned pos, buffered;
-    bool reset;
+    bool started, reset, silentUntilReady, no_worker, cap_wait;
 }
 @end
 @implementation IsoVstAudio
 @end
 
 static IsoVstAudio *mixers[vstBuses][maxHosts];
+static bool pendingSilent[vstBuses][maxHosts];
+static bool pendingReopen[vstBuses][maxHosts];
+static uint64_t capSince[vstBuses][maxHosts];
+static uint32_t vstDemand[vstBuses] = { 0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu };
 static dispatch_group_t vstGroup;
 static _Atomic unsigned vstWorkers;
+static _Atomic unsigned vstRetiring;
+static _Atomic unsigned slotRetiring[vstBuses][maxHosts];
+
+static void releaseWorkerCount(IsoVstAudio *stream) {
+    if (atomic_exchange(&stream->counted, false)) atomic_fetch_sub(&vstWorkers, 1);
+}
 
 static void retireAudio(IsoVstAudio *stream) {
     if (!stream) return;
+    uint32_t b = stream->bus, i = stream->slotId;
     atomic_store(&stream->retired, true);
+    if (stream->no_worker) return;
+    if (stream->stopSem) dispatch_semaphore_signal(stream->stopSem);
+    atomic_fetch_add(&vstRetiring, 1);
+    atomic_fetch_add(&slotRetiring[b][i], 1);
     dispatch_group_async(vstGroup, stream->queue, ^{
         [stream->host stop];
         stream->host = nil;
-        atomic_fetch_sub(&vstWorkers, 1);
+        releaseWorkerCount(stream);
+        atomic_fetch_sub(&slotRetiring[b][i], 1);
+        atomic_fetch_sub(&vstRetiring, 1);
     });
+}
+
+static bool evictIdleAudio(uint32_t skipBus, uint32_t skipId) {
+    uint32_t bestB = 0, bestI = 0;
+    uint64_t bestNs = UINT64_MAX;
+    bool found = false;
+    for (uint32_t b = 0; b < vstBuses; b++) {
+        if (b == 5) continue;
+        for (uint32_t i = 0; i < maxHosts; i++) {
+            if (b == skipBus && i == skipId) continue;
+            if ((vstDemand[b] & (1u << i)) != 0) continue;
+            IsoVstAudio *cand = mixers[b][i];
+            if (!cand || !atomic_load(&cand->counted) || atomic_load(&cand->retired)) continue;
+            if (!found || cand->lastUsedNs < bestNs) {
+                bestNs = cand->lastUsedNs;
+                bestB = b;
+                bestI = i;
+                found = true;
+            }
+        }
+    }
+    if (!found) return false;
+    IsoVstAudio *victim = mixers[bestB][bestI];
+    if (victim->silentUntilReady) pendingSilent[bestB][bestI] = true;
+    pendingReopen[bestB][bestI] = true;
+    retireAudio(victim);
+    mixers[bestB][bestI] = nil;
+    return true;
+}
+
+void iso_vst_retire(uint32_t id, uint32_t bus) {
+    if (id >= maxHosts || bus >= vstBuses || bus == 5) return;
+    retireAudio(mixers[bus][id]);
+    mixers[bus][id] = nil;
+    pendingSilent[bus][id] = true;
+    pendingReopen[bus][id] = true;
+    capSince[bus][id] = 0;
+}
+
+bool iso_vst_latched(uint32_t id, uint32_t bus) {
+    if (id >= maxHosts || bus >= vstBuses || bus == 5) return false;
+    if (pendingSilent[bus][id]) return true;
+    IsoVstAudio *s = mixers[bus][id];
+    return s != nil && s->silentUntilReady;
+}
+
+void iso_vst_demand(uint32_t bus, uint32_t mask) {
+    if (bus >= vstBuses || bus == 5) return;
+    vstDemand[bus] = mask & 0xffffu;
 }
 
 void iso_vst_close(uint32_t bus) {
     for (unsigned j = 0; j < vstBuses; j++) {
         if (bus < vstBuses && bus != j) continue;
+        vstDemand[j] = 0xffffu;
         for (unsigned i = 0; i < maxHosts; i++) {
             retireAudio(mixers[j][i]);
             mixers[j][i] = nil;
+            pendingSilent[j][i] = false;
+            pendingReopen[j][i] = false;
+            capSince[j][i] = 0;
         }
     }
 }
@@ -1108,10 +1191,15 @@ static float safePcm(float x) {
     return !isfinite(x) ? 0 : fmaxf(-63.095734f, fminf(63.095734f, x));
 }
 
+static void fillUnready(float *block, size_t n, bool silent) {
+    if (silent) memset(block, 0, n * sizeof(float));
+    else for (size_t i = 0; i < n; i++) block[i] = safePcm(block[i]);
+}
+
 static void submitVst(IsoVstAudio *s, bool side) {
     VstSlot *slot = &s->ring[s->serial % vstDepth];
     uint64_t number = ++s->serial;
-    if (atomic_load(&slot->busy) || atomic_load(&s->failed)) { s->reset = true; return; }
+    if (s->no_worker || atomic_load(&slot->busy) || atomic_load(&s->failed) || !atomic_load(&s->ready)) { s->reset = true; return; }
     memcpy(s->staging.magic, "V3AQ", 4);
     memcpy(s->staging.number, &number, 8);
     s->staging.flags = (side ? 1u : 0u) | (s->reset ? 2u : 0u);
@@ -1119,7 +1207,7 @@ static void submitVst(IsoVstAudio *s, bool side) {
     slot->request = s->staging;
     atomic_store(&slot->busy, true);
     dispatch_async(s->queue, ^{
-        if (!atomic_load(&s->retired) && !atomic_load(&s->failed)) {
+        if (!atomic_load(&s->retired) && !atomic_load(&s->failed) && s->host) {
             uint64_t deadline = nanos() + 30000000;
             VstReply *reply = &slot->reply;
             size_t n = side ? sizeof(VstRequest) : offsetof(VstRequest, side);
@@ -1131,6 +1219,8 @@ static void submitVst(IsoVstAudio *s, bool side) {
                 memset(reply, 0, sizeof(*reply));
                 atomic_store(&s->failed, true);
                 [s->host stop];
+                s->host = nil;
+                releaseWorkerCount(s);
             } else if (reply->flags & 1u) {
                 atomic_store(&s->bypassed, true);
             }
@@ -1139,40 +1229,157 @@ static void submitVst(IsoVstAudio *s, bool side) {
     });
 }
 
+static void launchVstWorker(IsoVstAudio *s, uint32_t bus, const uint8_t *json, size_t len, bool retryStart) {
+    if (!vstGroup) vstGroup = dispatch_group_create();
+    s->no_worker = false;
+    s->cap_wait = false;
+    atomic_store(&s->failed, false);
+    atomic_store(&s->bypassed, false);
+    atomic_store(&s->ready, false);
+    s->reset = true;
+    if (!s->stopSem) s->stopSem = dispatch_semaphore_create(0);
+    s->queue = dispatch_queue_create("dev.isocast.vst-audio", DISPATCH_QUEUE_SERIAL);
+    NSData *data = [[NSData alloc] initWithBytes:json length:len];
+    atomic_store(&s->counted, true);
+    atomic_fetch_add(&vstWorkers, 1);
+    dispatch_async(s->queue, ^{
+        unsigned maxAttempts = retryStart ? 7u : 1u;
+        uint64_t retryUntil = nanos() + vstRetryWindowNs;
+        IsoVstHost *opened = nil;
+        for (unsigned attempt = 0; attempt < maxAttempts; attempt++) {
+            if (atomic_load(&s->retired)) break;
+            if (attempt > 0) {
+                dispatch_time_t until = dispatch_time(DISPATCH_TIME_NOW, (int64_t)vstStartBackoffMs[attempt - 1] * (int64_t)NSEC_PER_MSEC);
+                (void)dispatch_semaphore_wait(s->stopSem, until);
+                if (atomic_load(&s->retired)) break;
+            }
+            bool lastTry = attempt > 0 && nanos() >= retryUntil;
+            @autoreleasepool {
+                opened = audioHost(data, bus == 5);
+            }
+            if (opened || lastTry) break;
+        }
+        if (atomic_load(&s->retired)) {
+            [opened stop];
+            return;
+        }
+        if (opened) {
+            s->host = opened;
+            atomic_store(&s->ready, true);
+        } else {
+            atomic_store(&s->failed, true);
+            releaseWorkerCount(s);
+        }
+    });
+}
+
 bool iso_vst_pcm(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t at, const uint8_t *json, size_t len,
                  float *block, size_t n, const float *side, size_t count) {
     if (id >= maxHosts || bus >= vstBuses || n != 256 || (count && count != 256) || len > maxFrame) return false;
+    uint64_t now = nanos();
     IsoVstAudio *s = mixers[bus][id];
-    if (!s) {
-        if (atomic_load(&vstWorkers) >= maxHosts) return false;
-        if (!vstGroup) vstGroup = dispatch_group_create();
-        s = [IsoVstAudio new];
-        mixers[bus][id] = s;
-        s->queue = dispatch_queue_create("dev.isocast.vst-audio", DISPATCH_QUEUE_SERIAL);
-        NSData *data = [[NSData alloc] initWithBytes:json length:len];
-        atomic_fetch_add(&vstWorkers, 1);
-        dispatch_async(s->queue, ^{
-            @autoreleasepool {
-                if (atomic_load(&s->retired)) return;
-                s->host = audioHost(data, bus == 5);
-                if (!s->host) atomic_store(&s->failed, true);
-            }
-        });
-        s->reset = true;
+    if (s && s->started && bus != 5 && epoch != s->epoch) {
+        // Privacy boundary: retire the old helper process off the media thread
+        // and rebuild from saved configuration once it exits; stay silent until wet.
+        retireAudio(s);
+        mixers[bus][id] = nil;
+        s = nil;
+        pendingSilent[bus][id] = true;
+        pendingReopen[bus][id] = true;
+        capSince[bus][id] = 0;
     }
-    if (epoch != s->epoch || at != s->next) {
+    bool capGrace = false;
+    if (!s || s->cap_wait) {
+        bool ps = (bus != 5) && (pendingSilent[bus][id] || (s && s->silentUntilReady));
+        if (atomic_load(&slotRetiring[bus][id]) > 0) {
+            fillUnready(block, n, ps);
+            return true;
+        }
+        if (atomic_load(&vstWorkers) >= maxHosts) {
+            bool draining = atomic_load(&vstRetiring) > 0;
+            if (!draining && evictIdleAudio(bus, id)) draining = true;
+            if (capSince[bus][id] == 0) capSince[bus][id] = now;
+            capGrace = draining || (now - capSince[bus][id] < vstCapGraceNs);
+            if (ps) {
+                fillUnready(block, n, true);
+                return capGrace;
+            }
+            if (!s) {
+                // Keep the dry delay ring running even when all 16 worker slots are busy
+                // so bypassed audio matches the mixer's VST3 latency compensation.
+                s = [IsoVstAudio new];
+                s->bus = bus;
+                s->slotId = id;
+                s->started = true;
+                s->epoch = epoch;
+                s->next = at;
+                s->no_worker = true;
+                s->cap_wait = true;
+                atomic_store(&s->failed, true);
+                s->reset = true;
+                s->lastUsedNs = now;
+                mixers[bus][id] = s;
+            }
+        } else {
+            capSince[bus][id] = 0;
+            bool retryStart = ps || pendingReopen[bus][id];
+            pendingSilent[bus][id] = false;
+            pendingReopen[bus][id] = false;
+            if (!s) {
+                s = [IsoVstAudio new];
+                s->bus = bus;
+                s->slotId = id;
+                s->silentUntilReady = ps;
+                s->started = true;
+                s->epoch = epoch;
+                s->next = at;
+                s->reset = true;
+                s->lastUsedNs = now;
+                s->stopSem = dispatch_semaphore_create(0);
+                mixers[bus][id] = s;
+            } else {
+                s->silentUntilReady = ps;
+            }
+            launchVstWorker(s, bus, json, len, retryStart);
+        }
+    }
+    s->lastUsedNs = now;
+    if (!s->started) {
+        s->started = true;
         s->epoch = epoch;
+        s->pos = s->buffered = 0;
+        s->reset = true;
+    } else if (at != s->next) {
         s->pos = s->buffered = 0;
         s->reset = true;
     }
     s->next = at + 128;
+    if (s->silentUntilReady) {
+        if (atomic_load(&s->failed)) {
+            memset(block, 0, n * sizeof(float));
+            return false;
+        }
+        if (!atomic_load(&s->ready)) {
+            memset(block, 0, n * sizeof(float));
+            s->pos = s->buffered = 0;
+            s->reset = true;
+            return true;
+        }
+    }
     for (unsigned j = 0; j < 128; j++) {
         unsigned k = (unsigned)(s->serial % vstDelay);
         if (!s->pos && s->buffered == vstDelay) {
             uint64_t wanted = s->serial - vstDelay + 1;
             VstSlot *slot = &s->ring[(wanted - 1) % vstDepth];
             bool wet = !atomic_load(&slot->busy) && !memcmp(slot->reply.number, &wanted, 8) && !slot->reply.flags;
-            memcpy(s->playing, wet ? slot->reply.main : s->dry[k], sizeof(s->playing));
+            if (wet) {
+                s->silentUntilReady = false;
+                memcpy(s->playing, slot->reply.main, sizeof(s->playing));
+            } else if (s->silentUntilReady) {
+                memset(s->playing, 0, sizeof(s->playing));
+            } else {
+                memcpy(s->playing, s->dry[k], sizeof(s->playing));
+            }
         }
         for (unsigned ch = 0; ch < 2; ch++) {
             unsigned i = ch*128 + j, p = s->pos*2 + ch;
@@ -1186,32 +1393,249 @@ bool iso_vst_pcm(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t at, const u
             if (s->buffered < vstDelay) ++s->buffered;
         }
     }
+    if (s->cap_wait) return capGrace;
     return !atomic_load(&s->failed) && !atomic_load(&s->bypassed);
 }
 
+enum {
+    vstMaxScanDepth = 8,
+    vstMaxScanBundles = 1024,
+    vstMaxScanDirs = 4096,
+    vstMaxScanEntries = 32768,
+    vstMaxScanStats = 16384,
+    vstSortKeyMax = 256,
+    vstSortPathMax = 1024,
+};
+
+static _Atomic bool vstScanCancel = false;
+static pthread_mutex_t vstListMu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSString *, NSDictionary *> *probeCache;
+static NSDictionary *cachedListSnapshot;
+static NSArray<NSString *> *cachedListFolders;
+static BOOL cachedListAvailable;
+static uint64_t cachedListGen;
+static uint64_t probeCacheGen;
 static NSMutableDictionary<NSArray *, IsoVstHost *> *hosts;
 
-static NSArray *discover(NSArray *folders) {
-    NSMutableSet *bundles = [NSMutableSet set];
+static bool hasVst3ExtCStr(const char *s, size_t n) {
+    if (n < 5) return false;
+    char c1 = s[n - 4], c2 = s[n - 3], c3 = s[n - 2];
+    if (c1 >= 'A' && c1 <= 'Z') c1 = (char)(c1 + 32);
+    if (c2 >= 'A' && c2 <= 'Z') c2 = (char)(c2 + 32);
+    if (c3 >= 'A' && c3 <= 'Z') c3 = (char)(c3 + 32);
+    return s[n - 5] == '.' && c1 == 'v' && c2 == 's' && c3 == 't' && s[n - 1] == '3';
+}
+
+static NSArray<NSString *> *canonicalRoots(NSArray<NSString *> *folders) {
+    NSMutableOrderedSet<NSString *> *out = [NSMutableOrderedSet orderedSet];
     for (NSString *folder in folders) {
         NSString *root = canonicalDirectory(folder);
-        if (!root) continue;
-        NSDirectoryEnumerator *files = [NSFileManager.defaultManager enumeratorAtPath:root];
-        for (NSString *name in files) {
-            if (files.level > 9) { [files skipDescendants]; continue; }
-            if (![name.pathExtension.lowercaseString isEqual:@"vst3"]) continue;
-            [files skipDescendants];
-            NSString *path = allowedBundle([root stringByAppendingPathComponent:name], folders);
-            if (path) [bundles addObject:path];
-            if (bundles.count == 1024) break;
-        }
-        if (bundles.count == 1024) break;
+        if (root) [out addObject:root];
     }
+    return out.array;
+}
+
+static NSArray<NSString *> *rootPrefixes(NSArray<NSString *> *roots) {
+    NSMutableArray<NSString *> *out = [NSMutableArray arrayWithCapacity:roots.count];
+    for (NSString *root in roots) {
+        [out addObject:[root isEqual:@"/"] ? @"/" : [root stringByAppendingString:@"/"]];
+    }
+    return out;
+}
+
+static BOOL pathInsidePrefixes(NSString *canon, NSArray<NSString *> *prefixes) {
+    for (NSString *prefix in prefixes) {
+        if (canon.length > prefix.length && [canon hasPrefix:prefix]) return YES;
+    }
+    return NO;
+}
+
+// Breadth-first bounded discovery using hashed visited/bundle sets and POSIX
+// directory scans so background reads stay thread-safe and bounded.
+static NSArray<NSString *> *discover(NSArray<NSString *> *roots, NSArray<NSString *> *prefixes,
+                                     uint64_t deadline, BOOL *truncatedOut) {
+    NSMutableSet<NSString *> *visited = [NSMutableSet set];
+    NSMutableSet<NSString *> *bundles = [NSMutableSet set];
+    NSMutableArray<NSString *> *queueDirs = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *queueDepths = [NSMutableArray array];
+    NSUInteger qhead = 0, entriesSeen = 0, statsSeen = 0;
+    BOOL truncated = NO;
+
+    for (NSString *root in roots) {
+        if (visited.count >= vstMaxScanDirs) { truncated = YES; break; }
+        if (![visited containsObject:root]) {
+            [visited addObject:root];
+            [queueDirs addObject:root];
+            [queueDepths addObject:@0];
+        }
+    }
+
+    while (qhead < queueDirs.count) @autoreleasepool {
+        if (bundles.count >= vstMaxScanBundles || entriesSeen >= vstMaxScanEntries || statsSeen >= vstMaxScanStats) {
+            truncated = YES;
+            break;
+        }
+        if (nanos() >= deadline || atomic_load_explicit(&vstScanCancel, memory_order_acquire)) {
+            truncated = YES;
+            break;
+        }
+        NSString *dirPath = queueDirs[qhead];
+        NSUInteger depth = [queueDepths[qhead] unsignedIntegerValue];
+        qhead += 1;
+        if (depth > vstMaxScanDepth) continue;
+
+        DIR *d = opendir(dirPath.fileSystemRepresentation);
+        if (!d) continue;
+        NSMutableArray<NSString *> *vst3Names = [NSMutableArray array];
+        NSMutableArray<NSString *> *subNames = [NSMutableArray array];
+        struct dirent *ent;
+        while ((ent = readdir(d)) != NULL) {
+            const char *name = ent->d_name;
+            if ((name[0] == '.' && name[1] == '\0') ||
+                (name[0] == '.' && name[1] == '.' && name[2] == '\0')) continue;
+            if (entriesSeen >= vstMaxScanEntries) { truncated = YES; break; }
+            entriesSeen += 1;
+            if ((entriesSeen & 63) == 0 &&
+                (nanos() >= deadline || atomic_load_explicit(&vstScanCancel, memory_order_acquire))) {
+                truncated = YES;
+                break;
+            }
+            size_t nlen = strlen(name);
+            if (hasVst3ExtCStr(name, nlen)) {
+                NSString *ns = [[NSString alloc] initWithBytes:name length:nlen encoding:NSUTF8StringEncoding];
+                if (ns) [vst3Names addObject:ns];
+            } else if (depth < vstMaxScanDepth && ent->d_type != DT_REG) {
+                if (visited.count < vstMaxScanDirs) {
+                    NSString *ns = [[NSString alloc] initWithBytes:name length:nlen encoding:NSUTF8StringEncoding];
+                    if (ns) [subNames addObject:ns];
+                } else {
+                    truncated = YES;
+                }
+            }
+        }
+        closedir(d);
+
+        if (nanos() >= deadline || atomic_load_explicit(&vstScanCancel, memory_order_acquire)) {
+            truncated = YES;
+            break;
+        }
+        [vst3Names sortUsingSelector:@selector(compare:)];
+        for (NSString *name in vst3Names) {
+            if (bundles.count >= vstMaxScanBundles) { truncated = YES; break; }
+            if (statsSeen >= vstMaxScanStats) { truncated = YES; break; }
+            statsSeen += 1;
+            if ((statsSeen & 63) == 0 &&
+                (nanos() >= deadline || atomic_load_explicit(&vstScanCancel, memory_order_acquire))) {
+                truncated = YES;
+                break;
+            }
+            NSString *full = [dirPath stringByAppendingPathComponent:name];
+            NSString *canon = canonicalDirectory(full);
+            if (!canon) continue;
+            const char *cstr = canon.UTF8String;
+            if (!cstr || !hasVst3ExtCStr(cstr, strlen(cstr))) continue;
+            if (!pathInsidePrefixes(canon, prefixes)) continue;
+            [bundles addObject:canon];
+        }
+        if (nanos() >= deadline || atomic_load_explicit(&vstScanCancel, memory_order_acquire)) {
+            truncated = YES;
+            break;
+        }
+        if (bundles.count >= vstMaxScanBundles || entriesSeen >= vstMaxScanEntries || statsSeen >= vstMaxScanStats) {
+            if (subNames.count > 0 || qhead < queueDirs.count) truncated = YES;
+            break;
+        }
+        if (depth >= vstMaxScanDepth || visited.count >= vstMaxScanDirs) {
+            if (depth < vstMaxScanDepth && subNames.count > 0) truncated = YES;
+            continue;
+        }
+
+        [subNames sortUsingSelector:@selector(compare:)];
+        for (NSString *name in subNames) {
+            if (visited.count >= vstMaxScanDirs || statsSeen >= vstMaxScanStats) { truncated = YES; break; }
+            statsSeen += 1;
+            if ((statsSeen & 63) == 0 &&
+                (nanos() >= deadline || atomic_load_explicit(&vstScanCancel, memory_order_acquire))) {
+                truncated = YES;
+                break;
+            }
+            NSString *full = [dirPath stringByAppendingPathComponent:name];
+            NSString *canon = canonicalDirectory(full);
+            if (!canon || [visited containsObject:canon] || !pathInsidePrefixes(canon, prefixes)) continue;
+            [visited addObject:canon];
+            [queueDirs addObject:canon];
+            [queueDepths addObject:@(depth + 1)];
+        }
+    }
+    if (truncatedOut) *truncatedOut = truncated;
     return [bundles.allObjects sortedArrayUsingSelector:@selector(compare:)];
 }
 
+typedef struct {
+    NSUInteger index;
+    size_t off[4];
+    size_t len[4];
+} VstSortItem;
+
+static void appendLowerKey(NSMutableData *arena, NSString *value, size_t cap, size_t *outOff, size_t *outLen) {
+    *outOff = arena.length;
+    const char *utf8 = value.UTF8String;
+    if (!utf8 || !utf8[0]) { *outLen = 0; return; }
+    size_t n = strlen(utf8);
+    if (n > cap) {
+        n = cap;
+        while (n > 0 && (((unsigned char)utf8[n]) & 0xC0) == 0x80) --n;
+    }
+    uint8_t stack[vstSortPathMax];
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t b = (uint8_t)utf8[i];
+        stack[i] = (b >= 'A' && b <= 'Z') ? (uint8_t)(b + 32) : b;
+    }
+    [arena appendBytes:stack length:n];
+    *outLen = n;
+}
+
+static int compareKeySlice(const uint8_t *base, size_t aOff, size_t aLen, size_t bOff, size_t bLen) {
+    size_t common = aLen < bLen ? aLen : bLen;
+    int cmp = common ? memcmp(base + aOff, base + bOff, common) : 0;
+    if (cmp != 0) return cmp;
+    return (aLen > bLen) - (aLen < bLen);
+}
+
+static NSArray<NSDictionary *> *sortPlugins(NSArray<NSDictionary *> *plugins) {
+    NSUInteger count = plugins.count;
+    if (count < 2) return plugins;
+    VstSortItem *items = calloc(count, sizeof(VstSortItem));
+    if (!items) return plugins;
+    NSMutableData *arena = [NSMutableData dataWithCapacity:count * 96];
+    static NSString *const keys[4] = {@"name", @"vendor", @"class_id", @"path"};
+    static const size_t caps[4] = {vstSortKeyMax, vstSortKeyMax, 64, vstSortPathMax};
+    for (NSUInteger i = 0; i < count; ++i) {
+        NSDictionary *row = plugins[i];
+        items[i].index = i;
+        for (int k = 0; k < 4; ++k) {
+            appendLowerKey(arena, text(row[keys[k]]), caps[k], &items[i].off[k], &items[i].len[k]);
+        }
+    }
+    const uint8_t *base = arena.bytes;
+    mergesort_b(items, count, sizeof(VstSortItem), ^int(const void *pa, const void *pb) {
+        const VstSortItem *a = (const VstSortItem *)pa;
+        const VstSortItem *b = (const VstSortItem *)pb;
+        for (int k = 0; k < 4; ++k) {
+            int cmp = compareKeySlice(base, a->off[k], a->len[k], b->off[k], b->len[k]);
+            if (cmp != 0) return cmp;
+        }
+        return 0;
+    });
+    NSMutableArray<NSDictionary *> *sorted = [NSMutableArray arrayWithCapacity:count];
+    for (NSUInteger i = 0; i < count; ++i) [sorted addObject:plugins[items[i].index]];
+    free(items);
+    return sorted;
+}
+
 static NSDictionary *probeBundle(NSString *exe, NSString *path, uint64_t deadline) {
+    if (atomic_load_explicit(&vstScanCancel, memory_order_acquire))
+        return @{@"error": @"shutdown: engine is stopping"};
     IsoVstHost *host = [IsoVstHost new];
     BOOL ok = [host launch:exe mode:@{@"kind": @"probe", @"bundle_path": path} until:deadline];
     NSDictionary *reply = host->ready;
@@ -1222,52 +1646,341 @@ static NSDictionary *probeBundle(NSString *exe, NSString *path, uint64_t deadlin
     if (![reply[@"status"] isEqual:@"ok"] || ![classes isKindOfClass:NSArray.class] || classes.count > 4096)
         return @{@"error": @"Invalid VST3 probe reply"};
     for (id row in classes) if (!validClass(row)) return @{@"error": @"Invalid VST3 class metadata"};
-    return @{@"classes": classes};
+    return @{@"classes": sortPlugins(classes)};
+}
+
+static NSUInteger entryProbeBytes(NSDictionary *entry) {
+    NSNumber *cached = entry[@"bytes"];
+    if ([cached isKindOfClass:NSNumber.class]) return cached.unsignedIntegerValue;
+    NSDictionary *probe = entry[@"probe"];
+    return probe ? [NSJSONSerialization dataWithJSONObject:probe options:0 error:NULL].length : 0;
+}
+
+static BOOL stampMatches(NSArray *stamp, id cached) {
+    return stamp.count > 0 && [stamp isEqual:cached];
+}
+
+// Stamp the bundle root, Info.plist locator, and the resolved in-bundle
+// executable using the same CFBundle resolution as isocast-vst3. Returns @[]
+// when the bundle directory exists but its executable cannot be resolved, so
+// callers treat it as changed.
+static NSArray<NSNumber *> *bundleStamp(NSString *path) {
+    char root[PATH_MAX], exePath[PATH_MAX], binary[PATH_MAX];
+    struct stat st;
+    if (!realpath(path.fileSystemRepresentation, root) || stat(root, &st) || !S_ISDIR(st.st_mode)) return nil;
+    const char *slash = strrchr(root, '/');
+    const char *stem = slash ? slash + 1 : root;
+    const char *ext = strrchr(stem, '.');
+    if (!ext || ext == stem) return @[];
+
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)root, (CFIndex)strlen(root), true);
+    CFBundleRef bundle = url ? CFBundleCreate(NULL, url) : NULL;
+    if (url) CFRelease(url);
+    if (!bundle) return @[];
+    CFURLRef exe = CFBundleCopyExecutableURL(bundle);
+    CFRelease(bundle);
+    if (exe) {
+        bool ok = CFURLGetFileSystemRepresentation(exe, true, (UInt8 *)exePath, sizeof exePath);
+        CFRelease(exe);
+        if (!ok) return @[];
+    } else if (snprintf(exePath, sizeof exePath, "%s/Contents/MacOS/%.*s", root, (int)(ext - stem), stem) >= (int)sizeof exePath) {
+        return @[];
+    }
+
+    size_t rlen = strlen(root);
+    struct stat bst;
+    if (!realpath(exePath, binary) || strncmp(binary, root, rlen) != 0 || binary[rlen] != '/' ||
+        stat(binary, &bst) || !S_ISREG(bst.st_mode)) {
+        return @[];
+    }
+
+    uint64_t plIno = 0, plSec = 0, plNsec = 0;
+    uint64_t pIno = 0, pSec = 0, pNsec = 0, pSize = 0;
+    char plistPath[PATH_MAX];
+    if (snprintf(plistPath, sizeof plistPath, "%s/Contents/Info.plist", root) < (int)sizeof plistPath) {
+        struct stat plst, pst;
+        if (!lstat(plistPath, &plst)) {
+            plIno = (uint64_t)plst.st_ino;
+            plSec = (uint64_t)plst.st_mtimespec.tv_sec;
+            plNsec = (uint64_t)plst.st_mtimespec.tv_nsec;
+        }
+        if (!stat(plistPath, &pst)) {
+            pIno = (uint64_t)pst.st_ino;
+            pSec = (uint64_t)pst.st_mtimespec.tv_sec;
+            pNsec = (uint64_t)pst.st_mtimespec.tv_nsec;
+            pSize = (uint64_t)pst.st_size;
+        }
+    }
+    return @[@(st.st_ino), @(st.st_mtimespec.tv_sec), @(st.st_mtimespec.tv_nsec),
+             @(plIno), @(plSec), @(plNsec),
+             @(pIno), @(pSec), @(pNsec), @(pSize),
+             @(bst.st_ino), @(bst.st_mtimespec.tv_sec), @(bst.st_mtimespec.tv_nsec), @(bst.st_size)];
+}
+
+static void emitProbeEntry(NSDictionary *probe, NSString *path, NSMutableArray *plugins, NSMutableArray *failed) {
+    if (probe[@"error"]) [failed addObject:@{@"path": path, @"error": probe[@"error"]}];
+    for (NSDictionary *row in probe[@"classes"]) {
+        NSMutableDictionary *plugin = [row mutableCopy];
+        plugin[@"path"] = path;
+        [plugins addObject:plugin];
+    }
+}
+
+static void sortFailedByPath(NSMutableArray *failed) {
+    if (failed.count < 2) return;
+    [failed sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [text(a[@"path"]) compare:text(b[@"path"])];
+    }];
+}
+
+static BOOL stageEntryFits(NSUInteger count, NSUInteger bytes, NSUInteger classes, NSUInteger addBytes, NSUInteger addClasses) {
+    return count < vstMaxScanBundles &&
+           addBytes <= maxFrame && bytes <= maxFrame - addBytes &&
+           addClasses <= 4096 && classes <= 4096 - addClasses;
+}
+
+static NSDictionary *makeListResult(NSArray *folders, BOOL avail, NSArray *plugins, NSArray *failed, BOOL incomplete) {
+    if (!incomplete) {
+        return @{@"folders": folders, @"available": @(avail), @"plugins": plugins, @"failed": failed};
+    }
+    return @{@"folders": folders, @"available": @(avail), @"plugins": plugins, @"failed": failed, @"incomplete": @YES};
 }
 
 static NSDictionary *listPlugins(NSString *exe, NSArray *folders, BOOL local, BOOL rescan) {
-    if (!probeCache || (rescan && local)) probeCache = [NSMutableDictionary dictionary];
+    if (atomic_load_explicit(&vstScanCancel, memory_order_acquire))
+        return failure(-32001, @"shutdown: engine is stopping");
+    uint64_t startNs = nanos();
+    uint64_t until = startNs + 30 * NSEC_PER_SEC;
+    BOOL avail = exe != nil;
+
+    pthread_mutex_lock(&vstListMu);
+    NSDictionary<NSString *, NSDictionary *> *prior = probeCache ? [probeCache copy] : @{};
+    uint64_t baseGen = probeCacheGen;
+    NSDictionary *prevSnapshot = (cachedListSnapshot && cachedListGen == baseGen &&
+                                  cachedListAvailable == avail && [cachedListFolders isEqual:folders])
+        ? cachedListSnapshot : nil;
+    pthread_mutex_unlock(&vstListMu);
+
+    NSArray<NSString *> *roots = canonicalRoots(folders);
+    NSArray<NSString *> *prefixes = rootPrefixes(roots);
     NSMutableArray *plugins = [NSMutableArray array], *failed = [NSMutableArray array];
-    uint64_t until = nanos() + 30 * NSEC_PER_SEC;
-    NSArray *paths = discover(folders);
-    for (NSString *key in probeCache.allKeys) if (![paths containsObject:key]) [probeCache removeObjectForKey:key];
-    NSUInteger bytes = 0;
-    for (NSString *path in paths) @autoreleasepool {
-        struct stat st;
-        if (stat(path.fileSystemRepresentation, &st)) continue;
-        NSArray *stamp = @[@(st.st_ino), @(st.st_mtimespec.tv_sec), @(st.st_mtimespec.tv_nsec)];
-        NSDictionary *entry = probeCache[path];
-        if (![stamp isEqual:entry[@"stamp"]]) {
-            if (!exe || !local) continue;
-            if (nanos() >= until) {
-                [failed addObject:@{@"path": path, @"error": @"VST3 scan deadline reached; call vst3_list again"}];
+    NSUInteger bytes = 0, stagedClasses = 0;
+
+    // Non-local callers never probe uncached bundles; validate cached entries
+    // directly without walking search folders.
+    if (!local) {
+        if (!prior.count) {
+            return makeListResult(folders, avail, @[], @[], NO);
+        }
+        NSArray<NSString *> *cachedPaths = [prior.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        NSMutableArray<NSString *> *validPaths = [NSMutableArray arrayWithCapacity:cachedPaths.count];
+        BOOL allMatched = YES, incomplete = NO;
+        NSUInteger checked = 0;
+        for (NSString *path in cachedPaths) @autoreleasepool {
+            if (atomic_load_explicit(&vstScanCancel, memory_order_acquire))
+                return failure(-32001, @"shutdown: engine is stopping");
+            if (checked >= vstMaxScanBundles || nanos() >= until) {
+                allMatched = NO;
+                incomplete = YES;
+                break;
+            }
+            checked += 1;
+            NSString *canon = canonicalDirectory(path);
+            if (!canon || ![canon isEqual:path] || !pathInsidePrefixes(canon, prefixes)) {
+                allMatched = NO;
                 continue;
             }
-            NSDictionary *probe = probeBundle(exe, path, MIN(until, nanos() + 10 * NSEC_PER_SEC));
-            entry = @{@"stamp": stamp, @"probe": probe};
-            probeCache[path] = entry;
+            NSArray *stamp = bundleStamp(canon);
+            NSDictionary *entry = prior[path];
+            if (!stampMatches(stamp, entry[@"stamp"])) { allMatched = NO; continue; }
+            [validPaths addObject:path];
         }
-        NSDictionary *probe = entry[@"probe"];
-        bytes += [NSJSONSerialization dataWithJSONObject:probe options:0 error:NULL].length;
-        if (bytes > maxFrame || plugins.count + [probe[@"classes"] count] > 4096) {
-            [probeCache removeAllObjects];
-            return failure(-32000, @"VST3 catalog exceeds 4 MiB or 4096 classes; narrow ISOCAST_VST3_PATH");
+        if (allMatched && !incomplete && prevSnapshot) return prevSnapshot;
+        NSUInteger emitted = 0;
+        for (NSString *path in validPaths) @autoreleasepool {
+            NSDictionary *entry = prior[path];
+            NSDictionary *probe = entry[@"probe"];
+            NSUInteger addBytes = entryProbeBytes(entry);
+            NSUInteger addClasses = [probe[@"classes"] count];
+            if (!stageEntryFits(emitted, bytes, stagedClasses, addBytes, addClasses)) {
+                pthread_mutex_lock(&vstListMu);
+                [probeCache removeAllObjects];
+                probeCacheGen += 1;
+                cachedListSnapshot = nil;
+                pthread_mutex_unlock(&vstListMu);
+                return failure(-32000, @"VST3 catalog exceeds 4 MiB or 4096 classes; narrow ISOCAST_VST3_PATH");
+            }
+            bytes += addBytes;
+            stagedClasses += addClasses;
+            emitted += 1;
+            emitProbeEntry(probe, path, plugins, failed);
         }
-        if (probe[@"error"]) [failed addObject:@{@"path": path, @"error": probe[@"error"]}];
-        for (NSDictionary *row in probe[@"classes"]) {
-            NSMutableDictionary *plugin = [row mutableCopy];
-            plugin[@"path"] = path;
-            [plugins addObject:plugin];
+        sortFailedByPath(failed);
+        return makeListResult(folders, avail, sortPlugins(plugins), failed, incomplete);
+    }
+
+    uint64_t discoverDeadline = MIN(until, startNs + 5 * NSEC_PER_SEC);
+    BOOL truncated = NO;
+    NSArray<NSString *> *paths = discover(roots, prefixes, discoverDeadline, &truncated);
+    if (atomic_load_explicit(&vstScanCancel, memory_order_acquire))
+        return failure(-32001, @"shutdown: engine is stopping");
+
+    if (!rescan && !truncated && prevSnapshot != nil && paths.count == prior.count) {
+        BOOL allUnchanged = YES;
+        for (NSString *path in paths) @autoreleasepool {
+            if (atomic_load_explicit(&vstScanCancel, memory_order_acquire))
+                return failure(-32001, @"shutdown: engine is stopping");
+            if (nanos() >= until) { allUnchanged = NO; break; }
+            NSDictionary *entry = prior[path];
+            if (!entry) { allUnchanged = NO; break; }
+            NSArray *stamp = bundleStamp(path);
+            if (!stampMatches(stamp, entry[@"stamp"])) { allUnchanged = NO; break; }
+        }
+        if (allUnchanged) return prevSnapshot;
+    }
+
+    // Stage the replacement cache so a cancelled or truncated scan (including
+    // an explicit rescan) keeps every prior entry not confirmed changed or
+    // invalid, giving known entries priority within the cache bounds.
+    NSSet<NSString *> *pathSet = [NSSet setWithArray:paths];
+    NSMutableDictionary<NSString *, NSDictionary *> *staged = [NSMutableDictionary dictionary];
+    BOOL incomplete = truncated;
+    BOOL dirty = NO;
+
+    if (truncated && prior.count > 0) {
+        NSArray<NSString *> *priorKeys = [prior.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        for (NSString *path in priorKeys) @autoreleasepool {
+            if (atomic_load_explicit(&vstScanCancel, memory_order_acquire))
+                return failure(-32001, @"shutdown: engine is stopping");
+            if ([pathSet containsObject:path] || staged[path]) continue;
+            NSDictionary *prev = prior[path];
+            NSDictionary *probe = prev[@"probe"];
+            NSUInteger pBytes = entryProbeBytes(prev);
+            NSUInteger pCls = [probe[@"classes"] count];
+            if (nanos() >= until) {
+                incomplete = YES;
+                if (stageEntryFits(staged.count, bytes, stagedClasses, pBytes, pCls)) {
+                    staged[path] = prev;
+                    bytes += pBytes;
+                    stagedClasses += pCls;
+                }
+                continue;
+            }
+            NSString *canon = canonicalDirectory(path);
+            if (!canon || ![canon isEqual:path] || !pathInsidePrefixes(canon, prefixes)) {
+                dirty = YES;
+                continue;
+            }
+            NSArray *stamp = bundleStamp(canon);
+            if (!stampMatches(stamp, prev[@"stamp"])) {
+                dirty = YES;
+                continue;
+            }
+            if (!stageEntryFits(staged.count, bytes, stagedClasses, pBytes, pCls)) {
+                incomplete = YES;
+                dirty = YES;
+                continue;
+            }
+            staged[path] = prev;
+            bytes += pBytes;
+            stagedClasses += pCls;
+            emitProbeEntry(probe, path, plugins, failed);
         }
     }
-    [plugins sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        for (NSString *key in @[@"name", @"vendor", @"class_id", @"path"]) {
-            NSComparisonResult order = [text(a[key]) caseInsensitiveCompare:text(b[key])];
-            if (order) return order;
+
+    NSMutableArray<NSString *> *orderedPaths = [NSMutableArray arrayWithCapacity:paths.count];
+    for (NSString *path in paths) if (prior[path]) [orderedPaths addObject:path];
+    for (NSString *path in paths) if (!prior[path]) [orderedPaths addObject:path];
+
+    for (NSString *path in orderedPaths) @autoreleasepool {
+        if (atomic_load_explicit(&vstScanCancel, memory_order_acquire))
+            return failure(-32001, @"shutdown: engine is stopping");
+        NSDictionary *prev = prior[path];
+        if (nanos() >= until) {
+            incomplete = YES;
+            [failed addObject:@{@"path": path, @"error": @"VST3 scan deadline reached; call vst3_list again"}];
+            if (prev) {
+                NSUInteger pBytes = entryProbeBytes(prev);
+                NSUInteger pCls = [prev[@"probe"][@"classes"] count];
+                if (stageEntryFits(staged.count, bytes, stagedClasses, pBytes, pCls)) {
+                    staged[path] = prev;
+                    bytes += pBytes;
+                    stagedClasses += pCls;
+                }
+            }
+            continue;
         }
-        return NSOrderedSame;
-    }];
-    return @{@"folders": folders, @"available": exe ? @YES : @NO, @"plugins": plugins, @"failed": failed};
+        NSArray *stamp = bundleStamp(path);
+        if (!stamp) continue;
+        NSDictionary *entry = (!rescan && prev && stampMatches(stamp, prev[@"stamp"])) ? prev : nil;
+        if (!entry) {
+            if (!exe) continue;
+            if (nanos() >= until) {
+                incomplete = YES;
+                [failed addObject:@{@"path": path, @"error": @"VST3 scan deadline reached; call vst3_list again"}];
+                if (prev && stampMatches(stamp, prev[@"stamp"])) {
+                    NSUInteger pBytes = entryProbeBytes(prev);
+                    NSUInteger pCls = [prev[@"probe"][@"classes"] count];
+                    if (stageEntryFits(staged.count, bytes, stagedClasses, pBytes, pCls)) {
+                        staged[path] = prev;
+                        bytes += pBytes;
+                        stagedClasses += pCls;
+                    }
+                }
+                continue;
+            }
+            if (atomic_load_explicit(&vstScanCancel, memory_order_acquire))
+                return failure(-32001, @"shutdown: engine is stopping");
+            NSDictionary *probe = probeBundle(exe, path, MIN(until, nanos() + 10 * NSEC_PER_SEC));
+            if (atomic_load_explicit(&vstScanCancel, memory_order_acquire))
+                return failure(-32001, @"shutdown: engine is stopping");
+            NSUInteger plen = [NSJSONSerialization dataWithJSONObject:probe options:0 error:NULL].length;
+            entry = @{@"stamp": stamp, @"probe": probe, @"bytes": @(plen)};
+            dirty = YES;
+        }
+        NSDictionary *probe = entry[@"probe"];
+        NSUInteger addBytes = entryProbeBytes(entry);
+        NSUInteger addClasses = [probe[@"classes"] count];
+        if (!stageEntryFits(staged.count, bytes, stagedClasses, addBytes, addClasses)) {
+            if (incomplete && !prev) {
+                [failed addObject:@{@"path": path, @"error": @"VST3 catalog exceeds 4 MiB or 4096 classes; narrow ISOCAST_VST3_PATH"}];
+                continue;
+            }
+            pthread_mutex_lock(&vstListMu);
+            [probeCache removeAllObjects];
+            probeCacheGen += 1;
+            cachedListSnapshot = nil;
+            pthread_mutex_unlock(&vstListMu);
+            return failure(-32000, @"VST3 catalog exceeds 4 MiB or 4096 classes; narrow ISOCAST_VST3_PATH");
+        }
+        staged[path] = entry;
+        bytes += addBytes;
+        stagedClasses += addClasses;
+        emitProbeEntry(probe, path, plugins, failed);
+    }
+
+    if (truncated) {
+        [failed addObject:@{@"path": @"", @"error": @"VST3 discovery budget reached; results may be incomplete"}];
+    }
+
+    if (!dirty && staged.count != prior.count) dirty = YES;
+    sortFailedByPath(failed);
+    NSDictionary *result = makeListResult(folders, avail, sortPlugins(plugins), failed, incomplete);
+    pthread_mutex_lock(&vstListMu);
+    if (dirty || !probeCache) {
+        probeCache = staged;
+        probeCacheGen += 1;
+    }
+    if (!incomplete && staged.count == paths.count) {
+        cachedListSnapshot = result;
+        cachedListFolders = [folders copy];
+        cachedListAvailable = avail;
+        cachedListGen = probeCacheGen;
+    } else {
+        cachedListSnapshot = nil;
+    }
+    pthread_mutex_unlock(&vstListMu);
+    return result;
 }
 
 static void discardHost(NSArray *key) {
@@ -1429,12 +2142,25 @@ static NSDictionary *findAppCall(NSDictionary *args) {
 uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t len, uint8_t *dst, size_t capacity) {
     @autoreleasepool {
         NSString *method = [[NSString alloc] initWithBytes:name length:n encoding:NSUTF8StringEncoding];
+        if ([method isEqual:@"vst3_list_cancel"]) {
+            atomic_store_explicit(&vstScanCancel, true, memory_order_release);
+            return 0;
+        }
         if ([method isEqual:@"os_close"]) {
+            iso_pointer_stop();
             iso_relay_stop();
             stopCamera();
             if (vstGroup) dispatch_group_wait(vstGroup, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
             reconcileHosts(@[]);
+            pthread_mutex_lock(&vstListMu);
             probeCache = nil;
+            cachedListSnapshot = nil;
+            cachedListFolders = nil;
+            cachedListAvailable = NO;
+            cachedListGen = 0;
+            probeCacheGen = 0;
+            pthread_mutex_unlock(&vstListMu);
+            atomic_store_explicit(&vstScanCancel, false, memory_order_release);
             return 0;
         }
         if ([method isEqual:@"sync_vst3"] && !hosts.count) return 0;
@@ -1528,6 +2254,7 @@ uint64_t iso_os_rpc(const uint8_t *name, size_t n, const uint8_t *json, size_t l
             }
             result = usage;
         }
+        else if ([method isEqual:@"pointer_sample"]) result = iso_pointer_rpc(args);
         else if ([method isEqual:@"find_app"]) result = findAppCall(args);
         else if ([method hasPrefix:@"virtual_camera_"]) result = cameraCall(method, args);
         else if ([method hasPrefix:@"vst3_"]) result = vstCall(method, args);

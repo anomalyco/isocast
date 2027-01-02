@@ -285,6 +285,10 @@ priv fn hotkeys(mut s: Server, mut out: isocast.control.Outcome, caller: isocast
     if method == "hotkeys_set" {
         let patch = isocast.proto.get(p, "patch")
         let full = isocast.proto.get(p, "bindings")
+        if !(caller is .LocalPerson { .. }) {
+            if full.is_object() { full = restore_redacted_value(configured, full, "bindings", "")? }
+            if patch.is_object() { patch = restore_redacted_value(configured, patch, "patch", "")? }
+        }
         let edited = isocast.library.apply_hotkeys_edit(configured, full, patch) catch { err => fail library_error(err) }
         let base = isocast.proto.merge_patch(s.ctl.setup.raw, isocast.proto.object([("hotkeys", .Null)]))
         let doc = isocast.proto.merge_patch(base, isocast.proto.object([("hotkeys", edited.configured.clone())]))
@@ -336,13 +340,21 @@ priv fn workspace(mut s: Server, mut out: isocast.control.Outcome, caller: isoca
     }
     if name.starts_with("replay_") {
         let res = replay_rpc(mut s, name, p)?
-        if name == "replay_save" { ws_observe_replay_saved(mut s, res) }
+        if name == "replay_save" {
+            show_record_replay(mut s, res, isocast.proto.text(p, "canvas", "main"), Host.wall())
+            ws_observe_replay_saved(mut s, res)
+        }
         return res
     }
-    if name == "show_chapters" { return chapters(s, p)? }
+    if name == "show_chapters" { return chapters(mut s, p)? }
     if name.starts_with("cue_") || name == "overview" || name == "apply_checked" { return cue_rpc(mut s, mut out, caller, name, p)? }
     if name == "template_list" || name == "template_apply" || name == "import_obs" { return prepare_setup(mut s, mut out, caller, name, p)? }
-    if name.starts_with("data_") { return data_rpc(mut s, caller, name, p)? }
+    if name.starts_with("data_") {
+        let t0 = if name == "data_set" { micros() } else { 0u64 }
+        let res = data_rpc(mut s, caller, name, p)?
+        if name == "data_set" { record_data_set_us(mut s.data_persist, micros().saturating_sub(t0)) }
+        return res
+    }
     if name == "snapshot" || name == "frame" { return queue_picture(mut s, caller, req, name == "frame")? }
     if name == "take_export_nle" { return export_take(s, caller, p)? }
     if name.starts_with("history_") { return history(mut s, mut out, caller, name, p)? }
@@ -853,7 +865,7 @@ test "item.toggle preserves duplicate-source items, order, scenes, preview and s
     }
 }
 
-test "transition.set replaces nested easing and shader params cleanly without stale keys" {
+test "transition.set replaces nested easing cleanly and refuses unsupported shader transitions" {
     provide { std.sys.MemFs, mediaio.Sim, Host.Disabled, reactor.Reactor.Disabled, ipc.Shm.Disabled, Worker.Disabled, secrets.Secrets.Memory, srt.Associations.Disabled } {
         let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
         defer reactor.Loop.abandon(move io)
@@ -868,14 +880,21 @@ test "transition.set replaces nested easing and shader params cleanly without st
             "recording": {"folder": "/takes", "program": {"encoder": {"codec": "h264"}}}
         }"##)?
 
-        let _ = rpc_call(mut s, mut io, 10, "hotkeys_set", isocast.proto.parse_json(r#"{
+        let bad_sh = rpc_call(mut s, mut io, 10, "hotkeys_set", isocast.proto.parse_json(r#"{
+            "bindings": {
+                "sh1": {"keys": "f15", "action": "transition.set", "args": {"transition": {"kind": "shader", "file": "/tmp/a.wgsl"}}}
+            }
+        }"#)?)?
+        assert isocast.proto.text(isocast.proto.get(bad_sh, "error"), "message", "").contains("shader")
+
+        let _ = rpc_call(mut s, mut io, 10, "hotkeys_set", isocast.proto.parse_json(r##"{
             "bindings": {
                 "spring": {"keys": "f13", "action": "transition.set", "args": {"transition": {"kind": "move", "duration_ms": 400, "easing": {"spring": {"stiffness": 170, "damping": 26, "mass": 1}}}}},
                 "named": {"keys": "f14", "action": "transition.set", "args": {"transition": {"kind": "move", "duration_ms": 300, "easing": "ease_in_out"}}},
-                "sh1": {"keys": "f15", "action": "transition.set", "args": {"transition": {"kind": "shader", "file": "/tmp/a.wgsl", "params": {"a": 1, "nested": {"x": 2}}}}},
-                "sh2": {"keys": "f16", "action": "transition.set", "args": {"transition": {"kind": "shader", "file": "/tmp/a.wgsl", "params": {"b": 3}}}}
+                "bezier": {"keys": "f15", "action": "transition.set", "args": {"transition": {"kind": "slide", "duration_ms": 350, "direction": "left", "easing": {"cubic_bezier": [0.25, 0.1, 0.25, 1.0]}}}},
+                "fade": {"keys": "f16", "action": "transition.set", "args": {"transition": {"kind": "fade_to_color", "duration_ms": 500, "color": "#000000"}}}
             }
-        }"#)?)?
+        }"##)?)?
 
         let r1 = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f13","phase":"press"}"#)?)?
         assert isocast.proto.flag(isocast.proto.get(r1, "result"), "queued", false)
@@ -888,9 +907,32 @@ test "transition.set replaces nested easing and shader params cleanly without st
 
         let r3 = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f15","phase":"press"}"#)?)?
         assert isocast.proto.flag(isocast.proto.get(r3, "result"), "queued", false)
+        assert isocast.proto.get(s.ctl.setup.transition, "easing").get_view("cubic_bezier").is_some()
         let r4 = rpc_call(mut s, mut io, 10, "hotkeys_input", isocast.proto.parse_json(r#"{"keys":"f16","phase":"press"}"#)?)?
         assert isocast.proto.flag(isocast.proto.get(r4, "result"), "queued", false)
-        let pr = isocast.proto.get(s.ctl.setup.transition, "params")
-        assert pr.get_view("b").is_some() && pr.get_view("a").is_none() && pr.get_view("nested").is_none()
+        assert s.ctl.setup.transition.get_view("easing").is_none() && s.ctl.setup.transition.get_view("direction").is_none()
+        assert isocast.proto.text(s.ctl.setup.transition, "color", "") == "#000000"
+    }
+}
+
+test "restricted hotkeys_set refuses mismatched placeholders and restores unchanged redacted values" {
+    provide { Host.Disabled, std.sys.MemFs } {
+        let s = hotkeys_test_server(r#"{"version":1,"name":"HK","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"c","kind":"color"}],"scenes":[{"id":"m","items":[{"source":"c"}]}],"recording":{"folder":"/t","program":{"encoder":{"codec":"h264"}}},"hotkeys":{"mark":{"keys":"f13","action":"recording.marker","args":{"label":"https://127.0.0.1:9/?access_token=HKSECRET&x=1"}}}}"#)?
+        defer s.key.wipe()
+        let out = isocast.control.Outcome { reply: .Immediate("") }
+        let remote = isocast.proto.Caller.RemotePeer { id: "peer", name: "Pad", can_apply: true }
+
+        let bad_req = isocast.proto.Request {
+            method: "hotkeys_set",
+            params: isocast.proto.parse_json(r#"{"patch":{"mark":{"keys":"f13","action":"recording.marker","args":{"label":"[private]"}}}}"#)?,
+        }
+        assert (try hotkeys(mut s, mut out, remote, bad_req)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+
+        let ok_req = isocast.proto.Request {
+            method: "hotkeys_set",
+            params: isocast.proto.parse_json(r#"{"patch":{"mark":{"keys":"f14","action":"recording.marker","args":{"label":"https://127.0.0.1:9/?access_token=[redacted]&x=1"}}}}"#)?,
+        }
+        let _ = hotkeys(mut s, mut out, remote, ok_req)?
+        assert s.ctl.setup.raw.encode().contains("HKSECRET")
     }
 }

@@ -9,6 +9,304 @@ priv fn issue(mut out: Vec<Problem>, path: str, what: str) {
     }
 }
 
+priv fn warn_issue(mut warns: Vec<Problem>, path: str, what: str, fix: str) {
+    if warns.len() < 128 {
+        warns.push(Problem { path: path.clone(), severity: "warning", message: "$path: $what", fix: fix.clone() })
+    }
+}
+
+priv fn error_issue(mut errs: Vec<Problem>, path: str, what: str, fix: str) {
+    if errs.len() < 128 {
+        errs.push(Problem { path: path.clone(), severity: "error", message: "$path: $what", fix: fix.clone() })
+    }
+}
+
+pub fn warning_messages(problems: [Problem]) -> Vec<str> {
+    [p.message.clone() for p in problems if p.severity == "warning"]
+}
+
+/// Scene metadata keys that new extra canvases may not use as ids because
+/// scene objects store fields under these names.
+pub fn is_reserved_canvas_id(id: str) -> bool {
+    id is "canvases" | "items" | "layout" | "style" | "filters" | "transition" | "animations" | "id" | "name"
+}
+
+/// Return a human-readable message and fix when `t` names a transition kind
+/// that the engine does not implement (such as `shader` or an unknown kind).
+pub fn unsupported_transition(t: std.json.Value) -> Option<(str, str)> {
+    if !t.is_object() { return .None }
+    let kind = text(t, "kind", "")
+    if kind.is_empty() { return .None }
+    match kind {
+        "cut" | "fade" | "swipe" | "slide" | "fade_to_color" | "luma_wipe" | "stinger" | "move" | "keyframes" => .None,
+        "shader" => .Some(("shader transition is not supported by this engine", "use cut, fade, swipe, slide, fade_to_color, luma_wipe, stinger, move or keyframes")),
+        _ => .Some(("unsupported transition kind '$kind'", "use cut, fade, swipe, slide, fade_to_color, luma_wipe, stinger, move or keyframes")),
+    }
+}
+
+priv fn unsupported_video_filter(f: std.json.Value) -> Option<(str, str)> {
+    if !f.is_object() { return .None }
+    let kind = text(f, "kind", "")
+    if kind.is_empty() { return .None }
+    match kind {
+        "color_correction" | "chroma_key" | "color_key" | "luma_key" |
+        "crop_pad" | "scaling" | "scroll" | "sharpen" | "lut" |
+        "shape_mask" | "gradient_mask" | "image_mask" | "source_mask" | "render_delay" => .None,
+        "shader" => .Some(("shader filter is not supported by this engine", "remove the shader filter or use a built-in video filter")),
+        _ => .Some(("unsupported video filter kind '$kind'", "use color_correction, chroma_key, color_key, luma_key, crop_pad, scaling, scroll, sharpen, lut, shape_mask, gradient_mask, image_mask, source_mask or render_delay")),
+    }
+}
+
+priv fn index_raw_by_id(list: std.json.Value) -> std.BTreeMap<str, u64> {
+    let out = std.BTreeMap.new<str, u64>()
+    if !list.is_array() { return out }
+    for i in 0..list.len() {
+        let row = list.at_view(i) ?? continue
+        let id = text(row, "id", "")
+        if !id.is_empty() && !out.contains(id) { out.insert(id, i) }
+    }
+    out
+}
+
+priv fn find_raw_by_id(list: std.json.Value, idx: std.BTreeMap<str, u64>, id: str) -> std.json.Value {
+    if id.is_empty() { return .Null }
+    let .Some(i) = idx.get_cloned(id) else { return .Null }
+    if list is .List { items: rows } && i < rows.len() { return rows.get(i).clone() }
+    .Null
+}
+
+priv fn item_label(row: std.json.Value, idx: u64) -> str {
+    let id = text(row, "id", "")
+    if !id.is_empty() { return id }
+    let src = text(row, "source", "")
+    if !src.is_empty() { return src }
+    let sc = text(row, "scene", "")
+    if !sc.is_empty() { return sc }
+    "[$idx]"
+}
+
+priv fn item_key_str(row: std.json.Value) -> str {
+    let id = text(row, "id", "")
+    if !id.is_empty() { return "id:$id" }
+    let src = text(row, "source", "")
+    if !src.is_empty() { return "src:$src" }
+    let sc = text(row, "scene", "")
+    if !sc.is_empty() { return "sc:$sc" }
+    ""
+}
+
+priv fn prev_item_match(prev_rows: [std.json.Value], cur: std.json.Value) -> std.json.Value {
+    let key = item_key_str(cur)
+    if !key.is_empty() {
+        for pr in prev_rows {
+            if item_key_str(pr) == key { return pr.clone() }
+        }
+    }
+    for pr in prev_rows {
+        if pr == cur { return pr.clone() }
+    }
+    .Null
+}
+
+priv fn prev_item_has_transition_kind(prev_rows: [std.json.Value], cur: std.json.Value, field: str, kind: str) -> bool {
+    let key = item_key_str(cur)
+    for pr in prev_rows {
+        if (!key.is_empty() && item_key_str(pr) == key) || pr == cur {
+            if text(get(pr, field), "kind", "") == kind { return true }
+        }
+    }
+    false
+}
+
+// --- Individual unsupported-setting checks (each entry is self-contained for easy removal) ---
+
+// Entry: items[].scale_filter (always warning; omitted from take warnings).
+priv fn check_entry_scale_filter(mut warns: Vec<Problem>, it: std.json.Value, ipath: str, include_scale_filter: bool) {
+    if !include_scale_filter { return }
+    if get(it, "scale_filter").as_str() is .Some(sf) && !sf.is_empty() && sf != "bilinear" {
+        warn_issue(mut warns, "$ipath.scale_filter", "item scale_filter '$sf' is not supported by this engine (using bilinear)", "remove scale_filter or use a scaling filter on the source")
+    }
+}
+
+// Entry: items[].temporal (always warning).
+priv fn check_entry_item_temporal(mut warns: Vec<Problem>, it: std.json.Value, ipath: str) {
+    let temp = get(it, "temporal")
+    if !temp.is_object() { return }
+    let delay = number(temp, "delay_ms", 0)
+    let freeze = flag(temp, "freeze", false)
+    let speed = get(temp, "speed").as_f64() ?? 1.0
+    if delay > 0 || freeze || (speed - 1.0).abs() > 0.0001 {
+        warn_issue(mut warns, "$ipath.temporal", "item temporal playback is not supported by this engine", "remove temporal from the scene item")
+    }
+}
+
+// Entry: items[].filters (always warning; not in the shipped schema).
+priv fn check_entry_item_filters(mut warns: Vec<Problem>, it: std.json.Value, ipath: str) {
+    if !items(get(it, "filters")).is_empty() {
+        warn_issue(mut warns, "$ipath.filters", "item filters are not supported by this engine", "apply filters on the source instead")
+    }
+}
+
+// Entry: items[].show_transition / hide_transition kinds other than cut, fade, slide.
+priv fn check_entry_item_transitions(mut errs: Vec<Problem>, mut warns: Vec<Problem>, it: std.json.Value,
+    prev_rows: [std.json.Value], ipath: str, allow_existing: bool) {
+    for field in ["show_transition", "hide_transition"] {
+        let tr = get(it, field)
+        if !tr.is_object() { continue }
+        let tk = text(tr, "kind", "")
+        if tk.is_empty() || tk == "cut" || tk == "fade" || tk == "slide" { continue }
+        let what = "$field kind '$tk' is not supported by this engine"
+        let fix = "use fade or slide for $field"
+        if allow_existing && prev_item_has_transition_kind(prev_rows, it, field, tk) {
+            warn_issue(mut warns, "$ipath.$field.kind", what, fix)
+        } else {
+            error_issue(mut errs, "$ipath.$field.kind", what, fix)
+        }
+    }
+}
+
+// Entry: sources[].history_frames (always warning).
+priv fn check_entry_history_frames(mut warns: Vec<Problem>, row: std.json.Value, sid: str) {
+    if (get(row, "history_frames").as_u64() ?? 0) > 0 {
+        warn_issue(mut warns, "sources.$sid.history_frames", "history_frames is not supported by this engine", "remove history_frames or set it to 0")
+    }
+}
+
+// Entry: sources[].kind == "rtmp" (error when newly added in an edit; warning in full setup/import/saved).
+priv fn check_entry_rtmp_source(mut errs: Vec<Problem>, mut warns: Vec<Problem>, sid: str, skind: str,
+    prev_src: std.json.Value, edit: bool) {
+    if skind != "rtmp" { return }
+    let what = "rtmp input source is not supported by this engine"
+    let fix = "use an srt or whip source instead"
+    let existed = prev_src.is_object() && text(prev_src, "kind", "") == "rtmp"
+    if edit && !existed {
+        error_issue(mut errs, "sources.$sid.kind", what, fix)
+    } else {
+        warn_issue(mut warns, "sources.$sid.kind", what, fix)
+    }
+}
+
+// Entry: sources[].filters[] with kind == "shader" or unknown kind.
+// Refused when enabled and newly added in an edit; warning when disabled, already present on that source by kind, or in a full setup/import.
+priv fn check_entry_video_filters(mut errs: Vec<Problem>, mut warns: Vec<Problem>, row: std.json.Value,
+    prev_src: std.json.Value, sid: str, edit: bool) {
+    let flts = items(get(row, "filters"))
+    let prev_flts = items(get(prev_src, "filters"))
+    for j in 0..flts.len() {
+        let f = flts[j]
+        if unsupported_video_filter(f) is .Some((what, fix)) {
+            let kind = text(f, "kind", "")
+            let on = flag(f, "enabled", true)
+            let existed = prev_src.is_object() && (prev_flts.any { pf => text(pf, "kind", "") == kind })
+            if edit && on && !existed {
+                error_issue(mut errs, "sources.$sid.filters[$j].kind", what, fix)
+            } else {
+                warn_issue(mut warns, "sources.$sid.filters[$j].kind", what, fix)
+            }
+        }
+    }
+}
+
+// Entry: transition / scenes[].transition / transition_from / transition_presets with shader or unknown kind (always warning in setups; refused in switch_scene/take/hotkeys).
+priv fn check_entry_transitions(mut warns: Vec<Problem>, s: Setup) {
+    let top_tr = get(s.raw, "transition")
+    if unsupported_transition(top_tr) is .Some((what, fix)) {
+        warn_issue(mut warns, "transition.kind", what, fix)
+    }
+    let presets = get(s.raw, "transition_presets")
+    if presets is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let pname = keys.get(i)
+            if unsupported_transition(values.get(i)) is .Some((what, fix)) {
+                warn_issue(mut warns, "transition_presets.$pname.kind", what, fix)
+            }
+        }
+    }
+    for row in items(get(s.raw, "scenes")) {
+        let scid = text(row, "id", "")
+        if unsupported_transition(get(row, "transition")) is .Some((what, fix)) {
+            warn_issue(mut warns, "scenes.$scid.transition.kind", what, fix)
+        }
+        let tf = get(row, "transition_from")
+        if tf is .Object { keys: tfk, values: tfv } {
+            for i in 0..tfk.len() {
+                let from_id = tfk.get(i)
+                if unsupported_transition(tfv.get(i)) is .Some((what, fix)) {
+                    warn_issue(mut warns, "scenes.$scid.transition_from.$from_id.kind", what, fix)
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_unsupported_items(mut errs: Vec<Problem>, mut warns: Vec<Problem>, rows: [std.json.Value],
+    prev_rows: [std.json.Value], prefix: str, depth: u64, allow_existing: bool, include_scale_filter: bool) {
+    if depth >= MAX_LAYOUT_DEPTH { return }
+    for i in 0..rows.len() {
+        let it = rows[i]
+        if !it.is_object() { continue }
+        let label = item_label(it, i)
+        let ipath = if label.starts_with("[") { "$prefix$label" } else { "$prefix.$label" }
+        check_entry_scale_filter(mut warns, it, ipath, include_scale_filter)
+        check_entry_item_temporal(mut warns, it, ipath)
+        check_entry_item_filters(mut warns, it, ipath)
+        check_entry_item_transitions(mut errs, mut warns, it, prev_rows, ipath, allow_existing)
+        let kids = items(get(it, "children"))
+        if !kids.is_empty() {
+            let prev_it = prev_item_match(prev_rows, it)
+            let prev_kids = items(get(prev_it, "children"))
+            collect_unsupported_items(mut errs, mut warns, kids, prev_kids, "$ipath.children", depth + 1, allow_existing, include_scale_filter)
+        }
+    }
+}
+
+// Collect unsupported-setting errors and warnings into two independent lists so
+// warnings can never consume error slots or hide later validation errors.
+priv fn collect_unsupported(mut errs: Vec<Problem>, mut warns: Vec<Problem>, s: Setup, before: Setup,
+    edit: bool, allow_existing: bool, include_scale_filter: bool) {
+    check_entry_transitions(mut warns, s)
+
+    let prev_sources = before.raw.get_view("sources") ?? .Null
+    let prev_src_idx = if edit { index_raw_by_id(prev_sources) } else { std.BTreeMap.new<str, u64>() }
+    if s.raw.get_view("sources") is .Some(cur_sources) && cur_sources.is_array() {
+        for si in 0..cur_sources.len() {
+            let row = cur_sources.at_view(si) ?? continue
+            let sid = text(row, "id", "")
+            let skind = text(row, "kind", "")
+            let prev_src = if edit { find_raw_by_id(prev_sources, prev_src_idx, sid) } else { std.json.Value.Null }
+            check_entry_rtmp_source(mut errs, mut warns, sid, skind, prev_src, edit)
+            check_entry_history_frames(mut warns, row, sid)
+            check_entry_video_filters(mut errs, mut warns, row, prev_src, sid, edit)
+        }
+    }
+
+    let prev_scenes = before.raw.get_view("scenes") ?? .Null
+    let prev_sc_idx = if allow_existing { index_raw_by_id(prev_scenes) } else { std.BTreeMap.new<str, u64>() }
+    for row in items(get(s.raw, "scenes")) {
+        let scid = text(row, "id", "")
+        let prev_sc = if allow_existing { find_raw_by_id(prev_scenes, prev_sc_idx, scid) } else { std.json.Value.Null }
+        collect_unsupported_items(mut errs, mut warns, items(get(row, "items")), items(get(prev_sc, "items")),
+            "scenes.$scid.items", 0, allow_existing, include_scale_filter)
+        let vert = get(row, "vertical")
+        if vert.is_object() {
+            let prev_vert = get(prev_sc, "vertical")
+            collect_unsupported_items(mut errs, mut warns, items(get(vert, "items")), items(get(prev_vert, "items")),
+                "scenes.$scid.vertical.items", 0, allow_existing, include_scale_filter)
+        }
+        let canv = get(row, "canvases")
+        let prev_canv = get(prev_sc, "canvases")
+        if canv is .Object { keys: ckeys, values: cvals } {
+            for i in 0..ckeys.len() {
+                let cid = ckeys.get(i)
+                let cobj = cvals.get(i)
+                let prev_cobj = get(prev_canv, cid)
+                collect_unsupported_items(mut errs, mut warns, items(get(cobj, "items")), items(get(prev_cobj, "items")),
+                    "scenes.$scid.canvases.$cid.items", 0, allow_existing, include_scale_filter)
+            }
+        }
+    }
+}
+
 priv fn size(mut out: Vec<Problem>, path: str, w: u32, h: u32, fps: u32, even: bool) {
     if w == 0 || w > 16384 || (even && w % 2 != 0) { issue(mut out, "$path.width", "expected 1..16384, even for 4:2:0") }
     if h == 0 || h > 16384 || (even && h % 2 != 0) { issue(mut out, "$path.height", "expected 1..16384, even for 4:2:0") }
@@ -52,7 +350,7 @@ priv fn unique(mut out: Vec<Problem>, mut ids: Vec<str>, path: str, id: str) {
 // Walk the lossless layouts: the main projection omits children and canvas
 // overrides. Disabled filters and hidden items can become visible while on air.
 priv struct CoverGraph {
-    scenes: Vec<std.json.Value>, path: Vec<str> = [], checked: Vec<str> = [], media: Vec<str> = [],
+    path: Vec<str> = [], checked: Vec<str> = [], media: Vec<str> = [],
 }
 
 // A mask is sampled by raw_layer, either directly or via a visible item
@@ -62,17 +360,72 @@ priv fn cover_picture(s: Setup, id: str) -> bool {
     match s.sources[i].kind {
         "color" | "solid" | "test_pattern" | "ramp10" | "image" | "slideshow" | "text" => true,
         "media" => {
-            let rows = items(get(s.raw, "sources"))
-            if i >= rows.len() { return false }
-            let files = strings(get(rows[i], "files"))
+            let rows = s.raw.get_view("sources") ?? return false
+            let row = rows.at_view(i) ?? return false
+            let files_v = row.get_view("files") ?? return false
+            let files = strings(files_v)
             files.len() == 1 && !files[0].is_empty() && !files[0].ascii_lower_str().ends_with(".wav")
         },
         _ => false,
     }
 }
 
+priv fn cover_items_have_picture(s: Setup, rows: std.json.Value, depth: u64,
+    mut queue: Vec<(str, u64)>, mut visits: u64) -> bool {
+    if depth > 64 || visits >= MAX_LAYOUT_NODES || !rows.is_array() { return false }
+    for ri in 0..rows.len() {
+        if visits >= MAX_LAYOUT_NODES { return false }
+        let row = rows.at_view(ri) ?? continue
+        visits += 1
+        if !flag(row, "visible", true) { continue }
+        let source = text(row, "source", "")
+        let scene = text(row, "scene", "")
+        if !source.is_empty() {
+            if cover_picture(s, source) { return true }
+        } else if !scene.is_empty() {
+            queue.push((scene, 0))
+        } else if row.get_view("content") is .Some(content) && content.is_object() && text(content, "kind", "") == "text" {
+            return true
+        }
+        if row.get_view("children") is .Some(children) && children.is_array() &&
+            cover_items_have_picture(s, children, depth + 1, mut queue, mut visits) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn cover_scene_has_picture(s: Setup, root_id: str) -> bool {
+    let raw_scenes = s.raw.get_view("scenes") ?? return false
+    if !raw_scenes.is_array() { return false }
+    let seen = std.BTreeSet.new<str>()
+    let queue: Vec<(str, u64)> = [(root_id.clone(), 0u64)]
+    let visits = 0u64
+    let qi = 0u64
+    while qi < queue.len() && visits < MAX_LAYOUT_NODES {
+        let (sid, sc_depth) = queue[qi]
+        qi += 1
+        if !seen.insert(sid.clone()) { continue }
+        let .Some(i) = (s.scenes.find_index { row => row.id == sid }) else { continue }
+        let sc_row = raw_scenes.at_view(i) ?? continue
+        let sub_q: Vec<(str, u64)> = []
+        if sc_row.get_view("items") is .Some(its) &&
+            cover_items_have_picture(s, its, 0, mut sub_q, mut visits) {
+            return true
+        }
+        if sc_depth < MAX_SCENE_NESTING {
+            for (child_id, _) in sub_q {
+                if !seen.contains(child_id) { queue.push((child_id.clone(), sc_depth + 1)) }
+            }
+        }
+    }
+    false
+}
+
 priv fn cover_filters(s: Setup, mut g: CoverGraph, filters: std.json.Value) fails { RpcError } {
-    for f in items(filters) {
+    if !filters.is_array() { return }
+    for j in 0..filters.len() {
+        let f = filters.at_view(j) ?? continue
         if text(f, "kind", "") != "source_mask" { continue }
         let source = text(f, "mask_source", "")
         let scene = text(f, "mask_scene", "")
@@ -82,8 +435,7 @@ priv fn cover_filters(s: Setup, mut g: CoverGraph, filters: std.json.Value) fail
             if !cover_picture(s, source) { fail invalid("mask source $source has no cover picture") }
         } else {
             cover_node(s, mut g, scene, true)?
-            let i = s.scenes.find_index { row => row.id == scene } ?? fail invalid("unknown mask scene $scene")
-            if !(s.scenes[i].items.any { it => it.visible && cover_picture(s, it.source) }) {
+            if !cover_scene_has_picture(s, scene) {
                 fail invalid("mask scene $scene has no cover picture")
             }
         }
@@ -92,20 +444,30 @@ priv fn cover_filters(s: Setup, mut g: CoverGraph, filters: std.json.Value) fail
 
 priv fn cover_items(s: Setup, mut g: CoverGraph, rows: std.json.Value, depth: u64) fails { RpcError } {
     if depth > 64 { fail invalid("items nested too deeply") }
-    for row in items(rows) {
+    if !rows.is_array() { return }
+    for j in 0..rows.len() {
+        let row = rows.at_view(j) ?? continue
         let source = text(row, "source", "")
         let scene = text(row, "scene", "")
         if !source.is_empty() { cover_node(s, mut g, source, false)? }
         if !scene.is_empty() { cover_node(s, mut g, scene, true)? }
-        cover_filters(s, mut g, get(row, "filters"))?
-        let children = get(row, "children")
-        if !children.is_null() { cover_items(s, mut g, children, depth+1)? }
+        if row.get_view("filters") is .Some(flt) { cover_filters(s, mut g, flt)? }
+        if row.get_view("children") is .Some(children) && !children.is_null() { cover_items(s, mut g, children, depth+1)? }
     }
 }
 
 priv fn cover_layout(s: Setup, mut g: CoverGraph, layout: std.json.Value) fails { RpcError } {
-    cover_items(s, mut g, get(layout, "items"), 0)?
-    cover_filters(s, mut g, get(layout, "filters"))?
+    if layout.get_view("items") is .Some(its) { cover_items(s, mut g, its, 0)? }
+    if layout.get_view("filters") is .Some(flt) { cover_filters(s, mut g, flt)? }
+}
+
+priv fn cover_extra_layouts(s: Setup, mut g: CoverGraph, container: std.json.Value) fails { RpcError } {
+    if container is .Object { values, .. } {
+        for j in 0..values.len() {
+            let layout = values.get(j)
+            if layout.get_view("items") is .Some(its) && !its.is_null() { cover_layout(s, mut g, layout)? }
+        }
+    }
 }
 
 priv fn cover_node(s: Setup, mut g: CoverGraph, id: str, scene: bool) fails { RpcError } {
@@ -115,19 +477,13 @@ priv fn cover_node(s: Setup, mut g: CoverGraph, id: str, scene: bool) fails { Rp
     g.path.push(key.clone())
     if scene {
         let i = s.scenes.find_index { row => row.id == id } ?? fail invalid("unknown scene $id")
-        if i >= g.scenes.len() { fail invalid("missing layout for scene $id") }
-        let row = g.scenes[i]
+        let raw_scenes = s.raw.get_view("scenes") ?? fail invalid("missing layout for scene $id")
+        let row = raw_scenes.at_view(i) ?? fail invalid("missing layout for scene $id")
         cover_layout(s, mut g, row)?
         // Both scene.<canvas>.items and scene.canvases.<canvas>.items
         // are in use. Inspect even layouts without a currently active output.
-        for layouts in [row.clone(), get(row, "canvases")] {
-            if layouts is .Object { values, .. } {
-                for j in 0..values.len() {
-                    let layout = values.get(j)
-                    if !get(layout, "items").is_null() { cover_layout(s, mut g, layout)? }
-                }
-            }
-        }
+        cover_extra_layouts(s, mut g, row)?
+        if row.get_view("canvases") is .Some(cs) { cover_extra_layouts(s, mut g, cs)? }
     } else {
         let i = s.sources.find_index { row => row.id == id } ?? fail invalid("unknown source $id")
         let src = s.sources[i]
@@ -148,7 +504,7 @@ priv fn cover_node(s: Setup, mut g: CoverGraph, id: str, scene: bool) fails { Rp
 pub fn cover_media(s: Setup) -> Vec<str> fails { RpcError } {
     let id = text(s.cover, "scene", "")
     if id.is_empty() { return [] }
-    let g = CoverGraph { scenes: items(get(s.raw, "scenes")) }
+    let g = CoverGraph {}
     cover_node(s, mut g, id, true)?
     g.media
 }
@@ -504,22 +860,107 @@ priv fn validate_text_contents(mut out: Vec<Problem>, rows: std.json.Value, at: 
     }
 }
 
-pub fn validate(s: Setup) -> Vec<Problem> { validate_setup(s, s, false, true) }
+pub fn validate(s: Setup) -> Vec<Problem> { validate_setup(s, s, false, true, false, false) }
 
 // Ignore unchanged legacy templates and legacy scenes before they consume a problem slot.
-pub fn validate_edit(before: Setup, next: Setup) -> Vec<Problem> { validate_setup(next, before, true, true) }
+// Returns errors only; call `validate_warnings` / `new_warnings` for the separate warnings list.
+pub fn validate_edit(before: Setup, next: Setup) -> Vec<Problem> { validate_setup(next, before, true, true, true, true) }
+
+// Whole-setup replacement (`apply` with `setup`): preserves unchanged legacy items from `before`
+// and warns (rather than refusing) on legacy `rtmp` sources and `shader` video filters.
+pub fn validate_full(before: Setup, next: Setup) -> Vec<Problem> { validate_setup(next, before, true, true, true, false) }
 
 // Recording starts run full validation for active settings and check scene complexity
-// only for the scenes that will actually be shown.
+// only for the scenes that will actually be shown. Returns errors only.
 pub fn validate_shown(s: Setup, shown: Vec<(str, str)>) -> Vec<Problem> {
-    let out = validate_setup(s, s, false, false)
+    let out = validate_setup(s, s, false, false, true, false)
     for pair in shown {
         check_scene_into(mut out, s, pair.0, pair.1, MAX_SCENE_LAYERS)
     }
     out
 }
 
-priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bool) -> Vec<Problem> {
+/// Non-blocking warnings for settings accepted by the validator that this engine
+/// does not implement, kept in their own bounded list separate from errors.
+pub fn validate_warnings(s: Setup) -> Vec<Problem> {
+    let errs: Vec<Problem> = []
+    let warns: Vec<Problem> = []
+    for extra in s.canvases {
+        if is_reserved_canvas_id(extra.id) {
+            warn_issue(mut warns, "canvases.${extra.id}.id",
+                "reserved scene field name '${extra.id}'; choose another canvas id",
+                "rename this canvas so it does not collide with scene fields")
+        }
+    }
+    collect_unsupported(mut errs, mut warns, s, s, false, true, true)
+    warns
+}
+
+/// Take-time warnings for an already-loaded setup (omits `scale_filter`).
+pub fn take_warnings(s: Setup) -> Vec<Problem> {
+    let errs: Vec<Problem> = []
+    let warns: Vec<Problem> = []
+    for extra in s.canvases {
+        if is_reserved_canvas_id(extra.id) {
+            warn_issue(mut warns, "canvases.${extra.id}.id",
+                "reserved scene field name '${extra.id}'; choose another canvas id",
+                "rename this canvas so it does not collide with scene fields")
+        }
+    }
+    collect_unsupported(mut errs, mut warns, s, s, false, true, false)
+    warns
+}
+
+/// Warnings present in `next` that were not already present in `before`.
+pub fn new_warnings(before: Setup, next: Setup) -> Vec<Problem> {
+    let prior = [p.message.clone() for p in validate_warnings(before)]
+    [p.clone() for p in validate_warnings(next) if !prior.contains(p.message)]
+}
+
+priv fn validate_scene_filters(mut out: Vec<Problem>, s: Setup) {
+    let raw_scenes = items(get(s.raw, "scenes"))
+    for i in 0..raw_scenes.len() {
+        let sc = raw_scenes[i]
+        let sid = text(sc, "id", "")
+        let chain = sc.get("filters") ?? continue
+        if chain.is_null() { continue }
+        let base = "scenes.$sid.filters"
+        if !chain.is_array() { issue(mut out, base, "expected an array of scene filters"); continue }
+        let rows = items(chain)
+        if rows.len() > MAX_FILTERS_PER_CHAIN {
+            issue(mut out, base, "expected at most ${MAX_FILTERS_PER_CHAIN} scene filters")
+            continue
+        }
+        let keys = std.BTreeSet.new<str>()
+        for j in 0..rows.len() {
+            let f = rows[j]
+            let path = "$base[$j]"
+            if !f.is_object() { issue(mut out, path, "expected a filter object"); continue }
+            let kind = text(f, "kind", "")
+            let id = text(f, "id", "")
+            let key = if id.is_empty() { kind.clone() } else { id }
+            if !key.is_empty() && !keys.insert(key.clone()) {
+                issue(mut out, "$path.id", "another filter of this scene is already called \"$key\"; give this one its own id")
+            }
+            match kind {
+                "crop_pad" | "scaling" => {
+                    issue(mut out, "$path.kind", "scene filters must keep the canvas size; crop or scale a source instead")
+                },
+                "scroll" => {
+                    if !get(f, "width").is_null() || !get(f, "height").is_null() {
+                        issue(mut out, "$path.kind", "scene scroll must keep the canvas size; remove width and height")
+                    }
+                },
+                "source_mask" => {
+                    issue(mut out, "$path.kind", "live source and scene masks can only be applied to individual sources")
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bool, allow_existing: bool, reject_new_soft: bool) -> Vec<Problem> {
     let out: Vec<Problem> = []
     if s.raw.encode().len() > 4194304 {
         issue(mut out, "setup", "setup: maximum size 4 MiB")
@@ -566,6 +1007,14 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bo
         encoder(mut out, "recording.iso.encoder", text(iso, "codec", r.codec), text(iso, "container", r.container),
             dimension(iso, "bit_depth", r.bit_depth))
     }
+    let replay = get(get(s.raw, "recording"), "replay")
+    if replay.is_object() {
+        let rkbps = get(replay, "video_bitrate_kbps")
+        if !rkbps.is_null() {
+            let n = rkbps.as_u64() ?? 0
+            if n < 500 || n > 100000 { issue(mut out, "recording.replay.video_bitrate_kbps", "expected 500..100000 kb/s, or omit it") }
+        }
+    }
     let st = s.stream
     if st.enabled {
         size(mut out, "stream", st.width, st.height, c.fps, true)
@@ -578,6 +1027,14 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bo
         check_filename(mut out, extra.recording, "canvases.${extra.id}.recording.filename", "${extra.id}-program", before, edit)
         check_rates(mut out, "canvases.${extra.id}.recording.encoder", get(extra.recording, "encoder"))
         unique(mut out, mut canvas_ids, "canvases", extra.id)
+        if is_reserved_canvas_id(extra.id) {
+            let existed = allow_existing && (before.canvases.any { c => c.id == extra.id })
+            if !existed {
+                error_issue(mut out, "canvases.${extra.id}.id",
+                    "reserved scene field name '${extra.id}'; choose another canvas id",
+                    "rename this canvas so it does not collide with scene fields")
+            }
+        }
         let path = "canvases.${extra.id}.stream"
         validate_stream(mut out, extra.stream, path)
         let destinations = items(get(extra.stream, "destinations"))
@@ -601,12 +1058,28 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bo
     for source in items(get(s.raw, "sources")) {
         validate_window_selector(mut out, source, text(source, "id", ""))
         check_audio_filters(mut out, source, sounds)
+        let vfilters = get(source, "filters")
+        if !vfilters.is_null() {
+            let name = text(source, "id", "")
+            if !vfilters.is_array() {
+                issue(mut out, "sources.$name.filters", "expected an array of filters")
+            } else if vfilters.len() > MAX_FILTERS_PER_CHAIN {
+                issue(mut out, "sources.$name.filters", "expected at most ${MAX_FILTERS_PER_CHAIN} filters")
+            }
+        }
         if unsafe_srt_source(source) { issue(mut out, "sources.srt", "use a plaintext URL or the separate local listener") }
         let zoom = get(source, "mouse_zoom")
-        let amount = get(zoom, "amount")
-        if !amount.is_null() && ((amount.as_f64() ?? 0.0) < 1.1 || (amount.as_f64() ?? 0.0) > 10.0) {
+        if !zoom.is_null() {
             let name = text(source, "id", "")
-            issue(mut out, "sources.$name.mouse_zoom.amount", "expected 1.1 to 10")
+            let skind = text(source, "kind", "")
+            if skind != "display" && skind != "application" {
+                issue(mut out, "sources.$name.mouse_zoom", "only display and application sources zoom to the mouse, and \"$name\" is a $skind source; remove mouse_zoom")
+            } else {
+                let amount = get(zoom, "amount")
+                if !amount.is_null() && ((amount.as_f64() ?? 0.0) < 1.1 || (amount.as_f64() ?? 0.0) > 10.0) {
+                    issue(mut out, "sources.$name.mouse_zoom.amount", "expected 1.1 to 10")
+                }
+            }
         }
         if text(source, "kind", "") == "text" {
             let name = text(source, "id", "")
@@ -663,6 +1136,7 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bo
             if it.opacity < 0.0 || it.opacity > 1.0 { issue(mut out, "$path.opacity", "expected 0..1") }
         }
     }
+    validate_scene_filters(mut out, s)
     validate_mask_refs(mut out, s)
     let raw_scenes = items(get(s.raw, "scenes"))
     let before_scenes = items(get(before.raw, "scenes"))
@@ -693,6 +1167,8 @@ priv fn validate_setup(s: Setup, before: Setup, edit: bool, check_all_scenes: bo
     if (try cover_media(s)) is .Err(e) { issue(mut out, "cover.scene", e.message) }
     if !s.active_scene.is_empty() && !scenes.contains(s.active_scene) { issue(mut out, "active_scene", "unknown scene") }
     if !s.preview_scene.is_empty() && !scenes.contains(s.preview_scene) { issue(mut out, "preview_scene", "unknown scene") }
+    let discard_warns: Vec<Problem> = []
+    collect_unsupported(mut out, mut discard_warns, s, before, reject_new_soft, allow_existing, false)
     out
 }
 
@@ -1049,4 +1525,145 @@ test "check_scene_graph detects cycles and caps nesting at 8 in linear time" {
         object([("id", string("b")), ("items", array([object([("scene", string("a"))])]))]),
     ]
     assert check_scene_graph(cyc) is .Some((_, msg3)) && msg3.contains("cycle")
+}
+
+test "unsupported settings follow separate error/warning lists and preserve Stream Starter and saved edits" {
+    let clean = parse_setup(r#"{"version":1,"name":"Clean","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color"},{"id":"cam","kind":"camera"},{"id":"screen","kind":"display"},{"id":"chat","kind":"chat"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}]}"#)?
+    assert validate(clean).is_empty() && validate_warnings(clean).is_empty()
+
+    // S1: Stream Starter style setup with scale_filter="area", plus history_frames, temporal, item filters, shader transitions:
+    // always warnings (never errors on validate, validate_edit, scene duplication, or start); scale_filter omitted from take_warnings.
+    let starter = parse_setup(r#"{"version":1,"name":"Stream Starter","canvas":{"width":1920,"height":1080,"fps":60},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"screen","kind":"display","history_frames":30},{"id":"camera","kind":"camera"},{"id":"chat","kind":"chat"},{"id":"logo","kind":"color"}],"scenes":[{"id":"live","transition":{"kind":"shader","file":"/tmp/t.wgsl","duration_ms":300},"items":[{"source":"screen","scale_filter":"area"},{"source":"camera","scale_filter":"area","temporal":{"delay_ms":200}},{"source":"chat","scale_filter":"area"},{"source":"logo"}]}]}"#)?
+    assert validate(starter).is_empty()
+    assert validate_edit(clean, starter).is_empty()
+    let sw = validate_warnings(starter)
+    assert sw.any { p => p.path == "scenes.live.items.screen.scale_filter" && p.severity == "warning" }
+    assert sw.any { p => p.path == "sources.screen.history_frames" && p.severity == "warning" }
+    assert sw.any { p => p.path == "scenes.live.items.camera.temporal" && p.severity == "warning" }
+    assert sw.any { p => p.path == "scenes.live.transition.kind" && p.severity == "warning" }
+    let tw = take_warnings(starter)
+    assert !(tw.any { p => p.path.contains("scale_filter") })
+    assert tw.any { p => p.path == "sources.screen.history_frames" }
+    assert tw.any { p => p.path == "scenes.live.transition.kind" }
+
+    // S1: Duplicating the live scene under a new id succeeds cleanly.
+    let dup_scene = from_setup(setup_patch(starter.raw, parse_json(r#"{"scenes":[{"id":"live-copy","transition":{"kind":"shader","file":"/tmp/t.wgsl","duration_ms":300},"items":[{"source":"screen","scale_filter":"area"},{"source":"camera","scale_filter":"area"},{"source":"chat","scale_filter":"area"}]}]}"#)?))?
+    assert validate(dup_scene).is_empty() && validate_edit(starter, dup_scene).is_empty()
+
+    // S2: Restacking items, removing an item below an area item, disabling a saved shader filter,
+    // and changing a saved shader transition's duration all succeed without error.
+    let restacked = from_setup(setup_patch(starter.raw, parse_json(r#"{"scenes":[{"id":"live","items":[{"source":"logo"},{"source":"screen","scale_filter":"area"},{"source":"camera","scale_filter":"area","temporal":{"delay_ms":200}},{"source":"chat","scale_filter":"area"}]}]}"#)?))?
+    assert validate_edit(starter, restacked).is_empty()
+    assert new_warnings(starter, restacked).is_empty()
+
+    let with_sh = from_setup(setup_patch(clean.raw, parse_json(r#"{"sources":[{"id":"bg","filters":[{"kind":"shader","file":"/tmp/a.wgsl"}]}],"transition":{"kind":"shader","file":"/tmp/t.wgsl","duration_ms":300}}"#)?))?
+    // Newly adding enabled shader filter in an edit is refused; full setup (import/copy) warns instead.
+    assert validate(with_sh).is_empty()
+    assert validate_warnings(with_sh).any { p => p.path == "sources.bg.filters[0].kind" && p.message.contains("shader") }
+    assert validate_edit(clean, with_sh).any { p => p.path == "sources.bg.filters[0].kind" && p.severity == "error" && p.message.contains("shader") }
+    // Turning the saved shader filter off and changing shader transition duration both succeed!
+    let turned_off = from_setup(setup_patch(with_sh.raw, parse_json(r#"{"sources":[{"id":"bg","filters":[{"kind":"shader","file":"/tmp/a.wgsl","enabled":false}]}],"transition":{"kind":"shader","file":"/tmp/t.wgsl","duration_ms":600}}"#)?))?
+    assert validate_edit(with_sh, turned_off).is_empty()
+    // Adding a disabled shader filter also warns rather than failing.
+    let added_off = from_setup(setup_patch(clean.raw, parse_json(r#"{"sources":[{"id":"bg","filters":[{"kind":"shader","file":"/tmp/a.wgsl","enabled":false}]}]}"#)?))?
+    assert validate_edit(clean, added_off).is_empty()
+    assert validate_warnings(added_off).any { p => p.path == "sources.bg.filters[0].kind" }
+
+    // Newly adding rtmp source in an edit is refused; standalone/import/saved warns.
+    let with_rtmp = from_setup(setup_patch(clean.raw, parse_json(r#"{"sources":[{"id":"in1","kind":"rtmp"}]}"#)?))?
+    assert validate(with_rtmp).is_empty()
+    assert validate_warnings(with_rtmp).any { p => p.path == "sources.in1.kind" && p.message.contains("rtmp") }
+    assert validate_edit(clean, with_rtmp).any { p => p.path == "sources.in1.kind" && p.severity == "error" }
+    assert validate_edit(with_rtmp, with_rtmp).is_empty()
+
+    // Invalid item show_transition kind is refused on new edits, warned when pre-existing.
+    let bad_show = from_setup(setup_patch(clean.raw, parse_json(r#"{"scenes":[{"id":"main","items":[{"source":"bg","show_transition":{"kind":"wipe"}}]}]}"#)?))?
+    assert validate(bad_show).any { p => p.path == "scenes.main.items.bg.show_transition.kind" }
+    assert validate_edit(clean, bad_show).any { p => p.path == "scenes.main.items.bg.show_transition.kind" }
+    assert validate_edit(bad_show, bad_show).is_empty()
+
+    // S3: 135 warnings (45 scenes x 3 area items) must NEVER hide a later unsafe cover.scene or scene cycle!
+    let flood_scenes: Vec<std.json.Value> = []
+    for k in 0u64..45 {
+        flood_scenes.push(object([
+            ("id", string("s$k")),
+            ("items", array([
+                object([("source", string("screen")), ("scale_filter", string("area"))]),
+                object([("source", string("cam")), ("scale_filter", string("area"))]),
+                object([("source", string("chat")), ("scale_filter", string("area"))]),
+            ])),
+        ]))
+    }
+    flood_scenes.push(object([("id", string("unsafe_cov")), ("items", array([object([("source", string("cam"))])]))]))
+    flood_scenes.push(object([("id", string("cyc_a")), ("items", array([object([("scene", string("cyc_b"))])]))]))
+    flood_scenes.push(object([("id", string("cyc_b")), ("items", array([object([("scene", string("cyc_a"))])]))]))
+    let flood_doc = setup_patch(clean.raw, object([
+        ("scenes", array(flood_scenes)),
+        ("cover", object([("scene", string("unsafe_cov"))])),
+    ]))
+    let flood = from_setup(flood_doc)?
+    let flood_warns = validate_warnings(flood)
+    let flood_errs = validate(flood)
+    assert flood_warns.len() == 128
+    assert flood_errs.any { p => p.path == "cover.scene" && p.severity == "error" }
+    assert flood_errs.any { p => p.message.contains("cyclic") && p.severity == "error" }
+}
+
+test "scene field names are reserved for new extra canvases while saved setups still load" {
+    let clean = parse_setup(r#"{"version":1,"name":"Clean","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}]}"#)?
+    for name in ["canvases", "items", "layout", "style", "filters", "transition", "animations", "id", "name"] {
+        assert is_reserved_canvas_id(name)
+        let with_res = from_setup(setup_patch(clean.raw, parse_json("{\"canvases\":[{\"id\":\"$name\",\"width\":320,\"height\":180,\"fps\":30}]}")?))?
+        assert validate(with_res).any { p => p.path == "canvases.$name.id" && p.severity == "error" && p.message.contains(name) }
+        assert validate_edit(clean, with_res).any { p => p.path == "canvases.$name.id" && p.severity == "error" && p.message.contains(name) }
+        // Saved setup containing a legacy reserved canvas id has 0 errors in validate_edit and warns in validate_warnings.
+        assert validate_edit(with_res, with_res).is_empty()
+        assert validate_warnings(with_res).any { p => p.path == "canvases.$name.id" && p.severity == "warning" }
+    }
+    let ok = from_setup(setup_patch(clean.raw, parse_json(r#"{"canvases":[{"id":"shorts","width":180,"height":320,"fps":30}]}"#)?))?
+    assert validate(ok).is_empty() && validate_warnings(ok).is_empty()
+}
+
+test "scene filters reject source-only operators and duplicate keys while accepting canvas-preserving filters" {
+    let hdr = r#"{"version":1,"name":"sf","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color"}],"scenes":[{"id":"main","items":[{"source":"bg"}],"filters":"#
+    let ok_f = r#"[{"kind":"color_correction","brightness":0.1},{"kind":"shape_mask","shape":"circle"},{"kind":"scroll","horizontal_speed":10},{"kind":"sharpen","sharpness":0.2}]"#
+    let ok = parse_setup("${hdr}${ok_f}}]}")?
+    assert validate(ok).is_empty() && validate_warnings(ok).is_empty()
+    for bad_f in [
+        r#"[{"kind":"crop_pad","left":10}]"#,
+        r#"[{"kind":"scaling","width":160,"height":90}]"#,
+        r#"[{"kind":"scroll","width":100}]"#,
+        r#"[{"kind":"source_mask","mask_source":"bg"}]"#,
+        r#"[{"kind":"sharpen"},{"kind":"sharpen"}]"#,
+    ] {
+        let s = parse_setup("${hdr}${bad_f}}]}")?
+        assert !validate(s).is_empty()
+    }
+    assert timestamp(1704067200010).ends_with(".010Z") && timestamp(1704067200000).ends_with("00Z")
+    // Non-object filter entry and > MAX_FILTERS_PER_CHAIN are rejected (on scenes and sources).
+    let non_obj = parse_setup("${hdr}[42]}]}")?
+    assert !validate(non_obj).is_empty()
+    let many = "["
+    for k in 0u64..(MAX_FILTERS_PER_CHAIN + 1) {
+        if k > 0 { many.push(",") }
+        many.push("{\"kind\":\"sharpen\",\"id\":\"s$k\"}")
+    }
+    many.push("]")
+    assert !validate(parse_setup("${hdr}${many}}]}")?).is_empty()
+    let src_hdr = r#"{"version":1,"name":"sf","canvas":{"width":320,"height":180,"fps":30},"recording":{"folder":"out","program":{"encoder":{"codec":"h264"}}},"sources":[{"id":"bg","kind":"color","filters":"#
+    let src_tail = r#"}],"scenes":[{"id":"main","items":[{"source":"bg"}]}]}"#
+    assert !validate(parse_setup("${src_hdr}${many}${src_tail}")?).is_empty()
+
+    // Cover mask_scene accepts nested scenes, inline text, and CSS children; still rejects hidden/non-picture.
+    for (mask_items, expect_ok) in [
+        (r#"[{"scene":"leaf"}]"#, true),
+        (r#"[{"id":"t","content":{"kind":"text","text":"M"}}]"#, true),
+        (r#"[{"id":"g","layout":{"display":"flex"},"children":[{"source":"bg"}]}]"#, true),
+        (r#"[{"id":"g","visible":false,"children":[{"source":"bg"}]}]"#, false),
+        (r#"[{"scene":"empty"}]"#, false),
+    ] {
+        let doc = "{\"sources\":[{\"id\":\"bg\",\"kind\":\"color\"},{\"id\":\"art\",\"kind\":\"color\",\"filters\":[{\"kind\":\"source_mask\",\"mask_scene\":\"ms\"}]}],\"scenes\":[{\"id\":\"safe\",\"items\":[{\"source\":\"art\"}]},{\"id\":\"leaf\",\"items\":[{\"source\":\"bg\"}]},{\"id\":\"empty\",\"items\":[]},{\"id\":\"ms\",\"items\":${mask_items}}],\"cover\":{\"scene\":\"safe\"}}"
+        let res = try cover_media(parse_setup(doc)?)
+        assert res.is_ok() == expect_ok
+    }
 }

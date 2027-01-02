@@ -513,7 +513,7 @@ static int prepare_filters(Engine *e, const CanvasPool *pool) {
     return 0;
 }
 
-static int draw(Engine *e, Constants *u, Views *input, Views *base, Views *target, unsigned ps, unsigned blend) {
+static int draw(Engine *e, Constants *u, Views *input, Views *base, Views *combine_base, Views *target, unsigned ps, unsigned blend) {
     ID3D11DeviceContext *c = e->context;
     D3D11_MAPPED_SUBRESOURCE mapped;
     if (FAILED(ID3D11DeviceContext_Map(c, (ID3D11Resource *)e->constants, 0,
@@ -530,11 +530,15 @@ static int draw(Engine *e, Constants *u, Views *input, Views *base, Views *targe
                                                                 : D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_VSSetShader(c, ps == PS_LAYER ? e->layer : e->full, NULL, 0);
     ID3D11DeviceContext_PSSetShader(c, e->ps[ps], NULL, 0);
-    ID3D11ShaderResourceView *textures[3] = {input->srv[0], input->srv[1], base ? base->srv[0] : NULL};
-    ID3D11DeviceContext_PSSetShaderResources(c, 0, 3, textures);
+    ID3D11ShaderResourceView *textures[4] = {
+        input->srv[0], input->srv[1],
+        base ? base->srv[0] : NULL,
+        combine_base ? combine_base->srv[0] : NULL
+    };
+    ID3D11DeviceContext_PSSetShaderResources(c, 0, 4, textures);
     ID3D11DeviceContext_Draw(c, ps == PS_LAYER ? 4 : 3, 0);
-    ID3D11ShaderResourceView *empty[3] = {0};
-    ID3D11DeviceContext_PSSetShaderResources(c, 0, 3, empty);
+    ID3D11ShaderResourceView *empty[4] = {0};
+    ID3D11DeviceContext_PSSetShaderResources(c, 0, 4, empty);
     ID3D11DeviceContext_OMSetRenderTargets(c, 0, NULL, NULL);
     ++e->stats.draws;
     ++e->stats.last_draws;
@@ -592,14 +596,15 @@ static int composite(Engine *e, const Plan *p, Views *canvas, const Layer *layer
                 op.range = l->mask_range;
                 const float clear[4] = {0};
                 ID3D11DeviceContext_ClearRenderTargetView(e->context, target->rtv[0], clear);
-                int rc = draw(e, &op, &masks[i], NULL, target, PS_LAYER, 0);
+                int rc = draw(e, &op, &masks[i], NULL, NULL, target, PS_LAYER, 0);
                 if (rc) return rc;
                 ++next;
                 continue;
             }
             BOOL decode = next == first;
-            Views *base = decode ? NULL : &e->filters[p->base];
-            if (input == target || base == target || (base && !base->srv[0])) return INVALID;
+            Views *real_base = decode ? NULL : &e->filters[p->base];
+            Views *base = real_base;
+            if (input == target || real_base == target || (real_base && !real_base->srv[0])) return INVALID;
             Constants op = u;
             op.dst[0] = op.dst[1] = 0;
             op.dst[2] = op.canvas[0] = (float)p->width;
@@ -607,7 +612,7 @@ static int composite(Engine *e, const Plan *p, Views *canvas, const Layer *layer
             op.crop[0] = op.crop[1] = 0;
             op.crop[2] = op.crop[3] = op.opacity = 1;
             op.radius = op.rotation = 0;
-            op.fx.flags = decode ? (u.fx.flags & 64u) : 4096u;
+            op.fx.flags = decode ? (u.fx.flags & (64u | 8192u)) : 4096u;
             if (!decode) memcpy(op.fx.stage, p->op, sizeof(p->op));
             const float clear[4] = {0};
             if (!decode && p->op[0][0] == 13.0f) {
@@ -616,7 +621,7 @@ static int composite(Engine *e, const Plan *p, Views *canvas, const Layer *layer
                     Views *wtex = &e->delays[p->delay_write - 1];
                     if (!wtex->rtv[0] || p->width > wtex->width || p->height > wtex->height) return INVALID;
                     ID3D11DeviceContext_ClearRenderTargetView(e->context, wtex->rtv[0], clear);
-                    int rc = draw(e, &op, input, NULL, wtex, PS_LAYER, 0);
+                    int rc = draw(e, &op, input, NULL, NULL, wtex, PS_LAYER, 0);
                     if (rc) return rc;
                 }
                 Views *rtex = input;
@@ -626,7 +631,7 @@ static int composite(Engine *e, const Plan *p, Views *canvas, const Layer *layer
                     if (!rtex->srv[0] || p->width > rtex->width || p->height > rtex->height) return INVALID;
                 }
                 ID3D11DeviceContext_ClearRenderTargetView(e->context, target->rtv[0], clear);
-                int rc = draw(e, &op, rtex, NULL, target, PS_LAYER, 0);
+                int rc = draw(e, &op, rtex, NULL, NULL, target, PS_LAYER, 0);
                 if (rc) return rc;
                 input = target;
                 ++next;
@@ -638,13 +643,13 @@ static int composite(Engine *e, const Plan *p, Views *canvas, const Layer *layer
                 if (!base->srv[0]) return INVALID;
             }
             ID3D11DeviceContext_ClearRenderTargetView(e->context, target->rtv[0], clear);
-            int rc = draw(e, &op, input, base, target, PS_LAYER, 0);
+            int rc = draw(e, &op, input, base, real_base, target, PS_LAYER, 0);
             if (rc) return rc;
             input = target;
             ++next;
         }
         if (((u.fx.flags & 1024u) != 0) != (next != first)) return INVALID;
-        int rc = draw(e, &u, input, NULL, canvas, PS_LAYER, l->blend);
+        int rc = draw(e, &u, input, NULL, NULL, canvas, PS_LAYER, l->blend);
         if (rc) return rc;
     }
     return 0;
@@ -676,18 +681,18 @@ static int outputs(Engine *e, Views *canvas, const Output *specs, size_t count, 
                 scaled->filter != o->filter || scaled->transfer != o->transfer) {
                 rc = scratch(e, image, o->width, o->height, canvas->format);
                 if (rc) return rc;
-                rc = draw(e, &u, canvas, NULL, image, PS_SCALE, 0);
+                rc = draw(e, &u, canvas, NULL, NULL, image, PS_SCALE, 0);
                 if (rc) return rc;
                 scaled = o;
                 ++e->stats.scale_passes;
             }
         }
         if (planar(o->format)) {
-            rc = draw(e, &u, image, NULL, &targets[i], PS_Y, 0);
-            if (!rc) rc = draw(e, &u, image, NULL, &targets[i], PS_UV, 0);
+            rc = draw(e, &u, image, NULL, NULL, &targets[i], PS_Y, 0);
+            if (!rc) rc = draw(e, &u, image, NULL, NULL, &targets[i], PS_UV, 0);
             if (targets[i].split) ++e->stats.split_outputs;
             else ++e->stats.native_planar_outputs;
-        } else rc = draw(e, &u, image, NULL, &targets[i], PS_RGB, 0);
+        } else rc = draw(e, &u, image, NULL, NULL, &targets[i], PS_RGB, 0);
         if (rc) return rc;
     }
     return 0;

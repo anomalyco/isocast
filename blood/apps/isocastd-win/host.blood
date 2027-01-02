@@ -42,8 +42,11 @@ priv shareable extern service Native {
     fn finish() = "iso_finish"
     fn media_budget(pixels: u64) -> bool = "iso_media_budget"
     fn delay(ms: u32) = "iso_delay"
+    fn opus(samples: [f32], mut data: [u8]) -> u32 = "iso_opus"
+    fn opus_close() = "iso_opus_close"
     fn save_png(path: [u8], data: [u8]) -> bool = "iso_save_png"
     fn png(pixels: [u8], w: u32, h: u32, jpeg: bool, mut output: [u8]) -> u64 = "iso_png"
+    fn jpeg(pixels: [u8], w: u32, h: u32, quality: f64, mut output: [u8]) -> u64 = "iso_jpeg"
     fn publish(source: [u8], dest: [u8]) -> bool = "iso_publish"
     fn inode(path: [u8]) -> u64 = "iso_inode"
     fn timer() -> i32 = "iso_timer"
@@ -64,7 +67,9 @@ priv shareable extern service Native {
     fn vst_init() = "iso_vst_init"
     fn vst_env(which: u32, mut out: [u8]) -> i64 = "iso_vst_env"
     fn vst_cache_get(mut out: [u8]) -> u64 = "iso_vst_cache_get"
-    fn vst_cache_set(data: [u8]) = "iso_vst_cache_set"
+    fn vst_cache_set(data: [u8]) -> bool = "iso_vst_cache_set"
+    fn vst_scan_cancel(cancel: bool) = "iso_vst_scan_cancel"
+    fn vst_scan_cancelled() -> bool = "iso_vst_scan_cancelled"
     fn vst_exe_trusted(path: [u8]) -> bool = "iso_vst_exe_trusted"
     fn vst_resolve(path: [u8], mut out: [u8]) -> u64 = "iso_vst_resolve"
     fn vst3_pipe_endpoints(hosting: bool, mut ctrl: [u8], mut audio: [u8], mut clen: u64, mut alen: u64) -> bool = "iso_vst3_pipe_endpoints"
@@ -86,6 +91,9 @@ priv shareable extern service Native {
     fn vst3_ctl_close_all() = "iso_vst3_ctl_close_all"
     fn vst3_ctl_test_pair(mut peer: i32) -> i32 = "iso_vst3_ctl_test_pair"
     fn vst3_audio_step(id: u32, bus: u32, epoch: u64, at: u64, cfg: [u8], mut block: [f32], side: [f32]) -> i32 = "iso_vst3_audio_step"
+    fn vst3_audio_retire(id: u32, bus: u32) = "iso_vst3_audio_retire"
+    fn vst3_audio_latched(id: u32, bus: u32) -> bool = "iso_vst3_audio_latched"
+    fn vst3_audio_demand(bus: u32, mask: u32) = "iso_vst3_audio_demand"
     fn vst3_audio_close(bus: u32) = "iso_vst3_audio_close"
     fn vst3_audio_wait() = "iso_vst3_audio_wait"
 }
@@ -123,13 +131,18 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
             vst3_reconcile_hosts(params)
             return ""
         }
+        if method == "vst3_list_cancel" {
+            Native.vst_scan_cancel(true)
+            return ""
+        }
         if method.starts_with("vst3_") {
             return vst3_rpc_call(method, params).encode()
         }
         if method == "os_close" {
             Native.vst3_audio_wait()
             Native.vst3_ctl_close_all()
-            Native.vst_cache_set([])
+            let _ = Native.vst_cache_set([])
+            Native.vst_scan_cancel(false)
             let empty = [0u8; 8]
             let _ = Native.hotkeys_rpc("hotkeys_shutdown", "{}", mut empty)
             return ""
@@ -211,9 +224,8 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
     fn ring_receive() { Native.ring_receive() }
     // Scripted display injection is separate from live DXGI capture.
     fn screen_bind(_token: u64, _config: [u8], mut _width: u32, mut _height: u32) -> bool { false }
-    // No Opus encoder for viewer audio.
-    fn opus(_samples: [f32], mut _data: [u8]) -> u32 { 0 }
-    fn opus_close() { () }
+    fn opus(samples: [f32], mut data: [u8]) -> u32 { Native.opus(samples, mut data) }
+    fn opus_close() { Native.opus_close() }
     // Wasm filters require a sandboxed guest process.
     fn filter_open(_i: u32, _data: [u8], _params: [u8]) -> bool { false }
     fn filter_guest() -> u8 { 1 }
@@ -221,6 +233,9 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
     fn vst_pcm(id: u32, bus: u32, epoch: u64, at: u64, config: [u8], mut block: [f32], side: [f32]) -> bool {
         vst3_pcm(id, bus, epoch, at, config, mut block, side)
     }
+    fn vst_retire(id: u32, bus: u32) { Native.vst3_audio_retire(id, bus) }
+    fn vst_latched(id: u32, bus: u32) -> bool { Native.vst3_audio_latched(id, bus) }
+    fn vst_demand(bus: u32, mask: u32) { Native.vst3_audio_demand(bus, mask) }
     fn vst_close(bus: u32) { Native.vst3_audio_close(bus) }
     fn filters_close() { Native.vst3_audio_close(VST3_BUSES) }
     // No isolated plugin launcher; never copy or execute a guest.
@@ -271,6 +286,15 @@ priv layer Live: isocastd_core.Host needs { Native, std.sys.Fs, frame.dxgi.Sys, 
         let cap = if jpeg { output.len()/4*3 } else { std.num.min(output.len(), pixels.len()+h.to_u64()*6+128) }
         let raw = Vec.zeroed_u8(cap)
         let n = Native.png(pixels, w, h, jpeg, mut raw)
+        if n == 0 || std.enc.base64_encoded_len(n, .Standard) > output.len() { return 0 }
+        let text = std.enc.base64_str(raw[0..n], .Standard)
+        let _ = std.slice.copy_bytes(mut output, text)
+        text.len()
+    }
+    fn jpeg(pixels: [u8], w: u32, h: u32, quality: f32, mut output: [u8]) -> u64 {
+        let cap = output.len()/4*3
+        let raw = Vec.zeroed_u8(cap)
+        let n = Native.jpeg(pixels, w, h, quality.to_f64(), mut raw)
         if n == 0 || std.enc.base64_encoded_len(n, .Standard) > output.len() { return 0 }
         let text = std.enc.base64_str(raw[0..n], .Standard)
         let _ = std.slice.copy_bytes(mut output, text)
@@ -430,5 +454,41 @@ test "still pool stages, binds, drops and re-stages all 384 slots without id col
             }
             let _ = round
         }
+    }
+}
+
+test "Windows Opus encoder emits 20 ms packets, sanitizes NaN and resets on close" {
+    provide { Native } {
+        defer Native.opus_close()
+        let out = [0u8; 1276]
+        let packets = 0u32
+        let sample = 0u64
+        for block_idx in 0u64..16 {
+            let pcm = [0.0f32; 256]
+            for i in 0u64..128 {
+                let t = (sample + i).to_f64() * 6.283185307179586 * 440.0 / 48000.0
+                let v = (t.sin() * 0.25).to_f32()
+                pcm[i] = if block_idx == 8 && i == 0 { 0.0f32 / 0.0f32 } else { v }
+                pcm[128 + i] = v
+            }
+            sample += 128
+            let n = Native.opus(pcm, mut out)
+            // 960 frames gather on blocks 7 (1024 frames) and 14 (1920 frames).
+            if block_idx == 7 || block_idx == 14 {
+                assert n > 2 && n <= 1276
+                // Stereo bit (0x04) and single frame code (0x00) for 20 ms CELT/hybrid packet.
+                assert (out[0] & 0x07u8) == 0x04u8
+                packets += 1
+            } else {
+                assert n == 0
+            }
+        }
+        assert packets == 2
+        Native.opus_close()
+        // Short buffer and wrong block length are rejected cleanly.
+        let short_buf = [0u8; 64]
+        let pcm = [0.0f32; 256]
+        assert Native.opus(pcm, mut short_buf) == 0
+        assert Native.opus(pcm[0..128], mut out) == 0
     }
 }

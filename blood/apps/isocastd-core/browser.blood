@@ -5,7 +5,7 @@ namespace isocastd_core
 priv const WEB_CSS: str = "body { background-color: rgba(0, 0, 0, 0); margin: 0px auto; overflow: hidden; }"
 priv struct PageSpec {
     id: str, width: u32, height: u32, fps: u32, flags: u32, line: str, host: str = "",
-    unload: bool, refresh: bool, iso: bool, outside_roots: bool = false,
+    unload: bool, refresh: bool, iso: bool, outside_roots: bool = false, incarnation: u64 = 0,
 }
 priv struct WebPage {
     spec: PageSpec, slot: u32, pixels: Vec<u8>, token: frame.Token,
@@ -403,6 +403,7 @@ priv fn publish_setup(b: Bridge, s: Server) needs { std.sys.Fs, std.sys.Stdio } 
             std.sys.Stdio.eprintln("warning: ${redact.scrub(e.message)}; browser source skipped")
             continue
         } }
+        page.incarnation = mute_source_incarnation(s.mutes, page.id)
         update.pages.push(page)
     }
     b.setup.with { mut current => current = update.clone() }
@@ -425,7 +426,7 @@ priv fn prepare_external(mut x: External, setup: isocast.proto.Setup, cfg: Setti
         if (x.pages.find_index { page => page.slot == slot }) is .Some(j) {
             let old = x.pages[j].spec
             if old.id == spec.id && old.width == spec.width && old.height == spec.height && old.fps == spec.fps &&
-                old.flags == spec.flags && old.line == spec.line { x.pages[j].spec = spec; continue }
+                old.flags == spec.flags && old.line == spec.line && old.incarnation == spec.incarnation { x.pages[j].spec = spec; continue }
             retire_page(x.pages[j])
             let _ = x.pages.swap_remove(j) ?? fail fault("browser: missing page slot")
         }
@@ -457,12 +458,14 @@ priv fn web_scene(setup: isocast.proto.Setup, i: u64, id: str, depth: u32) -> bo
         }
     }
     if depth == 0 && !setup.canvases.is_empty() {
-        let scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
-        if i >= scenes.len() { return false }
+        let scenes = setup.raw.get_view("scenes") ?? return false
+        let sc = scenes.at_view(i) ?? return false
         for c in setup.canvases {
-            let layout = isocast.proto.get(scenes[i], c.id)
-            for item in isocast.proto.items(isocast.proto.get(layout, "items")) {
-                if isocast.proto.flag(item, "visible", true) && isocast.proto.text(item, "source", "") == id { return true }
+            if sc.get_view(c.id) is .Some(layout) && layout.get_view("items") is .Some(its) && its.is_array() {
+                for k in 0..its.len() {
+                    let item = its.at_view(k) ?? continue
+                    if isocast.proto.flag(item, "visible", true) && isocast.proto.text(item, "source", "") == id { return true }
+                }
             }
         }
     }
@@ -568,13 +571,13 @@ priv fn web_loss(mut s: Server, id: str, epoch: u64, from: i64, until: i64) {
     let at = isocast.control.media_tick(session, from).to_f64()/141120000.0
     let end = isocast.control.media_tick(session, until).to_f64()/141120000.0
     if end > at {
+        let stops_bytes = 0u64
+        let total_bytes = 0u64
         for i in 0..session.manifest.files.len() {
             let .Some(j) = (session.manifest.files[i].audio.find_index { track => track.source == id }) else { continue }
-            if session.manifest.files[i].audio_stops.len() >= 1024 { continue }
             let track = if session.manifest.files[i].kind == "iso" { j.to_u32() } else { 0u32 }
-            session.manifest.files[i].audio_stops.push(isocast.proto.AudioStop { source: id.clone(), track,
-                time_seconds: at, resumed_seconds: .Some(end), reason: "Browser audio gap" })
-            s.dirty = true
+            if isocast.proto.push_manifest_audio_stop_budgeted(mut session.manifest, i, isocast.proto.AudioStop { source: id.clone(), track,
+                time_seconds: at, resumed_seconds: .Some(end), reason: "Browser audio gap" }, mut stops_bytes, mut total_bytes) { s.dirty = true }
         }
     }
     s.ctl.session = .Some(session)

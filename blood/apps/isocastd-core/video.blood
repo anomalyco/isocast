@@ -10,7 +10,7 @@ priv const ISO_AUDIO: u64 = 1000
 priv const MAX_FILES: u64 = 18
 
 priv struct Router {
-    canvas_count: u64 = 0, hub: codec.hub.Hub, audio: Set<frame.Token>, disk: bool = false, live: bool = false,
+    canvas_count: u64 = 0, hub: codec.hub.Hub, audio: Set<frame.Token>, wire_audio: u64 = 0, disk: bool = false, live: bool = false,
     clean_from: i64 = 0, archive_from: i64 = 0, stream: u64 = 0, audio_shift: i64 = 0, program: bool = true, iso: bool = false, lost: u64 = 0, forced: u64 = 0,
 }
 
@@ -28,27 +28,36 @@ priv fn recycle(mut route: Router, token: frame.Token, network: bool)
 }
 
 priv fn returns(b: Bridge, mut route: Router) needs { Codecs } {
-    while b.sent.try_pop() is .Some(t) { recycle(mut route, t, true) }
+    while b.sent.try_pop() is .Some(t) {
+        if route.audio.contains(t) { route.wire_audio = route.wire_audio.saturating_sub(1) }
+        recycle(mut route, t, true)
+    }
     while b.written.try_pop() is .Some(t) { recycle(mut route, t, false) }
 }
 
-priv fn send_packet(b: Bridge, mut route: Router, sink: u64, p: frame.PacketDesc, audio: bool)
+priv fn send_packet(b: Bridge, mut route: Router, sink: u64, p: frame.PacketDesc, audio: bool, gen: u64)
     needs { Host, reactor.Reactor, Codecs } fails { Fault } {
     let track = if audio && sink >= ISO_AUDIO { 1+sink-ISO_AUDIO } else { 0u64 }
     let dest = if track == 0 { sink } else { PROGRAM }
     if dest >= WARM { let _ = route.hub.ack(sink, p.token); return }
     if !audio && sink == PROGRAM && !route.program { recycle(mut route, p.token, false); return }
     let base = if route.program { STREAM } else { EXTRA }
-    let item = Sample { track, slot: (p.track >> 3).to_u64(), token: p.token, len: p.len, pts: if audio && sink == STREAM { p.pts+route.audio_shift } else { p.pts }, epoch: p.epoch, key: p.kind is .Key,
+    let item = Sample { track, slot: if audio { gen } else { (p.track >> 3).to_u64() }, token: p.token, len: p.len, pts: if audio && sink == STREAM { p.pts+route.audio_shift } else { p.pts }, epoch: p.epoch, key: p.kind is .Key,
         config: p.kind is .Config, audio, archive: sink == ARCHIVE, monitor: dest >= MONITOR, portrait: dest == PORTRAIT, output: if dest >= MONITOR { dest-MONITOR } else { dest.saturating_sub(base) } }
     if audio { let _ = route.audio.insert(p.token) }
     if dest == STREAM || dest == ARCHIVE || dest == PORTRAIT || dest >= MONITOR {
         if sink >= MONITOR || item.config || (if audio { route.live } else if sink == PORTRAIT { (p.track & 4) != 0 } else { (p.track & 2) != 0 }) {
-            if b.wire.try_send(item).is_ok() {
+            let allow = if audio { route.wire_audio < WIRE_AUDIO_LIMIT } else { item.config || b.wire.len() < WIRE_VIDEO_LIMIT }
+            if allow && b.wire.try_send(item).is_ok() {
+                if audio { route.wire_audio += 1 }
                 reactor.Reactor.signal(b.wake) ?? ()
                 return
             }
             if !item.config && !audio { route.hub.drop_slow(sink) ?? () }
+            if audio && !item.config {
+                if dest == ARCHIVE { let _ = b.archive_audio_drops.fetch_add(1, .AcqRel) }
+                else if dest == STREAM { let _ = b.stream_audio_drops.fetch_add(1, .AcqRel) }
+            }
             route.lost += 1
         }
     } else if item.config || (if audio { route.disk } else { (p.track & 1) != 0 && (sink < EXTRA || route.iso) }) {
@@ -79,12 +88,15 @@ priv fn dispatch(b: Bridge, mut route: Router)
                         let item = Sample { slot: (packet.track >> 3).to_u64(), token: packet.token, len: packet.len,
                             pts: packet.pts, epoch: packet.epoch, key: packet.kind is .Key, config: packet.kind is .Config,
                             audio: false, portrait: true, output: if sink_id == PORTRAIT { 1u64 } else { 2+(sink_id-WARM)/2 } }
-                        if b.wire.try_send(item).is_ok() { reactor.Reactor.signal(b.wake) ?? (); continue }
+                        if (item.config || b.wire.len() < WIRE_VIDEO_LIMIT) && b.wire.try_send(item).is_ok() {
+                            reactor.Reactor.signal(b.wake) ?? ()
+                            continue
+                        }
                         if !item.config { route.hub.drop_slow(sink_id) ?? () }
                         route.lost += 1
                     }
                     let _ = route.hub.ack(sink_id, packet.token)
-                } else if (try send_packet(b, mut route, sink_id, packet, false)).is_err() { overflow = true }
+                } else if (try send_packet(b, mut route, sink_id, packet, false, 0)).is_err() { overflow = true }
             },
             .ReleasePacket { token } => Codecs.release_video_packet(token),
             .RequestKeyframe { session } => route.forced = session,
@@ -129,6 +141,7 @@ priv linear struct Encoder {
     pending: std.VecDeque<Picture> = std.VecDeque.new<Picture>(), destinations: u32 = 0,
     video: codec.VideoSession, config: codec.VideoConfig, session: u64, bank: u16, pool: frame.SlotPool,
     next_pts: i64 = 0, last_pts: i64 = -1, software: bool, iso: bool, retried: bool = false, inject: i32 = 0, restarted: i32 = 0, synthetic: bool = false,
+    quality_step_qp: i32 = 0, quality_warned: bool = false,
 }
 
 priv fn program_codec(name: str) -> codec.VideoCodec {
@@ -170,10 +183,16 @@ priv fn video_config(setup: isocast.proto.Setup, stream: bool, rate: mediatime.R
     let c = codec.VideoConfig.h264(r.width, r.height, rate)
     if stream {
         if stream_hevc(setup) { c.codec = .Hevc; c.profile = 0 }
-        c.width = st.width
-        c.height = st.height
-        c.control = if isocast.proto.get(setup.raw, "stream").is_object() { stream_control(st) }
-            else { .Vbr { target_kbps: st.video_bitrate_kbps.to_u32(), max_kbps: st.video_bitrate_kbps.to_u32() } }
+        if isocast.proto.get(setup.raw, "stream").is_object() {
+            c.width = st.width
+            c.height = st.height
+            c.control = stream_control(st)
+        } else {
+            let (rw, rh, rkbps) = replay_video_spec(setup)
+            c.width = rw
+            c.height = rh
+            c.control = .Vbr { target_kbps: rkbps, max_kbps: rkbps }
+        }
         c.keyint = st.keyint_sec * setup.canvas.fps
         c.latency = .UltraLow
     } else {
@@ -203,13 +222,16 @@ priv fn subscribe(mut router: Router, config: codec.VideoConfig, sink: u64) -> u
 }
 
 priv fn encoder(config: codec.VideoConfig, id: u64, iso: bool, software: bool) -> Encoder
-    needs { Host, Codecs, Surfaces } fails { Fault } {
+    needs { Host, codec.VideoEncoder, Codecs, Surfaces } fails { Fault } {
     let bank = (17000+id).to_u16()
     let pool = frame.SlotPool.new(bank, SURFACES) ?? fail fault("surface pool")
-    Surfaces.alloc_bank(bank, SURFACES.to_u16(), config.width, config.height, config.format, config.color) ?? fail fault("${Host.label(.Surface)} bank")
-    errdefer { Surfaces.free_bank(bank) ?? () }
     // Keep the encoder’s allowed delay below the number of leased inputs.
+    // Open before allocating so the bank matches the chosen backend.
     let video = Codecs.open_video(config, software, SURFACES.to_u32()) catch { e => fail fault("${Host.label(.Video)} open: $e") }
+    if (try Surfaces.alloc_bank(bank, SURFACES.to_u16(), config.width, config.height, config.format, config.color)).is_err() {
+        codec.VideoEncoder.close(move video)
+        fail fault("${Host.label(.Surface)} bank")
+    }
     Encoder { video, config: config.clone(), session: id, bank, pool, iso, software }
 }
 
@@ -257,8 +279,15 @@ priv fn submit(mut e: Encoder, token: frame.Token, pts: i64, duration: i64, epoc
     e.inject = 0
     if !synthetic {
         let result = try codec.VideoEncoder.submit(mut e.video, desc, codec.SubmitOptions { force_keyframe: force, track: e.destinations })
-        if result is .Ok(_) { return }
+        if result is .Ok(_) {
+            if !e.quality_warned {
+                let st = Codecs.last_status(e.video)
+                if st > 0x4f480000 && st <= 0x4f480033 { e.quality_step_qp = st - 0x4f480000 }
+            }
+            return
+        }
         code = Codecs.last_status(e.video)
+        if code > 0x4f480000 && code <= 0x4f480033 { code = 0 }
         if code == 0 && result is .Err(err) { fail fault("${Host.label(.Video)} submit: $err") }
     }
     // Retry a rejected input once, never an input already accepted by the encoder.
@@ -268,7 +297,7 @@ priv fn submit(mut e: Encoder, token: frame.Token, pts: i64, duration: i64, epoc
         fail fault("${Host.label(.Video)} submit: ${Host.label(.Status)} $code")
     }
     e.retried = true
-    let next = Codecs.open_video(e.config, e.software, SURFACES.to_u32()) ?? fail fault("${Host.label(.Video)} restart")
+    let next = Codecs.reopen_video(e.video, e.config, e.software, SURFACES.to_u32()) ?? fail fault("${Host.label(.Video)} restart")
     codec.VideoEncoder.close(std.mem.replace(mut e.video, move next))
     codec.VideoEncoder.submit(mut e.video, desc, codec.SubmitOptions { force_keyframe: true, track: e.destinations }) ?? fail fault("${Host.label(.Video)} retry")
     e.restarted = code
@@ -294,9 +323,145 @@ test "stream rate_control selects CBR or VBR without padding recordings or strea
     let disabled = isocast.proto.from_setup(isocast.proto.merge_patch(raw, isocast.proto.parse_json(r#"{"stream":{"enabled":false}}"#)?))?
     assert video_config(disabled, true, rate).control == codec.RateControl.Cbr { kbps: 6000 }
     let replay_only = isocast.proto.from_setup(isocast.proto.merge_patch(raw, isocast.proto.parse_json(r#"{"stream":null,"recording":{"replay":{"seconds":5}}}"#)?))?
-    assert video_config(replay_only, true, rate).control == codec.RateControl.Vbr { target_kbps: 6000, max_kbps: 6000 }
+    assert video_config(replay_only, true, rate).control == codec.RateControl.Vbr { target_kbps: 2765, max_kbps: 2765 }
+    let replay_custom = isocast.proto.from_setup(isocast.proto.merge_patch(raw, isocast.proto.parse_json(r#"{"stream":null,"recording":{"replay":{"seconds":5,"video_bitrate_kbps":14000}}}"#)?))?
+    assert video_config(replay_custom, true, rate).control == codec.RateControl.Vbr { target_kbps: 14000, max_kbps: 14000 }
     let cbr_rec = isocast.proto.from_setup(isocast.proto.merge_patch(raw, isocast.proto.parse_json(r#"{"recording":{"program":{"encoder":{"rate_control":"cbr","bitrate_kbps":6000}}}}"#)?))?
     let cbr_rec_cfg = video_config(cbr_rec, false, rate)
     assert cbr_rec_cfg.control == codec.RateControl.Vbr { target_kbps: 6000, max_kbps: 6000 }
     assert cbr_rec_cfg != cbr && cbr_rec_cfg == vbr
+}
+
+test "shared wire keeps FIFO A/V order, reserves audio headroom, and counts audio overflow" {
+    provide { Host.Disabled, Codecs.Disabled, reactor.Reactor.Sim(reactor.Faults {}) } {
+        let io = reactor.Reactor.open(reactor.Config {})?
+        defer reactor.Reactor.close(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let route = Router { hub: codec.hub.Hub.new(), audio: Set.new(), live: true }
+
+        // 1. Asymmetric 1 s backlog (30 fps video + 47 AAC/s, keyframe at t=1.0 s):
+        // draining the single shared FIFO latches the t=1.0 s audio right after the
+        // t=1.0 s keyframe, never older queued audio (~0.64 s).
+        let v_step = 4704000i64 // 1/30 s at 141,120,000 ticks/s
+        let a_step = 3010560i64 // 1024/48000 s
+        let ai = 0u32
+        for vi in 0u32..30 {
+            let vpts = vi.to_i64() * v_step
+            let vp = frame.PacketDesc { token: frame.Token.new(1, vi.to_u16(), 1), len: 100, pts: vpts, dts: vpts,
+                duration: v_step, epoch: 1, kind: if vi == 29 { .Key } else { .Inter }, track: 2 }
+            send_packet(b, mut route, STREAM, vp, false, 0)?
+            while ai.to_i64() * a_step <= vpts + v_step {
+                let apts = ai.to_i64() * a_step
+                let ap = frame.PacketDesc { token: frame.Token.new(2, ai.to_u16(), 1), len: 256, pts: apts, dts: apts,
+                    duration: a_step, epoch: 1, kind: .Key, track: 0 }
+                send_packet(b, mut route, STREAM, ap, true, 1)?
+                ai += 1
+            }
+        }
+        assert ai == 47 && b.wire.len() == 77 && route.wire_audio == 47
+        let first_key: Option<i64> = .None
+        let first_aud: Option<i64> = .None
+        while b.wire.try_recv() is .Ok(item) {
+            assert b.sent.try_push(item.token)
+            if first_key.is_none() {
+                if !item.audio && item.key { first_key = .Some(item.pts) }
+            } else if first_aud.is_none() && item.audio {
+                first_aud = .Some(item.pts)
+            }
+        }
+        returns(b, mut route)
+        assert route.wire_audio == 0 && route.audio.is_empty()
+        assert first_key == .Some(29 * v_step)
+        let .Some(aud_pts) = first_aud else { assert false; return }
+        assert aud_pts >= 29 * v_step && aud_pts <= 30 * v_step
+
+        // 2. Video-heavier backlog (60 fps + monitor > audio rate): audio produced
+        // after the keyframe is never consumed before the keyframe.
+        for vi in 0u32..40 {
+            let vpts = vi.to_i64() * 2352000
+            let vp = frame.PacketDesc { token: frame.Token.new(1, vi.to_u16(), 2), len: 100, pts: vpts, dts: vpts,
+                duration: 2352000, epoch: 1, kind: if vi == 39 { .Key } else { .Inter }, track: 2 }
+            send_packet(b, mut route, STREAM, vp, false, 0)?
+            let mp = frame.PacketDesc { token: frame.Token.new(3, vi.to_u16(), 2), len: 50, pts: vpts, dts: vpts,
+                duration: 2352000, epoch: 1, kind: .Inter, track: 0 }
+            send_packet(b, mut route, MONITOR, mp, false, 0)?
+            if vi % 2 == 1 {
+                let ap = frame.PacketDesc { token: frame.Token.new(2, vi.to_u16(), 2), len: 256, pts: vpts, dts: vpts,
+                    duration: a_step, epoch: 1, kind: .Key, track: 0 }
+                send_packet(b, mut route, STREAM, ap, true, 1)?
+            }
+        }
+        let k2: Option<i64> = .None
+        let a2: Option<i64> = .None
+        while b.wire.try_recv() is .Ok(item) {
+            assert b.sent.try_push(item.token)
+            if item.monitor { continue }
+            if k2.is_none() {
+                if !item.audio && item.key { k2 = .Some(item.pts) }
+            } else if a2.is_none() && item.audio {
+                a2 = .Some(item.pts)
+            }
+        }
+        returns(b, mut route)
+        assert k2 == .Some(39 * 2352000) && a2 == .Some(39 * 2352000) && route.wire_audio == 0
+
+        // 3. Video sheds at WIRE_VIDEO_LIMIT while stream/archive audio still queues
+        // up to WIRE_AUDIO_LIMIT in the same FIFO; overflow counts exact dropouts
+        // without leaking leases or skewing route.wire_audio.
+        for i in 0u64..WIRE_VIDEO_LIMIT + 4 {
+            let vp = frame.PacketDesc { token: frame.Token.new(1, i.to_u16(), 3), len: 10, pts: i.to_i64(), dts: i.to_i64(),
+                duration: 1, epoch: 1, kind: .Inter, track: 2 }
+            send_packet(b, mut route, STREAM, vp, false, 0)?
+        }
+        assert b.wire.len() == WIRE_VIDEO_LIMIT && route.lost == 4
+        for i in 0u64..WIRE_AUDIO_LIMIT {
+            let p = frame.PacketDesc { token: frame.Token.new(2, i.to_u16(), 3), len: 256, pts: i.to_i64() * a_step, dts: i.to_i64() * a_step,
+                duration: a_step, epoch: 1, kind: .Key, track: 0 }
+            send_packet(b, mut route, if i % 2 == 0 { STREAM } else { ARCHIVE }, p, true, 7)?
+        }
+        assert b.wire.len() == WIRE_CAP && route.wire_audio == WIRE_AUDIO_LIMIT
+        assert b.stream_audio_drops.load(.Acquire) == 0 && b.archive_audio_drops.load(.Acquire) == 0
+
+        let over_s = frame.PacketDesc { token: frame.Token.new(2, 200, 3), len: 256, pts: 96 * a_step, dts: 96 * a_step,
+            duration: a_step, epoch: 1, kind: .Key, track: 0 }
+        let over_a = frame.PacketDesc { token: frame.Token.new(2, 201, 3), len: 256, pts: 97 * a_step, dts: 97 * a_step,
+            duration: a_step, epoch: 1, kind: .Key, track: 0 }
+        send_packet(b, mut route, STREAM, over_s, true, 7)?
+        send_packet(b, mut route, ARCHIVE, over_a, true, 7)?
+        assert b.stream_audio_drops.load(.Acquire) == 1 && b.archive_audio_drops.load(.Acquire) == 1
+        assert route.wire_audio == WIRE_AUDIO_LIMIT && route.audio.len() == WIRE_AUDIO_LIMIT
+
+        // 4. After draining below WIRE_VIDEO_LIMIT, a fresh post-shed keyframe lands
+        // strictly after all audio queued during the shed, pairing with fresh audio.
+        for _ in 0u64..WIRE_VIDEO_LIMIT + 1 {
+            let .Ok(item) = b.wire.try_recv() else { assert false; return }
+            assert b.sent.try_push(item.token)
+        }
+        returns(b, mut route)
+        assert b.wire.len() == WIRE_AUDIO_LIMIT - 1 && route.wire_audio == WIRE_AUDIO_LIMIT - 1
+        let fresh_key = frame.PacketDesc { token: frame.Token.new(1, 500, 3), len: 10, pts: 999999999, dts: 999999999,
+            duration: v_step, epoch: 1, kind: .Key, track: 2 }
+        let fresh_aud = frame.PacketDesc { token: frame.Token.new(2, 500, 3), len: 256, pts: 999999999, dts: 999999999,
+            duration: a_step, epoch: 1, kind: .Key, track: 0 }
+        send_packet(b, mut route, STREAM, fresh_key, false, 0)?
+        send_packet(b, mut route, STREAM, fresh_aud, true, 7)?
+        let k3: Option<i64> = .None
+        let a3: Option<i64> = .None
+        let a3_gen = 0u64
+        while b.wire.try_recv() is .Ok(item) {
+            assert b.sent.try_push(item.token)
+            if k3.is_none() {
+                if !item.audio && item.key { k3 = .Some(item.pts) }
+            } else if a3.is_none() && item.audio {
+                a3 = .Some(item.pts)
+                a3_gen = item.slot
+            }
+        }
+        returns(b, mut route)
+        assert k3 == .Some(999999999) && a3 == .Some(999999999) && a3_gen == 7
+        assert route.wire_audio == 0 && route.audio.is_empty()
+    }
 }

@@ -165,13 +165,129 @@ static NSString *resolve_python_program(void) {
     return nil;
 }
 
+#include <pwd.h>
+
+// Mark spawned plugin processes as responsible for themselves so macOS TCC
+// privacy checks evaluate the plugin rather than inheriting isocastd's grants.
+extern int responsibility_spawnattrs_setdisclaim(posix_spawnattr_t *attrs, int disclaim) __attribute__((weak_import));
+
+// Mach services a plugin may never look up (matching 0.0.19's DENIED_SERVICES
+// and DENIED_SERVICE_PREFIXES): TCC, WindowServer, ReplayKit/screen capture,
+// Launch Services, Apple Events, pasteboard, keychain, accounts, audio, camera,
+// location and contacts.
+static const char *const kDeniedServices[] = {
+    "com.apple.tccd",
+    "com.apple.tccd.system",
+    "com.apple.windowserver.active",
+    "com.apple.replayd",
+    "com.apple.coreservices.launchservicesd",
+    "com.apple.lsd.mapdb",
+    "com.apple.lsd.modifydb",
+    "com.apple.lsd.open",
+    "com.apple.lsd.openurl",
+    "com.apple.coreservices.appleevents",
+    "com.apple.pasteboard.1",
+    "com.apple.SecurityServer",
+    "com.apple.secd",
+    "com.apple.securityd",
+    "com.apple.nsurlsessiond",
+    "com.apple.accountsd.accountmanager",
+    "com.apple.audio.audiohald",
+    "com.apple.audio.coreaudiod",
+    "com.apple.cmio.registerassistantservice",
+    "com.apple.cmio.AppleCameraAssistant",
+    "com.apple.cmio.VDCAssistant",
+    "com.apple.cmio.IIDCVideoAssistant",
+    "com.apple.cmio.AVCAssistant",
+    "com.apple.applecamerad",
+    "com.apple.locationd.registration",
+    "com.apple.contactsd.persistence",
+};
+
+static const char *const kDeniedServicePrefixes[] = {
+    "com.apple.secd.",
+    "com.apple.securityd.",
+    "com.apple.nsurlsessiond.",
+    "com.apple.cmio.",
+    "com.apple.replayd.",
+    "com.apple.accountsd.",
+    "com.apple.audio.",
+    "com.apple.pasteboard.",
+};
+
+static NSString *passwd_home(void) {
+    uid_t uid = geteuid();
+    long hint = sysconf(_SC_GETPW_R_SIZE_MAX);
+    size_t cap = (hint > 0 && hint <= 65536) ? (size_t)hint : 4096;
+    if (cap < 1024) cap = 1024;
+    while (cap <= 65536) {
+        char *buf = malloc(cap);
+        if (!buf) return @"";
+        struct passwd pwd;
+        struct passwd *res = NULL;
+        int rc = getpwuid_r(uid, &pwd, buf, cap, &res);
+        if (rc == ERANGE && cap < 65536) {
+            free(buf);
+            cap *= 2;
+            if (cap > 65536) cap = 65536;
+            continue;
+        }
+        NSString *out = @"";
+        if (rc == 0 && res && res->pw_dir && res->pw_dir[0] == '/') {
+            NSString *raw = [NSString stringWithUTF8String:res->pw_dir];
+            if (raw.isAbsolutePath) out = canonical(raw);
+        }
+        free(buf);
+        return out;
+    }
+    return @"";
+}
+
+static bool path_under_any(NSString *path, NSArray<NSString *> *roots) {
+    for (NSString *root in roots) {
+        if (root.length && path_is_inside(path, root)) return true;
+    }
+    return false;
+}
+
+static void add_metadata_ancestors(NSMutableArray<NSString *> *out, NSString *path, NSArray<NSString *> *deniedRoots) {
+    if (!path.isAbsolutePath) return;
+    NSString *cur = path.stringByDeletingLastPathComponent;
+    while (cur.length > 1) {
+        if (path_under_any(cur, deniedRoots) && ![out containsObject:cur]) {
+            [out addObject:cur];
+        }
+        NSString *parent = cur.stringByDeletingLastPathComponent;
+        if ([parent isEqual:cur]) break;
+        cur = parent;
+    }
+}
+
 static NSString *sandbox(NSString *dir, NSString *program, NSArray<NSString *> *roots,
                          NSString *project, NSString *grant) {
-    NSString *data = quote([dir stringByAppendingPathComponent:@"data"]);
-    NSString *socket = quote([dir stringByAppendingPathComponent:@"socket"]);
+    NSString *dataPath = [dir stringByAppendingPathComponent:@"data"];
+    NSString *socketPath = [dir stringByAppendingPathComponent:@"socket"];
+    NSString *data = quote(dataPath);
+    NSString *socket = quote(socketPath);
     NSString *qdir = quote(dir);
     NSString *qprog = quote(program);
     if (!data || !socket || !qdir || !qprog) return nil;
+
+    // Collect denied user/volume roots: both effective HOME and passwd home,
+    // plus /Volumes and /Users/Shared, so even file-read-metadata (stat) is
+    // denied for unrelated paths there.
+    NSMutableArray<NSString *> *deniedRoots = [NSMutableArray arrayWithObjects:@"/Volumes", @"/Users/Shared", nil];
+    const char *rawEnvHome = getenv("HOME");
+    if (rawEnvHome && rawEnvHome[0] == '/') {
+        NSString *envHome = canonical([NSString stringWithUTF8String:rawEnvHome]);
+        if (envHome.isAbsolutePath && ![envHome isEqual:@"/"] && ![deniedRoots containsObject:envHome]) {
+            [deniedRoots addObject:envHome];
+        }
+    }
+    NSString *pwHome = passwd_home();
+    if (pwHome.isAbsolutePath && ![pwHome isEqual:@"/"] && ![deniedRoots containsObject:pwHome]) {
+        [deniedRoots addObject:pwHome];
+    }
 
     // Strict read allowlist + deny process-fork for single-process plugins.
     // Recording-root denials are emitted BEFORE the plugin's own code/data/socket
@@ -185,8 +301,18 @@ static NSString *sandbox(NSString *dir, NSString *program, NSArray<NSString *> *
          "(allow network-outbound (literal %@))\n"
          "(deny process-exec*)\n(allow process-exec* (literal %@))\n"
          "(deny file-read*)\n"
-         "(allow file-read-metadata)\n"
-         "(allow file-read* (literal \"/\") (literal %@)"
+         "(allow file-read-metadata)\n",
+         socket, qprog];
+
+    // Deny all reads (including metadata/stat) under user home, /Volumes and /Users/Shared.
+    for (NSString *dr in deniedRoots) {
+        NSString *qdr = quote(dr);
+        if (!qdr) return nil;
+        [p appendFormat:@"(deny file-read* file-read-metadata (subpath %@))\n", qdr];
+    }
+
+    [p appendFormat:
+        @"(allow file-read* (literal \"/\") (literal %@)"
          " (subpath \"/System\") (subpath \"/usr/lib\") (subpath \"/usr/share\")"
          " (subpath \"/dev\") (subpath \"/Library/Apple\")"
          " (literal \"/private/etc/localtime\") (literal \"/private/etc/hosts\")"
@@ -194,7 +320,7 @@ static NSString *sandbox(NSString *dir, NSString *program, NSArray<NSString *> *
          " (literal \"/private/etc/services\") (literal \"/private/etc/protocols\")"
          " (subpath \"/private/var/db/timezone\") (subpath \"/private/var/db/dyld\"))\n"
          "(deny file-write* file-link)\n",
-         socket, qprog, qprog];
+         qprog];
 
     for (NSString *fw in @[@"/Python.framework/", @"/Python3.framework/"]) {
         NSRange r = [program rangeOfString:fw];
@@ -216,6 +342,7 @@ static NSString *sandbox(NSString *dir, NSString *program, NSArray<NSString *> *
 
     bool granted_recordings = [grant isEqual:@"read"] || [grant isEqual:@"write"];
     NSMutableArray<NSString *> *nested_roots = [NSMutableArray array];
+    NSMutableArray<NSString *> *granted_root_paths = [NSMutableArray array];
     for (NSString *root in roots) {
         if (!root.isAbsolutePath || [root isEqual:@"/"]) return nil;
         NSString *qr = quote(root);
@@ -229,18 +356,41 @@ static NSString *sandbox(NSString *dir, NSString *program, NSArray<NSString *> *
         [p appendFormat:@"(deny file-write* file-link (subpath %@))\n", qr];
         // Never emit a broad read allow for a recording root containing the plugin folder.
         bool allow_read = granted_recordings && !contains_plugin;
-        [p appendFormat:@"(%@ file-read* (subpath %@))\n", allow_read ? @"allow" : @"deny", qr];
+        [p appendFormat:@"(%@ file-read* file-read-metadata (subpath %@))\n", allow_read ? @"allow" : @"deny", qr];
+        if (allow_read) [granted_root_paths addObject:root];
+    }
+
+    // Allow file-read-metadata only on literal ancestor directories needed to
+    // resolve the plugin's own folder, program, socket and granted recordings.
+    NSMutableArray<NSString *> *ancestors = [NSMutableArray array];
+    add_metadata_ancestors(ancestors, dir, deniedRoots);
+    add_metadata_ancestors(ancestors, program, deniedRoots);
+    add_metadata_ancestors(ancestors, socketPath, deniedRoots);
+    for (NSString *gr in granted_root_paths) {
+        add_metadata_ancestors(ancestors, gr, deniedRoots);
+    }
+    if (path_under_any(socketPath, deniedRoots) && ![ancestors containsObject:socketPath]) {
+        [ancestors addObject:socketPath];
+    }
+    if (ancestors.count > 0) {
+        [p appendString:@"(allow file-read-metadata"];
+        for (NSString *anc in ancestors) {
+            NSString *qa = quote(anc);
+            if (!qa) return nil;
+            [p appendFormat:@" (literal %@)", qa];
+        }
+        [p appendString:@")\n"];
     }
 
     // Plugin's own code/data/socket rules come AFTER enclosing recording-root denies
     // (SBPL last-matching-rule-wins), while protecting data/ itself from unlink/rename.
-    [p appendFormat:@"(allow file-read* (subpath %@) (literal %@))\n", qdir, qprog];
-    [p appendFormat:@"(allow file-write* (subpath %@) (literal \"/dev/null\"))\n", data];
+    [p appendFormat:@"(allow file-read* file-read-metadata (subpath %@) (literal %@))\n", qdir, qprog];
+    [p appendFormat:@"(allow file-write* (subpath %@) (literal \"/dev/null\") (literal \"/dev/dtracehelper\"))\n", data];
     [p appendFormat:@"(deny file-write-unlink (literal %@))\n", data];
 
     for (NSString *qr in nested_roots) {
         [p appendFormat:@"(deny file-write* file-link (subpath %@))\n", qr];
-        if (!granted_recordings) [p appendFormat:@"(deny file-read* (subpath %@))\n", qr];
+        if (!granted_recordings) [p appendFormat:@"(deny file-read* file-read-metadata (subpath %@))\n", qr];
     }
 
     // Grant only create on known project directories. Existing files can't
@@ -258,18 +408,22 @@ static NSString *sandbox(NSString *dir, NSString *program, NSArray<NSString *> *
     }
 
     [p appendString:
-        @"(deny device-camera device-microphone user-preference-write job-creation lsopen"
-         " appleevent-send authorization-right-obtain distributed-notification-post)\n"
-         "(deny signal process-info* (target others))\n"
-         "(deny mach-lookup (global-name \"com.apple.SecurityServer\")"
-         " (global-name-prefix \"com.apple.secd\") (global-name-prefix \"com.apple.securityd\")"
-         " (global-name-prefix \"com.apple.cmio.\") (global-name-prefix \"com.apple.audio.\")"
-         " (global-name-prefix \"com.apple.replayd.\") (global-name-prefix \"com.apple.pasteboard.\")"
-         " (global-name-prefix \"com.apple.nsurlsessiond\") (global-name-prefix \"com.apple.accountsd\")"
-         " (global-name \"com.apple.tccd\") (global-name \"com.apple.tccd.system\"))\n"];
+        @"(deny device-camera device-microphone)\n"
+         "(deny mach-lookup"];
+    for (size_t i = 0; i < sizeof(kDeniedServices) / sizeof(kDeniedServices[0]); i++) {
+        [p appendFormat:@" (global-name \"%s\")", kDeniedServices[i]];
+    }
+    for (size_t i = 0; i < sizeof(kDeniedServicePrefixes) / sizeof(kDeniedServicePrefixes[0]); i++) {
+        [p appendFormat:@" (global-name-prefix \"%s\")", kDeniedServicePrefixes[i]];
+    }
+    [p appendString:
+        @")\n"
+         "(deny user-preference-write)\n"
+         "(deny job-creation lsopen appleevent-send authorization-right-obtain distributed-notification-post)\n"
+         "(deny signal (target others))\n"
+         "(deny process-info* (target others))\n"];
     return p;
 }
-
 // --- Bounded, redacting, rotating plugin stdout/stderr pipe drain (F20) ---
 
 enum {
@@ -896,10 +1050,19 @@ uint32_t iso_plugin_launch(const char *json, size_t len) {
         posix_spawn_file_actions_t fa;
         posix_spawnattr_init(&attr);
         posix_spawn_file_actions_init(&fa);
+        sigset_t all_sigs, no_sigs;
+        sigfillset(&all_sigs);
+        sigemptyset(&no_sigs);
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations" // Deployment target predates POSIX addchdir.
-        int rc = posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP) ||
+        int rc = posix_spawnattr_setflags(&attr,
+                POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP |
+                POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK) ||
             posix_spawnattr_setpgroup(&attr, 0) ||
+            posix_spawnattr_setsigdefault(&attr, &all_sigs) ||
+            posix_spawnattr_setsigmask(&attr, &no_sigs) ||
+            (responsibility_spawnattrs_setdisclaim != NULL &&
+                responsibility_spawnattrs_setdisclaim(&attr, 1) != 0) ||
             posix_spawn_file_actions_addchdir_np(&fa, code.fileSystemRepresentation) ||
             posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0) ||
             posix_spawn_file_actions_adddup2(&fa, logpipe[1], 1) ||
