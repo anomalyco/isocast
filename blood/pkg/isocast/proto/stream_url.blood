@@ -99,33 +99,140 @@ pub fn collect_pasted_keys(doc: std.json.Value) -> Vec<str> {
     out
 }
 
-pub fn redact_pasted_text(s: str, keys: [str]) -> str {
+priv const PASTED_MARKER: str = "<stream key>"
+priv const PASTED_WITHHELD: str = "<stream key; details withheld>"
+priv const MAX_PASTED_SCAN_BYTES: u64 = 16 * 1024 * 1024
+priv const MAX_PASTED_GROWTH_BYTES: u64 = 1024 * 1024
+
+/// Shared scan and output-growth budget across one pasted-key scrubbing pass.
+priv struct PastedBudget {
+    scan_left: u64 = MAX_PASTED_SCAN_BYTES,
+    growth_left: u64 = MAX_PASTED_GROWTH_BYTES,
+    exhausted: bool = false,
+}
+
+priv fn mark_pasted_key(s: str, needle: str, mut marks: Vec<u8>) {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 || m > n { return }
+    if m == 1 {
+        let b = needle.byte(0)
+        for i in 0..n {
+            if s.byte(i) == b {
+                if marks.is_empty() { marks = Vec.filled<u8>(n, 0u8) }
+                marks[i] = 1u8
+            }
+        }
+        return
+    }
+    let link = Vec.filled<u64>(m, 0u64)
+    let j = 0u64
+    for i in 1..m {
+        while j > 0 && needle.byte(i) != needle.byte(j) { j = link[j - 1] }
+        if needle.byte(i) == needle.byte(j) { j += 1 }
+        link[i] = j
+    }
+    j = 0
+    let covered = 0u64
+    for i in 0..n {
+        while j > 0 && s.byte(i) != needle.byte(j) { j = link[j - 1] }
+        if s.byte(i) == needle.byte(j) { j += 1 }
+        if j == m {
+            if marks.is_empty() { marks = Vec.filled<u8>(n, 0u8) }
+            let next = i + 1
+            let start = std.num.max(covered, next - m)
+            for p in start..next { marks[p] = 1u8 }
+            covered = next
+            j = link[j - 1]
+        }
+    }
+}
+
+priv fn pasted_withheld_for(orig_len: u64) -> str {
+    if orig_len >= PASTED_WITHHELD.len() { PASTED_WITHHELD.clone() } else { "" }
+}
+
+// Match every pasted key against the original string only (never inside
+// inserted markers) and fail closed before allocating past the growth cap.
+priv fn redact_pasted_text_budget(s: str, keys: [str], mut budget: PastedBudget) -> str {
     if keys.is_empty() || s.is_empty() { return s.clone() }
-    let out = s.clone()
+    let n = s.len()
+    if budget.exhausted { return pasted_withheld_for(n) }
+    let marks: Vec<u8> = []
     for k in keys {
-        if !k.is_empty() && out.contains(k) {
-            out = out.replace(k, "<stream key>")
+        let m = k.len()
+        let cost = if m == 0 || m > n { 1u64 } else { n.saturating_add(m) }
+        if cost > budget.scan_left {
+            budget.scan_left = 0
+            budget.exhausted = true
+            return pasted_withheld_for(n)
+        }
+        budget.scan_left -= cost
+        if m == 0 || m > n { continue }
+        mark_pasted_key(s, k, mut marks)
+    }
+    if marks.is_empty() { return s.clone() }
+    let out_len = 0u64
+    let i = 0u64
+    while i < n {
+        let start = i
+        let tag = marks[i]
+        while i < n && marks[i] == tag { i += 1 }
+        if tag == 1u8 { out_len = out_len.saturating_add(PASTED_MARKER.len()) }
+        else { out_len = out_len.saturating_add(i - start) }
+    }
+    let growth = out_len.saturating_sub(n)
+    if growth > budget.growth_left {
+        budget.growth_left = 0
+        budget.exhausted = true
+        return pasted_withheld_for(n)
+    }
+    budget.growth_left -= growth
+    let out = std.text.with_capacity(out_len)
+    i = 0
+    while i < n {
+        let start = i
+        let tag = marks[i]
+        while i < n && marks[i] == tag { i += 1 }
+        if tag == 1u8 {
+            out.push(PASTED_MARKER)
+        } else {
+            let lo = start
+            let hi = i
+            while lo < hi && !s.is_char_boundary(lo) { lo += 1 }
+            while hi > lo && !s.is_char_boundary(hi) { hi -= 1 }
+            if lo < hi { out.push(s[lo..hi]) }
         }
     }
     out
 }
 
-pub fn redact_pasted_value(v: std.json.Value, keys: [str]) -> std.json.Value {
+priv fn redact_pasted_value_budget(v: std.json.Value, keys: [str], mut budget: PastedBudget) -> std.json.Value {
     if keys.is_empty() { return v.clone() }
     match v {
-        .Str { value } => string(redact_pasted_text(value, keys)),
+        .Str { value } => string(redact_pasted_text_budget(value, keys, mut budget)),
         .List { items: xs } => {
             let out: Vec<std.json.Value> = []
-            for i in 0..xs.len() { out.push(redact_pasted_value(xs.get(i), keys)) }
+            for i in 0..xs.len() { out.push(redact_pasted_value_budget(xs.get(i), keys, mut budget)) }
             array(out)
         },
         .Object { keys: ks, values: vs } => {
             let out = std.json.object()
-            for i in 0..ks.len() { out.push(ks.get(i), redact_pasted_value(vs.get(i), keys)) }
+            for i in 0..ks.len() { out.push(ks.get(i), redact_pasted_value_budget(vs.get(i), keys, mut budget)) }
             out.finish()
         },
         _ => v.clone(),
     }
+}
+
+pub fn redact_pasted_text(s: str, keys: [str]) -> str {
+    let budget = PastedBudget {}
+    redact_pasted_text_budget(s, keys, mut budget)
+}
+
+pub fn redact_pasted_value(v: std.json.Value, keys: [str]) -> std.json.Value {
+    let budget = PastedBudget {}
+    redact_pasted_value_budget(v, keys, mut budget)
 }
 
 test "pasted preset stream keys are detected, refused without echoing, and stripped from saved setups" {
@@ -187,4 +294,31 @@ test "pasted stream keys keep query/fragment, probe missing service, and hide us
     let setup = from_setup(doc)?
     let plan = plan_result_with_notes(setup, 0, diff(base, setup), validate(setup), []).encode()
     assert !plan.contains("NOSVC_SECRET") && !plan.contains("BADSVC_TOK")
+}
+
+test "pasted-key scrubbing matches original text only and caps scan and output growth" {
+    let marker_chars: Vec<str> = ["s", "t", "r", "e", "a", "m", "k", "y"]
+    // Inserted "<stream key>" markers are never re-scanned by later keys.
+    assert redact_pasted_text("streamkey", marker_chars.view_of()) == "<stream key>"
+    assert redact_pasted_text("0s1t2", marker_chars.view_of()) == "0<stream key>1<stream key>2"
+    // Overlapping keys collapse into one marker without leaving a suffix behind.
+    assert redact_pasted_text("xabcdefy", ["abcd", "cdef"]) == "x<stream key>y"
+    // Large repeated "streamkey" collapses cleanly without exponential expansion.
+    let big_run = "streamkey".repeat(100000)
+    assert redact_pasted_text(big_run, marker_chars.view_of()) == "<stream key>"
+    // Separated short-key matches exceeding MAX_PASTED_GROWTH_BYTES fail closed before allocating.
+    let spaced = "s_".repeat(120000)
+    let b = PastedBudget {}
+    assert redact_pasted_text_budget(spaced, ["s"], mut b) == PASTED_WITHHELD
+    assert b.exhausted
+    // Withheld marker is only emitted when it does not grow the original string.
+    assert redact_pasted_text_budget("later text", ["s"], mut b) == ""
+    assert redact_pasted_text_budget("x".repeat(40), ["s"], mut b) == PASTED_WITHHELD
+    // Scan-budget exhaustion also fails closed across a shared budget, including skipped long keys.
+    let sb = PastedBudget { scan_left: 100 }
+    assert redact_pasted_text_budget("a".repeat(80), ["x", "y"], mut sb) == PASTED_WITHHELD
+    assert sb.exhausted
+    let lb = PastedBudget { scan_left: 2 }
+    assert redact_pasted_text_budget("x", ["long1", "long2", "long3"], mut lb) == ""
+    assert lb.exhausted
 }

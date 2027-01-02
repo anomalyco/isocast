@@ -543,9 +543,23 @@ priv fn clean_stream_row(row: std.json.Value, canvas_id: str, key_set: bool, key
     out.finish()
 }
 
+// Extra destinations never inherit the parent stream's server URL (matching
+// `stream_row` and `ingest_address` in network.blood and Rust's
+// `StreamStatus::offline_destination`).
+priv fn offline_stream_server(service: str, raw_dest: std.json.Value) -> str {
+    let server = isocast.proto.text(raw_dest, "server", "")
+    if !server.is_empty() { return server }
+    match service {
+        "twitch" => "rtmps://ingest.global-contribute.live-video.net/app",
+        "youtube" => "rtmps://a.rtmps.youtube.com/live2",
+        "facebook" => "rtmps://rtmp-api.facebook.com/rtmp",
+        _ => "",
+    }
+}
+
 priv fn offline_stream_row(s: Server, canvas_id: str, dest_id: str, raw_dest: std.json.Value, parent: std.json.Value) -> std.json.Value {
     let service = isocast.proto.text(raw_dest, "service", isocast.proto.text(parent, "service", "custom"))
-    let server = isocast.proto.text(raw_dest, "server", isocast.proto.text(parent, "server", ""))
+    let server = offline_stream_server(service, raw_dest)
     let enabled = isocast.proto.flag(raw_dest, "enabled", true)
     let vkbps = isocast.proto.number(raw_dest, "video_bitrate_kbps", isocast.proto.number(parent, "video_bitrate_kbps", 6000))
     let akbps = isocast.proto.number(raw_dest, "audio_bitrate_kbps", isocast.proto.number(parent, "audio_bitrate_kbps", 160))
@@ -564,8 +578,8 @@ priv fn last_stream_row(s: Server, canvas_id: str, dest_id: str, raw_dest: std.j
             if st != "failed" { row = put_field(row, "state", isocast.proto.string("offline")) }
             let srv = isocast.proto.text(row, "server", "")
             if srv.is_empty() {
-                let fallback_srv = isocast.proto.text(raw_dest, "server", isocast.proto.text(parent, "server", ""))
-                row = put_field(row, "server", isocast.proto.string(fallback_srv))
+                let svc = isocast.proto.text(row, "service", isocast.proto.text(raw_dest, "service", isocast.proto.text(parent, "service", "custom")))
+                row = put_field(row, "server", isocast.proto.string(offline_stream_server(svc, raw_dest)))
             }
             return .Some(clean_stream_row(row, canvas_id, stream_key_present(s, canvas_id, dest_id), stream_key_problem_for(s, canvas_id, dest_id)))
         }
@@ -2006,5 +2020,26 @@ test "status.engine.sources omits unplaced unopened sources and keeps placed, mi
         let probs = isocast.proto.items(isocast.proto.get(ov, "problems"))
         assert probs.any { p => isocast.proto.text(p, "where", "") == "sources.bad-clip" }
         assert !(probs.any { p => isocast.proto.text(p, "where", "") == "sources.tone" })
+    }
+}
+
+test "offline extra stream destinations never inherit parent server URL" {
+    provide { Host.Disabled, std.sys.MemFs, mediaio.Sim, secrets.Secrets.Memory } {
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"S","canvas":{"width":1920,"height":1080,"fps":60},"sources":[{"id":"b","kind":"test_pattern"}],"scenes":[{"id":"m","items":[{"source":"b"}]}],"recording":{"folder":"/r","program":{"enabled":true,"encoder":{"codec":"h264"}}},"stream":{"service":"custom","server":"rtmps://a.live.x.com/x","video_bitrate_kbps":9000,"destinations":[{"id":"twitch","service":"twitch","video_bitrate_kbps":6000},{"id":"aux","service":"custom"}]}}"#)?
+        let cfg = Settings { home: "/h", obs_folder: "/o", os: "macos", ring_transport: "iosurface-mach", ring_service: "r",
+            service: "s", plugins: "/p", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "/s.sock", setup: "/s.json",
+            cache: "/c", meter: "/m", shader: "", inject: "", hold: "", log: "/logs", require_hw: false }
+        let book = Book { dir: "/b", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s = Server { local: 0, book, cfg, ctl: isocast.control.Controller.new(setup), key: secrets.Secret.new([]) }
+        let rows = build_canvas_streams(s, "main")
+        assert rows.len() == 3
+        assert isocast.proto.text(rows[0], "server", "") == "rtmps://a.live.x.com/x"
+        assert isocast.proto.text(rows[1], "server", "") == "rtmps://ingest.global-contribute.live-video.net/app"
+        assert isocast.proto.text(rows[2], "server", "") == ""
+        // Also verify last_stream_row when a prior stopped entry had an empty server.
+        s.ctl.stream_stats.destinations = [isocast.proto.object([("canvas", isocast.proto.string("main")), ("id", isocast.proto.string("twitch")), ("service", isocast.proto.string("twitch")), ("state", isocast.proto.string("failed")), ("server", isocast.proto.string(""))])]
+        let after = build_canvas_streams(s, "main")
+        assert isocast.proto.text(after[1], "server", "") == "rtmps://ingest.global-contribute.live-video.net/app"
     }
 }
