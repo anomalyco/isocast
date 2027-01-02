@@ -139,16 +139,28 @@ priv const MAX_INTERRUPTED_LIST: u64 = 20
 priv const MAX_ORPHAN_SCAN: u64 = 256
 priv const MAX_DEEP_SCANS: u64 = 128
 priv const MAX_MANIFEST_FILES: u64 = 1000
+priv const MAX_MANIFEST_PAUSES: u64 = 4096
+priv const MAX_MANIFEST_ERRORS: u64 = 32_768
+priv const MAX_MANIFEST_WARNINGS: u64 = 32_768
+priv const MAX_MANIFEST_INCIDENTS: u64 = 256
+priv const MAX_RECOVERY_WORK: u64 = 16_384
+priv const MAX_RECOVERY_NOTES: u64 = 32
 priv const MAX_STATUS_STR: u64 = 1024
 priv const MAX_STATUS_ENTRY_BYTES: u64 = 32_768
 priv const MAX_TOTAL_METADATA_BYTES: u64 = 33_554_432
 
-@derive(Copy)
 priv struct RecoveryBudget {
     ended_manifests: u64 = 0
     orphan_checks: u64 = 0
     deep_scans: u64 = 0
     meta_bytes: u64 = 0
+    work_units: u64 = 0
+    notes: Vec<str> = []
+}
+
+priv fn record_recovery_note(mut budget: RecoveryBudget, msg: str) {
+    if budget.notes.len() >= MAX_RECOVERY_NOTES || budget.notes.contains(msg) { return }
+    budget.notes.push(msg.clone())
 }
 
 priv fn is_plain_leaf(name: str) -> bool {
@@ -205,8 +217,9 @@ priv fn obj_remove(doc: std.json.Value, key: str) -> std.json.Value {
     out.finish()
 }
 
-priv fn push_unique(mut list: Vec<str>, msg: str) -> bool {
-    if list.contains(msg) { return false }
+priv fn push_unique(mut list: Vec<str>, mut seen: std.BTreeSet<str>, msg: str) -> bool {
+    if seen.contains(msg) { return false }
+    seen.insert(msg.clone())
     list.push(msg.clone())
     true
 }
@@ -245,6 +258,45 @@ priv fn read_bounded_at_cap(dir: mediaio.Dir, leaf: str, limit: u64, cap: u64, m
     if cap > 0 { used += n }
     let text = std.text.from_utf8_slice(buf) ?? return .None
     .Some(text)
+}
+
+priv enum SidecarRead {
+    Ok(str),
+    Invalid(str),
+    Transient(str),
+}
+
+// Distinguish transient open/size/read failures from invalid or oversized sidecar content.
+priv fn read_sidecar_at(dir: mediaio.Dir, leaf: str, limit: u64) -> SidecarRead needs { mediaio.Storage } {
+    if leaf.is_empty() || leaf == "." || leaf == ".." || has_separator(leaf) || leaf.contains("\0") {
+        return .Invalid("invalid file name")
+    }
+    let fd = match try mediaio.Storage.open_at(dir, leaf, mediaio.OpenOptions { mode: .ReadOnly, no_follow: true }) {
+        .Ok(f) => move f,
+        .Err(e) => {
+            if e is .IsSymlink | .NotRegularFile { return .Invalid(storage_err_text(e)) }
+            return .Transient(storage_err_text(e))
+        },
+    }
+    defer { mediaio.Storage.close(move fd) ?? () }
+    let n = match try mediaio.Storage.size(fd) {
+        .Ok(sz) => sz,
+        .Err(e) => return .Transient(storage_err_text(e)),
+    }
+    if n == 0 { return .Invalid("sidecar is empty") }
+    if n > limit { return .Invalid("sidecar exceeds 4 MiB") }
+    let buf = Vec.zeroed_u8(n)
+    match try mediaio.Storage.read_at(fd, 0, mut buf) {
+        .Ok(got) => if got != n { return .Transient("short read while reading sidecar") },
+        .Err(e) => return .Transient(storage_err_text(e)),
+    }
+    let probe = [0u8; 1]
+    match try mediaio.Storage.read_at(fd, n, mut probe) {
+        .Ok(extra) => if extra != 0 { return .Invalid("sidecar grew during read") },
+        .Err(e) => return .Transient(storage_err_text(e)),
+    }
+    let text = std.text.from_utf8_slice(buf) ?? return .Invalid("sidecar is not valid UTF-8")
+    .Ok(text)
 }
 
 priv fn read_bounded_at(dir: mediaio.Dir, leaf: str, limit: u64, mut used: u64) -> Option<str> needs { mediaio.Storage } {
@@ -350,15 +402,16 @@ priv fn drive_isoc(fd: mediaio.File, n: u64) -> Option<mp4.RepairPlan> needs { m
     .Some(plan)
 }
 
-priv fn drive_mkv(fd: mediaio.File, n: u64) -> Option<mkv.RepairPlan> needs { mediaio.Storage } {
-    let scanner = mkv.RepairReader.new(n) ?? return .None
+priv fn drive_mkv(fd: mediaio.File, n: u64) -> mkv.RepairPlan needs { mediaio.Storage } fails { mkv.Error } {
+    let scanner = mkv.RepairReader.new(n)?
     while scanner.next_request() is .Some(req) {
         let bytes = Vec.zeroed_u8(req.len)
-        if (mediaio.Storage.read_at(fd, req.offset, mut bytes) ?? 0) != req.len { return .None }
-        scanner.feed(req, bytes) ?? return .None
+        if (mediaio.Storage.read_at(fd, req.offset, mut bytes) ?? 0) != req.len {
+            fail mkv.Error { field: "read", reason: "short read while scanning Matroska file" }
+        }
+        scanner.feed(req, bytes)?
     }
-    let plan = mkv.RepairReader.plan_repair(move scanner) ?? return .None
-    .Some(plan)
+    mkv.RepairReader.plan_repair(move scanner)?
 }
 
 // RepairReader authenticates the file layout before returning any writes.
@@ -443,9 +496,12 @@ priv fn repair_media_at(dir: mediaio.Dir, leaf: str) -> RepairOutcome needs { me
     if !mkv.is_mkv_header(head.view_of()) {
         return .Unrecognized("file is not a Matroska recording; media left untouched")
     }
-    let .Some(plan) = drive_mkv(fd, n) else {
-        return .Unrecognized("file is not an Isocast Matroska recording; media left untouched")
-    }
+    let plan = drive_mkv(fd, n) catch { err => {
+        if err.field == "writing_app" {
+            return .Unrecognized("file is not an Isocast Matroska recording; media left untouched")
+        }
+        return .Failed("Matroska media could not be verified (${err.field}: ${err.reason}); media left untouched")
+    }}
     match plan.state {
         .Empty => .Failed("no complete Matroska block reached the file"),
         .Complete => {
@@ -467,6 +523,15 @@ priv fn repair_media_at(dir: mediaio.Dir, leaf: str) -> RepairOutcome needs { me
                 return .Failed("could not finalize Matroska recording")
             }
             mediaio.Storage.sync_dir_handle(dir) ?? ()
+            // Verify the finalized Matroska file before publishing recovery claims.
+            let new_n = mediaio.Storage.size(fd) ?? return .Failed("could not read finalized Matroska size")
+            let verified = drive_mkv(fd, new_n) catch { err =>
+                return .Failed("finalized Matroska failed verification (${err.field}: ${err.reason})")
+            }
+            if !(verified.state is .Complete) || verified.stats.blocks != plan.stats.blocks
+                || verified.stats.clusters != plan.stats.clusters {
+                return .Failed("finalized Matroska failed post-write structural verification")
+            }
             let summary = plan.summary()
             let pictures = plan.pictures()
             let longest = plan.longest()
@@ -481,22 +546,149 @@ priv fn repair_media_at(dir: mediaio.Dir, leaf: str) -> RepairOutcome needs { me
     }
 }
 
+priv fn opt_finite_f64(obj: std.json.Value, key: str) -> bool {
+    let .Some(v) = obj.get_view(key) else { return true }
+    if v.is_null() { return true }
+    v.as_f64() is .Some(x) && x.is_finite()
+}
+
+priv fn validate_str_array_field(doc: std.json.Value, key: str, max_items: u64) -> Option<str> {
+    let .Some(v) = doc.get_view(key) else { return .None }
+    if v.is_null() { return .None }
+    if !v.is_array() { return .Some("$key must be an array") }
+    if v.len() > max_items { return .Some("$key exceeds $max_items entries") }
+    for item in isocast.proto.items(v) {
+        if !item.is_str() { return .Some("$key contains a non-string entry") }
+    }
+    .None
+}
+
+// Validate manifest shape and nested collection bounds before recovery or sidecar adoption.
+priv fn validate_manifest_doc(doc: std.json.Value) -> Option<str> {
+    if !doc.is_object() { return .Some("manifest root must be an object") }
+    if isocast.proto.get(doc, "version").as_u64() != .Some(1) { return .Some("unsupported manifest version") }
+    let status = isocast.proto.text(doc, "status", "")
+    if !(status is "recording" | "interrupted" | "failed" | "complete") {
+        return .Some("invalid manifest status")
+    }
+    if !(doc.get_view("setup") is .Some(sv) && sv.is_str()) { return .Some("missing setup string") }
+    if !(doc.get_view("started_at") is .Some(st) && st.is_str()) { return .Some("missing started_at string") }
+    if !(doc.get_view("host_time_ns") is .Some(ht) && ht.as_i64().is_some()) {
+        return .Some("missing host_time_ns integer")
+    }
+    let files_val = isocast.proto.get(doc, "files")
+    if !files_val.is_array() { return .Some("files must be an array") }
+    if files_val.len() > MAX_MANIFEST_FILES { return .Some("files exceeds $MAX_MANIFEST_FILES rows") }
+    for f in isocast.proto.items(files_val) {
+        if !f.is_object() { return .Some("file entry must be an object") }
+        let fp = isocast.proto.text(f, "path", "")
+        if fp.is_empty() { return .Some("file entry missing path") }
+        if !(f.get_view("source") is .Some(src) && src.is_str()) { return .Some("file entry missing source") }
+        if !(f.get_view("kind") is .Some(kd) && kd.is_str()) { return .Some("file entry missing kind") }
+        if isocast.proto.get(f, "width").as_u64().is_none()
+            || isocast.proto.get(f, "height").as_u64().is_none()
+            || isocast.proto.get(f, "fps").as_u64().is_none() {
+            return .Some("file entry missing video geometry")
+        }
+        if f.get_view("audio") is .Some(aud) && !aud.is_null() {
+            if !aud.is_array() { return .Some("file audio must be an array") }
+            for a in isocast.proto.items(aud) {
+                if !a.is_object() { return .Some("file audio entry must be an object") }
+            }
+        }
+        if f.get_view("audio_stops") is .Some(stops) && !stops.is_null() {
+            if !stops.is_array() { return .Some("file audio_stops must be an array") }
+        }
+    }
+    if doc.get_view("pauses") is .Some(pv) && !pv.is_null() {
+        if !pv.is_array() { return .Some("pauses must be an array") }
+        if pv.len() > MAX_MANIFEST_PAUSES { return .Some("pauses exceeds $MAX_MANIFEST_PAUSES entries") }
+        for p in isocast.proto.items(pv) {
+            if !p.is_object() { return .Some("pause entry must be an object") }
+            if !(isocast.proto.get(p, "start_seconds").as_f64() is .Some(ss) && ss.is_finite()) {
+                return .Some("pause entry missing finite start_seconds")
+            }
+            if !(isocast.proto.get(p, "time_seconds").as_f64() is .Some(ts) && ts.is_finite()) {
+                return .Some("pause entry missing finite time_seconds")
+            }
+            if !opt_finite_f64(p, "end_seconds") || !opt_finite_f64(p, "recoverable_seconds_at_pause") {
+                return .Some("pause entry has non-finite timestamp")
+            }
+        }
+    }
+    if validate_str_array_field(doc, "errors", MAX_MANIFEST_ERRORS) is .Some(err) { return .Some(err) }
+    if validate_str_array_field(doc, "warnings", MAX_MANIFEST_WARNINGS) is .Some(err) { return .Some(err) }
+    if doc.get_view("video_recovery") is .Some(vr) && !vr.is_null() {
+        if !vr.is_object() { return .Some("video_recovery must be an object") }
+        if vr.get_view("incidents") is .Some(incs) && !incs.is_null() {
+            if !incs.is_array() || incs.len() > MAX_MANIFEST_INCIDENTS {
+                return .Some("video_recovery.incidents invalid or exceeds $MAX_MANIFEST_INCIDENTS entries")
+            }
+        }
+    }
+    for key in ["markers", "scenes", "vertical_scenes", "zooms", "covers"] {
+        if doc.get_view(key) is .Some(av) && !av.is_null() {
+            if !av.is_array() { return .Some("$key must be an array") }
+        }
+    }
+    if doc.get_view("canvas_scenes") is .Some(cs) && !cs.is_null() {
+        if cs is .Object { values, .. } {
+            for i in 0..values.len() {
+                if !values.get(i).is_array() { return .Some("canvas_scenes entry must be an array") }
+            }
+        } else {
+            return .Some("canvas_scenes must be an object")
+        }
+    }
+    if doc.get_view("cameras") is .Some(cams) && !cams.is_null() {
+        if !cams.is_object() { return .Some("cameras must be an object") }
+    }
+    .None
+}
+
+// Entries are sorted descending by name in recover_dir_at.
+priv fn find_entry_desc(entries: Vec<mediaio.DirEntry>, name: str) -> Option<u64> {
+    let lo = 0u64
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match entries[mid].name.cmp(name) {
+            .Equal => return .Some(mid),
+            .Greater => lo = mid + 1,
+            .Less => hi = mid,
+        }
+    }
+    .None
+}
+
 priv fn sidecar_matches(original: std.json.Value, saved: std.json.Value) -> bool {
-    if !saved.is_object() { return false }
-    if isocast.proto.get(saved, "version").as_u64() != .Some(1) { return false }
+    if validate_manifest_doc(saved).is_some() { return false }
     let status = isocast.proto.text(saved, "status", "")
     if !(status is "complete" | "failed" | "interrupted") { return false }
     if isocast.proto.text(saved, "setup", "") != isocast.proto.text(original, "setup", "") { return false }
     if isocast.proto.text(saved, "started_at", "") != isocast.proto.text(original, "started_at", "") { return false }
     if isocast.proto.get(saved, "host_time_ns").as_i64() != isocast.proto.get(original, "host_time_ns").as_i64() { return false }
     let orig_files = isocast.proto.items(isocast.proto.get(original, "files"))
-    for a in isocast.proto.items(isocast.proto.get(saved, "files")) {
-        let ap = isocast.proto.text(a, "path", "")
-        let asrc = isocast.proto.text(a, "source", "")
-        let ok = for b in orig_files {
-            if isocast.proto.text(b, "path", "") == ap && isocast.proto.text(b, "source", "") == asrc { break true }
-        } else { false }
-        if !ok { return false }
+    let saved_files = isocast.proto.items(isocast.proto.get(saved, "files"))
+    if saved_files.len() > orig_files.len() { return false }
+    // Enforce multiplicity-preserving subset matching in O(N log N) time.
+    let orig_keys: Vec<(str, str)> = Vec.with_capacity<(str, str)>(orig_files.len())
+    for b in orig_files {
+        orig_keys.push((isocast.proto.text(b, "path", ""), isocast.proto.text(b, "source", "")))
+    }
+    let saved_keys: Vec<(str, str)> = Vec.with_capacity<(str, str)>(saved_files.len())
+    for a in saved_files {
+        saved_keys.push((isocast.proto.text(a, "path", ""), isocast.proto.text(a, "source", "")))
+    }
+    orig_keys.sort_by { a, b => { let c = a.0.cmp(b.0); if c != .Equal { c } else { a.1.cmp(b.1) } } }
+    saved_keys.sort_by { a, b => { let c = a.0.cmp(b.0); if c != .Equal { c } else { a.1.cmp(b.1) } } }
+    let oi = 0u64
+    for s in saved_keys {
+        while oi < orig_keys.len() && (orig_keys[oi].0 < s.0 || (orig_keys[oi].0 == s.0 && orig_keys[oi].1 < s.1)) {
+            oi += 1
+        }
+        if oi >= orig_keys.len() || orig_keys[oi].0 != s.0 || orig_keys[oi].1 != s.1 { return false }
+        oi += 1
     }
     true
 }
@@ -869,7 +1061,7 @@ priv fn mark_files_seen(doc: std.json.Value, entries: Vec<mediaio.DirEntry>, mut
     for f in isocast.proto.items(isocast.proto.get(doc, "files")) {
         let fp = isocast.proto.text(f, "path", "")
         if !is_plain_leaf(fp) { continue }
-        if (entries.find_index { row => row.name == fp }) is .Some(ei) { seen[ei] = true }
+        if find_entry_desc(entries, fp) is .Some(ei) { seen[ei] = true }
     }
 }
 
@@ -884,72 +1076,107 @@ priv fn recover_manifest_file(
     let raw_bytes = 0u64
     let hit = false
     let text = read_bounded_at_cap(dir, name, MAX_MANIFEST_BYTES, 0, mut raw_bytes, mut hit) ?? return
-    let doc = std.json.Value.parse(text) ?? return
-    if !doc.is_object() { return }
-    if isocast.proto.get(doc, "version").as_u64() != .Some(1) { return }
+    let doc = std.json.Value.parse(text) ?? {
+        record_recovery_note(mut budget, "$path: skipped unreadable manifest JSON; left untouched")
+        return
+    }
+    if validate_manifest_doc(doc) is .Some(why) {
+        record_recovery_note(mut budget, "$path: skipped ($why); left untouched")
+        return
+    }
     let status = isocast.proto.text(doc, "status", "")
-    if !(status is "recording" | "interrupted" | "failed" | "complete") { return }
-    let files_val = isocast.proto.get(doc, "files")
-    if !files_val.is_array() || files_val.len() > MAX_MANIFEST_FILES { return }
     if status == "complete" {
         mark_files_seen(doc, entries, mut seen)
         return
     }
-    // Adopt Rust 0.0.19 `.session.json.final` sidecar before downgrading a take.
+    // Adopt a validated `.session.json.final` sidecar before downgrading a take.
+    let sidecar_error = ""
     if status == "recording" {
         let sidecar_name = "$name.final"
-        if (entries.any { e => e.kind is .File && e.name == sidecar_name }) {
-            let side_unused = 0u64
-            let side_hit = false
-            let side_text = read_bounded_at_cap(dir, sidecar_name, MAX_MANIFEST_BYTES, 0, mut side_unused, mut side_hit) ?? return
-            let saved = std.json.Value.parse(side_text) ?? return
-            if sidecar_matches(doc, saved) {
-                let published = (try atomic_at(dir, name, side_text)).is_ok()
-                let saved_status = isocast.proto.text(saved, "status", "")
-                if saved_status == "complete" { mark_files_seen(saved, entries, mut seen) }
-                if saved_status == "complete" || recording_only || !published { return }
-                doc = saved
-                status = saved_status
+        if find_entry_desc(entries, sidecar_name) is .Some(si) && entries[si].kind is .File {
+            match read_sidecar_at(dir, sidecar_name, MAX_MANIFEST_BYTES) {
+                .Transient(why) => {
+                    // Keep the take as "recording" so a later pass can adopt `.final` once the error clears.
+                    record_recovery_note(mut budget, "$path.final: transient read error ($why); leaving take pending")
+                    return
+                },
+                .Invalid(why) => {
+                    sidecar_error = "final manifest sidecar rejected ($why); left untouched"
+                    record_recovery_note(mut budget, "$path.final: $sidecar_error")
+                },
+                .Ok(side_text) => {
+                    if (try std.json.Value.parse(side_text)) is .Ok(saved) {
+                        if validate_manifest_doc(saved) is .Some(why) {
+                            sidecar_error = "final manifest sidecar rejected ($why); left untouched"
+                            record_recovery_note(mut budget, "$path.final: $sidecar_error")
+                        } else if sidecar_matches(doc, saved) {
+                            let published = (try atomic_at(dir, name, side_text)).is_ok()
+                            let saved_status = isocast.proto.text(saved, "status", "")
+                            if saved_status == "complete" { mark_files_seen(saved, entries, mut seen) }
+                            if saved_status == "complete" || recording_only || !published { return }
+                            doc = saved
+                            status = saved_status
+                        } else {
+                            sidecar_error = "final manifest sidecar does not describe the same finished take; left untouched"
+                            record_recovery_note(mut budget, "$path.final: $sidecar_error")
+                        }
+                    } else {
+                        sidecar_error = "final manifest sidecar is not valid JSON; left untouched"
+                        record_recovery_note(mut budget, "$path.final: $sidecar_error")
+                    }
+                },
             }
         }
     }
     if recording_only && status != "recording" { return }
     let newly_detected = status == "recording"
+    let files = isocast.proto.items(isocast.proto.get(doc, "files"))
+    let pauses = isocast.proto.items(isocast.proto.get(doc, "pauses"))
+    let work = files.len().saturating_add(pauses.len()).saturating_add(1)
     if !newly_detected {
-        if budget.ended_manifests >= MAX_ENDED_SESSIONS || budget.meta_bytes >= MAX_TOTAL_METADATA_BYTES { return }
+        if budget.ended_manifests >= MAX_ENDED_SESSIONS || budget.meta_bytes >= MAX_TOTAL_METADATA_BYTES
+            || budget.work_units >= MAX_RECOVERY_WORK {
+            record_recovery_note(mut budget, "$path: skipped ended manifest due to recovery budget")
+            return
+        }
         budget.ended_manifests += 1
         budget.meta_bytes = budget.meta_bytes.saturating_add(text.len())
+        budget.work_units = budget.work_units.saturating_add(work)
     }
     let dirty = false
     let repaired = false
     let all_verified = true
     let errors = isocast.proto.strings(isocast.proto.get(doc, "errors"))
+    let errors_seen = std.BTreeSet.new<str>()
+    for e in errors { errors_seen.insert(e.clone()) }
     let has_warnings_key = obj_has(doc, "warnings")
     let warnings = isocast.proto.strings(isocast.proto.get(doc, "warnings"))
+    let warnings_seen = std.BTreeSet.new<str>()
+    for w in warnings { warnings_seen.insert(w.clone()) }
     let video_recovery = isocast.proto.get(doc, "video_recovery")
-    let pauses = isocast.proto.items(isocast.proto.get(doc, "pauses"))
+    if !sidecar_error.is_empty() && push_unique(mut errors, mut errors_seen, sidecar_error) { dirty = true }
 
     if newly_detected {
         doc = obj_set(doc, "status", isocast.proto.string("interrupted"))
         doc = obj_set(doc, "stopped_at", isocast.proto.string(isocast.proto.timestamp(Host.wall())))
         dirty = true
-        let _ = push_unique(mut errors, "the recording process ended without finishing; only verified packet indexes can establish saved media")
+        let _ = push_unique(mut errors, mut errors_seen, "the recording process ended without finishing; only verified packet indexes can establish saved media")
         if !pauses.is_empty() {
             let last_pause = pauses[pauses.len() - 1]
             if isocast.proto.get(last_pause, "end_seconds").is_null() {
                 let at_v = isocast.proto.get(last_pause, "recoverable_seconds_at_pause").as_f64()
                 if at_v is .Some(at) && at.is_finite() && at >= 0.0 {
-                    let _ = push_unique(mut errors, "the take ended while paused; its earlier flushed commitment was ${fmt_seconds_9(at)} s")
+                    let _ = push_unique(mut errors, mut errors_seen, "the take ended while paused; its earlier flushed commitment was ${fmt_seconds_9(at)} s")
                 } else {
-                    let _ = push_unique(mut errors, "the take ended while paused without a verified commitment")
+                    let _ = push_unique(mut errors, mut errors_seen, "the take ended while paused without a verified commitment")
                 }
             }
         }
     }
 
-    let files = isocast.proto.items(isocast.proto.get(doc, "files"))
     let verified_ends: Vec<Option<f64>> = []
     let empty_rows: Vec<u64> = []
+    let has_pause_promise = pauses.any { p => !isocast.proto.get(p, "recoverable_seconds_at_pause").is_null() }
 
     for idx in 0..files.len() {
         let f = files[idx].clone()
@@ -966,11 +1193,10 @@ priv fn recover_manifest_file(
             f = obj_set(f, "duration_seconds", .Null)
             had_frames = false; had_duration = false
         }
-        let has_pause_promise = pauses.any { p => !isocast.proto.get(p, "recoverable_seconds_at_pause").is_null() }
         let fast_skip = false
         let outcome = if !is_plain_leaf(fpath) {
             RepairOutcome.Failed("invalid file name; recovery only repairs regular files in this folder")
-        } else if (entries.find_index { row => row.name == fpath }) is .Some(ei) {
+        } else if find_entry_desc(entries, fpath) is .Some(ei) {
             seen[ei] = true
             if !newly_detected && had_frames && had_duration && !has_pause_promise
                 && entries[ei].kind is .File && cache[ei].is_none() && fast_is_finalized_at(dir, entries[ei].name) {
@@ -1081,7 +1307,7 @@ priv fn recover_manifest_file(
                         }
                     }
                     if !shape_matches && !rep.tracks.is_empty() {
-                        if push_unique(mut errors, "$fpath: indexed video/audio track count differs from the manifest; source labels cannot be verified") {
+                        if push_unique(mut errors, mut errors_seen, "$fpath: indexed video/audio track count differs from the manifest; source labels cannot be verified") {
                             dirty = true
                         }
                     }
@@ -1100,7 +1326,7 @@ priv fn recover_manifest_file(
                     } else {
                         "$fpath: indexed media verified at launch from ${rep.fragments} crash-safe fragments that reached the disk: ${rep.summary}; indexes do not establish drop/repeat/audio-loss counts"
                     }
-                    if push_unique(mut errors, note_msg) { dirty = true }
+                    if push_unique(mut errors, mut errors_seen, note_msg) { dirty = true }
                 }
             },
             .EmptyReservation(why) => {
@@ -1122,16 +1348,16 @@ priv fn recover_manifest_file(
                 }
                 all_verified = false
                 verified_ends.push(.None)
-                if push_unique(mut warnings, "No recoverable commit in $fpath") { dirty = true }
-                if push_unique(mut errors, "$fpath: media could not be verified or finished; stored counts/duration, if any, are historical and not revalidated: $why") {
+                if push_unique(mut warnings, mut warnings_seen, "No recoverable commit in $fpath") { dirty = true }
+                if push_unique(mut errors, mut errors_seen, "$fpath: media could not be verified or finished; stored counts/duration, if any, are historical and not revalidated: $why") {
                     dirty = true
                 }
             },
             .Unrecognized(why) | .Failed(why) => {
                 all_verified = false
                 verified_ends.push(.None)
-                if push_unique(mut warnings, "No recoverable commit in $fpath") { dirty = true }
-                if push_unique(mut errors, "$fpath: media could not be verified or finished; stored counts/duration, if any, are historical and not revalidated: $why") {
+                if push_unique(mut warnings, mut warnings_seen, "No recoverable commit in $fpath") { dirty = true }
+                if push_unique(mut errors, mut errors_seen, "$fpath: media could not be verified or finished; stored counts/duration, if any, are historical and not revalidated: $why") {
                     dirty = true
                 }
             },
@@ -1186,12 +1412,22 @@ priv fn recover_manifest_file(
         }
     }
 
+    let min_verified_end: Option<f64> = if verified_ends.is_empty() {
+        .None
+    } else {
+        let best: Option<f64> = .None
+        for e in verified_ends {
+            let .Some(end) = e else { best = .None; break }
+            best = match best { .Some(cur) => .Some(std.num.min(cur, end)), .None => .Some(end) }
+        }
+        best
+    }
     for pause in pauses {
         if isocast.proto.get(pause, "recoverable_seconds_at_pause").as_f64() is .Some(promised) {
-            let covered = promised.is_finite() && promised >= 0.0 && !verified_ends.is_empty()
-                && (verified_ends.all { e => e is .Some(end) && end + 1e-6 >= promised })
+            let covered = promised.is_finite() && promised >= 0.0
+                && (min_verified_end is .Some(end) && end + 1e-6 >= promised)
             if !covered {
-                if push_unique(mut errors, "the earlier pause commitment of ${fmt_seconds_9(promised)} s cannot be verified for every file; no shorter promise was substituted") {
+                if push_unique(mut errors, mut errors_seen, "the earlier pause commitment of ${fmt_seconds_9(promised)} s cannot be verified for every file; no shorter promise was substituted") {
                     dirty = true
                 }
             }
@@ -1211,11 +1447,11 @@ priv fn recover_manifest_file(
         let encoded = doc.encode()
         if encoded.len() > MAX_MANIFEST_BYTES {
             persisted = false
-            let _ = push_unique(mut errors, "could not persist interrupted marker: recovered manifest exceeds 4 MiB")
+            let _ = push_unique(mut errors, mut errors_seen, "could not persist interrupted marker: recovered manifest exceeds 4 MiB")
             doc = obj_set(doc, "errors", isocast.proto.value(errors))
         } else if (try atomic_at(dir, name, encoded)).is_err() {
             persisted = false
-            let _ = push_unique(mut errors, "could not persist interrupted marker")
+            let _ = push_unique(mut errors, mut errors_seen, "could not persist interrupted marker")
             doc = obj_set(doc, "errors", isocast.proto.value(errors))
         }
     }
@@ -1285,7 +1521,7 @@ priv fn recover_folder(mut ctl: isocast.control.Controller, dir: str, nested: bo
 }
 
 priv fn recover_startup(mut ctl: isocast.control.Controller, roots: Vec<str>, active: str)
-    needs { mediaio.Storage, Host } {
+    needs { mediaio.Storage, Host, std.sys.Stdio } {
     let folders: Vec<str> = []
     if !active.is_empty() { folders.push(active.clone()) }
     for r in roots {
@@ -1293,6 +1529,9 @@ priv fn recover_startup(mut ctl: isocast.control.Controller, roots: Vec<str>, ac
     }
     let budget = RecoveryBudget {}
     for dir in folders { recover_dir(mut ctl, dir, true, false, mut budget) }
+    for note in budget.notes {
+        std.sys.Stdio.eprintln("isocastd: recovery: $note")
+    }
     sort_interrupted(mut ctl)
 }
 
@@ -1893,5 +2132,143 @@ test "failed final manifests back off per pass, stop when folder vanishes, and c
         assert s.pending_manifests.retry_at == 0
         let gone_errs = unresolved_manifest_errors(s.pending_manifests, "sess-2")
         assert gone_errs.len() == 1 && gone_errs[0].contains("unavailable")
+    }
+}
+
+test "recovery validates sidecars with multiplicity-preserving matching and bounds nested pauses" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let ctl = isocast.control.Controller.new(isocast.proto.parse_setup(r#"{"version":1}"#)?)
+        let dir = "/sidecar-bounds"
+        let row = r#"{"path":"take.mov","source":"program","kind":"program","width":320,"height":180,"fps":30,"audio":[]}"#
+        // 1. Primary with malformed empty pause entries is left untouched and reported via budget notes.
+        let bad_pauses = "{\"version\":1,\"setup\":\"show\",\"status\":\"recording\",\"started_at\":\"2026-12-31T10:00:00Z\",\"host_time_ns\":1,\"files\":[$row],\"pauses\":[{},{}],\"errors\":[]}"
+        atomic("$dir/bad-pauses.session.json", bad_pauses)?
+        // 2. Sidecar duplicating the single primary row (multiplicity 2 > 1) must be rejected while primary recovers cleanly.
+        let primary_dup = "{\"version\":1,\"setup\":\"show\",\"status\":\"recording\",\"started_at\":\"2026-12-31T10:01:00Z\",\"host_time_ns\":2,\"files\":[$row],\"errors\":[]}"
+        let sidecar_dup = "{\"version\":1,\"setup\":\"show\",\"status\":\"interrupted\",\"started_at\":\"2026-12-31T10:01:00Z\",\"host_time_ns\":2,\"files\":[$row,$row],\"pauses\":[{\"start_seconds\":0,\"time_seconds\":0}],\"errors\":[]}"
+        atomic("$dir/dup.session.json", primary_dup)?
+        atomic("$dir/dup.session.json.final", sidecar_dup)?
+        // 3. Sidecar legitimately omitting one of two original rows must be adopted cleanly.
+        let row2 = r#"{"path":"iso.mov","source":"cam","kind":"iso","width":320,"height":180,"fps":30,"audio":[]}"#
+        let primary_sub = "{\"version\":1,\"setup\":\"show\",\"status\":\"recording\",\"started_at\":\"2026-12-31T10:02:00Z\",\"host_time_ns\":3,\"files\":[$row,$row2],\"errors\":[]}"
+        let sidecar_sub = "{\"version\":1,\"setup\":\"show\",\"status\":\"complete\",\"started_at\":\"2026-12-31T10:02:00Z\",\"host_time_ns\":3,\"files\":[$row],\"errors\":[]}"
+        atomic("$dir/sub.session.json", primary_sub)?
+        atomic("$dir/sub.session.json.final", sidecar_sub)?
+        let b = RecoveryBudget {}
+        recover_dir(mut ctl, dir, false, false, mut b)
+        // Malformed primary untouched and noted.
+        assert (read_bounded_regular("$dir/bad-pauses.session.json", MAX_MANIFEST_BYTES) ?? "") == bad_pauses
+        assert b.notes.any { n => n.contains("bad-pauses.session.json") }
+        // Duplicate-row sidecar rejected; primary recovered with its original 1 row.
+        let dup_doc = std.json.Value.parse(read_bounded_regular("$dir/dup.session.json", MAX_MANIFEST_BYTES) ?? "") ?? .Null
+        assert isocast.proto.text(dup_doc, "status", "") == "interrupted"
+        assert isocast.proto.items(isocast.proto.get(dup_doc, "files")).len() == 1
+        assert isocast.proto.strings(isocast.proto.get(dup_doc, "errors")).any { e => e.contains("sidecar") }
+        // Strict-subset sidecar adopted as complete.
+        let sub_doc = std.json.Value.parse(read_bounded_regular("$dir/sub.session.json", MAX_MANIFEST_BYTES) ?? "") ?? .Null
+        assert isocast.proto.text(sub_doc, "status", "") == "complete"
+        assert isocast.proto.items(isocast.proto.get(sub_doc, "files")).len() == 1
+    }
+}
+
+test "recovery declines MKV with conflicting AAC sample rate and preserves pause commitment warnings" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let ctl = isocast.control.Controller.new(isocast.proto.parse_setup(r#"{"version":1}"#)?)
+        let dir = "/mkv-audio-check"
+        let mkv_bytes = make_mkv_bytes(3) ?? { assert false; return }
+        // Mutate SamplingFrequency (48000.0 -> 8000.0) while CodecPrivate ASC remains 48 kHz.
+        let pat = [0x40u8, 0xe7u8, 0x70u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+        let pos = 0u64
+        for i in 0..mkv_bytes.len() - 8 {
+            if std.bytes.eq(mkv_bytes.view_of()[i..i + 8], pat) { pos = i; break }
+        }
+        assert pos > 0
+        mkv_bytes.put_u64_be(pos, (8000.0f64).to_bits())
+        let snapshot = mkv_bytes.clone()
+        mediaio.Storage.write_atomic("$dir/take.mkv", mkv_bytes.view_of(), 0o600)?
+        let raw = r#"{"version":1,"setup":"show","status":"recording","started_at":"2026-12-31T12:00:00Z","host_time_ns":10,"files":[{"path":"take.mkv","source":"program","kind":"program","width":640,"height":360,"fps":30,"audio":[{"source":"tone","channels":2}],"start_offset_seconds":0}],"pauses":[{"start_seconds":0.1,"end_seconds":0.11,"time_seconds":0.1,"recoverable_seconds_at_pause":0.1}],"errors":[]}"#
+        atomic("$dir/take-1.session.json", raw)?
+        recover_folder(mut ctl, dir, false)
+        // Media left untouched, duration stays null, and pause commitment warning is emitted.
+        assert mediaio.SimControl.crash_snapshot("$dir/take.mkv", [])? == snapshot
+        assert ctl.interrupted.len() == 1
+        let rec = isocast.proto.get(ctl.interrupted[0], "recording")
+        assert isocast.proto.get(rec, "duration_seconds").is_null()
+        let errs = isocast.proto.strings(isocast.proto.get(rec, "errors"))
+        assert errs.any { e => e.contains("pause commitment of 0.100000000 s cannot be verified") }
+    }
+}
+
+test "transient sidecar read error leaves take recording until a later pass can adopt it" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        // Ops in recover_dir: 1 open_dir, 2 list_dir_at, 3 open_at(primary), 4 size, 5 read_at,
+        // 6 probe, 7 close(primary), 8 open_at(sidecar), 9 size(sidecar), 10 read_at(sidecar).
+        for fail_op in [8u64, 9u64, 10u64] {
+            let dir = "/sidecar-transient-$fail_op"
+            let primary = r#"{"version":1,"setup":"show","status":"recording","started_at":"2026-12-31T10:00:00Z","host_time_ns":7,"files":[],"errors":[]}"#
+            let sidecar = r#"{"version":1,"setup":"show","status":"complete","started_at":"2026-12-31T10:00:00Z","host_time_ns":7,"duration_seconds":1.5,"files":[],"errors":[]}"#
+            atomic("$dir/take-1.session.json", primary)?
+            atomic("$dir/take-1.session.json.final", sidecar)?
+            mediaio.SimControl.configure(mediaio.Faults { disconnect_on: .Some(fail_op) })
+            let ctl = isocast.control.Controller.new(isocast.proto.parse_setup(r#"{"version":1}"#)?)
+            let b1 = RecoveryBudget {}
+            recover_dir(mut ctl, dir, false, false, mut b1)
+            mediaio.SimControl.configure(mediaio.Faults {})
+            assert (read_bounded_regular("$dir/take-1.session.json", MAX_MANIFEST_BYTES) ?? "") == primary
+            assert ctl.interrupted.is_empty()
+            assert b1.notes.any { n => n.contains("transient read error") }
+            // Once the transient error clears, the next pass adopts `.final` as complete.
+            let b2 = RecoveryBudget {}
+            recover_dir(mut ctl, dir, false, false, mut b2)
+            let adopted = std.json.Value.parse(read_bounded_regular("$dir/take-1.session.json", MAX_MANIFEST_BYTES) ?? "") ?? .Null
+            assert isocast.proto.text(adopted, "status", "") == "complete"
+            assert ctl.interrupted.is_empty()
+        }
+    }
+}
+
+test "recovery accepts large audio_stops, errors and scenes lists within the 4 MiB manifest cap" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let dir = "/large-lists"
+        for stop_count in [1025u64, 10000u64] {
+            let stops: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(stop_count)
+            for i in 0..stop_count {
+                stops.push(isocast.proto.object([
+                    ("source", isocast.proto.string("mic")),
+                    ("track", isocast.proto.value(1u64)),
+                    ("time_seconds", isocast.proto.value(i)),
+                    ("reason", isocast.proto.string("stopped")),
+                ]))
+            }
+            let errs: Vec<std.json.Value> = Vec.with_capacity<std.json.Value>(5000)
+            for i in 0u64..5000u64 { errs.push(isocast.proto.string("mic stopped $i")) }
+            let frow = isocast.proto.object([
+                ("path", isocast.proto.string("take-$stop_count.mov")),
+                ("source", isocast.proto.string("program")),
+                ("kind", isocast.proto.string("program")),
+                ("width", isocast.proto.value(640u64)),
+                ("height", isocast.proto.value(360u64)),
+                ("fps", isocast.proto.value(30u64)),
+                ("audio", isocast.proto.array([])),
+                ("audio_stops", isocast.proto.array(stops)),
+            ])
+            let m = isocast.proto.object([
+                ("version", isocast.proto.value(1u64)),
+                ("setup", isocast.proto.string("show")),
+                ("status", isocast.proto.string("recording")),
+                ("started_at", isocast.proto.string("2026-12-31T10:00:00Z")),
+                ("host_time_ns", isocast.proto.value(stop_count)),
+                ("files", isocast.proto.array([frow])),
+                ("errors", isocast.proto.array(errs)),
+            ]).encode()
+            atomic("$dir/take-$stop_count.session.json", m)?
+        }
+        let ctl = isocast.control.Controller.new(isocast.proto.parse_setup(r#"{"version":1}"#)?)
+        recover_folder(mut ctl, dir, false)
+        assert ctl.interrupted.len() == 2
+        for stop_count in [1025u64, 10000u64] {
+            let saved = std.json.Value.parse(read_bounded_regular("$dir/take-$stop_count.session.json", MAX_MANIFEST_BYTES) ?? "") ?? .Null
+            assert isocast.proto.text(saved, "status", "") == "interrupted"
+        }
     }
 }

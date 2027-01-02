@@ -6,6 +6,42 @@ priv const MONITOR: u64 = 34
 priv struct Monitor {
     scene: u64 = 0, program: bool = true, baseline: bool = false, viewers: u32 = 0,
     width: u32 = 0, height: u32 = 0, fps: u32 = 0, revision: u64 = 0,
+    scene_lo: u64 = 0, scene_hi: u64 = 0,
+}
+
+priv fn find_scene_by_digest(setup: isocast.proto.Setup, lo: u64, hi: u64) -> Option<u64> {
+    if lo == 0 && hi == 0 { return .None }
+    for i in 0..setup.scenes.len() {
+        let (a, b) = sound_id_digest(setup.scenes[i].id)
+        if a == lo && b == hi { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_source_by_digest(setup: isocast.proto.Setup, lo: u64, hi: u64) -> Option<u64> {
+    if lo == 0 && hi == 0 { return .None }
+    for i in 0..setup.sources.len() {
+        let (a, b) = sound_id_digest(setup.sources[i].id)
+        if a == lo && b == hi { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_canvas_by_digest(setup: isocast.proto.Setup, lo: u64, hi: u64) -> Option<u64> {
+    if lo == 0 && hi == 0 { return .None }
+    for i in 0..setup.canvases.len() {
+        let (a, b) = sound_id_digest(setup.canvases[i].id)
+        if a == lo && b == hi { return .Some(i) }
+    }
+    .None
+}
+
+priv fn monitor_scene_index(setup: isocast.proto.Setup, watch: Monitor) -> Option<u64> {
+    if watch.program { return .None }
+    if watch.scene_lo != 0 || watch.scene_hi != 0 {
+        return find_scene_by_digest(setup, watch.scene_lo, watch.scene_hi)
+    }
+    if watch.scene < setup.scenes.len() { .Some(watch.scene) } else { .None }
 }
 
 priv fn join_monitor(mut s: Server, w: u32, rate: u32, baseline: bool, target: str) -> u64 fails { isocast.proto.RpcError } {
@@ -17,15 +53,22 @@ priv fn join_monitor(mut s: Server, w: u32, rate: u32, baseline: bool, target: s
     if height < 16 { fail isocast.proto.invalid("frames: preview too small") }
     let program = target == "program"
     let scene = 0u64
+    let scene_lo = 0u64
+    let scene_hi = 0u64
     if !program {
         let name = target.strip_prefix("scene:") ?? fail isocast.proto.invalid("frames.target: expected program or scene:ID")
         scene = s.ctl.setup.scenes.find_index { row => row.id == name } ?? fail isocast.proto.invalid("frames.target: unknown scene")
+        let (lo, hi) = sound_id_digest(name)
+        scene_lo = lo
+        scene_hi = hi
     }
     for i in 0..s.demand.monitors.len() {
         let watch = s.demand.monitors[i]
+        let same_target = watch.program == program &&
+            (program || (watch.scene_lo == scene_lo && watch.scene_hi == scene_hi))
         if watch.width != 0 && (watch.width != width || watch.height != height || watch.fps != fps ||
-            watch.baseline != baseline || watch.program != program || watch.scene != scene) { continue }
-        s.demand.monitors[i] = Monitor { width, height, fps, program, scene, baseline, viewers: watch.viewers+1, revision: watch.revision+1 }
+            watch.baseline != baseline || !same_target) { continue }
+        s.demand.monitors[i] = Monitor { width, height, fps, program, scene, baseline, viewers: watch.viewers+1, revision: watch.revision+1, scene_lo, scene_hi }
         s.demand.watching += 1
         s.demand.running = true
         if s.ctl.engine_state is .Idle { s.ctl.engine_state = .Starting }
@@ -85,6 +128,32 @@ test "privacy cut discards whole monitor records and retires a partial TLS recor
     assert !peers[1].drop && peers[1].out.is_empty()
     assert peers[2].drop && peers[2].out.is_empty()
     assert !peers[3].drop && peers[3].out.len() == 6
+}
+
+test "scene monitors follow scene ids across reorders and blank when the scene is removed" {
+    provide { Host.Disabled } {
+        let s = proj_test_server()?
+        let mid = join_monitor(mut s, 640, 30, false, "scene:s2")?
+        assert s.demand.monitors[mid].scene == 1 && !s.demand.monitors[mid].program
+        assert monitor_scene_index(s.ctl.setup, s.demand.monitors[mid]) == .Some(1)
+        // Reorder scenes so s2 moves to index 0 and s1 moves to index 1.
+        let rev = s.ctl.setup.clone()
+        rev.scenes = [s.ctl.setup.scenes[1].clone(), s.ctl.setup.scenes[0].clone()]
+        s.ctl.setup = rev
+        sync_target_views(mut s)
+        assert s.demand.monitors[mid].scene == 0
+        assert monitor_scene_index(s.ctl.setup, s.demand.monitors[mid]) == .Some(0)
+        // Remove s2 so only s1 remains; monitor must resolve to none and blank instead of drawing s1.
+        let only_s1 = s.ctl.setup.clone()
+        only_s1.scenes = [s.ctl.setup.scenes[1].clone()]
+        s.ctl.setup = only_s1
+        sync_target_views(mut s)
+        assert monitor_scene_index(s.ctl.setup, s.demand.monitors[mid]).is_none()
+        assert s.demand.monitors[mid].scene == s.ctl.setup.scenes.len()
+        let state = Demand { scene: monitor_scene_index(s.ctl.setup, s.demand.monitors[mid]) ?? s.ctl.setup.scenes.len(), epoch: 1 }
+        let pic = compose(s.ctl.setup, state, 0, View { width: 640, height: 360 }, [], [])
+        assert pic.layers.is_empty()
+    }
 }
 
 priv fn send_picture(mut s: Server, p: Sample, bytes: [u8]) {

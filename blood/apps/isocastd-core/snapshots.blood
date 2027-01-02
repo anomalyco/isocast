@@ -301,12 +301,15 @@ priv fn queue_picture(mut s: Server, caller: isocast.proto.Caller, req: isocast.
     let now = micros()
     let ms = if jpeg { std.num.min(10000u64, isocast.proto.number(p, "timeout_ms", 1000)) } else { 8000u64 }
     let settle_ms = if jpeg { std.num.max((ms*4)/5, ms.saturating_sub(200)) } else { ms.saturating_sub(500) }
-    let filter_text = (caller is .Plugin { .. }) && !s.ctl.cover.on &&
-        render_setup_raw(s, caller) != render_setup_raw(s, .LocalPerson { by: "local" })
+    let blocked_text = collect_blocked_text(s, caller)
+    let filter_text = !blocked_text.is_empty() || ((caller is .Plugin { .. }) && !s.ctl.cover.on &&
+        render_setup_raw(s, caller) != render_setup_raw(s, .LocalPerson { by: "local" }))
+    let restricted_caller = caller is .Plugin { .. }
     let request = SnapRequest { key: s.snap_next, epoch: s.demand.epoch, covered: s.ctl.cover.on,
         version: s.demand.version, cover_sig: if s.ctl.cover.on && v.source.is_empty() { cover_media_sig(s.ctl.setup) } else { "" },
         scene: v.scene.clone(), source: v.source.clone(), canvas: v.canvas.clone(), program: v.program, jpeg,
-        width, after: isocast.proto.number(p, "after", 0), until: now+ms*1000, settle: now+settle_ms*1000, filter_text }
+        width, after: isocast.proto.number(p, "after", 0), until: now+ms*1000, settle: now+settle_ms*1000,
+        filter_text, blocked_text, restricted_caller, data_read: plugin_data_read(s, caller) }
     if jpeg && !s.ctl.shutdown_requested { s.idle_until = std.num.max(s.idle_until, Host.wall()+FRAME_IDLE_MS) }
     s.snap_queue.push(SnapJob { client: req.client_id, peer: snap_peer, req_id_json: id,
         remote: is_remote, peer_key, caller: caller.clone(), cover_epoch: s.ctl.cover.epoch, target, request })
@@ -331,13 +334,25 @@ priv fn snapshot_client(s: Server, job: SnapJob) -> bool {
 
 priv fn snapshot_error(mut s: Server, job: SnapJob, reason: str) {
     if snapshot_client(s, job) {
-        queue(mut s, job.client, isocast.proto.failure(std.json.Value.parse(job.req_id_json) ?? .Null, isocast.proto.invalid(reason)))
+        let req_id = std.json.Value.parse(job.req_id_json) ?? .Null
+        queue(mut s, job.client, finalize_reply_error(s, is_client_restricted(s, job.client), req_id, isocast.proto.invalid(reason)))
     }
 }
 
 priv fn snapshot_reply(mut s: Server, job: SnapJob, move reply: SnapReply) needs { Host } {
+    if !snapshot_client(s, job) { return }
+    let snap_method = if job.request.jpeg { "frame" } else { "snapshot" }
+    let raw_source = job.request.jpeg && !job.request.source.is_empty()
+    let restricted = match deferred_authorize(s, job.client, snap_method, .Null, raw_source) {
+        .Dead => return,
+        .Denied(err) => {
+            let req_id = std.json.Value.parse(job.req_id_json) ?? .Null
+            queue(mut s, job.client, finalize_reply_error(s, true, req_id, err))
+            return
+        },
+        .Allowed { restricted } => restricted,
+    }
     if (job.client & WS_RPC_BIT) != 0 {
-        if !ws_target_alive(s, job.client) { return }
         if !snapshot_valid(s, job) || reply.epoch != s.demand.epoch {
             snapshot_error(mut s, job, "snapshot: cover changed during capture")
         } else if !snapshot_version_ok(s, job) {
@@ -353,8 +368,9 @@ priv fn snapshot_reply(mut s: Server, job: SnapJob, move reply: SnapReply) needs
                 out.consume(n) ?? break
             }
             let end = if !bytes.is_empty() && bytes[bytes.len()-1] == 10 { bytes.len()-1 } else { bytes.len() }
-            if (try std.text.from_utf8_slice(bytes[0..end])) is .Ok(text) { queue(mut s, job.client, text) }
-            else { snapshot_error(mut s, job, "snapshot: invalid reply encoding") }
+            if (try std.text.from_utf8_slice(bytes[0..end])) is .Ok(text) {
+                queue(mut s, job.client, finalize_reply_json(s, restricted, text))
+            } else { snapshot_error(mut s, job, "snapshot: invalid reply encoding") }
         } else {
             snapshot_error(mut s, job, scrub(s, reply.error))
         }
@@ -370,7 +386,11 @@ priv fn snapshot_reply(mut s: Server, job: SnapJob, move reply: SnapReply) needs
         snapshot_error(mut s, job, "snapshot: setup changed during capture")
     } else if micros() >= job.request.until {
         snapshot_error(mut s, job, "snapshot: timed out waiting for a frame")
-    } else if reply.output.take() is .Some(out) {
+    } else if reply.output.take() is .Some(raw_out) {
+        let .Some(out) = (if restricted { redact_snapshot_outbox(s, move raw_out) } else { Option<ipc.Outbox>.Some(move raw_out) }) else {
+            snapshot_error(mut s, job, "snapshot: invalid reply encoding")
+            return
+        }
         // Move large, already framed messages directly from the encoder,
         // keeping 256 KiB of headroom so follow-up replies or events do
         // not drop the connection while the picture drains.
@@ -414,27 +434,9 @@ priv fn snapshot_reply(mut s: Server, job: SnapJob, move reply: SnapReply) needs
 }
 
 priv fn snapshot_overlay(s: Server, caller: isocast.proto.Caller, r: SnapRequest) -> Option<typeset.Document> {
-    if r.covered || (r.program && r.canvas.is_empty() && !r.filter_text) { return .None }
-    if r.source.is_empty() {
-        let doc = build_text_doc(s, caller, r.scene, r.canvas)
-        if !doc.boxes.is_empty() { return .Some(doc) }
-    } else {
-        let raw = render_setup_raw(s, caller)
-        for src in isocast.proto.items(isocast.proto.get(raw, "sources")) {
-            if isocast.proto.text(src, "id", "") != r.source || isocast.proto.text(src, "kind", "") != "text" { continue }
-            let w = isocast.proto.dimension(src, "width", s.ctl.setup.canvas.width)
-            let h = isocast.proto.dimension(src, "height", s.ctl.setup.canvas.height)
-            let doc = typeset.Document { width: w, height: h, boxes: [] }
-            let label = isocast.proto.text(src, "text", "")
-            if isocast.proto.get(src, "data").as_str() is .Some(key) {
-                let raw = s.data.get(key) ?? "\"\""
-                label = (std.json.Value.parse(raw) ?? .Null).as_str() ?? raw.clone()
-            }
-            add_text(mut doc, src, isocast.proto.object([("width", isocast.proto.value(w)), ("height", isocast.proto.value(h))]), label)
-            return .Some(doc)
-        }
-    }
-    .None
+    if r.covered || !r.source.is_empty() || (r.program && r.canvas.is_empty() && !r.filter_text) { return .None }
+    let doc = build_chat_doc(s, caller, r.scene, r.canvas)
+    if !doc.boxes.is_empty() { .Some(doc) } else { .None }
 }
 
 priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host, Surfaces } {
@@ -453,8 +455,25 @@ priv fn pump_snapshots(mut s: Server, bus: SnapBus) needs { Host, Surfaces } {
     let i = 0u64
     while i < s.snap_queue.len() {
         let job = s.snap_queue[i]
+        if !snapshot_client(s, job) {
+            let _ = s.snap_queue.try_remove(i)
+            continue
+        }
+        let snap_method = if job.request.jpeg { "frame" } else { "snapshot" }
+        let raw_source = job.request.jpeg && !job.request.source.is_empty()
+        match deferred_authorize(s, job.client, snap_method, .Null, raw_source) {
+            .Dead => { let _ = s.snap_queue.try_remove(i); continue },
+            .Denied(err) => {
+                if s.snap_queue.try_remove(i) is .Some(old) {
+                    let req_id = std.json.Value.parse(old.req_id_json) ?? .Null
+                    queue(mut s, old.client, finalize_reply_error(s, true, req_id, err))
+                }
+                continue
+            },
+            .Allowed { .. } => {},
+        }
         let reason = if !snapshot_valid(s, job) { "snapshot: cover changed during capture" }
-            else if !snapshot_client(s, job) || s.ctl.shutdown_requested { "snapshot: cancelled" }
+            else if s.ctl.shutdown_requested { "snapshot: cancelled" }
             else if now >= job.request.until { "snapshot: timed out waiting for a frame" }
             else if !snapshot_version_ok(s, job) { "snapshot: setup changed during capture" }
             else { "" }

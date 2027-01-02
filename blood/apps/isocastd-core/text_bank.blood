@@ -1,0 +1,2834 @@
+/// Off-RT text source and inline text content rasterization, bounded LRU pixel
+/// caching, immutable native still-surface staging on bank 19201 (still_bind
+/// slots 128..191), file polling via atomic no-follow opens, on-air countdowns
+/// with next-second prefetch, Cover and restricted-caller filtering.
+namespace isocastd_core
+
+priv const MAX_TEXT_CHARS: u64 = 16384
+priv const MAX_TEXT_FILE_BYTES: u64 = 65540
+priv const MAX_TEXT_SLOTS: u64 = 64
+priv const TEXT_STILL_BASE: u32 = 128
+priv const SYNC_TEXT_STILL_BASE: u32 = 192
+priv const TEXT_BANK_ID: u16 = 19201
+priv const TEXT_FILE_POLL_NS: u64 = 500_000_000
+priv const TEXT_RETRY_NS: u64 = 16_000_000
+priv const TEXT_RETRY_MAX_NS: u64 = 1_000_000_000
+priv const INITIAL_TEXT_WAIT_TICKS: u64 = 2 * mediatime.TICKS_PER_SEC
+priv const TEXT_CACHE_MAX_ENTRIES: u64 = 32
+priv const TEXT_CACHE_MAX_BYTES: u64 = 33_554_432
+priv const TEXT_CACHE_ITEM_MAX_BYTES: u64 = 8_388_608
+
+@derive(Copy)
+priv enum TextMode { Literal, File, Data, Countdown }
+
+priv struct TextSpec {
+    mode: TextMode = .Literal,
+    text: str = "",
+    file: str = "",
+    data_key: str = "",
+    countdown_seconds: u32 = 0,
+    font: str = "Helvetica Neue",
+    size: f64 = 72.0,
+    weight: u32 = 400,
+    italic: bool = false,
+    color: u32 = 0xffffffff,
+    outline_width: f64 = 0.0,
+    outline_color: u32 = 0,
+    has_outline: bool = false,
+    shadow_x: f64 = 0.0,
+    shadow_y: f64 = 0.0,
+    shadow_color: u32 = 0,
+    has_shadow: bool = false,
+    background: u32 = 0,
+    has_background: bool = false,
+    align: typeset.Horizontal = .Left,
+    wrap_width: Option<u32> = .None,
+    raw_wrap_width: u64 = 0,
+    padding: u32 = 0,
+    line_height: f64 = 1.2,
+    width: Option<u32> = .None,
+    height: Option<u32> = .None,
+    raw_width: u64 = 0,
+    raw_height: u64 = 0,
+}
+
+priv struct LayoutTextNeed {
+    key: str,
+    base_key: str,
+    layout_path: str,
+    content: std.json.Value,
+    box_w: u32,
+    box_h: u32,
+}
+
+priv fn text_hex_nibble(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a' + 10).to_u32()) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A' + 10).to_u32()) }
+    .None
+}
+
+/// Parse #rgb, #rgba, #rrggbb or #rrggbbaa into straight sRGB 0xRRGGBBAA.
+priv fn parse_hex_rgba(value: str) -> Option<u32> {
+    let digits = value.strip_prefix("#") ?? return .None
+    let n = digits.len()
+    if n == 3 || n == 4 {
+        let r = text_hex_nibble(digits.byte(0))? * 17u32
+        let g = text_hex_nibble(digits.byte(1))? * 17u32
+        let b = text_hex_nibble(digits.byte(2))? * 17u32
+        let a = if n == 4 { text_hex_nibble(digits.byte(3))? * 17u32 } else { 255u32 }
+        return .Some((r << 24) | (g << 16) | (b << 8) | a)
+    }
+    if n == 6 || n == 8 {
+        let r = (text_hex_nibble(digits.byte(0))? << 4) | text_hex_nibble(digits.byte(1))?
+        let g = (text_hex_nibble(digits.byte(2))? << 4) | text_hex_nibble(digits.byte(3))?
+        let b = (text_hex_nibble(digits.byte(4))? << 4) | text_hex_nibble(digits.byte(5))?
+        let a = if n == 8 { (text_hex_nibble(digits.byte(6))? << 4) | text_hex_nibble(digits.byte(7))? } else { 255u32 }
+        return .Some((r << 24) | (g << 16) | (b << 8) | a)
+    }
+    .None
+}
+
+/// Exact parity with crates/isocast-protocol/src/data.rs::text_of.
+priv fn data_text_of(value: std.json.Value) -> str {
+    if value.is_null() { return "" }
+    if value.as_str() is .Some(s) { return s.clone() }
+    value.encode()
+}
+
+priv fn data_store_text(values: std.json.Value, key: str) -> str {
+    if key.is_empty() || !values.is_object() { return "" }
+    data_text_of(isocast.proto.get(values, key))
+}
+
+priv fn server_data_text(store: isocast.cues.DataStore, key: str) -> str {
+    let .Some(raw) = store.get(key) else { return "" }
+    let parsed = std.json.Value.parse(raw) ?? return raw
+    data_text_of(parsed)
+}
+
+priv fn parse_data_values(b: Bridge, d: Demand) -> std.json.Value {
+    let (ver, json) = b.data_store.with { cur => (cur.0, cur.1.clone()) }
+    if !json.is_empty() && (ver == d.data_version || d.data_len == 0) {
+        if (try std.json.Value.parse(json)) is .Ok(v) && v.is_object() { return v }
+    }
+    if d.data_len > 0 && d.data_len <= d.values.len() {
+        let slice = std.text.from_utf8_slice(d.values[0..d.data_len]) ?? "{}"
+        return std.json.Value.parse(slice) ?? .Null
+    }
+    .Null
+}
+
+priv fn parse_text_spec(v: std.json.Value, allow_countdown: bool) -> TextSpec {
+    let spec = TextSpec {}
+    if !v.is_object() { return spec }
+    let font = isocast.proto.text(v, "font", "Helvetica Neue")
+    if !font.is_empty() { spec.font = font }
+    if isocast.proto.get(v, "size").as_f64() is .Some(sz) && sz.is_finite() {
+        spec.size = std.num.clamp(sz, 1.0, 1000.0)
+    }
+    if isocast.proto.get(v, "weight").as_u64() is .Some(w) {
+        spec.weight = std.num.clamp(w, 1u64, 1000u64).to_u32()
+    }
+    spec.italic = isocast.proto.flag(v, "italic", false)
+    if isocast.proto.get(v, "color").as_str() is .Some(c) {
+        if parse_hex_rgba(c) is .Some(rgba) { spec.color = rgba }
+    }
+    let ov = isocast.proto.get(v, "outline")
+    if ov.is_object() {
+        let ow = isocast.proto.get(ov, "width").as_f64() ?? 0.0
+        let oc = parse_hex_rgba(isocast.proto.text(ov, "color", "")) ?? 0u32
+        if ow.is_finite() && ow > 0.0 && (oc & 255) != 0 {
+            spec.outline_width = std.num.clamp(ow, 0.0, 100.0)
+            spec.outline_color = oc
+            spec.has_outline = true
+        }
+    }
+    let shv = isocast.proto.get(v, "shadow")
+    if shv.is_object() {
+        let sx = isocast.proto.get(shv, "x").as_f64() ?? 2.0
+        let sy = isocast.proto.get(shv, "y").as_f64() ?? 2.0
+        let sc = parse_hex_rgba(isocast.proto.text(shv, "color", "")) ?? 0u32
+        if (sc & 255) != 0 {
+            spec.shadow_x = if sx.is_finite() { std.num.clamp(sx, -1000.0, 1000.0) } else { 0.0 }
+            spec.shadow_y = if sy.is_finite() { std.num.clamp(sy, -1000.0, 1000.0) } else { 0.0 }
+            spec.shadow_color = sc
+            spec.has_shadow = true
+        }
+    }
+    if isocast.proto.get(v, "background").as_str() is .Some(bg) {
+        if parse_hex_rgba(bg) is .Some(rgba) && (rgba & 255) != 0 {
+            spec.background = rgba
+            spec.has_background = true
+        }
+    }
+    spec.align = match isocast.proto.text(v, "align", "left") {
+        "center" => typeset.Horizontal.Center,
+        "right" => typeset.Horizontal.Right,
+        _ => typeset.Horizontal.Left,
+    }
+    if isocast.proto.get(v, "wrap_width").as_u64() is .Some(ww) && ww > 0 {
+        spec.raw_wrap_width = ww
+        spec.wrap_width = .Some(std.num.min(ww, MAX_PICTURE_DIMENSION.to_u64()).to_u32())
+    }
+    if isocast.proto.get(v, "padding").as_u64() is .Some(pad) {
+        spec.padding = std.num.min(pad, 2048u64).to_u32()
+    }
+    if isocast.proto.get(v, "line_height").as_f64() is .Some(lh) && lh.is_finite() {
+        spec.line_height = std.num.clamp(lh, 0.5, 3.0)
+    }
+    let wv = isocast.proto.get(v, "width").as_u64()
+    let hv = isocast.proto.get(v, "height").as_u64()
+    if wv is .Some(rw) && hv is .Some(rh) {
+        spec.raw_width = rw
+        spec.raw_height = rh
+        spec.width = .Some(std.num.clamp(rw, 1u64, MAX_PICTURE_DIMENSION.to_u64()).to_u32())
+        spec.height = .Some(std.num.clamp(rh, 1u64, MAX_PICTURE_DIMENSION.to_u64()).to_u32())
+    }
+    if allow_countdown && isocast.proto.get(v, "countdown_seconds").as_u64() is .Some(secs) && secs > 0 {
+        spec.mode = .Countdown
+        spec.countdown_seconds = std.num.clamp(secs, 1u64, 86400u64).to_u32()
+    } else if isocast.proto.get(v, "file").as_str() is .Some(f) && !f.trim().is_empty() {
+        spec.mode = .File
+        spec.file = f.clone()
+    } else if isocast.proto.get(v, "data").as_str() is .Some(k) && !k.is_empty() {
+        spec.mode = .Data
+        spec.data_key = k.clone()
+    } else {
+        spec.mode = .Literal
+        spec.text = isocast.proto.text(v, "text", "")
+    }
+    spec
+}
+
+priv fn text_clip_key(row: std.json.Value) -> std.json.Value {
+    isocast.proto.array([
+        isocast.proto.get(row, "id"),
+        isocast.proto.get(row, "text"),
+        isocast.proto.get(row, "file"),
+        isocast.proto.get(row, "data"),
+        isocast.proto.get(row, "countdown_seconds"),
+        isocast.proto.get(row, "font"),
+        isocast.proto.get(row, "size"),
+        isocast.proto.get(row, "weight"),
+        isocast.proto.get(row, "italic"),
+        isocast.proto.get(row, "color"),
+        isocast.proto.get(row, "outline"),
+        isocast.proto.get(row, "shadow"),
+        isocast.proto.get(row, "background"),
+        isocast.proto.get(row, "align"),
+        isocast.proto.get(row, "wrap_width"),
+        isocast.proto.get(row, "padding"),
+        isocast.proto.get(row, "line_height"),
+        isocast.proto.get(row, "width"),
+        isocast.proto.get(row, "height"),
+    ])
+}
+
+/// Exact parity with crates/isocast-engine/src/source.rs::countdown_text.
+priv fn countdown_text(left_ns: u64) -> str {
+    let seconds = if left_ns == 0 { 0u64 } else { (left_ns - 1u64) / 1_000_000_000u64 + 1u64 }
+    if seconds == 0 { return "" }
+    let h = seconds / 3600u64
+    let m = (seconds / 60u64) % 60u64
+    let s = seconds % 60u64
+    let ss = if s < 10 { "0$s" } else { "$s" }
+    if h == 0 {
+        "$m:$ss"
+    } else {
+        let mm = if m < 10 { "0$m" } else { "$m" }
+        "$h:$mm:$ss"
+    }
+}
+
+priv fn countdown_wait_ns(left_ns: u64) -> u64 {
+    if left_ns == 0 { return 0 }
+    let rem = left_ns % 1_000_000_000u64
+    if rem == 0 { 1_000_000_000u64 } else { rem }
+}
+
+/// Strip interior NULs and truncate to at most MAX_TEXT_CHARS Unicode scalars.
+priv fn sanitize_and_truncate_text(raw: str) -> (str, Option<u64>) {
+    let clean = if raw.contains("\u{0000}") { raw.replace("\u{0000}", "") } else { raw.clone() }
+    if clean.len() <= MAX_TEXT_CHARS { return (clean, .None) }
+    let total = 0u64
+    let cut_byte = 0u64
+    let has_cut = false
+    let i = 0u64
+    let n = clean.len()
+    while i < n {
+        let b = clean.byte(i)
+        let step = if b < 0x80u8 { 1u64 }
+            else if (b & 0xe0u8) == 0xc0u8 { 2u64 }
+            else if (b & 0xf0u8) == 0xe0u8 { 3u64 }
+            else { 4u64 }
+        if total == MAX_TEXT_CHARS {
+            cut_byte = i
+            has_cut = true
+        }
+        total += 1
+        i = std.num.min(n, i + step)
+    }
+    if !has_cut { return (clean, .None) }
+    (clean[0..cut_byte].clone(), .Some(total))
+}
+
+priv fn combine_text_warnings(first: Option<str>, second: Option<str>) -> Option<str> {
+    match (first, second) {
+        (.Some(a), .Some(b)) => .Some("$a; $b"),
+        (.Some(a), .None) => .Some(a.clone()),
+        (.None, .Some(b)) => .Some(b.clone()),
+        (.None, .None) => .None,
+    }
+}
+
+priv fn text_surround(spec: TextSpec) -> (u32, u32, u32, i32, i32) {
+    let outline_px = if spec.has_outline { spec.outline_width.ceil().to_u32() } else { 0u32 }
+    let sx = if spec.has_shadow { spec.shadow_x.round().to_i32() } else { 0i32 }
+    let sy = if spec.has_shadow { spec.shadow_y.round().to_i32() } else { 0i32 }
+    let sx_abs = if sx < 0 { (-sx).to_u32() } else { sx.to_u32() }
+    let sy_abs = if sy < 0 { (-sy).to_u32() } else { sy.to_u32() }
+    let margin = spec.padding + outline_px
+    (2 * margin + sx_abs, 2 * margin + sy_abs, outline_px, sx, sy)
+}
+
+priv fn text_font_px(spec: TextSpec) -> (u32, u32) {
+    let sz = std.num.clamp(spec.size.round().to_u32(), 1u32, 1000u32)
+    let lh = std.num.clamp((spec.size * spec.line_height).round().to_u32(), 1u32, 3000u32)
+    (sz, lh)
+}
+
+/// Convert premultiplied BGRA8 (from typeset) to straight-alpha BGRA8 (for the
+/// compositor shaders, which premultiply sampled textures themselves).
+priv fn unpremultiply_bgra(mut pixels: [u8]) {
+    let n = pixels.len()
+    let i = 0u64
+    while i + 4 <= n {
+        let a = pixels[i + 3].to_u32()
+        if a == 0 {
+            pixels[i] = 0u8
+            pixels[i + 1] = 0u8
+            pixels[i + 2] = 0u8
+        } else if a < 255 {
+            let half = a / 2u32
+            let b = (pixels[i].to_u32() * 255u32 + half) / a
+            let g = (pixels[i + 1].to_u32() * 255u32 + half) / a
+            let r = (pixels[i + 2].to_u32() * 255u32 + half) / a
+            pixels[i] = if b > 255 { 255u8 } else { b.to_u8() }
+            pixels[i + 1] = if g > 255 { 255u8 } else { g.to_u8() }
+            pixels[i + 2] = if r > 255 { 255u8 } else { r.to_u8() }
+        }
+        i += 4
+    }
+}
+
+priv fn fill_straight_bgra(w: u32, h: u32, rgba: u32) -> Vec<u8> {
+    let n = w.to_u64() * h.to_u64() * 4
+    let out = Vec.zeroed_u8(n)
+    let a = (rgba & 255).to_u8()
+    if a == 0 { return out }
+    let r = ((rgba >> 24) & 255).to_u8()
+    let g = ((rgba >> 16) & 255).to_u8()
+    let b = ((rgba >> 8) & 255).to_u8()
+    let dst = out.view_of_mut()
+    let i = 0u64
+    while i + 4 <= n {
+        dst[i] = b
+        dst[i + 1] = g
+        dst[i + 2] = r
+        dst[i + 3] = a
+        i += 4
+    }
+    move out
+}
+
+priv struct RenderedText {
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+    warning: Option<str> = .None,
+}
+
+priv struct ShapedTextPlan {
+    text: str,
+    width: u32,
+    height: u32,
+    wrap_px: u32,
+    no_wrap: bool,
+    warning: Option<str> = .None,
+}
+
+priv fn measure_text_plan(spec: TextSpec, raw_text: str) -> ShapedTextPlan needs { typeset.Typeset } {
+    let (text, trunc_total) = sanitize_and_truncate_text(raw_text)
+    let trunc_warn: Option<str> = if trunc_total is .Some(total) {
+        .Some("text was $total characters, over the $MAX_TEXT_CHARS character limit; truncated for drawing")
+    } else { .None }
+    let (surround_x, surround_y, _, _, _) = text_surround(spec)
+    let max_d = MAX_PICTURE_DIMENSION
+    let max_inner_w = if max_d > surround_x { max_d - surround_x } else { 1u32 }
+    let (font_sz, line_px) = text_font_px(spec)
+
+    if spec.width is .Some(fw) && spec.height is .Some(fh) {
+        let dim_warn: Option<str> = if spec.raw_width > max_d.to_u64() || spec.raw_height > max_d.to_u64() {
+            .Some("text size ${spec.raw_width}x${spec.raw_height} px exceeds the 8,192 px limit; clamped to ${fw}x${fh} px")
+        } else { .None }
+        let wrap_px = if spec.wrap_width is .Some(ww) { std.num.min(ww, max_inner_w) } else { 0u32 }
+        return ShapedTextPlan {
+            text, width: fw, height: fh, wrap_px, no_wrap: spec.wrap_width.is_none(),
+            warning: combine_text_warnings(trunc_warn, dim_warn),
+        }
+    }
+
+    if text.is_empty() {
+        let base_w = if spec.wrap_width is .Some(ww) { std.num.min(ww, max_inner_w) + surround_x } else { std.num.max(1u32, surround_x) }
+        let w = std.num.clamp(base_w, 1u32, max_d)
+        let h = std.num.clamp(std.num.max(1u32, surround_y), 1u32, max_d)
+        return ShapedTextPlan { text, width: w, height: h, wrap_px: 0, no_wrap: true, warning: trunc_warn }
+    }
+
+    let span = typeset.Span {
+        text: text.clone(), family: spec.font.clone(), size: font_sz,
+        weight: spec.weight, italic: spec.italic, color: spec.color,
+    }
+    if spec.wrap_width is .Some(ww) {
+        let wrap_clamped = spec.raw_wrap_width > max_inner_w.to_u64()
+        let eff_wrap = std.num.min(ww, max_inner_w)
+        let mdoc = typeset.Document.single(max_d, max_d, typeset.Paragraph {
+            spans: [span], wrap_width: eff_wrap, no_wrap: false,
+            exact_line_height: true, line_height: line_px, horizontal: spec.align,
+        })
+        let m = match try typeset.Typeset.measure(mdoc) {
+            .Ok(lay) if !lay.boxes.is_empty() => lay.boxes[0],
+            _ => typeset.Metrics { width: eff_wrap, height: line_px, lines: 1, truncated: false },
+        }
+        let nat_w = eff_wrap.to_u64() + surround_x.to_u64()
+        let nat_h = m.height.to_u64() + surround_y.to_u64()
+        let w = std.num.clamp(nat_w, 1u64, max_d.to_u64()).to_u32()
+        let h = std.num.clamp(if m.truncated { max_d.to_u64() } else { nat_h }, 1u64, max_d.to_u64()).to_u32()
+        let dim_warn: Option<str> = if wrap_clamped || m.truncated || nat_h > max_d.to_u64() {
+            let orig_w = if wrap_clamped { spec.raw_wrap_width + surround_x.to_u64() } else { nat_w }
+            .Some("text was ${orig_w}x${nat_h} px, over the 8,192 px limit; clipped to ${w}x${h} px - set width and height or wrap_width on the source")
+        } else { .None }
+        return ShapedTextPlan {
+            text, width: w, height: h, wrap_px: eff_wrap, no_wrap: false,
+            warning: combine_text_warnings(trunc_warn, dim_warn),
+        }
+    }
+
+    let mdoc = typeset.Document.single(max_d, max_d, typeset.Paragraph {
+        spans: [span.clone()], no_wrap: true, exact_line_height: true,
+        line_height: line_px, horizontal: spec.align,
+    })
+    let m = match try typeset.Typeset.measure(mdoc) {
+        .Ok(lay) if !lay.boxes.is_empty() => lay.boxes[0],
+        _ => typeset.Metrics { width: 1, height: line_px, lines: 1, truncated: false },
+    }
+    let nat_w = m.width.to_u64() + surround_x.to_u64()
+    let nat_h = m.height.to_u64() + surround_y.to_u64()
+    if nat_w > max_d.to_u64() {
+        let wdoc = typeset.Document.single(max_d, max_d, typeset.Paragraph {
+            spans: [span], wrap_width: max_inner_w, no_wrap: false,
+            exact_line_height: true, line_height: line_px, horizontal: spec.align,
+        })
+        let wm = match try typeset.Typeset.measure(wdoc) {
+            .Ok(lay) if !lay.boxes.is_empty() => lay.boxes[0],
+            _ => typeset.Metrics { width: max_inner_w, height: line_px, lines: 1, truncated: false },
+        }
+        let inner_w = if spec.align is .Left { wm.width } else { max_inner_w }
+        let w = std.num.clamp(inner_w.to_u64() + surround_x.to_u64(), 1u64, max_d.to_u64()).to_u32()
+        let new_h = wm.height.to_u64() + surround_y.to_u64()
+        let clipped_h = wm.truncated || new_h > max_d.to_u64()
+        let h = std.num.clamp(if clipped_h { max_d.to_u64() } else { new_h }, 1u64, max_d.to_u64()).to_u32()
+        let action = if clipped_h { "wrapped and clipped" } else { "wrapped" }
+        let dim_warn = Option<str>.Some("text was ${nat_w}x${nat_h} px, over the 8,192 px limit; $action to ${w}x${h} px - set width and height or wrap_width on the source")
+        return ShapedTextPlan {
+            text, width: w, height: h, wrap_px: max_inner_w, no_wrap: false,
+            warning: combine_text_warnings(trunc_warn, dim_warn),
+        }
+    }
+    if m.truncated || nat_h > max_d.to_u64() {
+        let w = std.num.clamp(nat_w, 1u64, max_d.to_u64()).to_u32()
+        let dim_warn = Option<str>.Some("text was ${nat_w}x${nat_h} px, over the 8,192 px limit; clipped to ${w}x${max_d} px - set width and height or wrap_width on the source")
+        return ShapedTextPlan {
+            text, width: w, height: max_d, wrap_px: 0, no_wrap: true,
+            warning: combine_text_warnings(trunc_warn, dim_warn),
+        }
+    }
+    let w = std.num.clamp(nat_w, 1u64, max_d.to_u64()).to_u32()
+    let h = std.num.clamp(nat_h, 1u64, max_d.to_u64()).to_u32()
+    ShapedTextPlan { text, width: w, height: h, wrap_px: 0, no_wrap: true, warning: trunc_warn }
+}
+
+priv fn measure_text_size(spec: TextSpec, raw_text: str) -> (u32, u32) needs { typeset.Typeset } {
+    let plan = measure_text_plan(spec, raw_text)
+    (plan.width, plan.height)
+}
+
+/// Measure an inline text content item or text source during CSS layout solving.
+priv fn measure_text_for_layout(content: std.json.Value, values: std.json.Value, bound_w: f32)
+    -> (f32, f32) needs { typeset.Typeset } {
+    measure_text_for_layout_files(content, values, std.BTreeMap.new<str, str>(), bound_w)
+}
+
+priv fn measure_text_for_layout_files(content: std.json.Value, values: std.json.Value,
+    file_texts: std.BTreeMap<str, str>, bound_w: f32)
+    -> (f32, f32) needs { typeset.Typeset } {
+    let spec = parse_text_spec(content, true)
+    let label = match spec.mode {
+        .Literal => spec.text.clone(),
+        .Data => data_store_text(values, spec.data_key),
+        .Countdown => countdown_text(spec.countdown_seconds.to_u64() * 1_000_000_000u64),
+        .File => file_texts.get_cloned(spec.file) ?? "",
+    }
+    if spec.width is .Some(fw) && spec.height is .Some(fh) {
+        return (fw.to_f32(), fh.to_f32())
+    }
+    if label.is_empty() && !spec.has_background && spec.padding == 0 && spec.wrap_width.is_none() {
+        return (0.0f32, 0.0f32)
+    }
+    let (w, h) = measure_text_size(spec, label)
+    if spec.wrap_width.is_none() && bound_w.is_finite() && bound_w > 0.0 && w.to_f32() > bound_w {
+        let (sx, _, _, _, _) = text_surround(spec)
+        let inner = (bound_w - sx.to_f32()).floor()
+        let ww = std.num.clamp(if inner < 1.0 { 1u32 } else { inner.to_u32() }, 1u32, MAX_PICTURE_DIMENSION)
+        let wrapped = spec.clone()
+        wrapped.wrap_width = .Some(ww)
+        let (_, wh) = measure_text_size(wrapped, label)
+        return (bound_w, wh.to_f32())
+    }
+    (w.to_f32(), h.to_f32())
+}
+
+/// Rasterize `raw_text` using `spec` into straight-alpha BGRA8.
+priv fn render_text_bitmap(spec: TextSpec, raw_text: str) -> RenderedText needs { typeset.Typeset } {
+    let plan = measure_text_plan(spec, raw_text)
+    let w = plan.width
+    let h = plan.height
+    let bg = if spec.has_background { spec.background } else { 0u32 }
+    if plan.text.is_empty() {
+        return RenderedText { width: w, height: h, bgra: fill_straight_bgra(w, h, bg), warning: plan.warning }
+    }
+    let (surround_x, surround_y, outline_px, sx, sy) = text_surround(spec)
+    let sx_neg = if sx < 0 { (-sx).to_u32() } else { 0u32 }
+    let sy_neg = if sy < 0 { (-sy).to_u32() } else { 0u32 }
+    let origin_x = spec.padding + outline_px + sx_neg
+    let origin_y = spec.padding + outline_px + sy_neg
+    if origin_x >= w || origin_y >= h {
+        return RenderedText { width: w, height: h, bgra: fill_straight_bgra(w, h, bg), warning: plan.warning }
+    }
+    let (font_sz, line_px) = text_font_px(spec)
+    let doc_w = if w > surround_x { w } else { std.num.min(MAX_PICTURE_DIMENSION, surround_x + 1u32) }
+    let doc_h = if h > surround_y { h } else { std.num.min(MAX_PICTURE_DIMENSION, surround_y + 1u32) }
+    if doc_w <= surround_x || doc_h <= surround_y {
+        return RenderedText { width: w, height: h, bgra: fill_straight_bgra(w, h, bg), warning: plan.warning }
+    }
+    let para = typeset.Paragraph {
+        spans: [typeset.Span {
+            text: plan.text, family: spec.font.clone(), size: font_sz,
+            weight: spec.weight, italic: spec.italic, color: spec.color,
+        }],
+        wrap_width: plan.wrap_px,
+        no_wrap: plan.no_wrap,
+        exact_line_height: true,
+        line_height: line_px,
+        horizontal: spec.align,
+        vertical: .Top,
+        background: bg,
+        padding: spec.padding,
+        stroke: if spec.has_outline { typeset.Stroke { width: outline_px, color: spec.outline_color } } else { typeset.Stroke {} },
+        shadow: if spec.has_shadow { typeset.Shadow { x: sx, y: sy, color: spec.shadow_color } } else { typeset.Shadow {} },
+    }
+    let doc = typeset.Document.single(doc_w, doc_h, move para)
+    let bitmap = match try typeset.Typeset.rasterize(doc) {
+        .Ok(bm) => bm,
+        .Err(_) => return RenderedText { width: w, height: h, bgra: fill_straight_bgra(w, h, bg), warning: plan.warning },
+    }
+    let pixels = bitmap.pixels
+    if doc_w != w || doc_h != h {
+        let cropped = Vec.zeroed_u8(w.to_u64() * h.to_u64() * 4)
+        let row_bytes = w.to_u64() * 4
+        let src_stride = doc_w.to_u64() * 4
+        let dst = cropped.view_of_mut()
+        for y in 0..h.to_u64() {
+            let so = y * src_stride
+            let doff = y * row_bytes
+            for k in 0..row_bytes { dst[doff + k] = pixels[so + k] }
+        }
+        pixels = move cropped
+    }
+    unpremultiply_bgra(mut pixels.view_of_mut())
+    RenderedText { width: w, height: h, bgra: move pixels, warning: plan.warning }
+}
+
+/// Read up to MAX_TEXT_FILE_BYTES from a local regular text file via Host's
+/// atomic no-follow open. Returns (trimmed text, was_byte_truncated).
+priv fn read_text_file_host(path: str, halt: Atomic<bool>, stop: Atomic<bool>) -> (str, bool)
+    needs { Host } fails { Fault } {
+    if path.is_empty() { fail fault("empty text file path") }
+    let fsize = 0u64
+    let handle = Host.picture_open(path, std.u64.MAX, mut fsize)
+    if handle < 0 { fail fault("$path: could not open text file") }
+    defer Host.picture_close(handle)
+    let cap = MAX_TEXT_FILE_BYTES + 1u64
+    let buf = Vec.with_capacity_u8(std.num.min(fsize, cap))
+    let chunk = [0u8; 8192]
+    while buf.len() < cap {
+        if halt.load(.Acquire) || stop.load(.Acquire) { fail fault("$path: cancelled") }
+        let want = std.num.min(8192u64, cap - buf.len())
+        let got = Host.picture_read(handle, mut chunk[0..want])
+        if got < 0 { fail fault("$path: could not read text file") }
+        if got == 0 { break }
+        buf.push_bytes(chunk[0..got.to_u64()])
+    }
+    let truncated = buf.len() > MAX_TEXT_FILE_BYTES
+    let valid_len = if truncated { MAX_TEXT_FILE_BYTES } else { buf.len() }
+    if truncated {
+        // Trim a partial trailing UTF-8 sequence when the byte cap fell mid-codepoint.
+        let trim = 0u64
+        while trim < 4 && valid_len > 0 {
+            if (try std.text.from_utf8_slice(buf[0..valid_len])).is_ok() { break }
+            valid_len -= 1
+            trim += 1
+        }
+    }
+    let text = std.text.from_utf8_slice(buf[0..valid_len]) ?? fail fault("$path: stream did not contain valid UTF-8")
+    (text.trim_end().clone(), truncated)
+}
+
+// --- Off-RT text worker & bounded LRU cache ---
+
+priv fn text_mode_eq(a: TextMode, b: TextMode) -> bool {
+    match (a, b) {
+        (.Literal, .Literal) => true,
+        (.File, .File) => true,
+        (.Data, .Data) => true,
+        (.Countdown, .Countdown) => true,
+        _ => false,
+    }
+}
+
+priv fn warn_kind_of(warn: Option<str>) -> u8 {
+    let .Some(msg) = warn else { return 0u8 }
+    if msg.contains("could not read") { return 3u8 }
+    if msg.contains("8,192") { return 2u8 }
+    if msg.contains("truncated") { return 1u8 }
+    4u8
+}
+
+priv enum TextReq {
+    Render {
+        slot: u64, seq: u64, id: str, want_key: str,
+        spec: TextSpec, text: str, prefetch: bool,
+    },
+    InitFile {
+        slot: u64, seq: u64, id: str, want_key: str,
+        spec: TextSpec, path: str, lock_size: bool, is_content: bool,
+    },
+    PollFile {
+        slot: u64, seq: u64, id: str, want_key: str,
+        spec: TextSpec, path: str, lock_size: bool, is_content: bool,
+    },
+    ClearSlot { slot: u64 },
+}
+
+priv enum TextReply {
+    Ready {
+        slot: u64, seq: u64, id: str, rendered_key: str,
+        width: u32, height: u32, still_id: u64, prefetch: bool,
+        shown_text: str, lock_w: u32, lock_h: u32, warn_kind: u8, warning: Option<str>,
+    },
+    Unchanged { slot: u64, seq: u64 },
+    Failed { slot: u64, seq: u64, id: str, warn_kind: u8, warning: Option<str> },
+}
+
+priv struct TextCacheEntry {
+    key: str,
+    width: u32,
+    height: u32,
+    bgra: Vec<u8>,
+    warning: Option<str>,
+}
+
+priv struct TextCache {
+    entries: Vec<TextCacheEntry> = [],
+    bytes: u64 = 0,
+}
+
+priv fn text_cache_key(spec: TextSpec, text: str) -> str {
+    let fw = spec.width ?? 0u32
+    let fh = spec.height ?? 0u32
+    let ww = spec.wrap_width ?? 0u32
+    let align_code = match spec.align { .Left => 0u32, .Center => 1u32, .Right => 2u32 }
+    let fl_it = if spec.italic { 1u32 } else { 0u32 }
+    let fl_out = if spec.has_outline { 1u32 } else { 0u32 }
+    let fl_sh = if spec.has_shadow { 1u32 } else { 0u32 }
+    let fl_bg = if spec.has_background { 1u32 } else { 0u32 }
+    let header = "${spec.font}|${spec.size}|${spec.weight}|$fl_it|${spec.color}|$fl_out:${spec.outline_width}:${spec.outline_color}|$fl_sh:${spec.shadow_x}:${spec.shadow_y}:${spec.shadow_color}|$fl_bg:${spec.background}|$align_code|$ww:${spec.raw_wrap_width}|${spec.padding}|${spec.line_height}|$fw:$fh:${spec.raw_width}:${spec.raw_height}|"
+    let h = std.enc.hex_32(std.crypto.sha256("$header$text"))
+    "$header$h:${text.len()}"
+}
+
+priv fn text_cache_get(mut cache: TextCache, key: str) -> Option<(u32, u32, Vec<u8>, Option<str>)> {
+    let idx = cache.entries.find_index { e => e.key == key } ?? return .None
+    let entry = cache.entries.try_remove(idx) ?? return .None
+    let res = (entry.width, entry.height, entry.bgra.clone(), entry.warning.clone())
+    cache.entries.push(move entry)
+    .Some(res)
+}
+
+priv fn text_cache_put(mut cache: TextCache, key: str, width: u32, height: u32, bgra: [u8], warning: Option<str>) {
+    let sz = bgra.len()
+    if sz == 0 || sz > TEXT_CACHE_ITEM_MAX_BYTES { return }
+    if (cache.entries.find_index { e => e.key == key }) is .Some(idx) {
+        if cache.entries.try_remove(idx) is .Some(old) {
+            cache.bytes = cache.bytes.saturating_sub(old.bgra.len())
+        }
+    }
+    while !cache.entries.is_empty() && (cache.entries.len() >= TEXT_CACHE_MAX_ENTRIES || cache.bytes + sz > TEXT_CACHE_MAX_BYTES) {
+        if cache.entries.try_remove(0) is .Some(old) {
+            cache.bytes = cache.bytes.saturating_sub(old.bgra.len())
+        }
+    }
+    let copy = Vec.with_capacity_u8(sz)
+    copy.push_bytes(bgra)
+    cache.bytes += sz
+    cache.entries.push(TextCacheEntry { key: key.clone(), width, height, bgra: move copy, warning: warning.clone() })
+}
+
+priv fn text_worker_stopping(b: Bridge) -> bool {
+    b.halt.load(.Acquire) || b.text_stop.load(.Acquire)
+}
+
+priv fn drop_text_reply(reply: TextReply) needs { Host } {
+    if reply is .Ready { still_id, .. } && still_id != 0 {
+        Host.still_drop(still_id)
+    }
+}
+
+priv fn drain_stopped_texts(b: Bridge) needs { Host } {
+    while b.text_done.try_recv() is .Ok(reply) {
+        drop_text_reply(reply)
+    }
+}
+
+priv struct TextWorkerSlot {
+    seq: u64 = 0,
+    last_key: str = "",
+    last_text: str = "",
+    has_text: bool = false,
+    locked_w: u32 = 0,
+    locked_h: u32 = 0,
+}
+
+priv fn render_cached_and_stage(mut cache: TextCache, spec: TextSpec, text: str)
+    -> (u32, u32, u64, Option<str>) needs { Host, typeset.Typeset } {
+    let key = text_cache_key(spec, text)
+    if text_cache_get(mut cache, key) is .Some((w, h, bgra, warn)) {
+        let still_id = Host.still_stage(bgra.view_of(), w, h, true)
+        return (w, h, still_id, warn)
+    }
+    let rendered = render_text_bitmap(spec, text)
+    let still_id = Host.still_stage(rendered.bgra.view_of(), rendered.width, rendered.height, true)
+    text_cache_put(mut cache, key, rendered.width, rendered.height, rendered.bgra.view_of(), rendered.warning)
+    (rendered.width, rendered.height, still_id, rendered.warning)
+}
+
+priv fn file_trunc_warning(warn: Option<str>, file_truncated: bool) -> Option<str> {
+    if !file_truncated { return warn.clone() }
+    if warn is .Some(w) && w.contains("truncated") { return .Some(w.clone()) }
+    let note = "text file exceeded the $MAX_TEXT_CHARS character limit; truncated for drawing"
+    combine_text_warnings(.Some(note), warn)
+}
+
+priv fn worker_handle_init_file(mut cache: TextCache, mut slots: Vec<TextWorkerSlot>, b: Bridge,
+    slot: u64, seq: u64, id: str, want_key: str, spec: TextSpec, path: str, lock_size: bool, is_content: bool)
+    -> Option<TextReply> needs { Host, typeset.Typeset } {
+    if slot < slots.len() { slots[slot] = TextWorkerSlot { seq } }
+    match try read_text_file_host(path, b.halt, b.text_stop) {
+        .Ok((contents, file_truncated)) => {
+            if text_worker_stopping(b) { return .None }
+            let (w, h, still_id, warn) = render_cached_and_stage(mut cache, spec, contents)
+            let full_warn = file_trunc_warning(warn, file_truncated)
+            let wk = warn_kind_of(full_warn)
+            if still_id == 0 {
+                return .Some(TextReply.Failed { slot, seq, id: id.clone(), warn_kind: wk, warning: full_warn })
+            }
+            if slot < slots.len() {
+                slots[slot].seq = seq
+                slots[slot].last_key = want_key.clone()
+                slots[slot].last_text = contents.clone()
+                slots[slot].has_text = true
+                if lock_size {
+                    slots[slot].locked_w = w
+                    slots[slot].locked_h = h
+                }
+            }
+            .Some(TextReply.Ready {
+                slot, seq, id: id.clone(), rendered_key: want_key.clone(), width: w, height: h, still_id,
+                prefetch: false, shown_text: contents, lock_w: w, lock_h: h, warn_kind: wk, warning: full_warn,
+            })
+        },
+        .Err(_) => {
+            if is_content {
+                let (w, h, still_id, _) = render_cached_and_stage(mut cache, spec, "")
+                let warn = Option<str>.Some("text content: could not read $path; it shows no text until it can")
+                if still_id == 0 {
+                    return .Some(TextReply.Failed { slot, seq, id: id.clone(), warn_kind: 3u8, warning: warn })
+                }
+                if slot < slots.len() {
+                    slots[slot].seq = seq
+                    slots[slot].last_text = ""
+                    slots[slot].has_text = false
+                }
+                .Some(TextReply.Ready {
+                    slot, seq, id: id.clone(), rendered_key: want_key.clone(), width: w, height: h, still_id,
+                    prefetch: false, shown_text: "", lock_w: 0, lock_h: 0, warn_kind: 3u8, warning: warn,
+                })
+            } else {
+                .Some(TextReply.Failed { slot, seq, id: id.clone(), warn_kind: 3u8, warning: .Some("$id: could not read $path") })
+            }
+        },
+    }
+}
+
+priv fn worker_handle_poll_file(mut cache: TextCache, mut slots: Vec<TextWorkerSlot>, b: Bridge,
+    slot: u64, seq: u64, id: str, want_key: str, spec: TextSpec, path: str, lock_size: bool, is_content: bool)
+    -> Option<TextReply> needs { Host, typeset.Typeset } {
+    match try read_text_file_host(path, b.halt, b.text_stop) {
+        .Ok((contents, file_truncated)) => {
+            if text_worker_stopping(b) { return .None }
+            let same = slot < slots.len() && slots[slot].seq == seq && slots[slot].has_text && slots[slot].last_text == contents
+            if same { return .Some(TextReply.Unchanged { slot, seq }) }
+            let draw_spec = spec.clone()
+            if slot < slots.len() && slots[slot].seq == seq && slots[slot].last_key != want_key {
+                slots[slot].last_key = want_key.clone()
+                slots[slot].locked_w = 0
+                slots[slot].locked_h = 0
+            }
+            if lock_size && draw_spec.width.is_none() && slot < slots.len() && slots[slot].seq == seq && slots[slot].locked_w > 0 && slots[slot].locked_h > 0 {
+                draw_spec.width = .Some(slots[slot].locked_w)
+                draw_spec.height = .Some(slots[slot].locked_h)
+            }
+            let (w, h, still_id, warn) = render_cached_and_stage(mut cache, draw_spec, contents)
+            let full_warn = file_trunc_warning(warn, file_truncated)
+            let wk = warn_kind_of(full_warn)
+            if still_id == 0 {
+                return .Some(TextReply.Failed { slot, seq, id: id.clone(), warn_kind: wk, warning: full_warn })
+            }
+            if slot < slots.len() {
+                slots[slot].seq = seq
+                slots[slot].last_key = want_key.clone()
+                slots[slot].last_text = contents.clone()
+                slots[slot].has_text = true
+                if lock_size && slots[slot].locked_w == 0 {
+                    slots[slot].locked_w = w
+                    slots[slot].locked_h = h
+                }
+            }
+            .Some(TextReply.Ready {
+                slot, seq, id: id.clone(), rendered_key: want_key.clone(), width: w, height: h, still_id,
+                prefetch: false, shown_text: contents, lock_w: w, lock_h: h, warn_kind: wk, warning: full_warn,
+            })
+        },
+        .Err(_) => {
+            // Match Rust content.rs: clear inline text content when its file disappears.
+            if is_content && slot < slots.len() && slots[slot].seq == seq && (slots[slot].has_text || !slots[slot].last_text.is_empty()) {
+                slots[slot].has_text = false
+                slots[slot].last_text = ""
+                let (w, h, still_id, _) = render_cached_and_stage(mut cache, spec, "")
+                let warn = Option<str>.Some("text content: could not read $path; it shows no text until it can")
+                if still_id == 0 {
+                    return .Some(TextReply.Failed { slot, seq, id: id.clone(), warn_kind: 3u8, warning: warn })
+                }
+                return .Some(TextReply.Ready {
+                    slot, seq, id: id.clone(), rendered_key: want_key.clone(), width: w, height: h, still_id,
+                    prefetch: false, shown_text: "", lock_w: 0, lock_h: 0, warn_kind: 3u8, warning: warn,
+                })
+            }
+            .Some(TextReply.Unchanged { slot, seq })
+        },
+    }
+}
+
+priv fn text_worker(b: Bridge, _cfg: Settings) needs { Host, typeset.Typeset } {
+    let cache = TextCache {}
+    let slots: Vec<TextWorkerSlot> = []
+    for _ in 0..MAX_TEXT_SLOTS { slots.push(TextWorkerSlot {}) }
+    while !text_worker_stopping(b) {
+        let .Ok(req) = (try b.text_reqs.recv()) else { break }
+        if text_worker_stopping(b) { break }
+        let reply_opt: Option<TextReply> = match req {
+            .ClearSlot { slot } => {
+                if slot < slots.len() { slots[slot] = TextWorkerSlot {} }
+                .None
+            },
+            .Render { slot, seq, id, want_key, spec, text, prefetch } => {
+                let (w, h, still_id, warn) = render_cached_and_stage(mut cache, spec, text)
+                if text_worker_stopping(b) {
+                    if still_id != 0 { Host.still_drop(still_id) }
+                    break
+                }
+                let wk = warn_kind_of(warn)
+                if still_id == 0 {
+                    .Some(TextReply.Failed { slot, seq, id, warn_kind: wk, warning: warn })
+                } else {
+                    .Some(TextReply.Ready {
+                        slot, seq, id: id.clone(), rendered_key: want_key.clone(), width: w, height: h, still_id,
+                        prefetch, shown_text: text, lock_w: w, lock_h: h, warn_kind: wk, warning: warn,
+                    })
+                }
+            },
+            .InitFile { slot, seq, id, want_key, spec, path, lock_size, is_content } => {
+                worker_handle_init_file(mut cache, mut slots, b, slot, seq, id, want_key, spec, path, lock_size, is_content)
+            },
+            .PollFile { slot, seq, id, want_key, spec, path, lock_size, is_content } => {
+                worker_handle_poll_file(mut cache, mut slots, b, slot, seq, id, want_key, spec, path, lock_size, is_content)
+            },
+        }
+        if reply_opt is .Some(reply) {
+            if text_worker_stopping(b) {
+                drop_text_reply(reply)
+                break
+            }
+            if b.text_done.try_send(reply.clone()).is_err() {
+                drop_text_reply(reply)
+            }
+        }
+    }
+}
+
+// --- Media-thread TextBank ---
+
+priv struct TextSlot {
+    id: str = "",
+    base_key: str = "",
+    layout_path: str = "",
+    key: str = "",
+    is_content: bool = false,
+    is_layout_content: bool = false,
+    priority: u8 = 0,          // 3 = Cover, 2 = on-air/ISO, 1 = off-air
+    spec: TextSpec = TextSpec {},
+    resolved_file: str = "",
+    seq: u64 = 0,
+    in_flight: bool = false,
+    prefetch_flight: bool = false,
+    dirty: bool = false,
+    holding_old: bool = false,
+    file_bootstrapping: bool = false,
+    ready: bool = false,
+    failed: bool = false,
+    still_id: u64 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    shown_text: str = "",
+    want_text: str = "",
+    rendered_key: str = "",
+    last_poll_ns: u64 = 0,
+    retry_at_ns: u64 = 0,
+    retry_count: u32 = 0,
+    locked_w: u32 = 0,
+    locked_h: u32 = 0,
+    // Countdown state
+    countdown_since: Option<u64> = .None,
+    next_text: str = "",
+    next_still_id: u64 = 0,
+    next_w: u32 = 0,
+    next_h: u32 = 0,
+}
+
+priv struct CachedSceneLayoutNeeds {
+    scene_id: str,
+    raw_scene: std.json.Value,
+    canvas_w: u32,
+    canvas_h: u32,
+    needs: Vec<LayoutTextNeed>,
+}
+
+priv struct TextBank {
+    slots: Vec<TextSlot> = [],
+    sent: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
+    changes: std.BTreeMap<str, u32> = std.BTreeMap.new<str, u32>(),
+    warnings: Vec<str> = [],
+    warned_keys: std.BTreeSet<str> = std.BTreeSet.new<str>(),
+    last_data_ver: u64 = std.u64.MAX,
+    cached_values: std.json.Value = .Null,
+    file_texts: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>(),
+    file_ver: u64 = 0,
+    last_covered: bool = false,
+    last_epoch: u64 = 0,
+    off_air_layouts: Vec<CachedSceneLayoutNeeds> = [],
+}
+
+priv fn text_retry_delay_ns(attempt: u32) -> u64 {
+    let shift = std.num.min(attempt, 6u32)
+    std.num.min(TEXT_RETRY_NS << shift, TEXT_RETRY_MAX_NS)
+}
+
+priv fn drop_text_slot_stills(mut s: TextSlot, slot_idx: u64) needs { Host } {
+    let dw = 0u32
+    let dh = 0u32
+    let _ = Host.still_bind(TEXT_STILL_BASE + slot_idx.to_u32(), 0u64, 0u64, mut dw, mut dh)
+    if s.still_id != 0 { Host.still_drop(s.still_id); s.still_id = 0 }
+    if s.next_still_id != 0 { Host.still_drop(s.next_still_id); s.next_still_id = 0 }
+    s.next_text = ""
+    s.width = 0
+    s.height = 0
+}
+
+priv fn close_texts(mut bank: TextBank) needs { Host, Surfaces } {
+    for i in 0..bank.slots.len() {
+        drop_text_slot_stills(mut bank.slots[i], i)
+    }
+    Surfaces.free_bank(TEXT_BANK_ID) ?? ()
+    bank.slots.clear()
+}
+
+/// Emit at most one warning per `(slot_key, kind)` for the lifetime of the bank.
+priv fn push_text_warning_keyed(mut bank: TextBank, slot_key: str, warn_kind: u8, warn: Option<str>) {
+    let .Some(msg) = warn else { return }
+    if msg.is_empty() || bank.warnings.len() >= 32 { return }
+    let dedup = "$slot_key:$warn_kind"
+    if !bank.warned_keys.insert(dedup) { return }
+    bank.warnings.push(msg.clone())
+}
+
+priv fn queue_text_state(mut bank: TextBank, id: str, state: u32) {
+    if id.starts_with("\u{0001}") { return }
+    if state == 0 {
+        if bank.sent.contains(id) { bank.changes.insert(id.clone(), 0u32) }
+        else { let _ = bank.changes.remove(id) }
+    } else if bank.sent.get_cloned(id) != .Some(state) {
+        bank.changes.insert(id.clone(), state)
+    }
+}
+
+priv fn report_texts(b: Bridge, mut bank: TextBank) needs { reactor.Reactor } {
+    while !bank.changes.is_empty() && b.notes.len() < 64 {
+        let (id, state) = bank.changes.pop_first() ?? break
+        input_notice(b, id, state)
+        if state == 0 { let _ = bank.sent.remove(id) }
+        else { bank.sent.insert(id, state) }
+    }
+    while !bank.warnings.is_empty() && b.notes.len() < 64 {
+        let msg = bank.warnings.try_remove(0) ?? break
+        let bytes = [0u8; 256]
+        let len = std.slice.copy_bytes(mut bytes, msg)
+        notice(b, .PictureWarning { bytes, len })
+    }
+}
+
+priv fn text_effective_spec(s: TextSlot) -> TextSpec {
+    let sp = s.spec.clone()
+    if s.locked_w > 0 && s.locked_h > 0 {
+        sp.width = .Some(s.locked_w)
+        sp.height = .Some(s.locked_h)
+    }
+    sp
+}
+
+/// Dispatch at most ONE non-prefetch job for slot `idx`. If already in flight,
+/// mark `dirty = true` so the newest state is sent immediately upon reply.
+priv fn dispatch_text_slot(mut s: TextSlot, idx: u64, reqs: std.sync.Channel<TextReq>,
+    file_texts: std.BTreeMap<str, str>) {
+    if s.in_flight {
+        s.dirty = true
+        return
+    }
+    let req = if s.spec.mode is .File {
+        if file_texts.get_cloned(s.spec.file) is .Some(ft) && !s.file_bootstrapping {
+            TextReq.Render {
+                slot: idx, seq: s.seq, id: s.id.clone(), want_key: s.key.clone(),
+                spec: text_effective_spec(s), text: ft, prefetch: false,
+            }
+        } else {
+            TextReq.InitFile {
+                slot: idx, seq: s.seq, id: s.id.clone(), want_key: s.key.clone(),
+                spec: s.spec.clone(), path: s.resolved_file.clone(),
+                lock_size: !s.is_content, is_content: s.is_content,
+            }
+        }
+    } else {
+        TextReq.Render {
+            slot: idx, seq: s.seq, id: s.id.clone(), want_key: s.key.clone(),
+            spec: text_effective_spec(s), text: s.want_text.clone(), prefetch: false,
+        }
+    }
+    if reqs.try_send(move req).is_ok() {
+        s.in_flight = true
+        s.dirty = false
+        s.retry_at_ns = 0
+    } else {
+        s.dirty = true
+    }
+}
+
+priv fn drain_text_replies(mut bank: TextBank, b: Bridge, covered: bool, now_ns: u64) needs { Host } {
+    while b.text_done.try_recv() is .Ok(reply) {
+        match move reply {
+            .Ready { slot, seq, id, rendered_key, width, height, still_id, prefetch, shown_text, lock_w, lock_h, warn_kind, warning } => {
+                if slot >= bank.slots.len() || bank.slots[slot].seq != seq {
+                    if still_id != 0 { Host.still_drop(still_id) }
+                    continue
+                }
+                let warn_id = if bank.slots[slot].base_key.is_empty() { bank.slots[slot].id.clone() } else { bank.slots[slot].base_key.clone() }
+                push_text_warning_keyed(mut bank, warn_id, warn_kind, warning)
+                if prefetch {
+                    bank.slots[slot].prefetch_flight = false
+                    if rendered_key != bank.slots[slot].key {
+                        if still_id != 0 { Host.still_drop(still_id) }
+                        continue
+                    }
+                    if bank.slots[slot].next_still_id != 0 { Host.still_drop(bank.slots[slot].next_still_id) }
+                    bank.slots[slot].next_still_id = still_id
+                    bank.slots[slot].next_text = shown_text
+                    bank.slots[slot].next_w = width
+                    bank.slots[slot].next_h = height
+                    continue
+                }
+                bank.slots[slot].in_flight = false
+                if still_id == 0 {
+                    bank.slots[slot].retry_at_ns = now_ns + text_retry_delay_ns(bank.slots[slot].retry_count)
+                    bank.slots[slot].retry_count = std.num.min(bank.slots[slot].retry_count + 1, 6u32)
+                    if !(bank.slots[slot].spec.mode is .File) { bank.slots[slot].dirty = true }
+                    if bank.slots[slot].want_text.is_empty() || bank.slots[slot].holding_old || !bank.slots[slot].ready {
+                        drop_text_slot_stills(mut bank.slots[slot], slot)
+                        bank.slots[slot].ready = false
+                        bank.slots[slot].holding_old = false
+                    }
+                    if !bank.slots[slot].ready {
+                        bank.slots[slot].failed = true
+                        queue_text_state(mut bank, id, TEXT_UNAVAILABLE)
+                    }
+                    continue
+                }
+                let stale = rendered_key != bank.slots[slot].key
+                if stale && (covered || !bank.slots[slot].holding_old) {
+                    Host.still_drop(still_id)
+                    bank.slots[slot].dirty = true
+                    continue
+                }
+                bank.slots[slot].retry_count = 0
+                if bank.slots[slot].still_id != 0 { Host.still_drop(bank.slots[slot].still_id) }
+                bank.slots[slot].still_id = still_id
+                bank.slots[slot].width = width
+                bank.slots[slot].height = height
+                bank.slots[slot].shown_text = shown_text.clone()
+                bank.slots[slot].rendered_key = rendered_key.clone()
+                if !bank.slots[slot].is_content && (bank.slots[slot].spec.mode is .File | .Countdown) &&
+                    !stale && bank.slots[slot].locked_w == 0 && lock_w > 0 && lock_h > 0 {
+                    bank.slots[slot].locked_w = lock_w
+                    bank.slots[slot].locked_h = lock_h
+                }
+                if bank.slots[slot].spec.mode is .File {
+                    let fkey = bank.slots[slot].spec.file.clone()
+                    if !fkey.is_empty() && bank.file_texts.get_cloned(fkey) != .Some(shown_text.clone()) {
+                        bank.file_texts.insert(fkey, shown_text.clone())
+                        bank.file_ver += 1
+                    }
+                    if bank.slots[slot].file_bootstrapping && bank.slots[slot].is_layout_content &&
+                        bank.slots[slot].spec.raw_width == 0 && !shown_text.is_empty() {
+                        // Wait for motion to re-solve with the real file size on this tick.
+                        bank.slots[slot].ready = false
+                    } else {
+                        bank.slots[slot].ready = true
+                    }
+                    bank.slots[slot].file_bootstrapping = false
+                } else {
+                    bank.slots[slot].ready = true
+                }
+                bank.slots[slot].holding_old = stale
+                bank.slots[slot].failed = false
+                queue_text_state(mut bank, id, 0u32)
+            },
+            .Unchanged { slot, seq } => {
+                if slot < bank.slots.len() && bank.slots[slot].seq == seq {
+                    bank.slots[slot].in_flight = false
+                }
+            },
+            .Failed { slot, seq, id, warn_kind, warning } => {
+                if slot >= bank.slots.len() || bank.slots[slot].seq != seq { continue }
+                bank.slots[slot].in_flight = false
+                let warn_id = if bank.slots[slot].base_key.is_empty() { bank.slots[slot].id.clone() } else { bank.slots[slot].base_key.clone() }
+                push_text_warning_keyed(mut bank, warn_id, warn_kind, warning)
+                if bank.slots[slot].spec.mode is .File {
+                    bank.slots[slot].file_bootstrapping = false
+                    if !bank.slots[slot].ready {
+                        bank.slots[slot].failed = true
+                        queue_text_state(mut bank, id, TEXT_UNAVAILABLE)
+                    }
+                } else {
+                    bank.slots[slot].dirty = true
+                    bank.slots[slot].retry_at_ns = now_ns + text_retry_delay_ns(bank.slots[slot].retry_count)
+                    bank.slots[slot].retry_count = std.num.min(bank.slots[slot].retry_count + 1, 6u32)
+                    if bank.slots[slot].want_text.is_empty() || bank.slots[slot].holding_old {
+                        drop_text_slot_stills(mut bank.slots[slot], slot)
+                        bank.slots[slot].ready = false
+                        bank.slots[slot].holding_old = false
+                    }
+                    if !bank.slots[slot].ready {
+                        bank.slots[slot].failed = true
+                        queue_text_state(mut bank, id, TEXT_UNAVAILABLE)
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Drop any held previous pictures across Cover or epoch boundaries, refresh
+/// cached data values only when `data_version` changed, and drain worker
+/// replies BEFORE layout motion runs so file-text sizes take effect on the
+/// same tick.
+priv fn prepare_text_tick(mut bank: TextBank, b: Bridge, d: Demand) -> (std.json.Value, u64) needs { Host } {
+    if bank.last_data_ver != d.data_version {
+        bank.cached_values = parse_data_values(b, d)
+        bank.last_data_ver = d.data_version
+    }
+    if d.covered || d.covered != bank.last_covered || d.epoch != bank.last_epoch {
+        for i in 0..bank.slots.len() {
+            if bank.slots[i].holding_old {
+                drop_text_slot_stills(mut bank.slots[i], i)
+                bank.slots[i].ready = false
+                bank.slots[i].holding_old = false
+                bank.slots[i].dirty = true
+            }
+        }
+        bank.last_covered = d.covered
+        bank.last_epoch = d.epoch
+    }
+    let now_ns = (mediatime.rescale(Host.now_ticks().to_i64(), 1_000_000_000, mediatime.TICKS_PER_SEC, .Floor, 0) ?? 0).to_u64()
+    drain_text_replies(mut bank, b, d.covered, now_ns)
+    (bank.cached_values.clone(), bank.file_ver)
+}
+
+priv struct WantedText {
+    id: str,
+    base_key: str,
+    layout_path: str,
+    key: str,
+    is_content: bool,
+    is_layout_content: bool,
+    priority: u8,
+    spec: TextSpec,
+    resolved_file: str,
+}
+
+priv fn push_wanted_unique(mut out: Vec<WantedText>, w: WantedText) {
+    for i in 0..out.len() {
+        if out[i].id == w.id && (!w.is_layout_content || out[i].layout_path == w.layout_path) {
+            if w.priority > out[i].priority { out[i].priority = w.priority }
+            return
+        }
+    }
+    out.push(w.clone())
+}
+
+priv fn build_layout_text_spec(content: std.json.Value, box_w: u32, box_h: u32) -> TextSpec {
+    let spec = parse_text_spec(content, false)
+    if spec.width.is_none() || spec.height.is_none() {
+        if spec.wrap_width.is_none() {
+            let (sx, _, _, _, _) = text_surround(spec)
+            let inner = if box_w > sx { box_w - sx } else { 1u32 }
+            spec.wrap_width = .Some(std.num.clamp(inner, 1u32, MAX_PICTURE_DIMENSION))
+        }
+        spec.width = .Some(std.num.clamp(box_w, 1u32, MAX_PICTURE_DIMENSION))
+        spec.height = .Some(std.num.clamp(box_h, 1u32, MAX_PICTURE_DIMENSION))
+    }
+    spec
+}
+
+/// Collect unsized inline text items from `items`. When `skip_layout_items` is
+/// true, items with a `layout` object are skipped because their box-sized slots
+/// are created directly from layout solving (avoiding duplicate slots).
+priv fn collect_inline_items_for_scene(setup: isocast.proto.Setup, rows: std.json.Value, cfg: Settings,
+    priority: u8, skip_layout_items: bool, mut seen_sc: std.BTreeSet<str>, depth: u64, mut out: Vec<WantedText>) {
+    if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return }
+    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    for row in isocast.proto.items(rows) {
+        let src = isocast.proto.text(row, "source", "")
+        let nested_sc = isocast.proto.text(row, "scene", "")
+        let content = isocast.proto.get(row, "content")
+        let has_lay = isocast.proto.get(row, "layout").is_object()
+        if src.is_empty() && nested_sc.is_empty() && content.is_object() &&
+            isocast.proto.text(content, "kind", "") == "text" {
+            if !(skip_layout_items && has_lay) {
+                let tid = isocast.proto.text_content_key(content, 0, 0)
+                let spec = parse_text_spec(content, false)
+                let rf = if spec.mode is .File { picture_path(spec.file, cfg) } else { "" }
+                push_wanted_unique(mut out, WantedText {
+                    id: tid.clone(), base_key: tid.clone(), layout_path: "", key: tid,
+                    is_content: true, is_layout_content: false, priority, spec, resolved_file: rf,
+                })
+            }
+        }
+        let kids = isocast.proto.get(row, "children")
+        if kids.is_array() {
+            collect_inline_items_for_scene(setup, kids, cfg, priority, skip_layout_items, mut seen_sc, depth + 1, mut out)
+        }
+        if !nested_sc.is_empty() && seen_sc.insert(nested_sc.clone()) {
+            for sc in raw_scenes {
+                if isocast.proto.text(sc, "id", "") == nested_sc {
+                    collect_inline_items_for_scene(setup, isocast.proto.get(sc, "items"), cfg, priority,
+                        false, mut seen_sc, depth + 1, mut out)
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_scene_text_sources(setup: isocast.proto.Setup, raw_sc: std.json.Value,
+    mut ids: std.BTreeSet<str>) {
+    picture_refs(raw_sc, 0, mut ids)
+    let seen = std.BTreeSet.new<str>()
+    let visits = 0u64
+    snapshot_item_refs(setup, isocast.proto.get(raw_sc, "items"), mut ids, mut seen, mut visits, 0)
+    let added = true
+    let round = 0u32
+    while added && round < 8 {
+        added = false
+        round += 1
+        for src in setup.sources {
+            if !ids.contains(src.id) { continue }
+            let before = ids.len()
+            snapshot_mask_refs(setup, src.filters, mut ids)
+            if ids.len() > before { added = true }
+        }
+    }
+}
+
+priv fn add_source_wants(setup: isocast.proto.Setup, ids: std.BTreeSet<str>, cfg: Settings,
+    priority: u8, mut out: Vec<WantedText>) {
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "text" { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if !ids.contains(id) || !source_enabled(setup, id) { continue }
+        let key = text_clip_key(row).encode()
+        let spec = parse_text_spec(row, true)
+        let rf = if spec.mode is .File { picture_path(spec.file, cfg) } else { "" }
+        push_wanted_unique(mut out, WantedText {
+            id, base_key: "", layout_path: "", key,
+            is_content: false, is_layout_content: false, priority, spec, resolved_file: rf,
+        })
+    }
+}
+
+priv fn items_have_layout_inline_text(rows: std.json.Value, depth: u64) -> bool {
+    if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return false }
+    for row in isocast.proto.items(rows) {
+        let src = isocast.proto.text(row, "source", "")
+        let nested_sc = isocast.proto.text(row, "scene", "")
+        let content = isocast.proto.get(row, "content")
+        if src.is_empty() && nested_sc.is_empty() && content.is_object() &&
+            isocast.proto.text(content, "kind", "") == "text" &&
+            isocast.proto.get(row, "layout").is_object() {
+            return true
+        }
+        let kids = isocast.proto.get(row, "children")
+        if kids.is_array() && items_have_layout_inline_text(kids, depth + 1) { return true }
+    }
+    false
+}
+
+priv fn cached_off_air_layout_needs(mut cache: Vec<CachedSceneLayoutNeeds>, raw_sc: std.json.Value,
+    canvas: isocast.proto.Canvas, raw_sources: [std.json.Value], values: std.json.Value,
+    file_texts: std.BTreeMap<str, str>) -> Vec<LayoutTextNeed> needs { typeset.Typeset } {
+    let sid = isocast.proto.text(raw_sc, "id", "")
+    for i in 0..cache.len() {
+        if cache[i].scene_id == sid && cache[i].canvas_w == canvas.width &&
+            cache[i].canvas_h == canvas.height && cache[i].raw_scene == raw_sc {
+            return cache[i].needs.clone()
+        }
+    }
+    let solved = collect_layout_scene_text_needs(raw_sc, canvas, raw_sources, values, file_texts)
+    if (cache.find_index { c => c.scene_id == sid }) is .Some(ci) {
+        cache[ci] = CachedSceneLayoutNeeds {
+            scene_id: sid, raw_scene: raw_sc.clone(), canvas_w: canvas.width,
+            canvas_h: canvas.height, needs: solved.clone(),
+        }
+    } else if cache.len() < 256 {
+        cache.push(CachedSceneLayoutNeeds {
+            scene_id: sid, raw_scene: raw_sc.clone(), canvas_w: canvas.width,
+            canvas_h: canvas.height, needs: solved.clone(),
+        })
+    }
+    solved
+}
+
+priv fn add_scene_wants(setup: isocast.proto.Setup, raw_sc: std.json.Value, raw_sources: [std.json.Value],
+    values: std.json.Value, file_texts: std.BTreeMap<str, str>, cfg: Settings, priority: u8,
+    is_cover: bool, mut off_air_cache: Vec<CachedSceneLayoutNeeds>, mut out: Vec<WantedText>) needs { typeset.Typeset } {
+    let src_ids = std.BTreeSet.new<str>()
+    collect_scene_text_sources(setup, raw_sc, mut src_ids)
+    add_source_wants(setup, src_ids, cfg, priority, mut out)
+    let uses_lay = scene_uses_layout(raw_sc)
+    if uses_lay && !is_cover && items_have_layout_inline_text(isocast.proto.get(raw_sc, "items"), 0) {
+        let needs_list = if priority < 2u8 {
+            cached_off_air_layout_needs(mut off_air_cache, raw_sc, setup.canvas, raw_sources, values, file_texts)
+        } else {
+            collect_layout_scene_text_needs(raw_sc, setup.canvas, raw_sources, values, file_texts)
+        }
+        for n in needs_list {
+            let spec = build_layout_text_spec(n.content, n.box_w, n.box_h)
+            let rf = if spec.mode is .File { picture_path(spec.file, cfg) } else { "" }
+            push_wanted_unique(mut out, WantedText {
+                id: n.key.clone(), base_key: n.base_key.clone(), layout_path: n.layout_path.clone(),
+                key: n.key.clone(), is_content: true, is_layout_content: true, priority, spec, resolved_file: rf,
+            })
+        }
+    }
+    let seen_sc = std.BTreeSet.new<str>()
+    collect_inline_items_for_scene(setup, isocast.proto.get(raw_sc, "items"), cfg, priority,
+        uses_lay && !is_cover, mut seen_sc, 0, mut out)
+    // Extra canvases (vertical / canvases.* / custom canvas overrides) use unsized keys.
+    if raw_sc is .Object { keys, values: vals } {
+        for j in 0..keys.len() {
+            let k = keys.get(j)
+            let v = vals.get(j)
+            if k == "vertical" && v.is_object() {
+                collect_inline_items_for_scene(setup, isocast.proto.get(v, "items"), cfg, priority, false, mut seen_sc, 0, mut out)
+            } else if k == "canvases" && v is .Object { values: cvals, .. } {
+                for ci in 0..cvals.len() {
+                    let cv = cvals.get(ci)
+                    if cv.is_object() {
+                        collect_inline_items_for_scene(setup, isocast.proto.get(cv, "items"), cfg, priority, false, mut seen_sc, 0, mut out)
+                    }
+                }
+            } else if k != "items" && v.is_object() && isocast.proto.get(v, "items").is_array() {
+                collect_inline_items_for_scene(setup, isocast.proto.get(v, "items"), cfg, priority, false, mut seen_sc, 0, mut out)
+            }
+        }
+    }
+}
+
+/// Collect all wanted text sources and inline text items in strict priority order:
+///   3 = Cover (keeps unsized slots for static Cover layout compatibility)
+///   2 = On-air scene (plus outgoing scene during transition, vertical, ISOs)
+///   1 = Off-air scenes (pre-warmed for blink-free scene switching)
+priv fn wanted_texts_prioritized(setup: isocast.proto.Setup, d: Demand, values: std.json.Value,
+    file_texts: std.BTreeMap<str, str>, cfg: Settings, mut off_air_cache: Vec<CachedSceneLayoutNeeds>)
+    -> Vec<WantedText> needs { typeset.Typeset } {
+    let out: Vec<WantedText> = []
+    let raw_scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    // Prune cached off-air layouts for scenes no longer present in setup.
+    let live_ids: Vec<str> = [isocast.proto.text(sc, "id", "") for sc in raw_scenes]
+    let kept_cache: Vec<CachedSceneLayoutNeeds> = [c.clone() for c in off_air_cache if live_ids.contains(c.scene_id)]
+    off_air_cache = move kept_cache
+
+    // Priority 3: Cover scene and Cover media.
+    let cover_ids = std.BTreeSet.new<str>()
+    for id in isocast.proto.cover_media(setup) ?? [] { let _ = cover_ids.insert(id.clone()) }
+    add_source_wants(setup, cover_ids, cfg, 3u8, mut out)
+    let cover_scene = isocast.proto.text(setup.cover, "scene", "")
+    if !cover_scene.is_empty() {
+        for sc in raw_scenes {
+            if isocast.proto.text(sc, "id", "") == cover_scene {
+                add_scene_wants(setup, sc, raw_sources.view_of(), values, file_texts, cfg, 3u8, true, mut off_air_cache, mut out)
+            }
+        }
+    }
+
+    // Priority 2: On-air scene, preview scene, vertical scene, and ISO text sources.
+    let iso_ids = std.BTreeSet.new<str>()
+    for src in setup.sources { if src.iso { let _ = iso_ids.insert(src.id.clone()) } }
+    let iso = isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "iso")
+    if isocast.proto.flag(iso, "enabled", false) {
+        for id in isocast.proto.strings(isocast.proto.get(iso, "sources")) { let _ = iso_ids.insert(id.clone()) }
+    }
+    add_source_wants(setup, iso_ids, cfg, 2u8, mut out)
+
+    let on_air_indices: Vec<u64> = []
+    if d.scene < raw_scenes.len() { on_air_indices.push(d.scene) }
+    if d.preview is .Some(pv) && pv < raw_scenes.len() && !on_air_indices.contains(pv) { on_air_indices.push(pv) }
+    if !setup.canvases.is_empty() && d.vertical < raw_scenes.len() && !on_air_indices.contains(d.vertical) {
+        on_air_indices.push(d.vertical)
+    }
+    for idx in on_air_indices {
+        add_scene_wants(setup, raw_scenes[idx], raw_sources.view_of(), values, file_texts, cfg, 2u8, false, mut off_air_cache, mut out)
+    }
+
+    // Priority 1: Remaining off-air scenes (cached by raw scene JSON + canvas size).
+    for i in 0..raw_scenes.len() {
+        if on_air_indices.contains(i) { continue }
+        if !cover_scene.is_empty() && isocast.proto.text(raw_scenes[i], "id", "") == cover_scene { continue }
+        add_scene_wants(setup, raw_scenes[i], raw_sources.view_of(), values, file_texts, cfg, 1u8, false, mut off_air_cache, mut out)
+    }
+    out
+}
+
+priv fn initial_text_value(spec: TextSpec, values: std.json.Value) -> str {
+    match spec.mode {
+        .Literal => spec.text.clone(),
+        .Data => data_store_text(values, spec.data_key),
+        .Countdown => countdown_text(spec.countdown_seconds.to_u64() * 1_000_000_000u64),
+        .File => "",
+    }
+}
+
+priv fn can_hold_previous_still(s: TextSlot, next_spec: TextSpec, next_file: str, covered: bool) -> bool {
+    !covered && s.ready && s.still_id != 0 && !s.file_bootstrapping &&
+        text_mode_eq(s.spec.mode, next_spec.mode) &&
+        s.spec.data_key == next_spec.data_key &&
+        s.resolved_file == next_file
+}
+
+priv fn slot_matches_wanted(s: TextSlot, w: WantedText) -> bool {
+    if s.id.is_empty() { return false }
+    if s.id == w.id && (!w.is_layout_content || s.layout_path.is_empty() || w.layout_path.is_empty() || s.layout_path == w.layout_path) {
+        return true
+    }
+    s.is_layout_content && w.is_layout_content &&
+        !w.layout_path.is_empty() && s.layout_path == w.layout_path
+}
+
+priv fn allocate_text_slot(mut bank: TextBank, b: Bridge, priority: u8) -> Option<u64> needs { Host } {
+    if (bank.slots.find_index { s => s.id.is_empty() }) is .Some(free) {
+        return .Some(free)
+    }
+    let victim: Option<u64> = .None
+    let victim_prio = priority
+    for i in 0..bank.slots.len() {
+        let sp = bank.slots[i].priority
+        if sp < victim_prio {
+            victim_prio = sp
+            victim = .Some(i)
+        }
+    }
+    let .Some(idx) = victim else { return .None }
+    let old_id = bank.slots[idx].id.clone()
+    drop_text_slot_stills(mut bank.slots[idx], idx)
+    let _ = b.text_reqs.try_send(.ClearSlot { slot: idx })
+    let next_seq = bank.slots[idx].seq + 1
+    bank.slots[idx] = TextSlot { seq: next_seq }
+    queue_text_state(mut bank, old_id, 0u32)
+    .Some(idx)
+}
+
+priv fn report_text_slot_overflow(mut bank: TextBank, w: WantedText) {
+    if w.priority < 2u8 { return }
+    if w.is_content {
+        push_text_warning_keyed(mut bank, "inline-limit", 4u8,
+            .Some("Scene exceeded the $MAX_TEXT_SLOTS-slot text limit; some inline text items could not be drawn"))
+    } else {
+        queue_text_state(mut bank, w.id, TEXT_LIMIT)
+    }
+}
+
+priv fn update_existing_text_slot(mut bank: TextBank, idx: u64, b: Bridge, w: WantedText,
+    values: std.json.Value, covered: bool) needs { Host } {
+    bank.slots[idx].priority = w.priority
+    if bank.slots[idx].id == w.id && bank.slots[idx].key == w.key { return }
+    let hold = can_hold_previous_still(bank.slots[idx], w.spec, w.resolved_file, covered)
+    let want_text = initial_text_value(w.spec, values)
+    bank.slots[idx].id = w.id.clone()
+    bank.slots[idx].base_key = w.base_key.clone()
+    bank.slots[idx].layout_path = w.layout_path.clone()
+    bank.slots[idx].key = w.key.clone()
+    bank.slots[idx].is_content = w.is_content
+    bank.slots[idx].is_layout_content = w.is_layout_content
+    bank.slots[idx].spec = w.spec.clone()
+    bank.slots[idx].resolved_file = w.resolved_file.clone()
+    bank.slots[idx].want_text = want_text
+    bank.slots[idx].retry_count = 0
+    bank.slots[idx].retry_at_ns = 0
+    if hold {
+        bank.slots[idx].locked_w = 0
+        bank.slots[idx].locked_h = 0
+        if bank.slots[idx].next_still_id != 0 {
+            Host.still_drop(bank.slots[idx].next_still_id)
+            bank.slots[idx].next_still_id = 0
+        }
+        bank.slots[idx].next_text = ""
+        bank.slots[idx].holding_old = true
+        bank.slots[idx].dirty = true
+        dispatch_text_slot(mut bank.slots[idx], idx, b.text_reqs, bank.file_texts)
+    } else {
+        drop_text_slot_stills(mut bank.slots[idx], idx)
+        let _ = b.text_reqs.try_send(.ClearSlot { slot: idx })
+        bank.slots[idx].seq += 1
+        bank.slots[idx].in_flight = false
+        bank.slots[idx].prefetch_flight = false
+        bank.slots[idx].ready = false
+        bank.slots[idx].failed = false
+        bank.slots[idx].holding_old = false
+        bank.slots[idx].locked_w = 0
+        bank.slots[idx].locked_h = 0
+        bank.slots[idx].countdown_since = .None
+        bank.slots[idx].file_bootstrapping = (w.spec.mode is .File) && w.is_layout_content &&
+            w.spec.raw_width == 0 && !bank.file_texts.contains(w.spec.file)
+        if (w.spec.mode is .File) && w.resolved_file.is_empty() && !w.is_content {
+            bank.slots[idx].failed = true
+            queue_text_state(mut bank, w.id, TEXT_UNAVAILABLE)
+        } else {
+            bank.slots[idx].dirty = true
+            dispatch_text_slot(mut bank.slots[idx], idx, b.text_reqs, bank.file_texts)
+        }
+    }
+}
+
+priv fn sync_texts_list(mut bank: TextBank, b: Bridge, wanted: Vec<WantedText>, values: std.json.Value,
+    _data_ver: u64, covered: bool, wait_initial: bool, keep_layout_slots: bool) needs { Host, reactor.Reactor } {
+    if bank.slots.is_empty() {
+        for _ in 0..MAX_TEXT_SLOTS { bank.slots.push(TextSlot {}) }
+    }
+    // Pair a single departing unsized inline slot with a single arriving one
+    // so editing rect-placed inline text holds its previous picture without blinking.
+    let unmatched_inline_slots: Vec<u64> = []
+    for i in 0..bank.slots.len() {
+        let s = bank.slots[i]
+        if s.id.is_empty() || !s.is_content || s.is_layout_content { continue }
+        if !(wanted.any { w => slot_matches_wanted(s, w) }) {
+            unmatched_inline_slots.push(i)
+        }
+    }
+    let unmatched_inline_wants: Vec<u64> = []
+    for wi in 0..wanted.len() {
+        let w = wanted[wi]
+        if !w.is_content || w.is_layout_content { continue }
+        if !(bank.slots.any { s => slot_matches_wanted(s, w) }) {
+            unmatched_inline_wants.push(wi)
+        }
+    }
+    if unmatched_inline_slots.len() == 1 && unmatched_inline_wants.len() == 1 {
+        update_existing_text_slot(mut bank, unmatched_inline_slots[0], b, wanted[unmatched_inline_wants[0]], values, covered)
+    }
+    for i in 0..bank.slots.len() {
+        let sid = bank.slots[i].id.clone()
+        if sid.is_empty() { continue }
+        if keep_layout_slots && bank.slots[i].is_layout_content { continue }
+        let best_prio = 0u8
+        let matched = false
+        for w in wanted {
+            if slot_matches_wanted(bank.slots[i], w) {
+                matched = true
+                if w.priority > best_prio { best_prio = w.priority }
+            }
+        }
+        if matched {
+            bank.slots[i].priority = best_prio
+        } else {
+            drop_text_slot_stills(mut bank.slots[i], i)
+            let _ = b.text_reqs.try_send(.ClearSlot { slot: i })
+            let next_seq = bank.slots[i].seq + 1
+            bank.slots[i] = TextSlot { seq: next_seq }
+            queue_text_state(mut bank, sid, 0u32)
+        }
+    }
+    let active_ids: Vec<str> = [w.id.clone() for w in wanted]
+    for (id, _) in bank.sent.entries_cloned() {
+        if !active_ids.contains(id) { bank.changes.insert(id.clone(), 0u32) }
+    }
+    for w in wanted {
+        if (bank.slots.find_index { s => slot_matches_wanted(s, w) }) is .Some(idx) {
+            update_existing_text_slot(mut bank, idx, b, w, values, covered)
+            continue
+        }
+        let .Some(idx) = allocate_text_slot(mut bank, b, w.priority) else {
+            report_text_slot_overflow(mut bank, w)
+            continue
+        }
+        let next_seq = bank.slots[idx].seq + 1
+        let want_text = initial_text_value(w.spec, values)
+        let boot = (w.spec.mode is .File) && w.is_layout_content &&
+            w.spec.raw_width == 0 && !bank.file_texts.contains(w.spec.file)
+        bank.slots[idx] = TextSlot {
+            id: w.id.clone(), base_key: w.base_key.clone(), layout_path: w.layout_path.clone(),
+            key: w.key.clone(), is_content: w.is_content, is_layout_content: w.is_layout_content,
+            priority: w.priority, spec: w.spec.clone(), resolved_file: w.resolved_file.clone(),
+            seq: next_seq, want_text, file_bootstrapping: boot, dirty: true,
+        }
+        if (w.spec.mode is .File) && w.resolved_file.is_empty() && !w.is_content {
+            bank.slots[idx].failed = true
+            bank.slots[idx].dirty = false
+            queue_text_state(mut bank, w.id, TEXT_UNAVAILABLE)
+            continue
+        }
+        dispatch_text_slot(mut bank.slots[idx], idx, b.text_reqs, bank.file_texts)
+    }
+    if wait_initial {
+        let deadline = Host.now_ticks().saturating_add(INITIAL_TEXT_WAIT_TICKS)
+        while (bank.slots.any { s => !s.id.is_empty() && (s.in_flight || s.dirty) }) && !b.halt.load(.Acquire) {
+            let now_ns = (mediatime.rescale(Host.now_ticks().to_i64(), 1_000_000_000, mediatime.TICKS_PER_SEC, .Floor, 0) ?? 0).to_u64()
+            drain_text_replies(mut bank, b, covered, now_ns)
+            report_texts(b, mut bank)
+            for i in 0..bank.slots.len() {
+                if !bank.slots[i].id.is_empty() && bank.slots[i].dirty && !bank.slots[i].in_flight {
+                    dispatch_text_slot(mut bank.slots[i], i, b.text_reqs, bank.file_texts)
+                }
+            }
+            if !(bank.slots.any { s => !s.id.is_empty() && (s.in_flight || s.dirty) }) { break }
+            let now = Host.now_ticks()
+            if now >= deadline { break }
+            if !Host.sleep_until(now + mediatime.TICKS_PER_SEC / 500) { break }
+        }
+        let now_ns = (mediatime.rescale(Host.now_ticks().to_i64(), 1_000_000_000, mediatime.TICKS_PER_SEC, .Floor, 0) ?? 0).to_u64()
+        drain_text_replies(mut bank, b, covered, now_ns)
+        report_texts(b, mut bank)
+    }
+}
+
+priv fn sync_texts(mut bank: TextBank, b: Bridge, setup: isocast.proto.Setup, d: Demand, cfg: Settings, wait_initial: bool)
+    needs { Host, reactor.Reactor, typeset.Typeset } {
+    if bank.last_data_ver != d.data_version {
+        bank.cached_values = parse_data_values(b, d)
+        bank.last_data_ver = d.data_version
+    }
+    let values = bank.cached_values.clone()
+    let prev_file_ver = bank.file_ver
+    let wanted = wanted_texts_prioritized(setup, d, values, bank.file_texts, cfg, mut bank.off_air_layouts)
+    sync_texts_list(mut bank, b, wanted, values, d.data_version, d.covered, wait_initial, false)
+    // If initial file reads brought in new file text for layout scenes, re-solve
+    // once immediately so frame 0 starts at the measured box dimensions.
+    if wait_initial && bank.file_ver != prev_file_ver {
+        let wanted2 = wanted_texts_prioritized(setup, d, values, bank.file_texts, cfg, mut bank.off_air_layouts)
+        sync_texts_list(mut bank, b, wanted2, values, d.data_version, d.covered, true, false)
+    }
+}
+
+priv fn sync_layout_texts(mut bank: TextBank, b: Bridge, setup: isocast.proto.Setup, d: Demand,
+    needs_list: Vec<LayoutTextNeed>, values: std.json.Value, cfg: Settings) needs { Host } {
+    if d.covered { return }
+    if bank.slots.is_empty() {
+        for _ in 0..MAX_TEXT_SLOTS { bank.slots.push(TextSlot {}) }
+    }
+    let active_prefix = if d.scene < setup.scenes.len() { "${setup.scenes[d.scene].id}/" } else { "" }
+    // Release stale layout-sized slots ONLY for the active scene so pre-warmed
+    // off-air scene slots stay resident for blink-free scene switches.
+    for i in 0..bank.slots.len() {
+        if !bank.slots[i].is_layout_content || bank.slots[i].id.is_empty() { continue }
+        if !active_prefix.is_empty() && !bank.slots[i].layout_path.starts_with(active_prefix) { continue }
+        let sid = bank.slots[i].id.clone()
+        let lpath = bank.slots[i].layout_path.clone()
+        let still_needed = needs_list.any { n =>
+            n.key == sid || (!lpath.is_empty() && n.layout_path == lpath)
+        }
+        if !still_needed {
+            drop_text_slot_stills(mut bank.slots[i], i)
+            let _ = b.text_reqs.try_send(.ClearSlot { slot: i })
+            let next_seq = bank.slots[i].seq + 1
+            bank.slots[i] = TextSlot { seq: next_seq }
+        }
+    }
+    for n in needs_list {
+        if n.box_w == 0 || n.box_h == 0 { continue }
+        if (bank.slots.find_index { s => s.id == n.key }) is .Some(ei) {
+            if bank.slots[ei].priority < 2u8 { bank.slots[ei].priority = 2u8 }
+            if !bank.slots[ei].ready && !bank.slots[ei].failed && !bank.slots[ei].in_flight && !bank.slots[ei].dirty &&
+                bank.slots[ei].still_id != 0 && bank.slots[ei].rendered_key == bank.slots[ei].key {
+                bank.slots[ei].ready = true
+            }
+            continue
+        }
+        let spec = build_layout_text_spec(n.content, n.box_w, n.box_h)
+        let rf = if spec.mode is .File { picture_path(spec.file, cfg) } else { "" }
+        let w = WantedText {
+            id: n.key.clone(), base_key: n.base_key.clone(), layout_path: n.layout_path.clone(),
+            key: n.key.clone(), is_content: true, is_layout_content: true,
+            priority: 2u8, spec, resolved_file: rf,
+        }
+        if (bank.slots.find_index { s => slot_matches_wanted(s, w) }) is .Some(mi) {
+            update_existing_text_slot(mut bank, mi, b, w, values, false)
+            continue
+        }
+        let .Some(idx) = allocate_text_slot(mut bank, b, 2u8) else {
+            report_text_slot_overflow(mut bank, w)
+            continue
+        }
+        let next_seq = bank.slots[idx].seq + 1
+        let want_text = initial_text_value(w.spec, values)
+        let boot = (w.spec.mode is .File) && w.spec.raw_width == 0 && !bank.file_texts.contains(w.spec.file)
+        bank.slots[idx] = TextSlot {
+            id: w.id.clone(), base_key: w.base_key.clone(), layout_path: w.layout_path.clone(),
+            key: w.key.clone(), is_content: true, is_layout_content: true, priority: 2u8,
+            spec: w.spec, resolved_file: w.resolved_file, seq: next_seq,
+            want_text, file_bootstrapping: boot, dirty: true,
+        }
+        dispatch_text_slot(mut bank.slots[idx], idx, b.text_reqs, bank.file_texts)
+    }
+}
+
+/// Whether countdown source `id` is currently shown on air on program (or on Cover
+/// while Cover is on). Preview-only or off-air scenes do not start the countdown.
+priv fn countdown_on_air(setup: isocast.proto.Setup, d: Demand, id: str) -> bool {
+    if !d.running { return false }
+    if d.covered {
+        let safe = isocast.proto.text(setup.cover, "scene", "")
+        if safe.is_empty() { return false }
+        let .Some(ci) = (setup.scenes.find_index { sc => sc.id == safe }) else { return false }
+        return web_scene(setup, ci, id, 0)
+    }
+    if d.scene < setup.scenes.len() && web_scene(setup, d.scene, id, 0) { return true }
+    if !setup.canvases.is_empty() && (d.portrait || d.record) {
+        if d.vertical < setup.scenes.len() && web_scene(setup, d.vertical, id, 0) { return true }
+    }
+    false
+}
+
+priv fn step_text_slot(mut s: TextSlot, idx: u64, now_ns: u64, setup: isocast.proto.Setup, d: Demand,
+    values: std.json.Value, file_texts: std.BTreeMap<str, str>, reqs: std.sync.Channel<TextReq>) needs { Host } {
+    if s.retry_at_ns > 0 && now_ns < s.retry_at_ns { return }
+    match s.spec.mode {
+        .Literal => {
+            if !s.in_flight && (s.dirty || (!s.ready && !s.failed)) {
+                dispatch_text_slot(mut s, idx, reqs, file_texts)
+            }
+        },
+        .Data => {
+            let next_val = data_store_text(values, s.spec.data_key)
+            if next_val != s.want_text {
+                s.want_text = next_val
+                s.dirty = true
+                s.retry_count = 0
+                s.retry_at_ns = 0
+            }
+            if !s.in_flight && (s.dirty || (!s.ready && !s.failed) || s.want_text != s.shown_text || s.key != s.rendered_key) {
+                dispatch_text_slot(mut s, idx, reqs, file_texts)
+            }
+        },
+        .File => {
+            if s.in_flight { return }
+            if s.dirty {
+                dispatch_text_slot(mut s, idx, reqs, file_texts)
+            } else if !s.resolved_file.is_empty() && !(d.covered && s.ready) &&
+                now_ns.saturating_sub(s.last_poll_ns) >= TEXT_FILE_POLL_NS {
+                s.last_poll_ns = now_ns
+                let req = TextReq.PollFile {
+                    slot: idx, seq: s.seq, id: s.id.clone(), want_key: s.key.clone(),
+                    spec: text_effective_spec(s), path: s.resolved_file.clone(),
+                    lock_size: !s.is_content, is_content: s.is_content,
+                }
+                if reqs.try_send(move req).is_ok() { s.in_flight = true }
+            }
+        },
+        .Countdown => {
+            let whole_ns = s.spec.countdown_seconds.to_u64() * 1_000_000_000u64
+            let on_air = countdown_on_air(setup, d, s.id)
+            let left_ns = if on_air {
+                let since = match s.countdown_since {
+                    .Some(t) => t,
+                    .None => { s.countdown_since = .Some(now_ns); now_ns },
+                }
+                whole_ns.saturating_sub(now_ns.saturating_sub(since))
+            } else {
+                s.countdown_since = .None
+                whole_ns
+            }
+            let target_text = countdown_text(left_ns)
+            if target_text != s.want_text {
+                s.want_text = target_text.clone()
+                s.dirty = true
+                s.retry_count = 0
+                s.retry_at_ns = 0
+            }
+            if !s.in_flight && (s.dirty || (!s.ready && !s.failed) || s.want_text != s.shown_text || s.key != s.rendered_key) {
+                if s.next_still_id != 0 && s.next_text == s.want_text && s.key == s.rendered_key {
+                    if s.still_id != 0 { Host.still_drop(s.still_id) }
+                    s.still_id = s.next_still_id
+                    s.width = s.next_w
+                    s.height = s.next_h
+                    s.shown_text = s.want_text.clone()
+                    s.next_still_id = 0
+                    s.next_text = ""
+                    s.dirty = false
+                    s.holding_old = false
+                    s.ready = true
+                } else {
+                    dispatch_text_slot(mut s, idx, reqs, file_texts)
+                }
+            }
+            if on_air && left_ns > 0 && s.ready && !s.in_flight && !s.prefetch_flight && !s.dirty && s.shown_text == target_text {
+                let wait = countdown_wait_ns(left_ns)
+                let next_text = countdown_text(left_ns.saturating_sub(wait))
+                if next_text != s.shown_text && (s.next_still_id == 0 || s.next_text != next_text) {
+                    let req = TextReq.Render {
+                        slot: idx, seq: s.seq, id: s.id.clone(), want_key: s.key.clone(),
+                        spec: text_effective_spec(s), text: next_text, prefetch: true,
+                    }
+                    if reqs.try_send(move req).is_ok() { s.prefetch_flight = true }
+                }
+            }
+        },
+    }
+}
+
+priv fn advance_texts(mut bank: TextBank, mut clips: Vec<Clip>, b: Bridge, setup: isocast.proto.Setup, d: Demand,
+    layout_texts: Vec<LayoutTextNeed>, cfg: Settings, epoch: u64, pts: i64, duration: i64, due: i64)
+    needs { Host } {
+    if bank.last_data_ver != d.data_version {
+        bank.cached_values = parse_data_values(b, d)
+        bank.last_data_ver = d.data_version
+    }
+    let values = bank.cached_values.clone()
+    let now_ns = (mediatime.rescale(due, 1_000_000_000, mediatime.TICKS_PER_SEC, .Floor, 0) ?? 0).to_u64()
+    if !d.covered && (!layout_texts.is_empty() || (bank.slots.any { s => s.is_layout_content && !s.id.is_empty() })) {
+        sync_layout_texts(mut bank, b, setup, d, layout_texts, values, cfg)
+    }
+    drain_text_replies(mut bank, b, d.covered, now_ns)
+    for i in 0..bank.slots.len() {
+        if bank.slots[i].id.is_empty() { continue }
+        step_text_slot(mut bank.slots[i], i, now_ns, setup, d, values, bank.file_texts, b.text_reqs)
+    }
+    let kept: Vec<Clip> = []
+    for c in clips {
+        if !c.text_layer { kept.push(c.clone()) }
+    }
+    for i in 0..bank.slots.len() {
+        let sid = bank.slots[i].id.clone()
+        let still_id = bank.slots[i].still_id
+        let is_ready = bank.slots[i].ready && !bank.slots[i].failed
+        let hold_old = bank.slots[i].holding_old
+        if sid.is_empty() || !is_ready || still_id == 0 || (d.covered && hold_old) { continue }
+        let gen = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
+        let token = frame.Token.new(TEXT_BANK_ID, i.to_u16(), gen)
+        let w = 0u32
+        let h = 0u32
+        if !Host.still_bind(TEXT_STILL_BASE + i.to_u32(), still_id, token.bits(), mut w, mut h) { continue }
+        let desc = frame.SurfaceDesc {
+            width: w, height: h, format: .Bgra8, color: frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() },
+            token, pts, duration, epoch,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+        }
+        kept.push(Clip {
+            image: false, text_layer: true, holding_old: hold_old, id: move sid, restart: false,
+            audio: false, sound_only: false, frame: .Some(desc),
+        })
+    }
+    clips = move kept
+}
+
+/// Natural even-aligned dimensions for a text ISO output without explicit width/height.
+priv fn text_iso_dimensions(setup: isocast.proto.Setup, src: isocast.proto.Source, b: Bridge, cfg: Settings)
+    -> (u32, u32) needs { Host, typeset.Typeset } {
+    let row = source_row(setup, src.id)
+    let has_w = isocast.proto.get(row, "width").as_u64().is_some()
+    let has_h = isocast.proto.get(row, "height").as_u64().is_some()
+    if has_w && has_h {
+        let ew = std.num.clamp((src.width + 1u32) & 0xfffeu32, 16u32, 4096u32)
+        let eh = std.num.clamp((src.height + 1u32) & 0xfffeu32, 16u32, 4096u32)
+        return (ew, eh)
+    }
+    let spec = parse_text_spec(row, true)
+    let label = match spec.mode {
+        .Literal => spec.text.clone(),
+        .Data => {
+            let (_, json) = b.data_store.with { cur => (cur.0, cur.1.clone()) }
+            let vals = std.json.Value.parse(json) ?? .Null
+            data_store_text(vals, spec.data_key)
+        },
+        .Countdown => countdown_text(spec.countdown_seconds.to_u64() * 1_000_000_000u64),
+        .File => {
+            let path = picture_path(spec.file, cfg)
+            let h0 = Atomic.new(false)
+            let s0 = Atomic.new(false)
+            match try read_text_file_host(path, h0, s0) {
+                .Ok((txt, _)) => txt,
+                .Err(_) => "",
+            }
+        },
+    }
+    let (mw, mh) = measure_text_size(spec, label)
+    let ew = std.num.clamp((mw + 1u32) & 0xfffeu32, 16u32, 4096u32)
+    let eh = std.num.clamp((mh + 1u32) & 0xfffeu32, 16u32, 4096u32)
+    (ew, eh)
+}
+
+// --- Compositor layer hooks (called from scene.blood and masks.blood) ---
+
+priv fn add_text_content_layer(mut scene: compositor.Scene, item: isocast.proto.Item,
+    base: compositor.Rect, box: compositor.Rect, opacity: f32, radius: f32,
+    transform: (f32, bool, bool), blend: compositor.Blend, spec: Placement,
+    clips: Vec<Clip>, limit: u64) {
+    if item.text_key.is_empty() || scene.layers.len() >= limit { return }
+    let ci_opt = clips.find_index { v => v.id == item.text_key }
+    if ci_opt.is_none() {
+        let base_prefix = if (try item.text_key.find("@")) is .Ok(at) { item.text_key[0..at].clone() } else { item.text_key.clone() }
+        ci_opt = clips.find_index { v => v.text_layer && (v.id == base_prefix || v.id.starts_with("$base_prefix@")) }
+    }
+    let .Some(ci) = ci_opt else { return }
+    let .Some(surface) = clips[ci].frame else { return }
+    if surface.epoch != scene.epoch { return }
+    let start = scene.layers.len()
+    let id = start + 1
+    let layer = compositor.Layer.surface(id, surface, box, id.to_i32())
+    layer.opacity = opacity
+    layer.corner_radius = radius
+    scene.layers.push(layer)
+    let dummy_src = isocast.proto.Source {
+        id: item.text_key.clone(), name: "", kind: "text", device: "",
+        width: surface.width, height: surface.height, fps: 0,
+        gain_db: 0.0, muted: false, pan: 0.0, mono: false, tracks: .Null,
+        vod: true, iso: false, hidden_apps: .Null,
+    }
+    place_picture(mut scene, start, item, dummy_src, base, box, transform, blend, spec, FilterTime { clock: 0.0, shown: 0.0 })
+}
+
+priv fn nested_text_content(mut scene: compositor.Scene, it: isocast.proto.Item, rect: compositor.Rect,
+    opacity: f32, radius: f32, clips: Vec<Clip>) {
+    if it.text_key.is_empty() { return }
+    let .Some(ci) = (clips.find_index { v => v.id == it.text_key }) else { return }
+    let .Some(surface) = clips[ci].frame else { return }
+    if surface.epoch != scene.epoch { return }
+    let id = scene.layers.len() + 1
+    let layer = compositor.Layer.surface(id, surface, rect, id.to_i32())
+    if !rect.is_finite() || !opacity.is_finite() { return }
+    layer.opacity = opacity.clamp(0.0, 1.0)
+    layer.corner_radius = if radius.is_finite() { radius.clamp(0.0, 65536.0) } else { 0.0f32 }
+    scene.layers.push(layer)
+}
+
+// --- Cover & restricted-caller snapshot protections ---
+
+priv fn collect_cover_content_keys(setup: isocast.proto.Setup, scene_id: str, depth: u64, mut seen: Vec<str>, mut keys: Vec<str>) {
+    if scene_id.is_empty() || depth > 16 || seen.contains(scene_id) { return }
+    seen.push(scene_id.clone())
+    for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
+        if isocast.proto.text(sc, "id", "") != scene_id { continue }
+        let layouts: Vec<std.json.Value> = [sc.clone()]
+        if sc is .Object { keys: sc_keys, values: sc_vals } {
+            for j in 0..sc_keys.len() {
+                let k = sc_keys.get(j)
+                let v = sc_vals.get(j)
+                if k == "vertical" && v.is_object() { layouts.push(v.clone()) }
+                else if k == "canvases" && v is .Object { values: cvals, .. } {
+                    for ci in 0..cvals.len() {
+                        let cv = cvals.get(ci)
+                        if cv.is_object() { layouts.push(cv.clone()) }
+                    }
+                } else if k != "items" && v.is_object() && isocast.proto.get(v, "items").is_array() {
+                    layouts.push(v.clone())
+                }
+            }
+        }
+        for lay in layouts {
+            collect_cover_item_text_keys(setup, isocast.proto.get(lay, "items"), depth, mut seen, mut keys)
+        }
+    }
+}
+
+priv fn collect_cover_item_text_keys(setup: isocast.proto.Setup, rows: std.json.Value, depth: u64, mut seen: Vec<str>, mut keys: Vec<str>) {
+    if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return }
+    for row in isocast.proto.items(rows) {
+        let src = isocast.proto.text(row, "source", "")
+        let nested_sc = isocast.proto.text(row, "scene", "")
+        if !nested_sc.is_empty() { collect_cover_content_keys(setup, nested_sc, depth + 1, mut seen, mut keys) }
+        let content = isocast.proto.get(row, "content")
+        if src.is_empty() && nested_sc.is_empty() && content.is_object() && isocast.proto.text(content, "kind", "") == "text" {
+            let k = isocast.proto.text_content_key(content, 0, 0)
+            if !keys.contains(k) { keys.push(k) }
+        }
+        let kids = isocast.proto.get(row, "children")
+        if kids.is_array() { collect_cover_item_text_keys(setup, kids, depth + 1, mut seen, mut keys) }
+    }
+}
+
+/// Fail-closed: append only Cover-owned, non-held inline text content clips
+/// matching `epoch`. Returns false if any Cover inline text clip is missing,
+/// stale, or holding a previous picture.
+priv fn cover_safe_text_clips(setup: isocast.proto.Setup, clips: Vec<Clip>, epoch: u64, mut safe: Vec<Clip>) -> bool {
+    let cover_scene = isocast.proto.text(setup.cover, "scene", "")
+    if cover_scene.is_empty() { return true }
+    let seen: Vec<str> = []
+    let keys: Vec<str> = []
+    collect_cover_content_keys(setup, cover_scene, 0, mut seen, mut keys)
+    for k in keys {
+        let found = false
+        for c in clips {
+            if c.id == k || c.id.starts_with("$k@") {
+                if c.holding_old { return false }
+                if !(c.frame is .Some(surface) && surface.epoch == epoch) { return false }
+                safe.push(c.clone())
+                found = true
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+/// Collect source IDs and inline content text_key prefixes that were stripped for
+/// a restricted caller (plugin) compared to LocalPerson, both off and under Cover.
+priv fn collect_blocked_text(s: Server, caller: isocast.proto.Caller) -> Vec<str> {
+    if !(caller is .Plugin { .. }) { return [] }
+    let local_raw = render_setup_raw(s, .LocalPerson { by: "local" })
+    let plugin_raw = render_setup_raw(s, caller)
+    if local_raw == plugin_raw { return [] }
+    let out: Vec<str> = []
+    let local_sources = isocast.proto.items(isocast.proto.get(local_raw, "sources"))
+    let plugin_sources = isocast.proto.items(isocast.proto.get(plugin_raw, "sources"))
+    for i in 0..local_sources.len() {
+        let ls = local_sources[i]
+        if isocast.proto.text(ls, "kind", "") != "text" { continue }
+        let ps = if i < plugin_sources.len() { plugin_sources[i].clone() } else { std.json.Value.Null }
+        if ls != ps {
+            let id = isocast.proto.text(ls, "id", "")
+            if !id.is_empty() && !out.contains(id) { out.push(id) }
+        }
+    }
+    collect_blocked_content_diff(isocast.proto.get(local_raw, "scenes"), isocast.proto.get(plugin_raw, "scenes"), 0, mut out)
+    out
+}
+
+priv fn collect_blocked_content_diff(local_v: std.json.Value, plugin_v: std.json.Value, depth: u64, mut out: Vec<str>) {
+    if depth >= isocast.proto.MAX_LAYOUT_DEPTH || local_v == plugin_v { return }
+    if local_v is .List { items: lrows } && plugin_v is .List { items: prows } {
+        let n = std.num.min(lrows.len(), prows.len())
+        for i in 0..n { collect_blocked_content_diff(lrows.get(i), prows.get(i), depth + 1, mut out) }
+    } else if local_v is .Object { keys, values } && plugin_v.is_object() {
+        let lsrc = isocast.proto.text(local_v, "source", "")
+        let psrc = isocast.proto.text(plugin_v, "source", "")
+        if !lsrc.is_empty() && psrc.is_empty() {
+            if !out.contains(lsrc) { out.push(lsrc) }
+        }
+        let lc = isocast.proto.get(local_v, "content")
+        let pc = isocast.proto.get(plugin_v, "content")
+        if lc.is_object() && isocast.proto.text(lc, "kind", "") == "text" && lc != pc {
+            let k = isocast.proto.text_content_key(lc, 0, 0)
+            if !out.contains(k) { out.push(k) }
+        }
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let lv = values.get(i)
+            if lv.is_object() || lv.is_array() {
+                collect_blocked_content_diff(lv, isocast.proto.get(plugin_v, key), depth + 1, mut out)
+            }
+        }
+    }
+}
+
+priv fn text_id_blocked(id: str, blocked: Vec<str>) -> bool {
+    for b in blocked {
+        if id == b || id.starts_with("$b@") { return true }
+    }
+    false
+}
+
+priv fn filter_text_clips(clips: Vec<Clip>, blocked: Vec<str>, drop_holding_old: bool) -> Vec<Clip> {
+    if blocked.is_empty() && !drop_holding_old { return clips.clone() }
+    [c.clone() for c in clips if !(c.text_layer && (text_id_blocked(c.id, blocked) || (drop_holding_old && c.holding_old)))]
+}
+
+// --- Snapshot integration helpers ---
+
+priv fn collect_snapshot_text_wants(setup: isocast.proto.Setup, r: SnapRequest, d: Demand, cfg: Settings) -> Vec<WantedText> {
+    let out: Vec<WantedText> = []
+    if r.covered {
+        let cover_ids = isocast.proto.cover_media(setup) ?? []
+        for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+            if isocast.proto.text(row, "kind", "") != "text" { continue }
+            let id = isocast.proto.text(row, "id", "")
+            if !cover_ids.contains(id) || !source_enabled(setup, id) { continue }
+            let spec = parse_text_spec(row, true)
+            let rf = if spec.mode is .File { picture_path(spec.file, cfg) } else { "" }
+            push_wanted_unique(mut out, WantedText {
+                id, base_key: "", layout_path: "", key: text_clip_key(row).encode(),
+                is_content: false, is_layout_content: false, priority: 3u8, spec, resolved_file: rf,
+            })
+        }
+        let cover_scene = isocast.proto.text(setup.cover, "scene", "")
+        if !cover_scene.is_empty() {
+            let seen_sc = std.BTreeSet.new<str>()
+            for sc in isocast.proto.items(isocast.proto.get(setup.raw, "scenes")) {
+                if isocast.proto.text(sc, "id", "") == cover_scene {
+                    collect_inline_items_for_scene(setup, isocast.proto.get(sc, "items"), cfg, 3u8, false, mut seen_sc, 0, mut out)
+                }
+            }
+        }
+        return out
+    }
+    let refs = snapshot_refs(setup, r, d)
+    for row in isocast.proto.items(isocast.proto.get(setup.raw, "sources")) {
+        if isocast.proto.text(row, "kind", "") != "text" { continue }
+        let id = isocast.proto.text(row, "id", "")
+        if !refs.contains(id) || !source_enabled(setup, id) { continue }
+        let spec = parse_text_spec(row, true)
+        let rf = if spec.mode is .File { picture_path(spec.file, cfg) } else { "" }
+        push_wanted_unique(mut out, WantedText {
+            id, base_key: "", layout_path: "", key: text_clip_key(row).encode(),
+            is_content: false, is_layout_content: false, priority: 2u8, spec, resolved_file: rf,
+        })
+    }
+    if r.source.is_empty() {
+        let i = if r.program && r.canvas.is_empty() { d.scene }
+            else { setup.scenes.find_index { sc => sc.id == r.scene } ?? setup.scenes.len() }
+        let scenes = isocast.proto.items(isocast.proto.get(setup.raw, "scenes"))
+        if i < scenes.len() {
+            let raw_sc = scenes[i]
+            let items = isocast.proto.get(raw_sc, "items")
+            let is_main_layout = r.key != 0 && r.canvas.is_empty() && i == d.scene && scene_uses_layout(raw_sc)
+            if !r.canvas.is_empty() {
+                let lay = snapshot_layout(raw_sc, r.canvas)
+                if isocast.proto.get(lay, "items").is_array() { items = isocast.proto.get(lay, "items") }
+            }
+            let seen_sc = std.BTreeSet.new<str>()
+            collect_inline_items_for_scene(setup, items, cfg, 2u8, is_main_layout, mut seen_sc, 0, mut out)
+        }
+    }
+    out
+}
+
+/// True when slot `id` does not yet have a usable picture for this snapshot.
+/// Once a text has a picture, snapshots do not wait for later rapid updates
+/// (except restricted/Cover snapshots which must never show a held picture,
+/// and initial layout file measurements still bootstrapping their box size).
+priv fn text_slot_must_wait(bank: TextBank, id: str, restrict: bool) -> bool {
+    for s in bank.slots {
+        if s.id != id { continue }
+        if s.failed { return false }
+        if s.file_bootstrapping { return true }
+        if !s.ready { return true }
+        if restrict && s.holding_old { return true }
+        return false
+    }
+    true
+}
+
+priv fn text_reason(bank: TextBank, id: str, restrict: bool) -> str {
+    for s in bank.slots {
+        if s.id != id { continue }
+        if s.failed { return "could not render text source" }
+        if s.file_bootstrapping || !s.ready || (restrict && s.holding_old) { return "" }
+        return ""
+    }
+    if bank.slots.len() >= MAX_TEXT_SLOTS && !(bank.slots.any { s => s.id.is_empty() }) {
+        return "all sixty-four text slots are in use"
+    }
+    "text source unavailable"
+}
+
+priv fn snapshot_texts_waiting(bank: TextBank, clips: Vec<Clip>, setup: isocast.proto.Setup, r: SnapRequest, d: Demand, cfg: Settings) -> bool {
+    let restrict = r.restricted_caller || d.covered
+    let wants = collect_snapshot_text_wants(setup, r, d, cfg)
+    for w in wants {
+        if text_id_blocked(w.id, r.blocked_text) { continue }
+        if (bank.slots.find_index { s => s.id == w.id }) is .Some(i) {
+            let s = bank.slots[i]
+            if s.failed { continue }
+            if s.file_bootstrapping || !s.ready || (restrict && s.holding_old) { return true }
+            if !(clips.any { c => c.id == w.id && c.frame.is_some() && !(restrict && c.holding_old) }) { return true }
+        }
+    }
+    // Also wait for active layout-sized text slots that do not yet have a picture
+    // (or are bootstrapping initial file layout size, or holding old for restricted).
+    let active_prefix = if d.scene < setup.scenes.len() { "${setup.scenes[d.scene].id}/" } else { "" }
+    for s in bank.slots {
+        if !s.is_layout_content || s.id.is_empty() || text_id_blocked(s.id, r.blocked_text) { continue }
+        if !active_prefix.is_empty() && !s.layout_path.starts_with(active_prefix) { continue }
+        if s.failed { continue }
+        if s.file_bootstrapping || !s.ready || (restrict && s.holding_old) { return true }
+        if !(clips.any { c => c.id == s.id && c.frame.is_some() && !(restrict && c.holding_old) }) { return true }
+    }
+    false
+}
+
+// --- Out-of-loop synchronous text clips for picture() (cue/hotkey screenshots) ---
+
+priv struct SyncTextResources {
+    still_bank: u16 = 0,
+    stills: Vec<(u32, u64)> = [],
+    alloc_banks: Vec<u16> = [],
+}
+
+priv fn render_text_clips_sync(s: Server, caller: isocast.proto.Caller, scene: str, source: str,
+    vertical: bool, epoch: u64, base_bank: u16) -> (Vec<Clip>, SyncTextResources)
+    needs { Host, Surfaces, typeset.Typeset } {
+    let raw = render_setup_raw(s, caller)
+    let setup = isocast.proto.from_setup(raw) ?? s.ctl.setup.clone()
+    let r = SnapRequest {
+        key: 0, epoch, version: s.demand.version, covered: s.ctl.cover.on, cover_sig: "",
+        scene: scene.clone(), source: source.clone(), canvas: if vertical { "vertical" } else { "" },
+        program: false, jpeg: false, width: setup.canvas.width, after: 0, until: 0, settle: 0,
+    }
+    let wants = collect_snapshot_text_wants(setup, r, s.demand, s.cfg)
+    let clips: Vec<Clip> = []
+    let res = SyncTextResources {}
+    let halt = Atomic.new(false)
+    let stop = Atomic.new(false)
+    let color = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+    for i in 0..wants.len() {
+        if i >= MAX_TEXT_SLOTS { break }
+        let w = wants[i]
+        let label = match w.spec.mode {
+            .Literal => w.spec.text.clone(),
+            .Data => server_data_text(s.data, w.spec.data_key),
+            .Countdown => countdown_text(w.spec.countdown_seconds.to_u64() * 1_000_000_000u64),
+            .File => {
+                match try read_text_file_host(w.resolved_file, halt, stop) {
+                    .Ok((txt, _)) => txt,
+                    .Err(_) => if w.is_content { "" } else { continue },
+                }
+            },
+        }
+        let rendered = render_text_bitmap(w.spec, label)
+        // Prefer single-bank immutable still staging on thread-local slots 160..191;
+        // fall back to Surfaces.alloc_bank when Host is disabled (unit tests).
+        let still_id = Host.still_stage(rendered.bgra.view_of(), rendered.width, rendered.height, true)
+        if still_id != 0 {
+            let bind_slot = SYNC_TEXT_STILL_BASE + i.to_u32()
+            let gen = (std.sync.next_unique_id() % 4294967294u64 + 1u64).to_u32()
+            let token = frame.Token.new(base_bank, i.to_u16(), gen)
+            let bw = 0u32
+            let bh = 0u32
+            if Host.still_bind(bind_slot, still_id, token.bits(), mut bw, mut bh) {
+                res.still_bank = base_bank
+                res.stills.push((bind_slot, still_id))
+                let desc = frame.SurfaceDesc {
+                    width: bw, height: bh, format: .Bgra8, color, token, pts: 0, duration: 1, epoch,
+                    flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+                }
+                clips.push(Clip { image: false, text_layer: true, id: w.id.clone(), restart: false, audio: false, sound_only: false, frame: .Some(desc) })
+                continue
+            }
+            Host.still_drop(still_id)
+        }
+        let bank = (base_bank.to_u32() + i.to_u32()).to_u16()
+        let token = frame.Token.new(bank, 0, 1)
+        if (try Surfaces.alloc_bank(bank, 1, rendered.width, rendered.height, .Bgra8, color)).is_err() { continue }
+        if (try Surfaces.activate(token)).is_err() { Surfaces.free_bank(bank) ?? (); continue }
+        if (try Surfaces.write_plane(token, 0, rendered.bgra, rendered.width * 4)).is_err() {
+            Surfaces.deactivate(token) ?? ()
+            Surfaces.free_bank(bank) ?? ()
+            continue
+        }
+        res.alloc_banks.push(bank)
+        let desc = frame.SurfaceDesc {
+            width: rendered.width, height: rendered.height, format: .Bgra8, color, token,
+            pts: 0, duration: 1, epoch,
+            flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+        }
+        clips.push(Clip { image: false, text_layer: true, id: w.id.clone(), restart: false, audio: false, sound_only: false, frame: .Some(desc) })
+    }
+    (clips, res)
+}
+
+priv fn free_sync_text_resources(res: SyncTextResources) needs { Host, Surfaces } {
+    for (bind_slot, still_id) in res.stills {
+        let dw = 0u32
+        let dh = 0u32
+        let _ = Host.still_bind(bind_slot, 0u64, 0u64, mut dw, mut dh)
+        Host.still_drop(still_id)
+    }
+    if res.still_bank != 0 { Surfaces.free_bank(res.still_bank) ?? () }
+    for bank in res.alloc_banks {
+        Surfaces.deactivate(frame.Token.new(bank, 0, 1)) ?? ()
+        Surfaces.free_bank(bank) ?? ()
+    }
+}
+
+// --- Local text file path resolution helper (for privacy.blood) ---
+
+priv fn collect_known_text_files(v: std.json.Value, depth: u64, mut out: Vec<str>) {
+    if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return }
+    if v is .List { items: rows } {
+        for i in 0..rows.len() { collect_known_text_files(rows.get(i), depth + 1, mut out) }
+    } else if v is .Object { keys, values } {
+        let content = isocast.proto.get(v, "content")
+        if content.is_object() && isocast.proto.text(content, "kind", "") == "text" {
+            let f = isocast.proto.text(content, "file", "")
+            if !f.is_empty() && !out.contains(f) { out.push(f) }
+        }
+        for i in 0..keys.len() {
+            let child = values.get(i)
+            if child.is_object() || child.is_array() { collect_known_text_files(child, depth + 1, mut out) }
+        }
+    }
+}
+
+priv fn resolve_text_content_files(v: std.json.Value, known: Vec<str>, cfg: Settings, roots: [str], depth: u64)
+    -> (std.json.Value, bool) needs { std.sys.Fs } {
+    if depth >= isocast.proto.MAX_LAYOUT_DEPTH { return (v.clone(), false) }
+    if v is .List { items: rows } {
+        let out: Vec<std.json.Value> = []
+        let changed = false
+        for i in 0..rows.len() {
+            let (nv, ch) = resolve_text_content_files(rows.get(i), known, cfg, roots, depth + 1)
+            if ch { changed = true }
+            out.push(nv)
+        }
+        return if changed { (isocast.proto.array(out), true) } else { (v.clone(), false) }
+    }
+    if v is .Object { keys, values } {
+        let cur = v.clone()
+        let changed = false
+        let content = isocast.proto.get(cur, "content")
+        if content.is_object() && isocast.proto.text(content, "kind", "") == "text" {
+            let raw = isocast.proto.text(content, "file", "")
+            if !raw.is_empty() && !known.contains(raw) {
+                if selected_file(picture_path(raw, cfg), cfg, roots, true) is .Some(target) {
+                    if target != raw && !picture_path(target, cfg).is_empty() &&
+                        ((try std.sys.Fs.lstat(target)) is .Ok(st) && (st.kind is .File)) {
+                        cur = assigned(cur, "content", assigned(content, "file", isocast.proto.string(target)))
+                        changed = true
+                    }
+                }
+            }
+        }
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if k == "content" { continue }
+            let child = values.get(i)
+            if child.is_object() || child.is_array() {
+                let (nv, ch) = resolve_text_content_files(child, known, cfg, roots, depth + 1)
+                if ch { cur = assigned(cur, k, nv); changed = true }
+            }
+        }
+        return (cur, changed)
+    }
+    (v.clone(), false)
+}
+
+// --- Inline unit tests ---
+
+test "text spec defaults, color parsing, data formatting and countdown match Rust" {
+    let def = parse_text_spec(isocast.proto.parse_json(r#"{"kind":"text","text":"Hi"}"#)?, true)
+    assert def.font == "Helvetica Neue" && def.size == 72.0 && def.weight == 400 && !def.italic
+    assert def.color == 0xffffffff && def.align is .Left && def.padding == 0 && def.line_height == 1.2
+    assert !def.has_outline && !def.has_shadow && !def.has_background
+    assert def.width.is_none() && def.height.is_none() && def.wrap_width.is_none()
+
+    assert parse_hex_rgba("#abc") == .Some(0xaabbccff)
+    assert parse_hex_rgba("#abc8") == .Some(0xaabbcc88)
+    assert parse_hex_rgba("#123456") == .Some(0x123456ff)
+    assert parse_hex_rgba("#12345678") == .Some(0x12345678)
+    assert parse_hex_rgba("123456").is_none()
+
+    let full = parse_text_spec(isocast.proto.parse_json(r##"{
+        "kind":"text","text":"Hi","font":"Menlo","size":48,"weight":700,"italic":true,
+        "color":"#ff0000cc","background":"#00112280","align":"right","padding":12,"line_height":1.5,
+        "wrap_width":300,"width":400,"height":150,
+        "outline":{"width":3,"color":"#000"},"shadow":{"color":"#000000aa"}
+    }"##)?, true)
+    assert full.font == "Menlo" && full.size == 48.0 && full.weight == 700 && full.italic
+    assert full.color == 0xff0000cc && full.has_background && full.background == 0x00112280
+    assert full.align is .Right && full.padding == 12 && full.line_height == 1.5
+    assert full.wrap_width == .Some(300u32) && full.width == .Some(400u32) && full.height == .Some(150u32)
+    assert full.has_outline && full.outline_width == 3.0 && full.outline_color == 0x000000ff
+    assert full.has_shadow && full.shadow_x == 2.0 && full.shadow_y == 2.0 && full.shadow_color == 0x000000aa
+
+    assert data_text_of(.Null) == ""
+    assert data_text_of(isocast.proto.string("Hello")) == "Hello"
+    assert data_text_of(isocast.proto.parse_json("3")?) == "3"
+    assert data_text_of(isocast.proto.parse_json("2.5")?) == "2.5"
+    assert data_text_of(isocast.proto.parse_json("true")?) == "true"
+    assert data_text_of(isocast.proto.parse_json(r#"{"a":[1]}"#)?) == r#"{"a":[1]}"#
+
+    assert countdown_text(300_000_000_000u64) == "5:00"
+    assert countdown_text(299_999_000_000u64) == "5:00"
+    assert countdown_text(299_000_000_000u64) == "4:59"
+    assert countdown_text(1_000_000u64) == "0:01"
+    assert countdown_text(0u64) == ""
+    assert countdown_text(3_725_000_000_000u64) == "1:02:05"
+    assert countdown_wait_ns(3_012_000_000u64) == 12_000_000u64
+    assert countdown_wait_ns(3_000_000_000u64) == 1_000_000_000u64
+    assert countdown_wait_ns(0u64) == 0u64
+}
+
+test "text truncation, unpremultiply, oversized capping and LRU cache bounds work" {
+    let huge = "W".repeat(20000)
+    let (kept, total) = sanitize_and_truncate_text(huge)
+    assert kept.len() == MAX_TEXT_CHARS && total == .Some(20000u64)
+
+    let px: Vec<u8> = [0u8, 64u8, 128u8, 128u8, 10u8, 20u8, 30u8, 0u8, 100u8, 150u8, 200u8, 255u8]
+    unpremultiply_bgra(mut px.view_of_mut())
+    assert px[0] == 0 && px[1] >= 127 && px[1] <= 128 && px[2] == 255 && px[3] == 128
+    assert px[4] == 0 && px[5] == 0 && px[6] == 0 && px[7] == 0
+    assert px[8] == 100 && px[9] == 150 && px[10] == 200 && px[11] == 255
+
+    provide { typeset.Typeset.Sim } {
+        let spec = parse_text_spec(isocast.proto.parse_json(r#"{"kind":"text","text":"hi","size":40}"#)?, true)
+        let normal = render_text_bitmap(spec, "Hello world")
+        assert normal.warning.is_none() && normal.width > 0 && normal.width < 1000 && normal.height < 200
+        assert normal.bgra.len() == normal.width.to_u64() * normal.height.to_u64() * 4
+
+        let wide = "So the plan for tonight is to finish the build, then answer chat. ".repeat(35)
+        let wrapped = render_text_bitmap(spec, wide)
+        assert wrapped.width <= MAX_PICTURE_DIMENSION && wrapped.height <= MAX_PICTURE_DIMENSION
+        assert wrapped.height > 80
+        assert wrapped.warning is .Some(w) && w.contains("8,192")
+
+        let huge_res = render_text_bitmap(spec, huge)
+        assert huge_res.width <= MAX_PICTURE_DIMENSION && huge_res.height <= MAX_PICTURE_DIMENSION
+        assert huge_res.warning is .Some(w) && w.contains("truncated")
+
+        let tiny = parse_text_spec(isocast.proto.parse_json(r##"{"kind":"text","text":"Hi","padding":40,"width":50,"height":30,"background":"#112233ff"}"##)?, true)
+        let tiny_res = render_text_bitmap(tiny, "Hi")
+        assert tiny_res.width == 50 && tiny_res.height == 30 && tiny_res.bgra.len() == 6000
+        assert tiny_res.bgra[0] == 0x33 && tiny_res.bgra[1] == 0x22 && tiny_res.bgra[2] == 0x11 && tiny_res.bgra[3] == 0xff
+    }
+
+    let cache = TextCache {}
+    let sample = Vec.filled(4096, 1u8)
+    for i in 0u64..40 {
+        text_cache_put(mut cache, "k$i", 32, 32, sample.view_of(), .None)
+    }
+    assert cache.entries.len() == TEXT_CACHE_MAX_ENTRIES && cache.bytes == TEXT_CACHE_MAX_ENTRIES * 4096
+    assert text_cache_get(mut cache, "k0").is_none()
+    assert text_cache_get(mut cache, "k39").is_some()
+}
+
+test "text source and inline text content draw as separate layers in stacking order across nested scenes and canvases" {
+    let raw = r##"{
+        "version": 1, "name": "Layers",
+        "canvas": {"width": 640, "height": 360, "fps": 30},
+        "canvases": [{"id": "tall", "width": 360, "height": 640, "fps": 30}],
+        "sources": [
+            {"id": "bg", "kind": "color", "color": "#112233"},
+            {"id": "title", "kind": "text", "text": "Behind"},
+            {"id": "fg", "kind": "color", "color": "#ee2211"}
+        ],
+        "scenes": [
+            {"id": "sub", "items": [
+                {"source": "title", "rect": {"x": 10, "y": 20, "width": 200, "height": 60}},
+                {"id": "sub_inline", "content": {"kind": "text", "text": "Nested"}, "rect": {"x": 10, "y": 90, "width": 200, "height": 40}}
+            ]},
+            {"id": "main", "items": [
+                {"source": "bg"},
+                {"source": "title", "rect": {"x": 20, "y": 20, "width": 300, "height": 80}},
+                {"id": "inline", "content": {"kind": "text", "text": "Middle"}, "rect": {"x": 20, "y": 110, "width": 300, "height": 60}},
+                {"source": "fg", "rect": {"x": 0, "y": 0, "width": 640, "height": 360}}
+            ], "canvases": {"tall": {"items": [
+                {"source": "bg"},
+                {"scene": "sub", "rect": {"x": 20, "y": 40, "width": 320, "height": 200}}
+            ]}}}
+        ],
+        "cover": {"scene": "sub"}
+    }"##
+    let setup = isocast.proto.parse_setup(raw)?
+    let inline_key = setup.scenes[1].items[2].text_key.clone()
+    let nested_key = setup.scenes[0].items[1].text_key.clone()
+    assert !inline_key.is_empty() && !nested_key.is_empty() && inline_key != nested_key
+
+    let surf_t = frame.SurfaceDesc {
+        width: 240, height: 60, format: .Bgra8, color: frame.ColorInfo.bt709(),
+        token: frame.Token.new(TEXT_BANK_ID, 0, 1), pts: 0, duration: 1, epoch: 2,
+        flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false },
+    }
+    let surf_i = frame.SurfaceDesc { width: 180, height: 50, token: frame.Token.new(TEXT_BANK_ID, 1, 1), ..surf_t }
+    let surf_n = frame.SurfaceDesc { width: 160, height: 40, token: frame.Token.new(TEXT_BANK_ID, 2, 1), ..surf_t }
+    let clips: Vec<Clip> = [
+        Clip { image: true, text_layer: true, id: "title", restart: false, audio: false, sound_only: false, frame: .Some(surf_t) },
+        Clip { image: true, text_layer: true, id: inline_key.clone(), restart: false, audio: false, sound_only: false, frame: .Some(surf_i) },
+        Clip { image: true, text_layer: true, id: nested_key.clone(), restart: false, audio: false, sound_only: false, frame: .Some(surf_n) },
+    ]
+    let main = compose(setup, Demand { scene: 1, epoch: 2 }, 0, View { width: 640, height: 360 }, [], clips.clone())
+    assert main.layers.len() == 4
+    assert main.layers[0].content is .Solid(_)
+    assert main.layers[1].content is .Surface(s1) && s1.width == 240
+    assert main.layers[2].content is .Surface(s2) && s2.width == 180
+    assert main.layers[3].content is .Solid(_)
+    let tall = compose(setup, Demand { scene: 1, epoch: 2 }, 0, View { width: 360, height: 640, canvas: "tall" }, [], clips.clone())
+    assert tall.layers.len() == 3
+    assert tall.layers[1].content is .Surface(st) && st.width == 240
+    assert tall.layers[2].content is .Surface(sn) && sn.width == 160
+    let iso = compose(setup, Demand { scene: 1, epoch: 2, running: true }, 0, View { width: 240, height: 60, source: "title" }, [], clips.clone())
+    assert iso.layers.len() == 1 && iso.layers[0].content is .Surface(si) && si.width == 240
+    let covered_ok = compose(setup, Demand { scene: 1, epoch: 2, covered: true }, 0, View { width: 640, height: 360 }, [], clips.clone())
+    assert covered_ok.layers.len() == 2
+    // Holding a previous picture must fail closed under Cover and be dropped for restricted callers.
+    let held_clips = clips.clone()
+    held_clips[0].holding_old = true
+    assert compose(setup, Demand { scene: 1, epoch: 2, covered: true }, 0, View { width: 640, height: 360 }, [], held_clips).layers.is_empty()
+    let held_inline = clips.clone()
+    held_inline[2].holding_old = true
+    assert compose(setup, Demand { scene: 1, epoch: 2, covered: true }, 0, View { width: 640, height: 360 }, [], held_inline).layers.is_empty()
+    assert filter_text_clips(held_clips, [], true).len() == 2
+    let covered_missing = compose(setup, Demand { scene: 1, epoch: 2, covered: true }, 0, View { width: 640, height: 360 }, [], [])
+    assert covered_missing.layers.is_empty()
+    let filtered = filter_text_clips(clips, [inline_key], false)
+    assert filtered.len() == 2 && !(filtered.any { c => c.id == setup.scenes[1].items[2].text_key })
+}
+
+test "restricted callers filter ungranted text layers even under Cover and enforce root checks" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled, secrets.Secrets.Disabled } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let roots = isocast.library.Roots.new()
+        roots.set(["/approved"])?
+        let book = Book { dir: "/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots, ready: true }
+        std.sys.Fs.make_dir_all("/approved")?
+        std.sys.Fs.make_dir_all("/secret")?
+        std.sys.write_text("/approved/ok.txt", "SAFE")?
+        std.sys.write_text("/secret/private.txt", "TOP_SECRET")?
+
+        let base_doc = r##"{
+            "version": 1, "name": "Sec", "canvas": {"width": 320, "height": 180, "fps": 20},
+            "recording": {"folder": "/takes", "program": {"encoder": {"codec": "h264"}}},
+            "sources": [
+                {"id": "bg", "kind": "color", "color": "#112233"},
+                {"id": "secret-src", "kind": "text", "data": "other.secret"},
+                {"id": "score-src", "kind": "text", "data": "score.home"}
+            ],
+            "scenes": [
+                {"id": "safe", "items": [
+                    {"source": "bg"},
+                    {"source": "secret-src"},
+                    {"id": "cov-inline-secret", "content": {"kind": "text", "data": "other.cover"}}
+                ]},
+                {"id": "live", "items": [
+                    {"source": "bg"},
+                    {"source": "secret-src"},
+                    {"source": "score-src"},
+                    {"id": "secret-inline", "content": {"kind": "text", "data": "other.inline"}},
+                    {"id": "score-inline", "content": {"kind": "text", "data": "score.away"}}
+                ]}
+            ],
+            "cover": {"scene": "safe"}
+        }"##
+        let setup = isocast.proto.parse_setup(base_doc)?
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let m = isocast.library.PluginManifest.parse(r#"{"id":"board","name":"Board","version":"1.0.0","api":1,"permissions":{"methods":["apply","snapshot"],"data_read":["score"]}}"#)?
+        s.extensions.push(Extension { manifest: m, recordings: "", filters: [], enabled: true })
+        let plugin = isocast.proto.Caller.Plugin { id: "board", scopes: ["apply", "snapshot"] }
+        let mcp = isocast.proto.Caller.LocalMcp { client: "agent" }
+
+        // Blocker 1: collect_blocked_text MUST still block ungranted Cover sources & inline text while Cover is ON.
+        s.ctl.cover.on = true
+        let cov_blocked = collect_blocked_text(s, plugin)
+        let cov_inline_key = s.ctl.setup.scenes[0].items[2].text_key.clone()
+        assert cov_blocked.contains("secret-src") && cov_blocked.contains(cov_inline_key)
+        assert !cov_blocked.contains("score-src")
+
+        s.ctl.cover.on = false
+        let blocked = collect_blocked_text(s, plugin)
+        let secret_inline_key = s.ctl.setup.scenes[1].items[3].text_key.clone()
+        let score_inline_key = s.ctl.setup.scenes[1].items[4].text_key.clone()
+        assert blocked.contains("secret-src") && blocked.contains(secret_inline_key)
+        assert !blocked.contains("score-src") && !blocked.contains(score_inline_key)
+        assert text_id_blocked("$secret_inline_key@200x60", blocked)
+        assert !text_id_blocked("$score_inline_key@200x60", blocked)
+        assert collect_blocked_text(s, .LocalPerson { by: "local" }).is_empty()
+
+        let bad_src = isocast.proto.setup_patch(s.ctl.setup.raw, isocast.proto.parse_json(r#"{"sources":[{"id":"f1","kind":"text","file":"/secret/private.txt"}]}"#)?)
+        let lim1 = isocast.proto.InstallLimits {}
+        assert (try collect_limits(s, mcp, s.ctl.setup.raw, bad_src, false, mut lim1)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+
+        let bad_content = isocast.proto.setup_patch(s.ctl.setup.raw, isocast.proto.parse_json(r#"{"scenes":[{"id":"live","items":[{"id":"fc","content":{"kind":"text","file":"/secret/private.txt"}}]}]}"#)?)
+        let lim2 = isocast.proto.InstallLimits {}
+        assert (try collect_limits(s, mcp, s.ctl.setup.raw, bad_content, false, mut lim2)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+
+        let ok_src = isocast.proto.setup_patch(s.ctl.setup.raw, isocast.proto.parse_json(r#"{"sources":[{"id":"f2","kind":"text","file":"/approved/ok.txt"}]}"#)?)
+        let lim3 = isocast.proto.InstallLimits {}
+        collect_limits(s, mcp, s.ctl.setup.raw, ok_src, false, mut lim3)?
+        assert lim3.files.contains("/approved/ok.txt")
+
+        let cov_base = isocast.proto.parse_setup(r##"{
+            "version": 1, "name": "Cov", "canvas": {"width": 320, "height": 180, "fps": 20},
+            "recording": {"folder": "/takes", "program": {"encoder": {"codec": "h264"}}},
+            "sources": [{"id": "cov-txt", "kind": "text", "text": "BRB"}],
+            "scenes": [{"id": "safe", "items": [{"source": "cov-txt"}]}, {"id": "live", "items": []}],
+            "cover": {"scene": "safe"}
+        }"##)?
+        let flood_srcs: Vec<std.json.Value> = []
+        let flood_items: Vec<std.json.Value> = []
+        for i in 0u64..65 {
+            flood_srcs.push(isocast.proto.object([("id", isocast.proto.string("t-$i")), ("kind", isocast.proto.string("text")), ("text", isocast.proto.string("x"))]))
+            flood_items.push(isocast.proto.object([("source", isocast.proto.string("t-$i"))]))
+        }
+        let flooded = isocast.proto.from_setup(isocast.proto.setup_patch(cov_base.raw, isocast.proto.object([
+            ("sources", isocast.proto.array(flood_srcs)),
+            ("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("live")), ("items", isocast.proto.array(flood_items))])])),
+        ])))?
+        assert (try isocast.proto.authorize_cover_commit(mcp, true, cov_base, flooded)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+    }
+}
+
+test "round 2 blockers: single-in-flight coalescing, 32-slot flex priority, Cover priority, hold-old and file layout measurement" {
+    provide { Host.Disabled, Surfaces.Disabled, reactor.Reactor.Disabled, typeset.Typeset.Sim } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let cf = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move cf)
+        let b = bridge(io.waker(), cf)?
+        defer release_bridge(move b)
+        let cfg = Settings { os: "linux", home: "", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+
+        // Blocker 4: 64 distinct flex inline texts in one scene take 64 slots,
+        // and a 65th emits a warning while Cover stays pinned at priority 3.
+        let flex_items: Vec<std.json.Value> = []
+        for i in 0u64..64 {
+            flex_items.push(isocast.proto.object([
+                ("id", isocast.proto.string("cell-$i")),
+                ("layout", isocast.proto.object([("width", isocast.proto.value(60u64)), ("height", isocast.proto.value(20u64))])),
+                ("content", isocast.proto.object([
+                    ("kind", isocast.proto.string("text")),
+                    ("text", isocast.proto.string("Item $i")),
+                    ("size", isocast.proto.value(16u64)),
+                ])),
+            ]))
+        }
+        let doc32 = isocast.proto.object([
+            ("version", isocast.proto.value(1u64)),
+            ("name", isocast.proto.string("Flex32")),
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(640u32)), ("height", isocast.proto.value(360u32)), ("fps", isocast.proto.value(30u32))])),
+            ("recording", isocast.proto.object([("folder", isocast.proto.string("/takes")), ("program", isocast.proto.object([("encoder", isocast.proto.object([("codec", isocast.proto.string("h264"))]))]))])),
+            ("sources", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("bg")), ("kind", isocast.proto.string("color")), ("color", isocast.proto.string("#112233"))])])),
+            ("scenes", isocast.proto.array([isocast.proto.object([
+                ("id", isocast.proto.string("main")),
+                ("layout", isocast.proto.object([("display", isocast.proto.string("flex")), ("wrap", isocast.proto.string("wrap"))])),
+                ("items", isocast.proto.array(flex_items.clone())),
+            ])])),
+        ])
+        let setup32 = isocast.proto.from_setup(doc32)?
+        let tmp_cache: Vec<CachedSceneLayoutNeeds> = []
+        let wants32 = wanted_texts_prioritized(setup32, Demand { scene: 0 }, .Null, std.BTreeMap.new<str, str>(), cfg, mut tmp_cache)
+        assert wants32.len() == 64 && (wants32.all { w => w.is_layout_content && w.priority == 2u8 })
+
+        // Add Cover with 1 inline text + 1 extra flex item -> Cover MUST get priority 3 and slot 0,
+        // while the 65th text overflows and produces an inline-limit warning.
+        flex_items.push(isocast.proto.object([
+            ("id", isocast.proto.string("cell-64")),
+            ("layout", isocast.proto.object([("width", isocast.proto.value(60u64)), ("height", isocast.proto.value(20u64))])),
+            ("content", isocast.proto.object([("kind", isocast.proto.string("text")), ("text", isocast.proto.string("Overflow")), ("size", isocast.proto.value(16u64))])),
+        ]))
+        let doc_cov = isocast.proto.object([
+            ("version", isocast.proto.value(1u64)),
+            ("name", isocast.proto.string("CovFirst")),
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(640u32)), ("height", isocast.proto.value(360u32)), ("fps", isocast.proto.value(30u32))])),
+            ("recording", isocast.proto.object([("folder", isocast.proto.string("/takes")), ("program", isocast.proto.object([("encoder", isocast.proto.object([("codec", isocast.proto.string("h264"))]))]))])),
+            ("sources", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("bg")), ("kind", isocast.proto.string("color")), ("color", isocast.proto.string("#112233"))])])),
+            ("scenes", isocast.proto.array([
+                isocast.proto.object([
+                    ("id", isocast.proto.string("main")),
+                    ("layout", isocast.proto.object([("display", isocast.proto.string("flex")), ("wrap", isocast.proto.string("wrap"))])),
+                    ("items", isocast.proto.array(flex_items)),
+                ]),
+                isocast.proto.object([
+                    ("id", isocast.proto.string("safe")),
+                    ("layout", isocast.proto.object([("display", isocast.proto.string("flex"))])),
+                    ("items", isocast.proto.array([isocast.proto.object([
+                        ("id", isocast.proto.string("cov-lbl")),
+                        ("layout", isocast.proto.object([("width", isocast.proto.value(200u64)), ("height", isocast.proto.value(40u64))])),
+                        ("content", isocast.proto.object([("kind", isocast.proto.string("text")), ("text", isocast.proto.string("BRB")), ("size", isocast.proto.value(32u64))])),
+                    ])])),
+                ]),
+            ])),
+            ("cover", isocast.proto.object([("scene", isocast.proto.string("safe"))])),
+        ])
+        let setup_cov = isocast.proto.from_setup(doc_cov)?
+        let bank = TextBank {}
+        sync_texts(mut bank, b, setup_cov, Demand { scene: 0 }, cfg, false)
+        assert bank.slots[0].priority == 3u8 && !bank.slots[0].is_layout_content
+        assert bank.warnings.any { w => w.contains("64-slot") }
+        close_texts(mut bank)
+        while b.text_reqs.try_recv().is_ok() {}
+
+        // Blocker 3: single-in-flight coalescing accepts finished picture and sends newest value.
+        let bank3 = TextBank {}
+        for _ in 0..MAX_TEXT_SLOTS { bank3.slots.push(TextSlot {}) }
+        let spec_d = parse_text_spec(isocast.proto.parse_json(r#"{"kind":"text","data":"score"}"#)?, true)
+        bank3.slots[0] = TextSlot {
+            id: "sc", key: "sc-k", spec: spec_d.clone(), seq: 1,
+            want_text: "1", dirty: true, priority: 2u8,
+        }
+        let v1 = isocast.proto.parse_json(r#"{"score":"1"}"#)?
+        step_text_slot(mut bank3.slots[0], 0, 1000, setup32, Demand {}, v1, bank3.file_texts, b.text_reqs)
+        assert bank3.slots[0].in_flight && !bank3.slots[0].dirty
+        // Rapidly change data twice while slot 0 is in flight: NO extra job queued!
+        let v2 = isocast.proto.parse_json(r#"{"score":"2"}"#)?
+        let v3 = isocast.proto.parse_json(r#"{"score":"3"}"#)?
+        step_text_slot(mut bank3.slots[0], 0, 2000, setup32, Demand {}, v2, bank3.file_texts, b.text_reqs)
+        step_text_slot(mut bank3.slots[0], 0, 3000, setup32, Demand {}, v3, bank3.file_texts, b.text_reqs)
+        assert b.text_reqs.len() == 1 && bank3.slots[0].dirty && bank3.slots[0].want_text == "3"
+        let _ = b.text_reqs.try_recv()
+        // Worker finishes "1": MUST be accepted & shown immediately (not discarded!), then "3" is sent!
+        let _ = b.text_done.try_send(TextReply.Ready {
+            slot: 0, seq: 1, id: "sc", rendered_key: "sc-k", width: 40, height: 40, still_id: 99,
+            prefetch: false, shown_text: "1", lock_w: 40, lock_h: 40, warn_kind: 0u8, warning: .None,
+        })
+        drain_text_replies(mut bank3, b, false, 4000)
+        assert bank3.slots[0].ready && bank3.slots[0].shown_text == "1" && !bank3.slots[0].in_flight
+        // Once ready, uncovered snapshot does not wait for later updates.
+        assert !text_slot_must_wait(bank3, "sc", false)
+        step_text_slot(mut bank3.slots[0], 0, 5000, setup32, Demand {}, v3, bank3.file_texts, b.text_reqs)
+        assert bank3.slots[0].in_flight && b.text_reqs.len() == 1
+        // Blocker 2 + security: style edit holds old still, revocation drops it immediately!
+        bank3.slots[0].still_id = 0 // avoid dropping fake handle
+        let spec_lit = parse_text_spec(isocast.proto.parse_json(r#"{"kind":"text","text":""}"#)?, true)
+        assert !can_hold_previous_still(TextSlot { ready: true, still_id: 77, spec: spec_d.clone() }, spec_lit, "", false)
+        let spec_d_styled = parse_text_spec(isocast.proto.parse_json(r#"{"kind":"text","data":"score","size":96}"#)?, true)
+        assert can_hold_previous_still(TextSlot { ready: true, still_id: 77, spec: spec_d.clone() }, spec_d_styled, "", false)
+        assert !can_hold_previous_still(TextSlot { ready: true, still_id: 77, spec: spec_d }, spec_d_styled, "", true)
+        while b.text_reqs.try_recv().is_ok() {}
+
+        // Blocker 5: measure_text_for_layout_files uses worker-provided file_texts!
+        let f_content = isocast.proto.parse_json(r#"{"kind":"text","file":"/approved/f.txt","size":40}"#)?
+        let (ew, eh) = measure_text_for_layout_files(f_content, .Null, std.BTreeMap.new<str, str>(), 640.0)
+        let ftexts = std.BTreeMap.new<str, str>()
+        ftexts.insert("/approved/f.txt", "HELLO FROM FILE")
+        let (fw, fh) = measure_text_for_layout_files(f_content, .Null, ftexts, 640.0)
+        assert fw > ew + 100.0 && fh >= eh
+
+        // Round 2b Fix 1: fixed-size layout file box becomes ready again when box key stays identical.
+        let b_fix1 = TextBank {}
+        for _ in 0..MAX_TEXT_SLOTS { b_fix1.slots.push(TextSlot {}) }
+        let fixed_need = LayoutTextNeed {
+            key: "kfixed@200x60", base_key: "kfixed", layout_path: "main/fbox",
+            content: f_content.clone(), box_w: 200, box_h: 60,
+        }
+        b_fix1.slots[0] = TextSlot {
+            id: "kfixed@200x60", base_key: "kfixed", layout_path: "main/fbox",
+            key: "kfixed@200x60", rendered_key: "kfixed@200x60",
+            is_content: true, is_layout_content: true, priority: 2u8,
+            ready: false, failed: false, in_flight: false, dirty: false, still_id: 55,
+        }
+        sync_layout_texts(mut b_fix1, b, setup32, Demand { scene: 0 }, [fixed_need], .Null, cfg)
+        assert b_fix1.slots[0].ready
+        b_fix1.slots[0].still_id = 0
+
+        // Round 2b Fix 4: stale in-flight edit reply is dropped under Cover instead of appearing.
+        let b_fix4 = TextBank {}
+        for _ in 0..MAX_TEXT_SLOTS { b_fix4.slots.push(TextSlot {}) }
+        b_fix4.slots[0] = TextSlot {
+            id: "cov", key: "k-new", rendered_key: "k-old", seq: 1,
+            in_flight: true, holding_old: false, ready: false, priority: 3u8,
+        }
+        let _ = b.text_done.try_send(TextReply.Ready {
+            slot: 0, seq: 1, id: "cov", rendered_key: "k-mid", width: 80, height: 40, still_id: 88,
+            prefetch: false, shown_text: "MID", lock_w: 80, lock_h: 40, warn_kind: 0u8, warning: .None,
+        })
+        drain_text_replies(mut b_fix4, b, true, 1000)
+        assert !b_fix4.slots[0].ready && b_fix4.slots[0].still_id == 0 && b_fix4.slots[0].dirty
+
+        // Round 2b Fix 3 + retry back-off: exponential delay capped at 1 s.
+        assert text_retry_delay_ns(0) == 16_000_000
+        assert text_retry_delay_ns(1) == 32_000_000
+        assert text_retry_delay_ns(5) == 512_000_000
+        assert text_retry_delay_ns(6) == 1_000_000_000
+        assert text_retry_delay_ns(99) == 1_000_000_000
+
+        // Round 2b Fix 2: switching between two 40-text rect scenes lowers old priority before allocating new.
+        let srcs_a: Vec<std.json.Value> = []
+        let items_a: Vec<std.json.Value> = []
+        let items_b: Vec<std.json.Value> = []
+        for i in 0u64..40 {
+            srcs_a.push(isocast.proto.object([("id", isocast.proto.string("sa-$i")), ("kind", isocast.proto.string("text")), ("text", isocast.proto.string("A$i"))]))
+            srcs_a.push(isocast.proto.object([("id", isocast.proto.string("sb-$i")), ("kind", isocast.proto.string("text")), ("text", isocast.proto.string("B$i"))]))
+            items_a.push(isocast.proto.object([("source", isocast.proto.string("sa-$i"))]))
+            items_b.push(isocast.proto.object([("source", isocast.proto.string("sb-$i"))]))
+        }
+        let cut_doc = isocast.proto.object([
+            ("version", isocast.proto.value(1u64)), ("name", isocast.proto.string("Cut80")),
+            ("canvas", isocast.proto.object([("width", isocast.proto.value(640u32)), ("height", isocast.proto.value(360u32)), ("fps", isocast.proto.value(30u32))])),
+            ("recording", isocast.proto.object([("folder", isocast.proto.string("/takes")), ("program", isocast.proto.object([("encoder", isocast.proto.object([("codec", isocast.proto.string("h264"))]))]))])),
+            ("sources", isocast.proto.array(srcs_a)),
+            ("scenes", isocast.proto.array([
+                isocast.proto.object([("id", isocast.proto.string("a")), ("items", isocast.proto.array(items_a))]),
+                isocast.proto.object([("id", isocast.proto.string("b")), ("items", isocast.proto.array(items_b))]),
+            ])),
+        ])
+        let cut_setup = isocast.proto.from_setup(cut_doc)?
+        let b_cut = TextBank {}
+        sync_texts(mut b_cut, b, cut_setup, Demand { scene: 0 }, cfg, false)
+        assert b_cut.warnings.is_empty()
+        sync_texts(mut b_cut, b, cut_setup, Demand { scene: 1 }, cfg, false)
+        let on_b = 0u64
+        for s in b_cut.slots { if s.id.starts_with("sb-") && s.priority == 2u8 { on_b += 1 } }
+        assert on_b == 40
+        close_texts(mut b_cut)
+        while b.text_reqs.try_recv().is_ok() {}
+    }
+}

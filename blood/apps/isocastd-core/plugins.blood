@@ -98,6 +98,93 @@ priv fn canonical_root_path(raw: str) -> str needs { std.sys.Fs } {
     raw.clone()
 }
 
+@derive(std.Eq)
+priv struct RootBinding {
+    chosen: str,
+    target: str,
+}
+
+priv fn is_bare_root(norm: str, win: bool) -> bool {
+    norm == "/" || (win && norm.len() <= 3)
+}
+
+priv fn same_canonical_root(a: str, b: str, os: str) -> bool {
+    let win = os == "windows"
+    let .Ok(na) = try isocast.library.validate_local_path(a, win) else { return false }
+    let .Ok(nb) = try isocast.library.validate_local_path(b, win) else { return false }
+    if os == "macos" || win { std.text.eq_ignore_ascii_case(na, nb) } else { na == nb }
+}
+
+priv fn normalize_chosen_root(home: str, os: str, raw: str) -> Option<str> {
+    if raw.is_empty() { return .None }
+    let expanded = if raw.starts_with("~/") || (os == "windows" && raw.starts_with("~\\")) {
+        "$home/${raw[2..raw.len()]}"
+    } else if raw == "~" { home.clone() } else { raw.clone() }
+    let win = os == "windows"
+    let norm = isocast.library.validate_local_path(expanded, win) ?? return .None
+    if is_bare_root(norm, win) { return .None }
+    .Some(norm)
+}
+
+priv fn find_root_binding(bindings: Vec<RootBinding>, chosen: str, os: str) -> Option<str> {
+    for b in bindings {
+        if same_canonical_root(b.chosen, chosen, os) { return .Some(b.target.clone()) }
+    }
+    .None
+}
+
+priv fn find_stored_root(roots: Vec<str>, chosen: str, os: str) -> Option<str> {
+    for r in roots {
+        if same_canonical_root(r, chosen, os) { return .Some(r.clone()) }
+        if os == "macos" && (chosen.starts_with("/tmp/") || chosen == "/tmp" ||
+            chosen.starts_with("/var/") || chosen == "/var") {
+            if same_canonical_root(r, "/private$chosen", os) { return .Some(r.clone()) }
+        }
+    }
+    .None
+}
+
+// Validate a stored canonical target at use time. Requires an existing real
+// directory (never a leaf symlink) whose current resolved path still matches
+// the stored canonical path, so replacing the root or any ancestor with a
+// symlink grants nothing while mounted removable drives and folders approved
+// through links (stored at their resolved target) keep working.
+priv fn validated_approved_root(raw: str, os: str) -> Option<str> needs { std.sys.Fs } {
+    if raw.is_empty() { return .None }
+    let win = os == "windows"
+    let norm = isocast.library.validate_local_path(raw, win) ?? return .None
+    if is_bare_root(norm, win) { return .None }
+    let st = std.sys.Fs.lstat(raw) ?? return .None
+    if !(st.kind is .Dir) { return .None }
+    let resolved = std.sys.Fs.resolve(raw) ?? return .None
+    let norm_res = isocast.library.validate_local_path(resolved, win) ?? return .None
+    if is_bare_root(norm_res, win) { return .None }
+    if !same_canonical_root(norm, norm_res, os) { return .None }
+    .Some(resolved)
+}
+
+// Resolve a live root via its stored (chosen -> target) binding when available.
+// Only falls back to resolving directly when no roots have been loaded yet
+// (isolated unit tests).
+priv fn bound_root_target(s: Server, raw: str) -> Option<str> needs { std.sys.Fs } {
+    let chosen = normalize_chosen_root(s.cfg.home, s.cfg.os, raw) ?? return .None
+    if find_root_binding(s.root_bindings, chosen, s.cfg.os) is .Some(target) {
+        return validated_approved_root(target, s.cfg.os)
+    }
+    if find_stored_root(s.recording_roots, chosen, s.cfg.os) is .Some(stored) {
+        return validated_approved_root(stored, s.cfg.os)
+    }
+    if !s.recording_roots.is_empty() || !s.root_bindings.is_empty() { return .None }
+    let expanded = expand_home_path(s, raw)
+    let resolved = std.sys.Fs.resolve(expanded) ?? return .None
+    validated_approved_root(resolved, s.cfg.os)
+}
+
+priv fn push_validated_root(mut list: Vec<str>, raw: str, os: str) needs { std.sys.Fs } {
+    let .Some(valid) = validated_approved_root(raw, os) else { return }
+    if !(list.any { prev => same_canonical_root(prev, valid, os) }) { list.push(valid) }
+}
+
 priv fn push_unique_root(mut list: Vec<str>, home: str, os: str, raw: str) needs { std.sys.Fs } {
     if raw.is_empty() { return }
     let expanded = if raw.starts_with("~/") || (os == "windows" && raw.starts_with("~\\")) {
@@ -106,14 +193,44 @@ priv fn push_unique_root(mut list: Vec<str>, home: str, os: str, raw: str) needs
     if (try isocast.library.validate_local_path(expanded, os == "windows")).is_err() { return }
     let canon = canonical_root_path(expanded)
     let .Ok(norm) = try isocast.library.validate_local_path(canon, os == "windows") else { return }
-    if norm == "/" || (os == "windows" && norm.len() <= 3) { return }
+    if is_bare_root(norm, os == "windows") { return }
     if !list.contains(canon) { list.push(canon) }
 }
 
-// Approved recording roots only (persisted approved roots, active setup,
-// active project root and platform default). Used for granting access.
+// Approved recording roots only (persisted approved canonical targets, active
+// setup when roots have not been loaded yet, and the platform default under
+// resolved home). Revalidates every remembered canonical target at use time so
+// a rebound root grants nothing.
 priv fn all_recording_roots(s: Server) -> Vec<str> needs { std.sys.Fs } {
     let list: Vec<str> = []
+    let home = s.cfg.home
+    let os = s.cfg.os
+    for r in s.recording_roots { push_validated_root(mut list, r, os) }
+    if s.recording_roots.is_empty() && s.root_bindings.is_empty() {
+        if bound_root_target(s, s.ctl.setup.recording.folder) is .Some(v) {
+            push_validated_root(mut list, v, os)
+        }
+        if bound_root_target(s, s.project_root) is .Some(v) {
+            push_validated_root(mut list, v, os)
+        }
+    }
+    if !home.is_empty() {
+        let def_sub = if os == "macos" { "Movies/Isocast" } else { "Videos/Isocast" }
+        if (try std.sys.Fs.resolve(home)) is .Ok(home_real) {
+            let sep = if home_real.ends_with("/") || home_real.ends_with("\\") { "" } else { "/" }
+            push_validated_root(mut list, "$home_real$sep$def_sub", os)
+        }
+    }
+    list.sort()
+    list
+}
+
+// Deny-side recording roots for plugins without a recordings grant: includes
+// approved roots, unmounted/uncreated remembered roots, active/default folders
+// and every stored profile's recording folder so recording folders stay hidden
+// wherever they are.
+priv fn hidden_recording_roots(s: Server) -> Vec<str> needs { std.sys.Fs, mediaio.Storage } {
+    let list = all_recording_roots(s)
     let home = s.cfg.home
     let os = s.cfg.os
     for r in s.recording_roots { push_unique_root(mut list, home, os, r) }
@@ -123,17 +240,6 @@ priv fn all_recording_roots(s: Server) -> Vec<str> needs { std.sys.Fs } {
         let def_sub = if os == "macos" { "Movies/Isocast" } else { "Videos/Isocast" }
         push_unique_root(mut list, home, os, "$home/$def_sub")
     }
-    list.sort()
-    list
-}
-
-// Deny-side recording roots for plugins without a recordings grant: includes
-// approved roots plus every stored profile's recording folder so recording
-// folders stay hidden wherever they are.
-priv fn hidden_recording_roots(s: Server) -> Vec<str> needs { std.sys.Fs, mediaio.Storage } {
-    let list = all_recording_roots(s)
-    let home = s.cfg.home
-    let os = s.cfg.os
     let prof_dir = "${s.book.dir}/profiles"
     for entry in mediaio.Storage.list_dir(prof_dir) ?? [] {
         if !(entry.kind is .File) || !entry.name.ends_with(".json") { continue }
@@ -147,32 +253,142 @@ priv fn hidden_recording_roots(s: Server) -> Vec<str> needs { std.sys.Fs, mediai
     list
 }
 
-priv fn note_recording_root(mut s: Server, raw: str) needs { std.sys.Fs, mediaio.Storage } {
-    if raw.is_empty() { return }
-    let expanded = expand_home_path(s, raw)
-    if (try isocast.library.validate_local_path(expanded, s.cfg.os == "windows")).is_err() { return }
-    let canon = canonical_root_path(expanded)
-    if (try isocast.library.validate_local_path(canon, s.cfg.os == "windows")).is_err() { return }
-    if s.recording_roots.contains(canon) { return }
-    while s.recording_roots.len() >= 64 { let _ = s.recording_roots.try_remove(0) }
-    s.recording_roots.push(canon)
-    s.plan.roots_dirty = true
+priv fn save_recording_roots_state(s: Server) needs { mediaio.Storage } {
     atomic("${s.book.dir}/recording_roots.json", std.json.encode(s.recording_roots)) ?? ()
+    let rows: Vec<std.json.Value> = [
+        isocast.proto.object([("chosen", isocast.proto.string(b.chosen)), ("target", isocast.proto.string(b.target))])
+        for b in s.root_bindings
+    ]
+    atomic("${s.book.dir}/recording_root_bindings.json", isocast.proto.array(rows).encode()) ?? ()
+}
+
+priv fn upsert_root_binding(mut s: Server, chosen: str, target: str) -> bool {
+    if (s.root_bindings.find_index { b => same_canonical_root(b.chosen, chosen, s.cfg.os) }) is .Some(i) {
+        if same_canonical_root(s.root_bindings[i].target, target, s.cfg.os) && i + 1 == s.root_bindings.len() {
+            return false
+        }
+        let _ = s.root_bindings.try_remove(i)
+    }
+    while s.root_bindings.len() >= 64 { let _ = s.root_bindings.try_remove(0) }
+    s.root_bindings.push(RootBinding { chosen: chosen.clone(), target: target.clone() })
+    true
+}
+
+// Resolve once (including a final symlink) when a local person sets a recording
+// folder or starts a recording in it, storing the (chosen -> target) pair.
+priv fn approve_recording_root(mut s: Server, raw: str) needs { std.sys.Fs, mediaio.Storage } {
+    let .Some(chosen) = normalize_chosen_root(s.cfg.home, s.cfg.os, raw) else { return }
+    let expanded = expand_home_path(s, raw)
+    let win = s.cfg.os == "windows"
+    let canon = canonical_root_path(expanded)
+    let .Ok(norm) = try isocast.library.validate_local_path(canon, win) else { return }
+    if is_bare_root(norm, win) { return }
+    // After resolving symlinks, refuse regular files or unresolved dangling links.
+    if (try std.sys.Fs.lstat(canon)) is .Ok(st) && !(st.kind is .Dir) { return }
+    let changed = upsert_root_binding(mut s, chosen, canon)
+    if (s.recording_roots.find_index { prev => same_canonical_root(prev, canon, s.cfg.os) }) is .Some(i) {
+        if i + 1 < s.recording_roots.len() {
+            let item = s.recording_roots.try_remove(i) ?? return
+            s.recording_roots.push(item)
+            changed = true
+        }
+    } else {
+        while s.recording_roots.len() >= 64 { let _ = s.recording_roots.try_remove(0) }
+        s.recording_roots.push(canon)
+        changed = true
+    }
+    if changed {
+        s.plan.roots_dirty = true
+        save_recording_roots_state(s)
+    }
+}
+
+priv fn note_recording_root(mut s: Server, raw: str) needs { std.sys.Fs, mediaio.Storage } {
+    approve_recording_root(mut s, raw)
+}
+
+// Only local-person actions may resolve and approve a recording folder. Saves
+// and starts by restricted callers reuse the stored binding and never resolve.
+priv fn note_recording_root_for(mut s: Server, raw: str, local_person: bool) needs { std.sys.Fs, mediaio.Storage } {
+    if !local_person { return }
+    approve_recording_root(mut s, raw)
 }
 
 priv fn load_recording_roots(mut s: Server) needs { std.sys.Fs, mediaio.Storage } {
+    let win = s.cfg.os == "windows"
+    let bindings_path = "${s.book.dir}/recording_root_bindings.json"
+    let loaded_bindings = false
+    if std.sys.Fs.exists(bindings_path) ?? false {
+        loaded_bindings = true
+        let text = std.sys.Fs.read_text(bindings_path) ?? "[]"
+        let rows = isocast.proto.items(std.json.Value.parse(text) ?? .Null)
+        for row in rows {
+            let c_raw = isocast.proto.text(row, "chosen", "")
+            let t_raw = isocast.proto.text(row, "target", "")
+            let .Some(chosen) = normalize_chosen_root(s.cfg.home, s.cfg.os, c_raw) else { continue }
+            let target = expand_home_path(s, t_raw)
+            let .Ok(norm_t) = try isocast.library.validate_local_path(target, win) else { continue }
+            if is_bare_root(norm_t, win) { continue }
+            let _ = upsert_root_binding(mut s, chosen, target)
+            if !(s.recording_roots.any { prev => same_canonical_root(prev, target, s.cfg.os) }) {
+                s.recording_roots.push(target)
+            }
+        }
+    }
     let path = "${s.book.dir}/recording_roots.json"
+    let loaded_file = false
     if std.sys.Fs.exists(path) ?? false {
+        loaded_file = true
         let text = std.sys.Fs.read_text(path) ?? "[]"
         let saved = std.json.decode<Vec<str>>(text) ?? []
-        let home = s.cfg.home.clone()
-        let os = s.cfg.os.clone()
-        for r in saved { push_unique_root(mut s.recording_roots, home, os, r) }
+        for r in saved {
+            let expanded = expand_home_path(s, r)
+            let .Ok(norm) = try isocast.library.validate_local_path(expanded, win) else { continue }
+            if is_bare_root(norm, win) { continue }
+            // Preserve stored canonical targets verbatim without following later symlinks.
+            if !(s.recording_roots.any { prev => same_canonical_root(prev, expanded, s.cfg.os) }) {
+                s.recording_roots.push(expanded)
+            }
+        }
     }
-    if !s.ctl.setup.recording.folder.is_empty() {
-        note_recording_root(mut s, s.ctl.setup.recording.folder)
+    if normalize_chosen_root(s.cfg.home, s.cfg.os, s.ctl.setup.recording.folder) is .Some(chosen) {
+        if find_root_binding(s.root_bindings, chosen, s.cfg.os).is_some() {
+            // Already bound: reuse the stored pair and never resolve again on restart.
+        } else if find_stored_root(s.recording_roots, chosen, s.cfg.os) is .Some(stored) {
+            let _ = upsert_root_binding(mut s, chosen, stored)
+        } else if !loaded_file && !loaded_bindings {
+            approve_recording_root(mut s, s.ctl.setup.recording.folder)
+        } else if loaded_file && !loaded_bindings {
+            // Upgrade from recording_roots.json without bindings: bind to an already-approved
+            // target if the folder resolves to one, or approve a plain un-symlinked directory.
+            let expanded = expand_home_path(s, s.ctl.setup.recording.folder)
+            let canon = canonical_root_path(expanded)
+            if (s.recording_roots.find_index { prev => same_canonical_root(prev, canon, s.cfg.os) }) is .Some(i) {
+                let _ = upsert_root_binding(mut s, chosen, s.recording_roots[i].clone())
+            } else if validated_approved_root(chosen, s.cfg.os).is_some() {
+                approve_recording_root(mut s, s.ctl.setup.recording.folder)
+            }
+        } else {
+            // Brand-new recording.folder written to setup outside the daemon.
+            if validated_approved_root(chosen, s.cfg.os).is_some() {
+                approve_recording_root(mut s, s.ctl.setup.recording.folder)
+            }
+        }
     }
     s.plan.roots_dirty = true
+}
+
+priv fn validated_project_path(s: Server, roots: Vec<str>) -> str needs { std.sys.Fs } {
+    if s.project_path.is_empty() { return "" }
+    let win = s.cfg.os == "windows"
+    let expanded = expand_home_path(s, s.project_path)
+    if (try isocast.library.validate_local_path(expanded, win)).is_err() { return "" }
+    let st = std.sys.Fs.lstat(expanded) ?? return ""
+    if !(st.kind is .Dir) { return "" }
+    let resolved = std.sys.Fs.resolve(expanded) ?? return ""
+    let parent = std.path.parent_in(std.path.host_flavor(), resolved) ?? return ""
+    if !(roots.any { r => same_canonical_root(r, parent, s.cfg.os) }) { return "" }
+    resolved
 }
 
 priv fn next_grant_epoch(mut s: Server) -> u64 {
@@ -341,14 +557,16 @@ priv fn launch_plugin(mut s: Server, mut io: reactor.Loop, index: u64) needs { H
     if !item.enabled || !proc.autostart { return }
     let dir = "${s.cfg.plugins}/${item.manifest.id}"
     let roots = if item.recordings.is_empty() { hidden_recording_roots(s) } else { all_recording_roots(s) }
-    let root = if !s.project_root.is_empty() { canonical_root_path(s.project_root) }
-        else if !s.ctl.setup.recording.folder.is_empty() { canonical_root_path(expand_home_path(s, s.ctl.setup.recording.folder)) }
+    let root = if item.recordings.is_empty() { "" }
+        else if bound_root_target(s, s.project_root) is .Some(v) && (roots.any { r => same_canonical_root(r, v, s.cfg.os) }) { v }
+        else if bound_root_target(s, s.ctl.setup.recording.folder) is .Some(v) && (roots.any { r => same_canonical_root(r, v, s.cfg.os) }) { v }
         else if !roots.is_empty() { roots[0].clone() }
         else { "" }
+    let project = if item.recordings == "write" { validated_project_path(s, roots) } else { "" }
     let seeds = plugin_secrets(s)
     let spec = isocast.proto.object([("dir", isocast.proto.string(dir)), ("command", isocast.proto.value(proc.command)),
         ("root", isocast.proto.string(root)), ("roots", isocast.proto.value(roots)),
-        ("project", isocast.proto.string(s.project_path)),
+        ("project", isocast.proto.string(project)),
         ("recordings", isocast.proto.string(item.recordings)),
         ("secrets", isocast.proto.value(seeds))])
     for i in 0..seeds.len() { std.text.zeroize(mut seeds[i]) }
@@ -367,13 +585,14 @@ priv fn launch_plugin(mut s: Server, mut io: reactor.Loop, index: u64) needs { H
     s.extensions[index].pid = pid
     s.extensions[index].root = root
     s.extensions[index].roots = roots
-    s.extensions[index].project = s.project_path.clone()
+    s.extensions[index].project = project
 }
 
 priv fn refresh_plugins(mut s: Server, mut io: reactor.Loop) needs { Host, reactor.Reactor, std.sys.Fs, mediaio.Storage } {
     if !s.plan.roots_dirty || s.extensions.is_empty() || s.starting.is_some() { return }
     let approved = all_recording_roots(s)
     let hidden = hidden_recording_roots(s)
+    let valid_proj = validated_project_path(s, approved)
     for i in 0..s.extensions.len() {
         let item = s.extensions[i]
         if item.pid == 0 { continue }
@@ -381,7 +600,7 @@ priv fn refresh_plugins(mut s: Server, mut io: reactor.Loop) needs { Host, react
         let same_roots = item.roots.len() == expected.len() && (for j in 0..expected.len() {
             if item.roots[j] != expected[j] { break false }
         } else { true })
-        let same_project = item.recordings != "write" || item.project == s.project_path
+        let same_project = item.recordings != "write" || item.project == valid_proj
         if same_roots && same_project { continue }
         revoke(mut s, mut io, i)
         if (try launch_plugin(mut s, mut io, i)).is_err() {
@@ -671,5 +890,123 @@ test "vst2 manifest requires exact sha256, single effect.so filter and explicit 
         let bad_comp = valid_toml.replace("effect.so", "other.wasm")
         std.sys.write_text("$root/isocast-plugin.toml", bad_comp)?
         assert (try manifest_at(root)).is_err()
+    }
+}
+
+test "rebound remembered recording roots grant nothing while removable and symlink-parent roots work" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv, mediaio.Sim, Host.Disabled } {
+        let d = std.r#test.TempDir.with_prefix("isocast-roots")?
+        defer d.close()?
+        let base = std.sys.Fs.resolve(d.path())?
+        let os_name = if std.os.target() is .MacOs { "macos" } else { "linux" }
+        let book_dir = "$base/book"
+        let old_dir = "$base/old"
+        let takes_dir = "$base/takes"
+        let priv_dir = "$base/private"
+        let parent_dir = "$base/parent"
+        let nested_dir = "$parent_dir/nested"
+        let evil_dir = "$base/evil"
+        let evil_nested = "$evil_dir/nested"
+        let real_parent = "$base/real-parent"
+        let sym_parent = "$base/sym-parent"
+        let under_sym = "$real_parent/under-sym"
+        let ext_vol = "$base/ext-drive/Isocast"
+        for p in [book_dir.clone(), old_dir.clone(), takes_dir.clone(), priv_dir.clone(),
+            nested_dir.clone(), evil_nested.clone(), under_sym.clone(), ext_vol.clone()] {
+            std.sys.Fs.make_dir_all(p)?
+        }
+        std.sys.Fs.symlink(real_parent, sym_parent)?
+
+        let cfg = Settings { os: os_name.clone(), home: "$base/home", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "$base/plugins", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: book_dir.clone(), log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true }
+        let setup = isocast.proto.parse_setup("{\"version\":1,\"name\":\"Desk\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":20},\"recording\":{\"folder\":\"$takes_dir\",\"program\":{\"encoder\":{\"codec\":\"h264\"}}},\"sources\":[{\"id\":\"tone\",\"kind\":\"tone\"}],\"scenes\":[{\"id\":\"live\",\"items\":[]}]}")?
+        let s = Server { local: 1, book, cfg: cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+
+        // Approve old, nested, folder under symlinked parent, removable drive, and active takes.
+        note_recording_root(mut s, old_dir)
+        note_recording_root(mut s, nested_dir)
+        note_recording_root(mut s, "$sym_parent/under-sym")
+        note_recording_root(mut s, ext_vol)
+        note_recording_root(mut s, takes_dir)
+        std.sys.write_text("$book_dir/recording_roots.json", std.json.encode(s.recording_roots))?
+
+        let before = all_recording_roots(s)
+        assert before.contains(old_dir) && before.contains(nested_dir) && before.contains(under_sym)
+        assert before.contains(ext_vol) && before.contains(takes_dir) && !before.contains(priv_dir)
+
+        // 1. Replace remembered leaf root with a symlink to private -> grants neither old nor private.
+        std.sys.Fs.rename(old_dir, "$base/old-original")?
+        std.sys.Fs.symlink(priv_dir, old_dir)?
+        let after_leaf = all_recording_roots(s)
+        assert !after_leaf.contains(old_dir) && !after_leaf.contains(priv_dir)
+        assert after_leaf.contains(takes_dir) && after_leaf.contains(under_sym)
+
+        // 2. Replace an ancestor of a remembered root with a symlink -> grants neither old nor evil.
+        std.sys.Fs.rename(parent_dir, "$base/parent-original")?
+        std.sys.Fs.symlink(evil_dir, parent_dir)?
+        let after_anc = all_recording_roots(s)
+        assert !after_anc.contains(nested_dir) && !after_anc.contains(evil_nested)
+
+        // 3. Reloading from recording_roots.json preserves stored canonical paths without following rebinds.
+        let reloaded = Server { local: 1,
+            book: Book { dir: book_dir.clone(), log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true },
+            cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        load_recording_roots(mut reloaded)
+        let after_reload = all_recording_roots(reloaded)
+        assert !after_reload.contains(old_dir) && !after_reload.contains(priv_dir)
+        assert !after_reload.contains(nested_dir) && !after_reload.contains(evil_nested)
+        assert after_reload.contains(takes_dir) && after_reload.contains(under_sym) && after_reload.contains(ext_vol)
+
+        // 4. Removable drive unmounts (grants nothing while absent) and remounts at the same canonical path.
+        std.sys.Fs.remove_tree("$base/ext-drive")?
+        assert !all_recording_roots(reloaded).contains(ext_vol)
+        std.sys.Fs.make_dir_all(ext_vol)?
+        assert all_recording_roots(reloaded).contains(ext_vol)
+
+        // 5. A recording folder that is itself a symlink is approved when chosen by a local person;
+        // repointing it + restricted save/start or restart never approves the new target, while a
+        // local person choosing it again approves the moved target.
+        let ssd_dir = "$base/ssd-takes"
+        let moved_dir = "$base/moved-takes"
+        let link_folder = "$base/link-takes"
+        std.sys.Fs.make_dir_all(ssd_dir)?
+        std.sys.Fs.make_dir_all(moved_dir)?
+        std.sys.Fs.symlink(ssd_dir, link_folder)?
+        let link_setup = isocast.proto.parse_setup("{\"version\":1,\"name\":\"Desk\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":20},\"recording\":{\"folder\":\"$link_folder\",\"program\":{\"encoder\":{\"codec\":\"h264\"}}},\"sources\":[{\"id\":\"tone\",\"kind\":\"tone\"}],\"scenes\":[{\"id\":\"live\",\"items\":[]}]}")?
+        let ls = Server { local: 1,
+            book: Book { dir: "$base/book-link", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true },
+            cfg: reloaded.cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(link_setup) }
+        std.sys.Fs.make_dir_all("$base/book-link")?
+        note_recording_root_for(mut ls, link_folder, true)
+        assert all_recording_roots(ls).contains(ssd_dir)
+        let b_rows: Vec<std.json.Value> = [
+            isocast.proto.object([("chosen", isocast.proto.string(b.chosen)), ("target", isocast.proto.string(b.target))])
+            for b in ls.root_bindings
+        ]
+        std.sys.write_text("$base/book-link/recording_roots.json", std.json.encode(ls.recording_roots))?
+        std.sys.write_text("$base/book-link/recording_root_bindings.json", isocast.proto.array(b_rows).encode())?
+
+        // Repoint the link to private; restricted save/start and daemon restart never approve private.
+        std.sys.Fs.remove(link_folder)?
+        std.sys.Fs.symlink(priv_dir, link_folder)?
+        note_recording_root_for(mut ls, link_folder, false)
+        assert !all_recording_roots(ls).contains(priv_dir)
+        let ls_reloaded = Server { local: 1,
+            book: Book { dir: "$base/book-link", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new(), ready: true },
+            cfg: reloaded.cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(link_setup) }
+        load_recording_roots(mut ls_reloaded)
+        assert !all_recording_roots(ls_reloaded).contains(priv_dir)
+        assert all_recording_roots(ls_reloaded).contains(ssd_dir)
+
+        // When a local person moves the folder to another disk, links it, and re-selects it, access is restored.
+        std.sys.Fs.remove(link_folder)?
+        std.sys.Fs.symlink(moved_dir, link_folder)?
+        note_recording_root_for(mut ls_reloaded, link_folder, true)
+        assert all_recording_roots(ls_reloaded).contains(moved_dir)
+        assert !all_recording_roots(ls_reloaded).contains(priv_dir)
     }
 }

@@ -1,5 +1,132 @@
 namespace isocast.control
 
+priv const MAX_SETUP_BYTES: u64 = 4194304
+priv const MAX_SETUP_REPLY_BYTES: u64 = 6291456
+
+priv fn setup_val_encoded_len(v: std.json.Value, mut total: u64, limit: u64, depth: u64) -> bool {
+    if depth > 128 || total > limit { return false }
+    match v {
+        .Null => { total = total.saturating_add(4) },
+        .Bool { value } => { total = total.saturating_add(if value { 4 } else { 5 }) },
+        .Number { value } => { total = total.saturating_add(value.text.len()) },
+        .Str { value } => { total = total.saturating_add(std.json.str_encoded_len(value)) },
+        .List { items } => {
+            total = total.saturating_add(2)
+            if total > limit { return false }
+            for i in 0..items.len() {
+                if i > 0 { total = total.saturating_add(1) }
+                if total > limit { return false }
+                if !setup_val_encoded_len(items.get(i), mut total, limit, depth + 1) { return false }
+            }
+        },
+        .Object { keys, values } => {
+            total = total.saturating_add(2)
+            if total > limit { return false }
+            for i in 0..keys.len() {
+                if i > 0 { total = total.saturating_add(1) }
+                total = total.saturating_add(std.json.str_encoded_len(keys.get(i))).saturating_add(1)
+                if total > limit { return false }
+                if !setup_val_encoded_len(values.get(i), mut total, limit, depth + 1) { return false }
+            }
+        },
+    }
+    total <= limit
+}
+
+priv fn overview_source_target_len(src: isocast.proto.Source, raw_row: std.json.Value) -> u64 {
+    match src.kind {
+        "test_pattern" | "tone" => 32u64,
+        "color" | "solid" => std.json.str_encoded_len(isocast.proto.text(raw_row, "color", "#000000")),
+        "media" | "slideshow" => {
+            let files = isocast.proto.strings(isocast.proto.get(raw_row, "files"))
+            if !files.is_empty() { std.json.str_encoded_len(files[0]) } else { 2u64 }
+        },
+        "image" => std.json.str_encoded_len(isocast.proto.text(raw_row, "path", "")),
+        "browser" => {
+            let u = isocast.proto.text(raw_row, "url", "")
+            if !u.is_empty() { std.json.str_encoded_len(u) } else { std.json.str_encoded_len(isocast.proto.text(raw_row, "file", "")) }
+        },
+        _ => std.json.str_encoded_len(src.device),
+    }
+}
+
+priv fn live_setup_bytes(setup: isocast.proto.Setup, revision: u64) -> u64 {
+    let live = isocast.proto.live_result(setup, revision)
+    let total = 0u64
+    let cap = 67108864u64
+    if setup_val_encoded_len(live, mut total, cap, 0) { total } else { cap + 1 }
+}
+
+priv fn overview_setup_bytes(setup: isocast.proto.Setup) -> u64 {
+    let total = 2048u64
+    total = total.saturating_add(std.json.str_encoded_len(setup.recording.folder))
+    total = total.saturating_add(std.json.str_encoded_len(setup.active_scene))
+    total = total.saturating_add(std.json.str_encoded_len(setup.preview_scene))
+    for sc in setup.scenes {
+        total = total.saturating_add(64u64).saturating_add(std.json.str_encoded_len(sc.id)).saturating_add(std.json.str_encoded_len(sc.name))
+        for it in sc.items {
+            let iid = if !it.source.is_empty() { it.source } else { it.scene }
+            total = total.saturating_add(48u64).saturating_add(std.json.str_encoded_len(iid).saturating_mul(2u64))
+        }
+    }
+    let raw_sources = isocast.proto.items(isocast.proto.get(setup.raw, "sources"))
+    for i in 0..setup.sources.len() {
+        let src = setup.sources[i]
+        let raw_row = if i < raw_sources.len() { raw_sources[i].clone() } else { std.json.Value.Null }
+        let tlen = overview_source_target_len(src, raw_row)
+        total = total.saturating_add(384u64)
+            .saturating_add(std.json.str_encoded_len(src.id))
+            .saturating_add(std.json.str_encoded_len(src.name))
+            .saturating_add(std.json.str_encoded_len(src.kind))
+            .saturating_add(tlen)
+    }
+    for c in setup.canvases {
+        let cname = if c.id == "vertical" {
+            isocast.proto.text(isocast.proto.get(setup.raw, "vertical"), "name", "Vertical")
+        } else {
+            let found = c.id.clone()
+            for row in isocast.proto.items(isocast.proto.get(setup.raw, "canvases")) {
+                if isocast.proto.text(row, "id", "") == c.id {
+                    found = isocast.proto.text(row, "name", c.id)
+                    break
+                }
+            }
+            found
+        }
+        let dests = isocast.proto.items(isocast.proto.get(c.stream, "destinations")).len()
+        total = total.saturating_add(256u64)
+            .saturating_add(std.json.str_encoded_len(c.id))
+            .saturating_add(std.json.str_encoded_len(cname))
+            .saturating_add(dests.saturating_add(1u64).saturating_mul(256u64))
+    }
+    total = total.saturating_add(setup.stream.destinations.len().saturating_add(1u64).saturating_mul(256u64))
+    for id in iso_inputs(setup) {
+        total = total.saturating_add(std.json.str_encoded_len(id)).saturating_add(1u64)
+    }
+    total
+}
+
+/// Ensure any newly accepted setup stays readable through get, watch and overview
+/// across every native client read limit with envelope headroom. If a previously
+/// saved setup is already above the limit, still allow edits (such as mutes or
+/// partial reductions) that do not make either reply larger.
+priv fn check_setup_reply_size(before: isocast.proto.Setup, setup: isocast.proto.Setup, revision: u64) fails { isocast.proto.RpcError } {
+    let next_live = live_setup_bytes(setup, revision)
+    if next_live > MAX_SETUP_REPLY_BYTES {
+        let prev_live = live_setup_bytes(before, revision)
+        if prev_live <= MAX_SETUP_REPLY_BYTES || next_live > prev_live {
+            fail isocast.proto.invalid("setup: expanded get/watch reply exceeds 6 MiB read limit")
+        }
+    }
+    let next_ov = overview_setup_bytes(setup)
+    if next_ov > MAX_SETUP_REPLY_BYTES {
+        let prev_ov = overview_setup_bytes(before)
+        if prev_ov <= MAX_SETUP_REPLY_BYTES || next_ov > prev_ov {
+            fail isocast.proto.invalid("setup: overview reply exceeds 6 MiB read limit")
+        }
+    }
+}
+
 priv fn revision(c: Controller, params: std.json.Value, required: bool) fails { isocast.proto.RpcError } {
     let rev = isocast.proto.get(params, "revision")
     if rev.is_null() && !required { return }
@@ -78,9 +205,10 @@ priv fn install(mut c: Controller, mut out: Outcome, caller: isocast.proto.Calle
     // (size <= 4 MiB, no duplicate keys, depth/container limits) before any
     // state change so neither the media worker nor a restart can fail on it.
     let json = isocast.proto.setup_json(setup)
-    if json.len() > 4194304 { fail isocast.proto.invalid("setup: maximum size 4 MiB") }
+    if json.len() > MAX_SETUP_BYTES { fail isocast.proto.invalid("setup: maximum size 4 MiB") }
     let parsed = isocast.proto.parse_setup(json)?
     isocast.proto.check_setup_numbers(parsed.raw)?
+    check_setup_reply_size(c.setup, setup, c.revision)?
     if c.setup.stream.server != setup.stream.server || c.setup.stream.service != setup.stream.service ||
         c.setup.stream.destinations != setup.stream.destinations { c.keys = [] }
     c.revision += 1
@@ -148,12 +276,13 @@ priv fn configure(mut c: Controller, mut out: Outcome, caller: isocast.proto.Cal
     if apply && !problems.is_empty() { fail isocast.proto.invalid(problems[0].message) }
     if !apply {
         let json = isocast.proto.setup_json(next)
-        if json.len() > 4194304 {
+        if json.len() > MAX_SETUP_BYTES {
             problems.push(isocast.proto.Problem { path: "setup", severity: "error", message: "setup: maximum size 4 MiB", fix: "reduce setup size below 4 MiB" })
         } else {
             let round = try {
                 let parsed = isocast.proto.parse_setup(json)?
                 isocast.proto.check_setup_numbers(parsed.raw)?
+                check_setup_reply_size(c.setup, next, c.revision)?
             }
             if round is .Err(e) {
                 problems.push(isocast.proto.Problem { path: "setup", severity: "error", message: e.message.clone(), fix: e.message })
@@ -262,7 +391,11 @@ priv fn cover(mut c: Controller, mut out: Outcome, params: std.json.Value, tick:
 priv fn watch(mut c: Controller, req: isocast.proto.Request) -> std.json.Value fails { isocast.proto.RpcError } {
     c.watchers = [w.clone() for w in c.watchers if w.client != req.client_id]
     if c.watchers.len() >= 1024 { fail wrong("watch: subscriber limit reached") }
-    c.watchers.push(Watcher { client: req.client_id, kinds: isocast.proto.strings(isocast.proto.get(req.params, "kinds")), except: isocast.proto.strings(isocast.proto.get(req.params, "except")) })
+    let kind_set = std.BTreeSet.new<str>()
+    for k in isocast.proto.strings(isocast.proto.get(req.params, "kinds")) { let _ = kind_set.insert(k.clone()) }
+    let except_set = std.BTreeSet.new<str>()
+    for k in isocast.proto.strings(isocast.proto.get(req.params, "except")) { let _ = except_set.insert(k.clone()) }
+    c.watchers.push(Watcher { client: req.client_id, kinds: kind_set.to_vec_cloned(), except: except_set.to_vec_cloned() })
     isocast.proto.live_result(c.setup, c.revision)
 }
 
@@ -496,4 +629,59 @@ test "repeat cover emits PersistCover without advancing revision, start time or 
     let off_repeat = call(mut c, "cover", isocast.proto.parse_json(r#"{"on":false}"#)?, 9)
     assert off_repeat.effects.len() == 1 && off_repeat.effects[0] is .PersistCover(st) && !st.on && st.revision == 2
     assert off_repeat.events.is_empty()
+}
+
+test "install and plan reject setups whose expanded get/watch or overview reply exceeds 6 MiB" {
+    let c = example()?
+    let out = outcome()
+    let local = isocast.proto.Caller.LocalPerson { by: "local" }
+    // A setup under 4 MiB raw JSON packed with 128-byte source references expands
+    // overview beyond 6 MiB because overview emits both id and source per item.
+    let long_id = "s${"a".repeat(120)}"
+    let sources = isocast.proto.items(isocast.proto.get(c.setup.raw, "sources"))
+    sources.push(isocast.proto.object([
+        ("id", isocast.proto.string(long_id)),
+        ("kind", isocast.proto.string("color")),
+        ("color", isocast.proto.string("#112233")),
+    ]))
+    sources.push(isocast.proto.object([
+        ("id", isocast.proto.string("mic")),
+        ("kind", isocast.proto.string("tone")),
+        ("audio", isocast.proto.object([("muted", isocast.proto.value(false))])),
+    ]))
+    let scenes: Vec<std.json.Value> = [isocast.proto.object([("id", isocast.proto.string("main")), ("items", isocast.proto.array([]))])]
+    for s_idx in 0..25u64 {
+        let items: Vec<std.json.Value> = []
+        for _ in 0..1000u64 {
+            items.push(isocast.proto.object([("source", isocast.proto.string(long_id))]))
+        }
+        scenes.push(isocast.proto.object([("id", isocast.proto.string("sc-$s_idx")), ("items", isocast.proto.array(items))]))
+    }
+    let expanded = isocast.proto.merge_patch(c.setup.raw, isocast.proto.object([
+        ("sources", isocast.proto.array(sources)),
+        ("scenes", isocast.proto.array(scenes)),
+    ]))
+    assert expanded.encode().len() < MAX_SETUP_BYTES
+    assert (try apply_document(mut c, mut out, local, expanded, false)) is .Err(e) && e.message.contains("6 MiB")
+    assert c.revision == 0 && out.effects.is_empty()
+    let plan_out = call(mut c, "plan", isocast.proto.object([("setup", expanded.clone())]), 0)
+    assert plan_out.reply is .Immediate(raw) && raw.contains("6 MiB")
+
+    // If an oversized setup is already loaded from disk, non-growing edits
+    // (such as muting a source or shrinking scenes) succeed while growing edits fail.
+    let c2 = Controller.new(isocast.proto.from_setup(expanded)?)
+    let mute = isocast.proto.parse_json(r#"{"revision":0,"patch":{"sources":[{"id":"mic","audio":{"muted":true}}]}}"#)?
+    let mute_out = call(mut c2, "apply", mute, 0)
+    assert mute_out.reply is .Immediate(mraw) && !mraw.contains("error") && c2.revision == 1
+    let shrunk = isocast.proto.parse_json(r#"{"revision":1,"patch":{"scenes":[{"id":"sc-0","remove":true}]}}"#)?
+    let shrink_out = call(mut c2, "apply", shrunk, 0)
+    assert shrink_out.reply is .Immediate(sraw) && !sraw.contains("error") && c2.revision == 2
+    let extra_items: Vec<std.json.Value> = []
+    for _ in 0..500u64 { extra_items.push(isocast.proto.object([("source", isocast.proto.string(long_id))])) }
+    let grow = isocast.proto.object([
+        ("revision", isocast.proto.value(2u64)),
+        ("patch", isocast.proto.object([("scenes", isocast.proto.array([isocast.proto.object([("id", isocast.proto.string("sc-extra")), ("items", isocast.proto.array(extra_items))])]))])),
+    ])
+    let grow_out = call(mut c2, "apply", grow, 0)
+    assert grow_out.reply is .Immediate(graw) && graw.contains("6 MiB") && c2.revision == 2
 }
