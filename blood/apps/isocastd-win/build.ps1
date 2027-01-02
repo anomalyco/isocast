@@ -49,8 +49,10 @@ try {
     $app = Join-Path $work 'apps\isocastd-win'
     $null = New-Item -ItemType Directory -Path "$app\native" -Force
     Copy-Item -LiteralPath "$root\pkg" -Destination "$work\pkg" -Recurse
-    $nestedWs = Join-Path $work 'pkg\workspace.blood'
-    if (Test-Path -LiteralPath $nestedWs) { Remove-Item -LiteralPath $nestedWs -Force }
+    foreach ($nested in @('pkg\workspace.blood', 'pkg\package.lock')) {
+        $nestedPath = Join-Path $work $nested
+        if (Test-Path -LiteralPath $nestedPath) { Remove-Item -LiteralPath $nestedPath -Force }
+    }
     foreach ($rel in @(
         'mediaio\posix', 'ipc\unix', 'reactor\posix',
         'frame\iosurface', 'compositor\metal', 'audiograph\coreaudio',
