@@ -11,7 +11,7 @@ namespace isocast_ui
 pub struct Answer { pub method: str, pub value: std.json.Value }
 /// What's in a field that hasn't gone anywhere yet, or doesn't read as a number.
 pub struct Typed { pub to: str, pub text: str, pub number: bool = false }
-pub struct Choice { pub label: str, pub value: std.json.Value, pub on: bool = false, pub grave: bool = false }
+pub struct Choice { pub label: str, pub value: std.json.Value, pub on: bool = false, pub grave: bool = false, pub disabled: bool = false, pub sub: bool = false }
 /// The open pop-up list, hanging from the control that opened it.
 pub struct Pick { pub to: str, pub list: Vec<Choice>, pub x: f32, pub y: f32, pub w: f32, pub sel: u64 = 0 }
 
@@ -21,10 +21,10 @@ pub enum FormMsg {
 }
 
 /// Whether typing for `to` rests before it goes out, because it changes the show and not a draft.
-priv fn waits(to: str) -> bool { split_to(to).0 is "edit" | "canvas" | "dest" | "page" | "file" | "trim" | "vfx" | "change" || stays_put(to) }
+priv fn waits(to: str) -> bool { split_to(to).0 is "edit" | "canvas" | "dest" | "page" | "file" | "trim" | "vfx" | "change" || props_waits(to) || stays_put(to) }
 
 /// Whether what's typed for `to` stays in its field until Return or its button sends it.
-priv fn stays_put(to: str) -> bool { split_to(to).0 is "bind" | "want" || (to.starts_with("slides:") || to.starts_with("file:")) && to.ends_with("/add") }
+priv fn stays_put(to: str) -> bool { split_to(to).0 is "bind" | "want" || (to.starts_with("slides:") || to.starts_with("file:")) && to.ends_with("/add") || props_stays(to) }
 
 /// How long typing rests before a change to the show goes out.
 pub const TYPING_MS: u64 = 600
@@ -84,6 +84,7 @@ pub fn compose(a: std.json.Value, b: std.json.Value, field: str) -> std.json.Val
         let rows = isocast.proto.items(a)
         for r in isocast.proto.items(b) {
             let id = isocast.proto.text(r, key, "")
+            if id.is_empty() { return b.clone() }
             if (rows.find_index { x => isocast.proto.text(x, key, "") == id }) is .Some(i) { rows[i] = if isocast.proto.flag(r, "remove", false) { r.clone() } else { compose(rows[i], r, "") } } else { rows.push(r.clone()) }
         }
         return ja(rows)
@@ -106,6 +107,7 @@ pub fn news(base: std.json.Value, p: std.json.Value, field: str) -> Option<std.j
         let rows: Vec<std.json.Value> = []
         for r in isocast.proto.items(p) {
             let id = isocast.proto.text(r, key, "")
+            if id.is_empty() { return if p == base { .None } else { .Some(p.clone()) } }
             let was = (isocast.proto.items(base).find { x => isocast.proto.text(x, key, "") == id }) ?? std.json.Value.Null
             if isocast.proto.flag(r, "remove", false) || was.is_null() { if !was.is_null() || !isocast.proto.flag(r, "remove", false) { rows.push(r.clone()) } }
             else if news(was, r, "") is .Some(x) { rows.push(with_id(key, id, x)) }
@@ -182,7 +184,7 @@ pub fn form_update(mut m: Model, mut out: Vec<Cmd>, move msg: FormMsg) {
             keep_typing(mut m, to, text, true)
             if to.starts_with("set:") && read_number(text) is .Some(x) { give(mut m, mut out, to, x) } else { settle_draft(mut m) }
         }
-        .Put { to, value } => { commit_typing(mut m, mut out); give(mut m, mut out, to, value) }
+        .Put { to, value } => { commit_typing(mut m, mut out); if to.starts_with("set:") { drop_typed(mut m, to) }; give(mut m, mut out, to, value) }
         .Commit => send_typing(mut m, mut out, true)
         .Open { to, x, y, w } => {
             let same = m.pick is .Some(k) && k.to == to
@@ -190,7 +192,7 @@ pub fn form_update(mut m: Model, mut out: Vec<Cmd>, move msg: FormMsg) {
             if same { return }
             commit_typing(mut m, mut out)
             let list = choices(m, to)
-            let sel = (list.find_index { c => c.on }) ?? 0
+            let sel = (list.find_index { c => c.on && !c.disabled }) ?? (list.find_index { c => !c.disabled }) ?? 0
             if !list.is_empty() { m.pick = .Some(Pick { to, list, x, y, w, sel }) }
         }
         .Choose(i) => choose(mut m, mut out, i)
@@ -198,7 +200,14 @@ pub fn form_update(mut m: Model, mut out: Vec<Cmd>, move msg: FormMsg) {
         .Step(by) => {
             let .Some(k) = m.pick.clone() else { return }
             let n = k.list.len().to_i64()
-            m.pick = .Some(Pick { sel: ((k.sel.to_i64() + by + n) % n).to_u64(), ..k })
+            if n == 0 { return }
+            let step = if by < 0 { -1i64 } else { 1i64 }
+            let at = k.sel.to_i64()
+            for _t in 0..k.list.len() {
+                at = (at + step + n) % n
+                if !k.list[at.to_u64()].disabled { break }
+            }
+            m.pick = .Some(Pick { sel: at.to_u64(), ..k })
         }
         .Shut => m.pick = .None
     }
@@ -206,11 +215,11 @@ pub fn form_update(mut m: Model, mut out: Vec<Cmd>, move msg: FormMsg) {
 
 priv fn choose(mut m: Model, mut out: Vec<Cmd>, i: u64) {
     let .Some(k) = m.pick.clone() else { return }
+    if i >= k.list.len() || k.list[i].disabled { return }
     m.pick = .None
-    if i >= k.list.len() { return }
     give(mut m, mut out, k.to, k.list[i].value)
     // Any number of these can be on, so their list stays up.
-    if k.to == "pins:" { m.pick = .Some(Pick { list: choices(m, k.to), sel: i, ..k }) }
+    if k.to == "pins:" || k.to.starts_with("diagx:iso-audio/") { m.pick = .Some(Pick { list: choices(m, k.to), sel: i, ..k }) }
 }
 
 /// Sends one value where its control says it goes.
@@ -229,6 +238,17 @@ pub fn give(mut m: Model, mut out: Vec<Cmd>, to: str, value: std.json.Value) {
         "prefs" => prefs_put(mut m, mut out, rest, plain(value))
         "find" => settings_update(mut m, mut out, .Find(plain(value)))
         "account" => account_put(mut m, rest, value)
+        "guidex" => guide_put(mut m, mut out, rest, value)
+        "framex" => frame_put(mut m, mut out, rest, value)
+        "diagx" => diag_put(mut m, mut out, rest, value)
+        "propsx" => props_put(mut m, mut out, rest, value)
+        "stagex" => stage_put(mut m, mut out, rest, value)
+        "boardx" => board_put(mut m, mut out, rest, value)
+        "deckx" => deck_put(mut m, mut out, rest, value)
+        "linkx" => link_put(mut m, mut out, rest, value)
+        "advicex" => advice_put(mut m, mut out, rest, value)
+        "socialx" => social_put(mut m, mut out, rest, value)
+        "farx" => far_put(mut m, mut out, rest, value)
         _ => editor_put(mut m, mut out, kind, rest, value)
     }
 }
@@ -240,6 +260,17 @@ pub fn choices(m: Model, to: str) -> Vec<Choice> {
         "set" => value_choices(m, rest, look_up(m.set.draft, rest))
         "edit" => value_choices(m, rest, look_up(m.raw, rest))
         "wiz" => wizard_choices(m, rest)
+        "guidex" => guide_choices(m, rest)
+        "framex" => frame_choices(m, rest)
+        "diagx" => diag_choices(m, rest)
+        "propsx" => props_choices(m, rest)
+        "stagex" => stage_choices(m, rest)
+        "boardx" => board_choices(m, rest)
+        "deckx" => deck_choices(m, rest)
+        "linkx" => link_choices(m, rest)
+        "advicex" => advice_choices(m, rest)
+        "socialx" => social_choices(m, rest)
+        "farx" => far_choices(m, rest)
         "canvas" | "dest" | "layout" | "theme" | "library" | "hide" | "obs" | "pins" | "keys-in" => settings_choices(m, kind, rest)
         _ => editor_choices(m, kind, rest)
     }
@@ -260,9 +291,21 @@ priv fn device_choices(m: Model, group: str, now: std.json.Value) -> Vec<Choice>
     out
 }
 
+priv fn diag_default_device(m: Model, group: str, none: str) -> str {
+    for d in isocast.proto.items(isocast.proto.get(m.told("devices"), group)) {
+        if isocast.proto.flag(d, "default", false) {
+            let name = isocast.proto.text(d, "name", "")
+            if !name.is_empty() { return "$none \u{00b7} $name" }
+        }
+    }
+    none.clone()
+}
+
 /// The name of a device a setup names by id, or the id when it isn't here now.
 priv fn device_name(m: Model, group: str, id: str, none: str) -> str {
-    if id.is_empty() { return none.clone() }
+    if id.is_empty() || (id == "default" && (group is "microphones" | "audio_outputs")) {
+        return if group is "microphones" | "audio_outputs" { diag_default_device(m, group, none) } else { none.clone() }
+    }
     for c in device_choices(m, group, js(id)) { if c.on { return c.label.clone() } }
     if group != "displays" && !m.told("devices").is_null() { "Not connected" } else { id.clone() }
 }
@@ -290,8 +333,10 @@ priv fn value_choices(m: Model, path: str, now: std.json.Value) -> Vec<Choice> {
     match last {
         "codec" => {
             if !path.starts_with("recording/program/") { out.push(choice(SAME_CODEC, std.json.Value.Null, now)) }
+            let no_prores = m.mode is .Live && (m.engine_os == "linux" || m.engine_os == "windows")
             for c in isocast.proto.items(m.told("encoder_options")) {
                 let id = isocast.proto.text(c, "codec", "")
+                if no_prores && id.starts_with("prores") && js(id) != now { continue }
                 out.push(choice(isocast.proto.text(c, "label", id), js(id), now))
             }
         }
@@ -300,14 +345,29 @@ priv fn value_choices(m: Model, path: str, now: std.json.Value) -> Vec<Choice> {
             let size = size_of(isocast.proto.get(now, "width"), isocast.proto.get(now, "height"))
             out.push(choice("Same as the canvas", size_of(.Null, .Null), size))
             for (label, w, h) in SIZES { if last == "program" || w <= 4096u32 && h <= 4096u32 { out.push(choice(label, size_of(jn(w), jn(h)), size)) } }
+            if last == "stream" {
+                out.push(choice("720 \u{00d7} 1280", size_of(jn(720u32), jn(1280u32)), size))
+                let custom_on = !isocast.proto.get(now, "width").is_null() && !(out.any { c => c.on })
+                let (cw, ch) = diag_stream_default_custom(m, path)
+                out.push(Choice { label: "Custom\u{2026}", value: if custom_on { size } else { size_of(jn(cw), jn(ch)) }, on: custom_on })
+            }
         }
         "monitoring_device" => {
-            out.push(choice("System default", std.json.Value.Null, now))
+            let def_on = now.is_null() || now == js("default") || now == js("")
+            out.push(Choice { label: diag_default_device(m, "audio_outputs", "System default"), value: std.json.Value.Null, on: def_on })
             for c in device_choices(m, "audio_outputs", now) { out.push(c.clone()) }
         }
         "scene" => {
             out.push(choice("Black", std.json.Value.Null, now))
-            for s in m.scenes { out.push(choice(s.name, js(s.id), now)) }
+            let base = if m.sheet is .Settings && m.set.draft.is_object() { m.set.draft.clone() } else { m.raw.clone() }
+            for s in m.scenes {
+                let why = if path == "cover/scene" { diag_cover_reason(base, s.id) } else { "" }
+                if !why.is_empty() {
+                    out.push(Choice { label: "${s.name} \u{00b7} $why", value: js(s.id), on: false, disabled: true })
+                } else {
+                    out.push(choice(s.name, js(s.id), now))
+                }
+            }
         }
         "fit" => { for (label, id) in FITS { out.push(Choice { label: label.clone(), value: js(id), on: id == (now.as_str() ?? "stretch") }) } }
         "blend" => { for (label, id) in BLENDS { out.push(Choice { label: label.clone(), value: js(id), on: id == (now.as_str() ?? "normal") }) } }
@@ -315,7 +375,12 @@ priv fn value_choices(m: Model, path: str, now: std.json.Value) -> Vec<Choice> {
         "display" => { for c in device_choices(m, "displays", now) { out.push(c.clone()) } }
         "device" => {
             let row = look_up(m.raw, steps[0])
-            for c in device_choices(m, if isocast.proto.text(row, "kind", "") == "camera" { "cameras" } else { "microphones" }, now) { out.push(c.clone()) }
+            let cam = isocast.proto.text(row, "kind", "") == "camera"
+            if !cam {
+                let def_on = now.is_null() || now == js("default") || now == js("")
+                out.push(Choice { label: diag_default_device(m, "microphones", "System default"), value: js("default"), on: def_on })
+            }
+            for c in device_choices(m, if cam { "cameras" } else { "microphones" }, now) { out.push(c.clone()) }
         }
         _ => {}
     }
@@ -442,7 +507,7 @@ priv const PICK_MOST: u64 = 14
 priv fn pick_list(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, tall: f32) {
     let .Some(k) = m.pick else { return }
     let w = k.w
-    for c in k.list { w = std.num.max(w, v.measure_text(c.label, body()).ceil() + 46.0) }
+    for c in k.list { let extra = if c.sub { 10.0 + GAP } else { 0.0 }; w = std.num.max(w, v.measure_text(c.label, body()).ceil() + 46.0 + extra) }
     w = std.num.min(w, 420.0)
     let n = std.num.min(k.list.len(), PICK_MOST)
     let h = n.to_f32() * PICK_ROW + 12.0
@@ -457,12 +522,20 @@ priv fn pick_list(m: Model, mut v: ui.View<Msg>, p: Pal, wide: f32, tall: f32) {
             v.scroll("rows", ui.Box { h: .Fill, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
                 for i in first..k.list.len() {
                     let c = k.list[i]
-                    let fill = row_fill(mut v, p, v.scope_id().index(i), "hot$i", i == k.sel)
+                    let fill = if c.disabled { v.style(ui.Style { opacity: 0.45 }) } else { row_fill(mut v, p, v.scope_id().index(i), "hot$i", i == k.sel) }
                     v.row_ix(i, ui.Box { h: .Fixed { pt: PICK_ROW }, align: .Center, gap: GAP, pad: ui.Insets.xy(10.0, 0.0), style: fill }) { mut v =>
                         icon(mut v, "on", .Check, 10.0, if c.on { p.ink } else { ui.Color.clear() })
-                        one_line(mut v, "t", c.label, w - 20.0 - 10.0 - GAP - 2.0, body(), if c.grave { p.red_ink } else { p.ink })
+                        let tail = if c.sub { 10.0 + GAP } else { 0.0 }
+                        let tw = w - 20.0 - 10.0 - GAP - tail - 2.0
+                        let ink = if c.disabled { p.dim } else if c.grave { p.red_ink } else { p.ink }
+                        if c.sub {
+                            v.row("tb", ui.Box { w: .Fixed { pt: tw }, align: .Center }) { mut v => one_line(mut v, "t", c.label, tw, body(), ink) }
+                            icon(mut v, "sub", .Right, 10.0, p.dim)
+                        } else {
+                            one_line(mut v, "t", c.label, tw, body(), ink)
+                        }
                     }
-                    v.on_click(.Form(.Choose(i)))
+                    if !c.disabled { v.on_click(.Form(.Choose(i))) }
                 }
             }
         }

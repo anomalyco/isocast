@@ -6,9 +6,11 @@
 #import <CoreMediaIO/CoreMediaIO.h>
 #import <CoreMediaIO/CMIOSampleBuffer.h>
 #import <Security/Security.h>
+#import <Security/AuthSession.h>
 #import <SystemExtensions/SystemExtensions.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <libproc.h>
 
 extern bool iso_relay_start(const char *folder, size_t folder_len, const char *exe, size_t exe_len);
@@ -85,7 +87,139 @@ static NSString *audioPermission(void) {
     return @"not_determined";
 }
 
-static NSDictionary *permissionReport(void) {
+// Permission indices: 0 screen_recording, 1 camera, 2 microphone, 3 system_audio.
+static _Atomic bool g_perm_unasked[4];
+static _Atomic uint64_t g_preflight_epoch = 0;
+static pthread_mutex_t g_preflight_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_preflight_cached_epoch = UINT64_MAX;
+static uint64_t g_preflight_cached_at = 0;
+static bool g_preflight_has_value = false;
+static uint8_t g_preflight_granted_mask = 0;
+
+static os_unfair_lock g_perm_lock = OS_UNFAIR_LOCK_INIT;
+static bool g_perm_active = false;
+static uint64_t g_perm_gen = 0;
+static int g_perm_remaining = 0;
+static uint64_t g_perm_deadline = 0;
+
+static const uint8_t PREFLIGHT_TAG = 0x40;
+static const uint8_t PREFLIGHT_MASK = 0x0f;
+
+static bool graphicSession(void) {
+    static dispatch_once_t once;
+    static bool graphic = true;
+    dispatch_once(&once, ^{
+        SecuritySessionId sid = 0;
+        SessionAttributeBits attrs = 0;
+        OSStatus st = SessionGetInfo(callerSecuritySession, &sid, &attrs);
+        graphic = (st != errSessionSuccess) || ((attrs & sessionHasGraphicAccess) != 0);
+    });
+    return graphic;
+}
+
+static void permissionAnswered(int idx, bool granted, uint64_t elapsed_ns) {
+    if (idx < 0 || idx >= 4) return;
+    bool unasked = !granted && elapsed_ns < 600000000ULL && graphicSession();
+    atomic_store_explicit(&g_perm_unasked[idx], unasked, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_preflight_epoch, 1, memory_order_acq_rel);
+}
+
+static void permissionStepDone(uint64_t gen) {
+    os_unfair_lock_lock(&g_perm_lock);
+    if (g_perm_active && g_perm_gen == gen && g_perm_remaining > 0) g_perm_remaining--;
+    os_unfair_lock_unlock(&g_perm_lock);
+}
+
+static uint8_t preflightStatusByte(void) {
+    uint8_t missing = 0;
+    if (!CGPreflightScreenCaptureAccess()) missing |= (1u << 0);
+    if (![mediaPermission(AVMediaTypeVideo) isEqual:@"granted"]) missing |= (1u << 1);
+    if (![mediaPermission(AVMediaTypeAudio) isEqual:@"granted"]) missing |= (1u << 2);
+    if (![audioPermission() isEqual:@"granted"]) missing |= (1u << 3);
+    return (uint8_t)(PREFLIGHT_TAG | (missing & PREFLIGHT_MASK));
+}
+
+// Check which permissions a freshly started, disclaimed isocastd process sees
+// granted, so grants made in System Settings report action "restart" instead of
+// keeping the user stuck on "open_settings". Cached for 3 seconds.
+static bool grantedAfterRestart(uint8_t *out_mask) {
+    NSString *exe = NSBundle.mainBundle.executablePath;
+    NSString *base = exe.lastPathComponent;
+    if (![base isEqual:@"Isocast Engine"] && ![base isEqual:@"isocastd"] && ![base isEqual:@"isocastd-blood"]) return false;
+    // Hold the mutex across spawn and wait so concurrent idle cache misses
+    // coalesce onto one preflight child instead of spawning duplicates.
+    pthread_mutex_lock(&g_preflight_lock);
+    uint64_t epoch = atomic_load_explicit(&g_preflight_epoch, memory_order_acquire);
+    uint64_t now = nanos();
+    if (g_preflight_cached_epoch == epoch && now >= g_preflight_cached_at &&
+        now - g_preflight_cached_at < 3000000000ULL) {
+        bool ok = g_preflight_has_value;
+        if (ok) *out_mask = g_preflight_granted_mask;
+        pthread_mutex_unlock(&g_preflight_lock);
+        return ok;
+    }
+
+    typedef int (*disclaim_fn)(posix_spawnattr_t *, int);
+    static dispatch_once_t once;
+    static disclaim_fn setdisclaim = NULL;
+    dispatch_once(&once, ^{
+        setdisclaim = (disclaim_fn)dlsym(RTLD_DEFAULT, "responsibility_spawnattrs_setdisclaim");
+    });
+    bool ok = false;
+    uint8_t granted = 0;
+    const char *prog = exe.fileSystemRepresentation;
+    if (setdisclaim && prog && *prog) {
+        posix_spawnattr_t attr;
+        posix_spawn_file_actions_t actions;
+        if (posix_spawnattr_init(&attr) == 0) {
+            if (posix_spawn_file_actions_init(&actions) == 0) {
+                if (posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT) == 0 &&
+                    setdisclaim(&attr, 1) == 0 &&
+                    posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0) == 0 &&
+                    posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0) == 0 &&
+                    posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0) == 0) {
+                    char arg[] = "--preflight-permissions";
+                    char *argv[3] = { (char *)prog, arg, NULL };
+                    char *envp[1] = { NULL };
+                    pid_t pid = 0;
+                    if (posix_spawn(&pid, prog, &actions, &attr, argv, envp) == 0 && pid > 0) {
+                        uint64_t limit = nanos() + 2000000000ULL;
+                        int st = 0;
+                        bool reaped = false;
+                        while (nanos() < limit) {
+                            pid_t r = waitpid(pid, &st, WNOHANG);
+                            if (r == pid) { reaped = true; break; }
+                            if (r < 0 && errno != EINTR) break;
+                            struct timespec ts = {0, 10000000L};
+                            nanosleep(&ts, NULL);
+                        }
+                        if (!reaped) {
+                            (void)kill(pid, SIGKILL);
+                            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+                        } else if (WIFEXITED(st)) {
+                            uint8_t code = (uint8_t)WEXITSTATUS(st);
+                            if ((code & (uint8_t)~PREFLIGHT_MASK) == PREFLIGHT_TAG) {
+                                granted = (uint8_t)(~code & PREFLIGHT_MASK);
+                                ok = true;
+                            }
+                        }
+                    }
+                }
+                posix_spawn_file_actions_destroy(&actions);
+            }
+            posix_spawnattr_destroy(&attr);
+        }
+    }
+    g_preflight_cached_epoch = epoch;
+    g_preflight_cached_at = nanos();
+    g_preflight_has_value = ok;
+    g_preflight_granted_mask = granted;
+    pthread_mutex_unlock(&g_preflight_lock);
+    if (ok) *out_mask = granted;
+    return ok;
+}
+
+static NSDictionary *permissionReport(bool check_restart) {
     NSBundle *outer = nil;
     NSString *path = NSBundle.mainBundle.executablePath;
     while (path.length > 1) {
@@ -100,28 +234,65 @@ static NSDictionary *permissionReport(void) {
         @"screen_recording": CGPreflightScreenCaptureAccess() ? @"granted" : @"not_granted",
         @"camera": mediaPermission(AVMediaTypeVideo), @"microphone": mediaPermission(AVMediaTypeAudio),
         @"system_audio": audioPermission()} mutableCopy];
+    NSArray<NSString *> *keys = @[@"screen_recording", @"camera", @"microphone", @"system_audio"];
+    NSArray<NSString *> *labels = @[@"Screen recording", @"Camera", @"Microphone", @"System audio"];
+    // Only a bundled engine with a decided refusal (denied or not_granted) can
+    // have been flipped on in System Settings and be waiting on a restart.
+    // Run the preflight child only when the caller explicitly opts in (idle
+    // callers that surface the restart action), never from the media thread.
+    bool any_decided_missing = false;
+    if (check_restart && outer != nil) {
+        for (NSString *key in keys) {
+            NSString *st = report[key];
+            if ([st isEqual:@"denied"] || [st isEqual:@"not_granted"]) {
+                any_decided_missing = true;
+                break;
+            }
+        }
+    }
+    uint8_t fresh_mask = 0;
+    bool has_fresh = check_restart && any_decided_missing && grantedAfterRestart(&fresh_mask);
     NSMutableArray *details = [NSMutableArray array];
     NSDictionary *needs = @{@"screen_recording": @"displays, windows, apps and desktop audio",
         @"camera": @"cameras, capture cards and iPhone or iPad screens",
         @"microphone": @"microphones and audio interfaces",
         @"system_audio": @"system and app audio without screen recording (macOS 14.2+)"};
-    for (NSString *key in @[@"screen_recording", @"camera", @"microphone", @"system_audio"]) {
+    for (NSUInteger i = 0; i < keys.count; ++i) {
+        NSString *key = keys[i];
         NSString *state = report[key];
-        BOOL restart = [key isEqual:@"screen_recording"] && ![state isEqual:@"granted"];
+        BOOL granted = [state isEqual:@"granted"];
+        BOOL screen = [key isEqual:@"screen_recording"];
+        BOOL restart = screen && !granted;
+        BOOL waiting = !granted && has_fresh && ((fresh_mask & (1u << i)) != 0);
+        BOOL unasked = !granted && atomic_load_explicit(&g_perm_unasked[i], memory_order_relaxed);
         NSString *action = @"none", *next = nil;
-        if ([state isEqual:@"restricted"]) {
+        if (granted) {
+            action = @"none";
+        } else if (waiting) {
+            action = @"restart";
+            next = [NSString stringWithFormat:@"%@ is turned on in System Settings, but isocastd sees it only once it starts again: restart it (`isocast restart`).", labels[i]];
+        } else if (screen) {
+            action = @"open_settings";
+            next = [NSString stringWithFormat:@"Allow %@%@ in System Settings > Privacy & Security (if it isn't listed, run isocast permissions --request screen_recording), then restart isocastd.",
+                    app, outer ? @"" : @" or the app that launched it"];
+        } else if (unasked) {
+            action = @"open_settings";
+            next = [NSString stringWithFormat:@"macOS refused %@ access without asking. Turn on %@ in System Settings > Privacy & Security or update %@.",
+                    labels[i].lowercaseString, app, app];
+        } else if ([state isEqual:@"restricted"]) {
             action = @"ask_administrator";
             next = @"Ask this Mac's administrator to allow access.";
         } else if ([state isEqual:@"not_determined"]) {
             action = @"request";
             next = [NSString stringWithFormat:@"Run isocast permissions --request %@ to ask for access.", key];
-        } else if (![state isEqual:@"granted"]) {
+        } else {
             action = @"open_settings";
-            next = [NSString stringWithFormat:@"Allow %@%@ in System Settings > Privacy & Security.%@", app,
-                    outer ? @"" : @" or the app that launched it", restart ? @" Then restart isocastd." : @""];
+            next = [NSString stringWithFormat:@"Allow %@%@ in System Settings > Privacy & Security.", app,
+                    outer ? @"" : @" or the app that launched it"];
         }
         NSMutableDictionary *detail = [@{@"permission": key, @"app": app, @"state": state, @"action": action,
-            @"needed_for": needs[key], @"settings_url": permissionURL(key), @"restart_after_granting": @(restart)} mutableCopy];
+            @"needed_for": needs[key], @"settings_url": permissionURL(key),
+            @"restart_after_granting": @(restart), @"denied_without_prompt": @(unasked)} mutableCopy];
         if (outer) detail[@"app_path"] = outer.bundlePath;
         if (next) detail[@"next_step"] = next;
         [details addObject:detail];
@@ -131,7 +302,29 @@ static NSDictionary *permissionReport(void) {
 }
 
 static NSDictionary *permissionCall(NSString *method, NSDictionary *p) {
-    if ([method isEqual:@"permissions"]) return permissionReport();
+    if ([method isEqual:@"preflight_permissions"]) return @{@"status": @(preflightStatusByte())};
+    bool check_restart = [p[@"check_restart"] isEqual:@YES];
+    if ([method isEqual:@"permissions"]) return permissionReport(check_restart);
+    if ([method isEqual:@"request_permissions_cancel"]) {
+        os_unfair_lock_lock(&g_perm_lock);
+        g_perm_gen++;
+        g_perm_active = false;
+        g_perm_remaining = 0;
+        os_unfair_lock_unlock(&g_perm_lock);
+        return @{@"ok": @YES};
+    }
+    if ([method isEqual:@"request_permissions_poll"]) {
+        os_unfair_lock_lock(&g_perm_lock);
+        bool done = !g_perm_active || g_perm_remaining <= 0 || nanos() >= g_perm_deadline;
+        if (done) {
+            g_perm_active = false;
+            g_perm_remaining = 0;
+        }
+        os_unfair_lock_unlock(&g_perm_lock);
+        if (!done) return @{@"pending": @YES};
+        atomic_fetch_add_explicit(&g_preflight_epoch, 1, memory_order_acq_rel);
+        return permissionReport(check_restart);
+    }
     id only = p[@"permission"];
     if (only == NSNull.null) only = nil;
     NSString *url = only ? permissionURL(text(only)) : nil;
@@ -144,9 +337,12 @@ static NSDictionary *permissionCall(NSString *method, NSDictionary *p) {
         if (!task) return failure(-32000, err.localizedDescription);
         [task waitUntilExit];
         if (task.terminationStatus) return failure(-32000, @"Could not open System Settings");
+        atomic_fetch_add_explicit(&g_preflight_epoch, 1, memory_order_acq_rel);
         return @{@"url": url};
     }
-    if (![method isEqual:@"request_permissions"]) return failure(-32003, @"Unsupported permission request");
+    if (![method isEqual:@"request_permissions"] && ![method isEqual:@"request_permissions_start"]) {
+        return failure(-32003, @"Unsupported permission request");
+    }
     // TCC can terminate an executable which requests protected media
     // without the corresponding usage description. Check before any prompt.
     for (NSString *key in @[@"camera", @"microphone", @"system_audio"]) {
@@ -159,28 +355,54 @@ static NSDictionary *permissionCall(NSString *method, NSDictionary *p) {
         if ([state isEqual:@"not_determined"] && !text([NSBundle.mainBundle objectForInfoDictionaryKey:usage]).length)
             return failure(-32003, [NSString stringWithFormat:@"request_permissions: run the bundled engine with %@ to request %@", usage, key]);
     }
-    dispatch_group_t answers = dispatch_group_create();
-    if ((!only || [only isEqual:@"screen_recording"]) && !CGPreflightScreenCaptureAccess()) CGRequestScreenCaptureAccess();
-    for (NSString *key in @[@"camera", @"microphone"]) {
-        if (only && ![only isEqual:key]) continue;
-        AVMediaType media = [key isEqual:@"camera"] ? AVMediaTypeVideo : AVMediaTypeAudio;
-        if ([mediaPermission(media) isEqual:@"not_determined"]) {
-            dispatch_group_enter(answers);
-            [AVCaptureDevice requestAccessForMediaType:media completionHandler:^(BOOL granted) {
-                (void)granted;
-                dispatch_group_leave(answers);
-            }];
-        }
+    BOOL want_screen = (!only || [only isEqual:@"screen_recording"]) && !CGPreflightScreenCaptureAccess();
+    BOOL want_cam = (!only || [only isEqual:@"camera"]) && [mediaPermission(AVMediaTypeVideo) isEqual:@"not_determined"];
+    BOOL want_mic = (!only || [only isEqual:@"microphone"]) && [mediaPermission(AVMediaTypeAudio) isEqual:@"not_determined"];
+    BOOL want_audio = (!only || [only isEqual:@"system_audio"]) && [audioPermission() isEqual:@"not_determined"] && audioRequest != NULL;
+    int count = (want_screen ? 1 : 0) + (want_cam ? 1 : 0) + (want_mic ? 1 : 0) + (want_audio ? 1 : 0);
+    if (count == 0) {
+        atomic_fetch_add_explicit(&g_preflight_epoch, 1, memory_order_acq_rel);
+        return permissionReport(check_restart);
     }
-    if ((!only || [only isEqual:@"system_audio"]) && [audioPermission() isEqual:@"not_determined"] && audioRequest) {
-        dispatch_group_enter(answers);
-        audioRequest(CFSTR("kTCCServiceAudioCapture"), NULL, ^(Boolean granted) {
-            (void)granted;
-            dispatch_group_leave(answers);
+    os_unfair_lock_lock(&g_perm_lock);
+    if (g_perm_active && g_perm_remaining > 0 && nanos() < g_perm_deadline) {
+        os_unfair_lock_unlock(&g_perm_lock);
+        return failure(-32001, @"request_permissions: another permission prompt is already open");
+    }
+    uint64_t gen = ++g_perm_gen;
+    g_perm_active = true;
+    g_perm_remaining = count;
+    uint64_t started = nanos();
+    g_perm_deadline = started + 60ULL * NSEC_PER_SEC;
+    os_unfair_lock_unlock(&g_perm_lock);
+
+    // Dispatch every prompt without blocking the daemon's reactor thread.
+    if (want_screen) {
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            (void)CGRequestScreenCaptureAccess();
+            atomic_fetch_add_explicit(&g_preflight_epoch, 1, memory_order_acq_rel);
+            permissionStepDone(gen);
         });
     }
-    dispatch_group_wait(answers, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
-    return permissionReport();
+    if (want_cam) {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL granted) {
+            permissionAnswered(1, granted, nanos() - started);
+            permissionStepDone(gen);
+        }];
+    }
+    if (want_mic) {
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL granted) {
+            permissionAnswered(2, granted, nanos() - started);
+            permissionStepDone(gen);
+        }];
+    }
+    if (want_audio) {
+        audioRequest(CFSTR("kTCCServiceAudioCapture"), NULL, ^(Boolean granted) {
+            permissionAnswered(3, granted != 0, nanos() - started);
+            permissionStepDone(gen);
+        });
+    }
+    return @{@"pending": @YES};
 }
 
 static NSString *const cameraID = @"dev.isocast.isocastd.camera";

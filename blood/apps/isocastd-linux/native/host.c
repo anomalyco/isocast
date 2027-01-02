@@ -24,8 +24,12 @@
 #include "../../isocastd-core/native/relay_spawn.h"
 #include <time.h>
 #include <unistd.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <spawn.h>
 #include <sys/file.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 
 // Raise the process soft descriptor limit toward the hard limit (capped at
 // 10240, matching OPEN_MAX on macOS) before opening sockets or child helpers.
@@ -163,6 +167,13 @@ uint64_t iso_wall(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_REALTIME, &ts)) return 0;
     return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+int32_t iso_tz_offset(int64_t unix_sec) {
+    time_t t = (time_t)unix_sec;
+    struct tm lt;
+    if (!localtime_r(&t, &lt)) return 0;
+    return (int32_t)lt.tm_gmtoff;
 }
 
 uint64_t iso_pid(void) { return getpid(); }
@@ -433,8 +444,364 @@ static bool linux_software_renderer(void) {
     return sw_vk_cached;
 }
 
+static const char ISO_OH_INSTALLER[] = "/usr/bin/isocast-openh264-install";
+static pthread_mutex_t g_oh_lock = PTHREAD_MUTEX_INITIALIZER;
+static pid_t g_oh_pid = -1;
+static int g_oh_err_fd = -1;
+static uint64_t g_oh_deadline_ms = 0;
+static char g_oh_err[4096];
+static size_t g_oh_err_len = 0;
+
+static uint64_t iso_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static bool iso_oh_overridden(void) {
+    const char *a = getenv("ISOCAST_OPENH264");
+    const char *b = getenv("BLOOD_OPENH264_PATH");
+    return (a && *a) || (b && *b);
+}
+
+// Locate either the root-owned packaged downloader (/usr/bin/isocast-openh264-install)
+// or a tarball install.sh beside the running engine binary (owned by the current
+// user or root and not writable by group or others, in a directory not writable by group or others).
+static bool iso_oh_find_installer(char *out, size_t cap, bool *tarball) {
+    uid_t uid = geteuid();
+    if (uid == 0) return false;
+    struct stat st;
+    if (lstat(ISO_OH_INSTALLER, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_uid == 0 && (st.st_mode & 0022) == 0 && (st.st_mode & 0111) != 0) {
+        if (strlen(ISO_OH_INSTALLER) + 1 > cap) return false;
+        memcpy(out, ISO_OH_INSTALLER, sizeof ISO_OH_INSTALLER);
+        *tarball = false;
+        return true;
+    }
+    char exe[PATH_MAX];
+    ssize_t len = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    if (len <= 0 || (size_t)len >= sizeof exe - 1) return false;
+    exe[len] = '\0';
+    char *slash = strrchr(exe, '/');
+    if (!slash || slash == exe) return false;
+    *slash = '\0';
+    struct stat dst;
+    if (stat(exe, &dst) != 0 || !S_ISDIR(dst.st_mode)) return false;
+    if ((dst.st_uid != uid && dst.st_uid != 0) || (dst.st_mode & 0022) != 0) return false;
+    int w = snprintf(out, cap, "%s/install.sh", exe);
+    if (w <= 0 || (size_t)w >= cap) return false;
+    if (lstat(out, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    if ((st.st_uid != uid && st.st_uid != 0) || (st.st_mode & 0022) != 0 || (st.st_mode & 0111) == 0) return false;
+    *tarball = true;
+    return true;
+}
+
+// Keep only printable ASCII so a split or non-UTF-8 stderr byte never causes
+// Blood's UTF-8 decoder to drop the entire JSON error payload.
+static void iso_sanitize_ascii(char *s, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c >= 0x7f) s[i] = '?';
+    }
+}
+
+static bool iso_portal_installed(void) {
+    const char *dbus = getenv("DBUS_SESSION_BUS_ADDRESS");
+    if (!dbus || !*dbus) return false;
+    if (access("/usr/libexec/xdg-desktop-portal", X_OK) != 0 &&
+        access("/usr/lib/xdg-desktop-portal", X_OK) != 0) {
+        return false;
+    }
+    DIR *d = opendir("/usr/share/xdg-desktop-portal/portals");
+    if (!d) return false;
+    bool has_backend = false;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        size_t len = strlen(e->d_name);
+        if (len > 7 && strcmp(e->d_name + len - 7, ".portal") == 0) {
+            has_backend = true;
+            break;
+        }
+    }
+    closedir(d);
+    return has_backend;
+}
+
+static void iso_oh_drain_locked(void) {
+    if (g_oh_err_fd < 0) return;
+    char tmp[512];
+    for (int i = 0; i < 16; ++i) {
+        ssize_t r = read(g_oh_err_fd, tmp, sizeof tmp);
+        if (r <= 0) break;
+        size_t rn = (size_t)r;
+        if (rn >= sizeof g_oh_err - 1) {
+            memcpy(g_oh_err, tmp + rn - (sizeof g_oh_err - 1), sizeof g_oh_err - 1);
+            g_oh_err_len = sizeof g_oh_err - 1;
+        } else {
+            if (g_oh_err_len + rn > sizeof g_oh_err - 1) {
+                size_t drop = g_oh_err_len + rn - (sizeof g_oh_err - 1);
+                memmove(g_oh_err, g_oh_err + drop, g_oh_err_len - drop);
+                g_oh_err_len -= drop;
+            }
+            memcpy(g_oh_err + g_oh_err_len, tmp, rn);
+            g_oh_err_len += rn;
+        }
+        g_oh_err[g_oh_err_len] = '\0';
+    }
+}
+
+static void iso_oh_signal_group(pid_t pid, int sig) {
+    if (kill(-pid, sig) != 0 && errno == ESRCH) (void)kill(pid, sig);
+}
+
+static void iso_oh_stop_locked(void) {
+    if (g_oh_pid > 0) {
+        iso_oh_signal_group(g_oh_pid, SIGTERM);
+        int status = 0;
+        for (int i = 0; i < 20; ++i) {
+            pid_t r = waitpid(g_oh_pid, &status, WNOHANG);
+            if (r == g_oh_pid || (r < 0 && errno != EINTR)) { g_oh_pid = -1; break; }
+            struct timespec ts = {0, 10000000L};
+            nanosleep(&ts, NULL);
+        }
+        if (g_oh_pid > 0) {
+            iso_oh_signal_group(g_oh_pid, SIGKILL);
+            while (waitpid(g_oh_pid, &status, 0) < 0 && errno == EINTR) {}
+            g_oh_pid = -1;
+        }
+    }
+    if (g_oh_err_fd >= 0) { close(g_oh_err_fd); g_oh_err_fd = -1; }
+    g_oh_err_len = 0;
+    g_oh_err[0] = '\0';
+    g_oh_deadline_ms = 0;
+}
+
+static uint64_t iso_oh_error(uint8_t *dst, size_t cap, int code, const char *msg) {
+    char esc[1024];
+    size_t ep = 0;
+    if (!iso_json_esc(esc, sizeof esc, &ep, msg, strlen(msg))) {
+        msg = "OpenH264 installation failed";
+        ep = 0;
+        (void)iso_json_esc(esc, sizeof esc, &ep, msg, strlen(msg));
+    }
+    esc[ep] = '\0';
+    int wrote = snprintf((char *)dst, cap, "{\"code\":%d,\"message\":\"%s\"}", code, esc);
+    return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+}
+
+static uint64_t iso_oh_start(uint8_t *dst, size_t cap) {
+    pthread_mutex_lock(&g_oh_lock);
+    if (g_oh_pid > 0) {
+        pthread_mutex_unlock(&g_oh_lock);
+        return iso_oh_error(dst, cap, -32001, "An OpenH264 download is already running.");
+    }
+    if (iso_oh_overridden()) {
+        pthread_mutex_unlock(&g_oh_lock);
+        return iso_oh_error(dst, cap, -32003, "OpenH264 is overridden by ISOCAST_OPENH264 or BLOOD_OPENH264_PATH.");
+    }
+    if (geteuid() == 0) {
+        pthread_mutex_unlock(&g_oh_lock);
+        return iso_oh_error(dst, cap, -32003, "Run isocast-openh264-install as your user, without sudo.");
+    }
+    char prog[PATH_MAX];
+    bool tarball = false;
+    if (!iso_oh_find_installer(prog, sizeof prog, &tarball)) {
+        pthread_mutex_unlock(&g_oh_lock);
+        return iso_oh_error(dst, cap, -32003, "No OpenH264 installer is installed.");
+    }
+    int pfd[2] = {-1, -1};
+    // Keep the child's stderr write end blocking; only the daemon's read end is non-blocking.
+    if (pipe2(pfd, O_CLOEXEC) != 0) {
+        pthread_mutex_unlock(&g_oh_lock);
+        return iso_oh_error(dst, cap, -32000, "Could not start the OpenH264 downloader.");
+    }
+    int fl = fcntl(pfd[0], F_GETFL, 0);
+    if (fl < 0 || fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK) != 0) {
+        close(pfd[0]); close(pfd[1]);
+        pthread_mutex_unlock(&g_oh_lock);
+        return iso_oh_error(dst, cap, -32000, "Could not start the OpenH264 downloader.");
+    }
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) {
+        close(pfd[0]); close(pfd[1]);
+        pthread_mutex_unlock(&g_oh_lock);
+        return iso_oh_error(dst, cap, -32000, "Could not start the OpenH264 downloader.");
+    }
+    posix_spawnattr_t attr;
+    if (posix_spawnattr_init(&attr) != 0) {
+        posix_spawn_file_actions_destroy(&actions);
+        close(pfd[0]); close(pfd[1]);
+        pthread_mutex_unlock(&g_oh_lock);
+        return iso_oh_error(dst, cap, -32000, "Could not start the OpenH264 downloader.");
+    }
+    sigset_t empty_mask, def_sigs;
+    sigemptyset(&empty_mask);
+    sigfillset(&def_sigs);
+    sigdelset(&def_sigs, SIGKILL);
+    sigdelset(&def_sigs, SIGSTOP);
+    short flags = (short)(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
+    bool setup_ok =
+        posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0) == 0 &&
+        posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0) == 0 &&
+        posix_spawn_file_actions_adddup2(&actions, pfd[1], 2) == 0 &&
+        posix_spawn_file_actions_addclose(&actions, pfd[0]) == 0 &&
+        posix_spawn_file_actions_addclose(&actions, pfd[1]) == 0 &&
+        posix_spawnattr_setflags(&attr, flags) == 0 &&
+        posix_spawnattr_setpgroup(&attr, 0) == 0 &&
+        posix_spawnattr_setsigmask(&attr, &empty_mask) == 0 &&
+        posix_spawnattr_setsigdefault(&attr, &def_sigs) == 0;
+    if (!setup_ok) {
+        posix_spawnattr_destroy(&attr);
+        posix_spawn_file_actions_destroy(&actions);
+        close(pfd[0]); close(pfd[1]);
+        pthread_mutex_unlock(&g_oh_lock);
+        return iso_oh_error(dst, cap, -32000, "Could not start the OpenH264 downloader.");
+    }
+    // Pass only the minimal environment the downloader needs; never leak
+    // daemon secrets (such as ISOCAST_STREAM_KEY) or loader overrides.
+    static const char *const keep[] = {
+        "HOME", "XDG_DATA_HOME", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+        "NO_PROXY", "no_proxy",
+    };
+    char env_buf[14][1024];
+    char *envp[16];
+    size_t ec = 0;
+    snprintf(env_buf[ec], sizeof env_buf[ec], "PATH=/usr/bin:/bin");
+    envp[ec] = env_buf[ec];
+    ec++;
+    for (size_t i = 0; i < sizeof keep / sizeof keep[0] && ec < 14; ++i) {
+        const char *val = getenv(keep[i]);
+        if (!val || !*val) continue;
+        int w = snprintf(env_buf[ec], sizeof env_buf[ec], "%s=%s", keep[i], val);
+        if (w > 0 && (size_t)w < sizeof env_buf[ec]) {
+            envp[ec] = env_buf[ec];
+            ec++;
+        }
+    }
+    envp[ec] = NULL;
+    char flag[] = "--openh264";
+    char *argv[3] = { prog, tarball ? flag : NULL, NULL };
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, prog, &actions, &attr, argv, envp);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&actions);
+    close(pfd[1]);
+    if (rc != 0 || pid <= 0) {
+        close(pfd[0]);
+        pthread_mutex_unlock(&g_oh_lock);
+        return iso_oh_error(dst, cap, -32000, "Could not launch the OpenH264 installer.");
+    }
+    g_oh_pid = pid;
+    g_oh_err_fd = pfd[0];
+    g_oh_err_len = 0;
+    g_oh_err[0] = '\0';
+    g_oh_deadline_ms = iso_mono_ms() + 180000ULL;
+    pthread_mutex_unlock(&g_oh_lock);
+    int wrote = snprintf((char *)dst, cap, "{\"pending\":true}");
+    return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+}
+
+static uint64_t iso_oh_poll(uint8_t *dst, size_t cap) {
+    pthread_mutex_lock(&g_oh_lock);
+    if (g_oh_pid <= 0) {
+        pthread_mutex_unlock(&g_oh_lock);
+        return iso_oh_error(dst, cap, -32001, "No OpenH264 download is running.");
+    }
+    iso_oh_drain_locked();
+    int status = 0;
+    pid_t r;
+    do { r = waitpid(g_oh_pid, &status, WNOHANG); } while (r < 0 && errno == EINTR);
+    if (r == 0) {
+        if (iso_mono_ms() >= g_oh_deadline_ms) {
+            iso_oh_stop_locked();
+            pthread_mutex_unlock(&g_oh_lock);
+            return iso_oh_error(dst, cap, -32000, "Couldn't install OpenH264: download timed out.");
+        }
+        pthread_mutex_unlock(&g_oh_lock);
+        int wrote = snprintf((char *)dst, cap, "{\"pending\":true}");
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    iso_oh_drain_locked();
+    g_oh_pid = -1;
+    if (g_oh_err_fd >= 0) { close(g_oh_err_fd); g_oh_err_fd = -1; }
+    g_oh_deadline_ms = 0;
+    if (r > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        g_oh_err_len = 0;
+        pthread_mutex_unlock(&g_oh_lock);
+        int wrote = snprintf((char *)dst, cap, "{\"ok\":true}");
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    // Extract the last non-empty stderr line, matching the Rust wizard.
+    char reason[512] = "Run isocast-openh264-install to retry.";
+    size_t end = g_oh_err_len;
+    while (end > 0 && (g_oh_err[end - 1] == '\n' || g_oh_err[end - 1] == '\r' ||
+                       g_oh_err[end - 1] == ' ' || g_oh_err[end - 1] == '\t')) {
+        end--;
+    }
+    if (end > 0) {
+        size_t start = end;
+        while (start > 0 && g_oh_err[start - 1] != '\n' && g_oh_err[start - 1] != '\r') start--;
+        while (start < end && (g_oh_err[start] == ' ' || g_oh_err[start] == '\t')) start++;
+        size_t len = end - start;
+        if (len >= sizeof reason) len = sizeof reason - 1;
+        if (len > 0) {
+            memcpy(reason, g_oh_err + start, len);
+            iso_sanitize_ascii(reason, len);
+            reason[len] = '\0';
+        }
+    }
+    g_oh_err_len = 0;
+    pthread_mutex_unlock(&g_oh_lock);
+    char msg[600];
+    snprintf(msg, sizeof msg, "Couldn't install OpenH264: %s", reason);
+    return iso_oh_error(dst, cap, -32000, msg);
+}
+
 uint64_t iso_os_info(const uint8_t *name, size_t n, uint8_t *dst, size_t cap) {
     if (!name || !n || !dst || !cap) return 0;
+    if (n == 12 && memcmp(name, "linux_checks", 12) == 0) {
+        void *pw_lib = dlopen("libpipewire-0.3.so.0", RTLD_LAZY | RTLD_LOCAL);
+        bool pw = pw_lib != NULL;
+        if (pw_lib) dlclose(pw_lib);
+        const char *disp = getenv("DISPLAY");
+        const char *wl = getenv("WAYLAND_DISPLAY");
+        const char *stype = getenv("XDG_SESSION_TYPE");
+        bool x11 = (disp && *disp) && ((stype && strcmp(stype, "x11") == 0) || (!wl || !*wl));
+        bool portal = iso_portal_installed();
+        bool over = iso_oh_overridden();
+        char inst_path[PATH_MAX];
+        bool tarball = false;
+        bool inst = !over && iso_oh_find_installer(inst_path, sizeof inst_path, &tarball);
+        char cmd_raw[PATH_MAX + 16] = {0};
+        char cmd_esc[2048] = {0};
+        size_t cp = 0;
+        if (inst) {
+            int cw = tarball
+                ? snprintf(cmd_raw, sizeof cmd_raw, "%s --openh264", inst_path)
+                : snprintf(cmd_raw, sizeof cmd_raw, "%s", inst_path);
+            if (cw <= 0 || (size_t)cw >= sizeof cmd_raw ||
+                !iso_json_esc(cmd_esc, sizeof cmd_esc, &cp, cmd_raw, (size_t)cw)) {
+                inst = false;
+                cp = 0;
+            }
+            cmd_esc[cp] = '\0';
+        }
+        int wrote = snprintf((char *)dst, cap,
+            "{\"pipewire\":%s,\"x11\":%s,\"portal\":%s,\"openh264_override\":%s,\"openh264_installer\":%s,\"openh264_installer_cmd\":\"%s\"}",
+            pw ? "true" : "false", x11 ? "true" : "false", portal ? "true" : "false",
+            over ? "true" : "false", inst ? "true" : "false", cmd_esc);
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
+    if (n == 22 && memcmp(name, "openh264_install_start", 22) == 0) return iso_oh_start(dst, cap);
+    if (n == 21 && memcmp(name, "openh264_install_poll", 21) == 0) return iso_oh_poll(dst, cap);
+    if (n == 23 && memcmp(name, "openh264_install_cancel", 23) == 0) {
+        pthread_mutex_lock(&g_oh_lock);
+        iso_oh_stop_locked();
+        pthread_mutex_unlock(&g_oh_lock);
+        int wrote = snprintf((char *)dst, cap, "{\"ok\":true}");
+        return (wrote > 0 && (size_t)wrote < cap) ? (uint64_t)wrote : 0;
+    }
     if (n == 19 && memcmp(name, "native_relay_status", 19) == 0) {
         return (uint64_t)iso_relay_health_json((char *)dst, cap);
     }

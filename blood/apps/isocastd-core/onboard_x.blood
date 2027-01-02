@@ -1,0 +1,674 @@
+namespace isocastd_core
+
+// Methods this feature answers, separated by ", ".
+priv const ONBOARD_METHODS: str = "setup_read, openh264_install"
+priv const OPENH264_INSTALLER: str = "/usr/bin/isocast-openh264-install"
+
+priv struct OnboardLoadError {
+    path: str = "",
+    message: str = "",
+    issues: Vec<isocast.proto.Problem> = [],
+    move_aside: bool = false,
+}
+
+priv struct OnboardWaiter {
+    req: isocast.proto.Request,
+    peer: str,
+    pid: u32,
+    scope: u64,
+}
+
+priv fn onboard_waiter(s: Server, req: isocast.proto.Request) -> OnboardWaiter fails { isocast.proto.RpcError } {
+    let .Some(i) = (s.clients.find_index { c => c.fd == req.client_id && !c.drop }) else {
+        fail wrong_state("client disconnected")
+    }
+    OnboardWaiter { req: req.clone(), peer: s.clients[i].remote_id.clone(), pid: s.clients[i].pid, scope: s.clients[i].scope }
+}
+
+priv struct OnboardX {
+    perm_req: Option<OnboardWaiter> = .None,
+    codec_req: Option<OnboardWaiter> = .None,
+    load_cleared: bool = false,
+    cfg_cleared: bool = false,
+    preserve_setup: bool = false,
+    load_err: Option<OnboardLoadError> = .None,
+    save_error: str = "",
+    notes: Vec<str> = [],
+}
+
+priv fn onboard_active_load_error(s: Server) -> Option<OnboardLoadError> {
+    if s.onboard_x.load_cleared { return .None }
+    if s.onboard_x.load_err is .Some(e) { return .Some(e.clone()) }
+    if !s.onboard_x.cfg_cleared && !s.cfg.load_error_msg.is_empty() {
+        return .Some(OnboardLoadError {
+            path: s.cfg.load_error_path.clone(),
+            message: s.cfg.load_error_msg.clone(),
+            issues: s.cfg.load_error_issues.clone(),
+            move_aside: s.cfg.load_error_move,
+        })
+    }
+    .None
+}
+
+// Fill `status.setup_file` with Rust's SetupFile / SetupLoadError fields.
+priv fn onboard_setup_file_path(s: Server, fallback: str) -> str {
+    if onboard_active_load_error(s) is .Some(e) && !e.path.is_empty() { return e.path.clone() }
+    fallback.clone()
+}
+
+priv fn onboard_setup_file_fields(s: Server, mut out: std.json.ObjectBuilder) {
+    if onboard_active_load_error(s) is .Some(e) {
+        let err = std.json.object()
+        err.push("message", isocast.proto.string(e.message))
+        if !e.issues.is_empty() {
+            let rows: Vec<std.json.Value> = []
+            for issue in e.issues {
+                rows.push(isocast.proto.object([
+                    ("path", isocast.proto.string(issue.path)),
+                    ("message", isocast.proto.string(issue.message)),
+                ]))
+            }
+            err.push("issues", isocast.proto.array(rows))
+        }
+        out.push("load_error", err.finish())
+    }
+    if !s.onboard_x.notes.is_empty() {
+        out.push("notes", isocast.proto.value(s.onboard_x.notes))
+    }
+}
+
+priv fn onboard_broken_candidate(path: str, n: u64) -> str {
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor, path) ?? ""
+    let name = std.path.file_name_in(flavor, path) ?? path.clone()
+    let (stem, ext) = if (try name.rsplit_once(".")) is .Ok(pair) && !pair.before.is_empty() {
+        (pair.before.clone(), ".${pair.after}")
+    } else {
+        (name.clone(), "")
+    }
+    let tag = if n <= 1 { "broken" } else { "broken-$n" }
+    let file = "$stem.$tag$ext"
+    if parent.is_empty() { file }
+    else if parent.ends_with("/") || parent.ends_with("\\") { "$parent$file" }
+    else { "$parent/$file" }
+}
+
+priv fn onboard_is_save_target(s: Server, path: str) -> bool {
+    if path.is_empty() { return false }
+    if path == s.cfg.setup { return true }
+    !s.book.dir.is_empty() && path == "${s.book.dir}/collections/${s.book.collection}.toml"
+}
+
+// Move one failed startup file aside to <name>.broken.<ext> without ever
+// overwriting an existing file. Fails closed on any lstat error other than NotFound.
+priv fn onboard_move_aside(mut s: Server, path: str, preserved: bool) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Err(e) => {
+            if e.kind is .NotFound { return true }
+            s.onboard_x.save_error = "the change is live but wasn't saved: $path couldn't be inspected, so it was left as it was"
+            return false
+        },
+        .Ok(_) => {},
+    }
+    let kept = ""
+    for n in 1u64..10000 {
+        let cand = onboard_broken_candidate(path, n)
+        match try std.sys.Fs.lstat(cand) {
+            .Err(e) if e.kind is .NotFound => { kept = cand; break },
+            .Err(_) => {
+                s.onboard_x.save_error = "the change is live but wasn't saved: $path couldn't be moved aside, so it was left as it was"
+                return false
+            },
+            .Ok(_) => {},
+        }
+    }
+    if kept.is_empty() || (try std.sys.Fs.rename(path, kept)).is_err() {
+        s.onboard_x.save_error = if preserved {
+            "the change is live but wasn't saved: $path couldn't be moved aside, so it was left as it was"
+        } else {
+            "the change is live but wasn't saved: $path couldn't be loaded at start and couldn't be moved aside, so it was left as it was"
+        }
+        return false
+    }
+    let note = if preserved {
+        "$path was kept as $kept because the active collection couldn't be loaded at start"
+    } else {
+        "$path couldn't be loaded at start, so it was kept as $kept"
+    }
+    s.onboard_x.notes.push(note)
+    true
+}
+
+priv fn onboard_guard_failed_file(mut s: Server, path: str, move_aside: bool) -> bool needs { std.sys.Fs } {
+    // Never rename a legacy source file that persist_setup does not write.
+    if !onboard_is_save_target(s, path) { return true }
+    if !move_aside {
+        match try std.sys.Fs.lstat(path) {
+            .Err(e) if e.kind is .NotFound => return true,
+            _ => {
+                s.onboard_x.save_error = "the change is live but wasn't saved: $path couldn't be loaded at start, so it was left as it was"
+                return false
+            },
+        }
+    }
+    onboard_move_aside(mut s, path, false)
+}
+
+// Move every unreadable startup setup file that persist_setup would overwrite
+// aside before writing a replacement, or refuse the save if that is not possible.
+priv fn onboard_prepare_save(mut s: Server) -> bool needs { std.sys.Fs } {
+    if !s.onboard_x.cfg_cleared && !s.cfg.load_error_msg.is_empty() {
+        let path = s.cfg.load_error_path.clone()
+        let mv = s.cfg.load_error_move
+        if !onboard_guard_failed_file(mut s, path, mv) { return false }
+        s.onboard_x.cfg_cleared = true
+    }
+    if s.onboard_x.load_err.clone() is .Some(err) {
+        if !onboard_guard_failed_file(mut s, err.path, err.move_aside) { return false }
+        s.onboard_x.load_err = .None
+    }
+    if s.onboard_x.preserve_setup && !s.cfg.setup.is_empty() {
+        let path = s.cfg.setup.clone()
+        if !onboard_move_aside(mut s, path, true) { return false }
+        s.onboard_x.preserve_setup = false
+    }
+    s.onboard_x.save_error = ""
+    s.onboard_x.load_cleared = true
+    true
+}
+
+// Load the active collection TOML in open_book without exiting the daemon
+// when the file is corrupt or unreadable. Fails closed on non-NotFound lstat errors.
+priv fn onboard_load_collection(mut s: Server, path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Err(e) => {
+            if e.kind is .NotFound { return false }
+            s.onboard_x.load_err = .Some(OnboardLoadError { path: path.clone(), message: "it can't be read", move_aside: true })
+            s.onboard_x.load_cleared = false
+            if s.cfg.load_error_msg.is_empty() && !s.cfg.setup.is_empty() {
+                s.onboard_x.preserve_setup = true
+                if (try default_setup(s.cfg)) is .Ok(def) { s.ctl = isocast.control.Controller.new(def) }
+            }
+            return false
+        },
+        .Ok(_) => {},
+    }
+    match try load_setup_checked(path, s.cfg) {
+        .Ok(setup) => {
+            // If s.cfg.setup itself failed to load, move it aside before open_book rewrites it.
+            if !s.onboard_x.cfg_cleared && !s.cfg.load_error_msg.is_empty() {
+                let cpath = s.cfg.load_error_path.clone()
+                let cmv = s.cfg.load_error_move
+                if onboard_guard_failed_file(mut s, cpath, cmv) { s.onboard_x.cfg_cleared = true }
+            }
+            s.ctl = isocast.control.Controller.new(setup)
+            s.onboard_x.load_err = .None
+            s.onboard_x.load_cleared = true
+            true
+        },
+        .Err(err) => {
+            s.onboard_x.load_err = .Some(err)
+            s.onboard_x.load_cleared = false
+            // Keep a valid s.cfg.setup safe from being silently overwritten when the user starts fresh.
+            if s.cfg.load_error_msg.is_empty() && !s.cfg.setup.is_empty() {
+                s.onboard_x.preserve_setup = true
+                if (try default_setup(s.cfg)) is .Ok(def) { s.ctl = isocast.control.Controller.new(def) }
+            }
+            false
+        },
+    }
+}
+
+// Expand a leading ~/ (or ~\ on Windows) on recording.folder for a local
+// person's edit without filling an absent/empty folder or changing other paths.
+priv fn onboard_expand_folder(doc: std.json.Value, cfg: Settings) -> std.json.Value {
+    if !doc.is_object() || cfg.home.is_empty() { return doc.clone() }
+    let rec = isocast.proto.get(doc, "recording")
+    if !rec.is_object() { return doc.clone() }
+    let folder = isocast.proto.text(rec, "folder", "")
+    let next = if folder == "~" { cfg.home.clone() }
+        else if folder.starts_with("~/") || (cfg.os == "windows" && folder.starts_with("~\\")) {
+            "${cfg.home}/${folder[2..folder.len()]}"
+        } else { return doc.clone() }
+    assigned(doc, "recording", assigned(rec, "folder", isocast.proto.string(next)))
+}
+
+// Replace the live setup when only an idle preview keepalive holds engine_state
+// running (no recording, stream, replay or virtual camera is active).
+priv fn onboard_apply_idle(mut s: Server, mut out: isocast.control.Outcome, caller: isocast.proto.Caller,
+    doc: std.json.Value, preview: bool) -> std.json.Value fails { isocast.proto.RpcError } {
+    let warm = !output_busy(s) && !s.pinned && (s.ctl.engine_state is .Running | .Starting)
+    let prev = s.ctl.engine_state
+    if warm { s.ctl.engine_state = .Idle }
+    let res = try isocast.control.apply_document(mut s.ctl, mut out, caller, doc, preview)
+    if warm { s.ctl.engine_state = prev }
+    match res { .Ok(v) => v, .Err(e) => fail e }
+}
+
+priv fn onboard_join_rel(base: str, raw: str, os: str) -> str {
+    if raw.is_empty() || base.is_empty() || raw.starts_with("~") || raw.starts_with("/") { return raw.clone() }
+    if os == "windows" && (raw.starts_with("\\") || (raw.len() >= 2 && raw.byte(1) == ':')) { return raw.clone() }
+    if std.path.is_abs_in(std.path.host_flavor(), raw) { return raw.clone() }
+    if base.ends_with("/") || base.ends_with("\\") { "$base$raw" } else { "$base/$raw" }
+}
+
+priv fn onboard_resolve_obj_fields(obj: std.json.Value, base: str, os: str, keys: [str]) -> std.json.Value {
+    if !obj.is_object() { return obj.clone() }
+    let out = obj.clone()
+    for k in keys {
+        if isocast.proto.get(out, k).as_str() is .Some(v) && !v.is_empty() {
+            let next = onboard_join_rel(base, v, os)
+            if next != v { out = assigned(out, k, isocast.proto.string(next)) }
+        }
+    }
+    out
+}
+
+priv fn onboard_resolve_items(list: std.json.Value, base: str, os: str, depth: u64) -> std.json.Value {
+    if !list.is_array() || depth >= isocast.proto.MAX_LAYOUT_DEPTH { return list.clone() }
+    let rows: Vec<std.json.Value> = []
+    for it in isocast.proto.items(list) {
+        let row = it.clone()
+        let content = isocast.proto.get(row, "content")
+        if content.is_object() {
+            row = assigned(row, "content", onboard_resolve_obj_fields(content, base, os, ["file", "path"]))
+        }
+        let ch = isocast.proto.get(row, "children")
+        if ch.is_array() {
+            row = assigned(row, "children", onboard_resolve_items(ch, base, os, depth + 1))
+        }
+        rows.push(row)
+    }
+    isocast.proto.array(rows)
+}
+
+// Resolve relative asset file paths against the opened setup file's folder,
+// matching Rust's Setup::resolve_paths.
+priv fn onboard_resolve_paths(doc: std.json.Value, base: str, os: str) -> std.json.Value {
+    if !doc.is_object() || base.is_empty() { return doc.clone() }
+    let out = doc.clone()
+    let raw_sources = isocast.proto.get(out, "sources")
+    if raw_sources.is_array() {
+        let srcs: Vec<std.json.Value> = []
+        for s in isocast.proto.items(raw_sources) {
+            let row = onboard_resolve_obj_fields(s, base, os, ["path", "file"])
+            let files = isocast.proto.get(row, "files")
+            if files.is_array() {
+                let next_files: Vec<std.json.Value> = []
+                for f in isocast.proto.items(files) {
+                    if f.as_str() is .Some(p) { next_files.push(isocast.proto.string(onboard_join_rel(base, p, os))) }
+                    else { next_files.push(f.clone()) }
+                }
+                row = assigned(row, "files", isocast.proto.array(next_files))
+            }
+            let filters = isocast.proto.get(row, "filters")
+            if filters.is_array() {
+                let next_f: Vec<std.json.Value> = []
+                for fl in isocast.proto.items(filters) {
+                    next_f.push(onboard_resolve_obj_fields(fl, base, os, ["path", "file", "image"]))
+                }
+                row = assigned(row, "filters", isocast.proto.array(next_f))
+            }
+            srcs.push(row)
+        }
+        out = assigned(out, "sources", isocast.proto.array(srcs))
+    }
+    let tr = isocast.proto.get(out, "transition")
+    if tr.is_object() {
+        out = assigned(out, "transition", onboard_resolve_obj_fields(tr, base, os, ["path", "file", "image"]))
+    }
+    let raw_scenes = isocast.proto.get(out, "scenes")
+    if raw_scenes.is_array() {
+        let scs: Vec<std.json.Value> = []
+        for sc in isocast.proto.items(raw_scenes) {
+            let row = sc.clone()
+            if isocast.proto.get(row, "items").is_array() {
+                row = assigned(row, "items", onboard_resolve_items(isocast.proto.get(row, "items"), base, os, 0))
+            }
+            let str_tr = isocast.proto.get(row, "transition")
+            if str_tr.is_object() {
+                row = assigned(row, "transition", onboard_resolve_obj_fields(str_tr, base, os, ["path", "file", "image"]))
+            }
+            scs.push(row)
+        }
+        out = assigned(out, "scenes", isocast.proto.array(scs))
+    }
+    out
+}
+
+priv fn onboard_setup_read(s: Server, caller: isocast.proto.Caller, p: std.json.Value)
+    -> std.json.Value needs { std.sys.Fs } fails { isocast.proto.RpcError } {
+    if !(caller is .LocalPerson { .. }) {
+        fail isocast.proto.denied("setup_read: requires a local person in Isocast or the CLI")
+    }
+    let .Object { keys, .. } = p else { fail isocast.proto.invalid("params: expected an object with path") }
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if k != "path" { fail isocast.proto.invalid("params.$k: accepted fields [\"path\"]") }
+    }
+    let raw = isocast.proto.get(p, "path").as_str() ?? fail isocast.proto.invalid("params.path: expected a file path")
+    if raw.trim().is_empty() { fail isocast.proto.invalid("params.path: expected a .toml or .json setup file") }
+    let resolved = resolve_local_path(s, raw.trim(), "path")?
+    let lower = std.text.ascii_lower_str(resolved)
+    let is_json = lower.ends_with(".json")
+    if !is_json && !lower.ends_with(".toml") {
+        fail isocast.proto.invalid("path: expected a .toml or .json setup file")
+    }
+    let info = std.sys.Fs.stat(resolved) ?? fail isocast.proto.invalid("path: cannot inspect setup file")
+    if !(info.kind is .File) || info.len > 16777216 {
+        fail isocast.proto.invalid("path: expected a regular setup file up to 16777216 bytes")
+    }
+    let text = std.sys.Fs.read_text(resolved) ?? fail isocast.proto.invalid("path: couldn't open the setup file as UTF-8")
+    let doc = if is_json {
+        isocast.proto.parse_json(text) ?? fail isocast.proto.invalid("path: couldn't read the setup (invalid JSON)")
+    } else {
+        let parsed = toml.parse(text) ?? fail isocast.proto.invalid("path: couldn't read the setup (invalid TOML)")
+        isocast.proto.parse_json(toml.encode_json(parsed, false)) ?? fail isocast.proto.invalid("path: couldn't read the setup")
+    }
+    let parent = std.path.parent_in(std.path.host_flavor(), resolved) ?? ""
+    let clean = isocast.proto.saved_setup(doc)
+    clean = onboard_resolve_paths(clean, parent, s.cfg.os)
+    clean = recording_folder(clean, s.cfg)
+    let setup = isocast.proto.from_setup(clean) catch { e => fail isocast.proto.invalid("path: couldn't read the setup: ${e.message}") }
+    let issues = isocast.proto.validate(setup)
+    isocast.proto.object([
+        ("path", isocast.proto.string(resolved)),
+        ("setup", isocast.proto.setup_result(setup)),
+        ("problems", isocast.proto.value(issues)),
+    ])
+}
+
+priv fn onboard_openh264_install(mut s: Server, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    -> std.json.Value needs { Host } fails { isocast.proto.RpcError } {
+    if !(caller is .LocalPerson { .. }) {
+        fail isocast.proto.denied("openh264_install: requires a local person in Isocast or the CLI")
+    }
+    let p = req.params
+    if p is .Object { keys, .. } {
+        if keys.len() > 0 { fail isocast.proto.invalid("params.${keys.get(0)}: accepted fields []") }
+    } else if !p.is_null() {
+        fail isocast.proto.invalid("params: expected an object")
+    }
+    if s.cfg.os != "linux" {
+        fail unavailable("openh264_install: only available on Linux")
+    }
+    if s.onboard_x.codec_req.is_some() {
+        fail wrong_state("openh264_install: an OpenH264 download is already running")
+    }
+    let waiter = onboard_waiter(s, req)?
+    let ans = os_call("openh264_install_start", .Null)?
+    if isocast.proto.flag(ans, "pending", false) {
+        s.onboard_x.codec_req = .Some(waiter)
+        return .Null
+    }
+    s.machine_cache = .Null
+    ans
+}
+
+priv fn onboard_doctor_checks(s: Server, raw_machine: std.json.Value) -> Vec<std.json.Value> needs { Host } {
+    let out: Vec<std.json.Value> = []
+    if s.cfg.os != "linux" { return out }
+    let info = os_call("linux_checks", .Null) ?? .Null
+    let sw = isocast.proto.strings(isocast.proto.get(raw_machine, "software_encoders"))
+    let has_oh = sw.any { e => e.contains("OpenH264") || e.contains("openh264") }
+    let installer = isocast.proto.flag(info, "openh264_installer", false)
+    let installer_cmd = isocast.proto.text(info, "openh264_installer_cmd", "")
+    let overridden = isocast.proto.flag(info, "openh264_override", false)
+    if has_oh {
+        out.push(make_check(CheckEntry { name: "codec: OpenH264", status: "ok", detail: "OpenH264 available (software H.264)" }))
+    } else {
+        let fix = if overridden {
+            "Check ISOCAST_OPENH264 and BLOOD_OPENH264_PATH; the configured OpenH264 library could not be loaded."
+        } else if installer {
+            if !installer_cmd.is_empty() { installer_cmd } else { OPENH264_INSTALLER }
+        } else {
+            "Install your distro's OpenH264 2.6 or later (libopenh264.so.8), or run isocast-openh264-install."
+        }
+        out.push(make_check(CheckEntry {
+            name: "codec: OpenH264",
+            status: "problem",
+            detail: "OpenH264 is not installed: software H.264 encoding and live H.264 previews are unavailable",
+            fix,
+        }))
+    }
+    if info.is_object() {
+        let pw = isocast.proto.flag(info, "pipewire", false)
+        let x11 = isocast.proto.flag(info, "x11", false)
+        let portal = isocast.proto.flag(info, "portal", false)
+        if !pw {
+            out.push(make_check(CheckEntry {
+                name: "PipeWire capture and playback",
+                status: "warning",
+                detail: "libpipewire-0.3.so.0 was not found",
+                fix: "Install the PipeWire client library, then restart Isocast after your take. Synthetic sources do not need PipeWire.",
+            }))
+        } else {
+            out.push(make_check(CheckEntry {
+                name: "PipeWire capture and playback",
+                status: "ok",
+                detail: "PipeWire client library available",
+            }))
+        }
+        if x11 && !portal {
+            out.push(make_check(CheckEntry {
+                name: "ScreenCast portal",
+                status: "ok",
+                detail: "X11 session detected; ScreenCast portal unavailable",
+            }))
+        } else if portal && pw {
+            out.push(make_check(CheckEntry {
+                name: "ScreenCast portal",
+                status: "ok",
+                detail: "ScreenCast portal + PipeWire available. Choose with `isocast screen pick`.",
+            }))
+        } else {
+            let fix = if !pw {
+                "Install the PipeWire client library for portal screen capture; restart Isocast after your take."
+            } else {
+                "Install xdg-desktop-portal and your desktop's screen-sharing backend (e.g. xdg-desktop-portal-gnome or xdg-desktop-portal-kde), then log in to the desktop again."
+            }
+            out.push(make_check(CheckEntry {
+                name: "ScreenCast portal",
+                status: "warning",
+                detail: "ScreenCast portal is unavailable in this session",
+                fix,
+            }))
+        }
+    }
+    out
+}
+
+priv fn onboard_client_alive(s: Server, w: OnboardWaiter) -> bool {
+    s.clients.any { c =>
+        c.fd == w.req.client_id && c.scope == w.scope && c.pid == w.pid && c.remote_id == w.peer && !c.drop
+    }
+}
+
+priv fn onboard_rpc(mut s: Server, mut _io: reactor.Loop, mut _out: isocast.control.Outcome, caller: isocast.proto.Caller, req: isocast.proto.Request)
+    -> std.json.Value needs { Host, std.sys.Fs } fails { isocast.proto.RpcError } {
+    match req.method {
+        "setup_read" => onboard_setup_read(s, caller, req.params)?,
+        "openh264_install" => onboard_openh264_install(mut s, caller, req)?,
+        _ => fail unavailable("${req.method}: unavailable"),
+    }
+}
+
+// Opt in to the macOS restart-preflight child only for callers that return the
+// restart action, and only while outputs are idle.
+priv fn onboard_perm_args(s: Server, p: std.json.Value) -> std.json.Value {
+    if output_busy(s) { return p.clone() }
+    let base = if p.is_object() { p.clone() } else { isocast.proto.object([]) }
+    assigned(base, "check_restart", isocast.proto.value(true))
+}
+
+priv fn onboard_pump(mut s: Server, mut _io: reactor.Loop) needs { Host } {
+    if s.onboard_x.perm_req.take() is .Some(w) {
+        if s.ctl.shutdown_requested || s.exit || !onboard_client_alive(s, w) {
+            let _ = Host.os_rpc("request_permissions_cancel", "{}")
+        } else {
+            match try os_call("request_permissions_poll", onboard_perm_args(s, .Null)) {
+                .Ok(v) => {
+                    if !v.is_null() && !isocast.proto.flag(v, "pending", false) {
+                        s.inv.updated_ms = 0
+                        if !w.req.notification {
+                            queue_deferred_result(mut s, w.req.client_id, w.req.id, "request_permissions", w.req.params, v)
+                        }
+                    } else {
+                        s.onboard_x.perm_req = .Some(w)
+                    }
+                },
+                .Err(e) => {
+                    if !w.req.notification {
+                        queue_deferred_error(mut s, w.req.client_id, w.req.id, "request_permissions", w.req.params, e)
+                    }
+                },
+            }
+        }
+    }
+    if s.onboard_x.codec_req.take() is .Some(w) {
+        if s.ctl.shutdown_requested || s.exit || !onboard_client_alive(s, w) {
+            let _ = Host.os_rpc("openh264_install_cancel", "{}")
+        } else {
+            match try os_call("openh264_install_poll", .Null) {
+                .Ok(v) => {
+                    if !v.is_null() && !isocast.proto.flag(v, "pending", false) {
+                        s.machine_cache = .Null
+                        if !w.req.notification {
+                            queue_deferred_result(mut s, w.req.client_id, w.req.id, "openh264_install", w.req.params, v)
+                        }
+                    } else {
+                        s.onboard_x.codec_req = .Some(w)
+                    }
+                },
+                .Err(e) => {
+                    if !w.req.notification {
+                        queue_deferred_error(mut s, w.req.client_id, w.req.id, "openh264_install", w.req.params, e)
+                    }
+                },
+            }
+        }
+    }
+}
+
+// Milliseconds until the next pump is due, or -1.
+priv fn onboard_wait(s: Server) -> i32 {
+    if s.onboard_x.perm_req.is_some() { return 50 }
+    if s.onboard_x.codec_req.is_some() { return 100 }
+    -1
+}
+
+priv fn onboard_status(_s: Server, mut _out: std.json.ObjectBuilder) { () }
+
+test "onboard reports corrupt setup load_error in Rust shape and moves broken file aside on save" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, mediaio.Sim, Host.Disabled } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "/cfg/setup.json",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        std.sys.Fs.make_dir_all("/cfg")?
+        std.sys.write_text("/cfg/setup.json", "{not json")?
+        std.sys.write_text("/cfg/setup.broken.json", "older")?
+        let paths = Paths { setup: "/cfg/setup.json", source: "/cfg/setup.json", dir: "/cfg/book", home: "/home/u" }
+        let setup = load_startup_setup(paths, mut cfg)?
+        assert !cfg.load_error_msg.is_empty() && cfg.load_error_path == "/cfg/setup.json" && cfg.load_error_move
+        assert isocast.proto.strings(isocast.proto.get(isocast.proto.get(isocast.proto.get(setup.raw, "recording"), "program"), "audio")) == ["tone"]
+        let book = Book { dir: "/cfg/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s = Server { local: 1, book, cfg, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(setup) }
+        let info = setup_file_info(s)
+        assert isocast.proto.text(info, "path", "") == "/cfg/setup.json"
+        let le = isocast.proto.get(info, "load_error")
+        assert le.is_object() && !isocast.proto.text(le, "message", "").is_empty()
+        assert le.get_view("issues").is_none()
+        assert onboard_prepare_save(mut s)
+        assert !(std.sys.Fs.exists("/cfg/setup.json") ?? true)
+        assert std.sys.Fs.read_text("/cfg/setup.broken.json")? == "older"
+        assert std.sys.Fs.read_text("/cfg/setup.broken-2.json")? == "{not json"
+        let after = setup_file_info(s)
+        assert after.get_view("load_error").is_none()
+        assert isocast.proto.strings(isocast.proto.get(after, "notes")).len() == 1
+
+        // Invalid UTF-8 (read_text error) is moved aside, and both s.cfg.setup and collection.toml are preserved.
+        std.sys.Fs.make_dir_all("/both/book/collections")?
+        std.sys.Fs.write("/both/setup.json", [0xffu8, 0xfeu8])?
+        std.sys.write_text("/both/book/collections/default.toml", "{bad col")?
+        let cfg2 = Settings { setup: "/both/setup.json", load_error_path: "", load_error_msg: "", load_error_issues: [], load_error_move: false, ..s.cfg.clone() }
+        let p2 = Paths { setup: "/both/setup.json", source: "/both/setup.json", dir: "/both/book", home: "/home/u" }
+        let st2 = load_startup_setup(p2, mut cfg2)?
+        assert cfg2.load_error_move && cfg2.load_error_path == "/both/setup.json"
+        let b2 = Book { dir: "/both/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s2 = Server { local: 1, book: b2, cfg: cfg2, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(st2) }
+        assert !onboard_load_collection(mut s2, "/both/book/collections/default.toml")
+        assert onboard_prepare_save(mut s2)
+        assert (std.sys.Fs.exists("/both/setup.broken.json") ?? false) && !(std.sys.Fs.exists("/both/setup.json") ?? true)
+        assert (std.sys.Fs.exists("/both/book/collections/default.broken.toml") ?? false)
+
+        // Legacy source != setup is never renamed; move_aside=false on a save target refuses the save.
+        std.sys.Fs.make_dir_all("/leg/blood")?
+        std.sys.write_text("/leg/setup.toml", "not = [valid")?
+        let cfg3 = Settings { setup: "/leg/blood/live.json", load_error_path: "", load_error_msg: "", load_error_issues: [], load_error_move: false, ..s.cfg.clone() }
+        let p3 = Paths { setup: "/leg/blood/live.json", source: "/leg/setup.toml", dir: "/leg/blood", home: "/home/u" }
+        let st3 = load_startup_setup(p3, mut cfg3)?
+        assert !cfg3.load_error_move && cfg3.load_error_path == "/leg/setup.toml"
+        let b3 = Book { dir: "/leg/blood", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s3 = Server { local: 1, book: b3, cfg: cfg3, key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(st3) }
+        assert onboard_prepare_save(mut s3)
+        assert std.sys.Fs.read_text("/leg/setup.toml")? == "not = [valid"
+        std.sys.write_text("/leg/blood/live.json", "keep-me")?
+        s3.onboard_x.load_cleared = false
+        s3.onboard_x.load_err = .Some(OnboardLoadError { path: "/leg/blood/live.json", message: "locked", move_aside: false })
+        assert !onboard_prepare_save(mut s3) && !s3.onboard_x.save_error.is_empty()
+        assert std.sys.Fs.read_text("/leg/blood/live.json")? == "keep-me"
+
+        // Valid s.cfg.setup alongside corrupt collection.toml is preserved when starting fresh.
+        std.sys.Fs.make_dir_all("/mix/book/collections")?
+        std.sys.write_text("/mix/setup.json", DEFAULT_SETUP_JSON)?
+        std.sys.write_text("/mix/book/collections/default.toml", "broken")?
+        let cfg4 = Settings { setup: "/mix/setup.json", load_error_path: "", load_error_msg: "", load_error_issues: [], load_error_move: false, ..s.cfg.clone() }
+        let b4 = Book { dir: "/mix/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s4 = Server { local: 1, book: b4, cfg: cfg4.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(default_setup(cfg4)?) }
+        assert !onboard_load_collection(mut s4, "/mix/book/collections/default.toml")
+        assert onboard_prepare_save(mut s4)
+        assert std.sys.Fs.read_text("/mix/setup.broken.json")? == DEFAULT_SETUP_JSON
+        assert std.sys.Fs.read_text("/mix/book/collections/default.broken.toml")? == "broken"
+        assert s4.onboard_x.notes.any { n => n.contains("/mix/setup.json was kept as /mix/setup.broken.json because the active collection") }
+        assert !(s4.onboard_x.notes.any { n => n.contains("/mix/setup.json couldn't be loaded at start") })
+
+        // Restart preflight is opt-in only while outputs are idle.
+        let idle_p = onboard_perm_args(s4, isocast.proto.object([("permission", isocast.proto.string("camera"))]))
+        assert isocast.proto.flag(idle_p, "check_restart", false) && isocast.proto.text(idle_p, "permission", "") == "camera"
+        assert isocast.proto.flag(onboard_perm_args(s4, .Null), "check_restart", false)
+        s4.demand.replaying = true
+        let busy_p = onboard_perm_args(s4, .Null)
+        assert !isocast.proto.flag(busy_p, "check_restart", false)
+    }
+}
+
+test "setup_read parses JSON and TOML, resolves relative paths, expands tilde and blocks restricted callers" {
+    provide { std.sys.MemFs, mediaio.Sim, Host.Disabled } {
+        let cfg = Settings { os: "linux", home: "/home/u", obs_folder: "", ring_transport: "", ring_service: "",
+            service: "", plugins: "", file_keys: true, report_to: "", twitch: "", youtube: "", kick: "",
+            stalled: "", no_picture: false, gpu_fault: "", screen_script: "", socket: "", setup: "/cfg/setup.json",
+            cache: "", meter: "", shader: "", inject: "", hold: "", log: "", require_hw: false }
+        let book = Book { dir: "/cfg/book", log: isocast.history.Journal.new(), lib: isocast.library.Library.new(), roots: isocast.library.Roots.new() }
+        let s = Server { local: 1, book, cfg: cfg.clone(), key: secrets.Secret.new(""), ctl: isocast.control.Controller.new(default_setup(cfg)?) }
+        std.sys.Fs.make_dir_all("/shows")?
+        std.sys.write_text("/shows/demo.toml", "version = 1\nname = \"Demo\"\n[canvas]\nwidth = 1280\nheight = 720\nfps = 30\n[recording]\nfolder = \"~/Videos/Demo\"\n[recording.program]\nenabled = true\naudio = [\"tone\"]\n[recording.program.encoder]\ncodec = \"h264\"\n[[sources]]\nid = \"logo\"\nkind = \"image\"\npath = \"art/logo.png\"\n[[sources]]\nid = \"tone\"\nkind = \"tone\"\n[[scenes]]\nid = \"main\"\n[[scenes.items]]\nsource = \"logo\"\n")?
+        let p = isocast.proto.object([("path", isocast.proto.string("/shows/demo.toml"))])
+        let person = isocast.proto.Caller.LocalPerson { by: "app" }
+        let res = onboard_setup_read(s, person, p)?
+        let got = isocast.proto.get(res, "setup")
+        assert isocast.proto.text(isocast.proto.get(got, "recording"), "folder", "") == "/home/u/Videos/Demo"
+        let srcs = isocast.proto.items(isocast.proto.get(got, "sources"))
+        assert isocast.proto.text(srcs[0], "path", "") == "/shows/art/logo.png"
+        assert isocast.proto.items(isocast.proto.get(res, "problems")).is_empty()
+        for caller in [isocast.proto.Caller.LocalMcp { client: "c" },
+                       isocast.proto.Caller.RemotePeer { id: "r", name: "p", can_apply: true },
+                       isocast.proto.Caller.ObsWebsocket { id: "w" },
+                       isocast.proto.Caller.Plugin { id: "x", scopes: ["setup_read", "openh264_install"] }] {
+            assert isocast.proto.authorize(caller, "setup_read", p).is_err()
+            assert isocast.proto.authorize(caller, "openh264_install", .Null).is_err()
+            assert (try onboard_setup_read(s, caller, p)) is .Err(e) && e.code == isocast.proto.NOT_PERMITTED
+        }
+        assert (try onboard_setup_read(s, person, isocast.proto.object([("path", isocast.proto.string("/shows/demo.txt"))]))).is_err()
+    }
+}

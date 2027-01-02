@@ -1,0 +1,566 @@
+/// Canvas context menus, monitor tab-bar tools, StageX sheet, palette commands and snapshots.
+namespace isocast_ui
+
+priv const STAGE_MENU_W: f32 = 232.0
+
+priv const STAGE_TRANSFORMS: [(str, str); 11] = [
+    ("fit_screen", "Fit to screen"),
+    ("stretch_screen", "Stretch to screen"),
+    ("center_screen", "Center to screen"),
+    ("center_horizontal", "Center horizontally"),
+    ("center_vertical", "Center vertically"),
+    ("rotate_cw", "Rotate 90\u{00b0} clockwise"),
+    ("rotate_ccw", "Rotate 90\u{00b0} counterclockwise"),
+    ("rotate_180", "Rotate 180\u{00b0}"),
+    ("flip_horizontal", "Flip horizontal"),
+    ("flip_vertical", "Flip vertical"),
+    ("transform_reset", "Reset transform"),
+]
+
+priv fn stage_choice(label: str, value: str, on: bool) -> Choice {
+    Choice { label: label.clone(), value: js(value), on }
+}
+
+priv fn stage_sub(label: str, value: str, on: bool) -> Choice {
+    Choice { label: label.clone(), value: js(value), on, sub: true }
+}
+
+priv fn stage_open_menu(mut m: Model, mut out: Vec<Cmd>, page: str, x: f32, y: f32, w: f32) {
+    m.stagex.menu_x = x
+    m.stagex.menu_y = y
+    let to = "stagex:menu:$page"
+    // Re-opening a context menu at a new spot should move it there, not toggle it shut.
+    if m.pick is .Some(k) && k.to == to && (k.x - x).abs() + (k.y - y).abs() > 2.0 { m.pick = .None }
+    form_update(mut m, mut out, .Open { to, x, y, w: std.num.max(w, STAGE_MENU_W) })
+}
+
+priv fn stage_canvas_records(raw: std.json.Value, cid: str) -> bool {
+    isocast.proto.flag(isocast.proto.get(stage_canvas_json(raw, cid), "recording"), "enabled", false)
+}
+
+priv fn stage_stream_active_in(list: [std.json.Value]) -> bool {
+    list.any { s => isocast.proto.text(s, "state", "") is "starting" | "connecting" | "live" | "reconnecting" | "stopping" }
+}
+
+priv fn stage_canvas_streaming(m: Model, cid: str) -> bool {
+    for c in rows_of(m.status_raw, "canvases") {
+        if isocast.proto.text(c, "id", "") == cid && stage_stream_active_in(rows_of(c, "streams")) { return true }
+    }
+    if cid == "vertical" && stage_stream_active_in(rows_of(m.status_raw, "vertical_streams")) { return true }
+    false
+}
+
+priv fn stage_item_menu(m: Model) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let path = stage_sel(m)
+    let items = stage_scene_items(m.raw, m.edited(), stage_edit_canvas(m))
+    let chain = stage_item_chain(items, path)
+    if chain.is_empty() { return out }
+    let it = chain[chain.len() - 1].clone()
+    let src = isocast.proto.text(it, "source", "")
+    let locked = chain.any { x => isocast.proto.flag(x, "locked", false) }
+    if !src.is_empty() && look_up(m.raw, "sources@$src").is_object() {
+        out.push(stage_choice("Source properties\u{2026}", "properties", false))
+    }
+    out.push(stage_choice("Visible", "tf:visible", isocast.proto.flag(it, "visible", true)))
+    out.push(stage_choice("Lock source", "tf:locked", isocast.proto.flag(it, "locked", false)))
+    let masks = stage_mask_choices(m, path)
+    if masks.len() == 1 {
+        let (label, key, on) = masks[0]
+        out.push(stage_choice(label, if on { "mask-leave" } else { "mask:$key" }, on))
+    } else if masks.len() > 1 {
+        out.push(stage_sub("Edit mask", "open:masks", masks.any { x => x.2 }))
+    }
+    let (cw, ch) = stage_canvas_size(m)
+    let (pw, ph) = stage_parent_size(chain, cw, ch)
+    if !locked && !m.stagex.locked {
+        out.push(stage_choice("Edit transform\u{2026}", "tf:transform_edit", false))
+        if stage_item_rect(it, pw, ph).is_some() {
+            out.push(stage_sub("Transform", "open:transform", false))
+        }
+        if stage_item_place(m, path) is .Some((_, count)) && count > 1 {
+            out.push(stage_sub("Order", "open:order", false))
+        }
+    }
+    out.push(stage_choice("Copy", "copy", false))
+    if !m.stagex.locked {
+        if m.stagex.clip.is_some() {
+            out.push(stage_choice("Paste reference", "paste-ref", false))
+            out.push(stage_choice("Paste duplicate", "paste-dup", false))
+        }
+        out.push(stage_choice("Duplicate", "duplicate", false))
+    }
+    out.push(stage_sub("Preview", "open:view", false))
+    out.push(Choice { label: "Remove source\u{2026}", value: js("remove"), grave: true })
+    out
+}
+
+priv fn stage_transform_menu(m: Model) -> Vec<Choice> {
+    let out: Vec<Choice> = [stage_choice("\u{2190} Back", "open:item", false)]
+    let path = stage_sel(m)
+    let items = stage_scene_items(m.raw, m.edited(), stage_edit_canvas(m))
+    let chain = stage_item_chain(items, path)
+    if chain.is_empty() || m.stagex.locked || (chain.any { x => isocast.proto.flag(x, "locked", false) }) { return out }
+    let (cw, ch) = stage_canvas_size(m)
+    let (pw, ph) = stage_parent_size(chain, cw, ch)
+    if stage_item_rect(chain[chain.len() - 1], pw, ph).is_some() {
+        for (act, label) in STAGE_TRANSFORMS { out.push(stage_choice(label, "tf:$act", false)) }
+    }
+    out
+}
+
+priv fn stage_order_menu(m: Model) -> Vec<Choice> {
+    let out: Vec<Choice> = [stage_choice("\u{2190} Back", "open:item", false)]
+    let path = stage_sel(m)
+    if m.stagex.locked { return out }
+    if stage_item_place(m, path) is .Some((at, count)) && count > 1 {
+        if at + 1 < count {
+            out.push(stage_choice("Move to front", "order:front", false))
+            out.push(stage_choice("Move forward", "order:forward", false))
+        }
+        if at > 0 {
+            out.push(stage_choice("Move backward", "order:backward", false))
+            out.push(stage_choice("Move to back", "order:back", false))
+        }
+    }
+    out
+}
+
+priv fn stage_masks_menu(m: Model) -> Vec<Choice> {
+    let out: Vec<Choice> = [stage_choice("\u{2190} Back", "open:item", false)]
+    for (label, key, on) in stage_mask_choices(m, stage_sel(m)) {
+        out.push(stage_choice(label, if on { "mask-leave" } else { "mask:$key" }, on))
+    }
+    out
+}
+
+priv fn stage_extra_menu(m: Model) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    let chosen = stage_extra_choice(m)
+    if chosen.is_empty() {
+        out.push(stage_choice("Canvas settings\u{2026}", "settings", false))
+        return out
+    }
+    let all = stage_extra_canvases(m.raw)
+    let editing = !stage_is_main(m)
+    let name = stage_canvas_label(m.raw, chosen)
+    if all.len() > 1 {
+        for id in all { out.push(stage_choice("Canvas: ${stage_canvas_label(m.raw, id)}", "choose:$id", id == chosen)) }
+    }
+    out.push(stage_choice("Show canvas monitor", "show-monitor", m.tree().shows(.Vertical) && !editing))
+    out.push(stage_choice("Edit main canvas", "edit:main", !editing))
+    out.push(stage_choice("Edit $name canvas", "edit:$chosen", stage_edit_canvas(m) == chosen))
+    if stage_has_arrangement(m.raw, m.edited(), chosen) {
+        out.push(stage_choice("Use main layout for this scene", "reset:$chosen", false))
+    }
+    out.push(stage_choice("Record $name canvas", "record:$chosen", stage_canvas_records(m.raw, chosen)))
+    let active = stage_canvas_streaming(m, chosen)
+    let configured = isocast.proto.get(stage_canvas_json(m.raw, chosen), "stream").is_object()
+    let verb = if active { "Stop" } else if configured { "Start" } else { "Set up" }
+    out.push(stage_choice("$verb $name stream", "stream:$chosen", false))
+    out.push(stage_choice("Projectors and multiview\u{2026}", "projectors", false))
+    out.push(stage_choice("Canvas settings\u{2026}", "settings", false))
+    out
+}
+
+priv fn stage_menu_choices(m: Model, page: str) -> Vec<Choice> {
+    match page {
+        "extra" => return stage_extra_menu(m)
+        "item" => return stage_item_menu(m)
+        "transform" => return stage_transform_menu(m)
+        "order" => return stage_order_menu(m)
+        "masks" => return stage_masks_menu(m)
+        _ => {}
+    }
+    let out: Vec<Choice> = []
+    if page == "view" {
+        out.push(stage_choice("Studio Mode", "studio", m.studio))
+        if !stage_extra_canvases(m.raw).is_empty() {
+            out.push(stage_sub("Canvases", "open:extra", false))
+        }
+    }
+    out.push(stage_choice("Scale to window", "fit", !m.stagex.actual))
+    out.push(stage_choice("Canvas (100%)", "actual", m.stagex.actual))
+    if page != "scale" {
+        out.push(stage_choice("Lock preview", "lock", m.stagex.locked))
+        out.push(stage_choice("Snap to edges and center", "snap", m.prefs.snapping))
+        if m.stagex.clip.is_some() && !m.stagex.locked {
+            out.push(stage_choice("Paste reference", "paste-ref", false))
+            out.push(stage_choice("Paste duplicate", "paste-dup", false))
+        }
+        out.push(stage_choice("Add source\u{2026}", "add", false))
+        out.push(stage_choice("Projectors and multiview\u{2026}", "projectors", false))
+    }
+    out
+}
+
+priv fn stage_menu_put(mut m: Model, mut out: Vec<Cmd>, _page: str, value: std.json.Value) {
+    let act = plain(value)
+    let path = stage_sel(m)
+    if (try act.strip_prefix("tf:")) is .Ok(tf) {
+        let _ = stage_item_transform(mut m, mut out, path, tf)
+        return
+    }
+    if (try act.strip_prefix("mask:")) is .Ok(key) {
+        stage_edit_mask(mut m, path, key)
+        return
+    }
+    if (try act.strip_prefix("order:")) is .Ok(way) {
+        let to: StageOrder = match way { "front" => .Front, "forward" => .Forward, "backward" => .Backward, _ => .Back }
+        let _ = stage_item_order(mut m, mut out, path, to)
+        return
+    }
+    if (try act.strip_prefix("choose:")) is .Ok(cid) {
+        let editing = !stage_is_main(m)
+        stage_choose_canvas(mut m, mut out, cid, editing)
+        return
+    }
+    if (try act.strip_prefix("edit:")) is .Ok(cid) {
+        stage_choose_canvas(mut m, mut out, cid, cid != "main")
+        return
+    }
+    if (try act.strip_prefix("reset:")) is .Ok(cid) {
+        stage_drop_arrangement(mut m, mut out, m.edited(), cid)
+        return
+    }
+    if (try act.strip_prefix("record:")) is .Ok(cid) {
+        if !(m.rec is .Idle) { m.note = "Stop recording to change this"; return }
+        let on = !stage_canvas_records(m.raw, cid)
+        let p = stage_canvas_settings_patch(m.raw, cid, jo([("recording", jo([("enabled", jn(on))]))]))
+        let name = stage_canvas_label(m.raw, cid)
+        let _ = stage_commit(mut m, mut out, p, if on { "Record $name canvas" } else { "Stop recording $name canvas" }, false, "", true)
+        return
+    }
+    if (try act.strip_prefix("stream:")) is .Ok(cid) {
+        if m.stagex.stream_busy { return }
+        let active = stage_canvas_streaming(m, cid)
+        let configured = isocast.proto.get(stage_canvas_json(m.raw, cid), "stream").is_object()
+        if !active && !configured { editor_update(mut m, mut out, .Page(.Stream)); return }
+        if !(m.mode is .Live) { m.note = "Streaming needs a live engine"; return }
+        if !m.connected { m.note = "The engine is offline"; return }
+        let method = if active { "stream_stop" } else { "stream_start" }
+        m.stagex.stream_id = m.next_id
+        m.stagex.stream_busy = true
+        call(mut m, mut out, method, jo([("canvas", js(cid))]))
+        return
+    }
+    if (try act.strip_prefix("open:")) is .Ok(sub) {
+        let (x, y) = (m.stagex.menu_x, m.stagex.menu_y)
+        stage_open_menu(mut m, mut out, sub, x, y, STAGE_MENU_W)
+        return
+    }
+    match act {
+        "properties" => {
+            let src = isocast.proto.text(stage_item_at(m, path), "source", "")
+            if !src.is_empty() { editor_update(mut m, mut out, .Open(src)) }
+        }
+        "mask-leave" => { let _ = stage_leave_mask(mut m) }
+        "copy" => { let _ = stage_item_copy(mut m, path) }
+        "paste-ref" => { let _ = stage_item_paste(mut m, mut out, "", false) }
+        "paste-dup" => { let _ = stage_item_paste(mut m, mut out, "", true) }
+        "duplicate" => { let _ = stage_item_duplicate(mut m, mut out, path) }
+        "remove" => stage_item_ask_remove(mut m, path)
+        "studio" => {
+            let_go(mut m, mut out, true)
+            let _ = stage_leave_mask(mut m)
+            toggle_studio(mut m)
+            keep_desk(mut m, mut out)
+        }
+        "fit" => stage_update(mut m, mut out, .Actual(false))
+        "actual" => stage_update(mut m, mut out, .Actual(true))
+        "lock" => stage_update(mut m, mut out, .Lock(!m.stagex.locked))
+        "snap" => prefs_put(mut m, mut out, "snapping", if m.prefs.snapping { "false" } else { "true" })
+        "add" => { let kind = m.ed.kind.clone(); open_add(mut m, mut out, kind) }
+        "projectors" => beam_update(mut m, mut out, .Show)
+        "settings" => editor_update(mut m, mut out, .Page(.Video))
+        "show-monitor" => {
+            if !stage_is_main(m) {
+                stage_choose_canvas(mut m, mut out, "main", false)
+                if !m.tree().has(.Vertical) { desk_update(mut m, mut out, .Toggle(.Vertical)); keep_desk(mut m, mut out) }
+            } else {
+                desk_update(mut m, mut out, .Toggle(.Vertical))
+                keep_desk(mut m, mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Monitor tab-bar controls for Preview, Program and Vertical. Returns true when handled.
+priv fn stage_pane_tools(m: Model, mut v: ui.View<Msg>, p: Pal, a: Pane, d: Dock, room: f32) -> bool {
+    let live_ui = m.ready() && !m.offline() && m.raw.is_object()
+    let hang_y = DESK_Y + a.y + TABS + 2.0
+    let hang_x = a.x + a.w - STAGE_MENU_W - 4.0
+    let prefix = if stage_is_main(m) { "" } else { "${stage_canvas_label(m.raw, stage_edit_canvas(m))} \u{00b7} " }
+    let add_w: f32 = if room > 32.0 && !m.desk.locked { 30.0 } else { 8.0 }
+    match d {
+        .Preview => {
+            let ready = !m.preview.is_empty() && m.preview != m.program
+            let has_take = room > 150.0
+            let has_ftb_long = room > 420.0
+            let has_ftb = room > 220.0
+            let ftb_w: f32 = if has_ftb_long { 92.0 } else if has_ftb { 48.0 } else { 0.0 }
+            let has_change = room > 330.0
+            let has_scale = live_ui && room > 500.0
+            let has_view = live_ui && room > 260.0
+            let used = add_w + (if has_take { 104.0 } else { 0.0 }) + (if has_ftb { ftb_w + 4.0 } else { 0.0 })
+                + (if has_change { 88.0 } else { 0.0 }) + (if has_scale { 52.0 } else { 0.0 }) + (if has_view { 26.0 } else { 0.0 })
+                + (if m.stagex.locked && live_ui && room > 540.0 { 26.0 } else { 0.0 })
+            let label_room = room - used - 12.0
+            if label_room >= 72.0 && !(m.sheet is .Wizard && m.find_scene(m.preview).is_none()) {
+                let text = "$prefix${m.scene_name(m.preview)}"
+                let tw = std.num.min(v.measure_text(text, body()).ceil() + 2.0, label_room)
+                v.row("scene-box", ui.Box { w: .Fixed { pt: tw }, align: .Center }) { mut v => one_line(mut v, "scene", text, tw, body(), p.dim) }
+                v.spacer("gap", .Fixed { pt: 2.0 }, .Fixed { pt: 1.0 })
+            }
+            if m.stagex.locked && live_ui && room > 540.0 {
+                symbol(mut v, p, "locked", .Lock, p.dim, .StageX(.Lock(false)))
+                v.describe_label("Unlock preview")
+            }
+            if has_scale {
+                button(mut v, p, "scale", if m.stagex.actual { "100%" } else { "Fit" }, .Quiet, .Fixed { pt: 48.0 }, 20.0, true, .StageX(.Menu { page: "scale", x: hang_x, y: hang_y, path: "" }))
+            }
+            if has_change {
+                button(mut v, p, "change", if m.fades { fitting(mut v, m.change_labels(), 68.0, small_strong()) } else { "Cut only" }, .Quiet, .Fixed { pt: 84.0 }, 20.0, true, .Fades(!m.fades))
+            }
+            if has_ftb {
+                button(mut v, p, "ftb", if has_ftb_long { "Fade to black" } else { "Black" }, .Plain, .Fixed { pt: ftb_w }, 20.0, ready, .StageX(.FadeToBlack))
+            }
+            if has_take {
+                button(mut v, p, "cut", "Cut", .Plain, .Fixed { pt: 44.0 }, 20.0, ready, .Cut)
+                button(mut v, p, "take", "Take", .Solid, .Fixed { pt: 52.0 }, 20.0, ready, .Take)
+            }
+            if has_view {
+                symbol(mut v, p, "view", .More, p.dim, .StageX(.Menu { page: "view", x: hang_x, y: hang_y, path: "" }))
+                v.describe_label("Preview view")
+            }
+            true
+        }
+        .Program => {
+            let has_scale = live_ui && !m.studio && room > 260.0
+            let has_view_word = live_ui && room > 320.0
+            let has_view = live_ui && room > 88.0
+            let has_lock = live_ui && !m.studio && m.stagex.locked && room > 180.0
+            let view_w: f32 = if has_view_word { 44.0 } else if has_view { 22.0 } else { 0.0 }
+            let used = add_w + (if has_scale { 52.0 } else { 0.0 }) + (if has_view { view_w + 4.0 } else { 0.0 }) + (if has_lock { 26.0 } else { 0.0 })
+            let label_room = room - used - 12.0
+            if room > 150.0 && !m.scenes.is_empty() && label_room >= 56.0 && !(m.sheet is .Wizard && m.find_scene(m.program).is_none()) {
+                let (text, tone) = match m.cover {
+                    .PendingOn => ("Not covered yet", p.dim)
+                    .Unknown => ("Cover not confirmed", p.amber_ink)
+                    _ => ("$prefix${m.scene_name(m.program)}", p.dim)
+                }
+                let tw = std.num.min(v.measure_text(text, body()).ceil() + 2.0, label_room)
+                v.row("scene-box", ui.Box { w: .Fixed { pt: tw }, align: .Center }) { mut v => one_line(mut v, "scene", text, tw, body(), tone) }
+                v.spacer("gap", .Fixed { pt: 2.0 }, .Fixed { pt: 1.0 })
+            }
+            if has_lock {
+                symbol(mut v, p, "locked", .Lock, p.dim, .StageX(.Lock(false)))
+                v.describe_label("Unlock preview")
+            }
+            if has_scale {
+                button(mut v, p, "scale", if m.stagex.actual { "100%" } else { "Fit" }, .Quiet, .Fixed { pt: 48.0 }, 20.0, true, .StageX(.Menu { page: "scale", x: hang_x, y: hang_y, path: "" }))
+            }
+            if has_view_word {
+                button(mut v, p, "view", "View", .Quiet, .Fixed { pt: 44.0 }, 20.0, true, .StageX(.Menu { page: "view", x: hang_x, y: hang_y, path: "" }))
+            } else if has_view {
+                symbol(mut v, p, "view", .More, p.dim, .StageX(.Menu { page: "view", x: hang_x, y: hang_y, path: "" }))
+                v.describe_label("View")
+            }
+            true
+        }
+        .Vertical => {
+            if live_ui && room > 64.0 {
+                let chosen = stage_extra_choice(m)
+                if !chosen.is_empty() && room > 170.0 {
+                    let label = stage_canvas_label(m.raw, chosen)
+                    let bw = std.num.min(std.num.max(v.measure_text(label, small_strong()).ceil() + 18.0, 56.0), room - add_w - 8.0)
+                    let shown = fitting(mut v, [label, "Canvas"], bw - 14.0, small_strong())
+                    button(mut v, p, "canvases", shown, .Quiet, .Fixed { pt: bw }, 20.0, true, .StageX(.Menu { page: "extra", x: hang_x, y: hang_y, path: "" }))
+                } else {
+                    symbol(mut v, p, "canvases", .More, p.dim, .StageX(.Menu { page: "extra", x: hang_x, y: hang_y, path: "" }))
+                    v.describe_label("Canvases")
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// The `Sheet.StageX` dialog: remove confirmation, or transform editor for non-source items.
+priv fn stage_sheet(m: Model, mut v: ui.View<Msg>, p: Pal) {
+    match m.stagex.sheet {
+        .Remove { scene, canvas, path, expected } => {
+            let items = stage_scene_items(m.raw, scene, canvas)
+            let chain = stage_item_chain(items, path)
+            let it = if chain.is_empty() { std.json.Value.Null } else { chain[chain.len() - 1].clone() }
+            let want = isocast.proto.parse_json(expected) ?? std.json.Value.Null
+            let same = it.is_object() && m.edited() == scene && stage_edit_canvas(m) == canvas && stage_same_json(it, want)
+            let name = if want.is_object() { stage_item_label(m, want) } else { "item" }
+            let about = if !same { "This item changed or was removed." }
+                else if !stage_last_source(m, it).is_empty() { "This is its last use. The source and its recording routes will also be removed." }
+                else if !rows_of(it, "children").is_empty() { "This also removes the items inside it from this scene." }
+                else { "Remove this item from the scene?" }
+            tray(mut v, p, 400.0, .Hug) { mut v =>
+                sheet_head(mut v, p, "Remove $name?")
+                v.col("body", ui.Box { gap: PAD, pad: ui.Insets { left: 16.0, right: 16.0, top: 4.0, bottom: 16.0 } }) { mut v =>
+                    fill_text(mut v, "about", about, body(), p.dim)
+                    v.row("acts", ui.Box { align: .Center, gap: GAP }) { mut v =>
+                        v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
+                        button(mut v, p, "cancel", "Cancel", .Plain, .Hug, 26.0, true, .Close)
+                        button(mut v, p, "remove", "Remove", .Danger, .Hug, 26.0, same, .StageX(.ConfirmRemove))
+                    }
+                }
+            }
+        }
+        .Transform(path) => {
+            let it = stage_item_at(m, path)
+            let title = if it.is_object() { "Transform: ${stage_item_label(m, it)}" } else { "Transform" }
+            let max_h = std.num.max(std.num.min(v.vp().h - CHROME - 48.0, 680.0), 240.0)
+            tray(mut v, p, 330.0, .Fixed { pt: max_h }) { mut v =>
+                sheet_head(mut v, p, title)
+                hairline(mut v, "line", p.line)
+                v.scroll("rows", ui.Box { h: .Fill, pad: ui.Insets { left: 16.0, right: 16.0, top: 4.0, bottom: PAD } }) { mut v =>
+                    if it.is_object() { stage_transform_path_rows(m, mut v, p, path) }
+                    else { fill_text(mut v, "gone", "Select an item to edit its transform.", body(), p.dim) }
+                }
+                hairline(mut v, "foot-line", p.line)
+                v.row("foot", ui.Box { h: .Fixed { pt: 44.0 }, align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                    v.spacer("fill", .Fill, .Fixed { pt: 1.0 })
+                    button(mut v, p, "done", "Done", .Solid, .Fixed { pt: 64.0 }, 26.0, true, .Close)
+                }
+            }
+        }
+        .None => tray(mut v, p, 320.0, .Hug) { mut v => sheet_head(mut v, p, "Canvas") }
+    }
+}
+
+/// Command-palette entries for canvas tools, masks, extra canvases, presets and Fade to Black.
+priv fn stage_commands(m: Model, mut all: Vec<Command>) {
+    if m.studio && !m.preview.is_empty() && m.preview != m.program {
+        let name = m.scene_name(m.preview)
+        all.push(cmd("Fade to black, then $name", .Blend, "", .StageX(.FadeToBlack)))
+        all.push(cmd("Fade to $name", .Blend, "", .StageX(.QuickFade)))
+    }
+    let cur_preset = stage_selected_preset(m)
+    for (name, _) in stage_presets(m) {
+        if name != cur_preset {
+            all.push(Command { kind: "Preset", ..cmd("Transition: $name", .Blend, "", .StageX(.Preset(name.clone()))) })
+        }
+    }
+    all.push(cmd(if m.stagex.actual { "Scale preview to window" } else { "Preview at canvas size (100%)" }, .Expand, "", .StageX(.Actual(!m.stagex.actual))))
+    all.push(cmd(if m.stagex.locked { "Unlock preview" } else { "Lock preview" }, if m.stagex.locked { .Unlock } else { .Lock }, "", .StageX(.Lock(!m.stagex.locked))))
+    let extras = stage_extra_canvases(m.raw)
+    if !extras.is_empty() {
+        if !stage_is_main(m) { all.push(cmd("Edit main canvas", .Frame, "", .StageX(.Canvas { id: "main", edit: false }))) }
+        for cid in extras {
+            if stage_edit_canvas(m) != cid {
+                all.push(cmd("Edit ${stage_canvas_label(m.raw, cid)} canvas", .Frame, "", .StageX(.Canvas { id: cid.clone(), edit: true })))
+            }
+        }
+    }
+    let sel = stage_sel(m)
+    if !sel.is_empty() {
+        for (label, key, on) in stage_mask_choices(m, sel) {
+            all.push(cmd(if on { "Done editing mask" } else { label.clone() }, .Frame, "", if on { .StageX(.LeaveMask) } else { .StageX(.EditMask { path: sel.clone(), key: key.clone() }) }))
+        }
+    }
+}
+
+/// Snapshot scenarios for the canvas, mask, transform and transition additions.
+priv fn stage_screen_base() -> Model {
+    let m = demo()
+    let raw = isocast.proto.setup_patch(m.raw, jo([
+        ("canvas", jo([("width", jn(1920u64)), ("height", jn(1080u64))])),
+        ("vertical", jo([("width", jn(1080u64)), ("height", jn(1920u64)), ("fps", jn(60u64))])),
+        ("sources", ja([jo([("id", js("camera")), ("width", jn(1280u64)), ("height", jn(720u64)),
+            ("filters", ja([jo([("kind", js("shape_mask")), ("shape", js("ellipse")), ("x", jn(0.5f64)), ("y", jn(0.5f64)), ("width", jn(0.65f64)), ("height", jn(0.7f64)), ("rotation", jn(18.0f64))])]))])])),
+        ("scenes", ja([jo([("id", js("live")), ("items", ja([
+            jo([("source", js("camera")), ("rect", rect_of(480.0, 240.0, 960.0, 540.0)), ("fit", js("contain")), ("align", js("top_right")),
+                ("style", jo([("background", js("#1d4ed8")), ("radius", jn(16u64)), ("transform", jo([("scale", jn(1.0f64)), ("rotate", jn(0i64))]))]))]),
+            jo([("source", js("lower")), ("rect", rect_of(80.0, 880.0, 720.0, 120.0))]),
+        ]))])])),
+        ("transition_presets", jo([
+            ("Slow Dip", jo([("kind", js("fade_to_color")), ("color", js("#000000")), ("switch_point", jn(50u64)), ("duration_ms", jn(900u64))])),
+            ("Quick Slide", jo([("kind", js("slide")), ("direction", js("left")), ("duration_ms", jn(250u64))])),
+        ])),
+    ]))
+    apply_show(mut m, raw)
+    let _ = update(mut m, .PickSource("camera"))
+    m.desk.note_ms = 0
+    m
+}
+
+priv fn stage_screens(mut out: Vec<(str, Model)>) {
+    let item_menu = stage_screen_base()
+    let _ = update(mut item_menu, .StageX(.Copy("camera")))
+    let _ = update(mut item_menu, .StageX(.Menu { page: "item", x: 520.0, y: 160.0, path: "camera" }))
+    item_menu.desk.note_ms = 0
+    out.push(("stage-menu-item", move item_menu))
+
+    let view_menu = stage_screen_base()
+    let _ = update(mut view_menu, .StageX(.Menu { page: "view", x: 1044.0, y: 64.0, path: "" }))
+    out.push(("stage-menu-view", move view_menu))
+
+    let extra_menu = stage_screen_base()
+    let _ = update(mut extra_menu, .StageX(.Menu { page: "extra", x: 1044.0, y: 64.0, path: "" }))
+    out.push(("stage-menu-extra", move extra_menu))
+
+    let mask = stage_screen_base()
+    let _ = update(mut mask, .StageX(.EditMask { path: "camera", key: "shape_mask" }))
+    out.push(("stage-mask-edit", move mask))
+
+    let actual = stage_screen_base()
+    let _ = update(mut actual, .StageX(.Actual(true)))
+    let _ = update(mut actual, .StageX(.Pan { ix: 0, dx: 360.0, dy: 140.0, w: 960.0, h: 540.0 }))
+    out.push(("stage-actual", move actual))
+
+    let locked = stage_screen_base()
+    let _ = update(mut locked, .StageX(.Lock(true)))
+    out.push(("stage-locked", move locked))
+
+    let extra = stage_screen_base()
+    let _ = update(mut extra, .StageX(.Canvas { id: "vertical", edit: true }))
+    stage_select(mut extra, "camera")
+    out.push(("stage-extra-edit", move extra))
+
+    let tf = stage_screen_base()
+    let _ = update(mut tf, .Ed(.Open("camera")))
+    out.push(("stage-transform", tf.clone()))
+    tf.desk.daylight = true
+    out.push(("stage-transform-daylight", move tf))
+
+    let nested = stage_screen_base()
+    let nraw = isocast.proto.setup_patch(nested.raw, jo([("scenes", ja([jo([("id", js("live")), ("items", ja([
+        jo([("source", js("display"))]),
+        jo([("id", js("backdrop-card")), ("rect", rect_of(160.0, 120.0, 800.0, 450.0)),
+            ("style", jo([("background", js("#1d4ed8")), ("radius", jn(16u64)),
+                ("border", jo([("width", jn(4u64)), ("color", js("#eeeae2"))])),
+                ("shadow", jo([("x", jn(0u64)), ("y", jn(8u64)), ("blur", jn(24u64)), ("color", js("#00000099"))]))]))]),
+    ]))])]))]))
+    apply_show(mut nested, nraw)
+    let _ = update(mut nested, .StageX(.Transform { path: "backdrop-card", action: "transform_edit" }))
+    out.push(("stage-transform-sheet", move nested))
+
+    let presets = stage_screen_base()
+    let _ = update(mut presets, .Ed(.Open(CHANGE)))
+    let _ = update(mut presets, .StageX(.Preset("Slow Dip")))
+    let _ = update(mut presets, .Form(.Open { to: "change:preset", x: 1056.0, y: 100.0, w: 160.0 }))
+    presets.desk.note_ms = 0
+    out.push(("stage-presets", move presets))
+
+    let studio = stage_screen_base()
+    let _ = update(mut studio, .Studio)
+    studio.preview = "brb"
+    list_sources(mut studio)
+    out.push(("stage-studio-ftb", move studio))
+
+    let tf_menu = stage_screen_base()
+    let _ = update(mut tf_menu, .StageX(.Menu { page: "transform", x: 520.0, y: 160.0, path: "camera" }))
+    out.push(("stage-menu-transform", move tf_menu))
+
+    let rm = stage_screen_base()
+    let _ = update(mut rm, .StageX(.AskRemove("camera")))
+    out.push(("stage-remove", move rm))
+}

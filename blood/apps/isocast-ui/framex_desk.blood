@@ -1,0 +1,465 @@
+/// Non-blocking Linux file-dialog and external-link dispatch, strict `file://`
+/// URI decoding, and `http`/`https` URL validation. Used only when `ui.desktop`
+/// returns `.Unsupported` (Linux); macOS and Windows stay on `ui.desktop`.
+namespace isocast_ui
+
+pub const FRAME_PICK_OPEN_ONE: u32 = 1u32
+pub const FRAME_PICK_OPEN_MULTI: u32 = 2u32
+pub const FRAME_PICK_FOLDER: u32 = 3u32
+
+pub const FRAME_PICK_BUSY: u64 = std.u64.MAX
+pub const FRAME_PICK_MAX_BYTES: u64 = 1048576u64
+priv const FRAME_PICK_MAX_ITEMS: u64 = 4096u64
+priv const FRAME_PATH_MAX: u64 = 4096u64
+priv const FRAME_URL_MAX: u64 = 65536u64
+
+/// An in-flight non-blocking file dialog started from `grant()`.
+pub struct FramePick {
+    pub id: u64
+    pub to: str
+    pub kind: u32
+    pub ed_kind: str = ""
+    pub ed_want: str = ""
+    pub vfx_kind: str = ""
+    pub vfx_len: u64 = 0
+    pub scene: str = ""
+}
+
+/// An in-flight non-blocking external-link open request and the account that asked.
+pub struct FrameBrowse {
+    pub id: u64
+    pub site: str = ""
+}
+
+/// Parsed wake line from `native/desk_portal_linux.c`.
+@derive(Eq, Show)
+pub enum FrameDeskEvent {
+    Pick { id: u64, tag: str, len: u64 },
+    Browse { id: u64, tag: str },
+}
+
+/// Strict `http://` and `https://` URL validator (rejects `mailto:`, `file:`,
+/// `javascript:`, controls, whitespace, backslashes, and missing hosts).
+pub fn frame_valid_http_url(url: str) -> bool {
+    if url.is_empty() || url.len() > FRAME_URL_MAX { return false }
+    let parsed = std.url.parse_view(url) ?? return false
+    let is_http = std.text.eq_ignore_ascii_case(parsed.scheme, "https")
+        || std.text.eq_ignore_ascii_case(parsed.scheme, "http")
+    if !is_http { return false }
+    let slen = parsed.scheme.len()
+    if url.len() < slen + 3u64
+        || url.byte(slen) != 58u8
+        || url.byte(slen + 1u64) != 47u8
+        || url.byte(slen + 2u64) != 47u8 {
+        return false
+    }
+    if parsed.host.is_empty() { return false }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 92u8 { return false }
+        if b == 0xc2u8 && i + 1u64 < url.len() && url.byte(i + 1u64) >= 0x80u8 && url.byte(i + 1u64) <= 0x9fu8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn frame_hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { .Some(b - 48u8) }
+    else if b >= 97u8 && b <= 102u8 { .Some(b - 97u8 + 10u8) }
+    else if b >= 65u8 && b <= 70u8 { .Some(b - 65u8 + 10u8) }
+    else { .None }
+}
+
+priv fn frame_has_dotdot(path: str) -> bool {
+    let n = path.len()
+    let start = 0u64
+    for i in 0..(n + 1u64) {
+        if i == n || path.byte(i) == 47u8 {
+            if i - start == 2u64 && path.byte(start) == 46u8 && path.byte(start + 1u64) == 46u8 {
+                return true
+            }
+            start = i + 1u64
+        }
+    }
+    false
+}
+
+/// Validates a raw local POSIX path returned by a CLI fallback picker.
+pub fn frame_valid_local_path(path: str) -> bool {
+    if path.is_empty() || path.len() >= FRAME_PATH_MAX { return false }
+    if path.byte(0) != 47u8 { return false }
+    for i in 0..path.len() {
+        if path.byte(i) == 0u8 { return false }
+    }
+    !frame_has_dotdot(path)
+}
+
+/// Safely decodes a local `file://` URI (empty host or `localhost` only) into
+/// an absolute UTF-8 POSIX path. Rejects remote hosts, missing authority,
+/// unencoded `?`/`#`, whitespace/controls, malformed `%` escapes, `%00`, `%2F`,
+/// `..` segments, overlong paths, and invalid UTF-8. Keeps `+` literal.
+priv fn frame_ascii_eq_at(s: str, off: u64, end: u64, lower: str) -> bool {
+    if end - off != lower.len() { return false }
+    for i in 0..lower.len() {
+        let b = s.byte(off + i)
+        let lo = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lo != lower.byte(i) { return false }
+    }
+    true
+}
+
+pub fn frame_decode_file_uri(uri: str) -> Option<str> {
+    let n = uri.len()
+    if n < 8u64 { return .None }
+    if !frame_ascii_eq_at(uri, 0u64, 7u64, "file://") { return .None }
+    let slash = 7u64
+    while slash < n && uri.byte(slash) != 47u8 { slash += 1u64 }
+    if slash >= n { return .None }
+    if slash > 7u64 && !frame_ascii_eq_at(uri, 7u64, slash, "localhost") {
+        return .None
+    }
+    let out: Vec<u8> = []
+    let i = slash
+    while i < n {
+        let b = uri.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 63u8 || b == 35u8 { return .None }
+        if b == 37u8 {
+            if i + 2u64 >= n { return .None }
+            let hi = frame_hex_nibble(uri.byte(i + 1u64)) ?? return .None
+            let lo = frame_hex_nibble(uri.byte(i + 2u64)) ?? return .None
+            let dec = (hi << 4) | lo
+            // Reject embedded NUL and percent-encoded '/' (no POSIX filename contains '/').
+            if dec == 0u8 || dec == 47u8 { return .None }
+            out.push(dec)
+            i += 3u64
+        } else {
+            out.push(b)
+            i += 1u64
+        }
+        if out.len() >= FRAME_PATH_MAX { return .None }
+    }
+    let path = std.text.from_utf8_slice(out.view_of()) ?? return .None
+    if !frame_valid_local_path(path) { return .None }
+    .Some(path)
+}
+
+/// Decodes a NUL-separated payload of portal `file://` URIs (`is_uri == true`)
+/// or fallback CLI paths (`is_uri == false`). Returns `.None` if any entry is
+/// invalid or non-local so a malformed/remote result is never silently substituted.
+priv fn frame_decode_pick_payload(buf: [u8], is_uri: bool, multi: bool) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let start = 0u64
+    let n = buf.len
+    for i in 0..(n + 1u64) {
+        if i == n || buf[i] == 0u8 {
+            if i > start {
+                if out.len() >= FRAME_PICK_MAX_ITEMS { return .None }
+                let item = std.text.from_utf8_slice(buf[start..i]) ?? return .None
+                let path = if is_uri {
+                    frame_decode_file_uri(item) ?? return .None
+                } else {
+                    if !frame_valid_local_path(item) { return .None }
+                    item
+                }
+                out.push(path)
+                if !multi { break }
+            }
+            start = i + 1u64
+        }
+    }
+    .Some(out)
+}
+
+/// Joins bare extension filters with `\n` for `ish_linux_pick_start`.
+pub fn frame_encode_exts(exts: [str]) -> str {
+    let out = ""
+    for i in 0..exts.len {
+        let e = exts[i]
+        if e.is_empty() { continue }
+        if !out.is_empty() { out.push("\n") }
+        out.push(e)
+    }
+    out
+}
+
+/// Parses a `pick <id> <tag> <len>` or `browse <id> <tag>` desktop wake line.
+pub fn frame_parse_desk_event(line: str) -> Option<FrameDeskEvent> {
+    if line.starts_with("pick ") {
+        let parts = line.split(" ")
+        if parts.len() != 4 { return .None }
+        let id = std.num.parse_u64(parts[1]) ?? return .None
+        let len = std.num.parse_u64(parts[3]) ?? return .None
+        if id == 0u64 { return .None }
+        return .Some(.Pick { id, tag: parts[2].clone(), len })
+    }
+    if line.starts_with("browse ") {
+        let parts = line.split(" ")
+        if parts.len() != 3 { return .None }
+        let id = std.num.parse_u64(parts[1]) ?? return .None
+        if id == 0u64 { return .None }
+        return .Some(.Browse { id, tag: parts[2].clone() })
+    }
+    .None
+}
+
+priv fn frame_vfx_sig(m: Model, to: str) -> (str, u64) {
+    let .Ok(rest) = try std.text.strip_prefix(to, "vfx:") else { return ("", 0u64) }
+    let parts = rest.split("/")
+    if parts.len() < 2 { return ("", 0u64) }
+    let i = std.num.parse_u64(parts[1]) ?? return ("", 0u64)
+    let rows = effects_of(m, parts[0])
+    if i >= rows.len() { return ("", rows.len()) }
+    (isocast.proto.text(rows[i], "kind", ""), rows.len())
+}
+
+priv fn frame_source_exists(m: Model, id: str) -> bool {
+    !id.is_empty() && look_up(m.raw, "sources@$id").is_object()
+}
+
+/// True while the surface/target that asked for `req` is still valid to receive its result.
+pub fn frame_pick_target_alive(m: Model, req: FramePick) -> bool {
+    if req.to == "add:text" { return m.sheet is .AddSource && m.ed.kind == req.ed_kind }
+    if req.to.starts_with("set:") || req.to.starts_with("diagx:") { return m.sheet is .Settings }
+    if req.to.starts_with("wiz:") || req.to.starts_with("guidex:") { return m.sheet is .Wizard }
+    if req.to == "deckx:import-file" { return m.sheet is .DeckX && m.deckx.page is .Import }
+    if req.to == "deckx:save-folder" { return m.sheet is .DeckX && m.deckx.page is .SaveFile }
+    if req.to == "deckx:open-file" { return m.sheet is .DeckX && m.deckx.page is .OpenFile }
+    if req.to.starts_with("deckx:") { return m.sheet is .DeckX }
+    if (try std.text.strip_prefix(req.to, "propsx:txt-file/")) is .Ok(id) { return frame_source_exists(m, id) }
+    if (try std.text.strip_prefix(req.to, "propsx:itxt-file/")) is .Ok(path) {
+        return (req.scene.is_empty() || m.edited() == req.scene) && props_item_at(m.raw, m.edited(), path).is_some()
+    }
+    if (try std.text.strip_prefix(req.to, "propsx:iimg/")) is .Ok(rest) {
+        let parts = rest.split("|")
+        return !parts.is_empty() && (req.scene.is_empty() || m.edited() == req.scene) && props_item_at(m.raw, m.edited(), parts[0]).is_some()
+    }
+    if req.to == "want:" { return !req.ed_want.is_empty() && m.ed.want == req.ed_want }
+    if (try std.text.strip_prefix(req.to, "slides:")) is .Ok(rest) {
+        let parts = rest.split("/")
+        return !parts.is_empty() && frame_source_exists(m, parts[0])
+    }
+    if (try std.text.strip_prefix(req.to, "file:")) is .Ok(rest) {
+        let parts = rest.split("/")
+        if parts.is_empty() || !frame_source_exists(m, parts[0]) { return false }
+        if parts.len() == 3 && parts[1] == "set" {
+            let ix = std.num.parse_u64(parts[2]) ?? return false
+            return ix < isocast.proto.strings(look_up(m.raw, "sources@${parts[0]}/files")).len()
+        }
+        return true
+    }
+    if (try std.text.strip_prefix(req.to, "page:")) is .Ok(id) { return frame_source_exists(m, id) }
+    if (try std.text.strip_prefix(req.to, "edit:sources@")) is .Ok(rest) {
+        let parts = rest.split("/")
+        return !parts.is_empty() && frame_source_exists(m, parts[0])
+    }
+    if (try std.text.strip_prefix(req.to, "vfx:")) is .Ok(rest) {
+        let parts = rest.split("/")
+        if parts.is_empty() || !frame_source_exists(m, parts[0]) { return false }
+        let (k, n) = frame_vfx_sig(m, req.to)
+        return !req.vfx_kind.is_empty() && k == req.vfx_kind && n == req.vfx_len
+    }
+    true
+}
+
+/// Starts a non-blocking Linux file dialog when `ui.desktop` returned `.Unsupported`.
+/// Returns `true` when handled (started, or silently ignored because one is already open),
+/// and `false` when unavailable (e.g. non-Linux, `UiDesktop.Noop`, or spawn failure).
+pub fn frame_desk_pick(mut m: Model, to: str, kind: u32, dir: str, exts: [str]) -> bool needs { UiDesktop } {
+    if m.framex.pick.is_some() { return true }
+    let id = UiDesktop.pick_start(kind, dir, frame_encode_exts(exts))
+    if id == 0u64 { return false }
+    if id == FRAME_PICK_BUSY { return true }
+    let (vfx_kind, vfx_len) = frame_vfx_sig(m, to)
+    m.framex.pick = .Some(FramePick {
+        id, to: to.clone(), kind,
+        ed_kind: m.ed.kind.clone(), ed_want: m.ed.want.clone(),
+        vfx_kind, vfx_len, scene: m.edited(),
+    })
+    true
+}
+
+/// Starts a non-blocking Linux `http`/`https` link open when `ui.desktop` returned `.Unsupported`.
+/// A new request supersedes any pending one. Returns `false` when rejected or unavailable.
+pub fn frame_desk_open_url(mut m: Model, url: str) -> bool needs { UiDesktop } {
+    if !frame_valid_http_url(url) { return false }
+    let id = UiDesktop.open_url(url)
+    if id == 0u64 || id == FRAME_PICK_BUSY { return false }
+    let site = if m.account_at < m.accounts.len() && m.accounts[m.account_at].state == "waiting" {
+        site_key(m.accounts[m.account_at].provider)
+    } else { "" }
+    m.framex.browse = .Some(FrameBrowse { id, site })
+    true
+}
+
+/// Applies a completed picker or link-open wake event from `read_desktop`.
+pub fn frame_desk_handle(mut m: Model, mut out: Vec<Cmd>, ev: FrameDeskEvent) needs { UiDesktop } {
+    match ev {
+        .Pick { id, tag, len } => {
+            let is_data = tag == "uris" || tag == "paths"
+            let raw: Vec<u8> = if is_data && len > 0u64 && len <= FRAME_PICK_MAX_BYTES {
+                let buf = Vec.zeroed_u8(len)
+                let got = UiDesktop.pick_take(id, mut buf)
+                if got == len { buf } else { [] }
+            } else {
+                // Discard any stored buffer (e.g. oversized or stale).
+                let empty: Vec<u8> = []
+                if len > 0u64 { let _ = UiDesktop.pick_take(id, mut empty) }
+                []
+            }
+            let .Some(req) = m.framex.pick else { return }
+            if req.id != id { return }
+            let cur = req.clone()
+            m.framex.pick = .None
+            if !frame_pick_target_alive(m, cur) { return }
+            if tag == "cancel" { return }
+            if tag == "none" {
+                frame_choose_error(mut m, cur.to, "File picker isn't available on this system; type the path instead")
+                return
+            }
+            if !is_data || raw.is_empty() {
+                frame_choose_error(mut m, cur.to, "Can't open the file picker; type the path instead")
+                return
+            }
+            let multi = cur.kind == FRAME_PICK_OPEN_MULTI
+            let .Some(paths) = frame_decode_pick_payload(raw.view_of(), tag == "uris", multi) else {
+                frame_choose_error(mut m, cur.to, "Only local files can be chosen")
+                return
+            }
+            if paths.is_empty() { return }
+            let value = frame_choose_value(cur.to, paths)
+            for c in move update(mut m, .Form(.Put { to: cur.to.clone(), value })) { out.push(move c) }
+        }
+        .Browse { id, tag } => {
+            let .Some(req) = m.framex.browse else { return }
+            if req.id != id { return }
+            let site = req.site.clone()
+            m.framex.browse = .None
+            if site.is_empty() { return }
+            let .Some(i) = (m.accounts.find_index { a => site_key(a.provider) == site }) else { return }
+            if m.accounts[i].state != "waiting" { return }
+            if tag == "err" {
+                m.accounts[i].state = ""
+                m.accounts[i].failed = "Can't open the browser"
+                for c in move update(mut m, .Set(.Accounts)) { out.push(move c) }
+            } else if tag == "cancel" {
+                m.accounts[i].state = ""
+                if m.mode is .Live && m.connected && !asked(m, "account_login_cancel") {
+                    call(mut m, mut out, "account_login_cancel", jo([("provider", js(site))]))
+                }
+            }
+        }
+    }
+}
+
+test "file:// URI decoding accepts only safe local paths and keeps + literal" {
+    assert frame_decode_file_uri("file:///tmp/hello.png") == .Some("/tmp/hello.png")
+    assert frame_decode_file_uri("FILE:///tmp/my%20file+1%23a%3Fb.png") == .Some("/tmp/my file+1#a?b.png")
+    assert frame_decode_file_uri("file://localhost/home/u/clip.mp4") == .Some("/home/u/clip.mp4")
+    assert frame_decode_file_uri("file://LOCALHOST/home/u/caf%C3%A9.png") == .Some("/home/u/caf\u{00e9}.png")
+    assert frame_decode_file_uri("file:///") == .Some("/")
+    // Reject remote hosts, missing authority, other schemes, queries/fragments, bad escapes, NUL, %2F, .., invalid UTF-8.
+    for bad in [
+        "", "file://", "file:/tmp/a", "file://evil.example/tmp/a", "file://127.0.0.1/tmp/a",
+        "file://user@localhost/tmp/a", "file://localhost:80/tmp/a", "https://example.com/a",
+        "smb://srv/share/a", "trash:///a", "file:///tmp/a?x=1", "file:///tmp/a#frag",
+        "file:///tmp/a b", "file:///tmp/a%00b", "file:///tmp/a%2fb", "file:///tmp/a%2Fb",
+        "file:///tmp/a%2", "file:///tmp/a%ZZ", "file:///tmp/%FF.png",
+        "file:///tmp/../etc/passwd", "file:///tmp/%2e%2e/etc/passwd", "file:///tmp/..", "\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}",
+    ] {
+        assert frame_decode_file_uri(bad).is_none()
+    }
+    assert frame_decode_file_uri("file:///tmp/a..b/c.png") == .Some("/tmp/a..b/c.png")
+
+    // Payload decoding splits on NUL and rejects if any item is non-local.
+    let ok_buf = std.bytes.of_str("file:///tmp/1.png\0file:///tmp/2%20b.png\0")
+    assert frame_decode_pick_payload(ok_buf.view_of(), true, true) == .Some(["/tmp/1.png", "/tmp/2 b.png"])
+    assert frame_decode_pick_payload(ok_buf.view_of(), true, false) == .Some(["/tmp/1.png"])
+    let bad_buf = std.bytes.of_str("file:///tmp/1.png\0file://evil/2.png\0")
+    assert frame_decode_pick_payload(bad_buf.view_of(), true, true).is_none()
+    let raw_buf = std.bytes.of_str("/tmp/a.png\0/tmp/b.png\0")
+    assert frame_decode_pick_payload(raw_buf.view_of(), false, true) == .Some(["/tmp/a.png", "/tmp/b.png"])
+    let rel_buf = std.bytes.of_str("relative/a.png\0")
+    assert frame_decode_pick_payload(rel_buf.view_of(), false, false).is_none()
+}
+
+test "http/https URL validation, target binding, browse attribution and wake-line parsing" {
+    for good in [
+        "https://id.example/authorize?state=abc&x=1#top",
+        "http://127.0.0.1:8080/callback",
+        "HTTPS://Example.COM/path",
+        "http://[::1]:9000/",
+    ] {
+        assert frame_valid_http_url(good)
+    }
+    for bad in [
+        "", "mailto:a@example.com", "file:///etc/passwd", "javascript:alert(1)",
+        "data:text/html,hi", "ftp://example.com/a", "https://", "https:///nohost",
+        "http:/one-slash", "https://example.com/a b", "https://example.com/a\nb",
+        "https://example.com\\@evil", "-https://example.com",
+    ] {
+        assert !frame_valid_http_url(bad)
+    }
+    assert frame_parse_desk_event("pick 12 uris 64") == .Some(.Pick { id: 12u64, tag: "uris", len: 64u64 })
+    assert frame_parse_desk_event("pick 12 cancel 0") == .Some(.Pick { id: 12u64, tag: "cancel", len: 0u64 })
+    assert frame_parse_desk_event("browse 3 err") == .Some(.Browse { id: 3u64, tag: "err" })
+    assert frame_parse_desk_event("pick 0 uris 1").is_none()
+    assert frame_parse_desk_event("menu settings").is_none()
+
+    // Cancel is silent; stale id is ignored; single-picker guard blocks a second pick.
+    provide { UiDesktop.Noop } {
+        let m = demo()
+        m.sheet = .Wizard
+        m.framex.pick = .Some(FramePick { id: 7u64, to: "wiz:folder", kind: FRAME_PICK_FOLDER })
+        assert frame_desk_pick(mut m, "wiz:folder", FRAME_PICK_FOLDER, "", [])
+        let out: Vec<Cmd> = []
+        frame_desk_handle(mut m, mut out, .Pick { id: 6u64, tag: "err", len: 0u64 })
+        assert m.framex.pick.is_some() && m.wiz.failed.is_empty()
+        frame_desk_handle(mut m, mut out, .Pick { id: 7u64, tag: "cancel", len: 0u64 })
+        assert m.framex.pick.is_none() && m.wiz.failed.is_empty() && m.note.is_empty() && out.is_empty()
+        // Closing the sheet before completion discards the error/result.
+        m.framex.pick = .Some(FramePick { id: 8u64, to: "wiz:folder", kind: FRAME_PICK_FOLDER })
+        m.sheet = .None
+        frame_desk_handle(mut m, mut out, .Pick { id: 8u64, tag: "none", len: 0u64 })
+        assert m.framex.pick.is_none() && m.wiz.failed.is_empty() && m.note.is_empty()
+
+        // `want:` is bound to the exact pending filter/transition.
+        m.ed.want = "camera/lut"
+        let wp = FramePick { id: 9u64, to: "want:", kind: FRAME_PICK_OPEN_ONE, ed_want: "camera/lut" }
+        assert frame_pick_target_alive(m, wp)
+        m.ed.want = "camera/image_mask"
+        assert !frame_pick_target_alive(m, wp)
+        m.ed.want = ""
+        assert !frame_pick_target_alive(m, wp)
+
+        // Inspector source and filter targets invalidate when removed or shifted.
+        assert frame_pick_target_alive(m, FramePick { id: 10u64, to: "edit:sources@camera/path", kind: FRAME_PICK_OPEN_ONE })
+        assert !frame_pick_target_alive(m, FramePick { id: 11u64, to: "slides:gone/add[]", kind: FRAME_PICK_OPEN_MULTI })
+        m.raw = merge(m.raw, jo([("sources", ja([jo([("id", js("camera")), ("kind", js("camera")), ("filters", ja([jo([("kind", js("lut"))])]))])]))]))
+        let vp = FramePick { id: 12u64, to: "vfx:camera/0/path", kind: FRAME_PICK_OPEN_ONE, vfx_kind: "lut", vfx_len: 1u64 }
+        assert frame_pick_target_alive(m, vp)
+        m.raw = merge(m.raw, jo([("sources", ja([jo([("id", js("camera")), ("kind", js("camera")), ("filters", ja([jo([("kind", js("image_mask"))])]))])]))]))
+        assert !frame_pick_target_alive(m, vp)
+
+        // Browse errors target the account that asked, ignoring superseded ids and m.account_at changes.
+        let b = live_model()
+        b.accounts = [
+            Account { provider: .Twitch, state: "waiting" },
+            Account { provider: .YouTube, state: "waiting" },
+        ]
+        b.account_at = 1
+        b.framex.browse = .Some(FrameBrowse { id: 20u64, site: "twitch" })
+        let bout: Vec<Cmd> = []
+        frame_desk_handle(mut b, mut bout, .Browse { id: 19u64, tag: "err" })
+        assert b.accounts[0].state == "waiting" && b.accounts[1].failed.is_empty()
+        frame_desk_handle(mut b, mut bout, .Browse { id: 20u64, tag: "err" })
+        assert b.accounts[0].state.is_empty() && b.accounts[0].failed == "Can't open the browser"
+        assert b.accounts[1].state == "waiting" && b.accounts[1].failed.is_empty()
+        // Portal app-chooser cancel clears waiting silently and cancels the pending login.
+        b.framex.browse = .Some(FrameBrowse { id: 21u64, site: "youtube" })
+        bout.clear()
+        frame_desk_handle(mut b, mut bout, .Browse { id: 21u64, tag: "cancel" })
+        assert b.accounts[1].state.is_empty() && b.accounts[1].failed.is_empty()
+        assert call_of(bout, "account_login_cancel")
+    }
+}

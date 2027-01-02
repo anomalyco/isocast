@@ -81,6 +81,12 @@ priv fn finish_snapshot(mut tap: SnapTap, b: Bridge, mut gpu: compositor.Engine,
     else { release_snapshot(pic) }
 }
 
+priv fn program_on_air_scene(setup: isocast.proto.Setup, d: Demand) -> str {
+    if d.covered { isocast.proto.text(setup.cover, "scene", "") }
+    else if d.scene < setup.scenes.len() { setup.scenes[d.scene].id.clone() }
+    else { "" }
+}
+
 priv fn snapshot_request(b: Bridge, d: Demand, setup: isocast.proto.Setup) -> Option<SnapRequest> {
     let next = b.cover_frames.try_with_mutex { mut slot =>
         if slot.ready.is_none() { slot.request.clone() } else { Option<SnapRequest>.None }
@@ -89,6 +95,7 @@ priv fn snapshot_request(b: Bridge, d: Demand, setup: isocast.proto.Setup) -> Op
     if d.covered != r.covered || d.epoch != r.epoch { return .None }
     let sig = if d.covered && d.version != r.version { cover_media_sig(setup) } else { "" }
     if !cover_frames_match(d.version, d.epoch, sig, r.version, r.epoch, r.cover_sig) { return .None }
+    if r.expected_scene is .Some(want) && program_on_air_scene(setup, d) != want { return .None }
     .Some(r)
 }
 
@@ -915,16 +922,30 @@ priv fn picture_reason(bank: PictureBank, id: str) -> str {
     "image or slideshow unavailable"
 }
 
+priv fn program_transition_active(trans: TransitionState, motion: Motion, d: Demand, due: i64) -> bool {
+    if d.covered { return false }
+    if trans.was_active { return true }
+    d.moving && motion.active && d.duration_ticks > 0 && due < d.changed.saturating_add(d.duration_ticks)
+}
+
 priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compositor.BackendCaps,
     mut off: OffscreenPool, mut lcache: LayoutCache,
     r: SnapRequest, full_mode: bool, setup: isocast.proto.Setup, d: Demand, index: u64, pattern_slot: u64, due: i64,
     scene: compositor.Scene, live: Vec<LivePicture>, clips: Vec<Clip>, pic_bank: PictureBank,
     text_bank: TextBank, cfg: Settings,
-    feeds: Vec<VideoFeed>, external: External, mut screen: StandIn, scripted: bool)
+    feeds: Vec<VideoFeed>, external: External, mut screen: StandIn, scripted: bool, transitioning: bool)
     needs { Host, compositor.Compositor, Surfaces, typeset.Typeset } {
     let seq = (mediatime.rescale(due, 1000000000, mediatime.TICKS_PER_SEC, .Floor, 0) ?? 0).to_u64()
     let now = micros()
     if seq <= r.after || now >= r.until { return }
+    let actual_scene = program_on_air_scene(setup, d)
+    if r.expected_scene is .Some(want) && actual_scene != want {
+        tap.pending = .Some(SnapFrame { key: r.key, epoch: r.epoch, scene: actual_scene, error: "snapshot: scene changed during capture" })
+        return
+    }
+    // Hold a scene-guarded capture until any transition into that scene finishes
+    // so neither a blended/outgoing program frame nor a filtered recomposition runs early.
+    if r.expected_scene.is_some() && transitioning { return }
     let notes: Vec<str> = []
     if d.covered {
         tap.layout_cache = SnapLayoutCache {}
@@ -1040,8 +1061,8 @@ priv fn draw_snapshot(mut tap: SnapTap, mut gpu: compositor.Engine, caps: compos
             if now < tap.first_frame_us+500000 && now < r.until.saturating_sub(500000) { return }
         }
     }
-    let label = if r.program && r.canvas.is_empty() && !d.covered && d.scene < setup.scenes.len() {
-        setup.scenes[d.scene].id.clone()
+    let label = if r.program && r.canvas.is_empty() {
+        actual_scene
     } else { r.scene.clone() }
     let answer = try {
         if r.canvas.is_empty() && r.program && !r.filter_text && !r.restricted_caller {
@@ -1391,4 +1412,25 @@ test "restricted plugin snapshots solve geometry without unreadable bound data a
         }
         assert local_x_w > local_x_i && local_x_i > score_x_i && denied_title_sw == 80 && denied_title_sh == 38 && score_title_sw == 80 && score_title_sh == 38
     }
+}
+
+test "program_transition_active reflects compositor and move transitions and clears under Cover" {
+    let st = TransitionState {}
+    let m = Motion {}
+    let d = Demand {}
+    assert !program_transition_active(st, m, d, 100)
+    st.was_active = true
+    assert program_transition_active(st, m, d, 100)
+    d.covered = true
+    assert !program_transition_active(st, m, d, 100)
+    d.covered = false
+    st.was_active = false
+    d.moving = true
+    d.changed = 100
+    d.duration_ticks = 500
+    m.active = true
+    assert program_transition_active(st, m, d, 599)
+    assert !program_transition_active(st, m, d, 600)
+    m.active = false
+    assert !program_transition_active(st, m, d, 200)
 }

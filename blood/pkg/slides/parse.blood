@@ -208,6 +208,189 @@ priv fn parse_source(text: str, chordpro: bool) -> Deck fails { Error } {
 
 pub fn parse(text: str) -> Deck fails { Error } { parse_source(text, false)? }
 pub fn parse_chordpro(text: str) -> Deck fails { Error } { parse_source(text, true)? }
+pub fn check_plain_text(text: str) fails { Error } { check_text(text)? }
+
+pub fn Deck.has_chords(d: Deck) -> bool {
+    for section in d.sections {
+        for s in section.slides {
+            if !s.chords.is_empty() { return true }
+        }
+    }
+    false
+}
+
+/// Detect whether unlabelled imported text uses ChordPro directives or inline chords.
+pub fn looks_like_chordpro(text: str) -> bool {
+    if text.len() > MAX_TEXT { return false }
+    let lines = text.replace("\r\n", "\n").replace("\r", "\n")
+    for raw in std.text.split_views(lines, "\n") {
+        let line = raw.trim_view()
+        if line.starts_with("{") && line.ends_with("}") && line.len() > 2 {
+            let inner = line[1..line.len() - 1]
+            let colon = std.text.find(inner, ":") ?? inner.len()
+            let name = std.text.ascii_lower_str(inner[..colon].trim())
+            if name is "title" | "t" | "artist" | "key" | "ccli" | "copyright" | "comment" | "c"
+                | "sov" | "eov" | "soc" | "eoc" | "sob" | "eob"
+                | "start_of_verse" | "end_of_verse" | "start_of_chorus" | "end_of_chorus"
+                | "start_of_bridge" | "end_of_bridge" {
+                return true
+            }
+        }
+        if line.starts_with("[") && line.ends_with("]") && header(line[1..line.len() - 1].clone()).is_some() {
+            continue
+        }
+        let start: u64 = 0
+        while start < line.len() {
+            let left = std.bytes.find_byte(line, start, line.len(), '[')
+            if left == line.len() { break }
+            let right = std.bytes.find_byte(line, left + 1, line.len(), ']')
+            if right == line.len() { break }
+            if is_chord(line[left + 1..right]) { return true }
+            start = right + 1
+        }
+    }
+    false
+}
+
+/// Render a deck's sections, slides, notes and optional inline chords back to editable text.
+pub fn format_body(d: Deck, chordpro: bool) -> str {
+    let out = ""
+    for i in 0..d.sections.len() {
+        let section = d.sections[i]
+        if i > 0 { out.push("\n\n") }
+        let close = ""
+        if !section.label.is_empty() {
+            let matched = if header(section.label) is .Some(h) { h.0 == section.id || !chordpro } else { false }
+            if matched {
+                out.push("[${section.label}]\n")
+            } else if chordpro {
+                let (open, end) = if section.id.starts_with("c") { ("soc", "eoc") }
+                    else if section.id.starts_with("b") { ("sob", "eob") }
+                    else { ("sov", "eov") }
+                let safe = section.label.replace("}", "")
+                out.push("{$open: $safe}\n")
+                close = "{$end}"
+            } else {
+                out.push("[${section.label}]\n")
+            }
+        }
+        for j in 0..section.slides.len() {
+            let s = section.slides[j]
+            if j > 0 { out.push("\n---\n") }
+            if !s.notes.is_empty() {
+                for raw in std.text.split_views(s.notes, "\n") {
+                    let nl = raw.trim_view()
+                    if chordpro && !nl.contains("}") {
+                        out.push("{comment: $nl}\n")
+                    } else {
+                        out.push("// $nl\n")
+                    }
+                }
+            }
+            if chordpro { out.push(musician(s, 0)) } else { out.push(s.text) }
+        }
+        if !close.is_empty() { out.push("\n$close") }
+    }
+    out
+}
+
+/// Render a full ChordPro document including metadata directives.
+pub fn format_chordpro(d: Deck) -> str {
+    let out = ""
+    let pairs: [(str, str); 5] = [
+        ("title", d.meta.title.clone()),
+        ("artist", d.meta.artist.clone()),
+        ("key", d.meta.key.clone()),
+        ("ccli", d.meta.ccli.clone()),
+        ("copyright", d.meta.copyright.clone()),
+    ]
+    for (k, v) in pairs {
+        if !v.is_empty() {
+            let clean = v.replace("\r", " ").replace("\n", " ").replace("}", "")
+            out.push("{$k: $clean}\n")
+        }
+    }
+    out.push(format_body(d, true))
+    out
+}
+
+/// Remove valid inline `[Chord]` markers while keeping non-chord bracketed text.
+pub fn strip_inline_chords(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    while start < text.len() {
+        let left = std.bytes.find_byte(text, start, text.len(), '[')
+        out.push(text[start..left])
+        if left == text.len() { break }
+        let right = std.bytes.find_byte(text, left + 1, text.len(), ']')
+        if right == text.len() { out.push(text[left..]); break }
+        let symbol = text[left + 1..right]
+        if !is_chord(symbol) { out.push(text[left..right + 1]) }
+        start = right + 1
+    }
+    out
+}
+
+/// Place valid inline `[Chord]` markers on their own line directly above the
+/// lyric character they anchor (aligned for monospace rendering). Lines without
+/// chords are kept as a single line.
+pub fn format_chords_above(text: str) -> str {
+    let out = ""
+    let first = true
+    for raw in std.text.split_views(text, "\n") {
+        if !first { out.push("\n") }
+        first = false
+        let line = raw.to_owned()
+        let chords = ""
+        let words = ""
+        let wcol: u64 = 0
+        let ccol: u64 = 0
+        let has_chord = false
+        let start: u64 = 0
+        while start < line.len() {
+            let left = std.bytes.find_byte(line, start, line.len(), '[')
+            let seg = line[start..left]
+            words.push(seg)
+            wcol += seg.char_count()
+            if left == line.len() { break }
+            let right = std.bytes.find_byte(line, left + 1, line.len(), ']')
+            if right == line.len() {
+                let tail = line[left..]
+                words.push(tail)
+                break
+            }
+            let symbol = line[left + 1..right]
+            if is_chord(symbol) {
+                has_chord = true
+                if ccol > 0 && ccol >= wcol {
+                    chords.push(" ")
+                    ccol += 1
+                }
+                while ccol < wcol {
+                    chords.push(" ")
+                    ccol += 1
+                }
+                chords.push(symbol)
+                ccol += symbol.char_count()
+            } else {
+                let lit = line[left..right + 1]
+                words.push(lit)
+                wcol += lit.char_count()
+            }
+            start = right + 1
+        }
+        if !has_chord {
+            out.push(words)
+        } else if words.trim().is_empty() {
+            out.push(chords)
+        } else {
+            out.push(chords)
+            out.push("\n")
+            out.push(words)
+        }
+    }
+    out
+}
 
 test "plain labels, inline and standalone notes, explicit breaks, CRLF and stanza order" {
     let d = parse("[Intro]\r\nHello // Open\r\n---\r\nAgain\n[Verse 1]\n// Warm\nCafé\n\nTwo\n[Pre-Chorus]\nA\n[Chorus]\nB\n[Bridge]\nC\n[Tag]\nD\n[Outro]\nE")?
@@ -267,4 +450,25 @@ test "fuzz plain, ChordPro and serialized decks" (seed: u64, mut t: std.Tape) {
         if (try from_json(altered)) is .Ok(other) { assert from_json(to_json(other))? == other }
     }
     let _ = try from_json(raw)
+}
+
+test "format_chordpro, format_body and looks_like_chordpro round-trip songs" {
+    let src = "{title: Grace}\n{artist: Newton}\n{key: G}\n{ccli: 42}\n{copyright: Public}\n{sov}\n{comment: Soft}\n[G]Amazing [C]grace\n---\nHow [D]sweet\n{eov}\n{soc: Refrain}\n[G]Sing on\n{eoc}"
+    assert looks_like_chordpro(src)
+    assert looks_like_chordpro("[G]Hello world")
+    assert !looks_like_chordpro("[Verse 1]\nHello world\n[Applause]")
+    let d = parse_chordpro(src)?
+    assert d.has_chords()
+    let rendered = format_chordpro(d)
+    let again = parse_chordpro(rendered)?
+    assert again == d
+    let plain = parse("[Verse 1]\n// Quiet\nFirst line\n---\nSecond line\n\n[Chorus]\nLift up")?
+    assert !plain.has_chords()
+    assert parse(format_body(plain, false))? == plain
+    assert (try check_plain_text("ok\nline")) is .Ok(_)
+    assert (try check_plain_text(std.bytes.to_str([7])?)) is .Err(.InvalidText)
+    assert format_chords_above("[A]Amazing [D]grace\nPlain line\n[Am7][C/E]Go [Applause]")
+        == "A       D\nAmazing grace\nPlain line\nAm7 C/E\nGo [Applause]"
+    assert format_chords_above("[G]  [D]") == "G D"
+    assert strip_inline_chords("[A]Amazing [D]grace [Applause]") == "Amazing grace [Applause]"
 }
