@@ -78,42 +78,82 @@ priv fn is_redacted_placeholder(raw_val: str) -> bool {
     raw_val == "[redacted]" || (raw_val.contains("%") && normalize_redacted_placeholders(raw_val) == "[redacted]")
 }
 
+priv fn decode_param_name(raw: str) -> str {
+    let base = decode_percent(raw)
+    if !base.contains("%") { return base }
+    let out = std.text.with_capacity(base.len())
+    let i = 0u64
+    let n = base.len()
+    let changed = false
+    while i < n {
+        let b = base.byte(i)
+        if b == '%' && i + 2 < n {
+            if hex_nibble(base.byte(i + 1)) is .Some(hi) && hex_nibble(base.byte(i + 2)) is .Some(lo) {
+                let c = (hi << 4) | lo
+                if c == '\t' || c == '\n' || c == '\r' {
+                    changed = true
+                    i += 3
+                    continue
+                }
+            }
+        }
+        if b < 128 {
+            std.text.push_byte(mut out, b)
+            i += 1
+        } else {
+            let width = if b < 224 { 2u64 } else if b < 240 { 3u64 } else { 4u64 }
+            if i + width > n { break }
+            out.push(base[i..(i + width)])
+            i += width
+        }
+    }
+    if changed { out } else { base }
+}
+
 priv fn is_credential_param_name(raw_key: str) -> bool {
-    if raw_key.len() < 2 || raw_key.len() > 384 { return false }
-    let decoded = decode_percent(raw_key).trim()
-    if decoded.is_empty() || decoded.len() > 128 { return false }
-    let key = std.text.ascii_lower_str(decoded)
-    if redact.is_sensitive_key(key) { return true }
-    match key {
+    if raw_key.len() < 2 { return false }
+    let decoded = decode_param_name(raw_key).trim()
+    if decoded.is_empty() { return false }
+    if decoded.contains("%00") { return true }
+    let tail = if decoded.len() > 128 {
+        let cut = decoded.len() - 128
+        while cut < decoded.len() && !decoded.is_char_boundary(cut) { cut += 1 }
+        decoded[cut..decoded.len()].clone()
+    } else {
+        decoded.clone()
+    }
+    let tail_key = std.text.ascii_lower_str(tail)
+    if redact.is_sensitive_key(tail_key) { return true }
+    match tail_key {
         "oauth" | "bearer" | "jwt" | "session" | "sessionid" | "sid" | "pass" | "pwd" | "pw"
         | "pin" | "cred" | "creds" | "credentials" | "cookies" | "hmac" | "idtoken"
         | "access_code" | "auth_code" | "oauth_code" => return true,
         _ => {},
     }
-    if key.ends_with("token") || key.ends_with("secret") || key.ends_with("password")
-        || key.ends_with("passwd") || key.ends_with("passphrase") || key.ends_with("apikey")
-        || key.ends_with("streamkey") || key.ends_with("privatekey") || key.ends_with("accesskey")
-        || key.ends_with("secretkey") || key.ends_with("sessionid") || key.ends_with("credential")
-        || key.ends_with("credentials") || key.ends_with("cookie") || key.ends_with("signature") {
+    if tail_key.ends_with("token") || tail_key.ends_with("secret") || tail_key.ends_with("password")
+        || tail_key.ends_with("passwd") || tail_key.ends_with("passphrase") || tail_key.ends_with("apikey")
+        || tail_key.ends_with("streamkey") || tail_key.ends_with("privatekey") || tail_key.ends_with("accesskey")
+        || tail_key.ends_with("secretkey") || tail_key.ends_with("sessionid") || tail_key.ends_with("credential")
+        || tail_key.ends_with("credentials") || tail_key.ends_with("cookie") || tail_key.ends_with("signature") {
         return true
     }
+    let key = if decoded.len() > 128 { std.text.ascii_lower_str(decoded) } else { tail_key }
     let start = 0u64
     let n = key.len()
-    let last = ""
+    let last_start = 0u64
     for i in 0..(n + 1) {
         let sep = i == n || key.byte(i) == '_' || key.byte(i) == '-' || key.byte(i) == '.'
             || key.byte(i) == '+' || key.byte(i) == ' '
         if !sep { continue }
-        let seg = key[start..i].clone()
-        last = seg.clone()
-        if seg is "token" | "secret" | "password" | "passwd" | "passphrase" | "auth" | "oauth"
+        last_start = start
+        if key[start..i] is "token" | "secret" | "password" | "passwd" | "passphrase" | "pwd" | "auth" | "oauth"
             | "bearer" | "jwt" | "credential" | "credentials" | "cookie" | "cookies"
             | "signature" | "sig" | "hmac" | "streamid" | "apikey" | "sessionid" {
             return true
         }
         start = i + 1
     }
-    last is "key" | "pass" | "pwd" | "pw" | "sid" | "cred" | "creds" | "pin" | "authorization"
+    key[last_start..n] is "key" | "pass" | "pwd" | "pw" | "sid" | "cred" | "creds" | "pin" | "authorization"
 }
 
 priv fn looks_like_secret_value(raw_val: str) -> bool {
@@ -122,7 +162,7 @@ priv fn looks_like_secret_value(raw_val: str) -> bool {
     if val.len() < 7 { return false }
     let b0 = val.byte(0)
     if b0 == 'l' && val.len() >= 16 && val.starts_with("live_") { return true }
-    if (b0 == 'b' || b0 == 'B') && std.text.ascii_lower_str(val[0..7].clone()) == "bearer " { return true }
+    if (b0 == 'b' || b0 == 'B') && redact.starts_with_ascii_ci(val, "bearer ") { return true }
     if b0 == 'e' && val.len() >= 20 && val.starts_with("eyJ") {
         let dots = 0u64
         for i in 0..val.len() {
@@ -193,30 +233,86 @@ priv fn authority_has_at_for(raw: str, scheme: str) -> bool {
     let is_srt = scheme == "srt"
     let i = pos + 3
     let n = raw.len()
+    if special {
+        while i < n && (raw.byte(i) == '/' || raw.byte(i) == '\\') { i += 1 }
+    }
     while i < n {
         let b = raw.byte(i)
         if b == '/' || (special && b == '\\') || b == '?' || (!is_srt && b == '#') { return false }
         if b == '@' { return true }
+        if b == '%' && i + 2 < n && raw.byte(i + 1) == '4' && raw.byte(i + 2) == '0' { return true }
         i += 1
     }
     false
 }
 
+priv fn sv_last_slash_segment(s: str) -> str {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '/' { return s[(i + 1)..s.len()].clone() }
+    }
+    s.clone()
+}
+
+priv fn sv_prefix_before_last_slash(s: str) -> str {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '/' { return s[0..i].clone() }
+    }
+    ""
+}
+
+priv fn sv_last_subdelim_segment(s: str) -> str {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        let b = s.byte(i)
+        if b == ';' || b == ',' { return s[(i + 1)..s.len()].clone() }
+    }
+    s.clone()
+}
+
+priv fn sv_starts_with_recognized_colon(s: str) -> bool {
+    let colon = s.find(":") ?? return false
+    if colon < 2 || colon > 12 { return false }
+    let scheme = std.text.ascii_lower_str(s[0..colon].clone())
+    is_recognized_scheme(scheme) || scheme == "file"
+}
+
 // Redact sensitive values inside semicolon- or comma-separated sub-parameters
 // of a non-sensitive '&' segment, masking to the end of the '&' segment so
 // neither '&'-only nor ';'-splitting consumers can recover a trailing secret.
-priv fn redact_subparam_tail(val: str) -> (str, bool) {
+priv fn redact_subparam_tail(val: str, depth: u64, mut budget: isocast.remote.UrlScanBudget) -> (str, bool) {
     if !val.contains(";") && !val.contains(",") { return (val.clone(), false) }
+    if depth >= isocast.remote.URL_NEST_MAX_DEPTH { return ("[redacted]", true) }
     let i = 0u64
     let n = val.len()
     while i < n {
+        if !budget.take_item() {
+            return ("${val[0..i]}[redacted]", true)
+        }
         let start = i
         while i < n && val.byte(i) != ';' && val.byte(i) != ',' { i += 1 }
         let part = val[start..i].clone()
         if (try part.split_once("=")) is .Ok(sub) {
-            if !sub.after.is_empty() && !is_redacted_placeholder(sub.after) && is_credential_param(sub.before, sub.after) {
+            if (sub.before.contains("://") || sub.before.trim().starts_with("//"))
+                && isocast.remote.url_value_has_credentials(part, depth + 1, mut budget) {
+                return ("${val[0..start]}[redacted]", true)
+            }
+            if !sub.after.is_empty() && !is_redacted_placeholder(sub.after) {
                 let prefix_end = start + sub.before.len() + 1
-                return ("${val[0..prefix_end]}[redacted]", true)
+                if is_credential_param(sub.before, sub.after) {
+                    return ("${val[0..prefix_end]}[redacted]", true)
+                }
+                if isocast.remote.url_value_has_credentials(sub.after, depth + 1, mut budget) {
+                    return ("${val[0..prefix_end]}[redacted]", true)
+                }
+            }
+        } else if !part.is_empty() && !is_redacted_placeholder(part) {
+            if looks_like_secret_value(part) || isocast.remote.url_value_has_credentials(part, depth + 1, mut budget) {
+                return ("${val[0..start]}[redacted]", true)
             }
         }
         if i < n { i += 1 }
@@ -224,81 +320,201 @@ priv fn redact_subparam_tail(val: str) -> (str, bool) {
     (val.clone(), false)
 }
 
-priv fn redact_param_list(raw: str, depth: u64) -> (str, bool) {
+priv fn redact_nested_value(val: str, depth: u64, mut budget: isocast.remote.UrlScanBudget) -> (str, bool) {
+    if val.is_empty() || is_redacted_placeholder(val) { return (val.clone(), false) }
+    let trimmed = val.trim()
+    if trimmed.is_empty() || is_redacted_placeholder(trimmed) { return (val.clone(), false) }
+    if val.contains("://") {
+        if !has_url_scheme(trimmed) && !redact.starts_with_ascii_ci(trimmed, "file://") {
+            if isocast.remote.url_value_has_credentials(val, depth, mut budget) {
+                return ("[redacted]", true)
+            }
+            return (val.clone(), false)
+        }
+        if depth >= isocast.remote.URL_NEST_MAX_DEPTH || !budget.take_nest(val.len()) {
+            return ("[redacted]", true)
+        }
+        let nested = redact_structured_url_budget(val, depth + 1, mut budget)
+        if isocast.remote.has_encoded_url_delimiter(nested)
+            && isocast.remote.url_value_has_credentials(nested, depth, mut budget) {
+            return ("[redacted]", true)
+        }
+        if nested != val { return (nested, true) }
+        return (val.clone(), false)
+    }
+    if trimmed.starts_with("//") || sv_starts_with_recognized_colon(trimmed) {
+        if isocast.remote.url_value_has_credentials(trimmed, depth, mut budget) {
+            return ("[redacted]", true)
+        }
+        return (val.clone(), false)
+    }
+    if val.contains("#") || val.contains("?") {
+        if depth >= isocast.remote.URL_NEST_MAX_DEPTH || !budget.take_nest(val.len()) {
+            return ("[redacted]", true)
+        }
+        let n = val.len()
+        let hash = val.find("#") ?? n
+        let before_hash = val[0..hash].clone()
+        let frag_opt: Option<str> = if hash < n { .Some(val[(hash + 1)..n].clone()) } else { .None }
+        let q_pos = before_hash.find("?") ?? before_hash.len()
+        let rel_path = before_hash[0..q_pos].clone()
+        let q_opt: Option<str> = if q_pos < before_hash.len() {
+            .Some(before_hash[(q_pos + 1)..before_hash.len()].clone())
+        } else { .None }
+        let changed = false
+        let out_path = rel_path.clone()
+        if !rel_path.is_empty() && rel_path.contains("%") && rel_path.contains("//")
+            && isocast.remote.url_value_has_credentials(rel_path, depth + 1, mut budget) {
+            return ("[redacted]", true)
+        }
+        if !rel_path.is_empty() && (rel_path.contains("/") || rel_path.contains("=") || rel_path.contains("%")) {
+            let (rp, ch_p) = redact_path_tail(rel_path, depth + 1, mut budget)
+            if ch_p { out_path = rp; changed = true }
+        }
+        let out_q: Option<str> = .None
+        if q_opt is .Some(q) {
+            let (rq, ch_q) = redact_param_list(q, depth + 1, mut budget)
+            if ch_q { changed = true }
+            out_q = .Some(rq)
+        }
+        let out_f: Option<str> = .None
+        if frag_opt is .Some(f) {
+            let (rf, ch_f) = redact_fragment(f, depth + 1, mut budget)
+            if ch_f { changed = true }
+            out_f = .Some(rf)
+        }
+        if !changed {
+            if val.contains("%") && isocast.remote.url_value_has_credentials(val, depth, mut budget) {
+                return ("[redacted]", true)
+            }
+            return (val.clone(), false)
+        }
+        let out = out_path
+        if out_q is .Some(q) { out.push("?"); out.push(q) }
+        if out_f is .Some(f) { out.push("#"); out.push(f) }
+        if isocast.remote.has_encoded_url_delimiter(out)
+            && isocast.remote.url_value_has_credentials(out, depth, mut budget) {
+            return ("[redacted]", true)
+        }
+        return (out, true)
+    }
+    if val.contains("/") && val.contains("=") {
+        if depth >= isocast.remote.URL_NEST_MAX_DEPTH || !budget.take_nest(val.len()) {
+            return ("[redacted]", true)
+        }
+        let (rp, ch_p) = redact_path_tail(val, depth + 1, mut budget)
+        if ch_p {
+            if isocast.remote.has_encoded_url_delimiter(rp)
+                && isocast.remote.url_value_has_credentials(rp, depth, mut budget) {
+                return ("[redacted]", true)
+            }
+            return (rp, true)
+        }
+    }
+    if val.contains("%") || val.contains("=") || val.contains("/") {
+        if isocast.remote.url_value_has_credentials(val, depth, mut budget) {
+            return ("[redacted]", true)
+        }
+    }
+    (val.clone(), false)
+}
+
+priv fn redact_param_list(raw: str, depth: u64, mut budget: isocast.remote.UrlScanBudget) -> (str, bool) {
     let out = std.text.with_capacity(raw.len() + 16)
     let changed = false
     let i = 0u64
     let n = raw.len()
     while i < n {
+        if !budget.take_item() {
+            out.push("[redacted]")
+            changed = true
+            break
+        }
         let start = i
         while i < n && raw.byte(i) != '&' { i += 1 }
         let seg = raw[start..i].clone()
         if (try seg.split_once("=")) is .Ok(pair) {
-            if !pair.after.is_empty() && !is_redacted_placeholder(pair.after) {
-                if is_credential_param(pair.before, pair.after) {
-                    out.push(pair.before)
-                    out.push("=[redacted]")
-                    changed = true
-                } else {
-                    let (sub_val, sub_ch) = redact_subparam_tail(pair.after)
-                    if sub_ch {
-                        out.push(pair.before)
-                        out.push("=")
-                        out.push(sub_val)
-                        changed = true
-                    } else if depth < 2 && pair.after.contains("://") {
-                        let nested = redact_structured_url_depth(pair.after, depth + 1)
-                        if nested != pair.after {
-                            out.push(pair.before)
-                            out.push("=")
-                            out.push(nested)
+            let key_is_nested = pair.before.contains("://") || pair.before.trim().starts_with("//")
+            if key_is_nested && isocast.remote.url_value_has_credentials(seg, depth, mut budget) {
+                out.push("[redacted]")
+                changed = true
+            } else if !key_is_nested && pair.before.contains("%") && isocast.remote.url_value_has_credentials(pair.before, depth, mut budget) {
+                out.push("[redacted]")
+                changed = true
+            } else {
+                let key_out = pair.before.clone()
+                let key_cred = is_credential_param(pair.before, pair.after)
+                if !key_cred && pair.before.contains("/") {
+                    let tail_k = sv_last_slash_segment(pair.before)
+                    if !tail_k.is_empty() && is_credential_param(tail_k, pair.after) { key_cred = true }
+                    let head_k = sv_prefix_before_last_slash(pair.before)
+                    if !head_k.is_empty() {
+                        let (rh, ch_h) = redact_path_tail(head_k, depth, mut budget)
+                        if ch_h {
+                            key_out = "$rh/$tail_k"
                             changed = true
-                        } else {
-                            out.push(seg)
                         }
-                    } else if depth < 2 && pair.after.contains("?") && pair.after.contains("=") {
-                        if (try pair.after.split_once("?")) is .Ok(rel) {
-                            let (rq, ch_rel) = redact_param_list(rel.after, depth + 1)
-                            if ch_rel {
-                                out.push(pair.before)
-                                out.push("=")
-                                out.push(rel.before)
-                                out.push("?")
-                                out.push(rq)
-                                changed = true
-                            } else {
-                                out.push(seg)
-                            }
-                        } else {
-                            out.push(seg)
-                        }
-                    } else if depth < 2 && pair.after.contains("%") {
-                        let decoded = decode_percent(pair.after)
-                        let dec_red = if decoded.contains("://") {
-                            redact_structured_url_depth(decoded, depth + 1) != decoded
-                        } else if decoded.contains("?") && decoded.contains("=") {
-                            if (try decoded.split_once("?")) is .Ok(rel) {
-                                let (_, ch_rel) = redact_param_list(rel.after, depth + 1)
-                                ch_rel
-                            } else { false }
-                        } else { false }
-                        if dec_red {
-                            out.push(pair.before)
-                            out.push("=[redacted]")
-                            changed = true
-                        } else {
-                            out.push(seg)
-                        }
-                    } else {
-                        out.push(seg)
                     }
                 }
-            } else {
-                out.push(seg)
+                if !key_cred && (pair.before.contains(";") || pair.before.contains(",")) {
+                    let sub_k = sv_last_subdelim_segment(pair.before)
+                    if !sub_k.is_empty() && is_credential_param(sub_k, pair.after) { key_cred = true }
+                }
+                let key_has_secret = (key_out.contains("/") || key_out.contains(";") || key_out.contains(","))
+                    && isocast.remote.url_value_has_credentials(key_out, depth, mut budget)
+                if key_has_secret {
+                    out.push("[redacted]")
+                    changed = true
+                } else if !pair.after.is_empty() && !is_redacted_placeholder(pair.after) {
+                    if key_cred {
+                        out.push(key_out)
+                        out.push("=[redacted]")
+                        changed = true
+                    } else {
+                        let (sub_val, sub_ch) = redact_subparam_tail(pair.after, depth, mut budget)
+                        if sub_ch {
+                            out.push(key_out)
+                            out.push("=")
+                            if !is_redacted_placeholder(sub_val)
+                                && isocast.remote.url_value_has_credentials(sub_val, depth, mut budget) {
+                                out.push("[redacted]")
+                            } else {
+                                out.push(sub_val)
+                            }
+                            changed = true
+                        } else {
+                            let (nest_val, nest_ch) = redact_nested_value(pair.after, depth, mut budget)
+                            if nest_ch {
+                                out.push(key_out)
+                                out.push("=")
+                                out.push(nest_val)
+                                changed = true
+                            } else {
+                                out.push(key_out)
+                                out.push("=")
+                                out.push(pair.after)
+                            }
+                        }
+                    }
+                } else {
+                    out.push(key_out)
+                    out.push("=")
+                    out.push(pair.after)
+                }
             }
-        } else if !seg.is_empty() && !is_redacted_placeholder(seg) && looks_like_secret_value(seg) {
-            out.push("[redacted]")
-            changed = true
+        } else if !seg.is_empty() && !is_redacted_placeholder(seg) {
+            if looks_like_secret_value(seg) {
+                out.push("[redacted]")
+                changed = true
+            } else {
+                let (nest_seg, nest_ch) = redact_nested_value(seg, depth, mut budget)
+                if nest_ch {
+                    out.push(nest_seg)
+                    changed = true
+                } else {
+                    out.push(seg)
+                }
+            }
         } else {
             out.push(seg)
         }
@@ -310,29 +526,38 @@ priv fn redact_param_list(raw: str, depth: u64) -> (str, bool) {
     (out, changed)
 }
 
-priv fn redact_path_tail(tail: str, depth: u64) -> (str, bool) {
+priv fn redact_path_tail(tail: str, depth: u64, mut budget: isocast.remote.UrlScanBudget) -> (str, bool) {
     let cur = tail.clone()
     let changed = false
     if cur.contains("://") {
-        if depth < 2 {
+        if depth < isocast.remote.URL_NEST_MAX_DEPTH && budget.take_nest(cur.len()) {
             let embedded = redact_text_urls_depth(cur, depth + 1)
             if embedded != cur { cur = embedded; changed = true }
+            else if isocast.remote.url_value_has_credentials(cur, depth, mut budget) {
+                return ("/[redacted]", true)
+            }
         } else {
             return ("/[redacted]", true)
         }
     }
     let has_eq = cur.contains("=")
+    let has_pct = cur.contains("%")
     let out = std.text.with_capacity(cur.len() + 16)
     let i = 0u64
     let n = cur.len()
     while i < n {
+        if !budget.take_item() {
+            out.push("[redacted]")
+            changed = true
+            break
+        }
         let start = i
         while i < n && cur.byte(i) != '/' { i += 1 }
         let seglen = i - start
-        if seglen > 0 && (seglen >= 7 || has_eq) {
+        if seglen > 0 && (seglen >= 7 || has_eq || has_pct) {
             let seg = cur[start..i].clone()
             if !is_redacted_placeholder(seg) {
-                if seglen >= 7 && looks_like_secret_value(seg) {
+                if seglen >= 7 && (looks_like_secret_value(seg) || isocast.remote.matches_live_stream_key(seg)) {
                     out.push("[redacted]")
                     changed = true
                 } else if has_eq && seg.contains("=") {
@@ -342,14 +567,33 @@ priv fn redact_path_tail(tail: str, depth: u64) -> (str, bool) {
                         out.push("=[redacted]")
                         changed = true
                     } else {
-                        let (sub_val, sub_ch) = redact_subparam_tail(seg)
+                        let (sub_val, sub_ch) = redact_subparam_tail(seg, depth, mut budget)
                         if sub_ch {
-                            out.push(sub_val)
+                            if !is_redacted_placeholder(sub_val)
+                                && isocast.remote.url_value_has_credentials(sub_val, depth, mut budget) {
+                                out.push("[redacted]")
+                            } else {
+                                out.push(sub_val)
+                            }
                             changed = true
+                        } else if (try seg.split_once("=")) is .Ok(pair) && !pair.after.is_empty()
+                            && !is_redacted_placeholder(pair.after) {
+                            let (nv, nch) = redact_nested_value(pair.after, depth, mut budget)
+                            if nch {
+                                out.push(pair.before)
+                                out.push("=")
+                                out.push(nv)
+                                changed = true
+                            } else {
+                                out.push(seg)
+                            }
                         } else {
                             out.push(seg)
                         }
                     }
+                } else if has_pct && seg.contains("%") && isocast.remote.url_value_has_credentials(seg, depth, mut budget) {
+                    out.push("[redacted]")
+                    changed = true
                 } else {
                     out.push(seg)
                 }
@@ -367,50 +611,63 @@ priv fn redact_path_tail(tail: str, depth: u64) -> (str, bool) {
     (if changed { out } else { tail.clone() }, changed)
 }
 
-priv fn redact_fragment(frag: str, depth: u64) -> (str, bool) {
+priv fn redact_fragment(frag: str, depth: u64, mut budget: isocast.remote.UrlScanBudget) -> (str, bool) {
+    if frag.is_empty() || is_redacted_placeholder(frag) { return (frag.clone(), false) }
+    if (try frag.split_once("#")) is .Ok(parts) {
+        if depth >= isocast.remote.URL_NEST_MAX_DEPTH || !budget.take_nest(frag.len()) {
+            return ("[redacted]", true)
+        }
+        let (r1, c1) = redact_fragment(parts.before, depth + 1, mut budget)
+        let (r2, c2) = redact_fragment(parts.after, depth + 1, mut budget)
+        return (if c1 || c2 { "$r1#$r2" } else { frag.clone() }, c1 || c2)
+    }
     if (try frag.split_once("?")) is .Ok(pair) {
-        let (head, ch1) = if pair.before.contains("=") { redact_param_list(pair.before, depth) }
-            else { redact_path_tail(pair.before, depth) }
-        let (tail, ch2) = redact_param_list(pair.after, depth)
-        return ("$head?$tail", ch1 || ch2)
+        let (head, ch1) = redact_fragment(pair.before, depth, mut budget)
+        let (tail, ch2) = redact_param_list(pair.after, depth, mut budget)
+        return (if ch1 || ch2 { "$head?$tail" } else { frag.clone() }, ch1 || ch2)
     }
-    if frag.contains("/") && frag.contains("=") {
-        let (p_out, p_ch) = redact_path_tail(frag, depth)
-        if p_ch { return (p_out, true) }
+    if frag.contains("=") || frag.contains("&") || frag.contains(";") || frag.contains(",") {
+        return redact_param_list(frag, depth, mut budget)
     }
-    if frag.contains("=") { return redact_param_list(frag, depth) }
+    if frag.contains("://") || frag.trim().starts_with("//") {
+        return redact_nested_value(frag, depth, mut budget)
+    }
+    if frag.contains("/") {
+        return redact_path_tail(frag, depth, mut budget)
+    }
     if looks_like_secret_value(frag) { return ("[redacted]", true) }
-    if depth < 2 && frag.contains("://") {
-        let nested = redact_text_urls_depth(frag, depth + 1)
-        if nested != frag { return (nested, true) }
+    if frag.contains("%") && isocast.remote.url_value_has_credentials(frag, depth, mut budget) {
+        return ("[redacted]", true)
     }
     (frag.clone(), false)
 }
 
-priv fn redact_parsed_url(raw: str, scheme: str, depth: u64) -> str {
+priv fn redact_parsed_url(raw: str, scheme: str, depth: u64, mut budget: isocast.remote.UrlScanBudget) -> str {
     let (base, q_opt, f_opt) = split_url_parts_for(raw, scheme)
     let changed = false
     let new_base = base.clone()
-    if (try base.find("://")) is .Ok(pos) {
-        let slash = base.find_from("/", pos + 3) ?? base.len()
-        if slash < base.len() {
-            let tail = base[slash..base.len()].clone()
-            let (red_tail, ch_tail) = redact_path_tail(tail, depth)
-            if ch_tail {
-                new_base = "${base[0..slash]}$red_tail"
-                changed = true
+    if scheme != "file" {
+        if (try base.find("://")) is .Ok(pos) {
+            let slash = base.find_from("/", pos + 3) ?? base.len()
+            if slash < base.len() {
+                let tail = base[slash..base.len()].clone()
+                let (red_tail, ch_tail) = redact_path_tail(tail, depth, mut budget)
+                if ch_tail {
+                    new_base = "${base[0..slash]}$red_tail"
+                    changed = true
+                }
             }
         }
     }
     let new_q: Option<str> = .None
     if q_opt is .Some(q) {
-        let (rq, ch) = redact_param_list(q, depth)
+        let (rq, ch) = redact_param_list(q, depth, mut budget)
         if ch { changed = true }
         new_q = .Some(rq)
     }
     let new_f: Option<str> = .None
     if f_opt is .Some(f) {
-        let (rf, ch) = redact_fragment(f, depth)
+        let (rf, ch) = redact_fragment(f, depth, mut budget)
         if ch { changed = true }
         new_f = .Some(rf)
     }
@@ -421,39 +678,228 @@ priv fn redact_parsed_url(raw: str, scheme: str, depth: u64) -> str {
     out
 }
 
-priv fn redact_structured_url_depth(raw: str, depth: u64) -> str {
+// Per-reply / per-event redaction work budget plus per-string shares so one
+// noisy string cannot consume the reply budget for later entries, and one large
+// URL-heavy reply cannot stall the control loop. Past either limit, remaining
+// URL-bearing text is masked fail-closed rather than passed through unexamined.
+priv const REDACT_BUDGET_COMPLEX_URLS: u64 = 512
+priv const REDACT_BUDGET_SPANS: u64 = 8192
+priv const REDACT_BUDGET_URL_BYTES: u64 = 65536
+priv const REDACT_MAX_SINGLE_URL_BYTES: u64 = 4096
+priv const REDACT_STRING_SPANS: u64 = 64
+priv const REDACT_STRING_COMPLEX_URLS: u64 = 16
+priv const REDACT_STRING_URL_BYTES: u64 = 4096
+
+@derive(Copy)
+priv struct RedactBudget {
+    complex_left: u64 = REDACT_BUDGET_COMPLEX_URLS,
+    spans_left: u64 = REDACT_BUDGET_SPANS,
+    bytes_left: u64 = REDACT_BUDGET_URL_BYTES,
+    exhausted: bool = false,
+}
+
+priv fn RedactBudget.take_span(mut b: RedactBudget) -> bool {
+    if b.exhausted || b.spans_left == 0 {
+        b.exhausted = true
+        return false
+    }
+    b.spans_left -= 1
+    true
+}
+
+priv fn RedactBudget.take_complex(mut b: RedactBudget, len: u64) -> bool {
+    if b.exhausted || b.complex_left == 0 {
+        b.exhausted = true
+        return false
+    }
+    if len > REDACT_MAX_SINGLE_URL_BYTES {
+        b.complex_left -= 1
+        if b.bytes_left <= REDACT_MAX_SINGLE_URL_BYTES {
+            b.bytes_left = 0
+            b.exhausted = true
+        } else {
+            b.bytes_left -= REDACT_MAX_SINGLE_URL_BYTES
+        }
+        return false
+    }
+    if len > b.bytes_left {
+        b.exhausted = true
+        return false
+    }
+    b.complex_left -= 1
+    b.bytes_left -= len
+    true
+}
+
+priv fn match_ascii_ci_span(text: str, s: u64, end: u64, lit: str) -> bool {
+    let m = lit.len()
+    if end - s != m { return false }
+    for i in 0..m {
+        let b = text.byte(s + i)
+        let low = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if low != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_recognized_scheme_span(text: str, s: u64, found: u64) -> bool {
+    let n = found - s
+    if n < 2 || n > 5 { return false }
+    match n {
+        2 => match_ascii_ci_span(text, s, found, "ws"),
+        3 => match_ascii_ci_span(text, s, found, "wss")
+            || match_ascii_ci_span(text, s, found, "srt")
+            || match_ascii_ci_span(text, s, found, "ftp"),
+        4 => match_ascii_ci_span(text, s, found, "http")
+            || match_ascii_ci_span(text, s, found, "rtmp")
+            || match_ascii_ci_span(text, s, found, "rtsp"),
+        5 => match_ascii_ci_span(text, s, found, "https")
+            || match_ascii_ci_span(text, s, found, "rtmps")
+            || match_ascii_ci_span(text, s, found, "rtsps"),
+        _ => false,
+    }
+}
+
+priv fn match_ascii_ci_prefix_at(text: str, s: u64, end: u64, lit: str) -> bool {
+    let m = lit.len()
+    if end - s < m { return false }
+    for i in 0..m {
+        let b = text.byte(s + i)
+        let low = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if low != lit.byte(i) { return false }
+    }
+    true
+}
+
+priv fn is_plain_path_scheme_span(text: str, s: u64, found: u64) -> bool {
+    let n = found - s
+    match n {
+        2 => match_ascii_ci_span(text, s, found, "ws"),
+        3 => match_ascii_ci_span(text, s, found, "wss"),
+        4 => match_ascii_ci_span(text, s, found, "http"),
+        5 => match_ascii_ci_span(text, s, found, "https"),
+        _ => false,
+    }
+}
+
+// Conservative allowlist for URLs that no redaction rule can change:
+// - Recognized schemes with a plain host[:port] (and optional trailing '/').
+// - For http(s)/ws(s) only, plain unreserved ASCII path segments containing no
+//   @ ? # = % ; , & \ : quotes/controls, no empty/dot segments, and no segment
+//   starting with live_, eyj, bearer, or basic (case-insensitive).
+priv fn is_benign_plain_url_span(text: str, s: u64, found: u64, end: u64) -> bool {
+    if !is_recognized_scheme_span(text, s, found) { return false }
+    if end - s > 512 { return false }
+    let body_start = found + 3
+    if body_start >= end { return false }
+    let slash = body_start
+    while slash < end && text.byte(slash) != '/' { slash += 1 }
+    if slash == body_start || slash - body_start > 264 { return false }
+    for k in body_start..slash {
+        let b = text.byte(k)
+        let ok = std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == ':' || b == '[' || b == ']'
+        if !ok { return false }
+    }
+    if slash == end || slash + 1 == end { return true }
+    if !is_plain_path_scheme_span(text, s, found) { return false }
+    let p = slash + 1
+    while p < end {
+        let seg_start = p
+        while p < end && text.byte(p) != '/' {
+            let b = text.byte(p)
+            let ok = std.text.is_ascii_alnum(b) || b == '.' || b == '-' || b == '_' || b == '~'
+            if !ok { return false }
+            p += 1
+        }
+        let seg_end = p
+        let seglen = seg_end - seg_start
+        if seglen == 0 { return false }
+        if (seglen == 1 && text.byte(seg_start) == '.')
+            || (seglen == 2 && text.byte(seg_start) == '.' && text.byte(seg_start + 1) == '.') {
+            return false
+        }
+        if match_ascii_ci_prefix_at(text, seg_start, seg_end, "live_")
+            || match_ascii_ci_prefix_at(text, seg_start, seg_end, "eyj")
+            || match_ascii_ci_prefix_at(text, seg_start, seg_end, "bearer")
+            || match_ascii_ci_prefix_at(text, seg_start, seg_end, "basic")
+            || (seglen >= 20 && isocast.remote.matches_live_stream_key(text[seg_start..seg_end])) {
+            return false
+        }
+        if p < end {
+            p += 1
+            if p == end { break }
+        }
+    }
+    true
+}
+
+priv fn redact_structured_url_budget(raw: str, depth: u64, mut budget: isocast.remote.UrlScanBudget) -> str {
     let trimmed = raw.trim()
     if !trimmed.contains("://") { return raw.clone() }
+    if trimmed.len() > REDACT_MAX_SINGLE_URL_BYTES { return "[private]" }
+    if (try trimmed.find("://")) is .Ok(pos) && is_benign_plain_url_span(trimmed, 0, pos, trimmed.len()) {
+        return raw.clone()
+    }
     if (try std.url.parse(trimmed)) is .Ok(u) {
         if u.scheme == "file" {
             if !u.userinfo.is_empty() || authority_has_at_for(trimmed, "file") { return "[private]" }
-            return raw.clone()
+            if !trimmed.contains("?") && !trimmed.contains("#") { return raw.clone() }
+            let target = if has_whatwg_strip_char(trimmed) { u.text.clone() } else { trimmed.clone() }
+            let red = redact_parsed_url(target, "file", depth, mut budget)
+            if red == trimmed { return raw.clone() }
+            return red
         }
         if !is_recognized_scheme(u.scheme) { return raw.clone() }
         if !u.userinfo.is_empty() || authority_has_at_for(trimmed, u.scheme) { return "[private]" }
         let target = if has_whatwg_strip_char(trimmed) || !has_url_scheme(trimmed) { u.text.clone() } else { trimmed.clone() }
-        let red = redact_parsed_url(target, u.scheme, depth)
+        let red = redact_parsed_url(target, u.scheme, depth, mut budget)
         if red == trimmed { return raw.clone() }
         return red
     }
     if has_url_scheme(trimmed) {
-        if trimmed.contains("@") || trimmed.contains("?") || trimmed.contains("#") || trimmed.contains("=") {
+        if trimmed.contains("@") || trimmed.contains("%40") || trimmed.contains("?") || trimmed.contains("#") || trimmed.contains("=") {
             return "[private]"
         }
         return raw.clone()
     }
-    redact_text_urls_depth(raw, depth)
+    if depth < isocast.remote.URL_NEST_MAX_DEPTH && budget.take_nest(raw.len()) {
+        return redact_text_urls_depth(raw, depth + 1)
+    }
+    if raw.contains("@") || raw.contains("?") || raw.contains("#") || raw.contains("=") || raw.contains("%") {
+        return "[redacted]"
+    }
+    raw.clone()
+}
+
+priv fn redact_structured_url_depth(raw: str, depth: u64) -> str {
+    let budget = isocast.remote.UrlScanBudget.new()
+    redact_structured_url_budget(raw, depth, mut budget)
+}
+
+priv fn redact_structured_url_reply(raw: str, depth: u64, mut budget: RedactBudget) -> str {
+    if !raw.contains("://") { return raw.clone() }
+    if budget.exhausted { return "[private]" }
+    let trimmed = raw.trim()
+    let pos = trimmed.find("://") ?? return raw.clone()
+    if !budget.take_span() { return "[private]" }
+    if is_benign_plain_url_span(trimmed, 0, pos, trimmed.len()) {
+        return raw.clone()
+    }
+    if !budget.take_complex(trimmed.len()) {
+        return "[private]"
+    }
+    redact_structured_url_depth(raw, depth)
 }
 
 priv fn redact_url(raw: str) -> str {
-    redact_structured_url_depth(raw, 0)
+    let budget = RedactBudget {}
+    redact_structured_url_reply(raw, 0, mut budget)
 }
 
 priv fn is_bare_single_url(text: str) -> bool {
     let pos = text.find("://") ?? return false
     if pos == 0 || pos > 12 { return false }
-    let scheme = std.text.ascii_lower_str(text[0..pos].clone())
-    if !is_recognized_scheme(scheme) { return false }
+    if !is_recognized_scheme_span(text, 0, pos) { return false }
     for i in 0..text.len() {
         let b = text.byte(i)
         if b <= 32 || b == 127 || b == '<' || b == '>' { return false }
@@ -473,22 +919,27 @@ priv fn is_prose_quote_close(text: str, q: u64, open: u8) -> bool {
     false
 }
 
-priv fn redact_text_urls_depth(text: str, depth: u64) -> str {
-    if !text.contains("://") { return text.clone() }
+priv fn redact_text_urls_budget(text: str, depth: u64, mut budget: RedactBudget) -> str {
+    let first = text.find("://") ?? return text.clone()
+    if budget.exhausted { return "[private]" }
     let trimmed = text.trim()
     if is_bare_single_url(trimmed) {
-        let red = redact_structured_url_depth(trimmed, depth)
+        let red = redact_structured_url_reply(trimmed, depth, mut budget)
         if red == trimmed { return text.clone() }
         return red
     }
-    let out = std.text.with_capacity(text.len())
+    let out = ""
+    let copied = 0u64
     let changed = false
+    let str_spans = REDACT_STRING_SPANS
+    let str_complex = REDACT_STRING_COMPLEX_URLS
+    let str_bytes = REDACT_STRING_URL_BYTES
     let i = 0u64
     let n = text.len()
     while i < n {
-        let found = text.find_from("://", i) ?? n
+        let found = if i == 0 { first } else { text.find_from("://", i) ?? n }
         if found == n {
-            out.push(text[i..n])
+            if changed && copied < n { out.push(text[copied..n]) }
             break
         }
         let s = found
@@ -497,7 +948,16 @@ priv fn redact_text_urls_depth(text: str, depth: u64) -> str {
             if !std.text.is_ascii_alnum(b) && b != '+' && b != '-' && b != '.' { break }
             s -= 1
         }
-        out.push(text[i..s])
+        if str_spans == 0 || !budget.take_span() {
+            if !changed {
+                out = std.text.with_capacity(s + 16)
+                changed = true
+            }
+            if s > copied { out.push(text[copied..s]) }
+            out.push("[private]")
+            return out
+        }
+        str_spans -= 1
         let open = if s > 0 && (text.byte(s - 1) is '"' | '\'' | '<' | '(' | '[' | '{') {
             text.byte(s - 1)
         } else { 0u8 }
@@ -515,46 +975,206 @@ priv fn redact_text_urls_depth(text: str, depth: u64) -> str {
             }
             if closer != 0 && text.byte(end - 1) == closer { end -= 1 }
         }
-        let span = text[s..end].clone()
-        let red = if has_url_scheme(span) { redact_structured_url_depth(span, depth) } else { span.clone() }
-        if red != span { changed = true }
-        out.push(red)
+        if !is_recognized_scheme_span(text, s, found) || is_benign_plain_url_span(text, s, found, end) {
+            i = end
+            continue
+        }
+        let ulen = end - s
+        if str_complex == 0 || (ulen <= REDACT_MAX_SINGLE_URL_BYTES && ulen > str_bytes) {
+            if !changed {
+                out = std.text.with_capacity(s + 16)
+                changed = true
+            }
+            if s > copied { out.push(text[copied..s]) }
+            out.push("[private]")
+            return out
+        }
+        let red = if budget.take_complex(ulen) {
+            str_complex -= 1
+            str_bytes -= ulen
+            let span = text[s..end].clone()
+            redact_structured_url_depth(span, depth)
+        } else if budget.exhausted {
+            if !changed {
+                out = std.text.with_capacity(s + 16)
+                changed = true
+            }
+            if s > copied { out.push(text[copied..s]) }
+            out.push("[private]")
+            return out
+        } else {
+            str_complex -= 1
+            str_bytes = str_bytes.saturating_sub(REDACT_MAX_SINGLE_URL_BYTES)
+            "[private]"
+        }
+        if red != text[s..end] {
+            if !changed {
+                out = std.text.with_capacity(std.num.min(n, s + red.len() + 64))
+                changed = true
+            }
+            if s > copied { out.push(text[copied..s]) }
+            out.push(red)
+            copied = end
+        }
         i = end
     }
     if changed { out } else { text.clone() }
+}
+
+priv fn redact_text_urls_depth(text: str, depth: u64) -> str {
+    let budget = RedactBudget {}
+    redact_text_urls_budget(text, depth, mut budget)
 }
 
 priv fn redact_text_urls(text: str) -> str {
     redact_text_urls_depth(text, 0)
 }
 
-priv fn redact_field_str(text: str, field: str) -> str {
+priv fn redact_field_str_budget(text: str, field: str, mut budget: RedactBudget) -> str {
     if !text.contains("://") { return text.clone() }
+    if budget.exhausted { return "[private]" }
     if is_structured_url_field(field) {
-        return redact_structured_url_depth(text, 0)
+        return redact_structured_url_reply(text, 0, mut budget)
     }
-    redact_text_urls(text)
+    redact_text_urls_budget(text, 0, mut budget)
 }
 
-priv fn redact_shared_value_for(v: std.json.Value, field: str) -> std.json.Value {
+priv fn redact_field_str(text: str, field: str) -> str {
+    let budget = RedactBudget {}
+    redact_field_str_budget(text, field, mut budget)
+}
+
+priv fn redact_shared_value_budget(v: std.json.Value, field: str, mut budget: RedactBudget) -> std.json.Value {
     if v is .Object { keys, values } {
         let result = std.json.object()
         for i in 0..keys.len() {
             let k = keys.get(i)
-            result.push(k, redact_shared_value_for(values.get(i), k))
+            result.push(k, redact_shared_value_budget(values.get(i), k, mut budget))
         }
         return result.finish()
     }
-    if v.is_array() { return isocast.proto.array([redact_shared_value_for(x, "") for x in isocast.proto.items(v)]) }
+    if v.is_array() {
+        let rows: Vec<std.json.Value> = []
+        for x in isocast.proto.items(v) {
+            rows.push(redact_shared_value_budget(x, "", mut budget))
+        }
+        return isocast.proto.array(rows)
+    }
     if v.as_str() is .Some(text) && text.contains("://") {
-        let red = redact_field_str(text, field)
+        let red = redact_field_str_budget(text, field, mut budget)
         if red != text { return isocast.proto.string(red) }
     }
     v.clone()
 }
 
 priv fn redact_shared_value(v: std.json.Value) -> std.json.Value {
-    redact_shared_value_for(v, "")
+    let budget = RedactBudget {}
+    redact_shared_value_budget(v, "", mut budget)
+}
+
+priv fn bytes_may_have_scheme(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n < 3 { return false }
+    if std.bytes.find(bytes, 0, n, b"://") < n { return true }
+    if std.bytes.find_byte(bytes, 0, n, '\\') < n {
+        if std.bytes.find(bytes, 0, n, b":\\/") < n || std.bytes.find(bytes, 0, n, b"\\u") < n {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_redacted_value(v: std.json.Value, field: str, mut budget: RedactBudget, mut out: std.bytes.Bytes) {
+    match v {
+        .Null => out.push_str("null"),
+        .Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        .Number { value } => out.push_str(value.text),
+        .Str { value } => {
+            if value.contains("://") {
+                let red = redact_field_str_budget(value, field, mut budget)
+                std.json.push_str(mut out, red)
+            } else {
+                std.json.push_str(mut out, value)
+            }
+        },
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_redacted_value(items.get(i), "", mut budget, mut out)
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                let k = keys.get(i)
+                std.json.push_str(mut out, k)
+                out.push_byte(':')
+                write_redacted_value(values.get(i), k, mut budget, mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn write_redacted_doc(node: std.json.DocNode, field: str, mut budget: RedactBudget, mut out: std.bytes.Bytes) {
+    let rb = node.raw_bytes()
+    if !bytes_may_have_scheme(rb) {
+        out.push_bytes(rb)
+        return
+    }
+    if node.is_object() {
+        out.push_byte('{')
+        let first = true
+        let it = node.fields()
+        while it.next(node) is .Some(f) {
+            if !first { out.push_byte(',') }
+            first = false
+            let k = f.key_str()
+            std.json.push_str(mut out, k)
+            out.push_byte(':')
+            write_redacted_doc(f.value, k, mut budget, mut out)
+        }
+        out.push_byte('}')
+    } else if node.is_array() {
+        out.push_byte('[')
+        let first = true
+        let it = node.elems()
+        while it.next(node) is .Some(el) {
+            if !first { out.push_byte(',') }
+            first = false
+            write_redacted_doc(el, "", mut budget, mut out)
+        }
+        out.push_byte(']')
+    } else if node.is_str() {
+        if budget.exhausted && std.bytes.find(rb, 0, rb.len(), b"://") < rb.len() {
+            out.push_str("\"[private]\"")
+            return
+        }
+        if node.as_str() is .Some(text) {
+            if text.contains("://") {
+                let red = redact_field_str_budget(text, field, mut budget)
+                std.json.push_str(mut out, red)
+            } else {
+                out.push_bytes(rb)
+            }
+        } else {
+            out.push_bytes(rb)
+        }
+    } else {
+        out.push_bytes(rb)
+    }
+}
+
+priv fn redact_json_str(raw: str) -> str {
+    if !bytes_may_have_scheme(raw) { return raw.clone() }
+    let budget = RedactBudget {}
+    let doc = std.json.Doc.parse(raw) ?? return redact_text_urls_budget(raw, 0, mut budget)
+    let out = std.bytes.Bytes.with_capacity(std.num.min(raw.len(), 262144u64))
+    write_redacted_doc(doc.root(), "", mut budget, mut out)
+    out.into_str() ?? "\"[private]\""
 }
 
 // Single write-back rule for every field: match array rows by id (or source/scene
@@ -673,16 +1293,14 @@ priv fn client_is_restricted(s: Server, id: u64) -> bool {
 }
 
 priv fn redact_event_json(raw: str) -> str {
-    if !raw.contains("://") { return raw.clone() }
-    let msg = std.json.Value.parse(raw) ?? return redact_text_urls(raw)
-    redact_shared_value(msg).encode()
+    redact_json_str(raw)
 }
 
 priv fn queue_events(mut s: Server, events: Vec<isocast.control.WatchEvent>) {
     for ev in events {
         let redacted = ""
         for id in ev.clients {
-            if client_is_restricted(s, id) && ev.json.contains("://") {
+            if client_is_restricted(s, id) && bytes_may_have_scheme(ev.json) {
                 if redacted.is_empty() { redacted = redact_event_json(ev.json) }
                 queue(mut s, id, redacted)
             } else {
@@ -748,7 +1366,7 @@ test "URL redaction hides credential query and fragment parameters and keeps ben
     assert redact_url("https://h/v1/token=SECRET") == "https://h/v1/token=[redacted]"
     assert redact_url("https://h/a;password=SECRET") == "https://h/a;password=[redacted]"
     assert redact_url("https://h/#/cb/token=SECRET") == "https://h/#/cb/token=[redacted]"
-    assert redact_url("https://h/p/live_123456_SECRETVALUE") == "https://h/p/[redacted]"
+    assert redact_url("https://h/p/live\u{5f}123456\u{5f}SECRETVALUE") == "https://h/p/[redacted]"
     assert redact_url("srt://127.0.0.1:9011?streamid=part;secret")
         == "srt://127.0.0.1:9011?streamid=[redacted]"
     assert redact_url("srt://127.0.0.1:9011?streamid=part'secret")
@@ -845,4 +1463,268 @@ test "64 KiB repeated URLs and backslashes stay linear in shared URL redaction" 
     assert bounded_shared_redact(srts).len() > 0
     let quotes = "https://a/${"\"".repeat(65000)}"
     assert bounded_shared_redact(quotes).len() > 0
+}
+
+test "multibyte UTF-8 characters at every offset never trap shared URL redaction" {
+    assert looks_like_secret_value("Bearer topsecret")
+    assert looks_like_secret_value("BEARER%20topsecret")
+    assert !looks_like_secret_value("b12345\u{1f34a}")
+    assert redact_url("https://127.0.0.1:9/?x=Bearer%20secret") == "https://127.0.0.1:9/?x=[redacted]"
+    let chars = ["\u{00e9}", "\u{4e2d}", "\u{1f34a}"]
+    for ch in chars {
+        for off in 0u64..16 {
+            let pad = "1".repeat(off)
+            for sample in [
+                "https://127.0.0.1:9/?x=b${pad}${ch}",
+                "https://127.0.0.1:9/?x=B${pad}${ch}tail",
+                "https://127.0.0.1:9/?x=${pad}${ch}b12345${ch}",
+                "https://127.0.0.1:9/?x=b${pad}%31${ch}",
+                "https://127.0.0.1:9/#b${pad}${ch}",
+                "https://127.0.0.1:9/b${pad}${ch}",
+                "take- https://127.0.0.1:9/?x=b${pad}${ch}",
+            ] {
+                assert redact_url(sample).contains(ch)
+                assert redact_text_urls(sample).contains(ch)
+                assert redact_field_str(sample, "url").contains(ch)
+                assert redact_field_str(sample, "label").contains(ch)
+                let v = isocast.proto.object([("label", isocast.proto.string(sample))])
+                assert redact_shared_value(v).encode().contains(ch)
+                assert redact_event_json(v.encode()).contains(ch)
+            }
+        }
+    }
+}
+
+test "shared redaction budget masks remaining URL-bearing text fail-closed while keeping plain fields" {
+    // Span budget on repeated host-only URLs masks the remaining tail and any trailing secret.
+    let benign_flood = "${"ws://0 ".repeat(REDACT_BUDGET_SPANS + 32)}https://127.0.0.1:9/?access_token=CANARY1"
+    let out_benign = bounded_shared_redact(benign_flood)
+    assert !out_benign.contains("CANARY1") && out_benign.contains("[private]")
+
+    // Complex URL budget masks remaining complex URLs and trailing credentials.
+    let complex_flood = "${"https://h/?a=1 ".repeat(REDACT_BUDGET_COMPLEX_URLS + 16)}https://u:CANARY2@h/"
+    let out_complex = bounded_shared_redact(complex_flood)
+    assert !out_complex.contains("CANARY2") && out_complex.contains("[private]")
+
+    // Single oversized URL is masked directly without parsing.
+    let huge_url = "https://h/?${"a=1&".repeat(1200)}access_token=CANARY3"
+    assert redact_url(huge_url) == "[private]"
+    assert !redact_text_urls("see $huge_url").contains("CANARY3")
+
+    // Multi-element JSON reply shares one budget, masks over-budget URL entries, and preserves plain entries.
+    let rows: Vec<std.json.Value> = []
+    for _ in 0u64..12 {
+        rows.push(isocast.proto.object([("label", isocast.proto.string("ws://0 ".repeat(146)))]))
+    }
+    rows.push(isocast.proto.object([("label", isocast.proto.string("plain marker stays readable"))]))
+    rows.push(isocast.proto.object([("label", isocast.proto.string("https://127.0.0.1:9/?access_token=CANARY4"))]))
+    let doc_json = isocast.proto.object([("markers", isocast.proto.array(rows))]).encode()
+    let redacted = redact_event_json(doc_json)
+    assert !redacted.contains("CANARY4")
+    assert redacted.contains("plain marker stays readable")
+    assert redacted.contains("[private]")
+    let parsed = std.json.Value.parse(redacted)?
+    assert isocast.proto.items(isocast.proto.get(parsed, "markers")).len() == 14
+}
+
+test "plain-path exemption is conservative and per-string budget isolates spam messages" {
+    // Plain http(s)/ws(s) paths pass without complex parsing; unsafe forms stay on the full parser.
+    for safe in [
+        "ws://0",
+        "ws://a/b",
+        "https://cdn.example.com/emotes/v2/smile_01/dark/3.0.png",
+        "https://i.ytimg.com/vi/abc123XYZ/hqdefault.jpg",
+        "rtmp://127.0.0.1:1935/",
+        "srt://127.0.0.1:9000",
+    ] {
+        let pos = safe.find("://") ?? 0
+        assert is_benign_plain_url_span(safe, 0, pos, safe.len())
+    }
+    for unsafe in [
+        "rtmp://host/app/key123",
+        "rtmps://live.twitch.tv/app/secret",
+        "srt://127.0.0.1:9000/stream",
+        "https://h/p/live\u{5f}123456\u{5f}SECRETVALUE",
+        "https://h/p/eyJhbGciOiJIUzI1NiJ9.a.b",
+        "https://h/p/Bearer_token",
+        "https://h/p/Basic_auth",
+        "https://h/v1/token=SECRET",
+        "https://h/a;password=SECRET",
+        "https://h/a,token=SECRET",
+        "https://h/next/http://u:p@x",
+        "https://h/%61ccess_token",
+        "https://h/?a=1",
+        "https://h/#frag",
+        "https://u:p@h/a",
+        "https://h/a//b",
+        "https://h/../etc",
+    ] {
+        let pos = unsafe.find("://") ?? 0
+        assert !is_benign_plain_url_span(unsafe, 0, pos, unsafe.len())
+    }
+
+    // Three flood chat messages cannot hide links in later messages on the same page.
+    let chat_rows: Vec<std.json.Value> = []
+    let benign_spam = "ws://a/b ".repeat(55)
+    let complex_spam = "https://h/?a=1 ".repeat(33)
+    for _ in 0u64..3 {
+        chat_rows.push(isocast.proto.object([("text", isocast.proto.string(benign_spam))]))
+        chat_rows.push(isocast.proto.object([("text", isocast.proto.string(complex_spam))]))
+    }
+    chat_rows.push(isocast.proto.object([("text", isocast.proto.string("check https://example.org/docs/guide?page=2"))]))
+    chat_rows.push(isocast.proto.object([("text", isocast.proto.string("https://127.0.0.1:9/?access_token=CHATTOK"))]))
+    let chat_json = isocast.proto.object([("events", isocast.proto.array(chat_rows))]).encode()
+    let chat_out = redact_event_json(chat_json)
+    assert chat_out.contains("https://example.org/docs/guide?page=2")
+    assert !chat_out.contains("CHATTOK") && chat_out.contains("access_token=[redacted]")
+
+    // A 400-entry plain-path emote map and an 80-item thumbnail queue survive completely intact.
+    let emotes = std.json.object()
+    for i in 0u64..400 {
+        emotes.push("e$i", isocast.proto.string("https://cdn.example.com/emotes/v2/emote_$i/dark/3.0.png"))
+    }
+    let emote_out = redact_event_json(isocast.proto.object([("emotes", emotes.finish())]).encode())
+    assert !emote_out.contains("[private]") && emote_out.contains("emote_399")
+
+    // Exceeding the reply-wide span budget still fails closed on later URL-bearing entries.
+    let many: Vec<std.json.Value> = []
+    let flood = "ws://0 ".repeat(146)
+    for _ in 0u64..140 {
+        many.push(isocast.proto.object([("label", isocast.proto.string(flood))]))
+    }
+    many.push(isocast.proto.object([("label", isocast.proto.string("plain-after-reply-cap"))]))
+    many.push(isocast.proto.object([("label", isocast.proto.string("https://127.0.0.1:9/?access_token=REPLYCAPCANARY"))]))
+    let many_out = redact_event_json(isocast.proto.object([("markers", isocast.proto.array(many))]).encode())
+    assert !many_out.contains("REPLYCAPCANARY")
+    assert many_out.contains("plain-after-reply-cap")
+}
+
+test "shared URL redaction covers fragments, nested queries, encoded values, authorities, limits, and round-trip" {
+    let base = "http://127.0.0.1:9/"
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.NETCANARY"
+    for suffix in [
+        "?access_token=NETCANARY",
+        "#access_token=abc&token_type=Bearer&refresh_token=NETCANARY",
+        "#access_token=abc/def&token_type=Bearer&refresh_token=NETCANARY",
+        "?next=/end?access_token=NETCANARY",
+        "?next=%2Fend%3Faccess_token%3DNETCANARY",
+        "?next=%2Fend%23access_token%3DNETCANARY",
+        "?next=%2Fend%3Ftab%3D1%23access_token%3DNETCANARY",
+        "?next=%252Fend%2523access_token%253DNETCANARY",
+        "?next=/one?next=/two?next=/end?access_token=NETCANARY",
+        "?next=/1?next=/2?next=/3?next=/4?next=/5?access_token=NETCANARY",
+        "?src=http://127.0.0.1:9/?access_token=NETCANARY",
+        "?src=http%3A%2F%2F127.0.0.1%3A9%2F%3Faccess_token%3DNETCANARY",
+        "?src=http://user:NETCANARY@127.0.0.1:9/",
+        "?src=http%3A%2F%2Fuser%3ANETCANARY%40127.0.0.1%3A9%2F",
+        "?src=//user:NETCANARY@127.0.0.1:9/",
+        "?src=%2F%2Fuser%3ANETCANARY%40127.0.0.1%3A9%2F",
+        "?src=https:///user:NETCANARY@127.0.0.1:9/",
+        "?next=http%3A//user:NETCANARY@127.0.0.1:9/?a=1",
+        "#/cb/key=NETCANARY&refresh_token=NETCANARY",
+        "#/cb/a=1/token=NETCANARY",
+        "#next=/end#access_token=NETCANARY",
+        "#next=%2Fend%23access_token%3DNETCANARY",
+        "#//user:NETCANARY@127.0.0.1:9/",
+        "proxy/http://user:NETCANARY@127.0.0.1:9/",
+        "proxy/http%3A%2F%2Fuser%3ANETCANARY%40127.0.0.1%3A9%2F",
+        "proxy/%2Fend%23access_token%3DNETCANARY",
+        "?api_%09key=NETCANARY",
+        "?a=1;next=%2Fend%23access_token%3DNETCANARY",
+        "?a=1;//user:NETCANARY@127.0.0.1:9/?x=1",
+        "?src=custom://user:NETCANARY@127.0.0.1:9/",
+        "?next=http://127.0.0.1:9/?access_token=\u{1f34a}NETCANARY",
+        "?src=rtsp%3A%2F%2Fadmin%3Apa%23NETCANARY%4010.0.0.5%2F1",
+        "?src=rtsp%3A%2F%2Fadmin%3Apa%3FNETCANARY%4010.0.0.5%2F1",
+        "?src=rtsp%3A%2F%2Fadmin%3Apa%2FNETCANARY%4010.0.0.5%2F1",
+        "?src=rtsp://admin:pa/NETCANARY@10.0.0.5/1",
+        "?src=rtsp://admin:pa?NETCANARY@10.0.0.5/1",
+        "?cams=rtsp%3A%2F%2F10.0.0.5%3A554%2Crtsp%3A%2F%2Fadmin%3ANETCANARY%4010.0.0.6%3A554%2F1",
+        "?cams=http://cam1,http://admin:NETCANARY@cam2/",
+        "#returnTo=/invite/$jwt",
+        "#/view/$jwt&tab=1",
+        "?next=/invite/$jwt",
+        "?next=%2Finvite%2F$jwt",
+        "#/chat;key=NETCANARY",
+        "#/chat,key=NETCANARY",
+        "?u=https://u:NETCANARY%40host/",
+        "?next=/x;y?sig=NETCANARY",
+        "?next=/end%3Fkey=NETCANARY",
+        "?next=/end%23key=NETCANARY",
+        "?next=/end%253Fkey=NETCANARY",
+        "?next=/token=A/end%3Fkey=NETCANARY",
+        "?next=/end%3Fkey=NETCANARY?token=A",
+        "?next=http://127.0.0.1:9/end%3Fkey=NETCANARY",
+        "?next=http://127.0.0.1:9/end%23key=NETCANARY",
+        "?next=/return?pwd=NETCANARY%23notes,asset=%2Fpreview%3Fkey%3DSECOND",
+        "#/invite/$jwt;tab=1",
+        "#/invite/$jwt,tab=1",
+        "#/invite/$jwt,key=[redacted]",
+        "#/invite/a;$jwt=1",
+        "preview-live\u{5f}12345678\u{5f}NETCANARY0123456789",
+        "?src=https://h/preview-live\u{5f}12345678\u{5f}NETCANARY0123456789",
+        "?src=https%3A%2F%2Fh%2Fpreview-live\u{5f}12345678\u{5f}NETCANARY0123456789",
+        "?key%00ignored=NETCANARY",
+        "?key%2500ignored=NETCANARY",
+    ] {
+        let raw = "$base$suffix"
+        let once = redact_url(raw)
+        assert !once.contains("NETCANARY")
+        // One pass must be idempotent.
+        assert redact_url(once) == once
+        // Every redacted output must be accepted by client preflight and restore cleanly.
+        let patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"$once\"}]}}"
+        assert isocast.remote.remote_call_denied("plan", patch).is_none()
+        let live_doc = isocast.proto.parse_json("{\"sources\":[{\"id\":\"web\",\"kind\":\"browser\",\"url\":\"$raw\"}]}")?
+        let shared_doc = redact_shared_value(live_doc)
+        assert !shared_doc.encode().contains("NETCANARY")
+        assert restore_redacted_value(live_doc, shared_doc, "setup", "")? == live_doc
+    }
+    // Depth-exceeded unresolved benign-looking nesting fails closed and round-trips.
+    let deep_enc = "http://127.0.0.1:9/?next=%25252525252Fend%252525252523tab%25252525253D1"
+    let red_deep = redact_url(deep_enc)
+    assert red_deep == "http://127.0.0.1:9/?next=[redacted]"
+    let deep_patch = "{\"patch\":{\"sources\":[{\"kind\":\"browser\",\"id\":\"web\",\"url\":\"$red_deep\"}]}}"
+    assert isocast.remote.remote_call_denied("plan", deep_patch).is_none()
+    // Long UTF-8 key ending in a credential suffix is redacted without splitting a scalar.
+    let long_key = "${"\u{1f34a}".repeat(40)}_access_token"
+    assert !redact_url("http://127.0.0.1:9/?${long_key}=NETCANARY").contains("NETCANARY")
+    let long_prefix_key = "token_${"x".repeat(144)}"
+    assert !redact_url("http://127.0.0.1:9/?${long_prefix_key}=NETCANARY").contains("NETCANARY")
+    let sk_url = "https://h/preview-live\u{5f}12345678\u{5f}NETCANARY0123456789"
+    assert !is_benign_plain_url_span(sk_url, 0, 5, sk_url.len())
+    assert redact_url(sk_url) == "https://h/[redacted]"
+    // Local file URLs keep unencoded spaces and UTF-8 while masking credential parameters.
+    assert redact_url("file:///Users/me/My Overlays/index.html?access_token=NETCANARY&theme=dark")
+        == "file:///Users/me/My Overlays/index.html?access_token=[redacted]&theme=dark"
+    // Ordinary URLs (including long padded base64 config, UTF-8, and local file URLs) stay untouched.
+    let b64_cfg = "eyJ0aGVtZSI6ImRhcmsiLCJmb250IjoiSW50ZXIiLCJzaXplIjoyNCwiY29sb3IiOiIjZmZmZmZmIiwiYmciOiIjMDAwMDAwIiwicGFkZGluZyI6MTYsIm1hcmdpbiI6OCwicmFkaXVzIjo0LCJzaG93QmFkZ2VzIjp0cnVlLCJsaW1pdCI6NTB9"
+    for ok_url in [
+        "http://127.0.0.1:9/?title=public",
+        "http://127.0.0.1:9/#section1",
+        "http://127.0.0.1:9/#/dashboard/settings",
+        "http://127.0.0.1:9/#/chat?lang=en&tab=2",
+        "http://127.0.0.1:9/?next=%2Fend%3Ftab%3D2",
+        "http://127.0.0.1:9/?next=%2Fend%23section1",
+        "http://127.0.0.1:9/?next=%2Fend%23%2Fchat%3Flang%3Den",
+        "http://127.0.0.1:9/?next=https%3A%2F%2Fexample.com%2Fsearch%3Fq%3Dhello%20world",
+        "http://127.0.0.1:9/?next=http://127.0.0.1:9/page?theme=dark",
+        "http://127.0.0.1:9/?email=alice@example.com&note=100%25%20off&city=caf%C3%A9",
+        "http://127.0.0.1:9/?cursor=YWJjZA==&tags=a,b,c",
+        "http://127.0.0.1:9/?x=a12345\u{1f34a}",
+        "http://127.0.0.1:9/?q=a,b12345\u{1f34a}",
+        "http://127.0.0.1:9/?next=/b12345\u{1f34a}?a=1",
+        "http://127.0.0.1:9/proxy/https%3A%2F%2Fexample.com%2Fpage",
+        "https://overlay.example/chat?config=${b64_cfg}AA==",
+        "https://overlay.example/chat#config=${b64_cfg}AA==",
+        "http://127.0.0.1:9/?title=Caf%C3%A9%20%3D%20open",
+        "http://127.0.0.1:9/?text=100%25%3Dall",
+        "http://127.0.0.1:9/?next=%2Fa%3Fcaf%C3%A9%3D1",
+        "http://127.0.0.1:9/?next=%2Fa%3Fcaf%25C3%25A9%3D1",
+        "file:///Users/me/Overlays/live_scoreboard.html",
+        "file:///Users/me/My Overlays/index.html?theme=dark",
+        "file:///Users/me/Jos\u{00e9}/index.html#section1",
+    ] {
+        assert redact_url(ok_url) == ok_url
+    }
 }

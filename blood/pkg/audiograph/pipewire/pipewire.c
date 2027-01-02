@@ -10,16 +10,18 @@
 #include <string.h>
 #include <time.h>
 #include <pipewire/pipewire.h>
+#include <pipewire/extensions/metadata.h>
 #include <spa/param/audio/raw-utils.h>
 
-/* Core and registry methods are inline interface dispatch. Everything
- * else, including the thread loop, is bound from one optional module. */
+/* Core, registry and metadata methods are inline interface dispatch.
+ * Everything else, including the thread loop, is bound from one optional module. */
 #define PW_API(X) \
     X(init) X(thread_loop_new) X(thread_loop_get_loop) X(thread_loop_start) \
     X(thread_loop_stop) X(thread_loop_lock) X(thread_loop_unlock) \
     X(thread_loop_signal) X(thread_loop_get_time) X(thread_loop_timed_wait_full) \
     X(thread_loop_destroy) X(context_new) X(context_destroy) X(context_connect) \
-    X(core_disconnect) X(proxy_destroy) X(properties_new) X(properties_set) \
+    X(core_disconnect) X(proxy_destroy) X(properties_new) X(properties_new_string) \
+    X(properties_get) X(properties_set) \
     X(properties_free) X(stream_new) X(stream_destroy) X(stream_add_listener) \
     X(stream_connect) X(stream_disconnect) X(stream_dequeue_buffer) \
     X(stream_queue_buffer) X(stream_get_time_n)
@@ -98,21 +100,41 @@ typedef struct {
 } Device;
 
 typedef struct {
+    uint32_t id, ch;
+} PortEntry;
+
+typedef struct {
+    uint32_t node_id;
+    uint32_t in_ports, out_ports, mon_ports, out_stored;
+    PortEntry out_list[SPA_AUDIO_MAX_CHANNELS];
+} PortCount;
+
+typedef struct {
     struct pw_thread_loop *loop;
     struct pw_context *context;
     struct pw_core *core;
     struct pw_registry *registry;
+    struct pw_metadata *metadata;
     struct pw_stream *stream;
-    struct spa_hook core_hook, registry_hook, stream_hook;
-    bool started, synced, streaming;
+    struct spa_hook core_hook, registry_hook, metadata_hook, stream_hook;
+    bool started, synced, scan_done, streaming, metadata_listening;
+    bool want_ports, want_defaults;
     int seq;
     Device *rows;
+    uint32_t *row_nodes;
+    uint8_t *row_kinds;
+    char *row_names;
+    char default_source[512], default_sink[512];
+    PortCount *port_counts;
+    size_t port_len, port_cap;
     size_t count, cap;
     char target[512];
     const char *kind;
     uint32_t target_id;
     bool input, stereo;
-    uint32_t first, channels;
+    uint32_t first, second, channels, target_channels;
+    bool have_target_pos;
+    uint32_t target_pos[SPA_AUDIO_MAX_CHANNELS];
     _Atomic bool broken;
     _Atomic uint64_t xruns, frames;
     Ring ring;
@@ -155,8 +177,13 @@ static void transfer(Endpoint *e, Plane left, Plane right, uint32_t n, int64_t p
             if (k+1 == Q && !push(&e->ring, &e->partial)) xrun(e);
         } else {
             if (!k && !pop(&e->ring, &e->partial)) { xrun(e); break; }
-            memcpy(left.data + i*left.step, &e->partial.pcm[k], sizeof(float));
-            if (e->stereo) memcpy(right.data + i*right.step, &e->partial.pcm[Q+k], sizeof(float));
+            if (e->stereo) {
+                memcpy(left.data + i*left.step, &e->partial.pcm[k], sizeof(float));
+                memcpy(right.data + i*right.step, &e->partial.pcm[Q+k], sizeof(float));
+            } else {
+                float mono = 0.5f * (e->partial.pcm[k] + e->partial.pcm[Q+k]);
+                memcpy(left.data + i*left.step, &mono, sizeof(float));
+            }
         }
         e->offset = (k+1) % Q;
     }
@@ -208,7 +235,7 @@ static bool buffers(Endpoint *e, struct pw_buffer *pb, int64_t pts) {
         pb->size = n;
     }
     if (!n) return true;
-    uint32_t l = e->first, r = l + e->stereo;
+    uint32_t l = e->first, r = e->stereo ? e->second : e->first;
     Plane a = planes[planar ? l : 0], z = planes[planar ? r : 0];
     if (!planar) { a.data += l*sizeof(float); z.data += r*sizeof(float); }
     transfer(e, a, z, n, pts);
@@ -266,18 +293,236 @@ static uint32_t number(const char *text, uint32_t fallback, uint32_t limit) {
     return x ? x : fallback;
 }
 
+static uint32_t parse_port_id(const char *text) {
+    if (!text || !*text) return UINT32_MAX;
+    uint32_t x = 0;
+    for (; *text; ++text) {
+        unsigned digit = (unsigned)(*text - '0');
+        if (digit > 9 || x > (UINT32_MAX - 1u - digit)/10u) return UINT32_MAX;
+        x = x*10u + digit;
+    }
+    return x;
+}
+
+static bool is_audio_dsp(const char *dsp) {
+    return !dsp || !*dsp || strstr(dsp, "audio") != NULL;
+}
+
+static uint32_t parse_spa_channel(const char *s) {
+    if (!s || !*s) return SPA_AUDIO_CHANNEL_UNKNOWN;
+    static const struct { const char *name; uint32_t ch; } map[] = {
+        {"MONO", SPA_AUDIO_CHANNEL_MONO}, {"FL", SPA_AUDIO_CHANNEL_FL},
+        {"FR", SPA_AUDIO_CHANNEL_FR}, {"FC", SPA_AUDIO_CHANNEL_FC},
+        {"LFE", SPA_AUDIO_CHANNEL_LFE}, {"SL", SPA_AUDIO_CHANNEL_SL},
+        {"SR", SPA_AUDIO_CHANNEL_SR}, {"FLC", SPA_AUDIO_CHANNEL_FLC},
+        {"FRC", SPA_AUDIO_CHANNEL_FRC}, {"RC", SPA_AUDIO_CHANNEL_RC},
+        {"RL", SPA_AUDIO_CHANNEL_RL}, {"RR", SPA_AUDIO_CHANNEL_RR},
+        {"TC", SPA_AUDIO_CHANNEL_TC}, {"TFL", SPA_AUDIO_CHANNEL_TFL},
+        {"TFC", SPA_AUDIO_CHANNEL_TFC}, {"TFR", SPA_AUDIO_CHANNEL_TFR},
+        {"TRL", SPA_AUDIO_CHANNEL_TRL}, {"TRC", SPA_AUDIO_CHANNEL_TRC},
+        {"TRR", SPA_AUDIO_CHANNEL_TRR}, {"RLC", SPA_AUDIO_CHANNEL_RLC},
+        {"RRC", SPA_AUDIO_CHANNEL_RRC}, {"FLW", SPA_AUDIO_CHANNEL_FLW},
+        {"FRW", SPA_AUDIO_CHANNEL_FRW}, {"LFE2", SPA_AUDIO_CHANNEL_LFE2},
+        {"FLH", SPA_AUDIO_CHANNEL_FLH}, {"FCH", SPA_AUDIO_CHANNEL_FCH},
+        {"FRH", SPA_AUDIO_CHANNEL_FRH}, {"TFLC", SPA_AUDIO_CHANNEL_TFLC},
+        {"TFRC", SPA_AUDIO_CHANNEL_TFRC}, {"TSL", SPA_AUDIO_CHANNEL_TSL},
+        {"TSR", SPA_AUDIO_CHANNEL_TSR}, {"LLFE", SPA_AUDIO_CHANNEL_LLFE},
+        {"LLFR", SPA_AUDIO_CHANNEL_LLFE}, {"RLFE", SPA_AUDIO_CHANNEL_RLFE},
+        {"BC", SPA_AUDIO_CHANNEL_BC}, {"BLC", SPA_AUDIO_CHANNEL_BLC},
+        {"BRC", SPA_AUDIO_CHANNEL_BRC},
+    };
+    for (size_t i = 0; i < sizeof(map)/sizeof(map[0]); ++i) {
+        if (!strcmp(s, map[i].name)) return map[i].ch;
+    }
+    if (!strncmp(s, "AUX", 3) && s[3]) {
+        uint32_t idx = 0;
+        for (const char *p = s + 3; *p; ++p) {
+            unsigned d = (unsigned)(*p - '0');
+            if (d > 9 || idx > 64) return SPA_AUDIO_CHANNEL_UNKNOWN;
+            idx = idx * 10 + d;
+        }
+        if (idx < SPA_AUDIO_MAX_CHANNELS) return SPA_AUDIO_CHANNEL_START_Aux + idx;
+    }
+    return SPA_AUDIO_CHANNEL_UNKNOWN;
+}
+
+enum { RK_SOURCE = 0, RK_SINK = 1, RK_MONITOR = 2, RK_APP = 3 };
+
+static PortCount *port_count_for(Endpoint *e, uint32_t node_id, bool create) {
+    for (size_t i = 0; i < e->port_len; ++i) {
+        if (e->port_counts[i].node_id == node_id) return &e->port_counts[i];
+    }
+    if (!create || e->port_len >= 4096) return NULL;
+    if (e->port_len == e->port_cap) {
+        size_t ncap = e->port_cap ? e->port_cap * 2 : 64;
+        if (ncap > 4096) ncap = 4096;
+        PortCount *next = realloc(e->port_counts, ncap * sizeof(*next));
+        if (!next) return NULL;
+        e->port_counts = next;
+        e->port_cap = ncap;
+    }
+    PortCount *pc = &e->port_counts[e->port_len++];
+    *pc = (PortCount){ .node_id = node_id };
+    return pc;
+}
+
+static uint32_t ports_for_kind(const PortCount *pc, uint8_t rkind) {
+    if (!pc) return 0;
+    if (rkind == RK_SINK) return pc->in_ports;
+    if (rkind == RK_MONITOR) return pc->mon_ports ? pc->mon_ports : pc->in_ports;
+    return pc->out_ports;
+}
+
+static uint8_t kind_code(const char *kind) {
+    if (!strcmp(kind, "sink:")) return RK_SINK;
+    if (!strcmp(kind, "monitor:")) return RK_MONITOR;
+    if (!strcmp(kind, "app:")) return RK_APP;
+    return RK_SOURCE;
+}
+
+static void apply_port_counts(Endpoint *e) {
+    if (e->kind) {
+        /* Only microphone sources (source:) preserve native multi-channel
+         * positions; monitor: and app: stay <= 2 ch so PipeWire downmixes. */
+        e->have_target_pos = false;
+        if (e->target_id != PW_ID_ANY && !strcmp(e->kind, "source:")) {
+            const PortCount *p = port_count_for(e, e->target_id, false);
+            if (p && p->out_ports > 0 && p->out_ports <= SPA_AUDIO_MAX_CHANNELS) {
+                uint32_t pc = p->out_ports;
+                e->target_channels = pc;
+                if (p->out_stored == pc) {
+                    PortEntry sorted[SPA_AUDIO_MAX_CHANNELS];
+                    memcpy(sorted, p->out_list, pc * sizeof(PortEntry));
+                    /* Stable insertion sort by port.id (may be non-contiguous). */
+                    for (uint32_t i = 1; i < pc; ++i) {
+                        PortEntry cur = sorted[i];
+                        uint32_t j = i;
+                        while (j > 0 && sorted[j - 1].id > cur.id) {
+                            sorted[j] = sorted[j - 1];
+                            --j;
+                        }
+                        sorted[j] = cur;
+                    }
+                    bool all_known = true;
+                    for (uint32_t i = 0; i < pc && all_known; ++i) {
+                        if (sorted[i].ch == SPA_AUDIO_CHANNEL_UNKNOWN ||
+                            (pc > 1 && sorted[i].id == UINT32_MAX)) {
+                            all_known = false;
+                            break;
+                        }
+                        for (uint32_t k = 0; k < i; ++k) {
+                            if (sorted[k].ch == sorted[i].ch) { all_known = false; break; }
+                        }
+                    }
+                    if (all_known) {
+                        for (uint32_t i = 0; i < pc; ++i) e->target_pos[i] = sorted[i].ch;
+                        e->have_target_pos = true;
+                    }
+                }
+            }
+        }
+        return;
+    }
+    size_t limit = e->count < e->cap ? e->count : e->cap;
+    for (size_t i = 0; i < limit; ++i) {
+        uint8_t rk = e->row_kinds[i];
+        uint32_t pc = ports_for_kind(port_count_for(e, e->row_nodes[i], false), rk);
+        if (pc > 0 && pc <= SPA_AUDIO_MAX_CHANNELS) e->rows[i].channels = pc;
+        if (e->row_names) {
+            const char *rn = e->row_names + i * 512;
+            if (rk == RK_SOURCE && e->default_source[0] && !strcmp(rn, e->default_source))
+                e->rows[i].preferred = 1;
+            else if ((rk == RK_SINK || rk == RK_MONITOR) && e->default_sink[0] && !strcmp(rn, e->default_sink))
+                e->rows[i].preferred = 1;
+        }
+    }
+}
+
+/* Decide stream channel count, positions and whether to set stream.dont-remix.
+ * Returns false if a non-source input asks for more than 2 channels. */
+static bool plan_stream_layout(Endpoint *e, struct spa_audio_info_raw *info, bool *dont_remix) {
+    *dont_remix = false;
+    bool is_source = e->input && e->kind && !strcmp(e->kind, "source:");
+    if (e->input && e->kind && !is_source && e->channels > 2) return false;
+    if (is_source && e->have_target_pos &&
+        e->target_channels >= e->channels && e->target_channels <= SPA_AUDIO_MAX_CHANNELS) {
+        e->channels = e->target_channels;
+        *dont_remix = true;
+    }
+    *info = (struct spa_audio_info_raw){
+        .format = SPA_AUDIO_FORMAT_F32P,
+        .rate = RATE,
+        .channels = e->channels,
+        .position = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR },
+    };
+    if (*dont_remix) {
+        memcpy(info->position, e->target_pos, e->channels * sizeof(uint32_t));
+    } else if (e->channels == 1) {
+        info->position[0] = SPA_AUDIO_CHANNEL_MONO;
+    } else if (e->channels > 2) {
+        info->flags = SPA_AUDIO_FLAG_UNPOSITIONED;
+    }
+    return true;
+}
+
+static int metadata_property(void *data, uint32_t subject, const char *key,
+                             const char *type, const char *value) {
+    (void)type;
+    Endpoint *e = data;
+    if (subject != 0 || e->scan_done) return 0;
+    if (!key) {
+        e->default_source[0] = '\0';
+        e->default_sink[0] = '\0';
+        return 0;
+    }
+    char *dst = NULL;
+    if (!strcmp(key, "default.audio.source")) dst = e->default_source;
+    else if (!strcmp(key, "default.audio.sink")) dst = e->default_sink;
+    else return 0;
+    dst[0] = '\0';
+    if (value && *value) {
+        struct pw_properties *p = pw.properties_new_string(value);
+        if (p) {
+            const char *name = pw.properties_get(p, "name");
+            if (name && *name) {
+                size_t len = strlen(name);
+                if (len < 512) {
+                    memcpy(dst, name, len);
+                    dst[len] = '\0';
+                }
+            }
+            pw.properties_free(p);
+        }
+    }
+    return 0;
+}
+
+static const struct pw_metadata_events metadata_events = {
+    .version = PW_VERSION_METADATA_EVENTS, .property = metadata_property
+};
+
 static void describe(Endpoint *e, uint32_t id, const struct spa_dict *props, const char *kind) {
     const char *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
     const char *serial = spa_dict_lookup(props, PW_KEY_OBJECT_SERIAL);
     const char *key = serial && *serial ? serial : name;
     if (!key || !*key || strlen(key) + strlen(kind) >= sizeof(e->target)) return;
     if (e->kind) {
-        if (!strcmp(e->kind, kind) && (!strcmp(e->target, key) || (name && !strcmp(e->target, name))))
+        if (!strcmp(e->kind, kind) && (!strcmp(e->target, key) || (name && !strcmp(e->target, name)))) {
             e->target_id = id;
+            e->target_channels = number(spa_dict_lookup(props, PW_KEY_AUDIO_CHANNELS), 0, SPA_AUDIO_MAX_CHANNELS);
+        }
         return;
     }
     if (e->count++ >= e->cap) return;
-    Device *d = &e->rows[e->count-1];
+    size_t idx = e->count - 1;
+    if (e->row_nodes) e->row_nodes[idx] = id;
+    if (e->row_kinds) e->row_kinds[idx] = kind_code(kind);
+    if (e->row_names) {
+        char *rn = e->row_names + idx * 512;
+        rn[0] = '\0';
+        if (name && *name && strlen(name) < 512) memcpy(rn, name, strlen(name) + 1);
+    }
+    Device *d = &e->rows[idx];
     *d = (Device){ .input = strcmp(kind, "sink:") != 0,
                    .rate = number(spa_dict_lookup(props, PW_KEY_AUDIO_RATE), RATE, 768000),
                    .channels = number(spa_dict_lookup(props, PW_KEY_AUDIO_CHANNELS), 2, SPA_AUDIO_MAX_CHANNELS) };
@@ -296,7 +541,44 @@ static void global(void *data, uint32_t id, uint32_t permissions, const char *ty
                    uint32_t version, const struct spa_dict *props) {
     (void)permissions; (void)version;
     Endpoint *e = data;
-    if (!props || strcmp(type, PW_TYPE_INTERFACE_Node)) return;
+    if (!props || e->scan_done) return;
+    if (!strcmp(type, PW_TYPE_INTERFACE_Metadata)) {
+        if (!e->want_defaults || e->metadata) return;
+        const char *mname = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
+        if (!mname || strcmp(mname, "default")) return;
+        e->metadata = pw_registry_bind(e->registry, id, type, PW_VERSION_METADATA, 0);
+        if (e->metadata && pw_metadata_add_listener(e->metadata, &e->metadata_hook, &metadata_events, e) >= 0) {
+            e->metadata_listening = true;
+        }
+        return;
+    }
+    if (!strcmp(type, PW_TYPE_INTERFACE_Port)) {
+        if (!e->want_ports) return;
+        if (!is_audio_dsp(spa_dict_lookup(props, PW_KEY_FORMAT_DSP))) return;
+        uint32_t nid = number(spa_dict_lookup(props, PW_KEY_NODE_ID), 0, UINT32_MAX);
+        const char *dir = spa_dict_lookup(props, PW_KEY_PORT_DIRECTION);
+        if (!nid || !dir) return;
+        PortCount *pc = port_count_for(e, nid, true);
+        if (!pc) return;
+        const char *mon = spa_dict_lookup(props, PW_KEY_PORT_MONITOR);
+        bool is_mon = mon && !strcmp(mon, "true");
+        if (!strcmp(dir, "in")) ++pc->in_ports;
+        else if (!strcmp(dir, "out")) {
+            if (is_mon) {
+                ++pc->mon_ports;
+            } else {
+                if (pc->out_stored < SPA_AUDIO_MAX_CHANNELS) {
+                    pc->out_list[pc->out_stored++] = (PortEntry){
+                        .id = parse_port_id(spa_dict_lookup(props, PW_KEY_PORT_ID)),
+                        .ch = parse_spa_channel(spa_dict_lookup(props, PW_KEY_AUDIO_CHANNEL)),
+                    };
+                }
+                ++pc->out_ports;
+            }
+        }
+        return;
+    }
+    if (strcmp(type, PW_TYPE_INTERFACE_Node)) return;
     const char *cls = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
     if (!cls) return;
     if (!strcmp(cls, "Audio/Source") || !strcmp(cls, "Audio/Source/Virtual"))
@@ -330,6 +612,13 @@ static bool await_state(Endpoint *e, const bool *ready) {
     return !atomic_load(&e->broken);
 }
 
+static bool sync_roundtrip(Endpoint *e) {
+    e->synced = false;
+    e->seq = pw_core_sync(e->core, PW_ID_CORE, 0);
+    if (e->seq < 0) return false;
+    return await_state(e, &e->synced);
+}
+
 static bool connect_graph(Endpoint *e) {
     pthread_once(&once, load);
     if (!available) return false;
@@ -355,10 +644,18 @@ static void destroy(Endpoint *e) {
         pw.stream_disconnect(e->stream);
         pw.stream_destroy(e->stream);
     }
+    if (e->metadata) {
+        if (e->metadata_listening) spa_hook_remove(&e->metadata_hook);
+        pw.proxy_destroy((struct pw_proxy *)e->metadata);
+    }
     if (e->registry) pw.proxy_destroy((struct pw_proxy *)e->registry);
     if (e->core) pw.core_disconnect(e->core);
     if (e->context) pw.context_destroy(e->context);
     if (e->loop) pw.thread_loop_destroy(e->loop);
+    free(e->row_nodes);
+    free(e->row_kinds);
+    free(e->row_names);
+    free(e->port_counts);
     free(e);
 }
 
@@ -367,10 +664,25 @@ uint64_t blood_pw_list(Device *rows, size_t capacity) {
     if (!e) return 0;
     e->rows = rows;
     e->cap = rows ? capacity : 0;
+    if (e->cap > 0) {
+        e->want_ports = true;
+        e->want_defaults = true;
+        e->row_nodes = calloc(e->cap, sizeof(*e->row_nodes));
+        e->row_kinds = calloc(e->cap, sizeof(*e->row_kinds));
+        e->row_names = calloc(e->cap, 512);
+        if (!e->row_nodes || !e->row_kinds || !e->row_names) { destroy(e); return 0; }
+    }
     size_t n = 0;
     if (connect_graph(e)) {
         pw.thread_loop_lock(e->loop);
-        if (await_state(e, &e->synced)) n = e->count;
+        /* First barrier discovers globals (including the "default" metadata
+         * object); second barrier flushes its initial property events. */
+        if (await_state(e, &e->synced) && (!e->metadata_listening || sync_roundtrip(e))) {
+            e->scan_done = true;
+            apply_port_counts(e);
+            n = e->count;
+        }
+        e->scan_done = true;
         e->cap = 0;
         pw.thread_loop_unlock(e->loop);
     }
@@ -395,6 +707,14 @@ static bool route(Endpoint *e, const uint8_t *uid, size_t n) {
 
 static bool link_stream(Endpoint *e) {
     if (!await_state(e, &e->synced) || (e->kind && e->target_id == PW_ID_ANY)) return false;
+    e->scan_done = true;
+    apply_port_counts(e);
+    free(e->port_counts);
+    e->port_counts = NULL;
+    e->port_len = e->port_cap = 0;
+    struct spa_audio_info_raw info;
+    bool dont_remix = false;
+    if (!plan_stream_layout(e, &info, &dont_remix)) return false;
     struct pw_properties *props = pw.properties_new(
         PW_KEY_MEDIA_TYPE, "Audio", PW_KEY_MEDIA_CATEGORY, e->input ? "Capture" : "Playback",
         PW_KEY_MEDIA_ROLE, "Production", PW_KEY_NODE_LATENCY, "128/48000",
@@ -402,6 +722,7 @@ static bool link_stream(Endpoint *e) {
     if (!props) return false;
     if (e->kind && (pw.properties_set(props, PW_KEY_TARGET_OBJECT, e->target) < 0 ||
                     pw.properties_set(props, "node.dont-fallback", "true") < 0 ||
+                    (dont_remix && pw.properties_set(props, "stream.dont-remix", "true") < 0) ||
                     (!strcmp(e->kind, "monitor:") &&
                      pw.properties_set(props, PW_KEY_STREAM_CAPTURE_SINK, "true") < 0))) {
         pw.properties_free(props);
@@ -410,10 +731,6 @@ static bool link_stream(Endpoint *e) {
     e->stream = pw.stream_new(e->core, e->input ? "Audio capture" : "Audio render", props);
     if (!e->stream) return false;
     pw.stream_add_listener(e->stream, &e->stream_hook, &stream_events, e);
-    struct spa_audio_info_raw info = { .format = SPA_AUDIO_FORMAT_F32P,
-        .rate = RATE, .channels = e->channels, .position = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR } };
-    if (e->channels == 1) info.position[0] = SPA_AUDIO_CHANNEL_MONO;
-    if (e->channels > 2) info.flags = SPA_AUDIO_FLAG_UNPOSITIONED;
     uint8_t data[2048];
     struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(data, sizeof(data));
     const struct spa_pod *params[2];
@@ -437,15 +754,19 @@ static Endpoint *lookup(uint64_t h) {
     return i < SLOTS && slots[i].gen == h >> 32 ? slots[i].endpoint : NULL;
 }
 
-uint64_t blood_pw_open(const uint8_t *uid, size_t n, uint32_t first, bool stereo, bool input) {
-    if (first >= SPA_AUDIO_MAX_CHANNELS - (unsigned)stereo) return 0;
+uint64_t blood_pw_open(const uint8_t *uid, size_t n, uint32_t first, uint32_t second, bool stereo, bool input) {
+    uint32_t max_ch = stereo ? (first > second ? first : second) : first;
+    if (max_ch >= SPA_AUDIO_MAX_CHANNELS || (stereo && first == second)) return 0;
     Endpoint *e = calloc(1, sizeof(*e));
     if (!e) return 0;
     e->input = input;
     e->first = first;
+    e->second = stereo ? second : first;
     e->stereo = stereo;
-    e->channels = first + 1 + stereo;
-    if (!route(e, uid, n) || !connect_graph(e)) { destroy(e); return 0; }
+    e->channels = max_ch + 1;
+    if (!route(e, uid, n)) { destroy(e); return 0; }
+    e->want_ports = e->input && e->kind && !strcmp(e->kind, "source:");
+    if (!connect_graph(e)) { destroy(e); return 0; }
     pw.thread_loop_lock(e->loop);
     bool linked = link_stream(e);
     pw.thread_loop_unlock(e->loop);
@@ -527,8 +848,94 @@ static void *producer(void *data) {
     return NULL;
 }
 
+static bool check_port_policy(void) {
+    /* Extended SPA channel names and DSP filtering (S4). */
+    if (parse_spa_channel("FLW") != SPA_AUDIO_CHANNEL_FLW ||
+        parse_spa_channel("FRW") != SPA_AUDIO_CHANNEL_FRW ||
+        parse_spa_channel("RLC") != SPA_AUDIO_CHANNEL_RLC ||
+        parse_spa_channel("RRC") != SPA_AUDIO_CHANNEL_RRC ||
+        parse_spa_channel("LFE2") != SPA_AUDIO_CHANNEL_LFE2 ||
+        parse_spa_channel("TSL") != SPA_AUDIO_CHANNEL_TSL ||
+        parse_spa_channel("TSR") != SPA_AUDIO_CHANNEL_TSR ||
+        parse_spa_channel("LLFE") != SPA_AUDIO_CHANNEL_LLFE ||
+        parse_spa_channel("LLFR") != SPA_AUDIO_CHANNEL_LLFE ||
+        parse_spa_channel("AUX0") != SPA_AUDIO_CHANNEL_AUX0 ||
+        parse_spa_channel("AUX63") != SPA_AUDIO_CHANNEL_START_Aux + 63 ||
+        parse_spa_channel("UNK") != SPA_AUDIO_CHANNEL_UNKNOWN ||
+        parse_spa_channel("UNKNOWN") != SPA_AUDIO_CHANNEL_UNKNOWN ||
+        parse_spa_channel("NA") != SPA_AUDIO_CHANNEL_UNKNOWN) return false;
+    if (!is_audio_dsp(NULL) || !is_audio_dsp("32 bit float mono audio") ||
+        is_audio_dsp("8 bit raw midi")) return false;
+
+    /* Out-of-order, non-zero-based port.id values sort stably for source:. */
+    PortCount pc = {
+        .node_id = 7, .out_ports = 4, .out_stored = 4,
+        .out_list = { {12, SPA_AUDIO_CHANNEL_RL}, {10, SPA_AUDIO_CHANNEL_FL},
+                      {13, SPA_AUDIO_CHANNEL_RR}, {11, SPA_AUDIO_CHANNEL_FR} },
+    };
+    Endpoint e = { .input = true, .kind = "source:", .target_id = 7, .channels = 3,
+                   .port_counts = &pc, .port_len = 1, .port_cap = 1 };
+    apply_port_counts(&e);
+    struct spa_audio_info_raw info;
+    bool dont_remix = false;
+    if (!e.have_target_pos || !plan_stream_layout(&e, &info, &dont_remix) ||
+        !dont_remix || info.channels != 4 ||
+        info.position[0] != SPA_AUDIO_CHANNEL_FL || info.position[1] != SPA_AUDIO_CHANNEL_FR ||
+        info.position[2] != SPA_AUDIO_CHANNEL_RL || info.position[3] != SPA_AUDIO_CHANNEL_RR) return false;
+
+    /* Unknown or duplicate positions keep source: without dont-remix or widening. */
+    pc.out_list[0].ch = SPA_AUDIO_CHANNEL_UNKNOWN;
+    e.channels = 2;
+    apply_port_counts(&e);
+    if (e.have_target_pos || !plan_stream_layout(&e, &info, &dont_remix) ||
+        dont_remix || info.channels != 2) return false;
+    pc.out_list[0].ch = SPA_AUDIO_CHANNEL_FL; /* duplicate FL */
+    e.channels = 2;
+    apply_port_counts(&e);
+    if (e.have_target_pos || !plan_stream_layout(&e, &info, &dont_remix) ||
+        dont_remix || info.channels != 2) return false;
+
+    /* monitor: and app: on 5.1 (6-ch) stay at 2 ch {FL, FR} without dont-remix (S4). */
+    PortCount sur = { .node_id = 9, .in_ports = 6, .mon_ports = 6, .out_ports = 6 };
+    for (int k = 0; k < 2; ++k) {
+        Endpoint m = { .input = true, .kind = k == 0 ? "monitor:" : "app:", .target_id = 9,
+                       .channels = 2, .target_channels = 6, .port_counts = &sur, .port_len = 1, .port_cap = 1 };
+        apply_port_counts(&m);
+        if (m.have_target_pos || !plan_stream_layout(&m, &info, &dont_remix) ||
+            dont_remix || info.channels != 2 ||
+            info.position[0] != SPA_AUDIO_CHANNEL_FL || info.position[1] != SPA_AUDIO_CHANNEL_FR) return false;
+        m.channels = 3;
+        if (plan_stream_layout(&m, &info, &dont_remix)) return false;
+    }
+
+    /* Default metadata marks preferred on source:, sink: and monitor: (S5). */
+    Device rows[4] = { {.channels = 2}, {.channels = 2}, {.channels = 2}, {.channels = 2} };
+    uint32_t rnodes[4] = { 1, 2, 3, 3 };
+    uint8_t rkinds[4] = { RK_SOURCE, RK_SOURCE, RK_SINK, RK_MONITOR };
+    char rnames[4 * 512] = {0};
+    strcpy(rnames + 0 * 512, "mono_cam");
+    strcpy(rnames + 1 * 512, "usb_quad");
+    strcpy(rnames + 2 * 512, "hdmi_51");
+    strcpy(rnames + 3 * 512, "hdmi_51");
+    PortCount pcs[3] = {
+        { .node_id = 1, .out_ports = 1 },
+        { .node_id = 2, .out_ports = 4 },
+        { .node_id = 3, .in_ports = 6, .mon_ports = 6 },
+    };
+    Endpoint list = { .rows = rows, .row_nodes = rnodes, .row_kinds = rkinds, .row_names = rnames,
+                      .count = 4, .cap = 4, .port_counts = pcs, .port_len = 3, .port_cap = 3 };
+    strcpy(list.default_source, "usb_quad");
+    strcpy(list.default_sink, "hdmi_51");
+    apply_port_counts(&list);
+    if (rows[0].channels != 1 || rows[0].preferred != 0 ||
+        rows[1].channels != 4 || rows[1].preferred != 1 ||
+        rows[2].channels != 6 || rows[2].preferred != 1 ||
+        rows[3].channels != 6 || rows[3].preferred != 1) return false;
+    return true;
+}
+
 static bool check_buffers(void) {
-    Endpoint e = { .input = true, .channels = 2, .stereo = true };
+    Endpoint e = { .input = true, .channels = 2, .first = 0, .second = 1, .stereo = true };
     float interleaved[Q] = {0}, l[Q] = {0}, r[Q] = {0};
     for (int i = 0; i < Q; ++i) interleaved[i] = i%2 ? -0.5f : 0.25f;
     struct spa_chunk chunks[2] = { { .size = sizeof(interleaved), .stride = 8 }, {0} };
@@ -543,11 +950,27 @@ static bool check_buffers(void) {
     b.n_datas = 2;
     data[0].data = l;
     if (!buffers(&e, &pb, 0) || l[0] != 0.25f || r[Q-1] != -0.5f) return false;
-    return buffers(&e, &pb, 0) && l[0] == 0 && r[Q-1] == 0 && atomic_load(&e.xruns) == 1;
+    if (!buffers(&e, &pb, 0) || l[0] != 0 || r[Q-1] != 0 || atomic_load(&e.xruns) != 1) return false;
+    // Non-consecutive reversed channels [4, 2] (first=3, second=1) on 4-channel interleaved input.
+    Endpoint nc = { .input = true, .channels = 4, .first = 3, .second = 1, .stereo = true };
+    float quad[4 * Q];
+    for (int i = 0; i < Q; ++i) {
+        quad[4*i] = 0.9f; quad[4*i+1] = -0.375f; quad[4*i+2] = -0.9f; quad[4*i+3] = 0.625f;
+    }
+    struct spa_chunk qchunk = { .size = sizeof(quad), .stride = 16 };
+    struct spa_data qdata = { .chunk = &qchunk, .maxsize = sizeof(quad), .data = quad };
+    struct spa_buffer qb = { .n_datas = 1, .datas = &qdata };
+    struct pw_buffer qpb = { .buffer = &qb, .requested = Q };
+    Block out = {0};
+    if (!buffers(&nc, &qpb, 100) || !pop(&nc.ring, &out)) return false;
+    for (int i = 0; i < Q; ++i) {
+        if (out.pcm[i] != 0.625f || out.pcm[Q+i] != -0.375f) return false;
+    }
+    return true;
 }
 
 uint32_t blood_pw_ring_test(void) {
-    if (!check_buffers()) return 0;
+    if (!check_buffers() || !check_port_policy()) return 0;
     Exercise x = {0};
     Block b = {0};
     for (unsigned i = 0; i < DEPTH; ++i) if (!push(&x.ring, &b)) return 0;

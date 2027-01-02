@@ -42,6 +42,11 @@ priv struct StingerCue {
     len: u64 = 0,
 }
 
+priv struct StingerProbeReq {
+    seq: u64,
+    path: str,
+}
+
 priv enum WipeReply {
     WipeOk { slot: u64, seq: u64, width: u32, height: u32, still_id: u64 },
     WipeErr { slot: u64, seq: u64 },
@@ -650,8 +655,23 @@ priv fn stream_skip(
     true
 }
 
+// Runs slow sequential stinger probes on their own worker so multi-hundred-MB
+// scans cannot delay or starve WipeImage decodes on picture_worker.
+priv fn stinger_probe_worker(b: Bridge) needs { Host } {
+    while !worker_stopping(b) {
+        let .Ok(req) = (try b.probe_reqs.recv()) else { break }
+        if worker_stopping(b) { break }
+        let dur_ms = probe_stinger_host(req.path, b.halt, b.pic_stop)
+        if worker_stopping(b) { break }
+        let val = match dur_ms { .Some(ms) => ms.to_i64(), .None => -1i64 }
+        b.stinger_meta.with { mut map => map.insert(req.path.clone(), val) }
+        b.stinger_rev.fetch_add(1u64, .Release)
+        let _ = b.wipe_done.try_send(.StingerProbed { seq: req.seq, path: req.path, duration_ms: dur_ms })
+    }
+}
+
 // Atomic no-follow sequential container duration probe using Host.picture_open.
-// Runs exclusively off the control and RT media threads on picture_worker.
+// Runs exclusively off the control and RT media threads on stinger_probe_worker.
 priv fn probe_stinger_host(path: str, halt: Atomic<bool>, stop: Atomic<bool>) -> Option<u64> needs { Host } {
     if path.is_empty() { return .None }
     let file_len = 0u64
@@ -1086,7 +1106,7 @@ priv fn poll_all_transition_stingers(mut st: TransitionState) needs { Host, Surf
 priv fn queue_stinger_probe(mut st: TransitionState, b: Bridge, path: str) {
     if path.is_empty() || st.probed_local.contains(path) || st.probe_inflight.contains(path) { return }
     st.req_seq += 1
-    if b.pic_reqs.try_send(.ProbeStinger { seq: st.req_seq, path: path.clone() }).is_ok() {
+    if b.probe_reqs.try_send(StingerProbeReq { seq: st.req_seq, path: path.clone() }).is_ok() {
         st.probe_inflight.push(path.clone())
     }
 }
@@ -1980,26 +2000,29 @@ priv fn program_frame(
     b: Bridge,
     mut mix: Dissolve,
     mut st: TransitionState,
+    mut off: OffscreenPool,
+    mut lcache: LayoutCache,
+    lctx: LayoutCtx,
     setup: isocast.proto.Setup,
     d: Demand,
     due: i64,
     index: u64,
+    pattern_slot: u64,
     live: Vec<LivePicture>,
     clips: Vec<Clip>,
     outgoing: Vec<Clip>,
     text: Option<frame.SurfaceDesc>,
     mut screen: StandIn,
     max_layers: u64,
-) -> compositor.Scene needs { Host, Surfaces, compositor.Compositor } {
+) -> compositor.Scene needs { Host, Surfaces, compositor.Compositor, typeset.Typeset } {
     drain_transition_replies(mut st, b)
     poll_all_transition_stingers(mut st)
     let slot = filter_slot(mut mix, setup.canvas.fps, due, index)
     start_filters(mut mix, setup, d, slot, live, clips)
     let w = setup.canvas.width
     let h = setup.canvas.height
-    let view = View { width: w, height: h, slot: .Some(slot), starts: mix.starts.clone(),
-        time_ns: due_to_ns(due), still: (d.watching & SNAP_ONLY) != 0 }
-    let screen_view = View { width: w, height: h }
+    let view = View { width: w, height: h, slot: .Some(slot), pattern_slot: .Some(pattern_slot),
+        starts: mix.starts.clone(), time_ns: due_to_ns(due), still: (d.watching & SNAP_ONLY) != 0 }
 
     // Cover and any privacy epoch change cut immediately and remember d.changed
     // so an interrupted transition never resumes from the new scene onto itself.
@@ -2009,10 +2032,12 @@ priv fn program_frame(
         mix.steps[0] = BlendStep { scene: d.scene }
         mix.start = d.changed
         mix.epoch = d.epoch
-        let sc = if d.covered { compose_bounded(setup, d, index, view, [], clips, max_layers) }
-            else { compose_bounded(setup, d, index, view, live, clips, max_layers) }
-        decorate_scene(mut sc, d, setup, screen_view, text, mut screen, !d.covered)
-        return sc
+        if d.covered {
+            return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+                [], clips, .None, mut screen, .Report, true, .Live, max_layers)
+        }
+        return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+            live, clips, text, mut screen, .Report, true, .Live, max_layers)
     }
 
     // Move transitions animate item geometry inside motion.blood directly with
@@ -2027,9 +2052,8 @@ priv fn program_frame(
         st.active_wipe_path = ""
         st.shown_scene = d.scene
         st.has_shown = true
-        let sc = compose_bounded(setup, d, index, view, live, clips, max_layers)
-        decorate_scene(mut sc, d, setup, screen_view, text, mut screen, true)
-        return sc
+        return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+            live, clips, text, mut screen, .Report, true, .Live, max_layers)
     }
 
     // Resolve duration for an on-demand stinger whose probe wasn't cached yet.
@@ -2062,16 +2086,14 @@ priv fn program_frame(
         mix.steps[0] = BlendStep { scene: d.scene }
         mix.start = d.changed
         mix.epoch = d.epoch
-        let sc = compose_bounded(setup, d, index, view, live, clips, max_layers)
-        decorate_scene(mut sc, d, setup, screen_view, text, mut screen, true)
-        return sc
+        return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+            live, clips, text, mut screen, .Report, true, .Live, max_layers)
     }
 
     let fmt = if setup.canvas.bit_depth > 8 && caps.supports_fp16 { frame.PixelFormat.Rgba16Float } else { frame.PixelFormat.Bgra8 }
     if !ensure_transition_canvases(mut st, w, h, fmt) {
-        let sc = compose_bounded(setup, d, index, view, live, clips, max_layers)
-        decorate_scene(mut sc, d, setup, screen_view, text, mut screen, true)
-        return sc
+        return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+            live, clips, text, mut screen, .Report, true, .Live, max_layers)
     }
 
     let raw_p = std.num.clamp(elapsed_ticks.to_f64() / dur_ticks.to_f64(), 0.0, 1.0).to_f32()
@@ -2102,45 +2124,43 @@ priv fn program_frame(
     }
 
     let merged_delays: Vec<u64> = []
-    // Render `before` unless already frozen for this transition (freeze_before or interrupted).
+    // Render before unless already frozen for this transition (freeze_before or interrupted).
     if st.frozen_began != d.changed || st.before_desc.is_none() {
         let before_d = d.clone()
         before_d.scene = st.from_scene
         let before_clips = if !outgoing.is_empty() { outgoing } else { clips }
-        let before_scene = compose_bounded(setup, before_d, index, view, live, before_clips, max_layers)
+        let bdom = if !outgoing.is_empty() { CacheDomain.Outgoing } else { CacheDomain.Live }
+        let before_scene = compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, before_d, index, view,
+            live, before_clips, .None, mut screen, .Draw, false, bdom, max_layers)
         if before_scene.active_delays is .Some(ds) {
             for id in ds { if !merged_delays.contains(id) { merged_delays.push(id) } }
         }
         before_scene.active_delays = .None
-        decorate_scene(mut before_scene, before_d, setup, screen_view, .None, mut screen, false)
         let .Some(btok) = next_canvas_token(st.slot_before, st.before_desc.clone(), mut st.active_before) else {
-            let sc = compose_bounded(setup, d, index, view, live, clips, max_layers)
-            decorate_scene(mut sc, d, setup, screen_view, text, mut screen, true)
-            return sc
+            return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+                live, clips, text, mut screen, .Report, true, .Live, max_layers)
         }
         let .Some(bdesc) = render_scene_into_slot(mut gpu, caps, mut before_scene, btok, w, h, fmt) else {
-            let sc = compose_bounded(setup, d, index, view, live, clips, max_layers)
-            decorate_scene(mut sc, d, setup, screen_view, text, mut screen, true)
-            return sc
+            return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+                live, clips, text, mut screen, .Report, true, .Live, max_layers)
         }
         st.before_desc = .Some(bdesc)
         if d.freeze_before { st.frozen_began = d.changed }
     }
 
-    // Always render `after` live on every tick.
-    let after_scene = compose_bounded(setup, d, index, view, live, clips, max_layers)
+    // Always render after live on every tick.
+    let after_scene = compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+        live, clips, text, mut screen, .Report, true, .Live, max_layers)
     if after_scene.active_delays is .Some(ds) {
         for id in ds { if !merged_delays.contains(id) { merged_delays.push(id) } }
     }
     after_scene.active_delays = .None
-    decorate_scene(mut after_scene, d, setup, screen_view, text, mut screen, true)
     let .Some(atok) = next_canvas_token(st.slot_after, st.after_desc.clone(), mut st.active_after) else {
         return after_scene
     }
     let .Some(adesc) = render_scene_into_slot(mut gpu, caps, mut after_scene, atok, w, h, fmt) else {
-        let sc = compose_bounded(setup, d, index, view, live, clips, max_layers)
-        decorate_scene(mut sc, d, setup, screen_view, text, mut screen, true)
-        return sc
+        return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view,
+            live, clips, text, mut screen, .Report, true, .Live, max_layers)
     }
     st.after_desc = .Some(adesc)
 
@@ -2171,8 +2191,8 @@ priv fn program_frame(
     st.prev_duration_ticks = dur_ticks
     st.prev_media_desc = media_desc.clone()
 
-    let .Some(bdesc) = st.before_desc else { return compose_bounded(setup, d, index, view, live, clips, max_layers) }
-    let .Some(adesc) = st.after_desc else { return compose_bounded(setup, d, index, view, live, clips, max_layers) }
+    let .Some(bdesc) = st.before_desc else { return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view, live, clips, text, mut screen, .Report, true, .Live, max_layers) }
+    let .Some(adesc) = st.after_desc else { return compose_resolved(mut gpu, caps, mut off, mut lcache, lctx, setup, d, index, view, live, clips, text, mut screen, .Report, true, .Live, max_layers) }
     let out_scene = build_transition_scene(
         setup, d.tr, raw_p, std.num.max(0i64, elapsed_ticks), dur_ticks,
         w, h, d.epoch, bdesc, adesc, media_desc,
@@ -2637,7 +2657,7 @@ test "blocker 7, epoch-cut and idle-canvas-release in program_frame" {
     defer std.sync.Shared.release_mutex(move mock)
     let sim = compositor.SimOptions.default()
     let caps = sim.caps
-    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), compositor.Compositor.Sim(sim), reactor.Reactor.Disabled } {
+    provide { Host.Disabled, MockTransHost(mock), MockTransSurfaces(mock), compositor.Compositor.Sim(sim), reactor.Reactor.Disabled, typeset.Typeset.Disabled } {
         let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
         defer reactor.Loop.abandon(move io)
         let cover = std.sync.Shared.new_mutex(CoverFrames {})
@@ -2651,43 +2671,46 @@ test "blocker 7, epoch-cut and idle-canvas-release in program_frame" {
         defer compositor.Compositor.close(move gpu)
         let blend = Dissolve {}
         let st = TransitionState {}
+        let off = offscreen_pool_new(ENGINE_OFFSCREEN_BASE, ENGINE_MAX_MASK_BANKS, ENGINE_MAX_OFFSCREEN_BYTES)
+        defer release_offscreen_pool(mut off, mut gpu)
+        let lcache = LayoutCache {}
         let screen = StandIn {}
 
         // Steady state on scene a.
         let d0 = Demand { epoch: 1, scene: 0 }
-        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, setup, d0, 0, 0, [], [], [], .None, mut screen, 64)
+        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, mut off, mut lcache, LayoutCtx {}, setup, d0, 0, 0, 0, [], [], [], .None, mut screen, 64)
         assert st.has_shown && !st.canvases_allocated
 
         // Blocker 7: Move with freeze_before=true keeps incoming scene live (uses live index 5, not frozen index 0).
         let dm = Demand { epoch: 1, scene: 1, moving: true, freeze_before: true, changed: 1000, duration_ticks: 10000, tr: TransitionSpec { kind: TR_MOVE } }
-        let sm = program_frame(mut gpu, caps, b, mut blend, mut st, setup, dm, 2000, 5, [], [], [], .None, mut screen, 64)
+        let sm = program_frame(mut gpu, caps, b, mut blend, mut st, mut off, mut lcache, LayoutCtx {}, setup, dm, 2000, 5, 5, [], [], [], .None, mut screen, 64)
         assert sm.layers.len() == 2 && sm.layers[0].content is .TestPattern { frame_index: 5, .. }
 
         // Start a slide transition, then bump epoch mid-transition (e.g. hiding an app):
         // must cut and NOT resume the slide onto itself on the next frame!
         let ds = Demand { epoch: 1, scene: 0, changed: 20000, duration_ticks: 10000, tr: TransitionSpec { kind: TR_SLIDE } }
-        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, setup, ds, 22000, 6, [], [], [], .None, mut screen, 64)
+        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, mut off, mut lcache, LayoutCtx {}, setup, ds, 22000, 6, 6, [], [], [], .None, mut screen, 64)
         assert st.was_active && st.canvases_allocated
 
         let ds_ep = ds.clone()
         ds_ep.epoch = 2
-        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, setup, ds_ep, 24000, 7, [], [], [], .None, mut screen, 64)
+        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, mut off, mut lcache, LayoutCtx {}, setup, ds_ep, 24000, 7, 7, [], [], [], .None, mut screen, 64)
         assert !st.was_active && !st.canvases_allocated && st.cut_changed == 20000
-        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, setup, ds_ep, 26000, 8, [], [], [], .None, mut screen, 64)
+        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, mut off, mut lcache, LayoutCtx {}, setup, ds_ep, 26000, 8, 8, [], [], [], .None, mut screen, 64)
         assert !st.was_active && !st.canvases_allocated
 
         // After a normal transition finishes, canvases are freed immediately on the idle tick.
         let df = Demand { epoch: 2, scene: 1, changed: 30000, duration_ticks: 5000, tr: TransitionSpec { kind: TR_FADE } }
-        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, setup, df, 32000, 9, [], [], [], .None, mut screen, 64)
+        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, mut off, mut lcache, LayoutCtx {}, setup, df, 32000, 9, 9, [], [], [], .None, mut screen, 64)
         assert st.was_active && st.canvases_allocated
-        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, setup, df, 36000, 10, [], [], [], .None, mut screen, 64)
+        let _ = program_frame(mut gpu, caps, b, mut blend, mut st, mut off, mut lcache, LayoutCtx {}, setup, df, 36000, 10, 10, [], [], [], .None, mut screen, 64)
         assert !st.was_active && !st.canvases_allocated
 
         // R2-B1: four consecutive mid-flight interruptions keep baking into scratch without SlotInUse.
         let t0 = 50000i64
         for step in 0u64..5 {
             let di = Demand { epoch: 2, scene: step % 2, changed: t0 + step.to_i64() * 1000, duration_ticks: 10000, tr: TransitionSpec { kind: TR_FADE } }
-            let _ = program_frame(mut gpu, caps, b, mut blend, mut st, setup, di, t0 + step.to_i64() * 1000 + 500, 20 + step, [], [], [], .None, mut screen, 64)
+            let _ = program_frame(mut gpu, caps, b, mut blend, mut st, mut off, mut lcache, LayoutCtx {}, setup, di, t0 + step.to_i64() * 1000 + 500, 20 + step, 20 + step, [], [], [], .None, mut screen, 64)
             assert st.was_active && !st.active_scratch
             if step > 0 { assert st.frozen_began == di.changed }
         }

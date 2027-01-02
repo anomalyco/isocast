@@ -39,6 +39,11 @@ enum {
 static const uint64_t SLOW_BLOCK_NS = UINT64_C(10000000);
 static const uint64_t BUSY_DRAIN_RETRY_NS = UINT64_C(10000000);
 static const uint64_t BUSY_CAP_RETRY_NS = UINT64_C(50000000);
+static const uint64_t VST_CAP_GRACE_NS = UINT64_C(300000000);
+// Backoffs total 4.2 s so a remapped replacement keeps retrying past a
+// predecessor's worst-case 2 s launch deadline plus 1.5 s stop/job wait.
+static const uint64_t VST_RETRY_WINDOW_NS = UINT64_C(4000000000);
+static const DWORD VST_START_BACKOFF_MS[6] = { 50, 150, 400, 800, 1200, 1600 };
 static const float MAX_FILTERED_SAMPLE = 63.095734f;
 
 static float safe_pcm(float x) {
@@ -241,12 +246,12 @@ uint64_t iso_vst_cache_get(uint8_t *out, size_t cap) {
     return n;
 }
 
-void iso_vst_cache_set(const uint8_t *data, size_t len) {
-    if (len > VST3_MAX_FRAME) return;
+bool iso_vst_cache_set(const uint8_t *data, size_t len) {
+    if (len > VST3_MAX_FRAME) return false;
     uint8_t *copy = NULL;
     if (len > 0) {
         copy = malloc(len);
-        if (!copy) return;
+        if (!copy) return false;
         memcpy(copy, data, len);
     }
     AcquireSRWLockExclusive(&vst_cache_mu);
@@ -254,6 +259,17 @@ void iso_vst_cache_set(const uint8_t *data, size_t len) {
     vst_cache_buf = copy;
     vst_cache_len = len;
     ReleaseSRWLockExclusive(&vst_cache_mu);
+    return true;
+}
+
+static _Atomic bool vst_scan_cancel = false;
+
+void iso_vst_scan_cancel(bool cancel) {
+    atomic_store_explicit(&vst_scan_cancel, cancel, memory_order_release);
+}
+
+bool iso_vst_scan_cancelled(void) {
+    return atomic_load_explicit(&vst_scan_cancel, memory_order_acquire);
 }
 
 /* =========================================================================
@@ -1315,6 +1331,7 @@ uint64_t iso_vst3_probe(const uint8_t *exe, size_t elen, const uint8_t *ctrl_ep,
     memcpy(s_exe, exe, elen); s_exe[elen] = 0;
     memcpy(s_ctrl, ctrl_ep, celen); s_ctrl[celen] = 0;
 
+    if (iso_vst_scan_cancelled()) return 0;
     Vst3Host h;
     vst3_host_init(&h);
     uint64_t got = 0;
@@ -1878,6 +1895,8 @@ typedef struct Vst3AudioStream {
     bool no_worker;
     bool cap_wait;
     uint32_t bus;
+    uint32_t id;
+    bool retry_start;
     uint8_t *config;
     size_t config_len;
 
@@ -1908,7 +1927,10 @@ typedef struct Vst3AudioStream {
     unsigned buffered;
     unsigned missed;
     uint64_t first_miss_ns;
+    uint64_t last_used_ns;
+    bool started;
     bool reset;
+    bool silent_until_ready;
     bool has_early;
     Vst3OutItem early;
     float dry[VST3_DELAY][VST3_SAMPLES];
@@ -1921,6 +1943,10 @@ typedef struct Vst3AudioStream {
 
 static SRWLOCK vst3_audio_mu = SRWLOCK_INIT;
 static Vst3AudioStream *vst3_mixers[VST3_BUSES][VST3_MAX_HOSTS];
+static bool vst3_pending_silent[VST3_BUSES][VST3_MAX_HOSTS];
+static bool vst3_pending_reopen[VST3_BUSES][VST3_MAX_HOSTS];
+static uint64_t vst3_cap_since[VST3_BUSES][VST3_MAX_HOSTS];
+static uint32_t vst3_demand[VST3_BUSES] = { 0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu };
 static uint64_t vst3_busy_until[VST3_BUSES][VST3_MAX_HOSTS];
 static Vst3AudioStream *vst3_retired_head = NULL;
 static _Atomic unsigned vst3_audio_workers = 0;
@@ -1950,6 +1976,7 @@ static void vst3_audio_reap_nonblocking_locked(void) {
 
 static void vst3_copy_delay_state(Vst3AudioStream *dst, const Vst3AudioStream *src) {
     if (!dst || !src) return;
+    dst->started = src->started;
     dst->epoch = src->epoch;
     dst->next = src->next;
     dst->serial = src->serial;
@@ -1996,6 +2023,12 @@ static Vst3AudioStream *vst3_install_stub_locked(uint32_t id, uint32_t bus,
     stub->no_worker = true;
     stub->cap_wait = cap_wait;
     stub->bus = bus;
+    stub->id = id;
+    stub->silent_until_ready = (bus != 5) && (vst3_pending_silent[bus][id] || (prev && prev->silent_until_ready));
+    if (!cap_wait) {
+        vst3_pending_silent[bus][id] = false;
+        vst3_pending_reopen[bus][id] = false;
+    }
     if (clen) {
         stub->config = malloc(clen);
         if (!stub->config) { free(stub); return NULL; }
@@ -2006,7 +2039,7 @@ static Vst3AudioStream *vst3_install_stub_locked(uint32_t id, uint32_t bus,
     atomic_store_explicit(&stub->failed, true, memory_order_release);
     atomic_store_explicit(&stub->done, true, memory_order_release);
     if (prev) {
-        vst3_copy_delay_state(stub, prev);
+        if (!stub->silent_until_ready) vst3_copy_delay_state(stub, prev);
         vst3_audio_retire_locked(prev);
     }
     vst3_mixers[bus][id] = stub;
@@ -2150,13 +2183,30 @@ static DWORD WINAPI vst3_audio_worker(LPVOID arg) {
     size_t init_len = 0;
     uint8_t token[32];
 
-    bool open_ok = !atomic_load_explicit(&s->retired, memory_order_acquire) &&
-                   vst3_audio_prepare_in_worker(s, exe, ctrl_ep, audio_ep, &init_line, &init_len, token, want_cid) &&
-                   !atomic_load_explicit(&s->retired, memory_order_acquire) &&
-                   vst3_host_launch(&h, exe, ctrl_ep, audio_ep, init_line, init_len, token, true, s->stop_ev, 2000) &&
-                   vst3_ready_matches(h.ready_json, h.ready_len, want_cid) &&
-                   vst3_host_start_reader(&h, false);
-    free(init_line);
+    bool open_ok = false;
+    unsigned max_attempts = s->retry_start ? 7u : 1u;
+    uint64_t retry_until = mono_ns() + VST_RETRY_WINDOW_NS;
+    for (unsigned attempt = 0; attempt < max_attempts; ++attempt) {
+        if (atomic_load_explicit(&s->retired, memory_order_acquire)) break;
+        if (attempt > 0) {
+            if (WaitForSingleObject(s->stop_ev, VST_START_BACKOFF_MS[attempt - 1]) == WAIT_OBJECT_0) break;
+            if (atomic_load_explicit(&s->retired, memory_order_acquire)) break;
+        }
+        bool last_try = attempt > 0 && mono_ns() >= retry_until;
+        vst3_host_init(&h);
+        init_line = NULL;
+        init_len = 0;
+        open_ok = vst3_audio_prepare_in_worker(s, exe, ctrl_ep, audio_ep, &init_line, &init_len, token, want_cid) &&
+                  !atomic_load_explicit(&s->retired, memory_order_acquire) &&
+                  vst3_host_launch(&h, exe, ctrl_ep, audio_ep, init_line, init_len, token, true, s->stop_ev, 2000) &&
+                  vst3_ready_matches(h.ready_json, h.ready_len, want_cid) &&
+                  vst3_host_start_reader(&h, false);
+        free(init_line);
+        init_line = NULL;
+        if (open_ok) break;
+        vst3_host_stop(&h, true);
+        if (last_try) break;
+    }
     if (!open_ok) {
         vst3_host_stop(&h, true);
         if (!atomic_load_explicit(&s->retired, memory_order_acquire)) {
@@ -2265,22 +2315,80 @@ static DWORD WINAPI vst3_audio_worker(LPVOID arg) {
 
 // Spawn an audio worker off the media thread.
 // Returns: 1 = spawned, 0 = transiently busy (retry later), -1 = allocation/OS error.
-static int vst3_audio_spawn_locked(uint32_t id, uint32_t bus, const uint8_t *cfg, size_t clen) {
+static bool vst3_any_draining_locked(void) {
+    for (Vst3AudioStream *cur = vst3_retired_head; cur; cur = cur->next_retired) {
+        if (!atomic_load_explicit(&cur->done, memory_order_acquire)) return true;
+    }
+    return false;
+}
+
+static bool vst3_slot_retiring_locked(uint32_t id, uint32_t bus) {
+    for (Vst3AudioStream *cur = vst3_retired_head; cur; cur = cur->next_retired) {
+        if (cur->bus == bus && cur->id == id &&
+            !atomic_load_explicit(&cur->done, memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool vst3_evict_idle_locked(uint32_t skip_bus, uint32_t skip_id) {
+    uint32_t best_b = 0, best_i = 0;
+    uint64_t best_ns = UINT64_MAX;
+    bool found = false;
+    for (uint32_t b = 0; b < VST3_BUSES; ++b) {
+        if (b == 5) continue;
+        for (uint32_t i = 0; i < VST3_MAX_HOSTS; ++i) {
+            if (b == skip_bus && i == skip_id) continue;
+            if ((vst3_demand[b] & (1u << i)) != 0) continue;
+            Vst3AudioStream *cand = vst3_mixers[b][i];
+            if (!cand || cand->no_worker || atomic_load_explicit(&cand->done, memory_order_acquire) ||
+                atomic_load_explicit(&cand->retired, memory_order_acquire)) continue;
+            if (!found || cand->last_used_ns < best_ns) {
+                best_ns = cand->last_used_ns;
+                best_b = b;
+                best_i = i;
+                found = true;
+            }
+        }
+    }
+    if (!found) return false;
+    Vst3AudioStream *victim = vst3_mixers[best_b][best_i];
+    if (victim->silent_until_ready) vst3_pending_silent[best_b][best_i] = true;
+    vst3_pending_reopen[best_b][best_i] = true;
+    vst3_audio_retire_locked(victim);
+    vst3_mixers[best_b][best_i] = NULL;
+    return true;
+}
+
+static int vst3_audio_spawn_locked(uint32_t id, uint32_t bus, const uint8_t *cfg, size_t clen, uint64_t now) {
     Vst3AudioStream *prev = vst3_mixers[bus][id];
+    if (prev) {
+        if (bus != 5 && prev->silent_until_ready) vst3_pending_silent[bus][id] = true;
+        if (!prev->no_worker) {
+            vst3_audio_retire_locked(prev);
+            vst3_mixers[bus][id] = NULL;
+            prev = NULL;
+        }
+    }
     if (atomic_load_explicit(&vst3_audio_workers, memory_order_acquire) >= VST3_MAX_HOSTS) {
         return 0;
     }
     Vst3AudioStream *s = calloc(1, sizeof *s);
     if (!s) return -1;
     s->bus = bus;
+    s->id = id;
     if (clen) {
         s->config = malloc(clen);
         if (!s->config) { free(s); return -1; }
         memcpy(s->config, cfg, clen);
     }
     s->config_len = clen;
-    if (prev && prev->no_worker) vst3_copy_delay_state(s, prev);
+    s->silent_until_ready = (bus != 5) && vst3_pending_silent[bus][id];
+    if (prev && prev->no_worker && !s->silent_until_ready) vst3_copy_delay_state(s, prev);
     s->reset = true;
+    s->last_used_ns = now;
+    s->retry_start = s->silent_until_ready || vst3_pending_reopen[bus][id];
     s->stop_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     s->work_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!s->stop_ev || !s->work_ev) { vst3_audio_free_stream(s); return -1; }
@@ -2291,10 +2399,44 @@ static int vst3_audio_spawn_locked(uint32_t id, uint32_t bus, const uint8_t *cfg
         vst3_audio_free_stream(s);
         return -1;
     }
+    vst3_pending_silent[bus][id] = false;
+    vst3_pending_reopen[bus][id] = false;
+    vst3_cap_since[bus][id] = 0;
     vst3_mixers[bus][id] = s;
     if (prev) vst3_audio_retire_locked(prev);
     vst3_busy_until[bus][id] = 0;
     return 1;
+}
+
+void iso_vst3_audio_retire(uint32_t id, uint32_t bus) {
+    if (id >= VST3_MAX_HOSTS || bus >= VST3_BUSES || bus == 5) return;
+    AcquireSRWLockExclusive(&vst3_audio_mu);
+    vst3_audio_reap_nonblocking_locked();
+    vst3_busy_until[bus][id] = 0;
+    vst3_cap_since[bus][id] = 0;
+    if (vst3_mixers[bus][id]) {
+        vst3_audio_retire_locked(vst3_mixers[bus][id]);
+        vst3_mixers[bus][id] = NULL;
+    }
+    vst3_pending_silent[bus][id] = true;
+    vst3_pending_reopen[bus][id] = true;
+    ReleaseSRWLockExclusive(&vst3_audio_mu);
+}
+
+bool iso_vst3_audio_latched(uint32_t id, uint32_t bus) {
+    if (id >= VST3_MAX_HOSTS || bus >= VST3_BUSES || bus == 5) return false;
+    AcquireSRWLockExclusive(&vst3_audio_mu);
+    bool out = vst3_pending_silent[bus][id] ||
+               (vst3_mixers[bus][id] && vst3_mixers[bus][id]->silent_until_ready);
+    ReleaseSRWLockExclusive(&vst3_audio_mu);
+    return out;
+}
+
+void iso_vst3_audio_demand(uint32_t bus, uint32_t mask) {
+    if (bus >= VST3_BUSES || bus == 5) return;
+    AcquireSRWLockExclusive(&vst3_audio_mu);
+    vst3_demand[bus] = mask & 0xffffu;
+    ReleaseSRWLockExclusive(&vst3_audio_mu);
 }
 
 // Non-blocking media-thread audio step. Never parses JSON, resolves paths, waits
@@ -2306,51 +2448,103 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
     if (id >= VST3_MAX_HOSTS || bus >= VST3_BUSES || n != 256 || (count && count != 256) || clen > VST3_MAX_FRAME) {
         return 0;
     }
+    uint64_t now = mono_ns();
+    bool cap_grace = false;
     AcquireSRWLockExclusive(&vst3_audio_mu);
     vst3_audio_reap_nonblocking_locked();
     Vst3AudioStream *s = vst3_mixers[bus][id];
-    bool cfg_changed = !s || s->config_len != clen || (clen && memcmp(s->config, cfg, clen) != 0);
-    bool draining = false;
-    if (cfg_changed || (s && s->cap_wait)) {
-        uint64_t now = mono_ns();
-        bool try_spawn = (s && !s->no_worker && cfg_changed) || now >= vst3_busy_until[bus][id];
-        if (try_spawn) {
-            int rc = vst3_audio_spawn_locked(id, bus, cfg, clen);
+    bool privacy_recreate = (s && s->started && bus != 5 && epoch != s->epoch);
+    bool cfg_changed = (s && (s->config_len != clen || (clen && memcmp(s->config, cfg, clen) != 0)));
+    if (privacy_recreate || cfg_changed) {
+        if (bus != 5 && (privacy_recreate || s->silent_until_ready)) vst3_pending_silent[bus][id] = true;
+        vst3_pending_reopen[bus][id] = true;
+        vst3_audio_retire_locked(s);
+        vst3_mixers[bus][id] = NULL;
+        s = NULL;
+        vst3_busy_until[bus][id] = 0;
+        vst3_cap_since[bus][id] = 0;
+        vst3_audio_reap_nonblocking_locked();
+    }
+    if (!s || s->cap_wait) {
+        bool ps = (bus != 5) && (vst3_pending_silent[bus][id] || (s && s->silent_until_ready));
+        if (vst3_slot_retiring_locked(id, bus)) {
+            ReleaseSRWLockExclusive(&vst3_audio_mu);
+            if (ps) memset(block, 0, n * sizeof(float));
+            return 1;
+        }
+        if (now >= vst3_busy_until[bus][id]) {
+            int rc = vst3_audio_spawn_locked(id, bus, cfg, clen, now);
             if (rc == 1) {
                 s = vst3_mixers[bus][id];
             } else if (rc == 0) {
+                bool draining = vst3_any_draining_locked();
+                if (!draining && vst3_evict_idle_locked(bus, id)) draining = true;
+                if (vst3_cap_since[bus][id] == 0) vst3_cap_since[bus][id] = now;
+                cap_grace = draining || (now - vst3_cap_since[bus][id] < VST_CAP_GRACE_NS);
+                vst3_busy_until[bus][id] = now + (draining ? BUSY_DRAIN_RETRY_NS : BUSY_CAP_RETRY_NS);
+                if (ps) {
+                    ReleaseSRWLockExclusive(&vst3_audio_mu);
+                    memset(block, 0, n * sizeof(float));
+                    return cap_grace ? 1 : 0;
+                }
                 // Keep the 6x480 dry delay ring running while all 16 worker slots are busy
                 // so bypassed audio matches the mixer's VST3 latency compensation.
-                // Install first so retiring an active prev worker counts as draining.
-                s = vst3_install_stub_locked(id, bus, cfg, clen, true);
-                draining = (vst3_retired_head != NULL);
-                vst3_busy_until[bus][id] = now + (draining ? BUSY_DRAIN_RETRY_NS : BUSY_CAP_RETRY_NS);
+                if (!s) s = vst3_install_stub_locked(id, bus, cfg, clen, true);
             } else {
+                if (ps) {
+                    ReleaseSRWLockExclusive(&vst3_audio_mu);
+                    memset(block, 0, n * sizeof(float));
+                    return 0;
+                }
                 s = vst3_install_stub_locked(id, bus, cfg, clen, false);
             }
         } else {
-            draining = (vst3_retired_head != NULL);
-            if (!s) {
-                s = vst3_install_stub_locked(id, bus, cfg, clen, true);
-            } else if (cfg_changed && s->no_worker) {
-                s = vst3_install_stub_locked(id, bus, cfg, clen, true);
+            bool draining = vst3_any_draining_locked();
+            cap_grace = draining || (vst3_cap_since[bus][id] != 0 && now - vst3_cap_since[bus][id] < VST_CAP_GRACE_NS);
+            if (ps) {
+                ReleaseSRWLockExclusive(&vst3_audio_mu);
+                memset(block, 0, n * sizeof(float));
+                return cap_grace ? 1 : 0;
             }
+            if (!s) s = vst3_install_stub_locked(id, bus, cfg, clen, true);
         }
     }
+    if (s) s->last_used_ns = now;
     ReleaseSRWLockExclusive(&vst3_audio_mu);
     if (!s) {
         for (unsigned i = 0; i < 256; ++i) block[i] = safe_pcm(block[i]);
-        return draining ? 1 : 0;
+        return cap_grace ? 1 : 0;
     }
 
-    if (epoch != s->epoch || at != s->next) {
+    if (!s->started) {
+        s->started = true;
         s->epoch = epoch;
+        s->pos = s->buffered = 0;
+        s->missed = 0;
+        s->first_miss_ns = 0;
+        s->reset = true;
+    } else if (at != s->next) {
         s->pos = s->buffered = 0;
         s->missed = 0;
         s->first_miss_ns = 0;
         s->reset = true;
     }
     s->next = at + 128;
+
+    if (s->silent_until_ready) {
+        if (atomic_load_explicit(&s->failed, memory_order_acquire)) {
+            memset(block, 0, n * sizeof(float));
+            return 0;
+        }
+        if (!atomic_load_explicit(&s->ready, memory_order_acquire)) {
+            memset(block, 0, n * sizeof(float));
+            s->pos = s->buffered = 0;
+            s->missed = 0;
+            s->first_miss_ns = 0;
+            s->reset = true;
+            return 1;
+        }
+    }
 
     for (unsigned j = 0; j < 128; ++j) {
         unsigned k = (unsigned)(s->serial % VST3_DELAY);
@@ -2394,17 +2588,22 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
                     }
                 }
                 if (got_wet) {
+                    s->silent_until_ready = false;
                     s->missed = 0;
                     s->first_miss_ns = 0;
                 } else {
-                    memcpy(s->playing, s->dry[k], sizeof s->playing);
+                    if (s->silent_until_ready) {
+                        memset(s->playing, 0, sizeof s->playing);
+                    } else {
+                        memcpy(s->playing, s->dry[k], sizeof s->playing);
+                    }
                     if (!got_bypass &&
                         atomic_load_explicit(&s->ready, memory_order_acquire) &&
                         !atomic_load_explicit(&s->failed, memory_order_acquire) &&
                         !atomic_load_explicit(&s->retired, memory_order_acquire)) {
-                        uint64_t now = mono_ns();
-                        if (s->missed == 0) s->first_miss_ns = now;
-                        if (++s->missed >= VST3_MAX_SLOW && now - s->first_miss_ns >= UINT64_C(250000000)) {
+                        uint64_t miss_now = mono_ns();
+                        if (s->missed == 0) s->first_miss_ns = miss_now;
+                        if (++s->missed >= VST3_MAX_SLOW && miss_now - s->first_miss_ns >= UINT64_C(250000000)) {
                             atomic_store_explicit(&s->failed, true, memory_order_release);
                             if (s->stop_ev) SetEvent(s->stop_ev);
                         }
@@ -2446,7 +2645,7 @@ int32_t iso_vst3_audio_step(uint32_t id, uint32_t bus, uint64_t epoch, uint64_t 
             if (s->buffered < VST3_DELAY) ++s->buffered;
         }
     }
-    if (s->cap_wait) return draining ? 1 : 0;
+    if (s->cap_wait) return cap_grace ? 1 : 0;
     return (!s->no_worker &&
             !atomic_load_explicit(&s->failed, memory_order_acquire) &&
             !atomic_load_explicit(&s->bypassed, memory_order_acquire)) ? 1 : 0;
@@ -2456,8 +2655,12 @@ void iso_vst3_audio_close(uint32_t bus) {
     AcquireSRWLockExclusive(&vst3_audio_mu);
     for (uint32_t j = 0; j < VST3_BUSES; ++j) {
         if (bus < VST3_BUSES && bus != j) continue;
+        vst3_demand[j] = 0xffffu;
         for (uint32_t i = 0; i < VST3_MAX_HOSTS; ++i) {
             vst3_busy_until[j][i] = 0;
+            vst3_cap_since[j][i] = 0;
+            vst3_pending_silent[j][i] = false;
+            vst3_pending_reopen[j][i] = false;
             if (vst3_mixers[j][i]) {
                 vst3_audio_retire_locked(vst3_mixers[j][i]);
                 vst3_mixers[j][i] = NULL;

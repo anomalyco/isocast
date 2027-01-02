@@ -233,7 +233,10 @@ priv fn encode_layer(l: compositor.PlannedLayer) -> RawLayer fails { compositor.
             }
         },
         .Ramp10Bit => RawLayer { kind: 4, ..base },
-        .TestPattern { frame_index, seed } => RawLayer { kind: 5, frame_index, seed, ..base },
+        .TestPattern { frame_index, seed, width, height, fps, flash, label_len, label } => {
+            let (meta, pseed) = compositor.pack_test_pattern_meta(width, height, fps, flash, label_len, label, seed)
+            RawLayer { kind: 5, frame_index, seed: pseed, r: meta[0], g: meta[1], b: meta[2], a: meta[3], ..base }
+        },
     }
 }
 
@@ -1744,6 +1747,141 @@ test "luma wipe built-in patterns, image mask and stinger matte match exact pixe
             let top_r = buf[4 * dstride + 4 * 32 + 2].to_i32()
             assert (top_b - 128).abs() <= 2 && (top_r - 127).abs() <= 2
             assert buf[28 * dstride + 4 * 32] == 0 && buf[28 * dstride + 4 * 32 + 2] == 255
+        }
+    }
+}
+
+
+test "source_mask opcode 15, premultiplied input and Rust test_pattern pixels on Metal" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, frame.iosurface.Sys, frame.iosurface.Live, Sys } {
+        if !test_device()? { return }
+        let issuer = compositor.Engine.Issuer.next()
+        provide { LiveIssued(issuer) } {
+            let cfg = compositor.Config { shader_library_path: ensure_test_metallib()?, ..compositor.Config.default() }
+            let eng = compositor.Compositor.open(cfg)?
+            defer compositor.Compositor.close(move eng)
+            let caps = compositor.Compositor.capabilities()?
+            let rgb = frame.ColorInfo { matrix: .Rgb, ..frame.ColorInfo.bt709() }
+
+            // Part A: source_mask opcode 15 (channel, invert, fit, combine Add/Subtract, fail-closed missing) + premultiplied input.
+            let w = 64u32
+            let h = 32u32
+            frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(67, 3, w, h, .Bgra8, rgb))?
+            defer { frame.iosurface.Registry.free_bank(67) ?? () }
+            let dst = frame.Token.new(67, 0, 1)
+            let mask_tok = frame.Token.new(67, 1, 1)
+            let premul_tok = frame.Token.new(67, 2, 1)
+            frame.iosurface.Registry.activate(dst)?
+            frame.iosurface.Registry.activate(mask_tok)?
+            frame.iosurface.Registry.activate(premul_tok)?
+
+            // Mask texture: left half R=255, right half R=0; bottom half G=255, top half G=0; A=255 everywhere.
+            let mstride = frame.iosurface.Registry.plane_info(mask_tok, 0)?.bytes_per_row
+            let mpix = Vec.filled<u8>(mstride.to_u64() * h.to_u64(), 0u8)
+            for y in 0..h.to_u64() {
+                for x in 0..w.to_u64() {
+                    let o = y * mstride.to_u64() + 4 * x
+                    mpix[o] = 0u8
+                    mpix[o + 1] = if y >= 16 { 255u8 } else { 0u8 }
+                    mpix[o + 2] = if x < 32 { 255u8 } else { 0u8 }
+                    mpix[o + 3] = 255u8
+                }
+            }
+            let _ = frame.iosurface.Registry.write_plane(mask_tok, 0, mpix.view_of(), mstride)?
+
+            // Premultiplied half-alpha red surface: BGRA = (0, 0, 128, 128).
+            let pstride = frame.iosurface.Registry.plane_info(premul_tok, 0)?.bytes_per_row
+            let ppix = Vec.filled<u8>(pstride.to_u64() * h.to_u64(), 0u8)
+            for y in 0..h.to_u64() {
+                for x in 0..w.to_u64() {
+                    let o = y * pstride.to_u64() + 4 * x
+                    ppix[o] = 0u8; ppix[o + 1] = 0u8; ppix[o + 2] = 128u8; ppix[o + 3] = 128u8
+                }
+            }
+            let _ = frame.iosurface.Registry.write_plane(premul_tok, 0, ppix.view_of(), pstride)?
+
+            let rect = compositor.Rect.full(w, h)
+            let out = compositor.OutputSpec.new(1, w, h, .Bgra8, rgb, dst)
+            let dstride = frame.iosurface.Registry.plane_info(dst, 0)?.bytes_per_row.to_u64()
+            let buf = Vec.filled<u8>(dstride * h.to_u64(), 0u8)
+
+            // 1. Multi-mask combine: Red (left half) Intersect + Green (bottom half) Add -> top-right stays black, other 3 quadrants lit.
+            let s1 = compositor.Scene.new(w, h, 1)
+            let l1 = compositor.Layer.solid(1, compositor.Rgba.new(0.0, 0.5, 1.0, 1.0), rect, 0)
+            l1.add_source_mask([w, h], [w, h], [w, h], compositor.SourceMaskParams {
+                channel: .Red, threshold: 0.5, softness: 0.0, fit: .Stretch, combine: .Intersect,
+            }, mask_tok)
+            l1.add_source_mask([w, h], [w, h], [w, h], compositor.SourceMaskParams {
+                channel: .Green, threshold: 0.5, softness: 0.0, fit: .Stretch, combine: .Add,
+            }, mask_tok)
+            s1.layers.push(l1)
+            let r1 = compositor.Compositor.execute(mut eng, compositor.plan(s1, [out.clone()], 1, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, r1.fence)?
+            let _ = frame.iosurface.Registry.read_plane(dst, 0, mut buf.view_of_mut())?
+            // Top-left (8, 8): lit (B=255); Top-right (48, 8): masked out (B=0); Bottom-right (48, 24): added back (B=255).
+            assert buf[8 * dstride + 4 * 8] >= 253 && buf[8 * dstride + 4 * 48] <= 2 && buf[24 * dstride + 4 * 48] >= 253
+
+            // 2. Fail-closed missing source_mask hides subject completely.
+            let s2 = compositor.Scene.new(w, h, 1)
+            let l2 = compositor.Layer.solid(1, compositor.Rgba.new(1.0, 1.0, 1.0, 1.0), rect, 0)
+            l2.passes.push(compositor.FilterPass.source_mask_missing([w, h], .Intersect))
+            s2.layers.push(l2)
+            let r2 = compositor.Compositor.execute(mut eng, compositor.plan(s2, [out.clone()], 1, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, r2.fence)?
+            let _ = frame.iosurface.Registry.read_plane(dst, 0, mut buf.view_of_mut())?
+            assert buf[16 * dstride + 4 * 32] == 0 && buf[16 * dstride + 4 * 32 + 2] == 0
+
+            // 3. Premultiplied surface drawn directly preserves (R=128, A=128) without double-premultiplication.
+            let s3 = compositor.Scene.new(w, h, 1)
+            s3.background = compositor.Rgba.transparent()
+            let pdesc = frame.SurfaceDesc { width: w, height: h, format: .Bgra8, color: rgb, token: premul_tok,
+                pts: 0, duration: 1, epoch: 1, flags: frame.SurfaceDesc.Flags { discontinuity: false, key_fill_alpha: false } }
+            let l3 = compositor.Layer.surface(1, pdesc, rect, 0)
+            l3.premultiplied = true
+            s3.layers.push(l3)
+            let r3 = compositor.Compositor.execute(mut eng, compositor.plan(s3, [out], 1, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, r3.fence)?
+            let _ = frame.iosurface.Registry.read_plane(dst, 0, mut buf.view_of_mut())?
+            assert (buf[16 * dstride + 4 * 32 + 2].to_i32() - 128).abs() <= 2 && (buf[16 * dstride + 4 * 32 + 3].to_i32() - 128).abs() <= 2
+
+            // Part B: Rust-matched TestPattern (320x180@30fps, 5x7 '2' glyph at (30..35, 6..13), 4*fps scroll, bottom-quarter flash).
+            let tw = 320u32
+            let th = 180u32
+            frame.iosurface.Registry.alloc_bank(frame.iosurface.BankSpec.new(68, 1, tw, th, .Bgra8, rgb))?
+            defer { frame.iosurface.Registry.free_bank(68) ?? () }
+            let tdst = frame.Token.new(68, 0, 1)
+            frame.iosurface.Registry.activate(tdst)?
+            let tout = compositor.OutputSpec.new(2, tw, th, .Bgra8, rgb, tdst)
+            let tstride = frame.iosurface.Registry.plane_info(tdst, 0)?.bytes_per_row.to_u64()
+            let tbuf = Vec.filled<u8>(tstride * th.to_u64(), 0u8)
+
+            // Frame 15 at 30fps (period=120 -> shift=40px -> bar 1 yellow sits at x=0..39), label="bars2", flash=true.
+            let stp = compositor.Scene.new(tw, th, 1)
+            stp.layers.push(compositor.Layer.test_pattern_rust(1, 15, 7, tw, th, 30, true, "bars2", compositor.Rect.full(tw, th), 0))
+            let rtp = compositor.Compositor.execute(mut eng, compositor.plan(stp, [tout.clone()], 1, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, rtp.fence)?
+            let _ = frame.iosurface.Registry.read_plane(tdst, 0, mut tbuf.view_of_mut())?
+            // '2' top stroke at (31, 6) is white; bottom flash band at (160, 150) is white; yellow bar at (10, 90) is BGRA=(0,191,191).
+            assert tbuf[6 * tstride + 4 * 31 + 2] >= 250
+            assert tbuf[150 * tstride + 4 * 160 + 2] >= 250
+            assert tbuf[90 * tstride + 4 * 10] <= 2 && (tbuf[90 * tstride + 4 * 10 + 1].to_i32() - 191).abs() <= 2 && (tbuf[90 * tstride + 4 * 10 + 2].to_i32() - 191).abs() <= 2
+
+            // Label="bars", flash=false -> (31, 6) is black box background, bottom band (160, 150) is black.
+            let stp2 = compositor.Scene.new(tw, th, 1)
+            stp2.layers.push(compositor.Layer.test_pattern_rust(1, 15, 9, tw, th, 30, false, "bars", compositor.Rect.full(tw, th), 0))
+            let rtp2 = compositor.Compositor.execute(mut eng, compositor.plan(stp2, [tout.clone()], 1, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, rtp2.fence)?
+            let _ = frame.iosurface.Registry.read_plane(tdst, 0, mut tbuf.view_of_mut())?
+            assert tbuf[6 * tstride + 4 * 31 + 2] <= 2 && tbuf[150 * tstride + 4 * 160 + 2] <= 2
+
+            // Label="cam-cam-" packs >= 2^23 in both w0 and w1; 'C' must not round to 'D'.
+            let stp3 = compositor.Scene.new(tw, th, 1)
+            stp3.layers.push(compositor.Layer.test_pattern_rust(1, 0, 11, tw, th, 30, false, "cam-cam-", compositor.Rect.full(tw, th), 0))
+            let rtp3 = compositor.Compositor.execute(mut eng, compositor.plan(stp3, [tout], 1, .None, caps)?)?
+            compositor.Compositor.wait_fence(mut eng, rtp3.fence)?
+            let _ = frame.iosurface.Registry.read_plane(tdst, 0, mut tbuf.view_of_mut())?
+            assert tbuf[6 * tstride + 4 * 6 + 2] <= 2 && tbuf[6 * tstride + 4 * 9 + 2] >= 250 && tbuf[9 * tstride + 4 * 10 + 2] <= 2
+            assert tbuf[6 * tstride + 4 * 30 + 2] <= 2 && tbuf[6 * tstride + 4 * 33 + 2] >= 250 && tbuf[9 * tstride + 4 * 34 + 2] <= 2
         }
     }
 }

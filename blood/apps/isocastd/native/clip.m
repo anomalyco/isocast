@@ -44,6 +44,7 @@ enum {
     CLIP_MAX_COOLDOWN_US = 4000000,
     CLIP_TICK_POLL_BUDGET_US = 6000,
     CLIP_TRACK_AHEAD = 3,
+    CLIP_TRACK_AHEAD_MAX = 6,
 };
 
 static uint64_t clipNowUs(void) {
@@ -72,20 +73,22 @@ typedef struct {
     dispatch_queue_t q;
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    CMSampleBufferRef ring[CLIP_TRACK_AHEAD];
-    unsigned rHead, rCount;
+    CMSampleBufferRef ring[CLIP_TRACK_AHEAD_MAX];
+    unsigned rHead, rCount, aheadCap;
     BOOL running;
     BOOL eof;
     BOOL stopped;
     BOOL pending;
     AVAssetTrack *track;
     NSDictionary *settings;
+    int64_t minFrameDur;
     int64_t last;
 }
 - (BOOL)step;
 - (void)prime;
 - (void)request;
 - (BOOL)poll:(int64_t)ns;
+- (BOOL)isDry;
 - (void)stop;
 @end
 
@@ -156,6 +159,7 @@ typedef struct {
     if (self) {
         pthread_mutex_init(&mu, NULL);
         pthread_cond_init(&cv, NULL);
+        aheadCap = CLIP_TRACK_AHEAD;
     }
     return self;
 }
@@ -176,7 +180,7 @@ typedef struct {
     dispatch_async(q, ^{
         for (;;) {
             pthread_mutex_lock(&self->mu);
-            if (self->stopped || self->eof || self->rCount >= CLIP_TRACK_AHEAD) {
+            if (self->stopped || self->eof || self->rCount >= self->aheadCap) {
                 self->running = NO;
                 pthread_mutex_unlock(&self->mu);
                 break;
@@ -201,7 +205,7 @@ typedef struct {
                 pthread_mutex_unlock(&self->mu);
                 break;
             }
-            unsigned tail = (self->rHead + self->rCount) % CLIP_TRACK_AHEAD;
+            unsigned tail = (self->rHead + self->rCount) % CLIP_TRACK_AHEAD_MAX;
             self->ring[tail] = sb;
             self->rCount++;
             pthread_cond_signal(&self->cv);
@@ -211,7 +215,7 @@ typedef struct {
 }
 - (void)prime {
     pthread_mutex_lock(&mu);
-    BOOL kick = !running && !eof && !stopped && rCount < CLIP_TRACK_AHEAD;
+    BOOL kick = !running && !eof && !stopped && rCount < aheadCap;
     if (kick) running = YES;
     pthread_mutex_unlock(&mu);
     if (kick) [self scheduleFill];
@@ -222,7 +226,7 @@ typedef struct {
     if (rCount > 0) {
         next = ring[rHead];
         ring[rHead] = NULL;
-        rHead = (rHead + 1u) % CLIP_TRACK_AHEAD;
+        rHead = (rHead + 1u) % CLIP_TRACK_AHEAD_MAX;
         rCount--;
         pending = NO;
     } else if (eof) {
@@ -230,7 +234,7 @@ typedef struct {
     } else {
         pending = YES;
     }
-    BOOL kick = !running && !eof && !stopped && rCount < CLIP_TRACK_AHEAD;
+    BOOL kick = !running && !eof && !stopped && rCount < aheadCap;
     if (kick) running = YES;
     pthread_mutex_unlock(&mu);
     if (kick) [self scheduleFill];
@@ -246,15 +250,15 @@ typedef struct {
         struct timespec ts;
         ts.tv_sec = (time_t)(remUs / 1000000u);
         ts.tv_nsec = (long)((remUs % 1000000u) * 1000u);
-        if (pthread_cond_timedwait_relative_np(&cv, &mu, &ts) == ETIMEDOUT) break;
+        if (pthread_cond_timedwait_relative_np(&cv, &mu, &ts) != 0) break;
     }
     if (rCount > 0) {
         next = ring[rHead];
         ring[rHead] = NULL;
-        rHead = (rHead + 1u) % CLIP_TRACK_AHEAD;
+        rHead = (rHead + 1u) % CLIP_TRACK_AHEAD_MAX;
         rCount--;
         pending = NO;
-        BOOL kick = !running && !eof && !stopped && rCount < CLIP_TRACK_AHEAD;
+        BOOL kick = !running && !eof && !stopped && rCount < aheadCap;
         if (kick) running = YES;
         pthread_mutex_unlock(&mu);
         if (kick) [self scheduleFill];
@@ -269,6 +273,13 @@ typedef struct {
     pthread_mutex_unlock(&mu);
     return NO;
 }
+- (BOOL)isDry {
+    if (pending) return YES;
+    pthread_mutex_lock(&mu);
+    BOOL dry = (rCount == 0 && !eof && !stopped);
+    pthread_mutex_unlock(&mu);
+    return dry;
+}
 - (void)stop {
     pthread_mutex_lock(&mu);
     stopped = YES;
@@ -276,7 +287,7 @@ typedef struct {
     pthread_mutex_unlock(&mu);
 }
 - (void)dealloc {
-    for (unsigned k = 0; k < CLIP_TRACK_AHEAD; ++k) {
+    for (unsigned k = 0; k < CLIP_TRACK_AHEAD_MAX; ++k) {
         if (ring[k]) CFRelease(ring[k]);
     }
     if (next) CFRelease(next);
@@ -364,9 +375,25 @@ static BOOL trackStartWithJob(IsoTrack *t, IsoClipJob *job) {
         [reader cancelReading];
         return NO;
     }
+    // AVAssetReaderTrackOutput leaves CMSampleBufferGetDuration invalid on
+    // decoded H.264 frames; capture the track's minimum frame duration on the
+    // background worker so the media thread can tell when a pending frame is
+    // not yet due without blocking.
+    int64_t minDur = 0;
+    if ([t->track.mediaType isEqualToString:AVMediaTypeVideo]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        CMTime mfd = t->track.minFrameDuration;
+#pragma clang diagnostic pop
+        if (CMTIME_IS_NUMERIC(mfd) && mfd.value > 0) {
+            CMTime sc = CMTimeConvertScale(mfd, 48000, kCMTimeRoundingMethod_RoundTowardZero);
+            if (CMTIME_IS_NUMERIC(sc) && sc.value > 0) minDur = sc.value;
+        }
+    }
     t->reader = reader;
     t->output = output;
     t->next = sb;
+    t->minFrameDur = minDur;
     if (!sb) t->eof = YES;
     t->last = -1;
     return YES;
@@ -491,6 +518,9 @@ static IsoClipFile *openClipFile(NSString *name) {
     IsoTrack *video, *audio;
     IsoClipJob *openJob, *vJob, *aJob;
     CVPixelBufferRef image;
+    BOOL hasImagePts;
+    int64_t imagePts;
+    int64_t imageDur;
     uint64_t token;
     double speed;
     int64_t length;
@@ -723,6 +753,15 @@ static IsoClipJob *clipSubmitRestart(IsoClip *c, BOOL restartAudio) {
     return j;
 }
 
+// Give >1x clips the same wall-clock read-ahead cushion as 1x clips (capped at
+// CLIP_TRACK_AHEAD_MAX) without enlarging 1x clips or stingers.
+static unsigned clipAheadCap(double speed) {
+    if (!(speed > 1.0)) return CLIP_TRACK_AHEAD;
+    double want = ceil((double)CLIP_TRACK_AHEAD * speed);
+    if (want >= (double)CLIP_TRACK_AHEAD_MAX) return CLIP_TRACK_AHEAD_MAX;
+    return (unsigned)want;
+}
+
 static int clipPollOpen(IsoClip *c) {
     if (c->open) return 1;
     if (c->openFailed || !c->opening || !c->openJob) return -1;
@@ -747,6 +786,7 @@ static int clipPollOpen(IsoClip *c) {
 
     if (c->video) {
         if (c->loop && c->length <= CLIP_VLOOP_MAX_SAMPLES) c->vloopOk = YES;
+        c->video->aheadCap = clipAheadCap(c->speed);
         [c->video prime];
     }
     if (c->audio) {
@@ -900,11 +940,15 @@ static int clipVideoTrySwapRestart(IsoClip *c) {
     }
     c->video = j->video;
     j->video = nil;
-    if (c->video) [c->video prime];
+    if (c->video) {
+        c->video->aheadCap = clipAheadCap(c->speed);
+        [c->video prime];
+    }
     if (c->vloopOk && !c->vloopReady) {
         clipVLoopFree(c);
         c->vloopOk = YES;
     }
+    c->hasImagePts = NO;
     c->vWrapWaiting = NO;
     c->vPassFrames = 0;
     c->vPassIncomplete = NO;
@@ -914,10 +958,13 @@ static int clipVideoTrySwapRestart(IsoClip *c) {
 static _Thread_local uint64_t gTickPollWinUs = 0;
 static _Thread_local uint64_t gTickPollSpentUs = 0;
 
-// Cap total semaphore wait time across all clips within one tick window so
-// per-clip polls cannot accumulate and stall the recording loop.
-static BOOL clipPollTrack(IsoTrack *v, uint64_t wantUs, uint32_t fps) {
+// Cap total wait time across all clips within one tick window so per-clip polls
+// cannot accumulate and stall the recording loop. Split the remaining budget
+// across this clip and any later dry clips so earlier slots cannot starve a
+// later >1x clip, while a lone dry clip may use the full remaining budget.
+static BOOL clipPollTrack(uint32_t slotIdx, IsoTrack *v, bool waitDue, uint32_t fps) {
     if (!v->pending) return YES;
+    if (!waitDue) return [v poll:0];
     uint64_t now = clipNowUs();
     uint64_t winUs = fps > 0 ? (500000u / (uint64_t)fps) : 10000u;
     if (winUs < 4000u) winUs = 4000u;
@@ -929,13 +976,28 @@ static BOOL clipPollTrack(IsoTrack *v, uint64_t wantUs, uint32_t fps) {
     int64_t ns = 0;
     if (gTickPollSpentUs < CLIP_TICK_POLL_BUDGET_US) {
         uint64_t rem = CLIP_TICK_POLL_BUDGET_US - gTickPollSpentUs;
-        uint64_t use = wantUs < rem ? wantUs : rem;
+        unsigned dry = 1u;
+        for (uint32_t k = slotIdx + 1u; k < MAX_CLIPS; ++k) {
+            IsoClip *oc = clip(k);
+            if (oc && oc->open && oc->video && !oc->vSingleFrame && !oc->vloopReady &&
+                !oc->vWrapWaiting && [oc->video isDry]) {
+                dry++;
+            }
+        }
+        uint64_t use = rem / (uint64_t)dry;
         ns = (int64_t)(use * 1000u);
     }
     uint64_t t0 = clipNowUs();
     BOOL ok = [v poll:ns];
     uint64_t t1 = clipNowUs();
-    if (t1 > t0) gTickPollSpentUs += t1 - t0;
+    if (t1 > t0) {
+        gTickPollSpentUs += t1 - t0;
+        // If timer coalescing or VM jitter overslept a full window, do not let
+        // the very next clip on the same tick immediately reset the budget.
+        if (gTickPollSpentUs >= CLIP_TICK_POLL_BUDGET_US && t1 - gTickPollWinUs >= winUs) {
+            gTickPollWinUs = t1;
+        }
+    }
     return ok;
 }
 
@@ -992,6 +1054,7 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
         // drop it so a stale frame never shows while restarting or on a late pts.
         if (rewind && (c->vWrapWaiting || due < v->last || c->vPassFrames == 0)) {
             if (c->image) { CVPixelBufferRelease(c->image); c->image = NULL; }
+            c->hasImagePts = NO;
         }
         if (c->vWrapWaiting || due < v->last) {
             c->vWrapWaiting = YES;
@@ -1004,7 +1067,9 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
             v = c->video;
         }
         v->last = due;
-        if (!clipPollTrack(v, 3000u, fps)) {
+        bool initDue = !(c->image && c->hasImagePts && c->imageDur > 0 &&
+            c->imagePts <= INT64_MAX - c->imageDur && c->imagePts + c->imageDur > due);
+        if (!clipPollTrack(i, v, initDue, fps)) {
             if (c->image) return bindImage(c, token, w, h);
             *w = 3u;
             return false;
@@ -1040,13 +1105,18 @@ bool iso_clip_frame(uint32_t i, uint64_t token, uint64_t slot, uint32_t fps, uin
             // Only spend shared poll budget when the following sample can
             // still be due on this tick; otherwise let the ring refill off-thread.
             CMTime durT = CMSampleBufferGetDuration(v->next);
-            int64_t dur = (CMTIME_IS_NUMERIC(durT) && durT.value > 0)
-                ? CMTimeConvertScale(durT, 48000, kCMTimeRoundingMethod_Default).value
-                : 0;
-            uint64_t waitUs = (dur > 0 && nextPos <= INT64_MAX - dur && nextPos + dur > due) ? 0u : 2000u;
+            int64_t dur = v->minFrameDur;
+            if (CMTIME_IS_NUMERIC(durT) && durT.value > 0) {
+                CMTime sc = CMTimeConvertScale(durT, 48000, kCMTimeRoundingMethod_RoundTowardZero);
+                if (CMTIME_IS_NUMERIC(sc) && sc.value > 0) dur = sc.value;
+            }
+            c->imagePts = nextPos;
+            c->imageDur = dur;
+            c->hasImagePts = YES;
+            bool moreDue = !(dur > 0 && nextPos <= INT64_MAX - dur && nextPos + dur > due);
             uint64_t t0 = clipNowUs();
             [v request];
-            BOOL landed = clipPollTrack(v, waitUs, fps);
+            BOOL landed = clipPollTrack(i, v, moreDue, fps);
             uint64_t t1 = clipNowUs();
             if (landed && !v->next && v->reader.status == AVAssetReaderStatusFailed) return false;
             if (advancing) {

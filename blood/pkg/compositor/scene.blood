@@ -115,7 +115,16 @@ pub enum LayerContent {
     Surface(frame.SurfaceDesc),
     Solid(Rgba),
     Ramp10Bit,
-    TestPattern { frame_index: u64, seed: u32 },
+    TestPattern {
+        frame_index: u64,
+        seed: u32,
+        width: u32 = 0,
+        height: u32 = 0,
+        fps: u32 = 0,
+        flash: bool = false,
+        label_len: u8 = 0,
+        label: [u8; 16] = [0; 16],
+    },
 }
 
 // A parent scene item can show just a window onto its children. Map a
@@ -181,6 +190,8 @@ pub struct Layer {
     // Optional inset inside the fixed item, in normalized local coordinates.
     pub picture: Option<Rect> = .None,
     pub background: Option<Rgba> = .None,
+    // True when a Surface layer already carries premultiplied RGB (e.g. offscreen scene canvas).
+    pub premultiplied: bool = false,
     // Optional secondary mask or matte surface sampled by opcode-20 filter passes.
     pub mask: Option<frame.SurfaceDesc> = .None,
     pub mask_crop: Rect = Rect.unit(),
@@ -218,6 +229,64 @@ pub fn Layer.test_pattern(id: u64, frame_index: u64, seed: u32, dst_rect: Rect, 
     }
 }
 
+pub fn Layer.test_pattern_rust(
+    id: u64, frame_index: u64, seed: u32, width: u32, height: u32, fps: u32,
+    flash: bool, raw_label: str, dst_rect: Rect, z: i32,
+) -> Layer {
+    let label = [0u8; 16]
+    let bytes: [u8] = raw_label
+    let n = std.num.min(bytes.len(), 13u64)
+    for i in 0..n {
+        let c = bytes[i]
+        label[i] = if c >= 'a' && c <= 'z' { c - 32 } else { c }
+    }
+    Layer {
+        id,
+        content: .TestPattern {
+            frame_index, seed, width, height, fps, flash,
+            label_len: n.to_u8(), label,
+        },
+        src_crop: Rect.unit(), dst_rect,
+        fit: .Stretch, corner_radius: 0.0, opacity: 1.0, blend: .Normal,
+        visible: true, rotation_rad: 0.0, z, filter_tag: 0,
+    }
+}
+
+priv fn tp_glyph_code(c: u8) -> u32 {
+    if c == ' ' { return 0u32 }
+    if c >= '0' && c <= '9' { return 1u32 + (c - '0').to_u32() }
+    if c >= 'A' && c <= 'Z' { return 11u32 + (c - 'A').to_u32() }
+    if c >= 'a' && c <= 'z' { return 11u32 + (c - 'a').to_u32() }
+    if c == ':' { return 37u32 }
+    if c == '.' { return 38u32 }
+    if c == '-' { return 39u32 }
+    if c == '+' { return 40u32 }
+    41u32
+}
+
+/// Pack Rust TestPattern metadata into the layer's unused solid[4] + seed uniforms
+/// without changing native ABI struct sizes. When fps == 0, preserves legacy mode.
+pub fn pack_test_pattern_meta(
+    width: u32, height: u32, fps: u32, flash: bool,
+    label_len: u8, label: [u8; 16], seed: u32,
+) -> ([f32; 4], u32) {
+    if fps == 0 { return ([0.0f32; 4], seed) }
+    let w = std.num.clamp(width, 1u32, 8192u32)
+    let h = std.num.clamp(height, 1u32, 8192u32)
+    let f = std.num.clamp(fps, 1u32, 240u32)
+    let len = std.num.min(label_len.to_u32(), 13u32)
+    let codes = [0u32; 13]
+    for i in 0..len.to_u64() {
+        codes[i] = tp_glyph_code(label[i])
+    }
+    let p0 = (w | (f << 14)).to_f32()
+    let p1 = (h | (len << 14) | ((if flash { 1u32 } else { 0u32 }) << 19)).to_f32()
+    let p2 = (codes[0] | (codes[1] << 6) | (codes[2] << 12) | (codes[3] << 18)).to_f32()
+    let p3 = (codes[4] | (codes[5] << 6) | (codes[6] << 12) | (codes[7] << 18)).to_f32()
+    let pseed = codes[8] | (codes[9] << 6) | (codes[10] << 12) | (codes[11] << 18) | (codes[12] << 24)
+    ([p0, p1, p2, p3], pseed)
+}
+
 pub const MAX_LAYERS: u32 = 2048
 
 pub struct Scene {
@@ -251,6 +320,7 @@ pub struct OutputSpec {
     pub key_fill: KeyFill,
     pub priority: u8,
     pub target_token: frame.Token,
+    pub allow_passthrough: bool = true,
 }
 
 pub fn OutputSpec.new(

@@ -12,7 +12,7 @@ extern uint64_t blood_ca_now(void);
 
 enum { TICKS=141120000, DEPTH=8, SAMPLES=48000*3, MAX_AU=4194304 };
 typedef struct { CVPixelBufferRef pixel; int64_t pts; } IngressFrame;
-typedef struct { float l,r; int64_t stamp; } Pair;
+typedef struct { float l,r; int64_t stamp, arrived_lo, arrived_hi; } Pair;
 typedef struct { const uint8_t *p; size_t n; AudioStreamPacketDescription packet; } Input;
 static Pair sound[SAMPLES];
 
@@ -34,15 +34,16 @@ static OSStatus supply(AudioConverterRef converter, UInt32 *count, AudioBufferLi
     dispatch_queue_t queue;
     os_unfair_lock lock;
     uint64_t generation, received, decoded;
-    int64_t origin;
-    BOOL enabled;
+    int64_t origin, pcm_arrived_lo, pcm_arrived_hi;
+    BOOL enabled, pcm_arrived_valid;
     IngressFrame frames[DEPTH], shown;
     unsigned cursor;
     _Atomic unsigned pending;
     _Atomic unsigned bytes;
     // The fields below are confined to queue.
     uint64_t active;
-    int64_t base, source;
+    int64_t base, source, prev_aac_arrived;
+    BOOL has_prev_aac;
     unsigned codec;
     NSData *parameters[3];
     CMVideoFormatDescriptionRef format;
@@ -83,7 +84,7 @@ static size_t prefix(const uint8_t *p,size_t n,size_t i) {
     [self closeVideo];
     if (audio) { AudioConverterDispose(audio); audio=NULL; }
     for (int i=0;i<3;i++) parameters[i]=nil;
-    base=0; codec=0;
+    base=0; codec=0; prev_aac_arrived=0; has_prev_aac=NO;
 }
 - (BOOL)openVideo {
     if (session) return YES;
@@ -169,7 +170,7 @@ static size_t prefix(const uint8_t *p,size_t n,size_t i) {
     }
     CFRelease(bb);
 }
-- (void)aac:(NSData *)data at:(int64_t)at epoch:(uint64_t)epoch {
+- (void)aac:(NSData *)data at:(int64_t)at arrived:(int64_t)arrived epoch:(uint64_t)epoch {
     const uint8_t *p=data.bytes;
     size_t n=data.length;
     while (n>=7) {
@@ -189,13 +190,20 @@ static size_t prefix(const uint8_t *p,size_t n,size_t i) {
         AudioBufferList out={1,{{2,sizeof pcm,pcm}}};
         Input input={.p=p+h,.n=len-h};
         UInt32 count=1024;
-        if (AudioConverterFillComplexBuffer(audio,supply,&input,&count,&out,NULL)) { AudioConverterReset(audio); return; }
+        if (AudioConverterFillComplexBuffer(audio,supply,&input,&count,&out,NULL)) {
+            AudioConverterReset(audio); prev_aac_arrived=0; has_prev_aac=NO; return;
+        }
+        // AAC-LC overlap-add mixes the preceding coded frame into this output.
+        int64_t a_lo=has_prev_aac && prev_aac_arrived<arrived?prev_aac_arrived:arrived;
+        int64_t a_hi=has_prev_aac && prev_aac_arrived>arrived?prev_aac_arrived:arrived;
+        prev_aac_arrived=arrived;
+        has_prev_aac=YES;
         os_unfair_lock_lock(&lock);
         if (generation==epoch && enabled) {
             int64_t pos=(at-origin)/2940;
             for (unsigned j=0;j<count && j<1024;j++,pos++) if (pos>=0) {
                 float l=pcm[2*j],r=pcm[2*j+1];
-                sound[pos%SAMPLES]=(Pair){isfinite(l)?l:0,isfinite(r)?r:0,pos+1};
+                sound[pos%SAMPLES]=(Pair){isfinite(l)?l:0,isfinite(r)?r:0,pos+1,a_lo,a_hi};
             }
         }
         os_unfair_lock_unlock(&lock);
@@ -216,7 +224,7 @@ static size_t prefix(const uint8_t *p,size_t n,size_t i) {
         // queue of future timestamps evict every displayable picture.
         if (at>now+TICKS/12) { base-=at-(now+TICKS/20); at=now+TICKS/20; }
     }
-    if (kind==3) { [self aac:data at:at epoch:epoch]; return; }
+    if (kind==3) { [self aac:data at:at arrived:now epoch:epoch]; return; }
     if (codec!=kind) {
         [self closeVideo];
         for (int i=0;i<3;i++) parameters[i]=nil;
@@ -230,11 +238,36 @@ void iso_decode_pcm(int64_t pos,float *dst,size_t n) {
     if (n!=256) return;
     LiveDecoder *d=channel(0);
     os_unfair_lock_lock(&d->lock);
+    BOOL valid=NO;
+    int64_t lo=INT64_MAX, hi=INT64_MIN;
     if (d->enabled) for (int j=0;j<128;j++,pos++) if (pos>=0) {
         Pair f=sound[pos%SAMPLES];
-        if (f.stamp==pos+1) { dst[j]=f.l; dst[j+128]=f.r; }
+        if (f.stamp==pos+1) {
+            dst[j]=f.l; dst[j+128]=f.r;
+            if (f.arrived_lo<lo) lo=f.arrived_lo;
+            if (f.arrived_hi>hi) hi=f.arrived_hi;
+            valid=YES;
+        }
     }
+    d->pcm_arrived_valid=valid;
+    d->pcm_arrived_lo=valid?lo:0;
+    d->pcm_arrived_hi=valid?hi:0;
     os_unfair_lock_unlock(&d->lock);
+}
+
+int64_t iso_decode_pcm_arrived(uint8_t *out,size_t n) {
+    if (!out || n<16) return -1;
+    LiveDecoder *d=channel(0);
+    os_unfair_lock_lock(&d->lock);
+    BOOL valid=d->enabled && d->pcm_arrived_valid;
+    uint64_t lo=(uint64_t)d->pcm_arrived_lo, hi=(uint64_t)d->pcm_arrived_hi;
+    os_unfair_lock_unlock(&d->lock);
+    if (!valid) return 0;
+    for (unsigned k=0;k<8;k++) {
+        out[7-k]=(uint8_t)(lo>>(k*8));
+        out[15-k]=(uint8_t)(hi>>(k*8));
+    }
+    return 1;
 }
 
 // Commands: reset, AVC, HEVC, AAC, acquire, disarm, count, arm.
@@ -254,7 +287,7 @@ uint64_t iso_decode(uint32_t op,uint32_t stream,int64_t stamp,const uint8_t *dat
         uint64_t epoch=++d->generation;
         if (op==7) { d->origin=stamp; d->enabled=YES; }
         if (op==5) d->enabled=NO;
-        if (!stream) memset(sound,0,sizeof sound);
+        if (!stream) { memset(sound,0,sizeof sound); d->pcm_arrived_valid=NO; d->pcm_arrived_lo=0; d->pcm_arrived_hi=0; }
         memcpy(retired,d->frames,sizeof d->frames);
         retired[DEPTH]=d->shown; d->shown=(IngressFrame){0};
         memset(d->frames,0,sizeof d->frames);

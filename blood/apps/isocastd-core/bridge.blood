@@ -18,6 +18,7 @@ priv struct Demand {
     reserve_bytes: f64 = 0.0, idr: u64 = 0, folder: [u8; 1024] = [0; 1024], len: u64 = 0,
 }
 
+// slot holds the video frame slot, or the AAC mixer generation when audio is true.
 @derive(Copy)
 priv struct Sample {
     track: u64 = 0, slot: u64 = 0, monitor: bool = false, token: frame.Token, len: u64, pts: i64, epoch: u64, key: bool, config: bool, audio: bool, output: u64, archive: bool = false, portrait: bool = false,
@@ -86,6 +87,13 @@ priv struct Telemetry {
 }
 
 priv const OVERFLOW_REPLACEABLE_LIMIT: u64 = 256
+// One shared FIFO keeps video and audio in exact production order for A/V
+// origin latching on start and reconnect. Non-config video stops at
+// WIRE_VIDEO_LIMIT so bursts leave headroom for audio and headers; audio
+// stops at WIRE_AUDIO_LIMIT to keep headroom in the shared native AAC pool.
+priv const WIRE_VIDEO_LIMIT: u64 = 128
+priv const WIRE_AUDIO_LIMIT: u64 = 96
+priv const WIRE_CAP: u64 = WIRE_VIDEO_LIMIT + WIRE_AUDIO_LIMIT
 
 pub struct Bridge {
     wasm: WasmBus,
@@ -101,12 +109,16 @@ pub struct Bridge {
     frames: std.sync.Channel<SharedLine>, voices: std.sync.Channel<VoicePacket>, slots: std.sync.Channel<Deadline>, ready: std.sync.Channel<u32>,
     desired: std.sync.Mutex<Demand>, setup: std.sync.Mutex<Publication>,
     disk: std.sync.Channel<Write>, wire: std.sync.Channel<Sample>, notes: std.sync.Channel<Notice>,
+    stream_audio_drops: Atomic<u64>, archive_audio_drops: Atomic<u64>,
     pic_reqs: std.sync.Channel<PictureReq>, pic_done: std.sync.Channel<PictureReply>,
+    probe_reqs: std.sync.Channel<StingerProbeReq>,
     wipe_done: std.sync.Channel<WipeReply>,
     stinger_meta: std.sync.Mutex<std.BTreeMap<str, i64>>,
     stinger_rev: Atomic<u64>,
+    mutes: MuteBus,
     text_reqs: std.sync.Channel<TextReq>, text_done: std.sync.Channel<TextReply>,
     data_store: std.sync.Mutex<(u64, str)>,
+    app_watch: AppWatchBus,
     written: frame.TokenRing, sent: frame.TokenRing, wake: reactor.Waker,
     halt: Atomic<bool>, pic_stop: Atomic<bool>, text_stop: Atomic<bool>, done: Atomic<bool>,
 }
@@ -119,18 +131,22 @@ priv fn bridge(wake: reactor.Waker, cover_frames: std.sync.Shared<std.sync.Mutex
         probe: std.sync.Channel.new<Probe>(1), frames: std.sync.Channel.new<SharedLine>(32), voices: std.sync.Channel.new<VoicePacket>(16),
         slots: std.sync.Channel.new<Deadline>(64), ready: std.sync.Channel.new<u32>(1),
         desired: std.sync.Mutex.new(Demand {}), setup: std.sync.Mutex.new(Publication {}), disk: std.sync.Channel.new<Write>(512),
-        wire: std.sync.Channel.new<Sample>(48), notes: std.sync.Channel.new<Notice>(128),
+        wire: std.sync.Channel.new<Sample>(WIRE_CAP), notes: std.sync.Channel.new<Notice>(128),
+        stream_audio_drops: Atomic.new(0u64), archive_audio_drops: Atomic.new(0u64),
         pic_reqs: std.sync.Channel.new<PictureReq>(128), pic_done: std.sync.Channel.new<PictureReply>(128),
+        probe_reqs: std.sync.Channel.new<StingerProbeReq>(32),
         wipe_done: std.sync.Channel.new<WipeReply>(32),
         stinger_meta: std.sync.Mutex.new(std.BTreeMap.new<str, i64>()),
         stinger_rev: Atomic.new(0u64),
+        mutes: mute_bus(true),
         text_reqs: std.sync.Channel.new<TextReq>(128), text_done: std.sync.Channel.new<TextReply>(128),
         data_store: std.sync.Mutex.new((0u64, "")),
+        app_watch: app_watch_bus(),
         written, sent, wake, halt: Atomic.new(false), pic_stop: Atomic.new(false), text_stop: Atomic.new(false), done: Atomic.new(false) }
 }
 
 priv fn release_bridge(move b: Bridge) {
-    let Bridge { wasm, encoder_log, iso_channels, manifest, telemetry, overflow, desired, setup, frames, voices, disk, wire, notes, pic_reqs, pic_done, wipe_done, stinger_meta, text_reqs, text_done, data_store, slots, ready, probe, cover_frames, paint, .. } = move b
+    let Bridge { wasm, encoder_log, iso_channels, manifest, telemetry, overflow, desired, setup, frames, voices, disk, wire, notes, pic_reqs, pic_done, probe_reqs, wipe_done, stinger_meta, mutes, text_reqs, text_done, data_store, app_watch, slots, ready, probe, cover_frames, paint, .. } = move b
     free_wasm(move wasm)
     free_paint(move paint)
     std.sync.Shared.release_mutex(move cover_frames)
@@ -151,11 +167,14 @@ priv fn release_bridge(move b: Bridge) {
     std.sync.Channel.release(move notes)
     std.sync.Channel.release(move pic_reqs)
     std.sync.Channel.release(move pic_done)
+    std.sync.Channel.release(move probe_reqs)
     std.sync.Channel.release(move wipe_done)
     let _ = std.sync.Mutex.into_inner(move stinger_meta)
+    release_mute_bus(move mutes)
     std.sync.Channel.release(move text_reqs)
     std.sync.Channel.release(move text_done)
     let _ = std.sync.Mutex.into_inner(move data_store)
+    release_app_watch(move app_watch)
 }
 
 // A busy volume can briefly block a fragment write (e.g. another writer

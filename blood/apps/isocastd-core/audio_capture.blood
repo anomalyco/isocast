@@ -1,0 +1,905 @@
+namespace isocastd_core
+
+priv const AUDIO_MIN_RATE: u32 = 8000
+priv const AUDIO_MAX_RATE: u32 = 768000
+
+@derive(Copy)
+priv struct ChannelSelection {
+    first: u32 = 0, second: u32 = 1, count: u32 = 0, valid: bool = true,
+}
+
+priv struct ExcludeSelection {
+    items: Vec<str> = [], valid: bool = true,
+}
+
+priv fn parse_channel_index(v: std.json.Value) -> Option<u32> {
+    if v.as_u64() is .Some(n) && n >= 1 && n <= 65535 { return .Some(n.to_u32()) }
+    .None
+}
+
+// Parse microphone `channels`: absent/null means default (inputs 1 + 2, or 1
+// on a mono device). Explicit lists take 1 or 2 distinct 1-based channels,
+// including non-consecutive or reversed pairs like [1, 3] and [4, 2].
+priv fn parse_channel_selection(row: std.json.Value) -> ChannelSelection {
+    let raw = isocast.proto.get(row, "channels")
+    if raw.is_null() { return ChannelSelection {} }
+    if !raw.is_array() { return ChannelSelection { first: 65535, second: 65535, count: 0, valid: false } }
+    let items = isocast.proto.items(raw)
+    if items.len() == 1 {
+        let .Some(c1) = parse_channel_index(items[0]) else {
+            return ChannelSelection { first: 65535, second: 65535, count: 1, valid: false }
+        }
+        return ChannelSelection { first: c1 - 1, second: c1 - 1, count: 1, valid: true }
+    }
+    if items.len() == 2 {
+        let .Some(c1) = parse_channel_index(items[0]) else {
+            return ChannelSelection { first: 65535, second: 65535, count: 2, valid: false }
+        }
+        let .Some(c2) = parse_channel_index(items[1]) else {
+            return ChannelSelection { first: 65535, second: 65535, count: 2, valid: false }
+        }
+        if c1 == c2 { return ChannelSelection { first: 65535, second: 65535, count: 2, valid: false } }
+        return ChannelSelection { first: c1 - 1, second: c2 - 1, count: 2, valid: true }
+    }
+    ChannelSelection { first: 65535, second: 65535, count: items.len().to_u32(), valid: false }
+}
+
+// Parse `system_audio.exclude` strictly so malformed JSON (non-array, non-string,
+// blank, NUL-containing, or oversized entries) fails closed instead of being
+// dropped by `isocast.proto.strings` into unfiltered system audio (S3).
+priv fn parse_exclude_list(row: std.json.Value) -> ExcludeSelection {
+    let raw = isocast.proto.get(row, "exclude")
+    if raw.is_null() { return ExcludeSelection {} }
+    if !raw.is_array() { return ExcludeSelection { valid: false } }
+    let out: Vec<str> = []
+    for v in isocast.proto.items(raw) {
+        let .Some(s) = v.as_str() else { return ExcludeSelection { valid: false } }
+        if s.trim().is_empty() || s.contains("\u{0}") || s.len() > 32768 {
+            return ExcludeSelection { valid: false }
+        }
+        out.push(s.clone())
+    }
+    ExcludeSelection { items: out, valid: true }
+}
+
+priv fn audio_decimate_stages(rate: u32) -> u32 {
+    if rate <= 96000 { 0u32 }
+    else if rate <= 192000 { 1u32 }
+    else if rate <= 384000 { 2u32 }
+    else { 3u32 }
+}
+
+priv fn audio_decimate_factor(rate: u32) -> u32 {
+    match audio_decimate_stages(rate) {
+        0 => 1u32,
+        1 => 2u32,
+        2 => 4u32,
+        _ => 8u32,
+    }
+}
+
+priv fn audio_effective_rate(rate: u32) -> u32 {
+    let f = audio_decimate_factor(rate)
+    (rate + f / 2) / f
+}
+
+// Extra converter delay in 48 kHz frames beyond the 48 kHz ASRC baseline (96),
+// covering the 80-input-sample lookback floor below 40 kHz and the 63-tap
+// half-band decimator stages above 96 kHz (31 input samples per stage).
+priv fn audio_extra_delay_frames(rate: u32) -> i64 {
+    let eff = audio_effective_rate(rate)
+    let asrc_extra = audiograph.asrc_delay_frames(eff).saturating_sub(audiograph.asrc_delay_frames(48000))
+    let dec = audio_decimate_factor(rate).to_u64()
+    let hb_in = 31u64 * (dec - 1)
+    let r = rate.to_u64()
+    let hb_out = if r > 0 { (hb_in * 48000 + r / 2) / r } else { 0u64 }
+    (asrc_extra + hb_out).to_i64()
+}
+
+// 63-tap Nuttall-windowed half-band FIR (odd symmetric taps k=1,3,...,31; center tap 0.5).
+priv const HB_TAPS: [f32; 16] = [
+    0.3165072933, -0.1008082562, 0.0551935080, -0.0343195123,
+    0.0221300884, -0.0142617181, 0.0090004156, -0.0054838699,
+    0.0031867056, -0.0017440484, 0.0008855579, -0.0004088851,
+    0.0001666101, -0.0000568088, 0.0000141345, -0.0000012146,
+]
+
+priv struct HalfBandStage {
+    ring_l: [f32; 64] = [0.0; 64],
+    ring_r: [f32; 64] = [0.0; 64],
+    pos: u64 = 0,
+}
+
+priv fn hb_stage_step(mut st: HalfBandStage, l0: f32, r0: f32, l1: f32, r1: f32) -> (f32, f32) {
+    let p0 = st.pos & 63
+    st.ring_l[p0] = l0
+    st.ring_r[p0] = r0
+    let p1 = (st.pos + 1) & 63
+    st.ring_l[p1] = l1
+    st.ring_r[p1] = r1
+    st.pos = st.pos.wrapping_add(2)
+    let center = st.pos.wrapping_sub(32) & 63
+    let sl = 0.5f32 * st.ring_l[center]
+    let sr = 0.5f32 * st.ring_r[center]
+    for m in 0u64..16 {
+        let k = 2 * m + 1
+        let lo = center.wrapping_sub(k) & 63
+        let hi = (center + k) & 63
+        let c = HB_TAPS[m]
+        sl += c * (st.ring_l[lo] + st.ring_l[hi])
+        sr += c * (st.ring_r[lo] + st.ring_r[hi])
+    }
+    (sl, sr)
+}
+
+priv struct HalfBandDecimator {
+    stages: u32 = 0,
+    s0: HalfBandStage = HalfBandStage {},
+    s1: HalfBandStage = HalfBandStage {},
+    s2: HalfBandStage = HalfBandStage {},
+}
+
+priv fn hb_reset(mut dec: HalfBandDecimator) {
+    let stages = dec.stages
+    dec = HalfBandDecimator { stages }
+}
+
+priv fn hb_push_block(mut dec: HalfBandDecimator, block: audiograph.Block, mut fifo: [f32], offset: u64) -> u64 {
+    if dec.stages == 0 {
+        for j in 0u64..128 {
+            fifo[offset + j] = block.samples[j]
+            fifo[512 + offset + j] = block.samples[128 + j]
+        }
+        return 128
+    }
+    let tmp_l = [0.0f32; 64]
+    let tmp_r = [0.0f32; 64]
+    for i in 0u64..64 {
+        let (l, r) = hb_stage_step(mut dec.s0, block.samples[2*i], block.samples[128 + 2*i],
+            block.samples[2*i + 1], block.samples[128 + 2*i + 1])
+        tmp_l[i] = l
+        tmp_r[i] = r
+    }
+    if dec.stages == 1 {
+        for j in 0u64..64 {
+            fifo[offset + j] = tmp_l[j]
+            fifo[512 + offset + j] = tmp_r[j]
+        }
+        return 64
+    }
+    let tmp2_l = [0.0f32; 32]
+    let tmp2_r = [0.0f32; 32]
+    for i in 0u64..32 {
+        let (l, r) = hb_stage_step(mut dec.s1, tmp_l[2*i], tmp_r[2*i], tmp_l[2*i + 1], tmp_r[2*i + 1])
+        tmp2_l[i] = l
+        tmp2_r[i] = r
+    }
+    if dec.stages == 2 {
+        for j in 0u64..32 {
+            fifo[offset + j] = tmp2_l[j]
+            fifo[512 + offset + j] = tmp2_r[j]
+        }
+        return 32
+    }
+    for i in 0u64..16 {
+        let (l, r) = hb_stage_step(mut dec.s2, tmp2_l[2*i], tmp2_r[2*i], tmp2_l[2*i + 1], tmp2_r[2*i + 1])
+        fifo[offset + i] = l
+        fifo[512 + offset + i] = r
+    }
+    16
+}
+
+@derive(Copy)
+priv struct MonitorBiquad {
+    b0: f32 = 1.0, b1: f32 = 0.0, b2: f32 = 0.0, a1: f32 = 0.0, a2: f32 = 0.0,
+    z1_l: f32 = 0.0, z2_l: f32 = 0.0, z1_r: f32 = 0.0, z2_r: f32 = 0.0,
+}
+
+priv fn monitor_biquad_lp(fc: f64, q: f64) -> MonitorBiquad {
+    let w0 = 2.0 * std.f64.PI * fc / 48000.0
+    let cos_w = std.f64.cos(w0)
+    let alpha = std.f64.sin(w0) / (2.0 * q)
+    let a0 = 1.0 + alpha
+    let b0 = ((1.0 - cos_w) * 0.5 / a0).to_f32()
+    MonitorBiquad {
+        b0,
+        b1: ((1.0 - cos_w) / a0).to_f32(),
+        b2: b0,
+        a1: ((-2.0 * cos_w) / a0).to_f32(),
+        a2: ((1.0 - alpha) / a0).to_f32(),
+    }
+}
+
+priv fn monitor_biquad_step(mut s: MonitorBiquad, l: f32, r: f32) -> (f32, f32) {
+    let yl = s.b0 * l + s.z1_l
+    s.z1_l = s.b1 * l - s.a1 * yl + s.z2_l
+    s.z2_l = s.b2 * l - s.a2 * yl
+    let yr = s.b0 * r + s.z1_r
+    s.z1_r = s.b1 * r - s.a1 * yr + s.z2_r
+    s.z2_r = s.b2 * r - s.a2 * yr
+    (yl, yr)
+}
+
+// 4th-order Butterworth lowpass (two cascaded biquads) on 48 kHz monitor output
+// before decimation when output hardware runs below 48 kHz (e.g. 8/16/24 kHz
+// Bluetooth HFP or 44.1 kHz).
+priv struct MonitorFilter {
+    rate: u32 = 0,
+    s0: MonitorBiquad = MonitorBiquad {},
+    s1: MonitorBiquad = MonitorBiquad {},
+}
+
+priv fn monitor_filter_prepare(mut f: MonitorFilter, rate: u32) {
+    if f.rate == rate { return }
+    if rate >= 48000 || rate == 0 {
+        f = MonitorFilter { rate }
+        return
+    }
+    let scale = if rate >= 40000 { 0.45 } else { 0.40 }
+    let fc = (rate.to_f64() * scale).clamp(1000.0, 21000.0)
+    f = MonitorFilter {
+        rate,
+        s0: monitor_biquad_lp(fc, 0.541196100146197),
+        s1: monitor_biquad_lp(fc, 1.3065629648763766),
+    }
+}
+
+priv fn monitor_filter_step(mut f: MonitorFilter, l: f32, r: f32) -> (f32, f32) {
+    if f.rate >= 48000 || f.rate == 0 { return (l, r) }
+    let (ml, mr) = monitor_biquad_step(mut f.s0, l, r)
+    monitor_biquad_step(mut f.s1, ml, mr)
+}
+
+priv fn normalize_win_path(s: str) -> str {
+    let bytes = std.bytes.of_str(s)
+    for i in 0..bytes.len() {
+        if bytes[i] == 47u8 { bytes[i] = 92u8 }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn is_win_abs_path(s: str) -> bool {
+    if s.len() >= 3 {
+        let c0 = s.byte(0)
+        let drive = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8)
+        if drive && s.byte(1) == 58u8 && (s.byte(2) == 92u8 || s.byte(2) == 47u8) { return true }
+    }
+    if s.len() >= 2 && ((s.byte(0) == 92u8 && s.byte(1) == 92u8) || (s.byte(0) == 47u8 && s.byte(1) == 47u8)) {
+        return true
+    }
+    false
+}
+
+priv fn win_binary_stem(binary: str) -> str {
+    if binary.len() > 4 {
+        let lower = std.text.ascii_lower_str(binary)
+        if lower.ends_with(".exe") {
+            let bytes = std.bytes.of_str(binary)
+            return std.text.from_utf8_lossy(bytes[0..(bytes.len() - 4)])
+        }
+    }
+    binary.clone()
+}
+
+// Match Windows audio app selector like Rust's audio_apps::resolve:
+// 1. exact id (full exe path, Unicode lowercase, normalizing '/' to '\')
+// 2. exact display name, exact binary name ("chrome.exe"), or exact binary stem ("chrome")
+// 3. case-insensitive substring of display name
+// Several processes of one executable share one id and are not ambiguous; two
+// distinct executable ids matching at the winning tier fail closed as ambiguous.
+// If no listed app matches, an absolute Windows path selects the executable
+// (even before launch for application_audio). Raw numeric PIDs and "app:"
+// prefixes are never interpreted specially (so a game named "2048" cannot
+// attach to an unrelated PID 2048).
+priv fn resolve_win_app(selector: str, devices: Vec<audiograph.Device>)
+    -> str fails { audiograph.Error } {
+    if selector.trim().is_empty() || selector.contains("\u{0}") || selector.len() > 32768 {
+        fail .InvalidConfig
+    }
+    let query = std.text.lower(selector)
+    let norm_query = std.text.lower(normalize_win_path(selector))
+    for tier in 0u32..3 {
+        let matched_lower: Vec<str> = []
+        let first_id = ""
+        for d in devices {
+            if !d.input || !d.uid.starts_with("app:") { continue }
+            let app_id = d.uid.strip_prefix("app:") ?? d.uid
+            let id_lower = std.text.lower(app_id)
+            let name_lower = std.text.lower(d.name)
+            let bin_lower = std.text.lower(d.binary)
+            let stem_lower = std.text.lower(win_binary_stem(d.binary))
+            let hit = match tier {
+                0 => id_lower == query || id_lower == norm_query,
+                1 => name_lower == query || (!bin_lower.is_empty() && (bin_lower == query || stem_lower == query)),
+                _ => !name_lower.is_empty() && name_lower.contains(query),
+            }
+            if hit && !matched_lower.contains(id_lower) {
+                if matched_lower.is_empty() { first_id = app_id.clone() }
+                matched_lower.push(id_lower)
+            }
+        }
+        if matched_lower.len() == 1 { return first_id }
+        if matched_lower.len() > 1 { fail .InvalidConfig }
+    }
+    if is_win_abs_path(selector) {
+        return normalize_win_path(selector)
+    }
+    fail .Device
+}
+
+priv fn valid_exclude_list(items: Vec<str>) -> bool {
+    for s in items {
+        if s.trim().is_empty() || s.contains("\u{0}") || s.len() > 32768 { return false }
+    }
+    true
+}
+
+priv fn default_output_info(devices: Vec<audiograph.Device>) -> (str, u32) {
+    for v in devices {
+        if !v.input && v.is_default { return (v.uid.clone(), v.sample_rate) }
+    }
+    ("", 0u32)
+}
+
+// State 4 ("The requested exclusion is unavailable. Capture is blocked.") is
+// reserved for sources that actually requested an exclusion (N10).
+priv fn audio_error_state(spec: SoundPort, e: audiograph.Error) -> u32 {
+    if e is .InvalidConfig { return 5 }
+    if e is .Disabled && (!spec.exclude.is_empty() || spec.invalid_exclude) { return 4 }
+    if spec.kind == "output" { 8 } else { 3 }
+}
+
+priv struct FakeAudioState {
+    devices: Vec<audiograph.Device> = [],
+    list_fail: bool = false,
+    open_rate: u32 = 48000,
+    stats_rate: u32 = 48000,
+    open_err: Option<audiograph.Error> = .None,
+    read_err: Option<audiograph.Error> = .None,
+    opens: u64 = 0,
+    closes: u64 = 0,
+    last_uid: str = "",
+    emit_block: bool = true,
+    next_pts: i64 = 0,
+}
+
+priv layer GrantedAudioHost(macos: bool): Host needs { Host } {
+    fn os_rpc(method: str, _params: str) -> str {
+        if method == "permissions" {
+            return if macos {
+                r#"{"microphone":"granted","system_audio":"granted"}"#
+            } else {
+                "0"
+            }
+        }
+        ""
+    }
+    ..
+}
+
+priv layer FakeAudioIo(state: std.sync.Shared<std.sync.Mutex<FakeAudioState>>): audiograph.AudioIo {
+    let issuer: audiograph.Stream.Issuer = audiograph.Stream.Issuer.next()
+
+    fn list_devices() -> Vec<audiograph.Device> fails { audiograph.Error } {
+        let res: Result<Vec<audiograph.Device>, audiograph.Error> = state.with_mutex { mut st =>
+            if st.list_fail { Result.Err(audiograph.Error.Device) } else { Result.Ok(st.devices.clone()) }
+        }
+        res?
+    }
+    fn open_input(config: audiograph.Open) -> audiograph.Stream fails { audiograph.Error } {
+        let err: Option<audiograph.Error> = state.with_mutex { mut st =>
+            if st.open_err is .Some(e) {
+                Option.Some(e)
+            } else {
+                st.opens += 1
+                st.last_uid = config.uid.clone()
+                st.stats_rate = st.open_rate
+                Option.None
+            }
+        }
+        if err is .Some(e) { fail e }
+        audiograph.Stream.mint(issuer, std.sync.next_unique_id(), true)
+    }
+    fn open_output(config: audiograph.Open) -> audiograph.Stream fails { audiograph.Error } {
+        let err: Option<audiograph.Error> = state.with_mutex { mut st =>
+            if st.open_err is .Some(e) {
+                Option.Some(e)
+            } else {
+                st.opens += 1
+                st.last_uid = config.uid.clone()
+                Option.None
+            }
+        }
+        if err is .Some(e) { fail e }
+        audiograph.Stream.mint(issuer, std.sync.next_unique_id(), false)
+    }
+    fn read_block(mut s: audiograph.Stream) -> audiograph.TimedBlock fails { audiograph.Error } {
+        if s.parts(issuer).is_none() { fail .Stale }
+        let step: Result<i64, audiograph.Error> = state.with_mutex { mut st =>
+            if st.read_err is .Some(e) {
+                Result.Err(e)
+            } else if !st.emit_block {
+                Result.Err(audiograph.Error.WouldBlock)
+            } else {
+                st.emit_block = false
+                let pts = st.next_pts
+                st.next_pts += 128 * 2940
+                Result.Ok(pts)
+            }
+        }
+        let pts = step?
+        audiograph.TimedBlock { pts, audio: audiograph.Block.silence() }
+    }
+    fn write_block(mut s: audiograph.Stream, _b: audiograph.Block) fails { audiograph.Error } {
+        if s.parts(issuer).is_none() { fail .Stale }
+    }
+    fn stats(s: audiograph.Stream) -> audiograph.Stats fails { audiograph.Error } {
+        if s.parts(issuer).is_none() { fail .Stale }
+        let rate = state.with_mutex { mut st => st.stats_rate }
+        audiograph.Stats { xruns: 0, frames: 128, sample_rate: rate, is_bluetooth_hfp: false }
+    }
+    fn close(move s: audiograph.Stream) {
+        s.abandon()
+        state.with_mutex { mut st => st.closes += 1 }
+    }
+}
+
+test "channel selection supports single, consecutive, non-consecutive and reversed pairs and rejects invalid forms" {
+    let def = parse_channel_selection(isocast.proto.parse_json("{}") ?? .Null)
+    assert def.valid && def.count == 0 && def.first == 0 && def.second == 1
+    let mono = parse_channel_selection(isocast.proto.parse_json(r#"{"channels":[3]}"#) ?? .Null)
+    assert mono.valid && mono.count == 1 && mono.first == 2 && mono.second == 2
+    let nonconsec = parse_channel_selection(isocast.proto.parse_json(r#"{"channels":[1,3]}"#) ?? .Null)
+    assert nonconsec.valid && nonconsec.count == 2 && nonconsec.first == 0 && nonconsec.second == 2
+    let rev = parse_channel_selection(isocast.proto.parse_json(r#"{"channels":[4,2]}"#) ?? .Null)
+    assert rev.valid && rev.count == 2 && rev.first == 3 && rev.second == 1
+    for bad in [
+        r#"{"channels":[]}"#,
+        r#"{"channels":[0]}"#,
+        r#"{"channels":[1,1]}"#,
+        r#"{"channels":[1,2,3]}"#,
+        r#"{"channels":[0,2]}"#,
+        r#"{"channels":[65536]}"#,
+        r#"{"channels":"1"}"#,
+        r#"{"channels":["1"]}"#,
+    ] {
+        assert !parse_channel_selection(isocast.proto.parse_json(bad) ?? .Null).valid
+    }
+}
+
+test "malformed system_audio.exclude JSON fails closed on every OS (S3)" {
+    for ok_json in ["{}", r#"{"exclude":null}"#, r#"{"exclude":[]}"#] {
+        let ex = parse_exclude_list(isocast.proto.parse_json(ok_json) ?? .Null)
+        assert ex.valid && ex.items.is_empty()
+    }
+    let valid = parse_exclude_list(isocast.proto.parse_json(r#"{"exclude":["Music","Spotify"]}"#) ?? .Null)
+    assert valid.valid && valid.items == ["Music", "Spotify"]
+
+    let devs: Vec<audiograph.Device> = [
+        audiograph.Device { uid: "render-1", name: "Speakers", input: false, channels: 2, sample_rate: 48000,
+            is_default: true, transport: 0, is_bluetooth_hfp: false },
+        audiograph.Device { uid: "monitor:1", name: "Speakers", input: true, channels: 2, sample_rate: 48000,
+            is_default: true, transport: 0, is_bluetooth_hfp: false },
+        audiograph.Device { uid: "app:C:\\Apps\\Launcher.exe", name: "Launcher", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 10, playing: true, binary: "Launcher.exe" },
+    ]
+    for bad_ex in [
+        r#""Music""#,
+        r#"[1234]"#,
+        r#"["Launcher",1234]"#,
+        r#"[null]"#,
+        r#"[true]"#,
+        r#"[{}]"#,
+        r#"{}"#,
+        r#"42"#,
+        r#"["  "]"#,
+        r#"["a\u0000b"]"#,
+    ] {
+        let raw = "{\"version\":1,\"name\":\"s3\",\"canvas\":{\"width\":320,\"height\":180,\"fps\":30},\"sources\":[{\"id\":\"sys\",\"kind\":\"system_audio\",\"exclude\":$bad_ex}],\"scenes\":[{\"id\":\"main\",\"items\":[]}],\"recording\":{\"program\":{\"audio\":[\"sys\"]}}}"
+        let setup = isocast.proto.parse_setup(raw)?
+        let ports = audio_ports(setup, [])
+        assert ports.len() == 1 && ports[0].invalid_exclude
+        for os in ["macos", "windows", "linux"] {
+            assert (try audio_device(ports[0], os, devs)) is .Err(.InvalidConfig)
+        }
+    }
+}
+
+test "Windows app audio selector matches Unicode case, rejects ambiguity, PIDs and app: prefix" {
+    let spotify = "C:\\Users\\me\\AppData\\Roaming\\Spotify\\Spotify.exe"
+    let chrome = "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+    let code = "C:\\Program Files\\Microsoft VS Code\\Code.exe"
+    let helper = "C:\\Tools\\CodeHelper.exe"
+    let uber_lo = "C:\\Apps\\a\\\u{00fc}ber.exe"
+    let uber_hi = "C:\\Apps\\b\\\u{00dc}ber.exe"
+    let list: Vec<audiograph.Device> = [
+        audiograph.Device { uid: "app:$spotify", name: "Spotify", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 10, playing: false, binary: "Spotify.exe" },
+        audiograph.Device { uid: "app:$chrome", name: "Google Chrome", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 20, playing: false, binary: "chrome.exe" },
+        audiograph.Device { uid: "app:$chrome", name: "Google Chrome", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 21, playing: false, binary: "chrome.exe" },
+        audiograph.Device { uid: "app:$code", name: "Code", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 30, playing: false, binary: "Code.exe" },
+        audiograph.Device { uid: "app:$helper", name: "Code Helper", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 40, playing: false, binary: "CodeHelper.exe" },
+        audiograph.Device { uid: "app:$uber_lo", name: "\u{00fc}ber", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 50, playing: false, binary: "\u{00fc}ber.exe" },
+    ]
+    assert resolve_win_app(spotify, list)? == spotify
+    assert resolve_win_app("C:/Program Files/Microsoft VS Code/code.exe", list)? == code
+    assert resolve_win_app("spotify", list)? == spotify
+    assert resolve_win_app("CHROME.EXE", list)? == chrome
+    assert resolve_win_app("chrome", list)? == chrome
+    assert resolve_win_app("Google Chrome", list)? == chrome
+    // Exact name wins over substring match in Code Helper.
+    assert resolve_win_app("code", list)? == code
+    assert resolve_win_app("helper", list)? == helper
+    assert resolve_win_app("goog", list)? == chrome
+    // Multi-process Chrome is not ambiguous.
+    assert resolve_win_app("Chrome", list)? == chrome
+    // Unicode case folding matches and detects ambiguity across case variants (N5).
+    assert resolve_win_app("\u{00dc}BER", list)? == uber_lo
+    let amb = list.clone()
+    amb.push(audiograph.Device { uid: "app:$uber_hi", name: "\u{00dc}ber", input: true, channels: 2, sample_rate: 48000,
+        is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 51, playing: false, binary: "\u{00dc}ber.exe" })
+    assert (try resolve_win_app("\u{00fc}ber", amb)) is .Err(.InvalidConfig)
+    assert (try audio_device(SoundPort { id: "sys", kind: "system_audio", query: "", exclude: ["\u{00fc}ber"] }, "windows", amb)) is .Err(.Disabled)
+    // Substring matching multiple distinct apps fails closed as ambiguous.
+    assert (try resolve_win_app("o", list)) is .Err(.InvalidConfig)
+    // Unlisted app with absolute path resolves normalized; bare name fails.
+    assert resolve_win_app("C:/Apps/obs64.exe", list)? == "C:\\Apps\\obs64.exe"
+    assert (try resolve_win_app("Discord", list)) is .Err(.Device)
+    // Raw numeric PIDs and "app:" prefixes are never parsed/stripped (N4, N5).
+    assert (try resolve_win_app("2048", list)) is .Err(.Device)
+    assert (try resolve_win_app("app:Spotify", list)) is .Err(.Device)
+    // Invalid empty/NUL selectors fail InvalidConfig.
+    assert (try resolve_win_app("   ", list)) is .Err(.InvalidConfig)
+    assert (try resolve_win_app("Spotify\u{0}x", list)) is .Err(.InvalidConfig)
+}
+
+test "inputs and monitoring outputs convert and align rates from 8 to 384 kHz" {
+    for rate in [8000u32, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000] {
+        let pcm = converter(rate, 1, 32768)?
+        let blocks = (rate.to_u64() / 4 / 128) + 8
+        for b in 0..blocks {
+            let pts = mediatime.rescale((b * 128).to_i64(), mediatime.TICKS_PER_SEC, rate.to_u64(), .HalfUp, 0) ?? 0
+            let blk = audiograph.Block.silence()
+            for j in 0u64..128 {
+                let sample = (b * 128 + j).to_f64()
+                let x = (0.5 * std.f64.sin(2.0 * std.f64.PI * 1000.0 * sample / rate.to_f64())).to_f32()
+                blk.samples[j] = x
+                blk.samples[128 + j] = -x
+            }
+            ingest(mut pcm, audiograph.TimedBlock { pts, audio: blk }, 0)?
+        }
+        assert pcm.end >= 6000
+        let out = history_block(pcm, 4096)
+        let energy = 0.0f32
+        for j in 0u64..128 {
+            assert (out.samples[j] + out.samples[128 + j]).abs() < 0.0005
+            energy += out.samples[j].abs()
+        }
+        assert energy > 30.0 && energy < 55.0
+    }
+    // N7: low-rate and decimated impulses align with the 48 kHz baseline (2400 + 96 = 2496).
+    assert audio_extra_delay_frames(48000) == 0 && audio_extra_delay_frames(44100) == 0
+    for rate in [8000u32, 16000, 24000, 32000, 48000, 192000] {
+        let pcm = converter(rate, 1, 16384)?
+        let target_in = rate.to_u64() / 20 // t = 0.05 s -> frame 2400 at 48 kHz
+        let blocks = (rate.to_u64() / 8 / 128) + 8
+        for b in 0..blocks {
+            let pts = mediatime.rescale((b * 128).to_i64(), mediatime.TICKS_PER_SEC, rate.to_u64(), .HalfUp, 0) ?? 0
+            let blk = audiograph.Block.silence()
+            for j in 0u64..128 {
+                if b * 128 + j == target_in { blk.samples[j] = 1.0 }
+            }
+            ingest(mut pcm, audiograph.TimedBlock { pts, audio: blk }, 0)?
+        }
+        let best_i = 0i64
+        let best_v = 0.0f32
+        for f in 2000i64..3200 {
+            let v = pcm.history[f.to_u64() % pcm.capacity].abs()
+            if v > best_v { best_v = v; best_i = f }
+        }
+        assert best_v > 0.1 && (best_i - 2496).abs() <= 2
+    }
+    // Verify high-rate anti-aliasing: 60 kHz tone at 192 kHz is attenuated >80 dB at 48 kHz.
+    let alias_pcm = converter(192000, 1, 32768)?
+    for b in 0u64..400 {
+        let pts = mediatime.rescale((b * 128).to_i64(), mediatime.TICKS_PER_SEC, 192000, .HalfUp, 0) ?? 0
+        let blk = audiograph.Block.silence()
+        for j in 0u64..128 {
+            let sample = (b * 128 + j).to_f64()
+            let x = (0.8 * std.f64.sin(2.0 * std.f64.PI * 60000.0 * sample / 192000.0)).to_f32()
+            blk.samples[j] = x
+            blk.samples[128 + j] = x
+        }
+        ingest(mut alias_pcm, audiograph.TimedBlock { pts, audio: blk }, 0)?
+    }
+    let aliased = history_block(alias_pcm, 4096)
+    let peak = 0.0f32
+    for j in 0u64..128 { peak = std.num.max(peak, aliased.samples[j].abs()) }
+    assert peak < 0.0001
+
+    // N8: 4th-order Butterworth MonitorFilter attenuates 12 kHz >24 dB at 16 kHz
+    // and keeps 18 kHz within 0.5 dB while attenuating 22.05 kHz >20 dB at 44.1 kHz.
+    for (rate, hz, lo, hi) in [
+        (16000u32, 1000.0f64, 0.95f32, 1.05f32),
+        (16000u32, 12000.0f64, 0.0f32, 0.06f32),
+        (44100u32, 18000.0f64, 0.94f32, 1.05f32),
+        (44100u32, 22050.0f64, 0.0f32, 0.08f32),
+    ] {
+        let mf = MonitorFilter {}
+        monitor_filter_prepare(mut mf, rate)
+        let sum_sq = 0.0f64
+        for i in 0u64..2048 {
+            let x = std.f64.sin(2.0 * std.f64.PI * hz * i.to_f64() / 48000.0).to_f32()
+            let (y, _) = monitor_filter_step(mut mf, x, x)
+            if i >= 1024 { let yd = y.to_f64(); sum_sq += yd * yd }
+        }
+        let amp = std.f64.sqrt(2.0 * sum_sq / 1024.0).to_f32()
+        assert amp >= lo && amp <= hi
+    }
+
+    // Monitoring output handles every rate from 8 to 384 kHz with exact frame ratios.
+    provide { audiograph.AudioIo.Sim(audiograph.Tone.beep()) } {
+        let src = audiograph.Block.silence()
+        for j in 0u64..128 {
+            let x = (0.4 * std.f64.sin(2.0 * std.f64.PI * 1000.0 * j.to_f64() / 48000.0)).to_f32()
+            src.samples[j] = x
+            src.samples[128 + j] = x
+        }
+        for (rate, in_blocks, want_blocks) in [
+            (8000u32, 6u64, 1u64),
+            (16000u32, 3u64, 1u64),
+            (24000u32, 2u64, 1u64),
+            (32000u32, 3u64, 2u64),
+            (44100u32, 160u64, 147u64),
+            (48000u32, 4u64, 4u64),
+            (88200u32, 160u64, 294u64),
+            (96000u32, 4u64, 8u64),
+            (176400u32, 160u64, 588u64),
+            (192000u32, 4u64, 16u64),
+            (384000u32, 4u64, 32u64),
+        ] {
+            let monitor = audiograph.AudioIo.open_output(audiograph.Open.default())?
+            defer audiograph.AudioIo.close(move monitor)
+            let out = MonitorPcm {}
+            for _ in 0..in_blocks { output_pcm(mut monitor, mut out, src, rate)? }
+            assert audiograph.AudioIo.stats(monitor)?.frames == want_blocks * 128 && out.count == 0
+        }
+    }
+    // Out-of-range rates still fail InvalidConfig.
+    assert (try converter(4000, 1, 1024)) is .Err(.InvalidConfig)
+    assert (try converter(1000000, 1, 1024)) is .Err(.InvalidConfig)
+}
+
+test "system_audio.exclude, Windows apps, Linux default mic (S5), channels and inventory formatting" {
+    let win_spotify = "C:\\Users\\me\\Spotify\\Spotify.exe"
+    let win_chrome = "C:\\Program Files\\Chrome\\chrome.exe"
+    let win_devs: Vec<audiograph.Device> = [
+        audiograph.Device { uid: "render-1", name: "Speakers", input: false, channels: 2, sample_rate: 48000,
+            is_default: true, transport: 0, is_bluetooth_hfp: false },
+        audiograph.Device { uid: "mic-4ch", name: "Interface", input: true, channels: 4, sample_rate: 192000,
+            is_default: true, transport: 0, is_bluetooth_hfp: false },
+        audiograph.Device { uid: "app:$win_spotify", name: "Spotify", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 101, playing: true, binary: "Spotify.exe" },
+        audiograph.Device { uid: "app:$win_chrome", name: "Google Chrome", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 201, playing: false, binary: "chrome.exe" },
+        audiograph.Device { uid: "app:$win_chrome", name: "Google Chrome", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 202, playing: true, binary: "chrome.exe" },
+    ]
+    // Windows inventory exposes id (full path, no app: prefix), binary, per-process rows, no bundle_id.
+    let win_inv = inventory([], win_devs)
+    let win_apps = isocast.proto.items(isocast.proto.get(win_inv, "audio_apps"))
+    assert win_apps.len() == 3
+    assert isocast.proto.text(win_apps[0], "id", "") == win_spotify
+    assert isocast.proto.text(win_apps[0], "binary", "") == "Spotify.exe"
+    assert isocast.proto.get(win_apps[0], "bundle_id").is_null()
+    assert isocast.proto.number(win_apps[1], "pid", 0) == 201 && isocast.proto.number(win_apps[2], "pid", 0) == 202
+
+    // Windows app audio resolves by name, binary, stem, substring, or full path (never raw PID).
+    let app_cfg = audio_device(SoundPort { id: "a", kind: "application_audio", query: "Spotify" }, "windows", win_devs)?
+    assert app_cfg.uid == "app-path:$win_spotify"
+    let chr_cfg = audio_device(SoundPort { id: "a", kind: "application_audio", query: "chrome.exe" }, "windows", win_devs)?
+    assert chr_cfg.uid == "app-path:$win_chrome"
+    assert (try audio_device(SoundPort { id: "a", kind: "application_audio", query: "2048" }, "windows", win_devs)) is .Err(.Device)
+
+    // Windows system_audio.exclude resolves single app to exclude-path:, fails closed on >1 or unknown/ambiguous.
+    let ex_cfg = audio_device(SoundPort { id: "sys", kind: "system_audio", query: "", exclude: ["Spotify"] }, "windows", win_devs)?
+    assert ex_cfg.uid == "exclude-path:$win_spotify"
+    assert (try audio_device(SoundPort { id: "sys", kind: "system_audio", query: "", exclude: ["Spotify", "Chrome"] }, "windows", win_devs)) is .Err(.Disabled)
+    assert (try audio_device(SoundPort { id: "sys", kind: "system_audio", query: "", exclude: ["Missing"] }, "windows", win_devs)) is .Err(.Disabled)
+    assert (try audio_device(SoundPort { id: "sys", kind: "system_audio", query: "", exclude: ["o"] }, "windows", win_devs)) is .Err(.Disabled)
+    assert (try audio_device(SoundPort { id: "sys", kind: "system_audio", query: "", exclude: ["  "] }, "windows", win_devs)) is .Err(.InvalidConfig)
+
+    // macOS system_audio.exclude passes selectors to CoreAudio tap; Linux always refuses closed.
+    let mac_ex = audio_device(SoundPort { id: "sys", kind: "system_audio", query: "", exclude: ["Music", "com.apple.Safari"] }, "macos", [])?
+    assert mac_ex.uid == "system:" && mac_ex.exclude == ["Music", "com.apple.Safari"]
+    assert (try audio_device(SoundPort { id: "sys", kind: "system_audio", query: "", exclude: ["Firefox"] }, "linux", [])) is .Err(.Disabled)
+
+    // macOS inventory strips app: prefix, keeps bundle_id only when non-empty, and deduplicates by PID (N4).
+    let mac_devs: Vec<audiograph.Device> = [
+        audiograph.Device { uid: "app:com.apple.Music", name: "Music", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 500, playing: true, bundle_id: "com.apple.Music" },
+        audiograph.Device { uid: "app:afplay", name: "afplay", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 501, playing: true, bundle_id: "" },
+        audiograph.Device { uid: "app:afplay", name: "afplay", input: true, channels: 2, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 502, playing: true, bundle_id: "" },
+    ]
+    let mac_inv = inventory([], mac_devs)
+    let mac_apps = isocast.proto.items(isocast.proto.get(mac_inv, "audio_apps"))
+    assert mac_apps.len() == 3
+    assert isocast.proto.text(mac_apps[0], "id", "") == "com.apple.Music"
+    assert isocast.proto.text(mac_apps[0], "bundle_id", "") == "com.apple.Music"
+    assert isocast.proto.get(mac_apps[0], "binary").is_null()
+    assert isocast.proto.text(mac_apps[1], "id", "") == "afplay"
+    assert isocast.proto.get(mac_apps[1], "bundle_id").is_null()
+    // macOS application_audio forwards the trimmed query directly so tap.m mixes all matching
+    // processes (including executable, process_bundle_id, and running apps not yet playing).
+    let mac_app = audio_device(SoundPort { id: "a", kind: "application_audio", query: "  Chrome " }, "macos", mac_devs)?
+    assert mac_app.uid == "app:Chrome"
+    assert (try audio_device(SoundPort { id: "a", kind: "application_audio", query: "a\u{0}b" }, "macos", mac_devs)) is .Err(.InvalidConfig)
+
+    // S5: Linux default mic picks the real is_default source even when a mono source is listed first,
+    // and passes its source: UID so native channel positions / dont-remix apply.
+    let lin_devs: Vec<audiograph.Device> = [
+        audiograph.Device { uid: "source:10", name: "Webcam Mono", input: true, channels: 1, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false },
+        audiograph.Device { uid: "source:20", name: "USB Quad", input: true, channels: 4, sample_rate: 48000,
+            is_default: true, transport: 0, is_bluetooth_hfp: false },
+    ]
+    let lin_def = audio_device(SoundPort { id: "m", kind: "microphone", query: "default" }, "linux", lin_devs)?
+    assert lin_def.uid == "source:20" && lin_def.stereo && lin_def.first_channel == 0 && lin_def.right_channel() == 1
+    let lin_nc = audio_device(SoundPort { id: "m", kind: "microphone", query: "default", first: 0, second: 2, channels: 2 }, "linux", lin_devs)?
+    assert lin_nc.uid == "source:20" && lin_nc.stereo && lin_nc.first_channel == 0 && lin_nc.right_channel() == 2
+    // When no is_default metadata is reported, uid="" is not clamped/rejected by the first mono source.
+    let lin_nodef: Vec<audiograph.Device> = [
+        audiograph.Device { uid: "source:10", name: "Webcam Mono", input: true, channels: 1, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false },
+        audiograph.Device { uid: "source:20", name: "USB Quad", input: true, channels: 4, sample_rate: 48000,
+            is_default: false, transport: 0, is_bluetooth_hfp: false },
+    ]
+    let lin_fb = audio_device(SoundPort { id: "m", kind: "microphone", query: "default" }, "linux", lin_nodef)?
+    assert lin_fb.uid == "" && lin_fb.stereo && lin_fb.first_channel == 0 && lin_fb.right_channel() == 1
+    let lin_fb_nc = audio_device(SoundPort { id: "m", kind: "microphone", query: "default", first: 0, second: 2, channels: 2 }, "linux", lin_nodef)?
+    assert lin_fb_nc.uid == "" && lin_fb_nc.stereo && lin_fb_nc.first_channel == 0 && lin_fb_nc.right_channel() == 2
+
+    // Non-consecutive and reversed mic channels [1, 3] and [4, 2] work end-to-end on a 4ch device.
+    let nc = audio_device(SoundPort { id: "m", kind: "microphone", query: "mic-4ch", first: 0, second: 2, channels: 2 }, "windows", win_devs)?
+    assert nc.stereo && nc.first_channel == 0 && nc.right_channel() == 2
+    let rev = audio_device(SoundPort { id: "m", kind: "microphone", query: "mic-4ch", first: 3, second: 1, channels: 2 }, "windows", win_devs)?
+    assert rev.stereo && rev.first_channel == 3 && rev.right_channel() == 1
+    // Duplicate or out-of-range mic channels fail InvalidConfig.
+    assert (try audio_device(SoundPort { id: "m", kind: "microphone", query: "mic-4ch", first: 1, second: 1, channels: 2 }, "windows", win_devs)) is .Err(.InvalidConfig)
+    assert (try audio_device(SoundPort { id: "m", kind: "microphone", query: "mic-4ch", first: 0, second: 4, channels: 2 }, "windows", win_devs)) is .Err(.InvalidConfig)
+    assert (try audio_device(SoundPort { id: "m", kind: "microphone", query: "mic-4ch", invalid_channels: true }, "windows", win_devs)) is .Err(.InvalidConfig)
+
+    // End-to-end non-consecutive mic capture at 16 kHz through AudioIo.Sim(4ch, 16 kHz).
+    provide { Host.Disabled, audiograph.AudioIo.Sim(audiograph.Tone { hz: 1000.0, amplitude: 0.8, beep_frames: 48000, rate: 16000, channels: 4 }) } {
+        let setup = isocast.proto.parse_setup(r#"{"version":1,"name":"nc","canvas":{"width":320,"height":180,"fps":30},"sources":[{"id":"mic","kind":"microphone","device":"tone","channels":[1,3]}],"scenes":[{"id":"main","items":[]}],"recording":{"program":{"audio":["mic"]}}}"#)?
+        let wanted = audio_ports(setup, [])
+        assert wanted.len() == 1 && wanted[0].first == 0 && wanted[0].second == 2 && wanted[0].channels == 2 && !wanted[0].invalid_channels
+        let devs = audiograph.AudioIo.list_devices()?
+        let cfg = audio_device(wanted[0], "sim", devs)?
+        assert cfg.first_channel == 0 && cfg.right_channel() == 2 && cfg.stereo
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        reconcile_audio(mut ports, wanted)
+        connect_audio(mut ports[0], cfg, 1, 1, 16384)?
+        assert ports[0].rate == 16000
+        read_audio(mut ports[0], 1, 0, 0, false)?
+        // 64 blocks at 16 kHz produce ~24432 output frames at 48 kHz (history window covers 16384).
+        let blk = captured(ports, "mic", 16384, false)
+        let sum_l = 0.0f32
+        let sum_r = 0.0f32
+        for j in 0u64..128 {
+            sum_l += blk.samples[j].abs()
+            sum_r += blk.samples[128 + j].abs()
+        }
+        assert sum_l > 5.0 && (sum_r / sum_l - 3.0).abs() < 0.05
+    }
+}
+
+test "macOS system_audio reopens only on real output or tap rate changes (S6)" {
+    let dac96 = audiograph.Device { uid: "dac-1", name: "DAC", input: false, channels: 2, sample_rate: 96000,
+        is_default: true, transport: 0, is_bluetooth_hfp: false }
+    let st = std.sync.Shared.new_mutex(FakeAudioState { devices: [dac96.clone()], open_rate: 48000, stats_rate: 48000 })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { Host.Disabled, GrantedAudioHost(true), FakeAudioIo(st), reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let isos: Vec<IsoAudio> = []
+        let d = Demand { epoch: 1 }
+        reconcile_audio(mut ports, [SoundPort { id: "sys", kind: "system_audio", query: "" }])
+        let sec = mediatime.TICKS_PER_SEC
+        // Initial open: default output is 96 kHz while tap-only aggregate reports 48 kHz.
+        pull_audio(b, mut ports, mut isos, "macos", 1 * sec, 0, d, false)
+        assert st.with_mutex { mut s => s.opens } == 1 && ports[0].rate == 48000 && ports[0].state == 1
+        // Repeated 2+ s scans with the same 96 kHz output and 48 kHz tap must NOT reopen.
+        for tick in [4u64, 7, 10] {
+            st.with_mutex { mut s => s.emit_block = true }
+            pull_audio(b, mut ports, mut isos, "macos", tick * sec, 0, d, false)
+            assert st.with_mutex { mut s => s.opens } == 1
+        }
+        // Transient list_devices failure must NOT bounce a healthy tap.
+        st.with_mutex { mut s => s.list_fail = true; s.emit_block = true }
+        pull_audio(b, mut ports, mut isos, "macos", 13 * sec, 0, d, false)
+        assert st.with_mutex { mut s => s.opens } == 1
+        // Real default output rate change (96 kHz -> 44.1 kHz) DOES reopen.
+        let dac44 = audiograph.Device { sample_rate: 44100, ..dac96.clone() }
+        st.with_mutex { mut s => s.list_fail = false; s.devices = [dac44.clone()]; s.emit_block = true }
+        pull_audio(b, mut ports, mut isos, "macos", 16 * sec, 0, d, false)
+        assert st.with_mutex { mut s => s.opens } == 2
+        // Switching between two default outputs at the same 44.1 kHz rate DOES reopen.
+        let dac2 = audiograph.Device { uid: "dac-2", ..dac44.clone() }
+        st.with_mutex { mut s => s.devices = [dac2]; s.emit_block = true }
+        pull_audio(b, mut ports, mut isos, "macos", 19 * sec, 0, d, false)
+        assert st.with_mutex { mut s => s.opens } == 3
+        // Tap's own live stats rate changing (48 kHz -> 96 kHz) DOES reopen.
+        st.with_mutex { mut s => s.stats_rate = 96000; s.open_rate = 96000; s.emit_block = true }
+        pull_audio(b, mut ports, mut isos, "macos", 22 * sec, 0, d, false)
+        assert st.with_mutex { mut s => s.opens } == 4 && ports[0].rate == 96000
+    }
+}
+
+test "Windows app and exclude selectors pin resolved paths and map Disabled state accurately (N4, N10)" {
+    let spotify = "C:\\Apps\\Spotify.exe"
+    let other = "C:\\Other\\Spotify.exe"
+    let app_row = audiograph.Device { uid: "app:$spotify", name: "Spotify", input: true, channels: 2, sample_rate: 48000,
+        is_default: false, transport: 0, is_bluetooth_hfp: false, pid: 100, playing: true, binary: "Spotify.exe" }
+    let st = std.sync.Shared.new_mutex(FakeAudioState { devices: [app_row.clone()] })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { Host.Disabled, GrantedAudioHost(false), FakeAudioIo(st), reactor.Reactor.Disabled } {
+        let io = reactor.Loop.mint(reactor.Loop.Issuer.next(), 1)
+        defer reactor.Loop.abandon(move io)
+        let frames = std.sync.Shared.new_mutex(CoverFrames {})
+        defer std.sync.Shared.release_mutex(move frames)
+        let b = bridge(io.waker(), frames)?
+        defer release_bridge(move b)
+        let ports = Vec.new_linear<Endpoint>()
+        defer close_audio(move ports)
+        let isos: Vec<IsoAudio> = []
+        let d = Demand { epoch: 1 }
+        let sec = mediatime.TICKS_PER_SEC
+
+        // application_audio pins resolved path across expired session and display-name collision.
+        reconcile_audio(mut ports, [SoundPort { id: "app", kind: "application_audio", query: "Spotify" }])
+        pull_audio(b, mut ports, mut isos, "windows", 1 * sec, 0, d, false)
+        assert st.with_mutex { mut s => s.opens } == 1 && ports[0].pinned == spotify
+        let imposter = audiograph.Device { uid: "app:$other", pid: 200, ..app_row.clone() }
+        st.with_mutex { mut s => s.devices = [imposter]; s.emit_block = true }
+        pull_audio(b, mut ports, mut isos, "windows", 4 * sec, 0, d, false)
+        assert st.with_mutex { mut s => s.opens } == 1 && ports[0].device == "app-path:$spotify"
+        // After process exit, application_audio reopens the pinned path even when audio_apps is empty.
+        st.with_mutex { mut s => s.devices = []; s.read_err = .Some(.Device) }
+        pull_audio(b, mut ports, mut isos, "windows", 5 * sec, 0, d, false)
+        assert ports[0].stream.is_none() && ports[0].state == 3 && ports[0].pinned == spotify
+        st.with_mutex { mut s => s.read_err = .None; s.emit_block = true }
+        pull_audio(b, mut ports, mut isos, "windows", 7 * sec, 0, d, false)
+        assert st.with_mutex { mut s => s.opens } == 2 && st.with_mutex { mut s => s.last_uid.clone() } == "app-path:$spotify"
+        // N10: Disabled on application_audio (no exclusion) reports state 3, NOT state 4.
+        st.with_mutex { mut s => s.read_err = .Some(.Disabled) }
+        pull_audio(b, mut ports, mut isos, "windows", 8 * sec, 0, d, false)
+        assert ports[0].state == 3
+
+        // system_audio.exclude stays pinned while alive when session expires, clears pin on root exit.
+        st.with_mutex { mut s => s.devices = [app_row.clone()]; s.read_err = .None; s.emit_block = true; s.opens = 0 }
+        reconcile_audio(mut ports, [SoundPort { id: "sys", kind: "system_audio", query: "", exclude: ["Spotify"] }])
+        pull_audio(b, mut ports, mut isos, "windows", 10 * sec, 0, d, false)
+        assert st.with_mutex { mut s => s.opens } == 1 && ports[0].pinned == spotify
+        st.with_mutex { mut s => s.devices = []; s.emit_block = true }
+        pull_audio(b, mut ports, mut isos, "windows", 13 * sec, 0, d, false)
+        assert st.with_mutex { mut s => s.opens } == 1 && ports[0].state == 1
+        st.with_mutex { mut s => s.read_err = .Some(.Disabled) }
+        pull_audio(b, mut ports, mut isos, "windows", 14 * sec, 0, d, false)
+        assert ports[0].stream.is_none() && ports[0].state == 4 && ports[0].pinned.is_empty()
+    }
+}

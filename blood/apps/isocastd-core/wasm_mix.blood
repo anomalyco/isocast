@@ -286,8 +286,7 @@ priv fn wasm_refresh(bus: WasmBus, fps: u32, retained: bool, force: bool,
 // output runs; release them as soon as the output that needs them stops.
 priv fn wasm_demand(m: Mixer, setup: isocast.proto.Setup, d: Demand, active: bool, live: bool, listening: bool,
     sides: Vec<str>, fps: u32) -> WasmDemand {
-    let idx = build_wasm_demand_index(setup, d.version, false)
-    wasm_demand_from_index(idx, m, d, active, live, listening, sides, fps)
+    wasm_audible_demand(m, setup, d, active, live, listening, sides, fps)
 }
 
 priv fn flush_wasm_misses(bus: WasmBus) needs { Host } {
@@ -307,39 +306,7 @@ priv fn next_wasm_priv_gen(mut ms: WasmMediaState) -> u64 {
 }
 
 priv fn update_monitor_privacy(bus: WasmBus, m: Mixer, d: Demand, disk: bool, live: bool, listening: bool) {
-    let has_out = disk || live || d.remote > 0
-    let n = std.num.min(m.voices.len(), 32u64)
-    bus.media.with { mut ms =>
-        let old_names = ms.voice_names.clone()
-        let old_voices = ms.voices
-        let next_names = Vec.filled(32, "")
-        let next_voices = [WasmVoiceState {}; 32]
-        for j in 0u64..n {
-            if m.voices[j].guests.is_empty() { continue }
-            let name = m.voices[j].name
-            let st = if (old_names.find_index { prior => prior == name }) is .Some(prev_idx) && prev_idx < 32 {
-                old_voices[prev_idx]
-            } else {
-                WasmVoiceState { priv_gen: next_wasm_priv_gen(mut ms) }
-            }
-            let ctl = voice_control(m, d, j)
-            let is_public = has_out && (ctl.active || ctl.key)
-            let is_mon_only = listening && ctl.monitor && !is_public
-            if is_mon_only {
-                st.was_mon_only = true
-            } else if is_public && st.was_mon_only {
-                // Transition from private monitor-only to public mix: bump
-                // priv_gen so the worker destroys the VM and linear memory
-                // and outputs reject every pre-switch sample.
-                st.was_mon_only = false
-                st.priv_gen = next_wasm_priv_gen(mut ms)
-            }
-            next_names[j] = name.clone()
-            next_voices[j] = st
-        }
-        ms.voice_names = next_names
-        ms.voices = next_voices
-    }
+    wasm_update_privacy(bus, m, d, disk, live, listening)
 }
 
 priv fn wasm_step(bus: WasmBus, setup: isocast.proto.Setup, d: Demand, fps: u32, retained: bool,
@@ -665,7 +632,7 @@ priv fn step_pub_voice(b: Bridge, mut pub_feed: Mixer, j: u64, d: Demand, ports:
             (ms.voices[j].pub_cursor, false)
         }
     }
-    if reset_voice { clear_voice_align(mut pub_feed.voices[j], false) }
+    if reset_voice { clear_voice_align(mut pub_feed.voices[j], false); for fx in mut pub_feed.voices[j].effects { fx.reset() } }
     let deps = voice_dep_mask(pub_feed, j)
     let n = std.num.min(pub_feed.voices.len(), 32u64)
     pub_feed.cursor = start_cur
@@ -683,11 +650,12 @@ priv fn step_pub_voice(b: Bridge, mut pub_feed: Mixer, j: u64, d: Demand, ports:
                 let ctl = voice_control(pub_feed, d, k)
                 let past = at >= pub_feed.floor && at - ctl.offset >= pub_feed.floor
                 let pub_ok = ctl.assigned && (ctl.cover_safe || past)
-                if pub_feed.voices[k].live { pub_ok = pub_ok && !d.covered && pub_feed.cursor >= pub_feed.public_from }
+                if pub_feed.voices[k].live { pub_ok = pub_ok && !d.covered && pub_feed.cursor >= pub_feed.public_from && capture_floor_ok(pub_feed, k, ctl.offset) }
                 let key_blk = if pub_ok && ctl.key && ctl.gain != 0.0 {
                     let start = cursor_start(pub_feed.voices[k], pub_feed.origin, pub_feed.tone_base, pub_feed.cursor)
                     let blk = sample_block(pub_feed.voices[k].live, pub_feed.voices[k].external,
                         pub_feed.voices[k].clip, pub_feed.voices[k].media, pub_feed.voices[k].began, pub_feed.voices[k].name, ctl, start, true, ports)?
+                    mute_gate_public_block(pub_feed.mute, pub_feed.voices[k], ctl, pub_feed.origin, pub_feed.tone_base, pub_feed.cursor, mut blk)
                     for ins in pub_feed.voices[k].inserts {
                         match ins {
                             .Wasm(_) => break,
@@ -760,7 +728,7 @@ priv fn wasm_prepare(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports: Ve
     if pub_on && has_active_taps(pub_feed, false) {
         pub_feed.origin = 0
         pub_feed.tone_base = if setup.cover.is_object() { 0i64 }
-            else if disk { -mix.origin.to_i64() }
+            else if disk { mix.tone_base - mix.origin.to_i64() }
             else if live { air.tone_base - air.origin.to_i64() }
             else { 0i64 }
         pub_feed.floor = if d.edge == 0 { -480000i64 } else { samples(slot.to_u64(), fps).to_i64() + (d.edge - due) / 2940 }
@@ -768,20 +736,28 @@ priv fn wasm_prepare(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports: Ve
             pub_feed.public_from = samples(slot.to_u64(), fps) + 2048
         }
         pub_feed.epoch = d.epoch
+        mute_gate_sync(b, mut pub_feed, d)
         let has_out = disk || live || d.remote > 0
         let feed_d = d.clone()
         for j in 0..std.num.min(pub_feed.voices.len(), 32u64) {
             if disk && j < mix.voices.len() && pub_feed.voices[j].name == mix.voices[j].name {
                 pub_feed.voices[j].began = mix.voices[j].began
+                pub_feed.voices[j].latched = mix.voices[j].latched
+                pub_feed.voices[j].restart = mix.voices[j].restart
                 pub_feed.voices[j].active = mix.voices[j].active
             } else if live && j < air.voices.len() && pub_feed.voices[j].name == air.voices[j].name {
                 pub_feed.voices[j].began = air.voices[j].began
+                pub_feed.voices[j].latched = air.voices[j].latched
+                pub_feed.voices[j].restart = air.voices[j].restart
                 pub_feed.voices[j].active = air.voices[j].active
             }
             let ctl = voice_control(pub_feed, d, j)
+            let pub_k = key_used(pub_feed, d, j, false, false)
+            let mon_k = key_used(pub_feed, d, j, true, false)
             feed_d.sounds[j] = ctl
             if ctl.assigned {
-                feed_d.sounds[j].active = (has_out && (ctl.active || ctl.key)) || (listening && (ctl.monitor || ctl.key))
+                feed_d.sounds[j].active = (has_out && (ctl.active || pub_k)) || (listening && (ctl.monitor || mon_k))
+                feed_d.sounds[j].key = (has_out && pub_k) || (listening && mon_k)
             }
         }
         for j in 0..std.num.min(pub_feed.voices.len(), 32u64) {
@@ -792,14 +768,18 @@ priv fn wasm_prepare(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports: Ve
             let air_on = live && ctl.active && ctl.gain != 0.0
             let mon_on = listening && ctl.monitor && ctl.gain != 0.0
             let rem_on = d.remote > 0 && ctl.active && ctl.gain != 0.0
-            let key_on = (has_out || listening) && ctl.key && ctl.gain != 0.0
-            if !(prog_on || vod_on || air_on || mon_on || rem_on || key_on) {
+            let pub_k = key_used(pub_feed, d, j, false, false) && ctl.gain != 0.0
+            let vod_k = key_used(pub_feed, d, j, false, true) && ctl.gain != 0.0
+            let mon_k = key_used(pub_feed, d, j, true, false) && ctl.gain != 0.0
+            let direct_on = prog_on || vod_on || air_on || rem_on
+            if !(direct_on || mon_on || (has_out && pub_k) || (listening && mon_k)) {
                 b.wasm.media.with { mut ms => ms.voices[j].pub_audible = false }
                 continue
             }
+            if !direct_on { b.wasm.media.with { mut ms => ms.voices[j].was_non_direct = true } }
             let min_cur = std.u64.MAX
             let max_next = 0u64
-            if prog_on || (disk && key_on) {
+            if prog_on || (disk && pub_k) {
                 let end_next = if !has_live && d.limit != 0 && total + ahead_frames > d.limit {
                     samples(frame_no + d.limit.saturating_sub(total), fps)
                 } else { samples(frame_no + ahead_frames, fps).saturating_sub(latency) }
@@ -808,28 +788,28 @@ priv fn wasm_prepare(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports: Ve
                     max_next = std.num.max(max_next, mix.origin + end_next + 128)
                 }
             }
-            if vod_on || (d.live && d.vod && key_on) {
+            if vod_on || (d.live && d.vod && vod_k) {
                 let end_next = samples(vod_frames + ahead_frames, fps).saturating_sub(hold)
                 if end_next > 0 {
                     min_cur = std.num.min(min_cur, clean.origin + clean.cursor)
                     max_next = std.num.max(max_next, clean.origin + end_next + 128)
                 }
             }
-            if air_on || (live && key_on) {
+            if air_on || (live && pub_k) {
                 let end_next = samples(broadcast_frames + ahead_frames, fps).saturating_sub(hold)
                 if end_next > 0 {
                     min_cur = std.num.min(min_cur, air.origin + air.cursor)
                     max_next = std.num.max(max_next, air.origin + end_next + 128)
                 }
             }
-            if mon_on || (listening && key_on) {
+            if mon_on || (listening && mon_k) {
                 let end_next = samples(slot.to_u64() + 2, fps).saturating_sub(monitor_hold)
                 if end_next > 0 {
                     min_cur = std.num.min(min_cur, local.cursor)
                     max_next = std.num.max(max_next, end_next + 128)
                 }
             }
-            if rem_on || (d.remote > 0 && key_on) {
+            if rem_on || (d.remote > 0 && pub_k) {
                 let end_next = samples(slot.to_u64() + 2, fps).saturating_sub(monitor_hold)
                 if end_next > 0 {
                     min_cur = std.num.min(min_cur, voices.cursor)
@@ -861,6 +841,8 @@ priv fn wasm_prepare(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports: Ve
             for j in 0..std.num.min(iso_feed.voices.len(), 32u64) {
                 if j < mix.voices.len() && iso_feed.voices[j].name == mix.voices[j].name {
                     iso_feed.voices[j].began = mix.voices[j].began
+                    iso_feed.voices[j].latched = mix.voices[j].latched
+                    iso_feed.voices[j].restart = mix.voices[j].restart
                     iso_feed.voices[j].active = mix.voices[j].active
                 }
                 let want = iso_feed.voices[j].guests.any { t => !t.iso_off && t.iso_id != 0 }
@@ -931,27 +913,35 @@ priv fn wasm_flush_stage(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports
     if pub_end > 0 && has_active_taps(pub_feed, false) {
         pub_feed.origin = 0
         pub_feed.tone_base = if setup.cover.is_object() { 0i64 }
-            else if from_disk { -mix.origin.to_i64() }
+            else if from_disk { mix.tone_base - mix.origin.to_i64() }
             else { air.tone_base - air.origin.to_i64() }
         pub_feed.floor = if d.edge == 0 { -480000i64 } else { samples(slot.to_u64(), fps).to_i64() + (d.edge - due) / 2940 }
         pub_feed.epoch = d.epoch
+        mute_gate_sync(b, mut pub_feed, d)
         let feed_d = d.clone()
         for j in 0..std.num.min(pub_feed.voices.len(), 32u64) {
             if from_disk && j < mix.voices.len() && pub_feed.voices[j].name == mix.voices[j].name {
                 pub_feed.voices[j].began = mix.voices[j].began
+                pub_feed.voices[j].latched = mix.voices[j].latched
+                pub_feed.voices[j].restart = mix.voices[j].restart
                 pub_feed.voices[j].active = mix.voices[j].active
             } else if !from_disk && j < air.voices.len() && pub_feed.voices[j].name == air.voices[j].name {
                 pub_feed.voices[j].began = air.voices[j].began
+                pub_feed.voices[j].latched = air.voices[j].latched
+                pub_feed.voices[j].restart = air.voices[j].restart
                 pub_feed.voices[j].active = air.voices[j].active
             }
             let ctl = voice_control(pub_feed, d, j)
+            let pub_k = key_used(pub_feed, d, j, false, false)
             feed_d.sounds[j] = ctl
-            if ctl.assigned { feed_d.sounds[j].active = ctl.active || ctl.key }
+            if ctl.assigned { feed_d.sounds[j].active = ctl.active || pub_k; feed_d.sounds[j].key = pub_k }
         }
         for j in 0..std.num.min(pub_feed.voices.len(), 32u64) {
             if !(pub_feed.voices[j].guests.any { t => !t.pub_off && t.pub_id != 0 }) { continue }
             let ctl = voice_control(pub_feed, d, j)
-            if !((ctl.active || ctl.key) && ctl.gain != 0.0) { continue }
+            let pub_k = key_used(pub_feed, d, j, false, false)
+            if !((ctl.active || pub_k) && ctl.gain != 0.0) { continue }
+            if !ctl.active { b.wasm.media.with { mut ms => ms.voices[j].was_non_direct = true } }
             let lead = lead_frames(pub_feed.voices[j].comp_latency)
             let base_off = if !pub_feed.voices[j].live && pub_feed.voices[j].clip.is_none() { pub_feed.tone_base } else { 0i64 }
             let end_pos = ((pub_end + 127) / 128) * 128
@@ -1002,6 +992,8 @@ priv fn wasm_flush_stage(b: Bridge, setup: isocast.proto.Setup, d: Demand, ports
         for j in 0..std.num.min(iso_feed.voices.len(), 32u64) {
             if j < mix.voices.len() && iso_feed.voices[j].name == mix.voices[j].name {
                 iso_feed.voices[j].began = mix.voices[j].began
+                iso_feed.voices[j].latched = mix.voices[j].latched
+                iso_feed.voices[j].restart = mix.voices[j].restart
                 iso_feed.voices[j].active = mix.voices[j].active
             }
             let want = iso_feed.voices[j].guests.any { t => !t.iso_off && t.iso_id != 0 }

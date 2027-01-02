@@ -1326,7 +1326,7 @@ static int compose(Engine *e, Frame *f, const Header *h, const Layer *layers, si
                 stage.layout = surface_layout(aux);
                 draw_src = aux;
             }
-            LayerEffects op = { .flags = decode ? l->fx.flags & 64u : 4096u };
+            LayerEffects op = { .flags = decode ? l->fx.flags & (64u | 8192u) : 4096u };
             memcpy(op.stage, p->op, sizeof(p->op));
             begin_canvas(f, target, p->width, p->height, NULL, false);
             int rc = draw(e, f, &stage, &op, 0, draw_src, input, base);

@@ -24,6 +24,7 @@ static ID3D11Device *device;
 static ID3D11DeviceContext *context;
 static uint64_t adapter;
 static unsigned pins;
+static int native_planar_cache[2]; /* 0 = unknown, 1 = no, 2 = yes (NV12, P010) */
 static HANDLE exports[BLOOD_DXGI_MAX_BANKS * BLOOD_DXGI_MAX_SLOTS];
 
 void blood_dxgi_lock_context(void) { AcquireSRWLockExclusive(&submit); }
@@ -34,9 +35,21 @@ static uint64_t pack_luid(LUID id) {
 }
 
 static HRESULT make_device(IDXGIAdapter *a, D3D_DRIVER_TYPE type) {
-    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
-    return D3D11CreateDevice(a, type, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                             &level, 1, D3D11_SDK_VERSION, &device, NULL, &context);
+    const D3D_FEATURE_LEVEL levels[] = {D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0};
+    /* Hardware video MFTs and native P010 require VIDEO_SUPPORT where the
+     * adapter exposes a WDDM 1.2 video DDI; retry without it on WARP/older. */
+    HRESULT hr = D3D11CreateDevice(a, type, NULL,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                                   levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &device, NULL, &context);
+    if (hr == E_INVALIDARG || hr == DXGI_ERROR_UNSUPPORTED || hr == E_FAIL) {
+        hr = D3D11CreateDevice(a, type, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                               levels, ARRAYSIZE(levels), D3D11_SDK_VERSION, &device, NULL, &context);
+        if (hr == E_INVALIDARG) {
+            hr = D3D11CreateDevice(a, type, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                   &levels[1], 1, D3D11_SDK_VERSION, &device, NULL, &context);
+        }
+    }
+    return hr;
 }
 
 static void drop_device(void) {
@@ -45,6 +58,7 @@ static void drop_device(void) {
     context = NULL;
     device = NULL;
     adapter = 0;
+    native_planar_cache[0] = native_planar_cache[1] = 0;
 }
 
 static int pin(uint64_t requested) {
@@ -142,25 +156,82 @@ static void reset_bank(Bank *b) {
     unpin();
 }
 
-static BOOL native_views(ID3D11Texture2D *texture, DXGI_FORMAT f) {
-    /* OPTIONS2 has no per-format RTV flag. Test each typed view, including
-     * the chroma plane. On D3D11.1 the format selects the plane implicitly. */
-    for (unsigned p = 0; p < 2; ++p) {
+static HRESULT native_views(ID3D11Texture2D *texture, DXGI_FORMAT f) {
+    /* OPTIONS2 has no per-format RTV flag. Create and release each typed view,
+     * including the chroma plane, matching compositor.d3d11's D3D11.3 path. */
+    ID3D11Device3 *v3 = NULL;
+    D3D11_FEATURE_DATA_D3D11_OPTIONS2 options;
+    if (SUCCEEDED(ID3D11Device_CheckFeatureSupport(device, D3D11_FEATURE_D3D11_OPTIONS2,
+                                                   &options, sizeof(options)))) {
+        ID3D11Device_QueryInterface(device, &IID_ID3D11Device3, (void **)&v3);
+    }
+    HRESULT hr = S_OK;
+    ID3D11Resource *r = (ID3D11Resource *)texture;
+    for (unsigned p = 0; p < 2 && SUCCEEDED(hr); ++p) {
         DXGI_FORMAT fmt = f == DXGI_FORMAT_P010
             ? (p ? DXGI_FORMAT_R16G16_UNORM : DXGI_FORMAT_R16_UNORM)
             : (p ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM);
-        D3D11_SHADER_RESOURCE_VIEW_DESC sd = {0};
-        sd.Format = fmt;
-        sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        sd.Texture2D.MipLevels = 1;
-        D3D11_RENDER_TARGET_VIEW_DESC rd = {0};
-        rd.Format = fmt;
-        rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-        ID3D11Resource *r = (ID3D11Resource *)texture;
-        if (FAILED(ID3D11Device_CreateShaderResourceView(device, r, &sd, NULL)) ||
-            FAILED(ID3D11Device_CreateRenderTargetView(device, r, &rd, NULL))) return FALSE;
+        if (v3) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC1 sd = {0};
+            sd.Format = fmt;
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MipLevels = 1;
+            sd.Texture2D.PlaneSlice = p;
+            D3D11_RENDER_TARGET_VIEW_DESC1 rd = {0};
+            rd.Format = fmt;
+            rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            rd.Texture2D.PlaneSlice = p;
+            ID3D11ShaderResourceView1 *sv = NULL;
+            ID3D11RenderTargetView1 *rv = NULL;
+            hr = ID3D11Device3_CreateShaderResourceView1(v3, r, &sd, &sv);
+            if (SUCCEEDED(hr)) hr = ID3D11Device3_CreateRenderTargetView1(v3, r, &rd, &rv);
+            if (rv) ID3D11RenderTargetView1_Release(rv);
+            if (sv) ID3D11ShaderResourceView1_Release(sv);
+        } else {
+            D3D11_SHADER_RESOURCE_VIEW_DESC sd = {0};
+            sd.Format = fmt;
+            sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            sd.Texture2D.MipLevels = 1;
+            D3D11_RENDER_TARGET_VIEW_DESC rd = {0};
+            rd.Format = fmt;
+            rd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            ID3D11ShaderResourceView *sv = NULL;
+            ID3D11RenderTargetView *rv = NULL;
+            hr = ID3D11Device_CreateShaderResourceView(device, r, &sd, &sv);
+            if (SUCCEEDED(hr)) hr = ID3D11Device_CreateRenderTargetView(device, r, &rd, &rv);
+            if (rv) ID3D11RenderTargetView_Release(rv);
+            if (sv) ID3D11ShaderResourceView_Release(sv);
+        }
     }
-    return TRUE;
+    if (v3) ID3D11Device3_Release(v3);
+    return hr;
+}
+
+int32_t blood_dxgi_native_format(uint32_t format) {
+    DXGI_FORMAT f = (DXGI_FORMAT)format;
+    if (!supported(f)) return 0;
+    AcquireSRWLockExclusive(&registry);
+    int rc = 0;
+    if (!pin(0)) {
+        int slot = f == DXGI_FORMAT_NV12 ? 0 : f == DXGI_FORMAT_P010 ? 1 : -1;
+        if (slot >= 0 && native_planar_cache[slot]) {
+            rc = native_planar_cache[slot] == 2;
+        } else {
+            D3D11_TEXTURE2D_DESC d = {64, 64, 1, 1, f, {1, 0}, D3D11_USAGE_DEFAULT,
+                D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, 0, 0};
+            ID3D11Texture2D *tex = NULL;
+            HRESULT hr = ID3D11Device_CreateTexture2D(device, &d, NULL, &tex);
+            if (SUCCEEDED(hr)) {
+                hr = planar(f) ? native_views(tex, f) : S_OK;
+                rc = SUCCEEDED(hr);
+                ID3D11Texture2D_Release(tex);
+            }
+            if (slot >= 0 && hr != E_OUTOFMEMORY) native_planar_cache[slot] = rc ? 2 : 1;
+        }
+        unpin();
+    }
+    ReleaseSRWLockExclusive(&registry);
+    return rc;
 }
 
 static int allocate(BloodDxgiSurface *s, UINT w, UINT h, DXGI_FORMAT f, BOOL shared) {
@@ -172,7 +243,8 @@ static int allocate(BloodDxgiSurface *s, UINT w, UINT h, DXGI_FORMAT f, BOOL sha
     if (shared) d.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
     HRESULT hr = ID3D11Device_CreateTexture2D(device, &d, NULL, &s->texture[0]);
     if (SUCCEEDED(hr)) {
-        if (!planar(f) || native_views(s->texture[0], f)) return 0;
+        hr = planar(f) ? native_views(s->texture[0], f) : S_OK;
+        if (SUCCEEDED(hr)) return 0;
         release_surface(s);
     }
     if (hr == E_OUTOFMEMORY) return BLOOD_DXGI_ALLOC;

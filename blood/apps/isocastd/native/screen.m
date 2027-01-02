@@ -21,15 +21,22 @@ bool iso_screen_bind(uint64_t token, const uint8_t *bytes, size_t len,
     @autoreleasepool {
         NSData *data = [NSData dataWithBytes:bytes length:len];
         NSDictionary *obj = dict([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]);
-        NSString *file = obj[@"picture"];
-        if (![file isKindOfClass:NSString.class] || !file.isAbsolutePath) return false;
-        NSURL *url = [NSURL fileURLWithPath:file];
-        CGImageSourceRef image = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
-        if (!image) return false;
-        CGImageRef cg = CGImageSourceCreateImageAtIndex(image, 0, NULL);
-        CFRelease(image);
-        if (!cg) return false;
-        int64_t w = CGImageGetWidth(cg), h = CGImageGetHeight(cg);
+        NSString *mode = obj[@"mode"];
+        bool appMode = [mode isKindOfClass:NSString.class] && [mode isEqual:@"application"];
+        CGImageRef cg = NULL;
+        int64_t w = (int64_t)number(obj[@"width"], 0), h = (int64_t)number(obj[@"height"], 0);
+        if (!appMode || w <= 0 || h <= 0) {
+            NSString *file = obj[@"picture"];
+            if (![file isKindOfClass:NSString.class] || !file.isAbsolutePath) return false;
+            NSURL *url = [NSURL fileURLWithPath:file];
+            CGImageSourceRef image = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+            if (!image) return false;
+            cg = CGImageSourceCreateImageAtIndex(image, 0, NULL);
+            CFRelease(image);
+            if (!cg) return false;
+            if (w <= 0) w = CGImageGetWidth(cg);
+            if (h <= 0) h = CGImageGetHeight(cg);
+        }
         double left = 0, top = 0, right = 0, bottom = 0, rx = 0, ry = 0;
         for (id entry in array(obj[@"filters"])) {
             NSDictionary *f = dict(entry);
@@ -43,17 +50,17 @@ bool iso_screen_bind(uint64_t token, const uint8_t *bytes, size_t len,
                 ry = number(f[@"height"], 1) * .5;
             }
         }
-        if (w > 8192 || h > 8192 || left < 0 || top < 0 || right < 0 || bottom < 0 ||
-            w <= left + right || h <= top + bottom) { CGImageRelease(cg); return false; }
+        if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || left < 0 || top < 0 || right < 0 || bottom < 0 ||
+            w <= left + right || h <= top + bottom) { if (cg) CGImageRelease(cg); return false; }
         size_t cw = w - left - right, ch = h - top - bottom;
         CVPixelBufferRef pb = NULL;
         NSDictionary *opts = @{(id)kCVPixelBufferIOSurfacePropertiesKey:@{},
                                (id)kCVPixelBufferMetalCompatibilityKey:@YES};
         if (CVPixelBufferCreate(NULL, cw, ch, kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)opts, &pb)) {
-            CGImageRelease(cg);
+            if (cg) CGImageRelease(cg);
             return false;
         }
-        if (CVPixelBufferLockBaseAddress(pb, 0)) { CGImageRelease(cg); CVPixelBufferRelease(pb); return false; }
+        if (CVPixelBufferLockBaseAddress(pb, 0)) { if (cg) CGImageRelease(cg); CVPixelBufferRelease(pb); return false; }
         CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
         CGContextRef c = CGBitmapContextCreate(CVPixelBufferGetBaseAddress(pb), cw, ch, 8,
             CVPixelBufferGetBytesPerRow(pb), cs, kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
@@ -65,11 +72,16 @@ bool iso_screen_bind(uint64_t token, const uint8_t *bytes, size_t len,
                 CGContextAddEllipseInRect(c, CGRectMake((.5-rx)*cw, (.5-ry)*ch, 2*rx*cw, 2*ry*ch));
                 CGContextClip(c);
             }
-            CGContextDrawImage(c, CGRectMake(-left, -bottom, w, h), cg);
+            if (appMode) {
+                CGContextSetRGBFillColor(c, 0, 0, 0, 1);
+                CGContextFillRect(c, CGRectMake(0, 0, cw, ch));
+            } else if (cg) {
+                CGContextDrawImage(c, CGRectMake(-left, -bottom, w, h), cg);
+            }
             CGContextSetRGBFillColor(c, 1, 0, 1, 1);
             for (id raw in array(obj[@"windows"])) {
                 NSArray *win = array(raw);
-                if (win.count != 2 || ![win[0] isKindOfClass:NSString.class]) continue;
+                if (win.count < 2 || ![win[0] isKindOfClass:NSString.class]) continue;
                 bool hidden = false;
                 for (id app in array(obj[@"hidden_apps"])) {
                     NSString *key = dict(app)[@"id"];
@@ -86,7 +98,7 @@ bool iso_screen_bind(uint64_t token, const uint8_t *bytes, size_t len,
             }
             CGContextRelease(c);
         }
-        CGImageRelease(cg);
+        if (cg) CGImageRelease(cg);
         CVPixelBufferUnlockBaseAddress(pb, 0);
         if (ok) ok = blood_iosurf_bind_external(token, pb) == 0;
         CVPixelBufferRelease(pb);
